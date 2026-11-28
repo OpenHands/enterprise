@@ -89,6 +89,7 @@ from openhands.sdk.settings import ACPAgentSettings
 from openhands.sdk.settings.acp_providers import detect_acp_provider_by_command
 from openhands.sdk.tool.builtins import SwitchLLMObservation
 from server.auth.auth_error import AuthError as UserAuthError
+from server.auth.auth_error import TokenRefreshError
 from server.services.secret_lookup_service import is_active_org_member
 from storage.mcp_config import serialize_mcp_config
 
@@ -741,16 +742,7 @@ async def _get_org_secret(payload: dict[str, Any], user_id: str) -> Response:
     else:
         provider_type = ProviderType(payload['provider_type'])
         kind, name = 'provider', provider_type.value
-        try:
-            provider_tokens = await user_context.get_provider_tokens()
-        except UserAuthError:
-            # The provider's refresh token stopped working: not connected.
-            provider_tokens = None
-        secret = (
-            await user_context.get_latest_token(provider_type)
-            if provider_tokens and provider_type in provider_tokens
-            else None
-        )
+        secret = await user_context.get_latest_token(provider_type)
 
     # Audit trail of every org-bound resolution; never the value.
     _logger.info(
@@ -822,6 +814,8 @@ async def get_secret(
             secret_value = secret
 
         return Response(content=secret_value, media_type='text/plain')
+    except TokenRefreshError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     except (InvalidTokenError, SessionExpiredError) as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
 

@@ -6,6 +6,7 @@ from typing import Any, AsyncGenerator, cast
 from uuid import UUID
 
 from fastapi import Request
+from openhands.sdk.secret import SecretSource
 from pydantic import PrivateAttr, SecretStr
 
 from openhands.app_server.errors import AuthError
@@ -26,7 +27,6 @@ from openhands.app_server.user_auth.user_auth import (
     UserAuth,
     get_user_auth,
 )
-from openhands.sdk.secret import SecretSource
 
 USER_AUTH_ATTR = 'user_auth'
 _logger = logging.getLogger(__name__)
@@ -201,10 +201,16 @@ class AuthUserContext(UserContext):
         )
         return url
 
+    def check_provider_token(self, provider: ProviderType) -> None:
+        self.user_auth.check_provider_token(provider)
+
     async def get_latest_token(
         self, provider_type: ProviderType, git_provider_id: int | None = None
     ) -> str | None:
         provider_handler = await self.get_provider_handler(git_provider_id)
+        if provider_type not in provider_handler.provider_tokens:
+            self.check_provider_token(provider_type)
+            return None
         service = provider_handler.get_service(provider_type)
         token = await service.get_latest_token()
         if isinstance(token, SecretStr):

@@ -1,5 +1,8 @@
 from abc import ABC, abstractmethod
 
+from openhands.sdk.secret import SecretSource
+from openhands.sdk.utils.models import DiscriminatedUnionMixin
+
 from openhands.app_server.integrations.provider import (
     PROVIDER_TOKEN_TYPE,
     ProviderHandler,
@@ -13,8 +16,6 @@ from openhands.app_server.user.user_models import (
     NamedOAuthSecrets,
     UserInfo,
 )
-from openhands.sdk.secret import SecretSource
-from openhands.sdk.utils.models import DiscriminatedUnionMixin
 
 
 class UserContext(ABC):
@@ -156,6 +157,10 @@ class UserContext(ABC):
         so a linked profile resolves with no key.
         """
         return ProviderConnections()
+
+    def check_provider_token(self, provider: ProviderType) -> None:
+        """Report a known refresh failure for a missing provider token."""
+        return None
 
     async def get_provider_handler(
         self, git_provider_id: int | None = None

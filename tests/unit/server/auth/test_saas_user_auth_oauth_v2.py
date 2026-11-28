@@ -18,8 +18,10 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import httpx
 import jwt
 import pytest
+from fastapi import HTTPException
 from pydantic import SecretStr
 from sqlalchemy import select
 
@@ -27,7 +29,7 @@ from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.encryption_key import EncryptionKey
-from server.auth.auth_error import AuthError
+from server.auth.auth_error import AuthError, TokenRefreshError
 from server.auth.saas_user_auth import (
     SaasUserAuth,
     saas_user_auth_from_cookie,
@@ -719,9 +721,56 @@ async def test_v2_get_provider_tokens_keeps_the_row_on_a_lock_timeout(
                 'get_secrets',
                 new=AsyncMock(return_value=MagicMock(provider_tokens={})),
             ),
-            pytest.raises(AuthError),
         ):
             # Bounded: deleting the row would wait on the lock held above.
-            await asyncio.wait_for(auth.get_provider_tokens(), timeout=10)
+            assert await asyncio.wait_for(auth.get_provider_tokens(), timeout=10) == {}
+            with pytest.raises(TokenRefreshError):
+                auth.check_provider_token(ProviderType.GITLAB)
 
     assert await store.get_raw() is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rejected', [False, True])
+async def test_v2_git_refresh_failure_keeps_other_provider_usable(
+    create_git_provider, store_oauth_token, create_user, rejected
+):
+    bitbucket = await create_git_provider(ProviderType.BITBUCKET)
+    github = await create_git_provider(ProviderType.GITHUB)
+    user = create_user()
+    await store_oauth_token(user.id, github, 'github-token')
+    await store_oauth_token(
+        user.id,
+        bitbucket,
+        'expired-token',
+        access_token_expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+    auth = SaasUserAuth(
+        user_id=str(user.id), refresh_token=SecretStr(''), oauth_v2_cookie=True
+    )
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.post.return_value = httpx.Response(
+        400 if rejected else 503,
+        json={'error': 'invalid_grant' if rejected else 'temporarily_unavailable'},
+        headers={'Retry-After': '60'},
+    )
+    with (
+        patch('server.auth.oauth_v2_refresh.httpx.AsyncClient', return_value=client),
+        patch.object(auth, 'get_secrets', return_value=None),
+    ):
+        tokens = await auth.get_provider_tokens()
+    assert tokens is not None and set(tokens) == {ProviderType.GITHUB}
+    client.post.assert_awaited_once()
+    row = await OAuthTokenStore(
+        user_id=user.id, oauth_provider_id=bitbucket.id
+    ).get_raw()
+    assert row is not None
+    assert (row.invalidated_at is not None) == rejected
+    if rejected:
+        with pytest.raises(HTTPException) as exc:
+            auth.check_provider_token(ProviderType.BITBUCKET)
+        assert exc.value.status_code == 403
+    else:
+        with pytest.raises(TokenRefreshError):
+            auth.check_provider_token(ProviderType.BITBUCKET)
