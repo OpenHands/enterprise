@@ -13,12 +13,6 @@ import httpx
 import pytest
 from fastapi import HTTPException, status
 from fastapi.responses import JSONResponse
-from openhands.sdk.llm import LLM
-from openhands.sdk.settings import (
-    ACP_PROVIDERS,
-    ACPAgentSettings,
-    OpenHandsAgentSettings,
-)
 from pydantic import SecretStr
 
 from openhands.app_server.acp_providers import (
@@ -76,6 +70,12 @@ from openhands.app_server.secrets.file_secrets_store import FileSecretsStore
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.settings.llm_profiles import LLMProfiles
 from openhands.app_server.settings.settings_models import Settings
+from openhands.sdk.llm import LLM
+from openhands.sdk.settings import (
+    ACP_PROVIDERS,
+    ACPAgentSettings,
+    OpenHandsAgentSettings,
+)
 
 
 def _make_mock_app_conversation(
