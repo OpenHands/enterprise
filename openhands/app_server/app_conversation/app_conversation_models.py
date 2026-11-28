@@ -36,6 +36,7 @@ from openhands.app_server.sandbox.sandbox_models import SandboxStatus
 
 # Import from new location and re-export for backward compatibility
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
+from openhands.app_server.utils.env_var_validation import validate_env_var_name
 from openhands.sdk.agent.acp_models import ACPModelInfo
 from openhands.sdk.conversation import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
@@ -46,6 +47,7 @@ from openhands.sdk.conversation.types import (
     ConversationObservabilityTags,
 )
 from openhands.sdk.llm import MetricsSnapshot
+from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.plugin import PluginSource
 from openhands.sdk.profiles import LaunchedAgentProfile
 from openhands.sdk.tool import ClientToolSpec
@@ -692,6 +694,94 @@ class AppSendMessageRequest(BaseModel):
         default=True,
         description='Whether to automatically run the agent after sending the message.',
     )
+
+
+class AddConversationSecretsRequest(BaseModel):
+    """Request to add saved or one-off secrets to a running conversation."""
+
+    secret_names: list[str] = Field(
+        default_factory=list,
+        description='Names of existing personal or organization secrets to attach.',
+    )
+    secrets: dict[str, SecretStr] = Field(
+        default_factory=dict,
+        description=(
+            'One-off secret values to attach only to this conversation. These are '
+            'forwarded to the runtime and are not persisted to user settings.'
+        ),
+    )
+
+    @field_validator('secret_names')
+    @classmethod
+    def validate_secret_names(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for value in values:
+            validate_env_var_name(value, field_name='secret name')
+            if value in seen:
+                raise ValueError(f"Duplicate secret name '{value}'")
+            seen.add(value)
+        return values
+
+    @field_validator('secrets')
+    @classmethod
+    def validate_custom_secret_names(
+        cls, values: dict[str, SecretStr]
+    ) -> dict[str, SecretStr]:
+        for value in values:
+            validate_env_var_name(value, field_name='secret name')
+        return values
+
+    @model_validator(mode='after')
+    def validate_non_empty_and_unique(self) -> 'AddConversationSecretsRequest':
+        duplicate = set(self.secret_names) & set(self.secrets)
+        if duplicate:
+            names = ', '.join(sorted(duplicate))
+            raise ValueError(f'Secret specified both by reference and value: {names}')
+        if not self.secret_names and not self.secrets:
+            raise ValueError('At least one secret name or secret value is required')
+        return self
+
+
+class AddConversationMcpServersRequest(BaseModel):
+    """Request to add saved or one-off MCP servers to a running conversation."""
+
+    mcp_server_names: list[str] = Field(
+        default_factory=list,
+        description='Names of existing personal or organization MCP servers to attach.',
+    )
+    mcp_servers: dict[str, MCPServer] = Field(
+        default_factory=dict,
+        description=(
+            'One-off MCP server definitions to attach only to this conversation. '
+            'These are forwarded to the runtime and are not persisted to settings.'
+        ),
+    )
+
+    @field_validator('mcp_server_names')
+    @classmethod
+    def validate_mcp_server_names(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for value in values:
+            if not value:
+                raise ValueError('MCP server name must not be empty')
+            if value in seen:
+                raise ValueError(f"Duplicate MCP server name '{value}'")
+            seen.add(value)
+        return values
+
+    @model_validator(mode='after')
+    def validate_non_empty_and_unique(self) -> 'AddConversationMcpServersRequest':
+        duplicate = set(self.mcp_server_names) & set(self.mcp_servers)
+        if duplicate:
+            names = ', '.join(sorted(duplicate))
+            raise ValueError(
+                f'MCP server specified both by reference and value: {names}'
+            )
+        if not self.mcp_server_names and not self.mcp_servers:
+            raise ValueError(
+                'At least one MCP server name or server definition is required'
+            )
+        return self
 
 
 class SwitchProfileRequest(BaseModel):

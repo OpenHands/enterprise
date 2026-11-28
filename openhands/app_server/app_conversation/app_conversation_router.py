@@ -33,6 +33,8 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    AddConversationMcpServersRequest,
+    AddConversationSecretsRequest,
     AppConversation,
     AppConversationInfo,
     AppConversationPage,
@@ -76,6 +78,11 @@ from openhands.app_server.config import (
     depends_user_context,
     get_app_conversation_service,
 )
+from openhands.app_server.integrations.provider import (
+    CustomSecretScope,
+    custom_secret_to_static,
+    secret_scope_fields,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     SandboxInfo,
@@ -112,6 +119,8 @@ from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
 )
 from openhands.sdk.agent.acp_file_credentials import is_valid_codex_auth
+from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
+from openhands.sdk.secret import StaticSecret
 from openhands.sdk.settings import ACPAgentSettings
 from openhands.sdk.skills import KeywordTrigger, TaskTrigger
 from openhands.sdk.workspace.remote.async_remote_workspace import AsyncRemoteWorkspace
@@ -838,6 +847,142 @@ async def _switch_model_router_route(
     await _raise_agent_server_status(response)
 
 
+def _session_headers(ctx: 'AgentServerContext') -> dict[str, str]:
+    return {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+
+
+async def _get_running_agent_server_context(
+    conversation_id: UUID,
+    *,
+    action: str,
+    app_conversation_service: AppConversationService,
+    sandbox_service: SandboxService,
+    sandbox_spec_service: SandboxSpecService,
+) -> 'AgentServerContext':
+    ctx = await _get_agent_server_context(
+        conversation_id,
+        app_conversation_service,
+        sandbox_service,
+        sandbox_spec_service,
+    )
+    if isinstance(ctx, JSONResponse):
+        raise HTTPException(
+            status_code=ctx.status_code,
+            detail=f'Conversation {conversation_id} is not reachable',
+        )
+    if ctx is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Sandbox is paused; resume it before {action}.',
+        )
+    return ctx
+
+
+def _agent_server_error_status(status_code: int) -> int:
+    if status_code in (
+        status.HTTP_400_BAD_REQUEST,
+        status.HTTP_404_NOT_FOUND,
+        status.HTTP_422_UNPROCESSABLE_ENTITY,
+    ):
+        return status_code
+    return status.HTTP_502_BAD_GATEWAY
+
+
+async def _post_agent_server_conversation_config(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    conversation_id: UUID,
+    path_suffix: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    log_name: str,
+) -> None:
+    try:
+        response = await httpx_client.post(
+            f'{agent_server_url}/api/conversations/{conversation_id}/{path_suffix}',
+            json=payload,
+            headers=headers,
+            timeout=30.0,
+        )
+        response.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        logger.exception(
+            'Agent server returned error while adding conversation %s: %s - %s',
+            log_name,
+            e.response.status_code,
+            e.response.text,
+            stack_info=True,
+        )
+        raise HTTPException(
+            status_code=_agent_server_error_status(e.response.status_code),
+            detail=f'Agent server error: {e.response.status_code}',
+        ) from e
+    except httpx.RequestError as e:
+        logger.exception(
+            'Failed to reach agent server while adding conversation %s',
+            log_name,
+            stack_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server.',
+        ) from e
+
+
+def _serialize_static_secret(secret: StaticSecret) -> dict[str, Any]:
+    return secret.model_dump(mode='json', context={'expose_secrets': True})
+
+
+def _select_existing_conversation_secrets(
+    stored_secrets: Secrets | None,
+    names: list[str],
+) -> dict[str, dict[str, Any]]:
+    available = stored_secrets.custom_secrets if stored_secrets else {}
+    missing = [name for name in names if name not in available]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Secret '{missing[0]}' not found",
+        )
+    return {
+        name: _serialize_static_secret(custom_secret_to_static(available[name]))
+        for name in names
+    }
+
+
+def _serialize_custom_conversation_secret(value: SecretStr) -> dict[str, Any]:
+    return _serialize_static_secret(
+        StaticSecret(
+            value=value,
+            **secret_scope_fields(CustomSecretScope.PERSONAL),
+        )
+    )
+
+
+def _select_mcp_servers(
+    user_settings: Settings | None,
+    names: list[str],
+) -> dict[str, MCPServer]:
+    if user_settings is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='Settings not found',
+        )
+    available = user_settings.agent_settings.mcp_config or {}
+    missing = [name for name in names if name not in available]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MCP server '{missing[0]}' not found",
+        )
+    return {name: available[name] for name in names}
+
+
+def _serialize_mcp_servers(mcp_servers: dict[str, MCPServer]) -> dict[str, Any]:
+    return dump_mcp_config(mcp_servers, context={'expose_secrets': 'plaintext'})
+
+
 async def _persist_conversation_model(
     app_conversation_info_service: AppConversationInfoService,
     conversation_id: UUID,
@@ -863,6 +1008,99 @@ async def _persist_conversation_model(
             conversation_id,
             stack_info=True,
         )
+
+
+@router.post(
+    '/{conversation_id}/secrets',
+    response_model=Success,
+)
+async def add_conversation_secrets(
+    conversation_id: UUID,
+    request: AddConversationSecretsRequest,
+    user_secrets_store: SecretsStore = Depends(get_secrets_store),
+    app_conversation_service: AppConversationService = Depends(
+        depends_app_conversation_service
+    ),
+    sandbox_service: SandboxService = Depends(depends_sandbox_service),
+    sandbox_spec_service: SandboxSpecService = Depends(depends_sandbox_spec_service),
+    httpx_client: httpx.AsyncClient = Depends(depends_httpx_client),
+) -> Success:
+    """Attach saved or one-off secrets to a running conversation only.
+
+    Existing secret names are resolved server-side from the user's personal and
+    organization-accessible secret store. Inline values are forwarded to the
+    agent server without being persisted in Enterprise settings.
+    """
+    ctx = await _get_running_agent_server_context(
+        conversation_id,
+        action='adding secrets',
+        app_conversation_service=app_conversation_service,
+        sandbox_service=sandbox_service,
+        sandbox_spec_service=sandbox_spec_service,
+    )
+    stored_secrets = await user_secrets_store.load()
+    payload_secrets = _select_existing_conversation_secrets(
+        stored_secrets,
+        request.secret_names,
+    )
+    payload_secrets.update(
+        {
+            name: _serialize_custom_conversation_secret(value)
+            for name, value in request.secrets.items()
+        }
+    )
+    await _post_agent_server_conversation_config(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        conversation_id=conversation_id,
+        path_suffix='secrets',
+        payload={'secrets': payload_secrets},
+        headers=_session_headers(ctx),
+        log_name='secrets',
+    )
+    return Success()
+
+
+@router.post(
+    '/{conversation_id}/mcp',
+    response_model=Success,
+)
+async def add_conversation_mcp_servers(
+    conversation_id: UUID,
+    request: AddConversationMcpServersRequest,
+    user_settings: Settings | None = Depends(get_user_settings),
+    app_conversation_service: AppConversationService = Depends(
+        depends_app_conversation_service
+    ),
+    sandbox_service: SandboxService = Depends(depends_sandbox_service),
+    sandbox_spec_service: SandboxSpecService = Depends(depends_sandbox_spec_service),
+    httpx_client: httpx.AsyncClient = Depends(depends_httpx_client),
+) -> Success:
+    """Attach saved or one-off MCP servers to a running conversation only.
+
+    Existing MCP server names are resolved from effective user settings, which
+    include personal and organization-accessible entries. Inline definitions are
+    forwarded to the agent server without being persisted in Enterprise settings.
+    """
+    ctx = await _get_running_agent_server_context(
+        conversation_id,
+        action='adding MCP servers',
+        app_conversation_service=app_conversation_service,
+        sandbox_service=sandbox_service,
+        sandbox_spec_service=sandbox_spec_service,
+    )
+    selected_servers = _select_mcp_servers(user_settings, request.mcp_server_names)
+    selected_servers.update(request.mcp_servers)
+    await _post_agent_server_conversation_config(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        conversation_id=conversation_id,
+        path_suffix='mcp',
+        payload={'mcp_servers': _serialize_mcp_servers(selected_servers)},
+        headers=_session_headers(ctx),
+        log_name='MCP servers',
+    )
+    return Success()
 
 
 @router.post(

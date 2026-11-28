@@ -20,6 +20,8 @@ from openhands.app_server.acp_providers import (
     validate_acp_provider_surfaced,
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
+    AddConversationMcpServersRequest,
+    AddConversationSecretsRequest,
     AppConversation,
     AppConversationInfo,
     AppConversationPage,
@@ -40,6 +42,8 @@ from openhands.app_server.app_conversation.app_conversation_router import (
     _resolve_file_path,
     _stream_app_conversation_start,
     _validate_codex_credentials,
+    add_conversation_mcp_servers,
+    add_conversation_secrets,
     batch_get_app_conversations,
     count_app_conversations,
     export_conversation,
@@ -71,6 +75,7 @@ from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.settings.llm_profiles import LLMProfiles
 from openhands.app_server.settings.settings_models import Settings
 from openhands.sdk.llm import LLM
+from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.settings import (
     ACP_PROVIDERS,
     ACPAgentSettings,
@@ -1584,6 +1589,206 @@ class TestSwitchConversationProfile:
 
 
 _ROUTER = 'openhands.app_server.app_conversation.app_conversation_router.'
+
+
+@pytest.mark.asyncio
+class TestConversationScopedConfigurationEndpoints:
+    """Tests for app-server wrappers around runtime-only conversation config."""
+
+    async def test_add_secrets_resolves_existing_and_forwards_inline_without_persisting(
+        self,
+    ):
+        conv_id = uuid4()
+        secrets_store = MagicMock()
+        secrets_store.load = AsyncMock(
+            return_value=Secrets(
+                custom_secrets={
+                    'SAVED_SECRET': CustomSecret(
+                        secret=SecretStr('saved-value'),
+                        description='Saved for this user',
+                    )
+                }
+            )
+        )
+        client = _make_httpx_client()
+
+        with patch(
+            _ROUTER + '_get_agent_server_context',
+            new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+        ):
+            await add_conversation_secrets(
+                conversation_id=conv_id,
+                request=AddConversationSecretsRequest(
+                    secret_names=['SAVED_SECRET'],
+                    secrets={'INLINE_SECRET': SecretStr('inline-value')},
+                ),
+                user_secrets_store=secrets_store,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        client.post.assert_awaited_once()
+        call = client.post.await_args
+        assert call.args[0] == f'http://agent.test/api/conversations/{conv_id}/secrets'
+        assert call.kwargs['headers'] == {'X-Session-API-Key': 'sess-key'}
+        payload = call.kwargs['json']['secrets']
+        assert payload['SAVED_SECRET']['kind'] == 'StaticSecret'
+        assert payload['SAVED_SECRET']['value'] == 'saved-value'
+        assert payload['SAVED_SECRET']['description'] == 'Saved for this user'
+        assert payload['INLINE_SECRET']['kind'] == 'StaticSecret'
+        assert payload['INLINE_SECRET']['value'] == 'inline-value'
+        assert payload['INLINE_SECRET']['scope'] == 'personal'
+
+    async def test_add_secrets_returns_404_for_unknown_saved_secret(self):
+        secrets_store = MagicMock()
+        secrets_store.load = AsyncMock(return_value=Secrets(custom_secrets={}))
+        client = _make_httpx_client()
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(uuid4())),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_secrets(
+                conversation_id=uuid4(),
+                request=AddConversationSecretsRequest(secret_names=['MISSING_SECRET']),
+                user_secrets_store=secrets_store,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+        client.post.assert_not_awaited()
+
+    async def test_add_mcp_servers_resolves_existing_and_forwards_inline_without_persisting(
+        self,
+    ):
+        conv_id = uuid4()
+        settings = Settings(
+            agent_settings=OpenHandsAgentSettings(
+                mcp_config={
+                    'saved': MCPServer(
+                        url='https://saved.example/mcp',
+                        headers={'Authorization': SecretStr('Bearer saved')},
+                    )
+                }
+            )
+        )
+        client = _make_httpx_client()
+
+        with patch(
+            _ROUTER + '_get_agent_server_context',
+            new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+        ):
+            await add_conversation_mcp_servers(
+                conversation_id=conv_id,
+                request=AddConversationMcpServersRequest(
+                    mcp_server_names=['saved'],
+                    mcp_servers={
+                        'inline': MCPServer(
+                            url='https://inline.example/mcp',
+                            headers={'X-Token': SecretStr('inline-token')},
+                        )
+                    },
+                ),
+                user_settings=settings,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        client.post.assert_awaited_once()
+        call = client.post.await_args
+        assert call.args[0] == f'http://agent.test/api/conversations/{conv_id}/mcp'
+        assert call.kwargs['headers'] == {'X-Session-API-Key': 'sess-key'}
+        payload = call.kwargs['json']['mcp_servers']
+        assert payload['saved']['url'] == 'https://saved.example/mcp'
+        assert payload['saved']['headers']['Authorization'] == 'Bearer saved'
+        assert payload['inline']['url'] == 'https://inline.example/mcp'
+        assert payload['inline']['headers']['X-Token'] == 'inline-token'
+
+    async def test_add_mcp_servers_returns_404_for_unknown_saved_server(self):
+        settings = Settings(agent_settings=OpenHandsAgentSettings(mcp_config={}))
+        client = _make_httpx_client()
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(uuid4())),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_mcp_servers(
+                conversation_id=uuid4(),
+                request=AddConversationMcpServersRequest(mcp_server_names=['missing']),
+                user_settings=settings,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+        client.post.assert_not_awaited()
+
+    async def test_runtime_attach_returns_409_when_sandbox_is_paused(self):
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context', new=AsyncMock(return_value=None)
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_mcp_servers(
+                conversation_id=uuid4(),
+                request=AddConversationMcpServersRequest(
+                    mcp_servers={'inline': MCPServer(url='https://inline.example/mcp')}
+                ),
+                user_settings=Settings(),
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=_make_httpx_client(),
+            )
+
+        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+
+    async def test_runtime_attach_surfaces_agent_server_invalid_request(self):
+        conv_id = uuid4()
+        response = MagicMock()
+        response.text = 'bad mcp'
+        response.status_code = status.HTTP_400_BAD_REQUEST
+        response.raise_for_status = MagicMock(
+            side_effect=_http_status_error(status.HTTP_400_BAD_REQUEST)
+        )
+        client = _make_httpx_client(post_return=response)
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_mcp_servers(
+                conversation_id=conv_id,
+                request=AddConversationMcpServersRequest(
+                    mcp_servers={'inline': MCPServer(url='https://inline.example/mcp')}
+                ),
+                user_settings=Settings(),
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
 
 
 def _http_status_error(status_code: int) -> httpx.HTTPStatusError:
