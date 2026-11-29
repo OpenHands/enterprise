@@ -54,7 +54,7 @@ dependencies = [
   "jupyter-kernel-gateway==3.0.1",
   "k8s-agent-sandbox[async]==1.0.12",
   "kubernetes>=37.0.3",
-  "libtmux>=0.62.0",
+  "libtmux>=0.64.0",
   "limits==5.8.0",
   "litellm==1.108.3",                               # Exact pin; openhands-sdk 1.63.1 requires litellm>=1.108.3,<1.109. Bump explicitly when upgrading to ensure only the tested version is used.
   "lmnr>=0.7.20",
