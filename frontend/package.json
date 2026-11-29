@@ -28,7 +28,7 @@
     "i18next-browser-languagedetector": "8.3.1",
     "i18next-http-backend": "3.0.6",
     "isbot": "5.2.3",
-    "lucide-react": "0.563.0",
+    "lucide-react": "1.77.0",
     "monaco-editor": "0.57.0",
     "posthog-js": "1.453.2",
     "react": "19.3.1",
