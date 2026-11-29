@@ -489,10 +489,16 @@ def _ensure_personal_default_agent_profile(
         return member.active_agent_profile_id
 
     org_active = org_profiles.profiles.get(org_profiles.active or '')
+    if member.active_agent_profile_id is None:
+        if org_active is not None:
+            return org_profiles.active
+        if not _name_exists(personal, SEED_PROFILE_NAME):
+            _seed_personal_default_profile(org, member, personal)
+        return None
+
     if org_active is not None:
-        if member.active_agent_profile_id is not None:
-            member.active_agent_profile_id = org_profiles.active
-            _sync_member_agent_kind(org, member, org_active)
+        member.active_agent_profile_id = org_profiles.active
+        _sync_member_agent_kind(org, member, org_active)
         return org_profiles.active
 
     target: AgentProfile | None = None
@@ -705,8 +711,8 @@ async def list_agent_profiles(
     Returns the member's personal profiles followed by the org's shared ones,
     each summary tagged with its ``scope``. When no org-wide active profile is
     available, the member's personal collection gets a seeded ``default``
-    profile, activated when their pointer is missing or stale, matching the
-    local agent-server migration behavior.
+    profile, but a missing pointer stays missing so conversation launches keep
+    using composed org and member settings until the member activates a profile.
     """
     async with _member_agent_profiles_transaction(effective_org_id, user_id) as (
         _session,

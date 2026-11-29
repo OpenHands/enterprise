@@ -570,7 +570,7 @@ class TestListAgentProfiles:
     async def test_empty_personal_store_seeds_default_profile(
         self, async_session_maker, patch_agent_routes
     ):
-        """The first personal list seeds and activates a default profile."""
+        """The first personal list seeds a default profile without activating it."""
         org_id = patch_agent_routes
         uid = str(USER_ID)
 
@@ -581,10 +581,50 @@ class TestListAgentProfiles:
         seeded = listing.profiles[0]
         assert seeded.scope == 'personal'
         assert seeded.llm_profile_ref == 'Default'
-        assert listing.active_agent_profile_id == seeded.id
+        assert listing.active_agent_profile_id is None
         member = await _read_member(async_session_maker, org_id, USER_ID)
-        assert member.active_agent_profile_id == seeded.id
+        assert member.active_agent_profile_id is None
         assert member.agent_profiles is not None
+
+    @pytest.mark.asyncio
+    async def test_listing_seed_preserves_composed_member_launch_settings(
+        self, async_session_maker, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        async with async_session_maker() as session:
+            org = await session.get(Org, org_id)
+            org.llm_profiles = {
+                'profiles': {
+                    'Default': {'model': 'gpt-4o', 'api_key': 'default-key'},
+                    'team': {'model': 'openai/gpt-5', 'api_key': 'team-key'},
+                },
+                'active': 'team',
+            }
+            user = await session.get(User, USER_ID)
+            user.enable_sound_notifications = True
+            member = await session.get(OrgMember, (org_id, USER_ID))
+            member.agent_settings_diff = {'llm': {'model': 'anthropic/claude-member'}}
+            await session.commit()
+
+        listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
+
+        assert listing.active_agent_profile_id is None
+        seeded = _profile_named(listing, SEED_PROFILE_NAME)
+        assert seeded.llm_profile_ref == 'team'
+
+        from storage.saas_settings_store import SaasSettingsStore
+
+        with _launch_store_patches(async_session_maker):
+            settings = await SaasSettingsStore(uid, effective_org_id=org_id).load(
+                resolve_agent_profile=True
+            )
+
+        assert settings is not None
+        assert settings.active_agent_profile_id is None
+        assert settings.agent_settings.llm.model == 'anthropic/claude-member'
+        member = await _read_member(async_session_maker, org_id, USER_ID)
+        assert member.active_agent_profile_id is None
 
     @pytest.mark.asyncio
     async def test_deleting_personal_default_reseeds_it(
@@ -606,9 +646,9 @@ class TestListAgentProfiles:
         seeded = _profile_named(second, SEED_PROFILE_NAME)
         assert seeded.scope == 'personal'
         assert seeded.id != old_id
-        assert second.active_agent_profile_id == seeded.id
+        assert second.active_agent_profile_id is None
         member = await _read_member(async_session_maker, org_id, USER_ID)
-        assert member.active_agent_profile_id == seeded.id
+        assert member.active_agent_profile_id is None
 
     @pytest.mark.asyncio
     async def test_lists_saved_profiles_and_member_pointer(
@@ -628,7 +668,7 @@ class TestListAgentProfiles:
         assert [p.name for p in listing.profiles] == [SEED_PROFILE_NAME, 'reviewer']
         seeded = _profile_named(listing, SEED_PROFILE_NAME)
         assert seeded.scope == 'personal'
-        assert listing.active_agent_profile_id == seeded.id
+        assert listing.active_agent_profile_id is None
 
     @pytest.mark.asyncio
     async def test_falls_back_to_org_wide_active_pointer(
@@ -1781,11 +1821,7 @@ async def test_member_can_manage_personal_profiles_without_editing_org(
             == 200
         )
         member = await _read_member(async_session_maker, ORG_ID, USER_ID)
-        assert member.active_agent_profile_id is not None
-        default = AgentProfiles.model_validate(member.agent_profiles).load(
-            SEED_PROFILE_NAME
-        )
-        assert member.active_agent_profile_id == str(default.id)
+        assert member.active_agent_profile_id is None
 
 
 @pytest.mark.asyncio
@@ -1857,7 +1893,7 @@ async def test_deactivate_clears_the_member_default_and_is_idempotent(
         member = await _read_member(async_session_maker, ORG_ID, USER_ID)
         assert member.active_agent_profile_id is None
         assert (
-            client.get('/api/agent-profiles').json()['active_agent_profile_id'] == pid
+            client.get('/api/agent-profiles').json()['active_agent_profile_id'] is None
         )
         # A repeated click after success is a no-op, not an error.
         assert client.post(f'/api/agent-profiles/{pid}/deactivate').status_code == 200
