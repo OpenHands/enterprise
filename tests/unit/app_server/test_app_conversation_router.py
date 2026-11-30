@@ -1049,6 +1049,7 @@ def _make_response(json_body=None, status_code=200) -> MagicMock:
 
 
 _AGENT_SERVER_CAPABILITIES = [
+    'conversation_configuration_additions_v1',
     'conversation_mcp_install_v1',
     'conversation_model_router_routes_v1',
 ]
@@ -1698,6 +1699,35 @@ class TestConversationScopedConfigurationEndpoints:
         assert payload['INLINE_SECRET']['scope'] == 'personal'
         assert payload['STATIC_SECRET']['kind'] == 'StaticSecret'
         assert payload['STATIC_SECRET']['value'] == 'static-value'
+
+    async def test_add_secrets_returns_409_when_runtime_lacks_capability(self):
+        conv_id = uuid4()
+        client = _make_httpx_client(
+            get_return=_make_response({'version': '1.62.0', 'capabilities': []})
+        )
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_secrets(
+                conversation_id=conv_id,
+                request=AddConversationSecretsRequest(
+                    secrets={'INLINE_SECRET': SecretStr('inline-value')}
+                ),
+                user_secrets=Secrets(custom_secrets={}),
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+        assert 'agent-server 1.62.0' in exc_info.value.detail
+        client.post.assert_not_awaited()
 
     def test_add_secrets_request_accepts_static_secret_objects(self):
         request = AddConversationSecretsRequest.model_validate(

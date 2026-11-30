@@ -155,6 +155,7 @@ db_session_dependency = depends_db_session()
 httpx_client_dependency = depends_httpx_client()
 sandbox_service_dependency = depends_sandbox_service()
 sandbox_spec_service_dependency = depends_sandbox_spec_service()
+CONFIGURATION_ADDITIONS_CAPABILITY = 'conversation_configuration_additions_v1'
 CONVERSATION_MCP_INSTALL_CAPABILITY = 'conversation_mcp_install_v1'
 MODEL_ROUTER_ROUTES_CAPABILITY = 'conversation_model_router_routes_v1'
 
@@ -1095,6 +1096,12 @@ async def add_conversation_secrets(
             name: _serialize_custom_conversation_secret(value)
             for name, value in request.secrets.items()
         }
+    )
+    await _ensure_agent_server_capability(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        required_capability=CONFIGURATION_ADDITIONS_CAPABILITY,
+        action='adding secrets to a running conversation',
     )
     await _post_agent_server_conversation_config(
         httpx_client,
