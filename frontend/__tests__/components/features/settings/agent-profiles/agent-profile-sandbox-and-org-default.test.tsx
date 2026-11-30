@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentProfileSummary } from "#/api/agent-profiles-service/agent-profiles-service.api";
 import { AgentProfileForm } from "#/components/features/settings/agent-profiles/agent-profile-form";
@@ -92,6 +93,70 @@ describe("Agent Profile sandbox image", () => {
     expect(
       screen.getByTestId("agent-profile-sandbox-image-hint"),
     ).toHaveTextContent("SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_HINT");
+  });
+
+  describe("sandbox spec dropdown", () => {
+    const credentialForm: AcpCredentialForm = {
+      fields: [],
+      values: {},
+      setValue: () => {},
+      secretExists: () => false,
+      hasValueFor: () => false,
+      conflicts: [],
+      isDirty: false,
+      save: async () => true,
+      reset: () => {},
+      isSaving: false,
+    };
+
+    function renderForm(sandboxSpecId: string | null, onChange = vi.fn()) {
+      render(
+        <AgentProfileForm
+          state={{ ...newAgentProfileFormState(deps), sandboxSpecId }}
+          onChange={onChange}
+          isDisabled={false}
+          isAcpEnabled={false}
+          acpProviders={[]}
+          llmProfiles={[]}
+          schema={null}
+          tools={[]}
+          mcpServers={[]}
+          secrets={[]}
+          skills={[]}
+          credentialForm={credentialForm}
+          sandboxSpecIds={[IMAGE]}
+        />,
+      );
+      return onChange;
+    }
+
+    async function openDropdown() {
+      const user = userEvent.setup();
+      await user.click(screen.getByTestId("agent-profile-sandbox-image"));
+      return { user, options: await screen.findAllByRole("option") };
+    }
+
+    it("offers a deployment-default option that resets the spec", async () => {
+      const onChange = renderForm(IMAGE);
+
+      const { user, options } = await openDropdown();
+      expect(options[0]).toHaveTextContent(
+        "SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER",
+      );
+      await user.click(options[0]);
+
+      expect(onChange).toHaveBeenCalledWith({ sandboxSpecId: null });
+    });
+
+    it("keeps a spec the deployment no longer offers listed and flagged", async () => {
+      renderForm("registry.example/gone:1");
+
+      const { options } = await openDropdown();
+
+      expect(options.map((o) => o.textContent)).toContain(
+        "SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_UNAVAILABLE:registry.example/gone:1",
+      );
+    });
   });
 });
 

@@ -38,6 +38,9 @@ import {
 } from "./profile-behavior-form";
 import { ProfileScopeList, type ProfileScopeItem } from "./profile-scope-list";
 
+// Sentinel dropdown key for "no spec": real spec ids are image references.
+const DEFAULT_SANDBOX_SPEC_KEY = "__deployment_default__";
+
 interface AgentProfileFormProps {
   state: AgentProfileFormState;
   onChange: (patch: Partial<AgentProfileFormState>) => void;
@@ -179,9 +182,16 @@ export function AgentProfileForm({
       : I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE_HINT;
   }
 
-  // A stored spec the deployment stopped advertising stays listed, flagged,
-  // so it can be seen and cleared; launches skip it.
-  const sandboxSpecItems = sandboxSpecIds.map((id) => ({ key: id, label: id }));
+  // An explicit "deployment default" entry lets the spec be reset. A stored
+  // spec the deployment stopped advertising stays listed, flagged, so it can
+  // be seen and replaced; launches skip it and saving it is rejected.
+  const sandboxSpecItems = [
+    {
+      key: DEFAULT_SANDBOX_SPEC_KEY,
+      label: t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER),
+    },
+    ...sandboxSpecIds.map((id) => ({ key: id, label: id })),
+  ];
   if (
     state.sandboxSpecId &&
     !sandboxSpecsLoading &&
@@ -273,12 +283,14 @@ export function AgentProfileForm({
             I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER,
           )}
           items={sandboxSpecItems}
-          selectedKey={state.sandboxSpecId}
-          isClearable
+          selectedKey={state.sandboxSpecId ?? DEFAULT_SANDBOX_SPEC_KEY}
           isLoading={sandboxSpecsLoading}
           isDisabled={isDisabled}
           onSelectionChange={(key) =>
-            onChange({ sandboxSpecId: key ? String(key) : null })
+            onChange({
+              sandboxSpecId:
+                key && key !== DEFAULT_SANDBOX_SPEC_KEY ? String(key) : null,
+            })
           }
           wrapperClassName="w-full min-w-0 xl:max-w-[calc(50%-0.5rem)]"
         />
