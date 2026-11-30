@@ -23,6 +23,9 @@ from openhands.app_server.app_conversation.app_conversation_models import (
 )
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
+from openhands.app_server.sandbox.experimental_features_env import (
+    with_experimental_features_env,
+)
 from openhands.app_server.sandbox.final_metrics import persist_sandbox_final_metrics
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
@@ -673,6 +676,9 @@ class RemoteSandboxService(SandboxService):
             environment = await self._init_environment(sandbox_spec, sandbox_id)
             environment = await customer_gateway_hooks.sandbox_environment(
                 credential_org_id, environment
+            )
+            extra_env = await with_experimental_features_env(
+                self.user_context, extra_env
             )
             if extra_env:
                 environment.update(extra_env)

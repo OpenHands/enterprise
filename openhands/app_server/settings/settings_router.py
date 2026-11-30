@@ -12,6 +12,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr
 
+from openhands.agent_server.experimental_features import (
+    ExperimentalFeature,
+    ExperimentalFeatureUpdate,
+    experimental_feature_flags,
+    find_experimental_feature,
+)
 from openhands.analytics import get_analytics_service
 from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.integrations.provider import (
@@ -864,4 +870,53 @@ async def rename_profile(
     return ProfileMutationResponse(
         name=request.new_name,
         message=f"Profile '{name}' renamed to '{request.new_name}'",
+    )
+
+
+@router.get('/experimental', response_model=list[ExperimentalFeature])
+async def list_experimental_features(
+    settings: Settings | None = Depends(get_user_settings),
+) -> list[ExperimentalFeature]:
+    """List the Experimental switches and whether each is on for this user."""
+    return experimental_feature_flags(
+        settings.experimental_features if settings else {}
+    )
+
+
+@router.patch(
+    '/experimental/{key}',
+    response_model=ExperimentalFeature,
+    responses={404: {'description': 'Unknown experimental feature'}},
+    dependencies=[Depends(reject_service_account)],
+)
+async def update_experimental_feature(
+    key: str,
+    update: ExperimentalFeatureUpdate,
+    user_id: str | None = Depends(get_user_id),
+    settings_store: SettingsStore = Depends(get_user_settings_store),
+) -> ExperimentalFeature:
+    """Turn one Experimental switch on or off for this user.
+
+    A sandbox reads the switches when it starts, so the change applies to
+    conversations that start a new sandbox afterwards.
+    """
+    feature = find_experimental_feature(key)
+    if feature is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Unknown experimental feature: {key}',
+        )
+    async with _user_profile_locks[_profile_lock_key(user_id)]:
+        settings = await settings_store.load() or Settings()
+        settings.experimental_features = {
+            **settings.experimental_features,
+            key: update.enabled,
+        }
+        await settings_store.store(settings)
+
+    return ExperimentalFeature(
+        key=feature.key,
+        label=feature.label,
+        description=feature.description,
+        enabled=update.enabled,
     )

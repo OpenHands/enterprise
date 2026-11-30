@@ -68,3 +68,28 @@ describe("isSettingsPageHidden - service accounts", () => {
     ).toBe(false);
   });
 });
+
+describe("isSettingsPageHidden - experimental", () => {
+  const path = "/settings/experimental";
+
+  it("hides the page when the feature flags are missing", () => {
+    expect(isSettingsPageHidden(path, undefined)).toBe(true);
+  });
+
+  it("hides the page when enable_experimental_settings_page is missing or false", () => {
+    expect(isSettingsPageHidden(path, {} as WebClientFeatureFlags)).toBe(true);
+    expect(
+      isSettingsPageHidden(path, {
+        enable_experimental_settings_page: false,
+      } as WebClientFeatureFlags),
+    ).toBe(true);
+  });
+
+  it("shows the page when enable_experimental_settings_page is true", () => {
+    expect(
+      isSettingsPageHidden(path, {
+        enable_experimental_settings_page: true,
+      } as WebClientFeatureFlags),
+    ).toBe(false);
+  });
+});

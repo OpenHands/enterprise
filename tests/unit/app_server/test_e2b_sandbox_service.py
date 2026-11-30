@@ -9,6 +9,7 @@ records the requests the service makes to it. Focus areas:
 - exposed URL construction, the VSCode URL included
 """
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -58,6 +59,7 @@ from openhands.app_server.sandbox.sandbox_store import (
 )
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.user.user_models import UserInfo
 
 DOMAIN = 'e2b.example.com'
 TEMPLATE = 'openhands-agent-server'
@@ -209,6 +211,7 @@ async def _row_exists(db_session, sandbox_id: str) -> bool:
 def _user_context(user_id: str | None) -> AsyncMock:
     context = AsyncMock(spec=UserContext)
     context.get_user_id.return_value = user_id
+    context.get_user_info.return_value = UserInfo()
     context.get_default_sandbox_spec_id.return_value = None
     return context
 
@@ -375,6 +378,24 @@ class TestStartSandbox:
 
 
 class TestInitHandshake:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'switches', [{}, {'ask_user': True, 'message_edits': False}]
+    )
+    async def test_env_carries_the_users_experimental_switches(
+        self, sdk, db_session, switches
+    ):
+        agent_server = FakeAgentServer()
+        context = _user_context(OWNER_ID)
+        context.get_user_info.return_value = UserInfo(experimental_features=switches)
+
+        await _service(
+            db_session, httpx_client=agent_server, user_context=context
+        ).start_sandbox()
+
+        env = agent_server.init_post_bodies[0]['env']
+        assert json.loads(env['OH_RUNTIME_EXPERIMENTAL_FEATURES']) == switches
+
     @pytest.mark.asyncio
     async def test_init_body_is_accepted_by_the_agent_server(self, sdk, db_session):
         agent_server = FakeAgentServer()

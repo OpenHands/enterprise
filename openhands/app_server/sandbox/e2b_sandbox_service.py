@@ -24,6 +24,9 @@ from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.e2b_sandbox_spec_service import (
     E2BSandboxSpecInfo,
 )
+from openhands.app_server.sandbox.experimental_features_env import (
+    with_experimental_features_env,
+)
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
     ManagedSandboxServiceInjector,
@@ -430,6 +433,7 @@ class E2BSandboxService(ManagedSandboxService):
         # would reach every user's sandboxes as ADMIN.
         user_id = await require_user_id(self.user_context)
         credential_org_id = await get_credential_org_id(self.user_context)
+        extra_env = await with_experimental_features_env(self.user_context, extra_env)
 
         # Enforce sandbox limits by cleaning up old sandboxes
         await self.pause_old_sandboxes(self.max_num_sandboxes - 1)

@@ -55,6 +55,7 @@ from openhands.app_server.sandbox.sandbox_store import (
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.user.user_models import UserInfo
 
 
 @pytest.fixture
@@ -78,6 +79,7 @@ def mock_user_context():
     """Mock UserContext for testing."""
     mock_context = AsyncMock(spec=UserContext)
     mock_context.get_user_id.return_value = 'test-user-123'
+    mock_context.get_user_info.return_value = UserInfo()
     return mock_context
 
 
@@ -805,6 +807,32 @@ class TestSandboxLifecycle:
         add_call_args = remote_sandbox_service.db_session.add.call_args[0][0]
         assert add_call_args.id == 'custom_sandbox_id'
         assert add_call_args.backend == REMOTE_BACKEND
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'switches', [{}, {'ask_user': True, 'message_edits': False}]
+    )
+    async def test_start_sandbox_passes_the_users_experimental_switches(
+        self, remote_sandbox_service, mock_user_context, switches
+    ):
+        """The runtime starts with the owner's switches in its environment."""
+        mock_user_context.get_user_info.return_value = UserInfo(
+            experimental_features=switches
+        )
+        mock_response = MagicMock()
+        mock_response.json.return_value = create_runtime_data()
+        remote_sandbox_service.httpx_client.request.return_value = mock_response
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        remote_sandbox_service.db_session.add = MagicMock()
+        remote_sandbox_service.db_session.commit = AsyncMock()
+
+        await remote_sandbox_service.start_sandbox()
+
+        start_request = remote_sandbox_service.httpx_client.request.call_args.kwargs[
+            'json'
+        ]
+        environment = start_request['environment']
+        assert json.loads(environment['OH_RUNTIME_EXPERIMENTAL_FEATURES']) == switches
 
     @pytest.mark.asyncio
     async def test_start_sandbox_http_error(self, remote_sandbox_service):

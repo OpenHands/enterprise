@@ -536,9 +536,13 @@ async def test_resolver_creation_and_credential_lookup(
     )
 
     _, org_a, org_b, user = org_lookup
-    monkeypatch.setattr(
-        'storage.org_git_claim_store.a_session_maker', async_session_maker
-    )
+    for module in (
+        'storage.org_git_claim_store',
+        'storage.saas_settings_store',
+        'storage.user_store',
+        'storage.org_store',
+    ):
+        monkeypatch.setattr(f'{module}.a_session_maker', async_session_maker)
     resolved_org = None
     if source in ('claimed-member', 'claimed-nonmember'):
         from storage.org_git_claim_store import OrgGitClaimStore

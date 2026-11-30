@@ -28,6 +28,9 @@ from kubernetes_asyncio.config import ConfigException
 from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
+from openhands.app_server.sandbox.experimental_features_env import (
+    with_experimental_features_env,
+)
 from openhands.app_server.sandbox.k8s_agent_sandbox_spec_service import (
     K8sAgentSandboxSpecInfo,
 )
@@ -519,6 +522,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
         # would reach every user's sandboxes as ADMIN.
         user_id = await require_user_id(self.user_context)
         credential_org_id = await get_credential_org_id(self.user_context)
+        extra_env = await with_experimental_features_env(self.user_context, extra_env)
         if not self.router_url:
             raise SandboxError(MISSING_ROUTER_URL)
 

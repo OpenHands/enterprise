@@ -62,6 +62,12 @@ class User(Base):
     llm_profiles: Mapped[dict[str, Any] | None] = mapped_column(
         EncryptedJSON, nullable=True
     )
+    # The user's Experimental switches by key (agent-server
+    # ``EXPERIMENTAL_FEATURES``); a missing key is off. Handed to each sandbox in
+    # ``OH_RUNTIME_EXPERIMENTAL_FEATURES``.
+    experimental_features: Mapped[dict[str, bool]] = mapped_column(
+        JSON, nullable=False, default=dict, server_default=sa.text("'{}'")
+    )
     # NULL inherits the deployment-wide daily sandbox limit.
     # Physical column keeps its legacy name: pods on images from before
     # this change still map daily_conversation_limit and must keep

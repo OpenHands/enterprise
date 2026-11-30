@@ -53,6 +53,7 @@ export default [
       route("user", "routes/user-settings.tsx"),
       route("integrations", "routes/git-settings.tsx"),
       route("app", "routes/app-settings.tsx"),
+      route("experimental", "routes/experimental-settings.tsx"),
       route("billing", "routes/billing.tsx"),
       route("credits", "routes/credits.tsx"),
       route("secrets", "routes/secrets-settings.tsx"),

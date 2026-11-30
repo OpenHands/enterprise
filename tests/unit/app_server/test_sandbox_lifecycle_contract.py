@@ -28,6 +28,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     LifecycleState,
     StoredSandbox,
 )
+from openhands.app_server.user.user_models import UserInfo
 from tests.unit.app_server import test_e2b_sandbox_service as e2b_tests
 from tests.unit.app_server import test_k8s_agent_sandbox_service as k8s_tests
 
@@ -40,6 +41,7 @@ def _user_context() -> AsyncMock:
     context.resolver_org_id = None
     context.get_effective_org_id.return_value = None
     context.get_user_id.return_value = OWNER_ID
+    context.get_user_info.return_value = UserInfo()
     context.get_default_sandbox_spec_id.return_value = None
     return context
 
