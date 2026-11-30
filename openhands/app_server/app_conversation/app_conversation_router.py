@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -84,7 +85,6 @@ from openhands.app_server.sandbox.sandbox_models import (
 from openhands.app_server.sandbox.sandbox_service import SandboxService
 from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
-from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_store import SecretsStore
 from openhands.app_server.services.db_session_injector import set_db_session_keep_open
@@ -1808,8 +1808,9 @@ class _WorkspaceListing:
     started: bool = False
 
 
+_WORKSPACE_LIST_FINGERPRINT_KEY = os.urandom(32)
 _workspace_listings: dict[
-    tuple[UUID, str, str, str, str | None], _WorkspaceListing
+    tuple[UUID, str, str, str, bytes | None], _WorkspaceListing
 ] = {}
 
 
@@ -1871,7 +1872,11 @@ def _shared_workspace_listing(
         cwd,
         ctx.sandbox.id,
         ctx.agent_server_url,
-        hash_session_api_key(ctx.session_api_key) if ctx.session_api_key else None,
+        hmac.digest(
+            _WORKSPACE_LIST_FINGERPRINT_KEY, ctx.session_api_key.encode(), 'sha256'
+        )
+        if ctx.session_api_key
+        else None,
     )
     latest = _workspace_listings.get(key)
     if latest is not None and not latest.started:
