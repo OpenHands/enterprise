@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.agent_server.utils import utc_now
 
@@ -17,6 +17,9 @@ class SandboxSpecInfo(BaseModel):
     """A template for creating a Sandbox (e.g: A Docker Image vs Container)."""
 
     id: str
+    name: str | None = Field(
+        default=None, description='Human readable name of the sandbox spec'
+    )
     command: list[str] | None
     created_at: datetime = Field(default_factory=utc_now)
     initial_env: dict[str, str] = Field(
@@ -35,6 +38,8 @@ class RemoteSandboxSpecInfo(SandboxSpecInfo):
     default that may not be correct for every image.
     """
 
+    image: str | None = None
+    warm_runtime_config_name: str | None = None
     run_as_user: int = DEFAULT_RUN_AS_USER
     run_as_group: int = DEFAULT_RUN_AS_GROUP
     fs_group: int = DEFAULT_FS_GROUP
@@ -43,3 +48,17 @@ class RemoteSandboxSpecInfo(SandboxSpecInfo):
 class SandboxSpecInfoPage(BaseModel):
     items: list[SandboxSpecInfo]
     next_page_id: str | None = None
+
+
+class AgentProfileSandboxSpec(BaseModel):
+    """The sandbox spec of the Agent Profile a conversation launch resolved.
+
+    Passing one tells ``start_sandbox`` the profile is already chosen:
+    ``spec_id=None`` means that profile names no sandbox spec, so the start
+    must not look up another profile's. Passing none lets the start look up
+    the user's effective profile itself.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    spec_id: str | None

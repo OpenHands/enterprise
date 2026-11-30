@@ -313,3 +313,19 @@ export const useSetOrgMcpServersEnabled = () =>
     description: "Enable Organization MCP Servers",
     configFlags: ["enable_org_mcp_servers"],
   });
+
+/** Writes the ``ENABLE_FACTORIES`` database flag. */
+export const useSetFactoriesEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_FACTORIES",
+    description: "Enable Factories",
+    configFlags: ["enable_factories"],
+  });
+
+/** Writes the ``ENABLE_CANVAS_APPS`` database flag. */
+export const useSetCanvasAppsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_CANVAS_APPS",
+    description: "Enable Agent Canvas Apps",
+    configFlags: ["enable_canvas_apps"],
+  });

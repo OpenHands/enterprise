@@ -78,14 +78,17 @@ export const organizationService = {
 
   updateOrganization: async ({
     orgId,
-    name,
+    ...update
   }: {
     orgId: string;
-    name: string;
+    name?: string;
+    enable_shared_conversation_discovery?: boolean;
+    /** An empty string clears the default. */
+    default_sandbox_spec_name?: string;
   }) => {
     const { data } = await openHands.patch<Organization>(
       `/api/organizations/${orgId}`,
-      { name },
+      update,
     );
     return data;
   },
@@ -809,6 +812,7 @@ interface OrgBudgetSettings {
   reset_day: number;
   slack_channel: string | null;
   slack_team_id: string | null;
+  limit_reached_instructions?: string | null;
   default_user_monthly_limit: number | null;
   cycle_start_at: string;
   cycle_end_at: string;
@@ -832,6 +836,7 @@ interface OrgBudgetSettingsUpdate {
   default_user_monthly_limit?: number | null;
   slack_channel?: string | null;
   slack_team_id?: string | null;
+  limit_reached_instructions?: string | null;
   thresholds?:
     | {
         percentage: number;

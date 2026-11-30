@@ -66,6 +66,7 @@ export interface WebClientFeatureFlags {
   enable_acp?: boolean;
   deployment_mode?: DeploymentMode;
   enable_automations?: boolean;
+  enable_sandbox_selector?: boolean;
   enable_agent_canvas_banner?: boolean;
   /** When true, LLM API key export (BYOR) is enabled for every org regardless
    *  of billing/credits. Mirrors the ENABLE_BYOR_EXPORT env var so the API keys
@@ -105,6 +106,14 @@ export interface WebClientFeatureFlags {
    *  and both Agent Profile editors list them. Mirrors the
    *  ENABLE_ORG_MCP_SERVERS env var; off by default (OHE-3091). */
   enable_org_mcp_servers?: boolean;
+  /** When true, Agent Canvas shows the Factories sidebar entry and pages.
+   *  Resolved from the ENABLE_FACTORIES database flag only (no env var);
+   *  off by default. */
+  enable_factories?: boolean;
+  /** When true, Agent Canvas shows the Apps page and the server serves the
+   *  organization's approved apps. Resolved from the ENABLE_CANVAS_APPS
+   *  database flag only (no env var); off by default (OHE-3773). */
+  enable_canvas_apps?: boolean;
   /** When true, the org "Model Router" settings page is shown and the
    *  server applies the org's active Model Router to conversation launches.
    *  Mirrors the ENABLE_MODEL_ROUTER env var; off by default (OHE-3508). */

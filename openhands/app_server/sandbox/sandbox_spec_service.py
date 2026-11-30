@@ -4,15 +4,22 @@ import logging
 import os
 from abc import ABC, abstractmethod
 from functools import cache
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from openhands.agent_server import env_parser
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
     SandboxSpecInfo,
     SandboxSpecInfoPage,
 )
 from openhands.app_server.services.injector import Injector
 from openhands.sdk.utils.models import DiscriminatedUnionMixin
+
+if TYPE_CHECKING:
+    from openhands.app_server.user.user_context import UserContext
+
+ProfileSpecLookup = Callable[[], Awaitable[str | None]]
 
 _DEFAULT_REPOSITORY = 'ghcr.io/openhands/agent-server'
 _logger = logging.getLogger(__name__)
@@ -34,6 +41,11 @@ def _bundled_agent_server_version() -> str:
 def _bundled_default_image() -> str:
     """Image URL of the bundled agent-server: ``<repo>:<version>-python``."""
     return f'{_DEFAULT_REPOSITORY}:{_bundled_agent_server_version()}-python'
+
+
+def sandbox_selector_enabled() -> bool:
+    """Whether users may pick a sandbox spec for a single conversation."""
+    return os.getenv('ENABLE_SANDBOX_SELECTOR', 'false').lower() in ('true', '1')
 
 
 class SandboxSpecService(ABC):
@@ -61,6 +73,14 @@ class SandboxSpecService(ABC):
         if not page.items:
             raise SandboxError('No sandbox specs available!')
         return page.items[0]
+
+    async def is_sandbox_spec_accessible(self, sandbox_spec_id: str) -> bool:
+        """Whether a new sandbox may use, or an existing one be reused on, this spec.
+
+        A spec this service does not know is treated as accessible: its absence is
+        handled where specs are resolved, not here.
+        """
+        return True
 
     async def resolve_existing_sandbox_spec(
         self, sandbox_spec_id: str, sandbox_id: str
@@ -113,35 +133,66 @@ async def resolve_sandbox_spec(
     user_default_spec_id: str | None,
     sandbox_spec_service: SandboxSpecService,
     logger: logging.Logger,
+    profile_spec_lookup: ProfileSpecLookup | None = None,
 ) -> SandboxSpecInfo:
     """Return the SandboxSpecInfo to use for a new sandbox.
 
     Resolution order:
     1. ``sandbox_spec_id`` (caller-explicit) — not found is a hard error.
     2. ``user_default_spec_id`` (user preference) — if missing, log a warning
-       and fall back to the system default.
-    3. System default (first spec returned by the service).
+       and fall through.
+    3. ``profile_spec_lookup()`` (the Agent Profile's sandbox spec), awaited
+       only when no tier above chose a spec — if missing, log a warning and
+       fall through.
+    4. System default (first spec returned by the service).
     """
-    from_user_default = sandbox_spec_id is None and user_default_spec_id is not None
-    effective_id = (
-        sandbox_spec_id if sandbox_spec_id is not None else user_default_spec_id
-    )
-
-    if effective_id is None:
-        return await sandbox_spec_service.get_default_sandbox_spec()
-
-    spec = await sandbox_spec_service.get_sandbox_spec(effective_id)
-    if spec is not None:
+    if sandbox_spec_id is not None:
+        spec = await sandbox_spec_service.get_sandbox_spec(sandbox_spec_id)
+        if spec is None:
+            raise ValueError(f'Sandbox Spec {sandbox_spec_id!r} not found')
         return spec
 
-    if from_user_default:
+    if user_default_spec_id is not None:
+        spec = await sandbox_spec_service.get_sandbox_spec(user_default_spec_id)
+        if spec is not None:
+            return spec
         logger.warning(
-            'User default sandbox spec %r not found; falling back to system default.',
-            effective_id,
+            'User default sandbox spec %r not found; falling back.',
+            user_default_spec_id,
         )
-        return await sandbox_spec_service.get_default_sandbox_spec()
 
-    raise ValueError(f'Sandbox Spec {effective_id!r} not found')
+    profile_spec_id = await profile_spec_lookup() if profile_spec_lookup else None
+    if profile_spec_id is not None:
+        spec = await sandbox_spec_service.get_sandbox_spec(profile_spec_id)
+        if spec is not None:
+            return spec
+        logger.warning(
+            'Agent profile sandbox spec %r not found; falling back.',
+            profile_spec_id,
+        )
+    return await sandbox_spec_service.get_default_sandbox_spec()
+
+
+def agent_profile_spec_lookup(
+    user_context: 'UserContext | None',
+    profile_sandbox: AgentProfileSandboxSpec | None,
+) -> ProfileSpecLookup:
+    """Where a new sandbox's Agent Profile sandbox spec comes from.
+
+    A launch that already resolved its profile passes that snapshot, even one
+    without a sandbox spec, so the spec matches the recorded provenance.
+    Without a snapshot the user's effective profile is looked up, if there is
+    a user.
+    """
+
+    async def lookup() -> str | None:
+        if profile_sandbox is not None:
+            return profile_sandbox.spec_id
+        if user_context is None:
+            return None
+        return await user_context.get_agent_profile_sandbox_spec_id()
+
+    return lookup
 
 
 @cache  # memoize so the auto-correct warning fires once per process
@@ -172,6 +223,16 @@ def is_custom_sandbox_spec(sandbox_spec_id: str) -> bool:
     SDK the app server ships with, so non-default specs are the only ones worth
     flagging on a sandbox-create failure."""
     return sandbox_spec_id != _bundled_default_image()
+
+
+def looks_like_image_reference(sandbox_spec_id: str) -> bool:
+    """Whether ``sandbox_spec_id`` is an image reference rather than a spec name.
+
+    Sandboxes created before specs were keyed by name store the image as their
+    spec ID, always ``<repo-path>:<tag>``. This only recognizes that shape and
+    errs toward false negatives: spec names contain no ``/``.
+    """
+    return '/' in sandbox_spec_id and ':' in sandbox_spec_id
 
 
 # Prefixes for environment variables that should be auto-forwarded to agent-server

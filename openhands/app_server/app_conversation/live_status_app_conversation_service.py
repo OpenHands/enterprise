@@ -144,9 +144,15 @@ from openhands.app_server.sandbox.sandbox_service import (
     GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX,
     SandboxService,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
+    SandboxSpecInfo,
+)
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
     is_custom_sandbox_spec,
+    looks_like_image_reference,
+    sandbox_selector_enabled,
 )
 from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
 from openhands.app_server.secrets.provider_token_secrets import (
@@ -615,6 +621,22 @@ def _profile_runtime_requirement(
     return None
 
 
+def _sandbox_image(stored_spec_id: str, resolved_spec: SandboxSpecInfo) -> str | None:
+    """Image of the sandbox's spec, or None when it cannot be told apart.
+
+    Spec IDs are config names, so the stored ID alone no longer names an image.
+    ``resolved_spec`` may be an unrelated fallback when the stored spec was
+    removed, in which case its image says nothing about this sandbox.
+    """
+    resolved_image = getattr(resolved_spec, 'image', None)
+    if resolved_spec.id == stored_spec_id or resolved_image == stored_spec_id:
+        return resolved_image or resolved_spec.id
+    # Sandboxes created before specs were keyed by name store the image.
+    if looks_like_image_reference(stored_spec_id):
+        return stored_spec_id
+    return None
+
+
 @dataclass
 class LiveStatusAppConversationService(AppConversationServiceBase):
     """AppConversationService which combines live status info from the sandbox with stored data."""
@@ -978,7 +1000,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             else None
         )
         try:
-            async for updated_task in self._wait_for_sandbox_start(task):
+            # The image comes from the snapshot resolved above, never a fresh
+            # lookup, so it matches the launched profile's recorded revision.
+            # A snapshot without an image still blocks the start's own lookup.
+            profile_spec_id = getattr(
+                user, 'active_agent_profile_sandbox_spec_id', None
+            )
+            profile_sandbox = AgentProfileSandboxSpec(
+                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
+            )
+            async for updated_task in self._wait_for_sandbox_start(
+                task, profile_sandbox=profile_sandbox
+            ):
                 yield updated_task
 
             # Get the sandbox
@@ -1109,6 +1142,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             task.agent_server_url = agent_server_url
             yield task
 
+            # Creation telemetry derives automation provenance from these tags.
+            if request.tags:
+                start_conversation_request.tags = {
+                    **request.tags,
+                    **start_conversation_request.tags,
+                }
             # Start conversation...
             body_json = start_conversation_request.model_dump(
                 mode='json', context={'expose_secrets': True}
@@ -1144,12 +1183,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             except httpx.HTTPStatusError as exc:
                 # A custom image that 500s on create is usually an openhands-sdk
                 # mismatch /server_info couldn't reveal; add an actionable hint.
-                if is_custom_sandbox_spec(sandbox.sandbox_spec_id):
+                image = _sandbox_image(sandbox.sandbox_spec_id, sandbox_spec)
+                if image is not None and is_custom_sandbox_spec(image):
                     expected = _expected_sdk_version()
                     raise SandboxError(
                         f'Conversation create failed (HTTP '
                         f'{exc.response.status_code}) on custom sandbox image '
-                        f'{sandbox.sandbox_spec_id}. Verify its openhands-sdk '
+                        f'{image}. Verify its openhands-sdk '
                         f'matches this release'
                         + (f' ({expected})' if expected else '')
                         + '; rebuild/re-pin the image if not.'
@@ -1647,6 +1687,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # All sandboxes have reached the max - need to create a new one
             return None
 
+        available_sandboxes = await self._filter_sandboxes_with_accessible_spec(
+            available_sandboxes
+        )
+        if not available_sandboxes:
+            return None
+
         # Prefer sandboxes whose image runtime-api still advertises, so a new
         # conversation is not routed into an old-image sandbox when a current
         # one exists. Keep the full list when none is current or the lookup
@@ -1708,40 +1754,93 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # Return empty counts on error - will default to first sandbox
             return {}
 
+    async def _filter_sandboxes_with_accessible_spec(
+        self, sandboxes: list[SandboxInfo]
+    ) -> list[SandboxInfo]:
+        """Drop sandboxes whose spec is no longer accessible to this user's org.
+
+        Unlike the stale-image preference below, access is never relaxed: a
+        revoked private spec must not come back through a fallback.
+        """
+        accessible: dict[str, bool] = {}
+        for sandbox in sandboxes:
+            spec_id = sandbox.sandbox_spec_id
+            if spec_id not in accessible:
+                accessible[
+                    spec_id
+                ] = await self.sandbox_spec_service.is_sandbox_spec_accessible(spec_id)
+        return [s for s in sandboxes if accessible[s.sandbox_spec_id]]
+
     async def _filter_sandboxes_with_known_spec(
         self, sandboxes: list[SandboxInfo]
     ) -> list[SandboxInfo]:
-        """Return the sandboxes whose spec the spec service still resolves.
+        """Return the sandboxes on a spec's current image.
 
         After an agent-server image bump runtime-api advertises only the
-        current image, so sandboxes on the previous image resolve to no spec.
-        Returns an empty list when none resolve or the lookup fails; the
+        current image. A sandbox whose spec ID is the image then resolves to no
+        spec; one whose spec ID is a config name still resolves, so its own
+        image is compared with the spec's current one.
+        Returns an empty list when none are current or the lookup fails; the
         caller then keeps its full list.
         """
         try:
             # One lookup per distinct spec id; the dynamic spec service caches
             # the runtime-api listing, so this is at most one request.
-            known: dict[str, bool] = {}
+            specs: dict[str, SandboxSpecInfo | None] = {}
             for sandbox in sandboxes:
                 spec_id = sandbox.sandbox_spec_id
-                if spec_id not in known:
-                    spec = await self.sandbox_spec_service.get_sandbox_spec(spec_id)
-                    known[spec_id] = spec is not None
-            return [s for s in sandboxes if known[s.sandbox_spec_id]]
+                if spec_id not in specs:
+                    specs[spec_id] = await self.sandbox_spec_service.get_sandbox_spec(
+                        spec_id
+                    )
+
+            def is_current(sandbox: SandboxInfo) -> bool:
+                spec = specs[sandbox.sandbox_spec_id]
+                if spec is None:
+                    return False
+                current_image = getattr(spec, 'image', None)
+                return (
+                    sandbox.sandbox_image is None
+                    or current_image is None
+                    or sandbox.sandbox_image == current_image
+                )
+
+            return [s for s in sandboxes if is_current(s)]
         except Exception as e:
             _logger.warning(
                 f'Error checking sandbox specs for grouping: {e}', exc_info=True
             )
             return []
 
+    async def _require_selectable_sandbox_spec(self, sandbox_spec_id: str) -> None:
+        if not sandbox_selector_enabled():
+            raise SandboxError(
+                'Choosing a sandbox spec is not enabled. Start without sandbox_spec_id.'
+            )
+        if await self.sandbox_spec_service.get_sandbox_spec(sandbox_spec_id) is None:
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec_id!r} is not available. '
+                'Choose one from GET /api/v1/sandbox-specs/search or start with '
+                'the default.'
+            )
+
     async def _wait_for_sandbox_start(
-        self, task: AppConversationStartTask
+        self,
+        task: AppConversationStartTask,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
         """Wait for sandbox to start and return info."""
         # Get or create the sandbox
         if not task.request.sandbox_id:
-            # First try to find a running sandbox for the current user
-            sandbox = await self._find_running_sandbox_for_user()
+            requested_spec_id = task.request.sandbox_spec_id
+            if requested_spec_id is not None:
+                await self._require_selectable_sandbox_spec(requested_spec_id)
+            # An explicit spec never reuses a grouped sandbox.
+            sandbox = (
+                await self._find_running_sandbox_for_user()
+                if requested_spec_id is None
+                else None
+            )
             if sandbox is None:
                 # No running sandbox found, start a new one
 
@@ -1753,8 +1852,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
                 sandbox = await self.sandbox_service.start_sandbox(
+                    sandbox_spec_id=requested_spec_id,
                     sandbox_id=sandbox_id_str,
                     started_by=SandboxStartedBy.APP_CONVERSATION,
+                    profile_sandbox=profile_sandbox,
                 )
             task.sandbox_id = sandbox.id
         else:
@@ -2365,6 +2466,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         ``OPENHANDS_API_KEY`` stays available. Should the effective org be
         unknown (not a cloud/SaaS context), the org profile gets no custom
         secrets rather than the member's.
+
+        The exclusion exists so one member's personal secrets never ride a
+        shared profile into another member's launch. A personal workspace org
+        (``org.id == member.id``) has exactly that one member, so there is no
+        one to shield and its personal secrets are the only secrets it has:
+        the exclusion is vacuous there and would only strip the member's own
+        secrets (OSS-15493). Keep the merged view for that case.
         """
         secrets = await self.user_context.get_secrets()
         if getattr(user, 'active_agent_profile_scope', None) != 'org':
@@ -2372,6 +2480,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         get_effective_org_id = getattr(self.user_context, 'get_effective_org_id', None)
         org_id = await get_effective_org_id() if get_effective_org_id else None
+        if org_id is not None and str(org_id) == user.id:
+            return secrets
         shared: dict[str, Any] = {}
         if org_id is None:
             _logger.warning(

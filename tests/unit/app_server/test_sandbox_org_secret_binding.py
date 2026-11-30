@@ -277,6 +277,10 @@ def conversation_service(context, sandbox, strategy):
         get_sandbox=AsyncMock(return_value=sandbox),
         resume_sandbox=AsyncMock(),
     )
+    service.sandbox_spec_service = SimpleNamespace(
+        get_sandbox_spec=AsyncMock(return_value=SimpleNamespace()),
+        is_sandbox_spec_accessible=AsyncMock(return_value=True),
+    )
     service._get_sandbox_grouping_strategy = AsyncMock(return_value=strategy)
     service._get_conversation_counts_by_sandbox = AsyncMock(return_value={})
     return service
@@ -413,6 +417,11 @@ async def resolver_sandbox_factory(async_session_maker, monkeypatch):
         def build(context, backend='docker'):
             monkeypatch.setattr(
                 context, 'get_default_sandbox_spec_id', AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                context,
+                'get_agent_profile_sandbox_spec_id',
+                AsyncMock(return_value=None),
             )
             spec = SimpleNamespace(
                 id='test-image', initial_env={}, working_dir='/workspace', command=None

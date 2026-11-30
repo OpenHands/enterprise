@@ -50,10 +50,13 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     DEFAULT_FS_GROUP,
     DEFAULT_RUN_AS_GROUP,
     DEFAULT_RUN_AS_USER,
+    AgentProfileSandboxSpec,
+    RemoteSandboxSpecInfo,
     SandboxSpecInfo,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
+    agent_profile_spec_lookup,
     resolve_sandbox_spec,
 )
 from openhands.app_server.sandbox.sandbox_store import (
@@ -233,6 +236,7 @@ class RemoteSandboxService(SandboxService):
             credential_org_id=stored.credential_org_id,
             started_by=sandbox_started_by(stored),
             sandbox_spec_id=sandbox_spec_id,
+            sandbox_image=stored.sandbox_image,
             status=status,
             session_api_key=session_api_key,
             exposed_urls=exposed_urls,
@@ -624,6 +628,7 @@ class RemoteSandboxService(SandboxService):
         sandbox_id: str | None = None,
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> SandboxInfo:
         """Start a new sandbox by creating a remote runtime."""
         # get user id (also the quota attribution identity)
@@ -641,6 +646,7 @@ class RemoteSandboxService(SandboxService):
                 user_default_spec_id,
                 self.sandbox_spec_service,
                 _logger,
+                agent_profile_spec_lookup(self.user_context, profile_sandbox),
             )
 
             if sandbox_id is None:
@@ -654,6 +660,11 @@ class RemoteSandboxService(SandboxService):
                 credential_org_id=credential_org_id,
                 started_by=started_by.value,
                 sandbox_spec_id=sandbox_spec.id,
+                sandbox_image=(
+                    sandbox_spec.image
+                    if isinstance(sandbox_spec, RemoteSandboxSpecInfo)
+                    else None
+                ),
                 created_at=utc_now(),
             )
             self.db_session.add(stored_sandbox)
@@ -730,7 +741,7 @@ class RemoteSandboxService(SandboxService):
         fs_group = getattr(sandbox_spec, 'fs_group', DEFAULT_FS_GROUP)
 
         start_request: dict[str, Any] = {
-            'image': sandbox_spec.id,  # Use sandbox_spec.id as the container image
+            'image': getattr(sandbox_spec, 'image', None) or sandbox_spec.id,
             'command': sandbox_spec.command,
             'working_dir': sandbox_spec.working_dir,
             'environment': environment,
@@ -740,6 +751,10 @@ class RemoteSandboxService(SandboxService):
             'run_as_group': run_as_group,
             'fs_group': fs_group,
         }
+
+        template_name = getattr(sandbox_spec, 'warm_runtime_config_name', None)
+        if template_name:
+            start_request['warm_runtime_config_name'] = template_name
 
         # Add runtime class if specified
         if self.runtime_class == 'sysbox':

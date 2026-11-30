@@ -52,6 +52,14 @@ class OrgNameExistsError(OrgCreationError):
         super().__init__(f'Organization with name "{name}" already exists')
 
 
+class InvalidSandboxSpecError(Exception):
+    """Raised when a sandbox spec cannot be used by the organization."""
+
+    def __init__(self, name: str):
+        self.name = name
+        super().__init__(f'Sandbox spec "{name}" is not available to this organization')
+
+
 class LiteLLMIntegrationError(OrgCreationError):
     """Raised when LiteLLM integration fails."""
 
@@ -229,6 +237,8 @@ class OrgResponse(BaseModel):
     billing_margin: float | None = None
     enable_proactive_conversation_starters: bool = True
     enable_conversation_usage_detail: bool = False
+    enable_shared_conversation_discovery: bool = True
+    default_sandbox_spec_name: str | None = None
     sandbox_base_container_image: str | None = None
     sandbox_runtime_container_image: str | None = None
     org_version: int = 0
@@ -274,6 +284,9 @@ class OrgResponse(BaseModel):
             else True,
             enable_conversation_usage_detail=org.enable_conversation_usage_detail
             is True,
+            enable_shared_conversation_discovery=org.enable_shared_conversation_discovery
+            is not False,
+            default_sandbox_spec_name=org.default_sandbox_spec_name,
             sandbox_base_container_image=org.sandbox_base_container_image,
             sandbox_runtime_container_image=org.sandbox_runtime_container_image,
             org_version=org.org_version if org.org_version is not None else 0,
@@ -322,6 +335,9 @@ class OrgUpdate(BaseModel):
     billing_margin: float | None = Field(default=None, ge=0, le=1)
     enable_proactive_conversation_starters: bool | None = None
     enable_conversation_usage_detail: StrictBool | None = None
+    enable_shared_conversation_discovery: StrictBool | None = None
+    # An empty string clears the default.
+    default_sandbox_spec_name: str | None = None
     sandbox_base_container_image: str | None = None
     sandbox_runtime_container_image: str | None = None
     sandbox_api_key: str | None = None
@@ -442,6 +458,8 @@ class OrgUpdate(BaseModel):
         """Return fields that require elevated org settings permissions."""
         return self.updated_fields() & {
             'enable_conversation_usage_detail',
+            'enable_shared_conversation_discovery',
+            'default_sandbox_spec_name',
             'agent_settings_diff',
             'conversation_settings_diff',
             'search_api_key',
@@ -451,11 +469,14 @@ class OrgUpdate(BaseModel):
 
     def model_update_dict(self) -> dict[str, Any]:
         """Return JSON-serializable scalar fields for persistence."""
-        return self.model_dump(
+        update = self.model_dump(
             mode='json',
             exclude_none=True,
             exclude={'agent_settings_diff', 'conversation_settings_diff'},
         )
+        if update.get('default_sandbox_spec_name') == '':
+            update['default_sandbox_spec_name'] = None
+        return update
 
     def apply_to_org(self, org: Org) -> None:
         """Apply non-settings fields directly to the organization model."""
@@ -896,6 +917,7 @@ SLACK_CHANNEL_NAME_PATTERN = re.compile(r'^#?([a-z0-9][a-z0-9_-]*)$')
 SLACK_CHANNEL_ID_PATTERN = re.compile(r'^#?([CG][A-Z0-9]{6,})$')
 
 MAX_BUDGET_THRESHOLDS = 10000
+LIMIT_REACHED_INSTRUCTIONS_MAX_LENGTH = 1000
 
 
 class OrgBudgetUserResponse(BaseModel):
@@ -933,6 +955,7 @@ class OrgMyBudgetResponse(BaseModel):
     spend_observed_at: datetime | None = None
     org_monthly_limit: float | None = None
     org_current_spend: float | None = None
+    limit_reached_instructions: str | None = None
 
 
 class OrgBudgetSettingsResponse(BaseModel):
@@ -957,6 +980,7 @@ class OrgBudgetSettingsResponse(BaseModel):
     reset_day: int
     slack_channel: str | None = None
     slack_team_id: str | None = None
+    limit_reached_instructions: str | None = None
     default_user_monthly_limit: float | None = None
     cycle_start_at: datetime
     cycle_end_at: datetime
@@ -980,7 +1004,18 @@ class OrgBudgetSettingsUpdate(BaseModel):
     default_user_monthly_limit: float | None = Field(default=None, gt=0)
     slack_channel: str | None = None
     slack_team_id: str | None = None
+    limit_reached_instructions: str | None = Field(
+        default=None, max_length=LIMIT_REACHED_INSTRUCTIONS_MAX_LENGTH
+    )
     thresholds: list[OrgBudgetThresholdUpdate] | None = None
+
+    @field_validator('limit_reached_instructions')
+    @classmethod
+    def _normalize_limit_reached_instructions(cls, value: str | None) -> str | None:
+        """Blank text clears the instructions."""
+        if value is None:
+            return value
+        return value.strip() or None
 
     @field_validator('reset_day')
     @classmethod
