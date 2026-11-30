@@ -1,8 +1,0 @@
-{"test_configuration": {"agent_server_version": "1.64.1", "burst_size": 240, "request_timeout_seconds": 85.0, "scan_timeout_seconds": 40.0, "sustained_requests_per_second": 40, "workspace_files": 250000}}
-{"case": "paired-burst", "elapsed_seconds": 0.29, "peak_concurrent_scans": 1, "requests": 51, "responses": {"200": 51}, "runtime_statuses": {"200": 2}, "scans": 2, "workers_used": 1}
-{"case": "large-workspace-burst", "elapsed_seconds": 2.13, "peak_concurrent_scans": 1, "requests": 241, "responses": {"200": 241}, "runtime_statuses": {"200": 2}, "scans": 2, "workers_used": 1}
-{"case": "upstream-error-recovery", "elapsed_seconds": 3.25, "peak_concurrent_scans": 1, "requests": 65, "responses": {"200": 64, "502": 1}, "runtime_statuses": {"200": 2}, "scans": 2, "workers_used": 1}
-{"case": "session-rotation", "elapsed_seconds": 3.11, "peak_concurrent_scans": 2, "requests": 97, "responses": {"200": 65, "502": 32}, "runtime_statuses": {"200": 3, "401": 1}, "scans": 4, "workers_used": 1}
-{"case": "sustained-single-worker", "elapsed_seconds": 8.06, "peak_concurrent_scans": 1, "requests": 240, "responses": {"200": 240}, "runtime_statuses": {"200": 8}, "scans": 8, "workers_used": 1}
-{"case": "four-worker-burst", "elapsed_seconds": 3.74, "peak_concurrent_scans": 4, "requests": 240, "responses": {"200": 240}, "runtime_statuses": {"200": 8}, "scans": 8, "workers_used": 4}
-{"case": "slow-refresh", "elapsed_seconds": 70.04, "peak_concurrent_scans": 1, "requests": 2, "responses": {"200": 2}, "runtime_statuses": {"200": 2}, "scans": 2, "workers_used": 1}
