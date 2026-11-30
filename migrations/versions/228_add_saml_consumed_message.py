@@ -1,7 +1,7 @@
 """Add shared native SAML replay protection.
 
-Revision ID: 220
-Revises: 219
+Revision ID: 228
+Revises: 227
 Create Date: 2026-11-20
 """
 
@@ -10,8 +10,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '220'
-down_revision: str | None = '219'
+revision: str = '228'
+down_revision: str | None = '227'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
