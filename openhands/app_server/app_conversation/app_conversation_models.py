@@ -208,6 +208,7 @@ class AppConversationInfo(BaseModel):
     selected_repository: str | None = None
     selected_branch: str | None = None
     git_provider: ProviderType | None = None
+    git_provider_id: int | None = None
     title: str | None = None
     title_generation: ConversationTitleGeneration | None = None
     trigger: ConversationTrigger | None = None
@@ -261,6 +262,7 @@ class AppConversationInfo(BaseModel):
             self.git_provider,
             self.additional_repositories,
             self.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY),
+            self.git_provider_id,
         )
 
     @computed_field  # type: ignore[prop-decorator]
@@ -353,6 +355,14 @@ class AppConversationStartRequest(OpenHandsModel):
     """
 
     sandbox_id: str | None = Field(default=None)
+    sandbox_spec_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            'Sandbox spec for this conversation only. Omit to use the default. '
+            'Cannot be combined with sandbox_id or parent_conversation_id.'
+        ),
+    )
     conversation_id: UUID | None = Field(default=None)
     initial_message: SendMessageRequest | None = None
     system_message_suffix: str | None = None
@@ -394,6 +404,15 @@ class AppConversationStartRequest(OpenHandsModel):
     selected_repository: str | None = None
     selected_branch: str | None = None
     git_provider: ProviderType | None = None
+    git_provider_id: int | None = Field(
+        default=None,
+        description=(
+            'The connected git provider (an auth_providers id) to use for the '
+            'repository, when the user has connected several providers of the '
+            'same type (e.g. two GitLab hosts). Only honored with OAuth v2 login '
+            'enabled; ignored otherwise.'
+        ),
+    )
     additional_repositories: list[AdditionalRepositoryRequest] | None = Field(
         default=None,
         description=(
@@ -493,6 +512,19 @@ class AppConversationStartRequest(OpenHandsModel):
         )
         return self
 
+    @model_validator(mode='after')
+    def _validate_sandbox_spec_selection(self) -> 'AppConversationStartRequest':
+        if self.sandbox_spec_id is None:
+            return self
+        if self.sandbox_id is not None:
+            raise ValueError('sandbox_id and sandbox_spec_id cannot be combined')
+        if self.parent_conversation_id is not None:
+            raise ValueError(
+                'sandbox_spec_id and parent_conversation_id cannot be combined; '
+                'child conversations use the sandbox of their parent'
+            )
+        return self
+
     # Secrets passed directly via API at conversation start time
     secrets: dict[str, SecretStr] | None = Field(
         default=None,
@@ -527,6 +559,7 @@ class AppConversationUpdateRequest(BaseModel):
     selected_repository: str | None = None
     selected_branch: str | None = None
     git_provider: ProviderType | None = None
+    git_provider_id: int | None = None
     tags: ConversationTagsPatch | None = Field(
         default=None,
         description=(
@@ -582,6 +615,13 @@ class AppConversationStartTask(OpenHandsModel):
         default=None, description='The agent server url, if READY'
     )
     title_generation: ConversationTitleGeneration | None = None
+    git_provider_id: int | None = Field(
+        default=None,
+        description=(
+            'The git provider the task started with. Cleared when that provider '
+            'is deleted, so it can differ from request.git_provider_id.'
+        ),
+    )
     request: AppConversationStartRequest
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)

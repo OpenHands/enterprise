@@ -85,6 +85,7 @@ from openhands.app_server.config import (
     depends_sandbox_spec_service,
     depends_user_context,
     get_app_conversation_service,
+    get_httpx_client,
 )
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
@@ -116,6 +117,7 @@ from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user_auth import get_secrets_store, get_user_settings
+from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
@@ -903,6 +905,18 @@ async def switch_conversation_profile(
             detail='Sandbox is paused; resume it before switching profiles.',
         )
 
+    try:
+        profile_llm = await customer_gateway_hooks.bind_profile_llm(
+            profile_llm, ctx.sandbox
+        )
+    except Exception as exc:
+        if not customer_gateway_hooks.is_gateway_error(exc):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='Profile is not available through the customer gateway',
+        ) from exc
+
     llm_payload = profile_llm.model_dump(
         mode='json',
         exclude_none=True,
@@ -1681,6 +1695,10 @@ def _resolve_workspace_file_discovery_options(
     return normalize_options(raw)
 
 
+_WORKSPACE_LIST_SCAN_TIMEOUT = 40.0
+_WORKSPACE_LIST_REQUEST_TIMEOUT = 2 * _WORKSPACE_LIST_SCAN_TIMEOUT + 5.0
+
+
 def _resolve_workspace_dir(
     path: str | None, ctx: AgentServerContext, repository: str | None = None
 ) -> str:
@@ -1784,6 +1802,141 @@ def _resolve_file_path(
     return file_path
 
 
+# Typed (``typed=true``) HTTP status per discovery outcome.
+_DISCOVERY_HTTP_STATUS = {
+    FileDiscoveryStatus.MISSING: status.HTTP_404_NOT_FOUND,
+    FileDiscoveryStatus.FORBIDDEN: status.HTTP_403_FORBIDDEN,
+    FileDiscoveryStatus.COMMAND_ERROR: status.HTTP_502_BAD_GATEWAY,
+    FileDiscoveryStatus.TIMEOUT: status.HTTP_504_GATEWAY_TIMEOUT,
+    FileDiscoveryStatus.INVALID_RESPONSE: status.HTTP_502_BAD_GATEWAY,
+    FileDiscoveryStatus.TRANSPORT_ERROR: status.HTTP_502_BAD_GATEWAY,
+}
+
+
+class _WorkspaceListingError(HTTPException):
+    """Upstream listing failure.
+
+    Un-typed callers get the plain ``HTTPException`` (always 502); typed callers
+    read ``discovery_status`` for the truthful status.
+    """
+
+    def __init__(
+        self, discovery_status: FileDiscoveryStatus, detail: str, status_code: int
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.discovery_status = discovery_status
+
+
+class _WorkspaceListing:
+    task: asyncio.Task[Any]
+    started: bool = False
+
+
+_workspace_listings: dict[
+    tuple[UUID, str, str, str, str, SecretStr | None], _WorkspaceListing
+] = {}
+
+
+async def _run_workspace_listing(
+    cwd: str, command: str, ctx: AgentServerContext
+) -> Any:
+    headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+    try:
+        async with (
+            asyncio.timeout(_WORKSPACE_LIST_SCAN_TIMEOUT),
+            get_httpx_client(InjectorState()) as httpx_client,
+        ):
+            upstream = await httpx_client.post(
+                f'{ctx.agent_server_url}/api/bash/execute_bash_command',
+                json={
+                    'command': command,
+                    'cwd': cwd,
+                    'timeout': 30,
+                },
+                headers=headers,
+                timeout=_WORKSPACE_LIST_SCAN_TIMEOUT,
+            )
+        upstream.raise_for_status()
+        return upstream.json()
+    except httpx.HTTPStatusError as e:
+        logger.exception(
+            'Agent server returned error listing files: %s - %s',
+            e.response.status_code,
+            e.response.text,
+            stack_info=True,
+        )
+        raise _WorkspaceListingError(
+            FileDiscoveryStatus.INVALID_RESPONSE,
+            f'Agent server error: {e.response.status_code}',
+            status.HTTP_502_BAD_GATEWAY,
+        ) from e
+    except (json.JSONDecodeError, httpx.DecodingError) as e:
+        logger.exception(
+            'Agent server returned non-JSON listing files: %s', e, stack_info=True
+        )
+        raise _WorkspaceListingError(
+            FileDiscoveryStatus.INVALID_RESPONSE,
+            'Agent server returned unexpected response.',
+            status.HTTP_502_BAD_GATEWAY,
+        ) from e
+    except (TimeoutError, httpx.ReadTimeout) as e:
+        logger.exception('Agent server timed out listing files: %s', e, stack_info=True)
+        raise _WorkspaceListingError(
+            FileDiscoveryStatus.TIMEOUT,
+            'Failed to reach agent server.',
+            status.HTTP_502_BAD_GATEWAY,
+        ) from e
+    except httpx.RequestError as e:
+        logger.exception(
+            'Failed to reach agent server listing files: %s', e, stack_info=True
+        )
+        raise _WorkspaceListingError(
+            FileDiscoveryStatus.TRANSPORT_ERROR,
+            'Failed to reach agent server.',
+            status.HTTP_502_BAD_GATEWAY,
+        ) from e
+
+
+def _shared_workspace_listing(
+    conversation_id: UUID,
+    cwd: str,
+    command: str,
+    ctx: AgentServerContext,
+) -> asyncio.Task[Any]:
+    key = (
+        conversation_id,
+        cwd,
+        command,
+        ctx.sandbox.id,
+        ctx.agent_server_url,
+        SecretStr(ctx.session_api_key) if ctx.session_api_key else None,
+    )
+    latest = _workspace_listings.get(key)
+    if latest is not None and not latest.started:
+        return latest.task
+
+    running = latest.task if latest is not None else None
+    listing = _WorkspaceListing()
+
+    async def _run() -> Any:
+        if running is not None:
+            await asyncio.wait([running])
+        listing.started = True
+        return await _run_workspace_listing(cwd, command, ctx)
+
+    def _forget(done: asyncio.Task[Any]) -> None:
+        if _workspace_listings.get(key) is listing:
+            del _workspace_listings[key]
+        # Observe failures even if all waiters have disconnected.
+        if not done.cancelled():
+            done.exception()
+
+    listing.task = asyncio.create_task(_run())
+    _workspace_listings[key] = listing
+    listing.task.add_done_callback(_forget)
+    return listing.task
+
+
 @router.get('/{conversation_id}/files')
 async def list_conversation_files(
     conversation_id: UUID,
@@ -1836,10 +1989,11 @@ async def list_conversation_files(
                 '(``{status, files, is_truncated, max_files, excluded_dirs, '
                 'message}``) with discriminated HTTP status codes (404/403/502/'
                 '504). When false (default), return the legacy bare '
-                '``string[]`` of relative paths with HTTP 200 so the '
-                'un-migrated Canvas Files tab keeps rendering. The bounded '
-                '``find`` execution, mandatory exclusions and injection '
-                'sanitization apply identically to both shapes.'
+                '``string[]`` of relative paths (``[]`` on a non-zero exit, an '
+                'HTTP error on upstream failure) so the un-migrated Canvas '
+                'Files tab keeps rendering. The bounded ``find`` execution, '
+                'mandatory exclusions and injection sanitization apply '
+                'identically to both shapes.'
             ),
         ),
     ] = False,
@@ -1848,7 +2002,6 @@ async def list_conversation_files(
     ),
     sandbox_service: SandboxService = sandbox_service_dependency,
     sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
-    httpx_client: httpx.AsyncClient = httpx_client_dependency,
     user_settings: Settings | None = Depends(get_user_settings),
 ) -> JSONResponse:
     """List every regular file under a conversation workspace directory.
@@ -1863,8 +2016,7 @@ async def list_conversation_files(
 
     The response shape depends on the ``typed`` query param. By default
     (``typed=false``) the endpoint returns the legacy bare ``string[]`` of
-    relative paths with HTTP 200 — the un-migrated Canvas Files tab expects
-    this shape and would otherwise render "No files in workspace". When
+    relative paths — the un-migrated Canvas Files tab expects this shape. When
     ``typed=true`` the endpoint returns a typed ``WorkspaceFileListing`` payload
     with a ``status`` that distinguishes a successful empty workspace from a
     missing directory, a permission denial, an invalid runtime response, a
@@ -1876,113 +2028,89 @@ async def list_conversation_files(
     against the server ceiling. Mandatory security/bookkeeping exclusions are
     always applied and cannot be removed by preferences.
     """
-    ctx = await _get_agent_server_context(
-        conversation_id,
-        app_conversation_service,
-        sandbox_service,
-        sandbox_spec_service,
-    )
-    if isinstance(ctx, JSONResponse):
-        raise HTTPException(
-            status_code=ctx.status_code,
-            detail=f'Conversation {conversation_id} is not reachable',
-        )
-    if ctx is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Sandbox is paused; resume it before listing files.',
-        )
-
-    cwd = _resolve_workspace_dir(path, ctx, repository)
-
-    # Resolve effective options: persisted preference for this workspace is the
-    # base; per-request query params override individual fields. Both paths are
-    # normalized against the server ceiling and the mandatory exclusions.
-    options = _resolve_workspace_file_discovery_options(user_settings, cwd)
-    if excluded_patterns is not None:
-        options = options.model_copy(
-            update={'excluded_patterns': list(excluded_patterns)}
-        )
-    if max_files is not None:
-        options = options.model_copy(update={'max_files': max_files})
-    if include_symlinks is not None:
-        options = options.model_copy(update={'include_symlinks': include_symlinks})
-    options = normalize_options(options)
-
-    command = build_workspace_list_command(options)
-    effective_excluded = _effective_excluded_dirs(options)
-    headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+    deadline = asyncio.timeout(_WORKSPACE_LIST_REQUEST_TIMEOUT)
+    options: WorkspaceFileDiscoveryOptions | None = None
     try:
-        upstream = await httpx_client.post(
-            f'{ctx.agent_server_url}/api/bash/execute_bash_command',
-            json={
-                'command': command,
-                'cwd': cwd,
-                'timeout': 30,
-            },
-            headers=headers,
-            timeout=40.0,
-        )
-        upstream.raise_for_status()
-        data = upstream.json()
-    except httpx.HTTPStatusError as e:
-        logger.exception(
-            'Agent server returned error listing files: %s - %s',
-            e.response.status_code,
-            e.response.text,
-            stack_info=True,
-        )
-        return _listing_error(
-            FileDiscoveryStatus.INVALID_RESPONSE,
-            options.max_files,
-            effective_excluded,
-            f'Agent server error: {e.response.status_code}',
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            typed=typed,
-        )
-    except (json.JSONDecodeError, httpx.DecodingError) as e:
-        logger.exception(
-            'Agent server returned non-JSON listing files: %s', e, stack_info=True
-        )
-        return _listing_error(
-            FileDiscoveryStatus.INVALID_RESPONSE,
-            options.max_files,
-            effective_excluded,
-            'Agent server returned unexpected response.',
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            typed=typed,
-        )
-    except httpx.ReadTimeout as e:
-        logger.exception('Agent server timed out listing files: %s', e, stack_info=True)
-        return _listing_error(
-            FileDiscoveryStatus.TIMEOUT,
-            options.max_files,
-            effective_excluded,
-            'Listing command timed out.',
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            typed=typed,
-        )
-    except httpx.RequestError as e:
-        logger.exception(
-            'Failed to reach agent server listing files: %s', e, stack_info=True
-        )
-        return _listing_error(
-            FileDiscoveryStatus.TRANSPORT_ERROR,
-            options.max_files,
-            effective_excluded,
-            'Failed to reach agent server.',
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            typed=typed,
-        )
+        async with deadline:
+            ctx = await _get_agent_server_context(
+                conversation_id,
+                app_conversation_service,
+                sandbox_service,
+                sandbox_spec_service,
+            )
+            if isinstance(ctx, JSONResponse):
+                raise HTTPException(
+                    status_code=ctx.status_code,
+                    detail=f'Conversation {conversation_id} is not reachable',
+                )
+            if ctx is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail='Sandbox is paused; resume it before listing files.',
+                )
 
+            cwd = _resolve_workspace_dir(path, ctx, repository)
+
+            # Persisted preference for this workspace is the base; per-request
+            # query params override individual fields. Both are normalized
+            # against the server ceiling and the mandatory exclusions.
+            options = _resolve_workspace_file_discovery_options(user_settings, cwd)
+            if excluded_patterns is not None:
+                options = options.model_copy(
+                    update={'excluded_patterns': list(excluded_patterns)}
+                )
+            if max_files is not None:
+                options = options.model_copy(update={'max_files': max_files})
+            if include_symlinks is not None:
+                options = options.model_copy(
+                    update={'include_symlinks': include_symlinks}
+                )
+            options = normalize_options(options)
+
+            data = await asyncio.shield(
+                _shared_workspace_listing(
+                    conversation_id, cwd, build_workspace_list_command(options), ctx
+                )
+            )
+    except _WorkspaceListingError as e:
+        if not typed:
+            raise
+        assert options is not None
+        return _listing_error(
+            e.discovery_status,
+            options.max_files,
+            resolved_excluded_dirs(options),
+            'Listing command timed out.'
+            if e.discovery_status == FileDiscoveryStatus.TIMEOUT
+            else e.detail,
+            typed=True,
+        )
+    except TimeoutError as e:
+        if not deadline.expired():
+            raise
+        if typed and options is not None:
+            return _listing_error(
+                FileDiscoveryStatus.TIMEOUT,
+                options.max_files,
+                resolved_excluded_dirs(options),
+                'Listing command timed out.',
+                typed=True,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail='Timed out listing workspace files.',
+        ) from e
+
+    effective_excluded = resolved_excluded_dirs(options)
     if not isinstance(data, dict):
+        if not typed:
+            return JSONResponse(status_code=status.HTTP_200_OK, content=[])
         return _listing_error(
             FileDiscoveryStatus.INVALID_RESPONSE,
             options.max_files,
             effective_excluded,
             'Agent server returned unexpected response.',
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            typed=typed,
+            typed=True,
         )
 
     exit_code = data.get('exit_code')
@@ -2001,10 +2129,6 @@ async def list_conversation_files(
         if not files:
             status_value = FileDiscoveryStatus.EMPTY
         if not typed:
-            # Legacy bare-array response: the un-migrated Canvas Files tab
-            # expects ``string[]`` with HTTP 200 for both populated and empty
-            # workspaces. Truncation/status metadata is only surfaced on the
-            # typed path.
             return JSONResponse(status_code=status.HTTP_200_OK, content=files)
         unreadable = count_unreadable_subtrees(stderr)
         result = WorkspaceFileListing(
@@ -2024,18 +2148,8 @@ async def list_conversation_files(
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=result.model_dump())
 
-    # Missing/forbidden/timeout/command-error: surface a truthful status. Missing
-    # is 404 (empty workspace, not an error); forbidden is 403; a runtime timeout
-    # is 504; other command failures are 502 so the UI can show a retryable load
-    # error instead of "no files".
-    http_status = {
-        FileDiscoveryStatus.MISSING: status.HTTP_404_NOT_FOUND,
-        FileDiscoveryStatus.FORBIDDEN: status.HTTP_403_FORBIDDEN,
-        FileDiscoveryStatus.COMMAND_ERROR: status.HTTP_502_BAD_GATEWAY,
-        FileDiscoveryStatus.TIMEOUT: status.HTTP_504_GATEWAY_TIMEOUT,
-        FileDiscoveryStatus.INVALID_RESPONSE: status.HTTP_502_BAD_GATEWAY,
-        FileDiscoveryStatus.TRANSPORT_ERROR: status.HTTP_502_BAD_GATEWAY,
-    }.get(status_value, status.HTTP_502_BAD_GATEWAY)
+    # A non-zero exit (e.g. the directory doesn't exist yet) means nothing to
+    # list for un-typed callers; typed callers get the truthful status.
     return _listing_error(
         status_value,
         options.max_files,
@@ -2043,16 +2157,8 @@ async def list_conversation_files(
         'Listing command timed out.'
         if status_value == FileDiscoveryStatus.TIMEOUT
         else stderr.strip() or None,
-        status_code=http_status,
         typed=typed,
     )
-
-
-def _effective_excluded_dirs(
-    options: WorkspaceFileDiscoveryOptions,
-) -> list[str]:
-    """The exclusion list reported back to the client (mandatory + caller)."""
-    return resolved_excluded_dirs(options)
 
 
 def _listing_error(
@@ -2061,16 +2167,13 @@ def _listing_error(
     excluded_dirs: list[str],
     message: str | None,
     *,
-    status_code: int,
-    typed: bool = False,
+    typed: bool,
 ) -> JSONResponse:
     """Build a truthful non-OK listing response.
 
     ``files`` is always present (empty) so clients keyed on the field don't
     KeyError; the ``status`` carries the discriminated outcome. When ``typed``
-    is false the legacy bare-array shape is returned instead — an empty
-    ``string[]`` with HTTP 200 — so the un-migrated Canvas Files tab renders an
-    empty state rather than breaking on the new object shape.
+    is false the legacy empty ``string[]`` is returned instead.
     """
     if not typed:
         return JSONResponse(status_code=status.HTTP_200_OK, content=[])
@@ -2082,7 +2185,12 @@ def _listing_error(
         excluded_dirs=excluded_dirs,
         message=message,
     )
-    return JSONResponse(status_code=status_code, content=result.model_dump())
+    return JSONResponse(
+        status_code=_DISCOVERY_HTTP_STATUS.get(
+            discovery_status, status.HTTP_502_BAD_GATEWAY
+        ),
+        content=result.model_dump(),
+    )
 
 
 @router.get('/{conversation_id}/skills')

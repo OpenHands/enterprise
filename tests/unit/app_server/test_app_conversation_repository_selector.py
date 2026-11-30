@@ -186,9 +186,13 @@ def test_roots_of_a_single_repository_conversation_are_its_folder():
 class TestFilesPerRepository:
     async def _cwd(self, ctx, path, repository=None):
         client = _bash_client()
-        with patch(
-            ROUTER + '_get_agent_server_context', new=AsyncMock(return_value=ctx)
+        with (
+            patch(
+                ROUTER + '_get_agent_server_context', new=AsyncMock(return_value=ctx)
+            ),
+            patch(ROUTER + 'get_httpx_client') as get_client,
         ):
+            get_client.return_value.__aenter__.return_value = client
             await list_conversation_files(
                 conversation_id=ctx.conversation.id,
                 path=path,
@@ -196,7 +200,6 @@ class TestFilesPerRepository:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
                 user_settings=None,
             )
         return client.post.await_args.kwargs['json']['cwd']
