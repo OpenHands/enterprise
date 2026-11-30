@@ -5,7 +5,7 @@ import json
 import logging
 import zipfile
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, AsyncGenerator, BinaryIO, NamedTuple, Sequence, cast
@@ -66,7 +66,9 @@ from openhands.app_server.app_conversation.app_conversation_service import (
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
     azure_devops_repositories,
+    credential_helper_key,
     get_project_dir,
+    request_git_provider_ids,
 )
 from openhands.app_server.app_conversation.app_conversation_start_task_service import (
     AppConversationStartTaskService,
@@ -117,9 +119,10 @@ from openhands.app_server.event_callback.set_title_callback_processor import (
 )
 from openhands.app_server.event_callback.util import agent_server_error_detail
 from openhands.app_server.integrations.provider import (
-    PROVIDER_TOKEN_TYPE,
+    CustomSecretScope,
     ProviderHandler,
     ProviderType,
+    secret_scope_fields,
 )
 from openhands.app_server.integrations.service_types import SuggestedTask
 from openhands.app_server.mcp.mcp_secret_references import (
@@ -141,11 +144,20 @@ from openhands.app_server.sandbox.sandbox_service import (
     GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX,
     SandboxService,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
+    SandboxSpecInfo,
+)
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
     is_custom_sandbox_spec,
+    looks_like_image_reference,
+    sandbox_selector_enabled,
 )
 from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
+from openhands.app_server.secrets.provider_token_secrets import (
+    get_provider_token_secret_specs,
+)
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.settings.llm_profiles import (
@@ -167,6 +179,7 @@ from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
 )
@@ -301,32 +314,50 @@ async def _mint_azure_devops_access_token_for_user(
 
 
 async def _mint_git_credential_access_tokens_for_user(
-    user_context: UserContext, jwt_service: JwtService, secret_lookup_url: str | None
+    user_context: UserContext,
+    jwt_service: JwtService,
+    secret_lookup_url: str | None,
+    git_provider_ids: Iterable[int] = (),
 ) -> dict[str, str]:
     """Fresh credential-helper exchange JWTs for this user, keyed by provider.
 
     One per provider the user has a token for, Azure DevOps excepted (it keeps
-    its own helper). Empty when the sandbox cannot call back to the webhook
-    secrets endpoint (``secret_lookup_url`` is None: nothing is minted and the
-    clones keep their authenticated URL, see ``_clone_repository``) or minting
-    fails. Best-effort, like the Azure DevOps one.
+    its own helper). Each ``git_provider_id`` the conversations in play name
+    also gets one for its provider's connected row, keyed
+    ``<provider>-<id>`` (see ``credential_helper_key``) and carrying the id in
+    its claims, so two rows of one provider type never share a credential. An id
+    the user context does not honor mints nothing extra. Empty when the sandbox
+    cannot call back to the webhook secrets endpoint (``secret_lookup_url`` is
+    None: nothing is minted and the clones keep their authenticated URL, see
+    ``_clone_repository``) or minting fails. Best-effort, like the Azure DevOps
+    one.
     """
     if not secret_lookup_url:
         return {}
     try:
-        provider_handler = await user_context.get_provider_handler()
         user_id = await user_context.get_user_id()
         if not user_id:
             return {}
         tokens: dict[str, str] = {}
-        for provider in provider_handler.provider_tokens:
-            if provider == ProviderType.AZURE_DEVOPS:
-                continue
-            tokens[provider.value] = jwt_service.create_jws_token(
-                payload={'user_id': user_id, 'provider_type': provider.value},
-                expires_in=_GIT_CREDENTIAL_ACCESS_TOKEN_TIMEOUT,
-                audience=JwtAudience.SECRET_LOOKUP,
-            )
+        for git_provider_id in (None, *dict.fromkeys(git_provider_ids)):
+            provider_handler = await user_context.get_provider_handler(git_provider_id)
+            for provider in provider_handler.provider_tokens:
+                if provider == ProviderType.AZURE_DEVOPS:
+                    continue
+                payload: dict[str, str | int] = {
+                    'user_id': user_id,
+                    'provider_type': provider.value,
+                }
+                scoped_id = provider_handler.auth_provider_ids.get(provider)
+                if scoped_id is not None:
+                    payload['git_provider_id'] = scoped_id
+                tokens[credential_helper_key(provider, scoped_id)] = (
+                    jwt_service.create_jws_token(
+                        payload=payload,
+                        expires_in=_GIT_CREDENTIAL_ACCESS_TOKEN_TIMEOUT,
+                        audience=JwtAudience.SECRET_LOOKUP,
+                    )
+                )
         return tokens
     except Exception as exc:
         _logger.warning(f'Could not mint git credential access tokens: {exc!r}')
@@ -590,6 +621,22 @@ def _profile_runtime_requirement(
     return None
 
 
+def _sandbox_image(stored_spec_id: str, resolved_spec: SandboxSpecInfo) -> str | None:
+    """Image of the sandbox's spec, or None when it cannot be told apart.
+
+    Spec IDs are config names, so the stored ID alone no longer names an image.
+    ``resolved_spec`` may be an unrelated fallback when the stored spec was
+    removed, in which case its image says nothing about this sandbox.
+    """
+    resolved_image = getattr(resolved_spec, 'image', None)
+    if resolved_spec.id == stored_spec_id or resolved_image == stored_spec_id:
+        return resolved_image or resolved_spec.id
+    # Sandboxes created before specs were keyed by name store the image.
+    if looks_like_image_reference(stored_spec_id):
+        return stored_spec_id
+    return None
+
+
 @dataclass
 class LiveStatusAppConversationService(AppConversationServiceBase):
     """AppConversationService which combines live status info from the sandbox with stored data."""
@@ -805,6 +852,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Create and yield the start task
         user_id = await self.user_context.get_user_id()
 
+        # An install without a valid license limits who can start
+        # conversations, and how many. Imported here like the other
+        # enterprise modules this service uses.
+        from server.licensing.limits import require_can_start_conversation
+
+        await require_can_start_conversation(user_id)
+
         # Validate and inherit from parent conversation if provided
         if request.parent_conversation_id:
             parent_info = (
@@ -820,6 +874,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
+        await self._select_git_providers(request)
 
         # Resolved once: validation, the build and provenance must see one revision.
         user = await self.user_context.get_user_info(
@@ -935,6 +990,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             created_by_user_id=user_id,
             request=request,
             title_generation=generation,
+            git_provider_id=request.git_provider_id,
         )
         yield task
 
@@ -944,7 +1000,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             else None
         )
         try:
-            async for updated_task in self._wait_for_sandbox_start(task):
+            # The image comes from the snapshot resolved above, never a fresh
+            # lookup, so it matches the launched profile's recorded revision.
+            # A snapshot without an image still blocks the start's own lookup.
+            profile_spec_id = getattr(
+                user, 'active_agent_profile_sandbox_spec_id', None
+            )
+            profile_sandbox = AgentProfileSandboxSpec(
+                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
+            )
+            async for updated_task in self._wait_for_sandbox_start(
+                task, profile_sandbox=profile_sandbox
+            ):
                 yield updated_task
 
             # Get the sandbox
@@ -1001,7 +1068,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             git_provider = request.git_provider
             if request.selected_repository and git_provider is None:
                 git_provider = await self._resolve_git_provider(
-                    request.selected_repository
+                    request.selected_repository, request.git_provider_id
                 )
 
             _logger.info(
@@ -1048,12 +1115,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     request_observability_span_name=request.observability_span_name,
                     additional_repositories=task._additional_repositories,
                     sandbox_sdk_version=runtime.sdk_version,
+                    git_provider_id=request.git_provider_id,
+                )
+            )
+
+            start_conversation_request = (
+                await customer_gateway_hooks.bind_start_request(
+                    start_conversation_request,
+                    sandbox,
+                    request.trigger.value if request.trigger else None,
                 )
             )
 
             # Build before seeding, which can refresh the captured user's LLM key.
             # Profiles must still be available before the conversation is created.
-            await self._seed_sandbox_profiles(agent_server_url, sandbox.session_api_key)
+            await self._seed_sandbox_profiles(
+                agent_server_url, sandbox.session_api_key, sandbox=sandbox
+            )
 
             await self._activate_codex_credential_binding(
                 request, user, sandbox, agent_server_url, conversation_id
@@ -1064,6 +1142,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             task.agent_server_url = agent_server_url
             yield task
 
+            # Creation telemetry derives automation provenance from these tags.
+            if request.tags:
+                start_conversation_request.tags = {
+                    **request.tags,
+                    **start_conversation_request.tags,
+                }
             # Start conversation...
             body_json = start_conversation_request.model_dump(
                 mode='json', context={'expose_secrets': True}
@@ -1099,12 +1183,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             except httpx.HTTPStatusError as exc:
                 # A custom image that 500s on create is usually an openhands-sdk
                 # mismatch /server_info couldn't reveal; add an actionable hint.
-                if is_custom_sandbox_spec(sandbox.sandbox_spec_id):
+                image = _sandbox_image(sandbox.sandbox_spec_id, sandbox_spec)
+                if image is not None and is_custom_sandbox_spec(image):
                     expected = _expected_sdk_version()
                     raise SandboxError(
                         f'Conversation create failed (HTTP '
                         f'{exc.response.status_code}) on custom sandbox image '
-                        f'{sandbox.sandbox_spec_id}. Verify its openhands-sdk '
+                        f'{image}. Verify its openhands-sdk '
                         f'matches this release'
                         + (f' ({expected})' if expected else '')
                         + '; rebuild/re-pin the image if not.'
@@ -1171,6 +1256,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 selected_repository=request.selected_repository,
                 selected_branch=request.selected_branch,
                 git_provider=git_provider,
+                git_provider_id=request.git_provider_id,
                 trigger=request.trigger,
                 pr_number=request.pr_number,
                 additional_repositories=task._additional_repositories,
@@ -1281,7 +1367,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     async def _start_title_llm(
         self, user: UserInfo, request: AppConversationStartRequest
     ) -> LLM | None:
+        from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
         from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
+
+        # The startup title runs in the app server, outside any sandbox an inference
+        # token could be bound to; customer-gateway orgs use the first-message title.
+        if (
+            customer_gateway_hooks.deployment_switch_on()
+            and await customer_gateway_hooks.gateway_enabled_for_org(
+                await get_credential_org_id(self.user_context)
+            )
+        ):
+            return None
 
         try:
             agent_llm = (
@@ -1590,6 +1687,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # All sandboxes have reached the max - need to create a new one
             return None
 
+        available_sandboxes = await self._filter_sandboxes_with_accessible_spec(
+            available_sandboxes
+        )
+        if not available_sandboxes:
+            return None
+
         # Prefer sandboxes whose image runtime-api still advertises, so a new
         # conversation is not routed into an old-image sandbox when a current
         # one exists. Keep the full list when none is current or the lookup
@@ -1651,40 +1754,93 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # Return empty counts on error - will default to first sandbox
             return {}
 
+    async def _filter_sandboxes_with_accessible_spec(
+        self, sandboxes: list[SandboxInfo]
+    ) -> list[SandboxInfo]:
+        """Drop sandboxes whose spec is no longer accessible to this user's org.
+
+        Unlike the stale-image preference below, access is never relaxed: a
+        revoked private spec must not come back through a fallback.
+        """
+        accessible: dict[str, bool] = {}
+        for sandbox in sandboxes:
+            spec_id = sandbox.sandbox_spec_id
+            if spec_id not in accessible:
+                accessible[
+                    spec_id
+                ] = await self.sandbox_spec_service.is_sandbox_spec_accessible(spec_id)
+        return [s for s in sandboxes if accessible[s.sandbox_spec_id]]
+
     async def _filter_sandboxes_with_known_spec(
         self, sandboxes: list[SandboxInfo]
     ) -> list[SandboxInfo]:
-        """Return the sandboxes whose spec the spec service still resolves.
+        """Return the sandboxes on a spec's current image.
 
         After an agent-server image bump runtime-api advertises only the
-        current image, so sandboxes on the previous image resolve to no spec.
-        Returns an empty list when none resolve or the lookup fails; the
+        current image. A sandbox whose spec ID is the image then resolves to no
+        spec; one whose spec ID is a config name still resolves, so its own
+        image is compared with the spec's current one.
+        Returns an empty list when none are current or the lookup fails; the
         caller then keeps its full list.
         """
         try:
             # One lookup per distinct spec id; the dynamic spec service caches
             # the runtime-api listing, so this is at most one request.
-            known: dict[str, bool] = {}
+            specs: dict[str, SandboxSpecInfo | None] = {}
             for sandbox in sandboxes:
                 spec_id = sandbox.sandbox_spec_id
-                if spec_id not in known:
-                    spec = await self.sandbox_spec_service.get_sandbox_spec(spec_id)
-                    known[spec_id] = spec is not None
-            return [s for s in sandboxes if known[s.sandbox_spec_id]]
+                if spec_id not in specs:
+                    specs[spec_id] = await self.sandbox_spec_service.get_sandbox_spec(
+                        spec_id
+                    )
+
+            def is_current(sandbox: SandboxInfo) -> bool:
+                spec = specs[sandbox.sandbox_spec_id]
+                if spec is None:
+                    return False
+                current_image = getattr(spec, 'image', None)
+                return (
+                    sandbox.sandbox_image is None
+                    or current_image is None
+                    or sandbox.sandbox_image == current_image
+                )
+
+            return [s for s in sandboxes if is_current(s)]
         except Exception as e:
             _logger.warning(
                 f'Error checking sandbox specs for grouping: {e}', exc_info=True
             )
             return []
 
+    async def _require_selectable_sandbox_spec(self, sandbox_spec_id: str) -> None:
+        if not sandbox_selector_enabled():
+            raise SandboxError(
+                'Choosing a sandbox spec is not enabled. Start without sandbox_spec_id.'
+            )
+        if await self.sandbox_spec_service.get_sandbox_spec(sandbox_spec_id) is None:
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec_id!r} is not available. '
+                'Choose one from GET /api/v1/sandbox-specs/search or start with '
+                'the default.'
+            )
+
     async def _wait_for_sandbox_start(
-        self, task: AppConversationStartTask
+        self,
+        task: AppConversationStartTask,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
         """Wait for sandbox to start and return info."""
         # Get or create the sandbox
         if not task.request.sandbox_id:
-            # First try to find a running sandbox for the current user
-            sandbox = await self._find_running_sandbox_for_user()
+            requested_spec_id = task.request.sandbox_spec_id
+            if requested_spec_id is not None:
+                await self._require_selectable_sandbox_spec(requested_spec_id)
+            # An explicit spec never reuses a grouped sandbox.
+            sandbox = (
+                await self._find_running_sandbox_for_user()
+                if requested_spec_id is None
+                else None
+            )
             if sandbox is None:
                 # No running sandbox found, start a new one
 
@@ -1696,8 +1852,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
                 sandbox = await self.sandbox_service.start_sandbox(
+                    sandbox_spec_id=requested_spec_id,
                     sandbox_id=sandbox_id_str,
                     started_by=SandboxStartedBy.APP_CONVERSATION,
+                    profile_sandbox=profile_sandbox,
                 )
             task.sandbox_id = sandbox.id
         else:
@@ -1800,11 +1958,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         embeds a token. Azure DevOps keeps its own per-organization helper
         (``_mint_azure_devops_access_token``). Best-effort, like that one.
         """
+        request = task.request
         task._git_credential_access_tokens = (
             await _mint_git_credential_access_tokens_for_user(
                 self.user_context,
                 self.jwt_service,
                 self._secret_lookup_url() if self.web_url else None,
+                request_git_provider_ids(request),
             )
         )
 
@@ -1825,10 +1985,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         in every conversation the sandbox hosts, like the request builders do
         at start. The caller treats a failure as best effort.
         """
+        git_provider_ids = await self._sandbox_git_provider_ids(sandbox)
         tokens = await _mint_git_credential_access_tokens_for_user(
             self.user_context,
             self.jwt_service,
             self._secret_lookup_url() if self.web_url else None,
+            git_provider_ids,
         )
         azure_devops_token = await _mint_azure_devops_access_token_for_user(
             self.user_context, self.jwt_service, self.web_url
@@ -1843,6 +2005,25 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         self._register_git_credential_access_token_secrets(secrets, tokens)
         self._register_azure_devops_access_token_secret(secrets, azure_devops_token)
         await self._mask_secrets_in_sandbox_conversations(sandbox, secrets)
+
+    async def _sandbox_git_provider_ids(self, sandbox: SandboxInfo) -> list[int]:
+        """The connected git providers the sandbox's stored conversations use.
+
+        Most recently updated first, so when conversations of one sandbox name
+        two rows of a type the newest one's host keeps its credential helper.
+        """
+        page = await self.app_conversation_info_service.search_app_conversation_info(
+            sandbox_id__eq=sandbox.id,
+            sort_order=AppConversationSortOrder.UPDATED_AT_DESC,
+            include_sub_conversations=True,
+        )
+        return list(
+            dict.fromkeys(
+                info.git_provider_id
+                for info in page.items
+                if info.git_provider_id is not None
+            )
+        )
 
     async def _mask_secrets_in_sandbox_conversations(
         self, sandbox: SandboxInfo, secrets: Mapping[str, StaticSecret]
@@ -1902,10 +2083,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         for provider, token in (git_credential_access_tokens or {}).items():
             if not token:
                 continue
-            name = GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX + provider.upper()
+            name = (
+                GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX
+                + provider.upper().replace('-', '_')
+            )
             secrets[name] = StaticSecret(
                 value=SecretStr(token),
                 description=f'{provider} git credential-helper access token',
+                **secret_scope_fields(CustomSecretScope.PERSONAL),
             )
 
     @staticmethod
@@ -1925,10 +2110,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         secrets[AZURE_DEVOPS_SECRETS_ACCESS_TOKEN_VARIABLE] = StaticSecret(
             value=SecretStr(azure_devops_access_token),
             description='Azure DevOps git credential-helper access token',
+            **secret_scope_fields(CustomSecretScope.PERSONAL),
         )
 
     async def _seed_sandbox_profiles(
-        self, agent_server_url: str, session_api_key: str | None
+        self,
+        agent_server_url: str,
+        session_api_key: str | None,
+        sandbox: SandboxInfo | None = None,
     ) -> None:
         """Mirror the user's saved LLM profiles into the sandbox profile store.
 
@@ -1979,6 +2168,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     connections=connections,
                 )
                 resolved = detach_provider_connection(resolved)
+                if sandbox is not None:
+                    resolved = await customer_gateway_hooks.bind_profile_llm(
+                        resolved, sandbox
+                    )
                 response = await self.httpx_client.post(
                     f'{base_url}/{name}',
                     json={
@@ -2151,6 +2344,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         repository=repo.repository,
                         branch=repo.branch,
                         git_provider=repo.git_provider,
+                        git_provider_id=repo.git_provider_id,
                     )
                     for repo in parent_info.additional_repositories
                     if repo.git_provider is not None
@@ -2159,6 +2353,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.selected_branch = parent_info.selected_branch
         if not request.git_provider:
             request.git_provider = parent_info.git_provider
+        if (
+            request.git_provider_id is None
+            and request.git_provider == parent_info.git_provider
+        ):
+            request.git_provider_id = parent_info.git_provider_id
 
         # Inherit LLM model from parent if not provided
         if inherit_profile and not request.llm_model and parent_info.llm_model:
@@ -2205,6 +2404,31 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.selected_repository = suggested_task.repo
         if not request.git_provider:
             request.git_provider = suggested_task.git_provider
+        if (
+            request.git_provider_id is None
+            and request.git_provider == suggested_task.git_provider
+        ):
+            request.git_provider_id = suggested_task.git_provider_id
+
+    async def _select_git_providers(self, request: AppConversationStartRequest) -> None:
+        """Resolve the git providers the request names through the user context.
+
+        Replaces each ``git_provider``/``git_provider_id`` pair that names an id
+        with what the context resolved: the context rejects an invalid id,
+        infers a missing type from it, and drops an id it does not honor.
+        """
+        if request.git_provider_id is not None:
+            selection = await self.user_context.select_git_provider(
+                request.git_provider, request.git_provider_id
+            )
+            request.git_provider = selection.git_provider
+            request.git_provider_id = selection.git_provider_id
+        for item in request.additional_repositories or []:
+            if item.git_provider_id is not None:
+                item_selection = await self.user_context.select_git_provider(
+                    item.git_provider, item.git_provider_id
+                )
+                item.git_provider_id = item_selection.git_provider_id
 
     def _compute_plan_path(
         self,
@@ -2242,6 +2466,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         ``OPENHANDS_API_KEY`` stays available. Should the effective org be
         unknown (not a cloud/SaaS context), the org profile gets no custom
         secrets rather than the member's.
+
+        The exclusion exists so one member's personal secrets never ride a
+        shared profile into another member's launch. A personal workspace org
+        (``org.id == member.id``) has exactly that one member, so there is no
+        one to shield and its personal secrets are the only secrets it has:
+        the exclusion is vacuous there and would only strip the member's own
+        secrets (OSS-15493). Keep the merged view for that case.
         """
         secrets = await self.user_context.get_secrets()
         if getattr(user, 'active_agent_profile_scope', None) != 'org':
@@ -2249,6 +2480,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         get_effective_org_id = getattr(self.user_context, 'get_effective_org_id', None)
         org_id = await get_effective_org_id() if get_effective_org_id else None
+        if org_id is not None and str(org_id) == user.id:
+            return secrets
         shared: dict[str, Any] = {}
         if org_id is None:
             _logger.warning(
@@ -2276,7 +2509,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             }
         scoped: dict = {
             name: StaticSecret(
-                value=secret.secret, description=secret.description or None
+                value=secret.secret,
+                description=secret.description or None,
+                **secret_scope_fields(CustomSecretScope.ORGANIZATION),
             )
             for name, secret in shared.items()
         }
@@ -2284,18 +2519,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             scoped['OPENHANDS_API_KEY'] = secrets['OPENHANDS_API_KEY']
         return scoped
 
-    async def _setup_secrets_for_git_providers(self, user: UserInfo) -> dict:
+    async def _setup_secrets_for_git_providers(
+        self, user: UserInfo, git_provider_id: int | None = None
+    ) -> dict:
         """Set up secrets for all git provider authentication.
 
         Args:
             user: User information containing authentication details
+            git_provider_id: The conversation's connected git provider
 
         Returns:
             Dictionary of secrets for the conversation
         """
         secrets = await self._launch_custom_secrets(user)
         secrets.update(
-            await self._get_provider_token_secrets(user, self._secret_lookup_url())
+            await self._get_provider_token_secrets(
+                user, self._secret_lookup_url(), git_provider_id
+            )
         )
         return secrets
 
@@ -2307,7 +2547,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
 
     async def _get_provider_token_secrets(
-        self, user: UserInfo, lookup_url: str | None
+        self,
+        user: UserInfo,
+        lookup_url: str | None,
+        git_provider_id: int | None = None,
     ) -> dict[str, SecretSource]:
         """Secrets carrying the user's git provider and OAuth tokens.
 
@@ -2316,57 +2559,46 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         only for provider types the user has no OAuth v2 token for. Each is a
         ``LookupSecret`` against ``lookup_url``, or a ``StaticSecret`` holding
         the current token (which then never refreshes) when it is ``None``.
+        ``git_provider_id`` is the conversation's connected git provider: its
+        token and named secret come from that row.
         """
         secrets: dict[str, SecretSource] = {}
-        provider_tokens = cast(
-            PROVIDER_TOKEN_TYPE | None,
-            await self.user_context.get_provider_tokens(),
-        )
-        named_oauth_secrets = await self.user_context.get_named_oauth_secrets()
-
-        for provider_type, provider_token in (provider_tokens or {}).items():
-            if not provider_token.token:
-                continue
-            if (
-                named_oauth_secrets is not None
-                and provider_type in named_oauth_secrets.linked_provider_types
-            ):
-                continue
-            secret_name = ProviderHandler.get_provider_env_key(provider_type)
-            description = f'{provider_type.name} authentication token'
+        for spec in await get_provider_token_secret_specs(
+            self.user_context, git_provider_id
+        ):
             if lookup_url:
-                secrets[secret_name] = self._lookup_secret(
-                    lookup_url,
-                    {'user_id': user.id, 'provider_type': provider_type.value},
-                    description,
+                payload: dict[str, Any] = {'user_id': user.id}
+                if spec.provider_type is not None:
+                    payload['provider_type'] = spec.provider_type.value
+                    if spec.git_provider_id is not None:
+                        payload['git_provider_id'] = spec.git_provider_id
+                else:
+                    payload['oauth_provider_id'] = spec.oauth_provider_id
+                secrets[spec.name] = self._lookup_secret(
+                    lookup_url, payload, spec.description
                 )
                 continue
-            static_token = await self.user_context.get_latest_token(provider_type)
-            if static_token:
-                secrets[secret_name] = StaticSecret(
-                    value=SecretStr(static_token), description=description
+            if spec.provider_type is not None:
+                value = await self.user_context.get_latest_token(
+                    spec.provider_type, spec.git_provider_id
                 )
-
-        for named in named_oauth_secrets.secrets if named_oauth_secrets else ():
-            if lookup_url:
-                secrets[named.secret_name] = self._lookup_secret(
-                    lookup_url,
-                    {'user_id': user.id, 'oauth_provider_id': named.oauth_provider_id},
-                    named.description,
+            else:
+                assert spec.oauth_provider_id is not None
+                value = await self.user_context.get_named_oauth_secret_value(
+                    spec.oauth_provider_id
                 )
-                continue
-            value = await self.user_context.get_named_oauth_secret_value(
-                named.oauth_provider_id
-            )
             if value:
-                secrets[named.secret_name] = StaticSecret(
-                    value=SecretStr(value), description=named.description
+                secrets[spec.name] = StaticSecret(
+                    value=SecretStr(value),
+                    description=spec.description,
+                    **secret_scope_fields(CustomSecretScope.PERSONAL),
                 )
         return secrets
 
     def _lookup_secret(
         self, lookup_url: str, payload: dict[str, Any], description: str
     ) -> LookupSecret:
+        # Git provider and OAuth tokens are the user's own credentials.
         access_token = self.jwt_service.create_jws_token(
             payload=payload,
             expires_in=self.access_token_hard_timeout,
@@ -2376,6 +2608,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             url=lookup_url,
             headers={'X-Access-Token': access_token},
             description=description,
+            **secret_scope_fields(CustomSecretScope.PERSONAL),
         )
 
     async def _maybe_append_route_at_start_instruction(
@@ -2414,6 +2647,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         user: UserInfo,
         trigger: ConversationTrigger | None,
         system_message_suffix: str | None,
+        git_provider_id: int | None = None,
     ) -> tuple[dict, str | None]:
         """Set up custom, git provider, and integration-scoped secrets.
 
@@ -2421,11 +2655,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             user: User information containing authentication details
             trigger: Trigger that started the conversation.
             system_message_suffix: Current system message suffix.
+            git_provider_id: The conversation's connected git provider.
 
         Returns:
             Tuple of secrets and updated system message suffix.
         """
-        secrets = await self._setup_secrets_for_git_providers(user)
+        secrets = await self._setup_secrets_for_git_providers(user, git_provider_id)
 
         enrichment = await self.conversation_secret_enricher.enrich(
             user_context=self.user_context,
@@ -2571,6 +2806,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 _logger.debug(
                     'managed_llm_key_refresh:skip_missing_effective_org',
                     extra={'user_id': user.id, 'model': llm.model},
+                )
+                return llm
+
+            if customer_gateway_hooks.deployment_switch_on() and (
+                await customer_gateway_hooks.gateway_enabled_for_org(org_id)
+            ):
+                # A customer-gateway org never gets a managed LiteLLM key created
+                # or reused (see saas_settings_store.py). bind_start_request and
+                # _seed_sandbox_profiles rebind this LLM to the relay afterwards
+                # regardless, but minting/rotating the key here is still a side
+                # effect (a LiteLLM key written to the member row) that must not
+                # happen for a gateway-enabled org, even for a launch model that
+                # otherwise counts as "managed" (e.g. the default model before an
+                # admin activates the catalog profile).
+                _logger.debug(
+                    'managed_llm_key_refresh:skip_gateway_enabled_org',
+                    extra={'user_id': user.id, 'org_id': str(org_id)},
                 )
                 return llm
 
@@ -3296,6 +3548,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         browser_available: bool = True,
         additional_repositories: Sequence[AdditionalRepository] = (),
         sandbox_sdk_version: str | None = None,
+        git_provider_id: int | None = None,
     ) -> StartConversationRequest:
         """Build a scoped request for runtime finalization."""
         llm_settings = (
@@ -3367,6 +3620,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 request_observability_tags=request_observability_tags,
                 request_observability_span_name=request_observability_span_name,
                 additional_repositories=additional_repositories,
+                git_provider_id=git_provider_id,
             )
             if remote_workspace:
                 acp_request = await self._load_skills_onto_request(
@@ -3394,6 +3648,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             user,
             trigger,
             system_message_suffix,
+            git_provider_id,
         )
 
         # Merge API-provided secrets (they take precedence over existing ones)
@@ -3413,7 +3668,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     _logger.warning(
                         'API-provided secret %r overrides existing secret', name
                     )
-                secrets[name] = StaticSecret(value=value)
+                # The caller supplies these with their own credentials, so they
+                # are personal: the agent should treat them as the user's, not
+                # as a shared service account.
+                secrets[name] = StaticSecret(
+                    value=value,
+                    **secret_scope_fields(CustomSecretScope.PERSONAL),
+                )
 
         secrets = _apply_profile_secret_scope(secrets, user)
         # Setup already wrote this credential-helper token to the sandbox.
@@ -3772,6 +4033,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         request_observability_tags: Sequence[str] | None = None,
         request_observability_span_name: str | None = None,
         additional_repositories: Sequence[AdditionalRepository] = (),
+        git_provider_id: int | None = None,
     ) -> StartConversationRequest:
         """Build a scoped ACP settings request for runtime finalization."""
         project_dir = get_project_dir(working_dir, selected_repository)
@@ -3789,7 +4051,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Use raw custom secrets, static git provider tokens, and static
         # integration-scoped secrets for ACP conversations.
         secrets: dict = await self._launch_custom_secrets(user)
-        secrets.update(await self._get_provider_token_secrets(user, lookup_url=None))
+        secrets.update(
+            await self._get_provider_token_secrets(
+                user, lookup_url=None, git_provider_id=git_provider_id
+            )
+        )
 
         enrichment = await self.conversation_secret_enricher.enrich(
             user_context=self.user_context,
@@ -3821,7 +4087,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     _logger.warning(
                         'API-provided secret %r overrides existing secret', name
                     )
-                secrets[name] = StaticSecret(value=value)
+                # The caller supplies these with their own credentials, so they
+                # are personal: the agent should treat them as the user's, not
+                # as a shared service account.
+                secrets[name] = StaticSecret(
+                    value=value,
+                    **secret_scope_fields(CustomSecretScope.PERSONAL),
+                )
 
         secrets = _apply_profile_secret_scope(secrets, user)
         # Setup already wrote this credential-helper token to the sandbox.
@@ -4104,7 +4376,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             f'Successfully updated agent-server conversation {conversation_id} title to "{new_title}"'
         )
 
-    async def _resolve_git_provider(self, repository: str) -> ProviderType | None:
+    async def _resolve_git_provider(
+        self, repository: str, git_provider_id: int | None = None
+    ) -> ProviderType | None:
         """Return the provider of a repository that was started without one.
 
         The clone already resolves the provider from the user's tokens, but the
@@ -4112,7 +4386,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         None when the provider cannot be found in time, so the start never fails.
         """
         try:
-            provider_handler = await self.user_context.get_provider_handler()
+            provider_handler = await self.user_context.get_provider_handler(
+                git_provider_id
+            )
             repo = await asyncio.wait_for(
                 provider_handler.verify_repo_provider(repository, is_optional=True),
                 timeout=_GIT_PROVIDER_LOOKUP_TIMEOUT_SECONDS,
@@ -4167,6 +4443,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         raise ValueError(
                             'When removing repository, git_provider must also be cleared'
                         )
+                if request.git_provider_id is not None:
+                    raise ValueError(
+                        'When removing repository, git_provider_id must also be cleared'
+                    )
 
         # Validate branch if provided
         if 'selected_branch' in request.model_fields_set:
@@ -4201,11 +4481,26 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Only update fields that were explicitly provided in the request
         # This uses Pydantic's model_fields_set to detect which fields were set,
         # allowing us to distinguish between "not provided" and "explicitly set to None"
+        provider_changed = (
+            'git_provider' in request.model_fields_set
+            and request.git_provider != info.git_provider
+        )
         for field_name in request.model_fields_set:
-            if field_name == 'tags':
+            if field_name in ('tags', 'git_provider_id'):
                 continue
             value = getattr(request, field_name)
             setattr(info, field_name, value)
+
+        # A provider id names a row of one provider type, so it does not outlive
+        # a change of type.
+        if request.git_provider_id is not None:
+            selection = await self.user_context.select_git_provider(
+                info.git_provider, request.git_provider_id
+            )
+            info.git_provider = selection.git_provider
+            info.git_provider_id = selection.git_provider_id
+        elif 'git_provider_id' in request.model_fields_set or provider_changed:
+            info.git_provider_id = None
 
         # Tags are applied as a merge patch: a None value deletes the key and keys
         # not mentioned in the request are left untouched.

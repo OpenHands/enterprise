@@ -63,6 +63,7 @@ from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
+from openhands.app_server.types import SessionExpiredError
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.specifiy_user_context import (
     ADMIN,
@@ -452,12 +453,14 @@ async def on_conversation_update(
         selected_repository=existing.selected_repository,
         selected_branch=existing.selected_branch,
         git_provider=existing.git_provider,
+        git_provider_id=existing.git_provider_id,
         trigger=trigger,
         pr_number=existing.pr_number,
         pull_requests=existing.pull_requests,
         additional_repositories=existing.additional_repositories,
         # Preserve parent/child relationship and other metadata
         parent_conversation_id=existing.parent_conversation_id,
+        public=existing.public,
         metrics=conversation_info.stats.get_combined_metrics(),
         # Store merged tags (includes automation context, skills, etc.)
         tags=merged_tags,
@@ -808,7 +811,9 @@ async def get_secret(
             )
         else:
             provider_type = ProviderType(payload['provider_type'])
-            secret = await user_context.get_latest_token(provider_type)
+            secret = await user_context.get_latest_token(
+                provider_type, payload.get('git_provider_id')
+            )
         if secret is None:
             raise HTTPException(404, 'No such provider')
         if isinstance(secret, SecretStr):
@@ -817,8 +822,8 @@ async def get_secret(
             secret_value = secret
 
         return Response(content=secret_value, media_type='text/plain')
-    except InvalidTokenError:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED)
+    except (InvalidTokenError, SessionExpiredError) as exc:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
 
 
 class MCPOAuthStateUpdate(BaseModel):
