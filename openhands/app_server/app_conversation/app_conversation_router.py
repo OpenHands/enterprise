@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import hmac
 import json
 import logging
 import os
@@ -1808,9 +1807,8 @@ class _WorkspaceListing:
     started: bool = False
 
 
-_WORKSPACE_LIST_FINGERPRINT_KEY = os.urandom(32)
 _workspace_listings: dict[
-    tuple[UUID, str, str, str, bytes | None], _WorkspaceListing
+    tuple[UUID, str, str, str, SecretStr | None], _WorkspaceListing
 ] = {}
 
 
@@ -1872,11 +1870,7 @@ def _shared_workspace_listing(
         cwd,
         ctx.sandbox.id,
         ctx.agent_server_url,
-        hmac.digest(
-            _WORKSPACE_LIST_FINGERPRINT_KEY, ctx.session_api_key.encode(), 'sha256'
-        )
-        if ctx.session_api_key
-        else None,
+        SecretStr(ctx.session_api_key) if ctx.session_api_key else None,
     )
     latest = _workspace_listings.get(key)
     if latest is not None and not latest.started:
