@@ -32,6 +32,7 @@ from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth import get_user_id
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles import (
+    SEED_PROFILE_NAME,
     ACPAgentProfile,
     AgentProfileStoreProtocol,
     OpenHandsAgentProfile,
@@ -307,6 +308,10 @@ async def _read_member(async_session_maker, org_id, user_id):
         return result.scalars().first()
 
 
+def _profile_named(listing: AgentProfileListResponse, name: str):
+    return next(profile for profile in listing.profiles if profile.name == name)
+
+
 class TestAgentProfileRouterLifecycle:
     @pytest.mark.asyncio
     async def test_save_list_get_rename_activate_delete(
@@ -322,12 +327,13 @@ class TestAgentProfileRouterLifecycle:
             effective_org_id=org_id,
             user_id=uid,
         )
-        # list shows it
+        # list shows it alongside the member's seeded personal default
         listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
-        assert [p.name for p in listing.profiles] == ['reviewer']
-        profile_id = listing.profiles[0].id
+        assert [p.name for p in listing.profiles] == [SEED_PROFILE_NAME, 'reviewer']
+        reviewer = _profile_named(listing, 'reviewer')
+        profile_id = reviewer.id
         assert profile_id is not None
-        assert listing.profiles[0].llm_profile_ref == 'Default'
+        assert reviewer.llm_profile_ref == 'Default'
 
         # get detail (profile is the typed discriminated union, not a dict)
         detail = await get_agent_profile(
@@ -344,8 +350,9 @@ class TestAgentProfileRouterLifecycle:
             user_id=uid,
         )
         listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
-        assert listing.profiles[0].id == profile_id
-        assert listing.profiles[0].revision == 1
+        reviewer = _profile_named(listing, 'reviewer')
+        assert reviewer.id == profile_id
+        assert reviewer.revision == 1
 
         # rename preserves id
         await rename_agent_profile(
@@ -355,8 +362,8 @@ class TestAgentProfileRouterLifecycle:
             user_id=uid,
         )
         listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
-        assert listing.profiles[0].name == 'lead-reviewer'
-        assert listing.profiles[0].id == profile_id
+        reviewer = _profile_named(listing, 'lead-reviewer')
+        assert reviewer.id == profile_id
 
         # activate writes the per-member pointer (pointer-only)
         resp = await activate_agent_profile(
@@ -423,7 +430,7 @@ class TestDeleteClearsAllMemberPointers:
             user_id=uid,
         )
         listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
-        profile_id = listing.profiles[0].id
+        profile_id = _profile_named(listing, 'shared').id
         assert profile_id is not None
 
         # Both members activate the same profile independently.
@@ -566,19 +573,86 @@ class TestAgentProfileRouterErrors:
 
 class TestListAgentProfiles:
     @pytest.mark.asyncio
-    async def test_empty_store_returns_empty_list_no_implicit_write(
+    async def test_empty_personal_store_seeds_default_profile(
         self, async_session_maker, patch_agent_routes
     ):
-        """No auto-seed: an org with no profiles yet just gets an empty list,
-        and nothing is written (no shared profile, no pointer)."""
+        """The first personal list seeds a default profile without activating it."""
         org_id = patch_agent_routes
         uid = str(USER_ID)
 
         listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
 
         assert isinstance(listing, AgentProfileListResponse)
-        assert listing.profiles == []
+        assert [p.name for p in listing.profiles] == [SEED_PROFILE_NAME]
+        seeded = listing.profiles[0]
+        assert seeded.scope == 'personal'
+        assert seeded.llm_profile_ref == 'Default'
         assert listing.active_agent_profile_id is None
+        member = await _read_member(async_session_maker, org_id, USER_ID)
+        assert member.active_agent_profile_id is None
+        assert member.agent_profiles is not None
+
+    @pytest.mark.asyncio
+    async def test_listing_seed_preserves_composed_member_launch_settings(
+        self, async_session_maker, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        async with async_session_maker() as session:
+            org = await session.get(Org, org_id)
+            org.llm_profiles = {
+                'profiles': {
+                    'Default': {'model': 'gpt-4o', 'api_key': 'default-key'},
+                    'team': {'model': 'openai/gpt-5', 'api_key': 'team-key'},
+                },
+                'active': 'team',
+            }
+            user = await session.get(User, USER_ID)
+            user.enable_sound_notifications = True
+            member = await session.get(OrgMember, (org_id, USER_ID))
+            member.agent_settings_diff = {'llm': {'model': 'anthropic/claude-member'}}
+            await session.commit()
+
+        listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
+
+        assert listing.active_agent_profile_id is None
+        seeded = _profile_named(listing, SEED_PROFILE_NAME)
+        assert seeded.llm_profile_ref == 'team'
+
+        from storage.saas_settings_store import SaasSettingsStore
+
+        with _launch_store_patches(async_session_maker):
+            settings = await SaasSettingsStore(uid, effective_org_id=org_id).load(
+                resolve_agent_profile=True
+            )
+
+        assert settings is not None
+        assert settings.active_agent_profile_id is None
+        assert settings.agent_settings.llm.model == 'anthropic/claude-member'
+        member = await _read_member(async_session_maker, org_id, USER_ID)
+        assert member.active_agent_profile_id is None
+
+    @pytest.mark.asyncio
+    async def test_deleting_personal_default_reseeds_it(
+        self, async_session_maker, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        first = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
+        old_id = _profile_named(first, SEED_PROFILE_NAME).id
+
+        await delete_agent_profile(
+            name=SEED_PROFILE_NAME,
+            scope='personal',
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        second = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
+        seeded = _profile_named(second, SEED_PROFILE_NAME)
+        assert seeded.scope == 'personal'
+        assert seeded.id != old_id
+        assert second.active_agent_profile_id is None
         member = await _read_member(async_session_maker, org_id, USER_ID)
         assert member.active_agent_profile_id is None
 
@@ -597,7 +671,9 @@ class TestListAgentProfiles:
         )
         listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
 
-        assert [p.name for p in listing.profiles] == ['reviewer']
+        assert [p.name for p in listing.profiles] == [SEED_PROFILE_NAME, 'reviewer']
+        seeded = _profile_named(listing, SEED_PROFILE_NAME)
+        assert seeded.scope == 'personal'
         assert listing.active_agent_profile_id is None
 
     @pytest.mark.asyncio
@@ -619,6 +695,8 @@ class TestListAgentProfiles:
         listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
 
         assert listing.active_agent_profile_id == str(profile.id)
+        member = await _read_member(async_session_maker, org_id, USER_ID)
+        assert member.active_agent_profile_id is None
 
 
 # ── FK guard wired into the LLM-profile router ─────────────────────────────
@@ -937,9 +1015,10 @@ class TestResolveActiveAgentProfile:
             effective_org_id=org_id,
             user_id=uid,
         )
-        listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
-        override_id = listing.profiles[0].id
-        assert override_id is not None
+        detail = await get_agent_profile(
+            name='reviewer', scope='org', effective_org_id=org_id, user_id=uid
+        )
+        override_id = str(detail.profile.id)
         # The member has NO active pointer at all — the ambient default path
         # would return composed settings, not this profile.
         member_before = await _read_member(async_session_maker, org_id, USER_ID)
@@ -1254,8 +1333,10 @@ class TestNoWriteBackWithoutMutation:
             effective_org_id=org_id,
             user_id=uid,
         )
-        listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
-        valid_id = listing.profiles[0].id
+        detail = await get_agent_profile(
+            name='reviewer', scope='org', effective_org_id=org_id, user_id=uid
+        )
+        valid_id = str(detail.profile.id)
 
         # Simulate schema drift: a stored entry the current model rejects
         # (name violates min_length); it is hidden on load.
@@ -1495,7 +1576,10 @@ class TestAgentProfilesRouterAuthorizationBoundary:
             response = client.get('/api/agent-profiles')
 
         assert response.status_code == status.HTTP_200_OK
-        assert [p['name'] for p in response.json()['profiles']] == ['reviewer']
+        assert [p['name'] for p in response.json()['profiles']] == [
+            SEED_PROFILE_NAME,
+            'reviewer',
+        ]
 
     @pytest.mark.asyncio
     async def test_admin_can_save_profile_201(
@@ -1721,10 +1805,11 @@ async def test_member_can_manage_personal_profiles_without_editing_org(
         )
         assert response.status_code == 201
         listing = client.get('/api/agent-profiles').json()['profiles']
-        assert [(p['name'], p['scope']) for p in listing] == [
-            ('personal-coding', 'personal')
+        assert sorted((p['name'], p['scope']) for p in listing) == [
+            (SEED_PROFILE_NAME, 'personal'),
+            ('personal-coding', 'personal'),
         ]
-        pid = listing[0]['id']
+        pid = next(p['id'] for p in listing if p['name'] == 'personal-coding')
         assert client.post(f'/api/agent-profiles/{pid}/activate').status_code == 200
         member = await _read_member(async_session_maker, ORG_ID, USER_ID)
         assert member.active_agent_profile_id == pid
@@ -1776,7 +1861,10 @@ async def test_personal_profiles_are_not_visible_or_activatable_by_another_membe
         AsyncMock(return_value=_role('member')),
     ):
         client = TestClient(agent_profiles_app)
-        assert client.get('/api/agent-profiles').json()['profiles'] == []
+        listing = client.get('/api/agent-profiles').json()['profiles']
+        assert [(p['name'], p['scope']) for p in listing] == [
+            (SEED_PROFILE_NAME, 'personal')
+        ]
         assert client.get('/api/agent-profiles/private').status_code == 404
         assert client.post(f'/api/agent-profiles/{pid}/activate').status_code == 404
 
@@ -1797,7 +1885,8 @@ async def test_deactivate_clears_the_member_default_and_is_idempotent(
             ).status_code
             == 201
         )
-        pid = client.get('/api/agent-profiles').json()['profiles'][0]['id']
+        listing = client.get('/api/agent-profiles').json()['profiles']
+        pid = next(p['id'] for p in listing if p['name'] == SEED_PROFILE_NAME)
         assert client.post(f'/api/agent-profiles/{pid}/activate').status_code == 200
         assert (
             client.get('/api/agent-profiles').json()['active_agent_profile_id'] == pid

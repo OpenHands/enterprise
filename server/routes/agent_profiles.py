@@ -76,22 +76,29 @@ from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
 )
+from openhands.app_server.settings.settings_models import (
+    normalize_member_agent_settings_diff,
+)
 from openhands.app_server.user_auth import get_user_id, reject_service_account
 from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk.launch import LaunchRuntime, preview_launch
 from openhands.sdk.profiles import (
+    SEED_PROFILE_NAME,
     AgentProfile,
     AgentProfileDiagnostics,
     ProfileLimitExceeded,
+    build_seed_profile,
     safe_validation_error_detail,
     save_profile_preserving_identity,
     validate_agent_profile,
 )
 from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
+from openhands.sdk.settings import apply_agent_settings_diff
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.routes.org_models import OrgNotFoundError
 from server.verified_models.default_profile import (
+    DEFAULT_LLM_PROFILE_NAME,
     get_openhands_default_model_name,
     materialize_default_llm_profile,
 )
@@ -407,6 +414,123 @@ def _name_exists(profiles: AgentProfiles, name: str) -> bool:
     return True
 
 
+def _member_seed_agent_settings(org: Org, member: OrgMember):
+    org_settings = OrgStore.get_agent_settings_from_org(org)
+    member_diff = normalize_member_agent_settings_diff(
+        dict(member.agent_settings_diff or {})
+    )
+    member_diff.pop('mcp_config', None)
+    return apply_agent_settings_diff(org_settings, member_diff)
+
+
+def _default_llm_profile_ref(org: Org) -> str:
+    return load_llm_profiles(org).active or DEFAULT_LLM_PROFILE_NAME
+
+
+def _seed_personal_default_profile(
+    org: Org,
+    member: OrgMember,
+    personal: AgentProfiles,
+) -> AgentProfile | None:
+    if _name_exists(load_agent_profiles(org), SEED_PROFILE_NAME):
+        return None
+    profile = build_seed_profile(
+        _member_seed_agent_settings(org, member),
+        _default_llm_profile_ref(org),
+    )
+    try:
+        saved = save_profile_preserving_identity(
+            personal, profile, max_profiles=MAX_AGENT_PROFILES
+        )
+    except ProfileLimitExceeded:
+        logger.warning(
+            'Could not seed personal default agent profile for org %s member %s: '
+            'profile limit reached',
+            org.id,
+            member.user_id,
+        )
+        return None
+    except FileExistsError:
+        try:
+            return personal.load(SEED_PROFILE_NAME)
+        except FileNotFoundError:
+            return None
+    logger.info(
+        'Seeded personal default agent profile for org %s member %s (id=%s)',
+        org.id,
+        member.user_id,
+        saved.id,
+    )
+    return saved
+
+
+def _profile_by_id(
+    profile_id: str | None,
+    personal: AgentProfiles,
+    org_profiles: AgentProfiles,
+) -> AgentProfile | None:
+    if profile_id is None:
+        return None
+    return personal.profiles.get(profile_id) or org_profiles.profiles.get(profile_id)
+
+
+def _first_available_profile(
+    personal: AgentProfiles, org_profiles: AgentProfiles
+) -> AgentProfile | None:
+    return next(
+        (
+            profile
+            for profile in (
+                *personal.profiles.values(),
+                *org_profiles.profiles.values(),
+            )
+        ),
+        None,
+    )
+
+
+def _ensure_personal_default_agent_profile(
+    org: Org,
+    member: OrgMember,
+    personal: AgentProfiles,
+) -> str | None:
+    org_profiles = load_agent_profiles(org)
+    active_profile = _profile_by_id(
+        member.active_agent_profile_id, personal, org_profiles
+    )
+    if active_profile is not None:
+        return member.active_agent_profile_id
+
+    org_active = org_profiles.profiles.get(org_profiles.active or '')
+    if member.active_agent_profile_id is None:
+        if org_active is not None:
+            return org_profiles.active
+        if not _name_exists(personal, SEED_PROFILE_NAME):
+            _seed_personal_default_profile(org, member, personal)
+        return None
+
+    if org_active is not None:
+        member.active_agent_profile_id = org_profiles.active
+        _sync_member_agent_kind(org, member, org_active)
+        return org_profiles.active
+
+    target: AgentProfile | None = None
+    try:
+        target = personal.load(SEED_PROFILE_NAME)
+    except FileNotFoundError:
+        try:
+            target = org_profiles.load(SEED_PROFILE_NAME)
+        except FileNotFoundError:
+            target = _seed_personal_default_profile(org, member, personal)
+
+    if target is None:
+        target = _first_available_profile(personal, org_profiles)
+    member.active_agent_profile_id = str(target.id) if target is not None else None
+    if target is not None:
+        _sync_member_agent_kind(org, member, target)
+    return member.active_agent_profile_id
+
+
 def _reject_org_owned_name(org: Org, personal: AgentProfiles, name: str) -> None:
     """409 when the org collection owns ``name`` and this member does not.
 
@@ -616,23 +740,26 @@ async def list_agent_profiles(
     """List agent profiles and the effective active pointer for this member.
 
     Returns the member's personal profiles followed by the org's shared ones,
-    each summary tagged with its ``scope``. No implicit writes: an org with no
-    profiles yet just returns an empty list. Profile creation is always an
-    explicit ``save_agent_profile`` call.
+    each summary tagged with its ``scope``. When no org-wide active profile is
+    available, the member's personal collection gets a seeded ``default``
+    profile, but a missing pointer stays missing so conversation launches keep
+    using composed org and member settings until the member activates a profile.
     """
-    org, member = await _get_org_and_member(effective_org_id, user_id)
-    profiles = load_agent_profiles(org)
-    personal = _scoped_collection('personal', org, member)
-    member_active = member.active_agent_profile_id if member is not None else None
-    active_id = member_active or profiles.active
+    async with _member_agent_profiles_transaction(effective_org_id, user_id) as (
+        _session,
+        org,
+        member,
+        personal,
+    ):
+        profiles = load_agent_profiles(org)
+        active_id = _ensure_personal_default_agent_profile(org, member, personal)
+        personal_summaries = personal.list_summaries()
+        org_summaries = profiles.list_summaries()
 
     return AgentProfileListResponse(
         profiles=[
-            *(
-                AgentProfileInfo(**s, scope='personal')
-                for s in personal.list_summaries()
-            ),
-            *(AgentProfileInfo(**s, scope='org') for s in profiles.list_summaries()),
+            *(AgentProfileInfo(**s, scope='personal') for s in personal_summaries),
+            *(AgentProfileInfo(**s, scope='org') for s in org_summaries),
         ],
         active_agent_profile_id=active_id,
         org_default_agent_profile_id=profiles.active,
@@ -735,16 +862,18 @@ async def delete_agent_profile(
     """
     async with _scoped_transaction(scope, effective_org_id, user_id) as (
         session,
-        _org,
+        org,
         member,
         profiles,
     ):
         deleted_id = _delete_by_name(profiles, name)
+        deleted_active_profile = False
         if deleted_id is None:
             pass
         elif member is not None:
             # Personal: only the owner can point at it.
-            if member.active_agent_profile_id == deleted_id:
+            deleted_active_profile = member.active_agent_profile_id == deleted_id
+            if deleted_active_profile:
                 member.active_agent_profile_id = None
         else:
             # Clear the pointer for every member who had this profile active,
@@ -758,6 +887,8 @@ async def delete_agent_profile(
                 )
                 .values(active_agent_profile_id=None)
             )
+        if member is not None and (name == SEED_PROFILE_NAME or deleted_active_profile):
+            _ensure_personal_default_agent_profile(org, member, profiles)
 
     logger.info(
         "Deleted %s agent profile '%s' for org %s", scope, name, effective_org_id
