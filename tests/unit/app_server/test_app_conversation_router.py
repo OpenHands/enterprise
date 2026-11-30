@@ -76,6 +76,7 @@ from openhands.app_server.settings.llm_profiles import LLMProfiles
 from openhands.app_server.settings.settings_models import Settings
 from openhands.sdk.llm import LLM
 from openhands.sdk.mcp.config import MCPServer
+from openhands.sdk.secret import StaticSecret
 from openhands.sdk.settings import (
     ACP_PROVIDERS,
     ACPAgentSettings,
@@ -1620,7 +1621,10 @@ class TestConversationScopedConfigurationEndpoints:
                 conversation_id=conv_id,
                 request=AddConversationSecretsRequest(
                     secret_names=['SAVED_SECRET'],
-                    secrets={'INLINE_SECRET': SecretStr('inline-value')},
+                    secrets={
+                        'INLINE_SECRET': SecretStr('inline-value'),
+                        'STATIC_SECRET': StaticSecret(value=SecretStr('static-value')),
+                    },
                 ),
                 user_secrets_store=secrets_store,
                 app_conversation_service=MagicMock(),
@@ -1640,6 +1644,19 @@ class TestConversationScopedConfigurationEndpoints:
         assert payload['INLINE_SECRET']['kind'] == 'StaticSecret'
         assert payload['INLINE_SECRET']['value'] == 'inline-value'
         assert payload['INLINE_SECRET']['scope'] == 'personal'
+        assert payload['STATIC_SECRET']['kind'] == 'StaticSecret'
+        assert payload['STATIC_SECRET']['value'] == 'static-value'
+
+    def test_add_secrets_request_accepts_static_secret_objects(self):
+        request = AddConversationSecretsRequest.model_validate(
+            {
+                'secrets': {
+                    'STATIC_SECRET': {'kind': 'StaticSecret', 'value': 'static-value'}
+                }
+            }
+        )
+
+        assert isinstance(request.secrets['STATIC_SECRET'], StaticSecret)
 
     async def test_add_secrets_returns_404_for_unknown_saved_secret(self):
         secrets_store = MagicMock()

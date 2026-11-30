@@ -951,7 +951,11 @@ def _select_existing_conversation_secrets(
     }
 
 
-def _serialize_custom_conversation_secret(value: SecretStr) -> dict[str, Any]:
+def _serialize_custom_conversation_secret(
+    value: SecretStr | StaticSecret,
+) -> dict[str, Any]:
+    if isinstance(value, StaticSecret):
+        return _serialize_static_secret(value)
     return _serialize_static_secret(
         StaticSecret(
             value=value,
@@ -1018,12 +1022,12 @@ async def add_conversation_secrets(
     conversation_id: UUID,
     request: AddConversationSecretsRequest,
     user_secrets_store: SecretsStore = Depends(get_secrets_store),
-    app_conversation_service: AppConversationService = Depends(
-        depends_app_conversation_service
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
     ),
-    sandbox_service: SandboxService = Depends(depends_sandbox_service),
-    sandbox_spec_service: SandboxSpecService = Depends(depends_sandbox_spec_service),
-    httpx_client: httpx.AsyncClient = Depends(depends_httpx_client),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+    httpx_client: httpx.AsyncClient = httpx_client_dependency,
 ) -> Success:
     """Attach saved or one-off secrets to a running conversation only.
 
@@ -1069,12 +1073,12 @@ async def add_conversation_mcp_servers(
     conversation_id: UUID,
     request: AddConversationMcpServersRequest,
     user_settings: Settings | None = Depends(get_user_settings),
-    app_conversation_service: AppConversationService = Depends(
-        depends_app_conversation_service
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
     ),
-    sandbox_service: SandboxService = Depends(depends_sandbox_service),
-    sandbox_spec_service: SandboxSpecService = Depends(depends_sandbox_spec_service),
-    httpx_client: httpx.AsyncClient = Depends(depends_httpx_client),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+    httpx_client: httpx.AsyncClient = httpx_client_dependency,
 ) -> Success:
     """Attach saved or one-off MCP servers to a running conversation only.
 

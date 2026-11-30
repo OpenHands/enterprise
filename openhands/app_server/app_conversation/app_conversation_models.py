@@ -50,6 +50,7 @@ from openhands.sdk.llm import MetricsSnapshot
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.plugin import PluginSource
 from openhands.sdk.profiles import LaunchedAgentProfile
+from openhands.sdk.secret import StaticSecret
 from openhands.sdk.tool import ClientToolSpec
 
 __all__ = ['SandboxGroupingStrategy']
@@ -703,7 +704,7 @@ class AddConversationSecretsRequest(BaseModel):
         default_factory=list,
         description='Names of existing personal or organization secrets to attach.',
     )
-    secrets: dict[str, SecretStr] = Field(
+    secrets: dict[str, SecretStr | StaticSecret] = Field(
         default_factory=dict,
         description=(
             'One-off secret values to attach only to this conversation. These are '
@@ -725,8 +726,8 @@ class AddConversationSecretsRequest(BaseModel):
     @field_validator('secrets')
     @classmethod
     def validate_custom_secret_names(
-        cls, values: dict[str, SecretStr]
-    ) -> dict[str, SecretStr]:
+        cls, values: dict[str, SecretStr | StaticSecret]
+    ) -> dict[str, SecretStr | StaticSecret]:
         for value in values:
             validate_env_var_name(value, field_name='secret name')
         return values
