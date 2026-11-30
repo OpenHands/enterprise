@@ -92,7 +92,7 @@ app.add_middleware(CacheControlMiddleware)
 app.add_middleware(
     RateLimitMiddleware,
     rate_limiter=InMemoryRateLimiter(
-        requests=int(os.getenv('RATE_LIMIT_API_REQUESTS_PER_SECOND', '20')), seconds=1
+        requests=int(os.getenv('RATE_LIMIT_API_REQUESTS_PER_SECOND', '10')), seconds=1
     ),
 )
 # OHE-2815: must be added last so the header is applied to every response,
