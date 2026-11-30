@@ -1,16 +1,22 @@
 import { http, HttpResponse } from "msw";
-import type { ServiceAccount } from "#/api/organization-service/service-accounts.api";
+import type {
+  ServiceAccount,
+  ServiceAccountGitConnection,
+  ServiceAccountGitConnectionUpsert,
+} from "#/api/organization-service/service-accounts.api";
 import { CustomSecretWithoutValue } from "#/api/secrets-service.types";
 
 interface MockServiceAccountState {
   accounts: ServiceAccount[];
   /** Secret names and descriptions per service account id. Values are never stored. */
   secrets: Map<string, CustomSecretWithoutValue[]>;
+  gitConnections: Map<string, ServiceAccountGitConnection>;
 }
 
 const createState = (): MockServiceAccountState => ({
   accounts: [],
   secrets: new Map(),
+  gitConnections: new Map(),
 });
 
 let nextId = 1;
@@ -139,6 +145,41 @@ export const SERVICE_ACCOUNT_HANDLERS = [
     );
     if (index < 0) return notFound();
     state.accounts.splice(index, 1);
+    return new HttpResponse(null, { status: 204 });
+  }),
+
+  http.get(`${BASE}/:saId/git-connection`, ({ params }) => {
+    const state = getState(String(params.orgId));
+    return HttpResponse.json(
+      state.gitConnections.get(String(params.saId)) ?? null,
+    );
+  }),
+
+  http.put(`${BASE}/:saId/git-connection`, async ({ params, request }) => {
+    const state = getState(String(params.orgId));
+    const saId = String(params.saId);
+    const body = (await request.json()) as ServiceAccountGitConnectionUpsert;
+    const connection: ServiceAccountGitConnection =
+      body.provider === "github"
+        ? {
+            provider: body.provider,
+            host: null,
+            github_app_id: body.app_id,
+            github_installation_id: body.installation_id,
+          }
+        : {
+            provider: body.provider,
+            host: body.host,
+            github_app_id: null,
+            github_installation_id: null,
+          };
+    state.gitConnections.set(saId, connection);
+    return HttpResponse.json(connection);
+  }),
+
+  http.delete(`${BASE}/:saId/git-connection`, ({ params }) => {
+    const state = getState(String(params.orgId));
+    state.gitConnections.delete(String(params.saId));
     return new HttpResponse(null, { status: 204 });
   }),
 

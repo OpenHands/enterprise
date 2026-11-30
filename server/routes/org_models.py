@@ -16,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     _load_persisted_agent_settings,
@@ -647,6 +648,33 @@ class ServiceAccountSecretUpsert(BaseModel):
 
     value: SecretStr
     description: str | None = None
+
+
+class GitHubAppServiceAccountGitConnection(BaseModel):
+    provider: Literal['github']
+    app_id: int = Field(gt=0)
+    installation_id: int = Field(gt=0)
+    private_key: SecretStr
+
+
+class BitbucketDataCenterServiceAccountGitConnection(BaseModel):
+    provider: Literal['bitbucket_data_center']
+    host: str = Field(min_length=1, max_length=2048)
+    token: SecretStr
+
+
+ServiceAccountGitConnectionUpsert = Annotated[
+    GitHubAppServiceAccountGitConnection
+    | BitbucketDataCenterServiceAccountGitConnection,
+    Field(discriminator='provider'),
+]
+
+
+class ServiceAccountGitConnectionResponse(BaseModel):
+    provider: ProviderType
+    host: str | None = None
+    github_app_id: int | None = None
+    github_installation_id: int | None = None
 
 
 class ServiceAccountPage(BaseModel):

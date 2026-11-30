@@ -1181,6 +1181,22 @@ class SaasUserAuth(UserAuth):
         logger.debug('saas_user_auth_get_provider_tokens')
         if self.provider_tokens is not None:
             return self.provider_tokens
+        if self.is_service_account():
+            from server.services.service_account_git_connection_service import (
+                ServiceAccountGitConnectionService,
+            )
+
+            org_id = await self.get_effective_org_id()
+            managed = (
+                await ServiceAccountGitConnectionService().get_provider_token(
+                    org_id, UUID(self.user_id)
+                )
+                if org_id is not None
+                else None
+            )
+            managed_tokens = {managed[0]: managed[1]} if managed else {}
+            self.provider_tokens = MappingProxyType(managed_tokens)
+            return self.provider_tokens
         if self.oauth_v2_cookie:
             return await self._v2_get_provider_tokens()
         provider_tokens: dict[ProviderType, ProviderToken] = {}
