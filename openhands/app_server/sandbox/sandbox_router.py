@@ -28,6 +28,7 @@ from openhands.app_server.app_conversation.codex_credential_binding import (
 )
 from openhands.app_server.config import (
     depends_sandbox_service,
+    depends_sandbox_spec_service,
     depends_user_context,
     get_app_conversation_service,
     get_global_config,
@@ -41,10 +42,13 @@ from openhands.app_server.sandbox.sandbox_models import (
     SandboxPage,
     SecretNameItem,
     SecretNamesResponse,
+    StartedSandboxInfo,
 )
 from openhands.app_server.sandbox.sandbox_service import (
     SandboxService,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
+from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.sandbox.session_auth import validate_session_key
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_router import _secrets_write_lock
@@ -75,6 +79,7 @@ router = APIRouter(
     prefix='/sandboxes', tags=['Sandbox'], dependencies=get_dependencies()
 )
 sandbox_service_dependency = depends_sandbox_service()
+sandbox_spec_service_dependency = depends_sandbox_spec_service()
 user_context_dependency = depends_user_context()
 db_session_dependency = depends_db_session()
 
@@ -115,19 +120,99 @@ async def batch_get_sandboxes(
 # Write Methods
 
 
-@router.post('')
+@router.post(
+    '',
+    responses={
+        400: {'description': 'Both sandbox_spec_id and agent_profile_id were given'},
+        404: {'description': "The Agent Profile is not in the caller's organization"},
+        422: {'description': "The Agent Profile's sandbox spec is not available"},
+    },
+)
 async def start_sandbox(
     sandbox_spec_id: str | None = None,
+    agent_profile_id: Annotated[
+        str | None,
+        Query(
+            description=(
+                "Start the sandbox on this Agent Profile's sandbox spec, or on "
+                "the organization's default when the profile names none."
+            )
+        ),
+    ] = None,
     user_context: UserContext = user_context_dependency,
     sandbox_service: SandboxService = sandbox_service_dependency,
-) -> SandboxInfo:
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+) -> StartedSandboxInfo:
     # A client that starts a sandbox here starts its conversations on the
     # sandbox itself, which the check in the conversation start never sees.
     from server.licensing.limits import require_can_start_conversation
 
+    if sandbox_spec_id is not None and agent_profile_id is not None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            detail='Pass either sandbox_spec_id or agent_profile_id, not both.',
+        )
     await require_can_start_conversation(await user_context.get_user_id())
-    info = await sandbox_service.start_sandbox(sandbox_spec_id)
-    return info
+    profile_sandbox = None
+    launched_profile_id = None
+    if agent_profile_id is not None:
+        launched_profile_id, profile_sandbox = await _resolve_profile_sandbox(
+            agent_profile_id, user_context
+        )
+    if profile_sandbox is not None:
+        sandbox_spec_id = await _profile_sandbox_spec_id(
+            profile_sandbox, sandbox_spec_service
+        )
+    info = await sandbox_service.start_sandbox(
+        sandbox_spec_id, profile_sandbox=profile_sandbox
+    )
+    return StartedSandboxInfo(**info.model_dump(), agent_profile_id=launched_profile_id)
+
+
+async def _resolve_profile_sandbox(
+    agent_profile_id: str, user_context: UserContext
+) -> tuple[str | None, AgentProfileSandboxSpec | None]:
+    """Resolve the profile as a conversation launch in the same org would.
+
+    Raises the launch's errors (404 for a profile outside the caller's
+    organization). Returns no snapshot when the profile was not applied
+    (Agent Profiles off, or no profile store), so the start keeps its usual
+    spec resolution.
+    """
+    user = await user_context.get_user_info(override_agent_profile_id=agent_profile_id)
+    launched = user.active_agent_profile_id
+    if launched is None or launched.lower() != agent_profile_id.lower():
+        return None, None
+    return launched, AgentProfileSandboxSpec(
+        spec_id=user.active_agent_profile_sandbox_spec_id
+    )
+
+
+async def _profile_sandbox_spec_id(
+    profile_sandbox: AgentProfileSandboxSpec,
+    sandbox_spec_service: SandboxSpecService,
+) -> str:
+    """The spec of an explicitly chosen profile, ahead of any saved default.
+
+    A profile without a spec gets the organization's default, then the
+    deployment's. A spec the organization may not use is an error rather than
+    a silent fallback to another environment.
+    """
+    if profile_sandbox.spec_id is None:
+        return (await sandbox_spec_service.get_default_sandbox_spec()).id
+    if await sandbox_spec_service.get_sandbox_spec(profile_sandbox.spec_id) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                'code': 'agent_profile_sandbox_spec_unavailable',
+                'message': (
+                    f'Sandbox spec {profile_sandbox.spec_id!r} of the selected '
+                    'Agent Profile is not available. Choose another sandbox '
+                    'spec for the profile.'
+                ),
+            },
+        )
+    return profile_sandbox.spec_id
 
 
 @router.post('/{sandbox_id}/pause', responses={404: {'description': 'Item not found'}})

@@ -121,6 +121,19 @@ class SandboxInfo(BaseModel):
     )
 
 
+class StartedSandboxInfo(SandboxInfo):
+    """A sandbox the start endpoint created."""
+
+    agent_profile_id: str | None = Field(
+        default=None,
+        description=(
+            'The Agent Profile whose sandbox spec rule chose the sandbox spec, '
+            'when the request named one and Agent Profiles are enabled. None '
+            'otherwise.'
+        ),
+    )
+
+
 class SandboxPage(BaseModel):
     items: list[SandboxInfo]
     next_page_id: str | None = None
