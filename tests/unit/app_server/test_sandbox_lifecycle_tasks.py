@@ -4,6 +4,7 @@ The providers are the fakes from the lifecycle contract tests. The rows are
 real, and so is the row locking.
 """
 
+import asyncio
 import contextlib
 import logging
 import threading
@@ -658,6 +659,130 @@ class TestCheckArchivesBeforeReap:
         assert decision.action == Action.DELETE
         # REQUIRED + lookup failure: keep the sandbox for a retry.
         assert await _reload(db_session, harness.sandbox_id) is not None
+
+    async def test_slow_best_effort_capture_does_not_wedge_the_pause(
+        self, harness, db_session, add_sandbox, monkeypatch
+    ):
+        # Regression: a capture slower than the per-capture budget must NOT
+        # escape the archive step and cancel the check job's timeout, or the
+        # pause never runs (the bot's blocking finding). Best-effort mode
+        # treats the timeout as a capture failure and proceeds to pause.
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
+        monkeypatch.delenv('RUNTIME_FILE_ARCHIVE_REQUIRED', raising=False)
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
+        info_service = _conversations_info_service(
+            [_conversation(harness.sandbox_id, workspace_path='/workspace')]
+        )
+
+        async def _slow_archive(
+            sandbox_id, *, conversation_id=None, workspace_path=None
+        ):
+            # Slower than the per-capture budget the test patches in below.
+            await asyncio.sleep(5)
+            return True
+
+        service = harness.service(db_session)
+        service.httpx_client = FakeAgentServer(idle_time=30 * 60)  # type: ignore[assignment]
+        service.archive_conversation_workspace = _slow_archive  # type: ignore[assignment]
+
+        with (
+            patch.object(tasks, 'ARCHIVE_CAPTURE_TIMEOUT_SECONDS', 0.05),
+            patch.object(tasks, 'ARCHIVE_STEP_BUDGET_SECONDS', 0.1),
+        ):
+            decision = await _check(
+                harness,
+                db_session,
+                service.httpx_client,
+                sandbox_service=service,
+                conversation_info_service=info_service,
+            )
+
+        assert decision.action == Action.PAUSE
+        # Best-effort timeout -> the pause proceeded instead of wedging.
+        assert await _live_status(harness, db_session) == SandboxStatus.PAUSED
+
+    async def test_slow_required_capture_defers_the_pause(
+        self, harness, db_session, add_sandbox, monkeypatch
+    ):
+        # REQUIRED mode: a capture that blows the per-capture budget is a
+        # capture failure, so the sandbox is left for the next sweep to retry —
+        # not torn down with uncaptured work, and not wedged inside the check
+        # timeout.
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_REQUIRED', 'true')
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
+        info_service = _conversations_info_service(
+            [_conversation(harness.sandbox_id, workspace_path='/workspace')]
+        )
+
+        async def _slow_archive(
+            sandbox_id, *, conversation_id=None, workspace_path=None
+        ):
+            await asyncio.sleep(5)
+            return True
+
+        service = harness.service(db_session)
+        service.httpx_client = FakeAgentServer(idle_time=30 * 60)  # type: ignore[assignment]
+        service.archive_conversation_workspace = _slow_archive  # type: ignore[assignment]
+
+        with (
+            patch.object(tasks, 'ARCHIVE_CAPTURE_TIMEOUT_SECONDS', 0.05),
+            patch.object(tasks, 'ARCHIVE_STEP_BUDGET_SECONDS', 0.1),
+        ):
+            decision = await _check(
+                harness,
+                db_session,
+                service.httpx_client,
+                sandbox_service=service,
+                conversation_info_service=info_service,
+            )
+
+        assert decision.action == Action.PAUSE
+        # REQUIRED + timeout: defer for the next sweep, runtime left RUNNING.
+        row = await _reload(db_session, harness.sandbox_id)
+        assert row.lifecycle_state == LifecycleState.RUNNING
+        assert await _live_status(harness, db_session) == SandboxStatus.RUNNING
+
+    async def test_step_budget_bounds_many_slow_captures(
+        self, harness, db_session, add_sandbox, monkeypatch
+    ):
+        # A grouped sandbox with many conversations, each capture fast enough to
+        # fit its per-capture budget but together blowing the step budget. The
+        # step budget bounds the whole archive step so the pause is not wedged.
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
+        monkeypatch.delenv('RUNTIME_FILE_ARCHIVE_REQUIRED', raising=False)
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
+        conversations = [
+            _conversation(harness.sandbox_id, workspace_path='/workspace')
+            for _ in range(10)
+        ]
+        info_service = _conversations_info_service(conversations)
+
+        async def _archive(sandbox_id, *, conversation_id=None, workspace_path=None):
+            # Each capture fits its per-capture budget, but 10 * 0.04 > step
+            # budget, so the step budget fires mid-way.
+            await asyncio.sleep(0.04)
+            return True
+
+        service = harness.service(db_session)
+        service.httpx_client = FakeAgentServer(idle_time=30 * 60)  # type: ignore[assignment]
+        service.archive_conversation_workspace = _archive  # type: ignore[assignment]
+
+        with (
+            patch.object(tasks, 'ARCHIVE_CAPTURE_TIMEOUT_SECONDS', 0.1),
+            patch.object(tasks, 'ARCHIVE_STEP_BUDGET_SECONDS', 0.05),
+        ):
+            decision = await _check(
+                harness,
+                db_session,
+                service.httpx_client,
+                sandbox_service=service,
+                conversation_info_service=info_service,
+            )
+
+        assert decision.action == Action.PAUSE
+        # Step budget fired -> best-effort proceeds to pause (no wedge).
+        assert await _live_status(harness, db_session) == SandboxStatus.PAUSED
 
 
 class TestSweep:

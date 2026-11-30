@@ -49,7 +49,24 @@ _logger = logging.getLogger(__name__)
 # The most checks one sweep queues. The longest-inactive sandboxes go first,
 # and the next sweep, a minute later, picks up the rest.
 SWEEP_BATCH_SIZE = 1000
+# The whole check job runs inside asyncio.timeout(CHECK_TIMEOUT_SECONDS). The
+# archive step must give up before that deadline cancels it, or a slow capture
+# wedges the pause/delete forever (CancelledError escapes ``except Exception``
+# and the transaction rolls back, so pause_sandbox/delete_sandbox never run).
 CHECK_TIMEOUT_SECONDS = 120
+# Budget for ONE conversation's capture inside the archive step. The real
+# capture can take much longer (``_archive_timeout`` defaults to 660s for the
+# agent-server git build on large repos), but that is for the *delete
+# finalizer's* detached capture. The idle-reap path runs inside the check
+# timeout, so bound each capture well under it; a timeout is treated as a
+# best-effort failure (proceed) unless archiving is REQUIRED (defer for retry).
+ARCHIVE_CAPTURE_TIMEOUT_SECONDS = 60
+# Overall budget for the archive step across every conversation on a sandbox. A
+# grouped sandbox can reference up to 100 conversations, so a per-capture bound
+# alone does not keep the step under the check timeout. This budget sits between
+# the per-capture timeout and CHECK_TIMEOUT_SECONDS so the step gives up (and
+# proceeds/defers per REQUIRED) before the outer timeout cancels it.
+ARCHIVE_STEP_BUDGET_SECONDS = 90
 
 lifecycle = Blueprint()
 
@@ -203,7 +220,9 @@ async def _archive_conversations_for_sandbox(
     that could not confirm a capture returns False so the caller leaves the
     sandbox (and its runtime) for the next sweep to retry — the durability
     backstop. Missing conversations, disabled archiving, or best-effort failures
-    return True. Never raises.
+    return True. Each capture (and the step as a whole) is bounded by a time
+    budget so a slow capture never wedges the pause/delete inside the check
+    job's timeout. Never raises.
     """
     if not workspace_archive.archive_enabled():
         return True
@@ -224,27 +243,96 @@ async def _archive_conversations_for_sandbox(
         # to capture, proceed.
         return True
     safe_to_reap = True
-    for info in page.items:
-        workspace_path = info.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY)
-        try:
-            archived = await sandbox_service.archive_conversation_workspace(
+    try:
+        async with asyncio.timeout(ARCHIVE_STEP_BUDGET_SECONDS):
+            for info in page.items:
+                workspace_path = info.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY)
+                archived = await _capture_with_timeout(
+                    sandbox_service,
+                    sandbox_id,
+                    conversation_id=info.id.hex,
+                    workspace_path=workspace_path,
+                )
+                if not archived:
+                    safe_to_reap = False
+                    _logger.warning(
+                        'sandbox_lifecycle.archive_required_failed',
+                        extra={
+                            'sandbox_id': sandbox_id,
+                            'conversation_id': str(info.id),
+                        },
+                    )
+    except TimeoutError:
+        # The whole archive step ran out of budget (many conversations, or a
+        # few slow ones). A grouped sandbox can reference up to 100
+        # conversations; without this bound the outer check timeout would
+        # cancel the capture mid-flight and wedge the reap. Treat the budget
+        # running out as a capture failure for the conversations not yet
+        # captured: best-effort proceeds, REQUIRED defers for the next sweep.
+        _logger.warning(
+            'sandbox_lifecycle.archive_step_timed_out',
+            extra={
+                'sandbox_id': sandbox_id,
+                'budget_seconds': ARCHIVE_STEP_BUDGET_SECONDS,
+            },
+        )
+        safe_to_reap = safe_to_reap and not workspace_archive.archive_required()
+    return safe_to_reap
+
+
+async def _capture_with_timeout(
+    sandbox_service: ManagedSandboxService,
+    sandbox_id: str,
+    *,
+    conversation_id: str,
+    workspace_path: str | None,
+) -> bool:
+    """Run one conversation's capture inside the per-capture time budget.
+
+    The capture can legitimately take much longer than the check job's 120s
+    timeout (``workspace_archive._archive_timeout`` defaults to 660s for the
+    agent-server git build on large repos, and the Docker delete path resumes a
+    stopped container and waits up to 60s for it to become healthy). Left
+    unbounded, the archive-step budget (or the outer check timeout) cancels the
+    capture mid-flight: ``CancelledError`` escapes ``except Exception``, the
+    transaction rolls back, and pause/delete never run — so a slow capture
+    wedges the reap forever, regardless of ``RUNTIME_FILE_ARCHIVE_REQUIRED``.
+
+    Bound each capture well under the archive-step budget. A timeout is a
+    capture failure: in best-effort mode the reap proceeds (the workspace stays
+    in the container, and the runtime-api idle capture covers Helm-remote); in
+    REQUIRED mode the sandbox is left for the next sweep to retry. Never raises.
+    """
+    try:
+        async with asyncio.timeout(ARCHIVE_CAPTURE_TIMEOUT_SECONDS):
+            return await sandbox_service.archive_conversation_workspace(
                 sandbox_id,
-                conversation_id=info.id.hex,
+                conversation_id=conversation_id,
                 workspace_path=workspace_path,
             )
-        except Exception:
-            _logger.exception(
-                'sandbox_lifecycle.archive_conversation_failed',
-                extra={'sandbox_id': sandbox_id, 'conversation_id': str(info.id)},
-            )
-            archived = False
-        if not archived:
-            safe_to_reap = False
-            _logger.warning(
-                'sandbox_lifecycle.archive_required_failed',
-                extra={'sandbox_id': sandbox_id, 'conversation_id': str(info.id)},
-            )
-    return safe_to_reap
+    except TimeoutError:
+        _logger.warning(
+            'sandbox_lifecycle.archive_capture_timed_out',
+            extra={
+                'sandbox_id': sandbox_id,
+                'conversation_id': conversation_id,
+                'timeout_seconds': ARCHIVE_CAPTURE_TIMEOUT_SECONDS,
+            },
+        )
+        return not workspace_archive.archive_required()
+    except asyncio.CancelledError:
+        # The outer check timeout (or shutdown) cancels an in-flight capture by
+        # raising CancelledError — a BaseException ``except Exception`` misses.
+        # Re-raise so the archive-step budget or check job sees the cancellation
+        # and can turn it into a bounded timeout, instead of swallowing it and
+        # proceeding as if the capture had completed.
+        raise
+    except Exception:
+        _logger.exception(
+            'sandbox_lifecycle.archive_conversation_failed',
+            extra={'sandbox_id': sandbox_id, 'conversation_id': conversation_id},
+        )
+        return not workspace_archive.archive_required()
 
 
 async def check_sandbox(
