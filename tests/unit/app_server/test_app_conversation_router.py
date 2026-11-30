@@ -1048,6 +1048,12 @@ def _make_response(json_body=None, status_code=200) -> MagicMock:
     return response
 
 
+_AGENT_SERVER_CAPABILITIES = [
+    'conversation_mcp_install_v1',
+    'conversation_model_router_routes_v1',
+]
+
+
 def _make_httpx_client(
     post_return=None,
     post_side_effect=None,
@@ -1060,7 +1066,16 @@ def _make_httpx_client(
     else:
         response = post_return or _make_response()
         client.post = AsyncMock(return_value=response)
-    client.get = AsyncMock(return_value=get_return or _make_response({'routes': []}))
+    client.get = AsyncMock(
+        return_value=get_return
+        or _make_response(
+            {
+                'routes': [],
+                'version': '1.65.0',
+                'capabilities': _AGENT_SERVER_CAPABILITIES,
+            }
+        )
+    )
     client.patch = AsyncMock(return_value=patch_return or _make_response())
     return client
 
@@ -1131,6 +1146,36 @@ class TestSwitchConversationProfile:
 
         assert exc_info.value.status_code == status.HTTP_409_CONFLICT
         assert 'paused' in exc_info.value.detail.lower()
+
+    async def test_returns_409_when_runtime_lacks_model_router_capability(self):
+        settings = _make_settings_with_profile()
+        conv_id = uuid4()
+        client = _make_httpx_client(
+            get_return=_make_response({'version': '1.62.0', 'capabilities': []})
+        )
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await switch_conversation_profile(
+                conversation_id=conv_id,
+                request=SwitchProfileRequest(profile_name='gpt-5'),
+                user_settings=settings,
+                user_context=_make_user_context(),
+                app_conversation_service=MagicMock(),
+                app_conversation_info_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+        assert 'agent-server 1.62.0' in exc_info.value.detail
+        client.post.assert_not_awaited()
 
     async def test_propagates_status_when_conversation_not_reachable(self):
         """A JSONResponse from the helper is mirrored as an HTTPException."""
@@ -1735,6 +1780,35 @@ class TestConversationScopedConfigurationEndpoints:
         assert payload['saved']['headers']['Authorization'] == 'Bearer saved'
         assert payload['inline']['url'] == 'https://inline.example/mcp'
         assert payload['inline']['headers']['X-Token'] == 'inline-token'
+
+    async def test_add_mcp_servers_returns_409_when_runtime_lacks_capability(self):
+        conv_id = uuid4()
+        client = _make_httpx_client(
+            get_return=_make_response({'version': '1.62.0', 'capabilities': []})
+        )
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_mcp_servers(
+                conversation_id=conv_id,
+                request=AddConversationMcpServersRequest(
+                    mcp_servers={'inline': MCPServer(url='https://inline.example/mcp')}
+                ),
+                user_settings=Settings(),
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+        assert 'agent-server 1.62.0' in exc_info.value.detail
+        client.post.assert_not_awaited()
 
     async def test_add_mcp_servers_returns_404_for_unknown_saved_server(self):
         settings = Settings(agent_settings=OpenHandsAgentSettings(mcp_config={}))

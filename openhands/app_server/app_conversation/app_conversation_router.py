@@ -155,6 +155,8 @@ db_session_dependency = depends_db_session()
 httpx_client_dependency = depends_httpx_client()
 sandbox_service_dependency = depends_sandbox_service()
 sandbox_spec_service_dependency = depends_sandbox_spec_service()
+CONVERSATION_MCP_INSTALL_CAPABILITY = 'conversation_mcp_install_v1'
+MODEL_ROUTER_ROUTES_CAPABILITY = 'conversation_model_router_routes_v1'
 
 
 def _custom_secret_value(secrets: Secrets | None, name: str) -> str | None:
@@ -781,6 +783,44 @@ async def _raise_agent_server_status(response: httpx.Response) -> None:
     response.raise_for_status()
 
 
+async def _ensure_agent_server_capability(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    required_capability: str,
+    action: str,
+) -> None:
+    try:
+        response = await httpx_client.get(
+            f'{agent_server_url}/server_info', timeout=10.0
+        )
+        await _raise_agent_server_status(response)
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(
+            status_code=_agent_server_error_status(e.response.status_code),
+            detail=f'Agent server error: {e.response.status_code}',
+        ) from e
+    except httpx.RequestError as e:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server.',
+        ) from e
+
+    server_info = response.json()
+    capabilities = server_info.get('capabilities') or []
+    if required_capability in capabilities:
+        return
+
+    version = server_info.get('version') or server_info.get('sdk_version') or 'unknown'
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f'This conversation is running agent-server {version}, which does not '
+            f'support {action}. Start a new conversation to use this feature.'
+        ),
+    )
+
+
 async def _save_router_profile(
     httpx_client: httpx.AsyncClient,
     *,
@@ -1098,6 +1138,12 @@ async def add_conversation_mcp_servers(
     )
     selected_servers = _select_mcp_servers(user_settings, request.mcp_server_names)
     selected_servers.update(request.mcp_servers)
+    await _ensure_agent_server_capability(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        required_capability=CONVERSATION_MCP_INSTALL_CAPABILITY,
+        action='adding MCP servers to a running conversation',
+    )
     await _post_agent_server_conversation_config(
         httpx_client,
         agent_server_url=ctx.agent_server_url,
@@ -1232,6 +1278,13 @@ async def switch_conversation_profile(
         context={'expose_secrets': True},
     )
     headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+
+    await _ensure_agent_server_capability(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        required_capability=MODEL_ROUTER_ROUTES_CAPABILITY,
+        action='switching LLM profiles in a running conversation',
+    )
 
     try:
         await _save_router_profile(
