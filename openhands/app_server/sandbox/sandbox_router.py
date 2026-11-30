@@ -48,7 +48,6 @@ from openhands.app_server.sandbox.sandbox_models import (
 from openhands.app_server.sandbox.sandbox_service import (
     SandboxService,
 )
-from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.sandbox.session_auth import validate_session_key
 from openhands.app_server.secrets.secrets_models import Secrets
@@ -174,43 +173,25 @@ async def start_sandbox_with_agent_profile(
         override_agent_profile_id=request.agent_profile_id
     )
     launched = user.active_agent_profile_id
-    if launched is None or launched.lower() != request.agent_profile_id.lower():
+    if launched is None:
         info = await sandbox_service.start_sandbox()
         return StartedSandboxInfo(**info.model_dump(), agent_profile_id=None)
-    profile_sandbox = AgentProfileSandboxSpec(
-        spec_id=user.active_agent_profile_sandbox_spec_id
-    )
-    info = await sandbox_service.start_sandbox(
-        await _profile_sandbox_spec_id(profile_sandbox, sandbox_spec_service),
-        profile_sandbox=profile_sandbox,
-    )
-    return StartedSandboxInfo(**info.model_dump(), agent_profile_id=launched)
-
-
-async def _profile_sandbox_spec_id(
-    profile_sandbox: AgentProfileSandboxSpec,
-    sandbox_spec_service: SandboxSpecService,
-) -> str:
-    """The spec of an explicitly chosen profile, ahead of any saved default.
-
-    A spec the organization may not use is an error rather than a silent
-    fallback to another environment.
-    """
-    if profile_sandbox.spec_id is None:
-        return (await sandbox_spec_service.get_default_sandbox_spec()).id
-    if await sandbox_spec_service.get_sandbox_spec(profile_sandbox.spec_id) is None:
+    spec_id = user.active_agent_profile_sandbox_spec_id
+    if spec_id is None:
+        spec_id = (await sandbox_spec_service.get_default_sandbox_spec()).id
+    elif await sandbox_spec_service.get_sandbox_spec(spec_id) is None:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={
                 'code': 'agent_profile_sandbox_spec_unavailable',
                 'message': (
-                    f'Sandbox spec {profile_sandbox.spec_id!r} of the selected '
-                    'Agent Profile is not available. Choose another sandbox '
-                    'spec for the profile.'
+                    f'Sandbox spec {spec_id!r} of the selected Agent Profile '
+                    'is not available. Choose another sandbox spec for the profile.'
                 ),
             },
         )
-    return profile_sandbox.spec_id
+    info = await sandbox_service.start_sandbox(spec_id)
+    return StartedSandboxInfo(**info.model_dump(), agent_profile_id=launched)
 
 
 @router.post('/{sandbox_id}/pause', responses={404: {'description': 'Item not found'}})

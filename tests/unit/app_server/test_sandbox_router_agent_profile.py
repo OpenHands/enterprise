@@ -227,7 +227,6 @@ def test_profile_spec_wins_over_personal_and_org_defaults(org_a):
     assert response.status_code == 200
     assert response.json()['sandbox_spec_id'] == SMALL
     assert response.json()['agent_profile_id'] == ids['small']
-    assert start.await_args.kwargs['profile_sandbox'].spec_id == SMALL
     seen.license_check.assert_awaited_once()
 
 

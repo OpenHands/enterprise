@@ -303,7 +303,6 @@ async def test_org_profile_starts_on_its_granted_private_spec(
     assert response.status_code == 200, response.text
     assert response.json()['sandbox_spec_id'] == PRIVATE
     assert response.json()['agent_profile_id'] == world['small']
-    assert start.await_args.kwargs['profile_sandbox'].spec_id == PRIVATE
 
 
 async def test_blank_profile_gets_the_orgs_stored_default(
