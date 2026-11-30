@@ -74,6 +74,7 @@ from openhands.app_server.config import (
     depends_sandbox_spec_service,
     depends_user_context,
     get_app_conversation_service,
+    get_httpx_client,
 )
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
@@ -1799,23 +1800,27 @@ def _resolve_file_path(
     return file_path
 
 
-_workspace_listings: dict[tuple[UUID, str], asyncio.Task[Any]] = {}
+class _WorkspaceListing:
+    task: asyncio.Task[Any]
+    started: bool = False
 
 
-async def _run_workspace_listing(
-    cwd: str, ctx: AgentServerContext, httpx_client: httpx.AsyncClient
-) -> Any:
+_workspace_listings: dict[tuple[UUID, str], _WorkspaceListing] = {}
+
+
+async def _run_workspace_listing(cwd: str, ctx: AgentServerContext) -> Any:
     headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
-    upstream = await httpx_client.post(
-        f'{ctx.agent_server_url}/api/bash/execute_bash_command',
-        json={
-            'command': _build_workspace_list_command(),
-            'cwd': cwd,
-            'timeout': 30,
-        },
-        headers=headers,
-        timeout=40.0,
-    )
+    async with get_httpx_client(InjectorState()) as httpx_client:
+        upstream = await httpx_client.post(
+            f'{ctx.agent_server_url}/api/bash/execute_bash_command',
+            json={
+                'command': _build_workspace_list_command(),
+                'cwd': cwd,
+                'timeout': 30,
+            },
+            headers=headers,
+            timeout=40.0,
+        )
     upstream.raise_for_status()
     return upstream.json()
 
@@ -1824,21 +1829,32 @@ def _shared_workspace_listing(
     conversation_id: UUID,
     cwd: str,
     ctx: AgentServerContext,
-    httpx_client: httpx.AsyncClient,
 ) -> asyncio.Task[Any]:
-    """Join the in-flight listing of this directory, or start one."""
     key = (conversation_id, cwd)
-    task = _workspace_listings.get(key)
-    if task is None:
-        task = asyncio.create_task(_run_workspace_listing(cwd, ctx, httpx_client))
-        _workspace_listings[key] = task
+    latest = _workspace_listings.get(key)
+    if latest is not None and not latest.started:
+        return latest.task
 
-        def _forget(done: asyncio.Task[Any]) -> None:
-            if _workspace_listings.get(key) is done:
-                del _workspace_listings[key]
+    running = latest.task if latest is not None else None
+    listing = _WorkspaceListing()
 
-        task.add_done_callback(_forget)
-    return task
+    async def _run() -> Any:
+        if running is not None:
+            await asyncio.wait([running])
+        listing.started = True
+        return await _run_workspace_listing(cwd, ctx)
+
+    def _forget(done: asyncio.Task[Any]) -> None:
+        if _workspace_listings.get(key) is listing:
+            del _workspace_listings[key]
+        # Observe failures even if all waiters have disconnected.
+        if not done.cancelled():
+            done.exception()
+
+    listing.task = asyncio.create_task(_run())
+    _workspace_listings[key] = listing
+    listing.task.add_done_callback(_forget)
+    return listing.task
 
 
 @router.get('/{conversation_id}/files')
@@ -1860,7 +1876,6 @@ async def list_conversation_files(
     ),
     sandbox_service: SandboxService = sandbox_service_dependency,
     sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
-    httpx_client: httpx.AsyncClient = httpx_client_dependency,
 ) -> list[str]:
     """List every regular file under a conversation workspace directory.
 
@@ -1892,7 +1907,7 @@ async def list_conversation_files(
     cwd = _resolve_workspace_dir(path, ctx, repository)
     try:
         data = await asyncio.shield(
-            _shared_workspace_listing(conversation_id, cwd, ctx, httpx_client)
+            _shared_workspace_listing(conversation_id, cwd, ctx)
         )
     except httpx.HTTPStatusError as e:
         logger.exception(
