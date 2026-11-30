@@ -1,0 +1,109 @@
+# Opens a PR bumping the Agent Canvas version pinned in docker-compose.yml (the
+# canvas-server image), in frontend/scripts/build-agent-canvas.sh (the /canvas
+# build ref) and in containers/app/Dockerfile (its AGENT_CANVAS_REF default).
+# Triggered within minutes of an Agent Canvas release by a
+# `bump-agent-canvas` repository_dispatch from OpenHands/OpenHands'
+# bump-chart.yml, which runs after the release image is published to GHCR.
+# Can also be run manually.
+#
+# The dispatch payload is untrusted: only `version` is used, and only after it
+# validates as X.Y.Z. The PR is opened with the release App so its CI runs.
+
+name: Bump Agent Canvas
+
+on:
+  repository_dispatch:
+    types: [bump-agent-canvas]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Agent Canvas version to bump to (X.Y.Z)"
+        required: true
+        type: string
+
+concurrency:
+  group: bump-agent-canvas
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Validate version
+        env:
+          VERSION: ${{ github.event.client_payload.version || inputs.version }}
+          SOURCE_REPO: ${{ github.event.client_payload['source-repo'] }}
+          SOURCE_SHA: ${{ github.event.client_payload['source-sha'] }}
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid Agent Canvas version '$VERSION' (expected X.Y.Z)"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Bumping Agent Canvas to $VERSION (requested by ${SOURCE_REPO:-manual run} ${SOURCE_SHA})"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Bump pins
+        run: |
+          compose_re='(AGENT_CANVAS_IMAGE:-ghcr\.io/openhands/agent-canvas:)[^}]+'
+          script_re='(AGENT_CANVAS_REF:-)v[0-9][^}]*'
+          grep -qE "$compose_re" docker-compose.yml || { echo "::error::No AGENT_CANVAS_IMAGE default in docker-compose.yml"; exit 1; }
+          grep -qE "$script_re" frontend/scripts/build-agent-canvas.sh || { echo "::error::No AGENT_CANVAS_REF default in frontend/scripts/build-agent-canvas.sh"; exit 1; }
+          dockerfile_re='^(ARG AGENT_CANVAS_REF=)v[0-9].*'
+          grep -qE "$dockerfile_re" containers/app/Dockerfile || { echo "::error::No AGENT_CANVAS_REF default in containers/app/Dockerfile"; exit 1; }
+          sed -i -E "s#${compose_re}#\1${VERSION}#" docker-compose.yml
+          sed -i -E "s#${script_re}#\1v${VERSION}#" frontend/scripts/build-agent-canvas.sh
+          sed -i -E "s#(AGENT_CANVAS_REF +git tag/branch/commit to build \(default: )v[^)]+#\1v${VERSION}#" frontend/scripts/build-agent-canvas.sh
+          sed -i -E "s#${dockerfile_re}#\1v${VERSION}#" containers/app/Dockerfile
+          git --no-pager diff --stat
+
+      - name: Mint release App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: OpenHands
+          repositories: enterprise
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Create or update pull request
+        id: cpr
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8.1.3
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          add-paths: |
+            docker-compose.yml
+            frontend/scripts/build-agent-canvas.sh
+            containers/app/Dockerfile
+          base: main
+          branch: bump-agent-canvas-${{ env.VERSION }}
+          delete-branch: true
+          # chore(deps) so release-please does not cut a release from the bump.
+          commit-message: "chore(deps): bump Agent Canvas to ${{ env.VERSION }}"
+          title: "chore(deps): bump Agent Canvas to ${{ env.VERSION }}"
+          body: |
+            Bumps the Agent Canvas `canvas-server` image in `docker-compose.yml`, the `/canvas` build ref in `frontend/scripts/build-agent-canvas.sh` and the `AGENT_CANVAS_REF` default in `containers/app/Dockerfile` to **${{ env.VERSION }}**.
+
+            Triggered by the [Agent Canvas v${{ env.VERSION }} release](https://github.com/OpenHands/OpenHands/releases/tag/v${{ env.VERSION }}).
+
+            _Opened automatically by the `Bump Agent Canvas` workflow._
+
+      - name: Summary
+        env:
+          URL: ${{ steps.cpr.outputs.pull-request-url }}
+          OPERATION: ${{ steps.cpr.outputs.pull-request-operation }}
+        run: |
+          if [ -n "$URL" ]; then
+            echo "Agent Canvas bump to $VERSION ($OPERATION): $URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Agent Canvas already at $VERSION; no PR needed." >> "$GITHUB_STEP_SUMMARY"
+          fi

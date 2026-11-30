@@ -4,7 +4,9 @@ This module tests the batch_get_app_conversations endpoint,
 focusing on UUID string parsing, validation, and error handling.
 """
 
+import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -1013,7 +1015,7 @@ def _make_agent_server_context(
     sandbox_spec.working_dir = working_dir
     return AgentServerContext(
         conversation=info,
-        sandbox=MagicMock(status=SandboxStatus.RUNNING),
+        sandbox=MagicMock(id=info.sandbox_id, status=SandboxStatus.RUNNING),
         sandbox_spec=sandbox_spec,
         agent_server_url='http://agent.test',
         session_api_key='sess-key',
@@ -1904,6 +1906,16 @@ class TestListConversationFiles:
     the sandbox's session API key, returning the full workspace file tree.
     """
 
+    @pytest.fixture
+    def client(self):
+        client = _make_httpx_client()
+        with patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            'get_httpx_client',
+        ) as get_client:
+            get_client.return_value.__aenter__.return_value = client
+            yield client
+
     def _bash_response(self, exit_code=0, stdout='', stderr=''):
         response = MagicMock()
         response.raise_for_status = MagicMock()
@@ -1916,16 +1928,14 @@ class TestListConversationFiles:
         )
         return response
 
-    async def test_forwards_find_command_and_normalizes_paths(self):
+    async def test_forwards_find_command_and_normalizes_paths(self, client):
         """Happy path: POSTs the bash `find` to the runtime with the working
         dir as cwd and the session key, then returns relative, de-duped,
         `./`-stripped paths."""
         conv_id = uuid4()
         ctx = _make_agent_server_context(conv_id)
-        client = _make_httpx_client(
-            post_return=self._bash_response(
-                stdout='./src/index.ts\n./hello.txt\n./src/index.ts\n',
-            )
+        client.post.return_value = self._bash_response(
+            stdout='./src/index.ts\n./hello.txt\n./src/index.ts\n',
         )
 
         with patch(
@@ -1939,7 +1949,6 @@ class TestListConversationFiles:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
 
         assert result == ['src/index.ts', 'hello.txt']
@@ -1949,13 +1958,13 @@ class TestListConversationFiles:
         assert 'find .' in call.kwargs['json']['command']
         assert call.kwargs['headers'] == {'X-Session-API-Key': 'sess-key'}
 
-    async def test_returns_empty_list_on_nonzero_exit(self):
+    async def test_returns_empty_list_on_nonzero_exit(self, client):
         """A non-zero exit (e.g. missing directory) yields [] rather than an
         error the UI would surface."""
         conv_id = uuid4()
         ctx = _make_agent_server_context(conv_id)
-        client = _make_httpx_client(
-            post_return=self._bash_response(exit_code=1, stderr='no such dir')
+        client.post.return_value = self._bash_response(
+            exit_code=1, stderr='no such dir'
         )
 
         with patch(
@@ -1969,7 +1978,6 @@ class TestListConversationFiles:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
 
         assert result == []
@@ -1993,7 +2001,6 @@ class TestListConversationFiles:
                     app_conversation_service=MagicMock(),
                     sandbox_service=MagicMock(),
                     sandbox_spec_service=MagicMock(),
-                    httpx_client=_make_httpx_client(),
                 )
 
         assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
@@ -2012,19 +2019,16 @@ class TestListConversationFiles:
                     app_conversation_service=MagicMock(),
                     sandbox_service=MagicMock(),
                     sandbox_spec_service=MagicMock(),
-                    httpx_client=_make_httpx_client(),
                 )
 
         assert exc_info.value.status_code == status.HTTP_409_CONFLICT
         assert 'paused' in exc_info.value.detail.lower()
 
-    async def test_returns_502_when_runtime_unreachable(self):
+    async def test_returns_502_when_runtime_unreachable(self, client):
         """A network-level RequestError is folded into a 502."""
         conv_id = uuid4()
         ctx = _make_agent_server_context(conv_id)
-        client = _make_httpx_client(
-            post_side_effect=httpx.RequestError('connection refused'),
-        )
+        client.post.side_effect = httpx.RequestError('connection refused')
 
         with patch(
             'openhands.app_server.app_conversation.app_conversation_router.'
@@ -2038,12 +2042,191 @@ class TestListConversationFiles:
                     app_conversation_service=MagicMock(),
                     sandbox_service=MagicMock(),
                     sandbox_spec_service=MagicMock(),
-                    httpx_client=client,
                 )
 
         assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
 
-    async def test_resolves_workspace_dir_when_path_omitted(self):
+    async def _list_files(self, conversation_id):
+        return await list_conversation_files(
+            conversation_id=conversation_id,
+            path='/workspace/project',
+            app_conversation_service=MagicMock(),
+            sandbox_service=MagicMock(),
+            sandbox_spec_service=MagicMock(),
+        )
+
+    async def _list_concurrently(self, conversation_ids):
+        contexts = {cid: _make_agent_server_context(cid) for cid in conversation_ids}
+
+        async def context_for(conversation_id, *_):
+            return contexts[conversation_id]
+
+        with patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            '_get_agent_server_context',
+            new=AsyncMock(side_effect=context_for),
+        ):
+            return await asyncio.gather(
+                *(self._list_files(cid) for cid in conversation_ids)
+            )
+
+    async def test_concurrent_requests_share_one_listing_per_conversation(self, client):
+        """Concurrent listings of the same directory run one runtime `find`;
+        another conversation still gets its own."""
+        conv_a, conv_b = uuid4(), uuid4()
+        release = asyncio.Event()
+        response = self._bash_response(stdout='./a.txt\n')
+
+        async def slow_post(*_args, **_kwargs):
+            await release.wait()
+            return response
+
+        client.post.side_effect = slow_post
+        listing = asyncio.create_task(
+            self._list_concurrently([conv_a, conv_a, conv_a, conv_b])
+        )
+        await asyncio.sleep(0)
+        release.set()
+        results = await listing
+
+        assert results == [['a.txt']] * 4
+        assert client.post.await_count == 2
+
+    async def test_requests_during_a_listing_share_a_fresh_scan(self, client):
+        conv_id = uuid4()
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        files = ['./a.txt\n']
+
+        async def post(*_args, **_kwargs):
+            snapshot = self._bash_response(stdout=''.join(files))
+            if not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            return snapshot
+
+        client.post.side_effect = post
+        with patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            '_get_agent_server_context',
+            new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+        ):
+            first = asyncio.create_task(self._list_files(conv_id))
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            files.append('./new.txt\n')
+            trailing = [
+                asyncio.create_task(self._list_files(conv_id)) for _ in range(3)
+            ]
+            try:
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert client.post.await_count == 1
+            finally:
+                release_first.set()
+                first_result, *trailing_results = await asyncio.gather(first, *trailing)
+
+        assert first_result == ['a.txt']
+        assert trailing_results == [['a.txt', 'new.txt']] * 3
+        assert client.post.await_count == 2
+
+    async def test_a_rotated_session_key_starts_its_own_scan(self, client):
+        conv_id = uuid4()
+        before_resume = _make_agent_server_context(conv_id)
+        after_resume = replace(before_resume, session_api_key='new-session-key')
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def post(*_args, headers, **_kwargs):
+            if headers['X-Session-API-Key'] == 'new-session-key':
+                return self._bash_response(stdout='./fresh.txt\n')
+            if not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            return self._bash_response(stdout='./old.txt\n')
+
+        client.post.side_effect = post
+        with patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            '_get_agent_server_context',
+            new=AsyncMock(side_effect=[before_resume, before_resume, after_resume]),
+        ):
+            first = asyncio.create_task(self._list_files(conv_id))
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            queued = asyncio.create_task(self._list_files(conv_id))
+            try:
+                await asyncio.sleep(0)
+                fresh = await asyncio.wait_for(self._list_files(conv_id), timeout=1)
+            finally:
+                release_first.set()
+                await asyncio.gather(first, queued)
+
+        assert fresh == ['fresh.txt']
+
+    async def test_expired_lookup_returns_504(self, client):
+        router_path = 'openhands.app_server.app_conversation.app_conversation_router.'
+
+        async def blocked_lookup(*_args):
+            await asyncio.Event().wait()
+
+        with (
+            patch(router_path + '_get_agent_server_context', new=blocked_lookup),
+            patch(router_path + '_WORKSPACE_LIST_REQUEST_TIMEOUT', 0, create=True),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await asyncio.wait_for(self._list_files(uuid4()), timeout=1)
+
+        assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
+        client.post.assert_not_awaited()
+
+    async def test_expired_queued_request_leaves_the_scan_for_other_waiters(
+        self, client
+    ):
+        router_path = 'openhands.app_server.app_conversation.app_conversation_router.'
+        conv_id = uuid4()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def post(*_args, **_kwargs):
+            started.set()
+            await release.wait()
+            return self._bash_response(stdout='./a.txt\n')
+
+        client.post.side_effect = post
+        with patch(
+            router_path + '_get_agent_server_context',
+            new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+        ):
+            first = asyncio.create_task(self._list_files(conv_id))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            try:
+                with (
+                    patch(router_path + '_WORKSPACE_LIST_REQUEST_TIMEOUT', 0),
+                    pytest.raises(HTTPException) as exc_info,
+                ):
+                    await self._list_files(conv_id)
+                assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
+                assert client.post.await_count == 1
+                remaining = asyncio.create_task(self._list_files(conv_id))
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+                await first
+
+            assert await remaining == ['a.txt']
+
+        assert client.post.await_count == 2
+
+    async def test_sequential_requests_each_run_a_listing(self, client):
+        """A finished listing is not reused, so later requests see new files."""
+        conv_id = uuid4()
+        client.post.return_value = self._bash_response(stdout='./a.txt\n')
+
+        await self._list_concurrently([conv_id])
+        await self._list_concurrently([conv_id])
+
+        assert client.post.await_count == 2
+
+    async def test_resolves_workspace_dir_when_path_omitted(self, client):
         """With no ``path``, the cwd is derived from the sandbox spec's
         ``working_dir`` and the conversation's selected repository."""
         conv_id = uuid4()
@@ -2052,7 +2235,7 @@ class TestListConversationFiles:
             working_dir='/workspace',
             selected_repository='OpenHands/enterprise',
         )
-        client = _make_httpx_client(post_return=self._bash_response(stdout=''))
+        client.post.return_value = self._bash_response()
 
         with patch(
             'openhands.app_server.app_conversation.app_conversation_router.'
@@ -2065,13 +2248,12 @@ class TestListConversationFiles:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
 
         call = client.post.await_args
         assert call.kwargs['json']['cwd'] == '/workspace/enterprise'
 
-    async def test_falls_back_to_resolved_dir_when_path_does_not_exist(self):
+    async def test_falls_back_to_resolved_dir_when_path_does_not_exist(self, client):
         """The regression case: the frontend passes a ``path`` rooted in its
         ``/workspace/project`` convention, but the runtime cloned the repo
         under a different working dir (``/workspace/enterprise`` here). The
@@ -2083,9 +2265,7 @@ class TestListConversationFiles:
             working_dir='/workspace',
             selected_repository='OpenHands/enterprise',
         )
-        client = _make_httpx_client(
-            post_return=self._bash_response(stdout='./README.md\n'),
-        )
+        client.post.return_value = self._bash_response(stdout='./README.md\n')
 
         with patch(
             'openhands.app_server.app_conversation.app_conversation_router.'
@@ -2098,7 +2278,6 @@ class TestListConversationFiles:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
 
         # The stale /workspace/project was NOT used as cwd; the resolved
@@ -2107,7 +2286,7 @@ class TestListConversationFiles:
         assert call.kwargs['json']['cwd'] == '/workspace/enterprise'
         assert result == ['README.md']
 
-    async def test_honors_subdir_of_resolved_workspace(self):
+    async def test_honors_subdir_of_resolved_workspace(self, client):
         """A ``path`` that descends into the resolved project dir is used
         as-is, so listing a subdirectory of the workspace still works."""
         conv_id = uuid4()
@@ -2116,7 +2295,7 @@ class TestListConversationFiles:
             working_dir='/workspace',
             selected_repository='OpenHands/enterprise',
         )
-        client = _make_httpx_client(post_return=self._bash_response(stdout=''))
+        client.post.return_value = self._bash_response()
 
         with patch(
             'openhands.app_server.app_conversation.app_conversation_router.'
@@ -2129,20 +2308,19 @@ class TestListConversationFiles:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
 
         call = client.post.await_args
         assert call.kwargs['json']['cwd'] == '/workspace/enterprise/frontend/src'
 
-    async def test_resolves_dir_without_selected_repository(self):
+    async def test_resolves_dir_without_selected_repository(self, client):
         """With no selected repository the project dir is the bare working
         dir, and a stale caller path is replaced with it."""
         conv_id = uuid4()
         ctx = _make_agent_server_context(
             conv_id, working_dir='/workspace/project', selected_repository=None
         )
-        client = _make_httpx_client(post_return=self._bash_response(stdout=''))
+        client.post.return_value = self._bash_response()
 
         with patch(
             'openhands.app_server.app_conversation.app_conversation_router.'
@@ -2155,7 +2333,6 @@ class TestListConversationFiles:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
 
         call = client.post.await_args
