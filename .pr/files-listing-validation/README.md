@@ -1,6 +1,6 @@
 # Workspace file listing validation
 
-The tested Enterprise router is from `f725adae`. The Canvas timeout change
+The tested Enterprise router is from `cc87e784`. The Canvas timeout change
 is `OpenHands/OpenHands@84c5fee0`. The Docker tests run on Linux ARM64.
 
 The probe sends real HTTP requests through Traefik 3.3.1, Uvicorn, the Enterprise
