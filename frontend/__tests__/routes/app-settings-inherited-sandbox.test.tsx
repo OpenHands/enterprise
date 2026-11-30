@@ -50,6 +50,7 @@ function arrange({
   vi.spyOn(SandboxService, "searchSandboxSpecs").mockResolvedValue({
     items: offered.map((id) => ({
       id,
+      name: null,
       command: null,
       created_at: "2026-01-01T00:00:00Z",
       initial_env: {},
