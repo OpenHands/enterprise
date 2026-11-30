@@ -84,6 +84,7 @@ from openhands.app_server.sandbox.sandbox_models import (
 from openhands.app_server.sandbox.sandbox_service import SandboxService
 from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
+from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_store import SecretsStore
 from openhands.app_server.services.db_session_injector import set_db_session_keep_open
@@ -1683,6 +1684,8 @@ _WORKSPACE_LIST_EXCLUDED_DIRS = (
 
 # Cap the number of files returned so a giant repo doesn't overwhelm the UI.
 _WORKSPACE_LIST_MAX_FILES = 2000
+_WORKSPACE_LIST_SCAN_TIMEOUT = 40.0
+_WORKSPACE_LIST_REQUEST_TIMEOUT = 2 * _WORKSPACE_LIST_SCAN_TIMEOUT + 5.0
 
 
 def _build_workspace_list_command() -> str:
@@ -1805,24 +1808,57 @@ class _WorkspaceListing:
     started: bool = False
 
 
-_workspace_listings: dict[tuple[UUID, str], _WorkspaceListing] = {}
+_workspace_listings: dict[
+    tuple[UUID, str, str, str, str | None], _WorkspaceListing
+] = {}
 
 
 async def _run_workspace_listing(cwd: str, ctx: AgentServerContext) -> Any:
     headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
-    async with get_httpx_client(InjectorState()) as httpx_client:
-        upstream = await httpx_client.post(
-            f'{ctx.agent_server_url}/api/bash/execute_bash_command',
-            json={
-                'command': _build_workspace_list_command(),
-                'cwd': cwd,
-                'timeout': 30,
-            },
-            headers=headers,
-            timeout=40.0,
+    try:
+        async with (
+            asyncio.timeout(_WORKSPACE_LIST_SCAN_TIMEOUT),
+            get_httpx_client(InjectorState()) as httpx_client,
+        ):
+            upstream = await httpx_client.post(
+                f'{ctx.agent_server_url}/api/bash/execute_bash_command',
+                json={
+                    'command': _build_workspace_list_command(),
+                    'cwd': cwd,
+                    'timeout': 30,
+                },
+                headers=headers,
+                timeout=_WORKSPACE_LIST_SCAN_TIMEOUT,
+            )
+        upstream.raise_for_status()
+        return upstream.json()
+    except httpx.HTTPStatusError as e:
+        logger.exception(
+            'Agent server returned error listing files: %s - %s',
+            e.response.status_code,
+            e.response.text,
+            stack_info=True,
         )
-    upstream.raise_for_status()
-    return upstream.json()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f'Agent server error: {e.response.status_code}',
+        ) from e
+    except (json.JSONDecodeError, httpx.DecodingError) as e:
+        logger.exception(
+            'Agent server returned non-JSON listing files: %s', e, stack_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Agent server returned unexpected response.',
+        ) from e
+    except (TimeoutError, httpx.RequestError) as e:
+        logger.exception(
+            'Failed to reach agent server listing files: %s', e, stack_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server.',
+        ) from e
 
 
 def _shared_workspace_listing(
@@ -1830,7 +1866,13 @@ def _shared_workspace_listing(
     cwd: str,
     ctx: AgentServerContext,
 ) -> asyncio.Task[Any]:
-    key = (conversation_id, cwd)
+    key = (
+        conversation_id,
+        cwd,
+        ctx.sandbox.id,
+        ctx.agent_server_url,
+        hash_session_api_key(ctx.session_api_key) if ctx.session_api_key else None,
+    )
     latest = _workspace_listings.get(key)
     if latest is not None and not latest.started:
         return latest.task
@@ -1887,54 +1929,36 @@ async def list_conversation_files(
     matches the local-backend experience. Paths are returned relative to the
     listed directory (e.g. ``src/index.html``).
     """
-    ctx = await _get_agent_server_context(
-        conversation_id,
-        app_conversation_service,
-        sandbox_service,
-        sandbox_spec_service,
-    )
-    if isinstance(ctx, JSONResponse):
-        raise HTTPException(
-            status_code=ctx.status_code,
-            detail=f'Conversation {conversation_id} is not reachable',
-        )
-    if ctx is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Sandbox is paused; resume it before listing files.',
-        )
-
-    cwd = _resolve_workspace_dir(path, ctx, repository)
+    deadline = asyncio.timeout(_WORKSPACE_LIST_REQUEST_TIMEOUT)
     try:
-        data = await asyncio.shield(
-            _shared_workspace_listing(conversation_id, cwd, ctx)
-        )
-    except httpx.HTTPStatusError as e:
-        logger.exception(
-            'Agent server returned error listing files: %s - %s',
-            e.response.status_code,
-            e.response.text,
-            stack_info=True,
-        )
+        async with deadline:
+            ctx = await _get_agent_server_context(
+                conversation_id,
+                app_conversation_service,
+                sandbox_service,
+                sandbox_spec_service,
+            )
+            if isinstance(ctx, JSONResponse):
+                raise HTTPException(
+                    status_code=ctx.status_code,
+                    detail=f'Conversation {conversation_id} is not reachable',
+                )
+            if ctx is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail='Sandbox is paused; resume it before listing files.',
+                )
+
+            cwd = _resolve_workspace_dir(path, ctx, repository)
+            data = await asyncio.shield(
+                _shared_workspace_listing(conversation_id, cwd, ctx)
+            )
+    except TimeoutError as e:
+        if not deadline.expired():
+            raise
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
-        ) from e
-    except (json.JSONDecodeError, httpx.DecodingError) as e:
-        logger.exception(
-            'Agent server returned non-JSON listing files: %s', e, stack_info=True
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail='Agent server returned unexpected response.',
-        ) from e
-    except httpx.RequestError as e:
-        logger.exception(
-            'Failed to reach agent server listing files: %s', e, stack_info=True
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail='Failed to reach agent server.',
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail='Timed out listing workspace files.',
         ) from e
 
     if not isinstance(data, dict) or data.get('exit_code') != 0:

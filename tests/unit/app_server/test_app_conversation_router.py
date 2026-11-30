@@ -6,6 +6,7 @@ focusing on UUID string parsing, validation, and error handling.
 
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
@@ -1014,7 +1015,7 @@ def _make_agent_server_context(
     sandbox_spec.working_dir = working_dir
     return AgentServerContext(
         conversation=info,
-        sandbox=MagicMock(status=SandboxStatus.RUNNING),
+        sandbox=MagicMock(id=info.sandbox_id, status=SandboxStatus.RUNNING),
         sandbox_spec=sandbox_spec,
         agent_server_url='http://agent.test',
         session_api_key='sess-key',
@@ -2126,6 +2127,93 @@ class TestListConversationFiles:
 
         assert first_result == ['a.txt']
         assert trailing_results == [['a.txt', 'new.txt']] * 3
+        assert client.post.await_count == 2
+
+    async def test_a_rotated_session_key_starts_its_own_scan(self, client):
+        conv_id = uuid4()
+        before_resume = _make_agent_server_context(conv_id)
+        after_resume = replace(before_resume, session_api_key='new-session-key')
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def post(*_args, headers, **_kwargs):
+            if headers['X-Session-API-Key'] == 'new-session-key':
+                return self._bash_response(stdout='./fresh.txt\n')
+            if not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            return self._bash_response(stdout='./old.txt\n')
+
+        client.post.side_effect = post
+        with patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            '_get_agent_server_context',
+            new=AsyncMock(side_effect=[before_resume, before_resume, after_resume]),
+        ):
+            first = asyncio.create_task(self._list_files(conv_id))
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            queued = asyncio.create_task(self._list_files(conv_id))
+            try:
+                await asyncio.sleep(0)
+                fresh = await asyncio.wait_for(self._list_files(conv_id), timeout=1)
+            finally:
+                release_first.set()
+                await asyncio.gather(first, queued)
+
+        assert fresh == ['fresh.txt']
+
+    async def test_expired_lookup_returns_504(self, client):
+        router_path = 'openhands.app_server.app_conversation.app_conversation_router.'
+
+        async def blocked_lookup(*_args):
+            await asyncio.Event().wait()
+
+        with (
+            patch(router_path + '_get_agent_server_context', new=blocked_lookup),
+            patch(router_path + '_WORKSPACE_LIST_REQUEST_TIMEOUT', 0, create=True),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await asyncio.wait_for(self._list_files(uuid4()), timeout=1)
+
+        assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
+        client.post.assert_not_awaited()
+
+    async def test_expired_queued_request_leaves_the_scan_for_other_waiters(
+        self, client
+    ):
+        router_path = 'openhands.app_server.app_conversation.app_conversation_router.'
+        conv_id = uuid4()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def post(*_args, **_kwargs):
+            started.set()
+            await release.wait()
+            return self._bash_response(stdout='./a.txt\n')
+
+        client.post.side_effect = post
+        with patch(
+            router_path + '_get_agent_server_context',
+            new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+        ):
+            first = asyncio.create_task(self._list_files(conv_id))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            try:
+                with (
+                    patch(router_path + '_WORKSPACE_LIST_REQUEST_TIMEOUT', 0),
+                    pytest.raises(HTTPException) as exc_info,
+                ):
+                    await self._list_files(conv_id)
+                assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
+                assert client.post.await_count == 1
+                remaining = asyncio.create_task(self._list_files(conv_id))
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+                await first
+
+            assert await remaining == ['a.txt']
+
         assert client.post.await_count == 2
 
     async def test_sequential_requests_each_run_a_listing(self, client):
