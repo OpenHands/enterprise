@@ -144,9 +144,12 @@ from openhands.app_server.sandbox.sandbox_service import (
     GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX,
     SandboxService,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
     is_custom_sandbox_spec,
+    looks_like_image_reference,
+    sandbox_selector_enabled,
 )
 from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
 from openhands.app_server.secrets.provider_token_secrets import (
@@ -173,6 +176,7 @@ from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
 )
@@ -614,6 +618,22 @@ def _profile_runtime_requirement(
     return None
 
 
+def _sandbox_image(stored_spec_id: str, resolved_spec: SandboxSpecInfo) -> str | None:
+    """Image of the sandbox's spec, or None when it cannot be told apart.
+
+    Spec IDs are config names, so the stored ID alone no longer names an image.
+    ``resolved_spec`` may be an unrelated fallback when the stored spec was
+    removed, in which case its image says nothing about this sandbox.
+    """
+    resolved_image = getattr(resolved_spec, 'image', None)
+    if resolved_spec.id == stored_spec_id or resolved_image == stored_spec_id:
+        return resolved_image or resolved_spec.id
+    # Sandboxes created before specs were keyed by name store the image.
+    if looks_like_image_reference(stored_spec_id):
+        return stored_spec_id
+    return None
+
+
 @dataclass
 class LiveStatusAppConversationService(AppConversationServiceBase):
     """AppConversationService which combines live status info from the sandbox with stored data."""
@@ -828,6 +848,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     ) -> AsyncGenerator[AppConversationStartTask, None]:
         # Create and yield the start task
         user_id = await self.user_context.get_user_id()
+
+        # An install without a valid license limits who can start
+        # conversations, and how many. Imported here like the other
+        # enterprise modules this service uses.
+        from server.licensing.limits import require_can_start_conversation
+
+        await require_can_start_conversation(user_id)
 
         # Validate and inherit from parent conversation if provided
         if request.parent_conversation_id:
@@ -1078,9 +1105,19 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
             )
 
+            start_conversation_request = (
+                await customer_gateway_hooks.bind_start_request(
+                    start_conversation_request,
+                    sandbox,
+                    request.trigger.value if request.trigger else None,
+                )
+            )
+
             # Build before seeding, which can refresh the captured user's LLM key.
             # Profiles must still be available before the conversation is created.
-            await self._seed_sandbox_profiles(agent_server_url, sandbox.session_api_key)
+            await self._seed_sandbox_profiles(
+                agent_server_url, sandbox.session_api_key, sandbox=sandbox
+            )
 
             await self._activate_codex_credential_binding(
                 request, user, sandbox, agent_server_url, conversation_id
@@ -1132,12 +1169,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             except httpx.HTTPStatusError as exc:
                 # A custom image that 500s on create is usually an openhands-sdk
                 # mismatch /server_info couldn't reveal; add an actionable hint.
-                if is_custom_sandbox_spec(sandbox.sandbox_spec_id):
+                image = _sandbox_image(sandbox.sandbox_spec_id, sandbox_spec)
+                if image is not None and is_custom_sandbox_spec(image):
                     expected = _expected_sdk_version()
                     raise SandboxError(
                         f'Conversation create failed (HTTP '
                         f'{exc.response.status_code}) on custom sandbox image '
-                        f'{sandbox.sandbox_spec_id}. Verify its openhands-sdk '
+                        f'{image}. Verify its openhands-sdk '
                         f'matches this release'
                         + (f' ({expected})' if expected else '')
                         + '; rebuild/re-pin the image if not.'
@@ -1315,7 +1353,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     async def _start_title_llm(
         self, user: UserInfo, request: AppConversationStartRequest
     ) -> LLM | None:
+        from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
         from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
+
+        # The startup title runs in the app server, outside any sandbox an inference
+        # token could be bound to; customer-gateway orgs use the first-message title.
+        if (
+            customer_gateway_hooks.deployment_switch_on()
+            and await customer_gateway_hooks.gateway_enabled_for_org(
+                await get_credential_org_id(self.user_context)
+            )
+        ):
+            return None
 
         try:
             agent_llm = (
@@ -1624,6 +1673,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # All sandboxes have reached the max - need to create a new one
             return None
 
+        available_sandboxes = await self._filter_sandboxes_with_accessible_spec(
+            available_sandboxes
+        )
+        if not available_sandboxes:
+            return None
+
         # Prefer sandboxes whose image runtime-api still advertises, so a new
         # conversation is not routed into an old-image sandbox when a current
         # one exists. Keep the full list when none is current or the lookup
@@ -1685,31 +1740,75 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # Return empty counts on error - will default to first sandbox
             return {}
 
+    async def _filter_sandboxes_with_accessible_spec(
+        self, sandboxes: list[SandboxInfo]
+    ) -> list[SandboxInfo]:
+        """Drop sandboxes whose spec is no longer accessible to this user's org.
+
+        Unlike the stale-image preference below, access is never relaxed: a
+        revoked private spec must not come back through a fallback.
+        """
+        accessible: dict[str, bool] = {}
+        for sandbox in sandboxes:
+            spec_id = sandbox.sandbox_spec_id
+            if spec_id not in accessible:
+                accessible[
+                    spec_id
+                ] = await self.sandbox_spec_service.is_sandbox_spec_accessible(spec_id)
+        return [s for s in sandboxes if accessible[s.sandbox_spec_id]]
+
     async def _filter_sandboxes_with_known_spec(
         self, sandboxes: list[SandboxInfo]
     ) -> list[SandboxInfo]:
-        """Return the sandboxes whose spec the spec service still resolves.
+        """Return the sandboxes on a spec's current image.
 
         After an agent-server image bump runtime-api advertises only the
-        current image, so sandboxes on the previous image resolve to no spec.
-        Returns an empty list when none resolve or the lookup fails; the
+        current image. A sandbox whose spec ID is the image then resolves to no
+        spec; one whose spec ID is a config name still resolves, so its own
+        image is compared with the spec's current one.
+        Returns an empty list when none are current or the lookup fails; the
         caller then keeps its full list.
         """
         try:
             # One lookup per distinct spec id; the dynamic spec service caches
             # the runtime-api listing, so this is at most one request.
-            known: dict[str, bool] = {}
+            specs: dict[str, SandboxSpecInfo | None] = {}
             for sandbox in sandboxes:
                 spec_id = sandbox.sandbox_spec_id
-                if spec_id not in known:
-                    spec = await self.sandbox_spec_service.get_sandbox_spec(spec_id)
-                    known[spec_id] = spec is not None
-            return [s for s in sandboxes if known[s.sandbox_spec_id]]
+                if spec_id not in specs:
+                    specs[spec_id] = await self.sandbox_spec_service.get_sandbox_spec(
+                        spec_id
+                    )
+
+            def is_current(sandbox: SandboxInfo) -> bool:
+                spec = specs[sandbox.sandbox_spec_id]
+                if spec is None:
+                    return False
+                current_image = getattr(spec, 'image', None)
+                return (
+                    sandbox.sandbox_image is None
+                    or current_image is None
+                    or sandbox.sandbox_image == current_image
+                )
+
+            return [s for s in sandboxes if is_current(s)]
         except Exception as e:
             _logger.warning(
                 f'Error checking sandbox specs for grouping: {e}', exc_info=True
             )
             return []
+
+    async def _require_selectable_sandbox_spec(self, sandbox_spec_id: str) -> None:
+        if not sandbox_selector_enabled():
+            raise SandboxError(
+                'Choosing a sandbox spec is not enabled. Start without sandbox_spec_id.'
+            )
+        if await self.sandbox_spec_service.get_sandbox_spec(sandbox_spec_id) is None:
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec_id!r} is not available. '
+                'Choose one from GET /api/v1/sandbox-specs/search or start with '
+                'the default.'
+            )
 
     async def _wait_for_sandbox_start(
         self, task: AppConversationStartTask
@@ -1717,8 +1816,15 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         """Wait for sandbox to start and return info."""
         # Get or create the sandbox
         if not task.request.sandbox_id:
-            # First try to find a running sandbox for the current user
-            sandbox = await self._find_running_sandbox_for_user()
+            requested_spec_id = task.request.sandbox_spec_id
+            if requested_spec_id is not None:
+                await self._require_selectable_sandbox_spec(requested_spec_id)
+            # An explicit spec never reuses a grouped sandbox.
+            sandbox = (
+                await self._find_running_sandbox_for_user()
+                if requested_spec_id is None
+                else None
+            )
             if sandbox is None:
                 # No running sandbox found, start a new one
 
@@ -1730,6 +1836,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
                 sandbox = await self.sandbox_service.start_sandbox(
+                    sandbox_spec_id=requested_spec_id,
                     sandbox_id=sandbox_id_str,
                     started_by=SandboxStartedBy.APP_CONVERSATION,
                 )
@@ -1990,7 +2097,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
 
     async def _seed_sandbox_profiles(
-        self, agent_server_url: str, session_api_key: str | None
+        self,
+        agent_server_url: str,
+        session_api_key: str | None,
+        sandbox: SandboxInfo | None = None,
     ) -> None:
         """Mirror the user's saved LLM profiles into the sandbox profile store.
 
@@ -2041,6 +2151,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     connections=connections,
                 )
                 resolved = detach_provider_connection(resolved)
+                if sandbox is not None:
+                    resolved = await customer_gateway_hooks.bind_profile_llm(
+                        resolved, sandbox
+                    )
                 response = await self.httpx_client.post(
                     f'{base_url}/{name}',
                     json={
@@ -2666,6 +2780,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 _logger.debug(
                     'managed_llm_key_refresh:skip_missing_effective_org',
                     extra={'user_id': user.id, 'model': llm.model},
+                )
+                return llm
+
+            if customer_gateway_hooks.deployment_switch_on() and (
+                await customer_gateway_hooks.gateway_enabled_for_org(org_id)
+            ):
+                # A customer-gateway org never gets a managed LiteLLM key created
+                # or reused (see saas_settings_store.py). bind_start_request and
+                # _seed_sandbox_profiles rebind this LLM to the relay afterwards
+                # regardless, but minting/rotating the key here is still a side
+                # effect (a LiteLLM key written to the member row) that must not
+                # happen for a gateway-enabled org, even for a launch model that
+                # otherwise counts as "managed" (e.g. the default model before an
+                # admin activates the catalog profile).
+                _logger.debug(
+                    'managed_llm_key_refresh:skip_gateway_enabled_org',
+                    extra={'user_id': user.id, 'org_id': str(org_id)},
                 )
                 return llm
 
