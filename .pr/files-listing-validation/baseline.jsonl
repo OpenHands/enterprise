@@ -1,0 +1,2 @@
+{"test_configuration": {"agent_server_version": "1.64.1", "burst_size": 240, "request_timeout_seconds": null, "scan_timeout_seconds": null, "sustained_requests_per_second": 40, "workspace_files": 250000}}
+{"case": "paired-burst", "elapsed_seconds": 0.79, "peak_concurrent_scans": 51, "requests": 51, "responses": {"200": 51}, "runtime_statuses": {"200": 51}, "scans": 51, "workers_used": 1}
