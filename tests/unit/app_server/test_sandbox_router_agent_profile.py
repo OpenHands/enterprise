@@ -1,18 +1,23 @@
-"""POST /api/v1/sandboxes with an explicit Agent Profile (PRD-197).
+"""POST /api/v1/sandboxes/start-with-agent-profile (PRD-197), route level.
 
-The profile resolves through the real ``SaasSettingsStore`` rules for the
-caller's organization, specs through the real ``ScopedSandboxSpecService``, and
-the start through the real ``resolve_sandbox_spec`` precedence.
+The profile resolves through the real ``SaasSettingsStore._resolve_active_agent_profile``,
+specs through the real ``ScopedSandboxSpecService`` and the start through the
+real ``resolve_sandbox_spec`` precedence. The caller's org, the Agent Profiles
+flag and spec access are fakes here; ``test_sandbox_router_agent_profile_db.py``
+runs the same route through the real settings store, flag and database.
 """
 
 import logging
 import uuid
+from collections.abc import Collection
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openhands.app_server.middleware import InMemoryRateLimiter, RateLimitMiddleware
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
 )
@@ -55,13 +60,16 @@ RESTRICTED = 'spec-other-org'
 SPECS = [DEPLOYMENT_DEFAULT, SMALL, ORG_DEFAULT, PERSONAL, RESTRICTED]
 
 
-def _org(profiles: dict[str, str | None]) -> tuple[MagicMock, dict[str, str]]:
+def _org(
+    profiles: dict[str, str | None], dangling_llm: Collection[str] = ()
+) -> tuple[MagicMock, dict[str, str]]:
     org = MagicMock(spec=Org)
     org.id = uuid.uuid4()
     store = AgentProfiles()
     ids = {}
     for name, spec_id in profiles.items():
-        body: dict = {'name': name, 'llm_profile_ref': 'Default'}
+        llm = 'missing-llm' if name in dangling_llm else 'Default'
+        body: dict = {'name': name, 'llm_profile_ref': llm}
         if spec_id is not None:
             body['sandbox'] = {'spec_id': spec_id}
         saved = save_profile_preserving_identity(
@@ -93,6 +101,7 @@ class _LaunchUserContext:
 
     def __init__(self, org, personal_default, profiles_enabled=True):
         self.org = org
+        self.override_calls: list[str | None] = []
         self.personal_default = personal_default
         self.profiles_enabled = profiles_enabled
         self.member = MagicMock(spec=OrgMember)
@@ -111,6 +120,7 @@ class _LaunchUserContext:
     async def get_user_info(
         self, *, resolve_agent_profile=False, override_agent_profile_id=None
     ):
+        self.override_calls.append(override_agent_profile_id)
         resolved = None
         if self.profiles_enabled and override_agent_profile_id is not None:
             resolved = SaasSettingsStore('user-1')._resolve_active_agent_profile(
@@ -163,11 +173,24 @@ def org_a():
             'plain': None,
             'restricted': RESTRICTED,
             'revoked': 'spec-deleted',
-        }
+            'dangling': SMALL,
+        },
+        dangling_llm={'dangling'},
     )
 
 
-def _call(org, *, params=None, org_default=ORG_DEFAULT, profiles_enabled=True):
+PROFILE_START = '/api/v1/sandboxes/start-with-agent-profile'
+
+
+def _call(
+    org,
+    *,
+    path=PROFILE_START,
+    json=None,
+    params=None,
+    org_default=ORG_DEFAULT,
+    profiles_enabled=True,
+):
     user_context = _LaunchUserContext(org, PERSONAL, profiles_enabled)
     specs = ScopedSandboxSpecService(
         delegate=PresetSandboxSpecService(
@@ -184,19 +207,28 @@ def _call(org, *, params=None, org_default=ORG_DEFAULT, profiles_enabled=True):
     )
     app.dependency_overrides[sandbox_spec_service_dependency.dependency] = lambda: specs
     app.include_router(sandbox_router, prefix='/api/v1')
-    with patch('server.licensing.limits.check_can_start_conversation', AsyncMock()):
-        response = TestClient(app).post('/api/v1/sandboxes', params=params)
-    return response, sandbox_service.start_sandbox
+    license_check = AsyncMock()
+    with patch('server.licensing.limits.check_can_start_conversation', license_check):
+        response = TestClient(app).post(path, json=json, params=params)
+    seen = SimpleNamespace(
+        license_check=license_check, override_calls=user_context.override_calls
+    )
+    return response, sandbox_service.start_sandbox, seen
+
+
+def _start(org, profile_id, **kwargs):
+    return _call(org, json={'agent_profile_id': profile_id}, **kwargs)
 
 
 def test_profile_spec_wins_over_personal_and_org_defaults(org_a):
     org, ids = org_a
-    response, start = _call(org, params={'agent_profile_id': ids['small']})
+    response, start, seen = _start(org, ids['small'])
 
     assert response.status_code == 200
     assert response.json()['sandbox_spec_id'] == SMALL
     assert response.json()['agent_profile_id'] == ids['small']
-    start.assert_awaited_once()
+    assert start.await_args.kwargs['profile_sandbox'].spec_id == SMALL
+    seen.license_check.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -208,9 +240,7 @@ def test_profile_without_spec_uses_org_then_deployment_default(
     org_a, org_default, expected
 ):
     org, ids = org_a
-    response, _ = _call(
-        org, params={'agent_profile_id': ids['plain']}, org_default=org_default
-    )
+    response, _, _seen = _start(org, ids['plain'], org_default=org_default)
 
     assert response.status_code == 200
     assert response.json()['sandbox_spec_id'] == expected
@@ -220,7 +250,7 @@ def test_profile_without_spec_uses_org_then_deployment_default(
 @pytest.mark.parametrize('profile', ['revoked', 'restricted'])
 def test_unavailable_profile_spec_fails_before_allocation(org_a, profile):
     org, ids = org_a
-    response, start = _call(org, params={'agent_profile_id': ids[profile]})
+    response, start, _seen = _start(org, ids[profile])
 
     assert response.status_code == 422
     detail = response.json()['detail']
@@ -229,43 +259,84 @@ def test_unavailable_profile_spec_fails_before_allocation(org_a, profile):
     start.assert_not_awaited()
 
 
-def test_another_orgs_profile_is_not_found(org_a):
+def test_another_orgs_profile_is_a_structured_not_found(org_a):
     org, _ = org_a
     _other_org, other_ids = _org({'other': SMALL})
-    response, start = _call(org, params={'agent_profile_id': other_ids['other']})
+    response, start, _seen = _start(org, other_ids['other'])
 
     assert response.status_code == 404
     assert response.json()['detail'] == {'code': 'agent_profile_not_found'}
     start.assert_not_awaited()
 
 
-def test_without_a_profile_the_start_is_unchanged(org_a):
-    org, _ = org_a
-    response, start = _call(org)
-
-    assert response.status_code == 200
-    assert response.json()['sandbox_spec_id'] == PERSONAL
-    assert response.json()['agent_profile_id'] is None
-    assert start.await_args.kwargs['profile_sandbox'] is None
-
-
-def test_profiles_off_keeps_the_usual_resolution(org_a):
+def test_a_profile_that_cannot_launch_is_refused_with_its_own_code(org_a):
+    """A refusal that is not about the profile or its spec keeps its code."""
     org, ids = org_a
-    response, start = _call(
-        org, params={'agent_profile_id': ids['small']}, profiles_enabled=False
-    )
+    response, start, _seen = _start(org, ids['dangling'])
 
-    assert response.status_code == 200
-    assert response.json()['sandbox_spec_id'] == PERSONAL
-    assert response.json()['agent_profile_id'] is None
-    assert start.await_args.kwargs['profile_sandbox'] is None
-
-
-def test_spec_and_profile_together_are_rejected(org_a):
-    org, ids = org_a
-    response, start = _call(
-        org, params={'agent_profile_id': ids['small'], 'sandbox_spec_id': SMALL}
-    )
-
-    assert response.status_code == 400
+    assert response.status_code == 422
+    detail = response.json()['detail']
+    assert detail['code'] == 'unresolved_profile_references'
+    assert 'missing-llm' in detail['message']
     start.assert_not_awaited()
+
+
+def test_profiles_off_starts_as_the_plain_route_with_a_null_echo(org_a):
+    org, ids = org_a
+    response, start, _seen = _start(org, ids['small'], profiles_enabled=False)
+
+    assert response.status_code == 200
+    assert response.json()['sandbox_spec_id'] == PERSONAL
+    assert response.json()['agent_profile_id'] is None
+    assert start.await_args.args == ()
+    assert start.await_args.kwargs == {}
+
+
+def test_a_request_without_a_profile_is_a_validation_error(org_a):
+    org, _ = org_a
+    response, start, _seen = _call(org, json={})
+
+    assert response.status_code == 422
+    assert isinstance(response.json()['detail'], list)
+    start.assert_not_awaited()
+
+
+def test_the_plain_route_is_unchanged(org_a):
+    """``POST ''`` keeps its shape: no profile resolution, no echo field."""
+    org, ids = org_a
+    response, start, seen = _call(
+        org, path='/api/v1/sandboxes', params={'agent_profile_id': ids['small']}
+    )
+
+    assert response.status_code == 200
+    assert response.json()['sandbox_spec_id'] == PERSONAL
+    assert 'agent_profile_id' not in response.json()
+    assert seen.override_calls == []
+    assert start.await_args.args == (None,)
+
+
+def test_an_unknown_route_at_this_depth_is_an_unstructured_405(org_a):
+    """What an app server without the route answers: a 405 (only ``DELETE
+    /{sandbox_id}`` matches the path) with a plain detail, distinct from the
+    structured ``agent_profile_not_found`` above, and nothing is started."""
+    org, ids = org_a
+    response, start, _seen = _call(
+        org,
+        path='/api/v1/sandboxes/some-future-route',
+        json={'agent_profile_id': ids['small']},
+    )
+
+    assert response.status_code == 405
+    assert response.json() == {'detail': 'Method Not Allowed'}
+    start.assert_not_awaited()
+
+
+@pytest.mark.parametrize('path', ['/api/v1/sandboxes', PROFILE_START])
+def test_both_sandbox_starts_are_rate_limited(path):
+    limiter = RateLimitMiddleware(
+        FastAPI(), InMemoryRateLimiter(requests=10, seconds=1)
+    )
+    request = MagicMock(method='POST')
+    request.url.path = path
+
+    assert limiter.is_rate_limited_request(request)

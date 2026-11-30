@@ -121,15 +121,25 @@ class SandboxInfo(BaseModel):
     )
 
 
+class AgentProfileSandboxStartRequest(BaseModel):
+    agent_profile_id: str = Field(
+        min_length=1,
+        description=(
+            "Start the sandbox on this Agent Profile's sandbox spec, or on the "
+            "organization's default when the profile names none."
+        ),
+    )
+
+
 class StartedSandboxInfo(SandboxInfo):
-    """A sandbox the start endpoint created."""
+    """A sandbox started for an Agent Profile."""
 
     agent_profile_id: str | None = Field(
         default=None,
         description=(
-            'The Agent Profile whose sandbox spec rule chose the sandbox spec, '
-            'when the request named one and Agent Profiles are enabled. None '
-            'otherwise.'
+            'The Agent Profile whose sandbox spec rule chose the sandbox spec. '
+            'None when Agent Profiles are off, in which case the sandbox was '
+            'started on the usual spec.'
         ),
     )
 
