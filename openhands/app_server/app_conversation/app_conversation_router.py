@@ -112,7 +112,11 @@ from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
-from openhands.app_server.user_auth import get_secrets_store, get_user_settings
+from openhands.app_server.user_auth import (
+    get_secrets,
+    get_secrets_store,
+    get_user_settings,
+)
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.docker_utils import (
@@ -1021,7 +1025,7 @@ async def _persist_conversation_model(
 async def add_conversation_secrets(
     conversation_id: UUID,
     request: AddConversationSecretsRequest,
-    user_secrets_store: SecretsStore = Depends(get_secrets_store),
+    user_secrets: Secrets | None = Depends(get_secrets),
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
@@ -1042,9 +1046,8 @@ async def add_conversation_secrets(
         sandbox_service=sandbox_service,
         sandbox_spec_service=sandbox_spec_service,
     )
-    stored_secrets = await user_secrets_store.load()
     payload_secrets = _select_existing_conversation_secrets(
-        stored_secrets,
+        user_secrets,
         request.secret_names,
     )
     payload_secrets.update(

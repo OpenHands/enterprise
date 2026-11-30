@@ -1600,16 +1600,17 @@ class TestConversationScopedConfigurationEndpoints:
         self,
     ):
         conv_id = uuid4()
-        secrets_store = MagicMock()
-        secrets_store.load = AsyncMock(
-            return_value=Secrets(
-                custom_secrets={
-                    'SAVED_SECRET': CustomSecret(
-                        secret=SecretStr('saved-value'),
-                        description='Saved for this user',
-                    )
-                }
-            )
+        user_secrets = Secrets(
+            custom_secrets={
+                'SAVED_SECRET': CustomSecret(
+                    secret=SecretStr('saved-value'),
+                    description='Saved for this user',
+                ),
+                'OPENHANDS_API_KEY': CustomSecret(
+                    secret=SecretStr('cloud-key'),
+                    description='System-managed Cloud API key',
+                ),
+            }
         )
         client = _make_httpx_client()
 
@@ -1620,13 +1621,13 @@ class TestConversationScopedConfigurationEndpoints:
             await add_conversation_secrets(
                 conversation_id=conv_id,
                 request=AddConversationSecretsRequest(
-                    secret_names=['SAVED_SECRET'],
+                    secret_names=['SAVED_SECRET', 'OPENHANDS_API_KEY'],
                     secrets={
                         'INLINE_SECRET': SecretStr('inline-value'),
                         'STATIC_SECRET': StaticSecret(value=SecretStr('static-value')),
                     },
                 ),
-                user_secrets_store=secrets_store,
+                user_secrets=user_secrets,
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
@@ -1641,6 +1642,12 @@ class TestConversationScopedConfigurationEndpoints:
         assert payload['SAVED_SECRET']['kind'] == 'StaticSecret'
         assert payload['SAVED_SECRET']['value'] == 'saved-value'
         assert payload['SAVED_SECRET']['description'] == 'Saved for this user'
+        assert payload['OPENHANDS_API_KEY']['kind'] == 'StaticSecret'
+        assert payload['OPENHANDS_API_KEY']['value'] == 'cloud-key'
+        assert (
+            payload['OPENHANDS_API_KEY']['description']
+            == 'System-managed Cloud API key'
+        )
         assert payload['INLINE_SECRET']['kind'] == 'StaticSecret'
         assert payload['INLINE_SECRET']['value'] == 'inline-value'
         assert payload['INLINE_SECRET']['scope'] == 'personal'
@@ -1659,8 +1666,6 @@ class TestConversationScopedConfigurationEndpoints:
         assert isinstance(request.secrets['STATIC_SECRET'], StaticSecret)
 
     async def test_add_secrets_returns_404_for_unknown_saved_secret(self):
-        secrets_store = MagicMock()
-        secrets_store.load = AsyncMock(return_value=Secrets(custom_secrets={}))
         client = _make_httpx_client()
 
         with (
@@ -1673,7 +1678,7 @@ class TestConversationScopedConfigurationEndpoints:
             await add_conversation_secrets(
                 conversation_id=uuid4(),
                 request=AddConversationSecretsRequest(secret_names=['MISSING_SECRET']),
-                user_secrets_store=secrets_store,
+                user_secrets=Secrets(custom_secrets={}),
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
