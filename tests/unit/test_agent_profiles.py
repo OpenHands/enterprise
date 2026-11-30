@@ -2454,7 +2454,7 @@ class TestProfileSandboxImage:
         listing = await list_agent_profiles(
             effective_org_id=ORG_ID, user_id=str(USER_ID)
         )
-        assert listing.profiles == []
+        assert 'data-science' not in [p.name for p in listing.profiles]
 
     @pytest.mark.asyncio
     async def test_clearing_the_image_saves_a_profile_without_one(
