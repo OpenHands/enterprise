@@ -38,6 +38,7 @@ import { LicenseBanner } from "#/components/features/settings/license-banner";
 const SAAS_ONLY_PATHS = [
   "/settings/agents",
   "/settings/agent-context",
+  "/settings/experimental",
   "/settings/user",
   "/settings/billing",
   "/settings/credits",

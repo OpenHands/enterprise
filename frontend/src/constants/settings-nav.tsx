@@ -4,6 +4,7 @@ import {
   Bot,
   Briefcase,
   DollarSign,
+  FlaskConical,
   LayoutDashboard,
   Route,
   Shield,
@@ -217,6 +218,14 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
     to: "/settings/app",
     text: "SETTINGS$NAV_APPLICATION",
     subtitle: "SETTINGS$PAGE_APPLICATION_SUBLINE",
+    section: "user",
+  },
+  // Hidden until ``enable_experimental_settings_page`` is on.
+  {
+    icon: <FlaskConical className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/experimental",
+    text: "SETTINGS$NAV_EXPERIMENTAL",
+    subtitle: "SETTINGS$PAGE_EXPERIMENTAL_SUBLINE",
     section: "user",
   },
   {

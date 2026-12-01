@@ -321,6 +321,35 @@ describe("useSettingsNavItems", () => {
       expect(findItemByPath(result.current, "/settings/budgets")).toBeUndefined();
     });
 
+    it("hides the Experimental page while enable_experimental_settings_page is off", async () => {
+      mockConfig("saas");
+
+      const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+
+      await waitFor(() => {
+        expect(
+          findItemByPath(result.current, "/settings/user"),
+        ).toBeDefined();
+      });
+      expect(
+        findItemByPath(result.current, "/settings/experimental"),
+      ).toBeUndefined();
+    });
+
+    it("shows the Experimental page when enable_experimental_settings_page is on", async () => {
+      mockConfigWithFeatureFlags("saas", {
+        enable_experimental_settings_page: true,
+      });
+
+      const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+
+      await waitFor(() => {
+        expect(
+          findItemByPath(result.current, "/settings/experimental"),
+        ).toBeDefined();
+      });
+    });
+
     it("hides service accounts while enable_service_accounts is off", async () => {
       mockConfig("saas");
       mockOrgTypeAndAccess.isTeamOrg = true;

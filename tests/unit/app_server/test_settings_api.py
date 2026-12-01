@@ -479,3 +479,64 @@ async def test_delete_mcp_server_with_null_entry(test_client):
         'strategy': 'bearer',
         'value': '**********',
     }
+
+
+def test_experimental_features_list_all_off_by_default(test_client):
+    response = test_client.get('/api/v1/settings/experimental')
+
+    assert response.status_code == 200
+    features = {f['key']: f for f in response.json()}
+    assert {'conversation_reactions', 'ask_user', 'message_edits'} <= set(features)
+    assert all(f['enabled'] is False for f in features.values())
+    assert all(f['label'] and f['description'] for f in features.values())
+
+
+def test_experimental_feature_switch_persists_and_is_independent(test_client):
+    response = test_client.patch(
+        '/api/v1/settings/experimental/ask_user', json={'enabled': True}
+    )
+    assert response.status_code == 200
+    assert response.json()['key'] == 'ask_user'
+    assert response.json()['enabled'] is True
+
+    test_client.patch(
+        '/api/v1/settings/experimental/message_edits', json={'enabled': True}
+    )
+    test_client.patch('/api/v1/settings/experimental/ask_user', json={'enabled': False})
+
+    enabled = {
+        f['key']: f['enabled']
+        for f in test_client.get('/api/v1/settings/experimental').json()
+    }
+    assert enabled['ask_user'] is False
+    assert enabled['message_edits'] is True
+    assert enabled['conversation_reactions'] is False
+    assert test_client.get('/api/v1/settings').json()['experimental_features'] == {
+        'ask_user': False,
+        'message_edits': True,
+    }
+
+
+def test_unknown_experimental_feature_is_not_found_and_stores_nothing(test_client):
+    response = test_client.patch(
+        '/api/v1/settings/experimental/not_a_feature', json={'enabled': True}
+    )
+
+    assert response.status_code == 404
+    assert test_client.get('/api/v1/settings').json().get('experimental_features') in (
+        None,
+        {},
+    )
+
+
+def test_saving_other_settings_keeps_experimental_switches(test_client):
+    test_client.patch('/api/v1/settings/experimental/ask_user', json={'enabled': True})
+
+    response = test_client.post('/api/v1/settings', json={'language': 'fr'})
+
+    assert response.status_code == 200
+    enabled = {
+        f['key']: f['enabled']
+        for f in test_client.get('/api/v1/settings/experimental').json()
+    }
+    assert enabled['ask_user'] is True

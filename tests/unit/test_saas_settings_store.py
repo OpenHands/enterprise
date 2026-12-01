@@ -3970,3 +3970,35 @@ def test_model_router_resolves_linked_profile_without_missing_warning():
     # The agent server has no copy of the org's connections.
     assert llm['provider_connection_id'] is None
     log.warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_experimental_features_are_stored_per_user(
+    session_maker, async_session_maker, org_with_multiple_members_fixture
+):
+    fixture = org_with_multiple_members_fixture
+    admin_id = str(fixture['admin_user_id'])
+    member_id = str(fixture['member1_user_id'])
+    settings = _make_settings(
+        model='openai/gpt-4o',
+        base_url='https://api.openai.com/v1',
+        api_key='test-key',
+    )
+    settings.experimental_features = {'ask_user': True, 'message_edits': False}
+
+    with (
+        patch('storage.saas_settings_store.a_session_maker', async_session_maker),
+        patch('storage.user_store.a_session_maker', async_session_maker),
+        patch('storage.org_store.a_session_maker', async_session_maker),
+    ):
+        await SaasSettingsStore(admin_id).store(settings)
+        admin_loaded = await SaasSettingsStore(admin_id).load()
+        member_loaded = await SaasSettingsStore(member_id).load()
+
+    assert admin_loaded is not None
+    assert admin_loaded.experimental_features == {
+        'ask_user': True,
+        'message_edits': False,
+    }
+    assert member_loaded is not None
+    assert member_loaded.experimental_features == {}

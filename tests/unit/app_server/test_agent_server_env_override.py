@@ -34,6 +34,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     AUTO_FORWARD_PREFIXES,
     get_agent_server_env,
 )
+from openhands.app_server.user.user_models import UserInfo
 
 
 def _user_context():
@@ -42,6 +43,7 @@ def _user_context():
     context.resolver_org_id = None
     context.get_effective_org_id.return_value = None
     context.get_user_id.return_value = 'user-a'
+    context.get_user_info.return_value = UserInfo()
     context.get_default_sandbox_spec_id.return_value = None
     context.get_agent_profile_sandbox_spec_id.return_value = None
     return context

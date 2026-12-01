@@ -92,6 +92,11 @@ export function isSettingsPageHidden(
     return true;
   if (!featureFlags?.enable_agent_profiles_page && path === "/settings/agents")
     return true;
+  if (
+    !featureFlags?.enable_experimental_settings_page &&
+    path === "/settings/experimental"
+  )
+    return true;
   // The org Model Router page (OHE-3508) stays hidden until its flag is on.
   if (
     !featureFlags?.enable_model_router &&

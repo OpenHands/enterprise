@@ -840,6 +840,9 @@ class Settings(BaseModel):
     # callback on every successful file_editor edit; read at conversation start
     # to seed the sandbox's memory file before the agent runs.
     memory_context: str | None = None
+    # The user's Experimental switches by key (see the agent server's
+    # ``EXPERIMENTAL_FEATURES``); a missing key is off.
+    experimental_features: dict[str, bool] = Field(default_factory=dict)
     agent_settings: AgentSettingsConfig = Field(default_factory=default_agent_settings)
     conversation_settings: ConversationSettings = Field(
         default_factory=ConversationSettings

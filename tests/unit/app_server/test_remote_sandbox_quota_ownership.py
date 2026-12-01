@@ -22,6 +22,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     hash_session_api_key,
 )
 from openhands.app_server.user.specifiy_user_context import ADMIN, SpecifyUserContext
+from openhands.app_server.user.user_models import UserInfo
 
 
 @pytest.fixture
@@ -243,11 +244,18 @@ async def test_admin_cannot_start_without_a_quota_owner(quota_service):
     assert requests == []
 
 
+class UserWithSettings(SpecifyUserContext):
+    """A user's own context: starting a sandbox reads the user's settings."""
+
+    async def get_user_info(self, **_: object) -> UserInfo:
+        return UserInfo(id=self.user_id)
+
+
 async def test_user_start_preserves_other_users_sandboxes(quota_service):
     service, runtimes, requests = quota_service
     await seed(service, runtimes)
     del runtimes['target']
-    service.user_context = SpecifyUserContext('owner')
+    service.user_context = UserWithSettings('owner')
 
     info = await service.start_sandbox(sandbox_id='new-sandbox')
 

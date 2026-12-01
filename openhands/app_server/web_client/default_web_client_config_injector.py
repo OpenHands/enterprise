@@ -218,6 +218,7 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     HIDE_PERSONAL_WORKSPACES, ENABLE_AGENT_CANVAS_BANNER,
     ENABLE_BYOR_EXPORT, ENABLE_SUPER_ADMIN, ENABLE_OAUTH_V2_LOGIN,
     ENABLE_AGENT_CONTEXT_PAGE, ENABLE_AGENT_PROFILES_PAGE,
+    ENABLE_EXPERIMENTAL_SETTINGS_PAGE,
     ENABLE_ORG_AGENT_PROFILES, ENABLE_MODEL_ROUTER, and ENABLE_SERVICE_ACCOUNTS
     from environment.
 
@@ -266,6 +267,9 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         enable_litellm=_env_flag_enabled('ENABLE_LEGACY_LITELLM', 'true'),
         enable_agent_context_page=_env_flag_enabled('ENABLE_AGENT_CONTEXT_PAGE'),
         enable_agent_profiles_page=_env_flag_enabled('ENABLE_AGENT_PROFILES_PAGE'),
+        enable_experimental_settings_page=_env_flag_enabled(
+            'ENABLE_EXPERIMENTAL_SETTINGS_PAGE'
+        ),
         enable_org_agent_profiles=_env_flag_enabled('ENABLE_ORG_AGENT_PROFILES'),
         enable_org_mcp_servers=_env_flag_enabled('ENABLE_ORG_MCP_SERVERS'),
         enable_model_router=_env_flag_enabled('ENABLE_MODEL_ROUTER'),

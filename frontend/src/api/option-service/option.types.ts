@@ -102,6 +102,10 @@ export interface WebClientFeatureFlags {
   /** When true, org admins can add, edit and delete the organization's
    *  shared Agent Profiles on the Agent Profiles page. Off by default. */
   enable_org_agent_profiles?: boolean;
+  /** When true, Personal Settings shows the Experimental page
+   *  (``/settings/experimental``). Mirrors the ENABLE_EXPERIMENTAL_SETTINGS_PAGE
+   *  env var; off by default. */
+  enable_experimental_settings_page?: boolean;
   /** When true, Settings > MCP shows the organization's MCP server listings
    *  and both Agent Profile editors list them. Mirrors the
    *  ENABLE_ORG_MCP_SERVERS env var; off by default (OHE-3091). */

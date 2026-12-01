@@ -209,6 +209,7 @@ describe("UserContextMenu", () => {
     const flagGatedPaths = new Set([
       "/settings/agent-context",
       "/settings/agents",
+      "/settings/experimental",
     ]);
     const expectedItems = SAAS_NAV_ITEMS.filter(
       (item) =>

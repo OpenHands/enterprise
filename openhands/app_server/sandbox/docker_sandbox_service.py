@@ -19,6 +19,9 @@ from openhands.agent_server.utils import utc_now
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.docker_sandbox_spec_service import get_docker_client
+from openhands.app_server.sandbox.experimental_features_env import (
+    with_experimental_features_env,
+)
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
     ManagedSandboxServiceInjector,
@@ -463,6 +466,7 @@ class DockerSandboxService(ManagedSandboxService):
         # would reach every user's sandboxes as ADMIN.
         user_id = await require_user_id(self.user_context)
         credential_org_id = await get_credential_org_id(self.user_context)
+        extra_env = await with_experimental_features_env(self.user_context, extra_env)
 
         # Warn about port collision risk when using host network mode with multiple sandboxes
         if self.use_host_network and self.max_num_sandboxes > 1:

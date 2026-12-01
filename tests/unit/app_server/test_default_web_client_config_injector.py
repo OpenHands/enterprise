@@ -437,6 +437,35 @@ class TestGetFeatureFlags:
             result = _get_feature_flags()
             assert result.enable_agent_canvas_banner is True
 
+    @pytest.mark.parametrize(
+        ('env_value', 'expected'),
+        [
+            (None, False),
+            ('false', False),
+            ('0', False),
+            ('true', True),
+            ('1', True),
+            ('TRUE', True),
+        ],
+    )
+    def test_enable_experimental_settings_page_follows_env_var(
+        self, env_value, expected
+    ):
+        """ENABLE_EXPERIMENTAL_SETTINGS_PAGE accepts 'true' and '1' and defaults off."""
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        env = (
+            {}
+            if env_value is None
+            else {'ENABLE_EXPERIMENTAL_SETTINGS_PAGE': env_value}
+        )
+        with patch.dict(os.environ, env, clear=True):
+            result = _get_feature_flags()
+
+        assert result.enable_experimental_settings_page is expected
+
     def test_enable_agent_canvas_banner_true_from_structured_env(self):
         """Structured web-client env can enable the Agent Canvas banner flag."""
         from openhands.agent_server.env_parser import from_env

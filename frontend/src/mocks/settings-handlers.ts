@@ -541,6 +541,30 @@ const personalProfiles = {
   active: "default" as string | null,
 };
 
+const mockExperimentalFeatures = [
+  {
+    key: "conversation_reactions",
+    label: "Conversation reactions",
+    description:
+      "The agent can put an emoji reaction on your messages, and you can react to its messages.",
+    enabled: false,
+  },
+  {
+    key: "ask_user",
+    label: "Decision cards",
+    description:
+      "When a choice is yours to make, the agent can ask you one question with a few options.",
+    enabled: false,
+  },
+  {
+    key: "message_edits",
+    label: "Message edits",
+    description:
+      "The agent can edit its earlier messages when they became wrong or got answered.",
+    enabled: false,
+  },
+];
+
 export const SETTINGS_HANDLERS = [
   // V0 (legacy) models endpoint – still used for default_model
   http.get("/api/options/models", async () =>
@@ -639,6 +663,8 @@ export const SETTINGS_HANDLERS = [
         enable_super_admin: mockSaas,
         enable_org_mcp_servers:
           import.meta.env.VITE_MOCK_ORG_MCP_SERVERS === "true",
+        enable_experimental_settings_page:
+          import.meta.env.VITE_MOCK_EXPERIMENTAL_SETTINGS_PAGE === "true",
       },
       providers_configured: [],
       maintenance_start_time: null,
@@ -684,6 +710,25 @@ export const SETTINGS_HANDLERS = [
     await delay();
     return HttpResponse.json(MOCK_CONVERSATION_SETTINGS_SCHEMA);
   }),
+
+  http.get("/api/v1/settings/experimental", async () => {
+    await delay();
+    return HttpResponse.json(mockExperimentalFeatures);
+  }),
+
+  http.patch(
+    "/api/v1/settings/experimental/:key",
+    async ({ params, request }) => {
+      await delay();
+      const { enabled } = (await request.json()) as { enabled: boolean };
+      const feature = mockExperimentalFeatures.find(
+        (f) => f.key === params.key,
+      );
+      if (!feature) return new HttpResponse(null, { status: 404 });
+      feature.enabled = enabled;
+      return HttpResponse.json(feature);
+    },
+  ),
 
   http.get("/api/v1/settings", async ({ request }) => {
     await delay();

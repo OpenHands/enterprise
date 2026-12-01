@@ -9,6 +9,7 @@ This module tests the Docker sandbox service implementation, focusing on:
 - error handling for Docker API failures
 """
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -63,7 +64,7 @@ from openhands.app_server.settings.settings_models import SandboxGroupingStrateg
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
-from openhands.app_server.user.user_models import LOCAL_USER_ID
+from openhands.app_server.user.user_models import LOCAL_USER_ID, UserInfo
 from openhands.app_server.user_auth.default_user_auth import DefaultUserAuth
 
 OWNER_ID = 'user123'
@@ -119,6 +120,7 @@ def _user_context(
 ) -> AsyncMock:
     """Mock UserContext resolving to the given user and default spec."""
     context = AsyncMock(spec=UserContext)
+    context.get_user_info.return_value = UserInfo()
     context.get_user_id.return_value = user_id
     context.get_default_sandbox_spec_id.return_value = default_sandbox_spec_id
     context.get_agent_profile_sandbox_spec_id.return_value = None
@@ -608,6 +610,27 @@ class TestDockerSandboxService:
         environment = service.docker_client.containers.run.call_args[1]['environment']
         # VS Code is container port 8001, published as 12346.
         assert environment['OH_VSCODE_BASE_PATH'] == '/runtime/12346'
+
+    @pytest.mark.parametrize(
+        'switches', [{}, {'ask_user': True, 'message_edits': False}]
+    )
+    async def test_start_sandbox_passes_the_users_experimental_switches(
+        self, service, switches
+    ):
+        """The container starts with the owner's switches in its environment."""
+        service.user_context.get_user_info.return_value = UserInfo(
+            experimental_features=switches
+        )
+        service.docker_client.containers.run.return_value = MagicMock(
+            status='running',
+            attrs={'Config': {'Env': []}, 'NetworkSettings': {'Ports': {}}},
+        )
+
+        with patch.object(service, 'pause_old_sandboxes', return_value=[]):
+            await service.start_sandbox()
+
+        environment = service.docker_client.containers.run.call_args[1]['environment']
+        assert json.loads(environment['OH_RUNTIME_EXPERIMENTAL_FEATURES']) == switches
 
     async def test_start_sandbox_attaches_to_network(self, service):
         """On a network, the container joins it and publishes no ports."""

@@ -91,6 +91,12 @@ class WebClientFeatureFlags(BaseModel):
     # Agent Profiles switch, its ENABLE_AGENT_PROFILES database flag
     # overrides the env value of all three flags (OHE-4152).
     enable_org_agent_profiles: bool = False
+    # Settings > Experimental: the user's switches for Agent Canvas features
+    # (reactions, decision cards, message edits). Set from
+    # ENABLE_EXPERIMENTAL_SETTINGS_PAGE (or the OH_WEB_CLIENT_FEATURE_FLAGS_* form).
+    # Default False so every existing install keeps today's settings UI.
+    # UI-level only -- the ``/api/v1/settings/experimental`` API is not gated.
+    enable_experimental_settings_page: bool = False
     # Org-scoped MCP servers (OHE-3091): when true, Settings > MCP shows the
     # organization's MCP server listings (admins manage them, members connect
     # to them) and both Agent Profile editors list them. Set from
