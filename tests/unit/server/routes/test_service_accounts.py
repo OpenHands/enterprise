@@ -791,6 +791,28 @@ async def test_put_github_app_connection_never_echoes_private_key(
 
 
 @pytest.mark.asyncio
+async def test_invalid_git_connection_provider_never_echoes_credentials(
+    client, as_admin, svc, git_connection_service
+):
+    async with client as c:
+        response = await c.put(
+            _git_connection_url(),
+            json={
+                'provider': 'unsupported',
+                'host': 'git.example.com',
+                'token': 'secret-token',
+                'private_key': 'private-key',
+            },
+        )
+
+    assert response.status_code == 422
+    assert 'secret-token' not in response.text
+    assert 'private-key' not in response.text
+    assert '"input"' not in response.text
+    git_connection_service.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_delete_git_connection_revokes_it(
     client, as_admin, svc, git_connection_service
 ):

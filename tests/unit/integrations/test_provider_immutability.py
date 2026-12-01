@@ -351,6 +351,48 @@ async def test_forgejo_host_api_suffix_stripped():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('provider', 'host', 'repo_name', 'expected_url'),
+    [
+        (
+            ProviderType.GITHUB,
+            None,
+            'acme/project',
+            'https://github.com/acme/project.git',
+        ),
+        (
+            ProviderType.BITBUCKET_DATA_CENTER,
+            'bitbucket.example.com',
+            'PROJ/project',
+            'https://bitbucket.example.com/scm/proj/project.git',
+        ),
+    ],
+)
+async def test_managed_provider_token_is_never_embedded_in_git_url(
+    provider, host, repo_name, expected_url
+):
+    token = 'managed-secret-token'
+    tokens = MappingProxyType(
+        {
+            provider: ProviderToken(
+                token=SecretStr(token),
+                host=host,
+                allow_token_in_url=False,
+            )
+        }
+    )
+    handler = ProviderHandler(provider_tokens=tokens)
+
+    with patch.object(handler, 'verify_repo_provider') as mock_verify:
+        mock_verify.return_value.git_provider = provider
+        mock_verify.return_value.full_name = repo_name
+        remote_url = await handler.get_authenticated_git_url(repo_name)
+
+    assert remote_url == expected_url
+    assert token not in remote_url
+
+
+@pytest.mark.asyncio
 async def test_get_github_organizations_delegates_to_service():
     """Test that get_github_organizations calls get_organizations_from_installations on the GitHub service."""
     tokens = MappingProxyType(

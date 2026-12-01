@@ -4,8 +4,8 @@ Credentials are stored as one EncryptedJSON payload (a String at the database
 layer). The composite foreign key guarantees the connection belongs to the
 service account's organization and cascades when that membership is removed.
 
-Revision ID: 228
-Revises: 227
+Revision ID: 229
+Revises: 228
 Create Date: 2026-11-30
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '228'
-down_revision: str | None = '227'
+revision: str = '229'
+down_revision: str | None = '228'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

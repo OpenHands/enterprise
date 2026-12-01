@@ -35,6 +35,7 @@ from server.routes.org_models import (
     ServiceAccountSecretUpsert,
     ServiceAccountUpdate,
 )
+from server.routes.org_secret_validation import OrgSecretValidationRoute
 from server.services.admin_user_lifecycle_service import (
     AdminUserLifecycleService,
     LifecycleCleanupError,
@@ -78,6 +79,7 @@ service_accounts_router = APIRouter(
         REJECT_X_ORG_ID_PATH_MISMATCH,
         Depends(validate_service_accounts_enabled),
     ],
+    route_class=OrgSecretValidationRoute,
 )
 
 # Injected into every run from the SA's own key (``SaasUserAuth.get_secrets``).

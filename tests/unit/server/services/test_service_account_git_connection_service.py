@@ -87,6 +87,7 @@ async def test_bitbucket_connection_is_encrypted_and_resolves_provider_token(
     assert provider == ProviderType.BITBUCKET_DATA_CENTER
     assert token.token == SecretStr('repository-token')
     assert token.host == 'bitbucket.example.com'
+    assert token.allow_token_in_url is False
 
     async with async_session_maker() as session:
         raw = (
@@ -154,7 +155,27 @@ async def test_github_app_connection_mints_current_installation_token(
     assert provider == ProviderType.GITHUB
     assert token.token == SecretStr('ghs-current-installation-token')
     assert token.host is None
+    assert token.allow_token_in_url is False
     mint.assert_awaited_once_with(123, 456, private_key.get_secret_value())
+
+
+@pytest.mark.asyncio
+async def test_bitbucket_validation_requires_successful_scoped_access_probe():
+    verify_access = AsyncMock(side_effect=RuntimeError('401 Unauthorized'))
+    with patch(
+        'openhands.app_server.integrations.bitbucket_data_center.service.base.'
+        'BitbucketDCMixinBase.verify_access',
+        verify_access,
+    ):
+        with pytest.raises(
+            ValueError,
+            match='Could not authenticate to Bitbucket Data Center',
+        ):
+            await ServiceAccountGitConnectionService._validate_bitbucket_credentials(
+                'bitbucket.example.com', 'invalid-token'
+            )
+
+    verify_access.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

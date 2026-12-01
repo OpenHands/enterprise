@@ -51,6 +51,7 @@ class ProviderToken(BaseModel):
     token: SecretStr | None = Field(default=None)
     user_id: str | None = Field(default=None)
     host: str | None = Field(default=None)
+    allow_token_in_url: bool = Field(default=True, exclude=True)
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -667,9 +668,24 @@ class ProviderHandler:
 
         # Try to use token if available, otherwise use public URL
         if self.provider_tokens and provider in self.provider_tokens:
-            git_token = self.provider_tokens[provider].token
+            provider_token = self.provider_tokens[provider]
+            git_token = provider_token.token
             if git_token:
                 token_value = git_token.get_secret_value()
+                if not provider_token.allow_token_in_url:
+                    if provider == ProviderType.GITHUB:
+                        return f'{protocol}://{domain}/{repo_name}.git'
+                    if provider == ProviderType.BITBUCKET_DATA_CENTER:
+                        project, repo_slug = (
+                            repo_name.split('/', 1)
+                            if '/' in repo_name
+                            else (repo_name, repo_name)
+                        )
+                        scm_path = f'scm/{project.lower()}/{repo_slug}.git'
+                        return f'{protocol}://{domain}/{scm_path}'
+                    raise ValueError(
+                        f'Credential-free Git URLs are unsupported for {provider.value}'
+                    )
                 if provider == ProviderType.GITLAB:
                     remote_url = (
                         f'{protocol}://oauth2:{token_value}@{domain}/{repo_name}.git'

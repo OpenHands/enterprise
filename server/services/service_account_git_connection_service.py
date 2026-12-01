@@ -107,7 +107,10 @@ class ServiceAccountGitConnectionService:
                 f'Unsupported service account Git provider: {provider.value}'
             )
         return provider, ProviderToken(
-            token=SecretStr(token), user_id=None, host=connection.host
+            token=SecretStr(token),
+            user_id=None,
+            host=connection.host,
+            allow_token_in_url=False,
         )
 
     async def _validate_github_credentials(
@@ -125,7 +128,7 @@ class ServiceAccountGitConnectionService:
     async def _validate_bitbucket_credentials(host: str, token: str) -> None:
         try:
             service = BitbucketDCServiceImpl(token=SecretStr(token), base_domain=host)
-            await service.get_user()
+            await service.verify_access()
         except Exception as exc:
             raise ValueError(
                 'Could not authenticate to Bitbucket Data Center. Verify the host '
