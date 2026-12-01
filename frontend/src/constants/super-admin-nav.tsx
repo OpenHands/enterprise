@@ -19,7 +19,7 @@ export const SUPER_ADMIN_PATHS = {
   admins: "/super-admin/admins",
   instance: "/super-admin/instance",
   authProviders: "/super-admin/auth-providers",
-  sandboxSpecs: "/super-admin/warm-runtimes",
+  sandboxSpecs: "/super-admin/sandbox-specs",
   license: "/super-admin/license",
 } as const;
 

@@ -361,8 +361,8 @@ function SandboxSpecForm({ runtime }: { runtime: SandboxSpec | null }) {
   );
 }
 
-/** Super Admin page that creates a sandbox spec (`/super-admin/warm-runtimes/new`)
- * or edits one (`/super-admin/warm-runtimes/edit/{name}`). */
+/** Super Admin page that creates a sandbox spec (`/super-admin/sandbox-specs/new`)
+ * or edits one (`/super-admin/sandbox-specs/edit/{name}`). */
 export function SuperAdminSandboxSpecEdit() {
   const { t } = useTranslation();
   const navigate = useNavigate();

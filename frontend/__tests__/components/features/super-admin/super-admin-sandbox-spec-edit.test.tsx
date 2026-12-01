@@ -13,15 +13,15 @@ function renderPage(path: string) {
   });
   const RouterStub = createRoutesStub([
     {
-      path: "/super-admin/warm-runtimes",
+      path: "/super-admin/sandbox-specs",
       Component: () => <p data-testid="list-page" />,
     },
     {
-      path: "/super-admin/warm-runtimes/new",
+      path: "/super-admin/sandbox-specs/new",
       Component: SuperAdminSandboxSpecEdit,
     },
     {
-      path: "/super-admin/warm-runtimes/edit/:name",
+      path: "/super-admin/sandbox-specs/edit/:name",
       Component: SuperAdminSandboxSpecEdit,
     },
   ]);
@@ -55,7 +55,7 @@ describe("Super Admin sandbox spec form", () => {
     const createRuntime = vi
       .spyOn(sandboxSpecsService, "createSandboxSpec")
       .mockResolvedValue({ ...LARGE_RUNTIME, name: "big" });
-    renderPage("/super-admin/warm-runtimes/new");
+    renderPage("/super-admin/sandbox-specs/new");
 
     await screen.findByTestId("super-admin-sandbox-spec-form");
     expect(submitButton()).toBeDisabled();
@@ -93,7 +93,7 @@ describe("Super Admin sandbox spec form", () => {
     const createRuntime = vi
       .spyOn(sandboxSpecsService, "createSandboxSpec")
       .mockRejectedValue(new Error("conflict"));
-    renderPage("/super-admin/warm-runtimes/new");
+    renderPage("/super-admin/sandbox-specs/new");
 
     await screen.findByTestId("super-admin-sandbox-spec-form");
     await user.type(input("name"), "big");
@@ -107,7 +107,7 @@ describe("Super Admin sandbox spec form", () => {
 
   it("explains a malformed name and environment line and blocks saving", async () => {
     const user = userEvent.setup();
-    renderPage("/super-admin/warm-runtimes/new");
+    renderPage("/super-admin/sandbox-specs/new");
 
     await screen.findByTestId("super-admin-sandbox-spec-form");
     await user.type(input("name"), "bad name");
@@ -128,7 +128,7 @@ describe("Super Admin sandbox spec form", () => {
     const updateRuntime = vi
       .spyOn(sandboxSpecsService, "updateSandboxSpec")
       .mockResolvedValue({ ...LARGE_RUNTIME, idle_seconds: 60 });
-    renderPage("/super-admin/warm-runtimes/edit/large");
+    renderPage("/super-admin/sandbox-specs/edit/large");
 
     await screen.findByTestId("super-admin-sandbox-spec-form");
     expect(input("name")).toBeDisabled();
@@ -155,7 +155,7 @@ describe("Super Admin sandbox spec form", () => {
   });
 
   it("tells the admin that saving a ConfigMap runtime stores an override", async () => {
-    renderPage("/super-admin/warm-runtimes/edit/v1_current");
+    renderPage("/super-admin/sandbox-specs/edit/v1_current");
 
     expect(
       await screen.findByTestId("super-admin-sandbox-spec-configmap-hint"),
@@ -163,7 +163,7 @@ describe("Super Admin sandbox spec form", () => {
   });
 
   it("reports a runtime that does not exist", async () => {
-    renderPage("/super-admin/warm-runtimes/edit/ghost");
+    renderPage("/super-admin/sandbox-specs/edit/ghost");
 
     expect(
       await screen.findByTestId("super-admin-sandbox-spec-not-found"),

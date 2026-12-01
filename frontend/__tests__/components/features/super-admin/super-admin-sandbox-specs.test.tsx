@@ -33,21 +33,21 @@ function renderPage() {
     defaultOptions: { queries: { retry: false } },
   });
   const RouterStub = createRoutesStub([
-    { path: "/super-admin/warm-runtimes", Component: SuperAdminSandboxSpecs },
-    { path: "/super-admin/warm-runtimes/new", Component: EditPathProbe },
+    { path: "/super-admin/sandbox-specs", Component: SuperAdminSandboxSpecs },
+    { path: "/super-admin/sandbox-specs/new", Component: EditPathProbe },
     {
-      path: "/super-admin/warm-runtimes/edit/:name",
+      path: "/super-admin/sandbox-specs/edit/:name",
       Component: EditPathProbe,
     },
     {
-      path: "/super-admin/warm-runtimes/permissions/:name",
+      path: "/super-admin/sandbox-specs/permissions/:name",
       Component: PermissionsPathProbe,
     },
   ]);
   render(
     <I18nextProvider i18n={i18n}>
       <QueryClientProvider client={queryClient}>
-        <RouterStub initialEntries={["/super-admin/warm-runtimes"]} />
+        <RouterStub initialEntries={["/super-admin/sandbox-specs"]} />
       </QueryClientProvider>
     </I18nextProvider>,
   );

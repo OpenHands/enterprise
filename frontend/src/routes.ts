@@ -83,17 +83,17 @@ export default [
         "auth-providers/:providerId/users",
         "routes/super-admin-auth-provider-users.tsx",
       ),
-      route("warm-runtimes", "routes/super-admin-sandbox-specs.tsx"),
-      route("warm-runtimes/new", "routes/super-admin-sandbox-spec-edit.tsx", {
+      route("sandbox-specs", "routes/super-admin-sandbox-specs.tsx"),
+      route("sandbox-specs/new", "routes/super-admin-sandbox-spec-edit.tsx", {
         id: "super-admin-sandbox-spec-new",
       }),
       route(
-        "warm-runtimes/edit/:name",
+        "sandbox-specs/edit/:name",
         "routes/super-admin-sandbox-spec-edit.tsx",
         { id: "super-admin-sandbox-spec-edit" },
       ),
       route(
-        "warm-runtimes/permissions/:name",
+        "sandbox-specs/permissions/:name",
         "routes/super-admin-sandbox-spec-permissions.tsx",
       ),
       route("license", "routes/super-admin-license.tsx"),

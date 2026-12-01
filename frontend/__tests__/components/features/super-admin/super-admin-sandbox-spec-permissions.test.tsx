@@ -27,18 +27,18 @@ function renderPage() {
   });
   const RouterStub = createRoutesStub([
     {
-      path: "/super-admin/warm-runtimes/permissions/:name",
+      path: "/super-admin/sandbox-specs/permissions/:name",
       Component: SuperAdminSandboxSpecPermissions,
     },
     {
-      path: "/super-admin/warm-runtimes",
+      path: "/super-admin/sandbox-specs",
       Component: () => <p data-testid="list-page" />,
     },
   ]);
   render(
     <QueryClientProvider client={queryClient}>
       <RouterStub
-        initialEntries={["/super-admin/warm-runtimes/permissions/large"]}
+        initialEntries={["/super-admin/sandbox-specs/permissions/large"]}
       />
     </QueryClientProvider>,
   );

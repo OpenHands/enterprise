@@ -135,7 +135,7 @@ function PermissionsForm({
 }
 
 /** Super Admin page that decides who may use a sandbox spec
- * (`/super-admin/warm-runtimes/permissions/{name}`). */
+ * (`/super-admin/sandbox-specs/permissions/{name}`). */
 export function SuperAdminSandboxSpecPermissions() {
   const { t } = useTranslation();
   const navigate = useNavigate();
