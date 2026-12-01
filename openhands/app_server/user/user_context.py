@@ -1,8 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
 
-from openhands.sdk.secret import SecretSource
-from openhands.sdk.utils.models import DiscriminatedUnionMixin
 from fastapi import HTTPException
 
 from openhands.app_server.integrations.provider import (
@@ -18,6 +16,8 @@ from openhands.app_server.user.user_models import (
     NamedOAuthSecrets,
     UserInfo,
 )
+from openhands.sdk.secret import SecretSource
+from openhands.sdk.utils.models import DiscriminatedUnionMixin
 
 _logger = logging.getLogger(__name__)
 
