@@ -4,10 +4,10 @@ import { useNavigate, useParams } from "react-router";
 import { FaChevronLeft } from "react-icons/fa6";
 import { SettingsDropdownInput } from "#/components/features/settings/settings-dropdown-input";
 import { SettingsSwitch } from "#/components/features/settings/settings-switch";
-import type { WarmRuntimeAccess } from "#/api/warm-runtimes-service/warm-runtimes.types";
-import { useUpdateWarmRuntimeAccess } from "#/hooks/mutation/use-warm-runtime-mutations";
+import type { SandboxSpecAccess } from "#/api/sandbox-specs-service/sandbox-specs.types";
+import { useUpdateSandboxSpecAccess } from "#/hooks/mutation/use-sandbox-spec-mutations";
 import { useSuperAdminTeamOrganizations } from "#/hooks/query/use-super-admin";
-import { useWarmRuntimeAccess } from "#/hooks/query/use-warm-runtimes";
+import { useSuperAdminSandboxSpecAccess } from "#/hooks/query/use-super-admin-sandbox-specs";
 import { cn } from "#/utils/utils";
 import { I18nKey } from "#/i18n/declaration";
 import { SUPER_ADMIN_PATHS } from "#/constants/super-admin-nav";
@@ -23,10 +23,10 @@ function PermissionsForm({
   access,
 }: {
   name: string;
-  access: WarmRuntimeAccess;
+  access: SandboxSpecAccess;
 }) {
   const { t } = useTranslation();
-  const updateAccess = useUpdateWarmRuntimeAccess();
+  const updateAccess = useUpdateSandboxSpecAccess();
   const [isPrivate, setIsPrivate] = useState(access.is_private);
   const [allowedOrgs, setAllowedOrgs] = useState<AllowedOrg[]>(access.orgs);
   const { data: teamOrgs, isLoading: orgsLoading } =
@@ -59,41 +59,41 @@ function PermissionsForm({
 
   return (
     <div
-      data-testid="super-admin-warm-runtime-permissions-form"
+      data-testid="super-admin-sandbox-spec-permissions-form"
       className="flex max-w-2xl flex-col gap-6"
     >
       <SettingsSwitch
-        testId="super-admin-warm-runtime-private"
+        testId="super-admin-sandbox-spec-private"
         isToggled={isPrivate}
         onToggle={setIsPrivate}
-        hint={t(I18nKey.SUPER_ADMIN$WARM_RUNTIME_PRIVATE_HINT)}
+        hint={t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PRIVATE_HINT)}
       >
-        {t(I18nKey.SUPER_ADMIN$WARM_RUNTIME_PRIVATE)}
+        {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PRIVATE)}
       </SettingsSwitch>
 
       {isPrivate ? (
         <div className="flex flex-col gap-3">
           <h3 className="text-sm font-semibold text-white">
-            {t(I18nKey.SUPER_ADMIN$WARM_RUNTIME_ALLOWED_ORGS)}
+            {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_ALLOWED_ORGS)}
           </h3>
           {allowedOrgs.length === 0 ? (
             <p
-              data-testid="super-admin-warm-runtime-no-allowed-orgs"
+              data-testid="super-admin-sandbox-spec-no-allowed-orgs"
               className="text-xs text-tertiary-alt"
             >
-              {t(I18nKey.SUPER_ADMIN$WARM_RUNTIME_NO_ALLOWED_ORGS)}
+              {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_NO_ALLOWED_ORGS)}
             </p>
           ) : null}
           <ul className="flex flex-col gap-2">
             {allowedOrgs.map((org) => (
               <li
                 key={org.id}
-                data-testid={`super-admin-warm-runtime-allowed-org-${org.id}`}
+                data-testid={`super-admin-sandbox-spec-allowed-org-${org.id}`}
                 className="flex items-center justify-between gap-2 text-sm"
               >
                 <span className="min-w-0 truncate">{org.name}</span>
                 <BrandButton
-                  testId={`super-admin-warm-runtime-remove-org-${org.id}`}
+                  testId={`super-admin-sandbox-spec-remove-org-${org.id}`}
                   type="button"
                   variant="secondary"
                   onClick={() =>
@@ -108,9 +108,9 @@ function PermissionsForm({
             ))}
           </ul>
           <SettingsDropdownInput
-            testId="super-admin-warm-runtime-add-org"
-            name="warm_runtime_add_org"
-            label={t(I18nKey.SUPER_ADMIN$WARM_RUNTIME_ADD_ORG)}
+            testId="super-admin-sandbox-spec-add-org"
+            name="sandbox_spec_add_org"
+            label={t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_ADD_ORG)}
             placeholder={t(I18nKey.ORG$SELECT_ORGANIZATION_PLACEHOLDER)}
             items={candidates}
             selectedKey={null}
@@ -121,7 +121,7 @@ function PermissionsForm({
       ) : null}
 
       <BrandButton
-        testId="super-admin-warm-runtime-permissions-submit"
+        testId="super-admin-sandbox-spec-permissions-submit"
         type="button"
         variant="primary"
         className="self-start"
@@ -134,23 +134,27 @@ function PermissionsForm({
   );
 }
 
-/** Super Admin page that decides who may use a warm runtime
+/** Super Admin page that decides who may use a sandbox spec
  * (`/super-admin/warm-runtimes/permissions/{name}`). */
-export function SuperAdminWarmRuntimePermissions() {
+export function SuperAdminSandboxSpecPermissions() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { name = "" } = useParams<{ name: string }>();
-  const { data: access, isLoading, isError } = useWarmRuntimeAccess(name);
+  const {
+    data: access,
+    isLoading,
+    isError,
+  } = useSuperAdminSandboxSpecAccess(name);
 
   return (
     <div
       className="flex flex-col gap-4"
-      data-testid="super-admin-warm-runtime-permissions"
+      data-testid="super-admin-sandbox-spec-permissions"
     >
       <button
         type="button"
-        data-testid="super-admin-warm-runtime-permissions-back"
-        onClick={() => navigate(SUPER_ADMIN_PATHS.warmRuntimes)}
+        data-testid="super-admin-sandbox-spec-permissions-back"
+        onClick={() => navigate(SUPER_ADMIN_PATHS.sandboxSpecs)}
         className={cn(
           "inline-flex w-fit shrink-0 items-center gap-1.5",
           "text-xs font-medium text-[var(--oh-muted)] hover:text-white",
@@ -158,10 +162,10 @@ export function SuperAdminWarmRuntimePermissions() {
         )}
       >
         <FaChevronLeft size={10} aria-hidden="true" />
-        {t(I18nKey.SUPER_ADMIN$BACK_TO_WARM_RUNTIMES)}
+        {t(I18nKey.SUPER_ADMIN$BACK_TO_SANDBOX_SPECS)}
       </button>
       <SuperAdminPageHeader
-        title={t(I18nKey.SUPER_ADMIN$WARM_RUNTIME_PERMISSIONS)}
+        title={t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS)}
         subtitle={name}
       />
       {isLoading ? (
@@ -171,7 +175,7 @@ export function SuperAdminWarmRuntimePermissions() {
       ) : null}
       {isError ? (
         <p
-          data-testid="super-admin-warm-runtime-permissions-error"
+          data-testid="super-admin-sandbox-spec-permissions-error"
           className="text-sm text-red-400"
         >
           {t(I18nKey.SUPER_ADMIN$LOAD_ERROR)}

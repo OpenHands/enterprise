@@ -1,13 +1,13 @@
 import { http, HttpResponse } from "msw";
 import type {
-  CreateWarmRuntimeParams,
-  UpdateWarmRuntimeAccessParams,
-  WarmRuntime,
-  WarmRuntimeAccess,
-  WarmRuntimeFields,
-} from "#/api/warm-runtimes-service/warm-runtimes.types";
+  CreateSandboxSpecParams,
+  UpdateSandboxSpecAccessParams,
+  SandboxSpec,
+  SandboxSpecAccess,
+  SandboxSpecFields,
+} from "#/api/sandbox-specs-service/sandbox-specs.types";
 
-let warmRuntimes: WarmRuntime[] = [
+let sandboxSpecs: SandboxSpec[] = [
   {
     name: "v1_current",
     image: "ghcr.io/openhands/agent-server:latest",
@@ -31,54 +31,54 @@ let warmRuntimes: WarmRuntime[] = [
   },
 ];
 
-let accessOrgs: WarmRuntimeAccess["orgs"] = [];
+let accessOrgs: SandboxSpecAccess["orgs"] = [];
 
-export const WARM_RUNTIMES_HANDLERS = [
+export const SANDBOX_SPECS_HANDLERS = [
   http.get("/api/admin/warm-runtimes", () =>
-    HttpResponse.json({ configs: warmRuntimes }),
+    HttpResponse.json({ configs: sandboxSpecs }),
   ),
 
   http.post("/api/admin/warm-runtimes", async ({ request }) => {
-    const body = (await request.json()) as CreateWarmRuntimeParams;
-    if (warmRuntimes.some((runtime) => runtime.name === body.name)) {
+    const body = (await request.json()) as CreateSandboxSpecParams;
+    if (sandboxSpecs.some((runtime) => runtime.name === body.name)) {
       return HttpResponse.json(
-        { detail: `Warm runtime "${body.name}" already exists` },
+        { detail: `Sandbox spec "${body.name}" already exists` },
         { status: 409 },
       );
     }
-    const created: WarmRuntime = { ...body, source: "db", is_private: false };
-    warmRuntimes = [...warmRuntimes, created];
+    const created: SandboxSpec = { ...body, source: "db", is_private: false };
+    sandboxSpecs = [...sandboxSpecs, created];
     return HttpResponse.json(created, { status: 201 });
   }),
 
   http.put("/api/admin/warm-runtimes/:name", async ({ params, request }) => {
-    const body = (await request.json()) as WarmRuntimeFields;
+    const body = (await request.json()) as SandboxSpecFields;
     const name = String(params.name);
-    if (!warmRuntimes.some((runtime) => runtime.name === name)) {
+    if (!sandboxSpecs.some((runtime) => runtime.name === name)) {
       return HttpResponse.json(
-        { detail: `Warm runtime "${name}" not found` },
+        { detail: `Sandbox spec "${name}" not found` },
         { status: 404 },
       );
     }
-    const current = warmRuntimes.find((runtime) => runtime.name === name)!;
-    const updated: WarmRuntime = {
+    const current = sandboxSpecs.find((runtime) => runtime.name === name)!;
+    const updated: SandboxSpec = {
       ...body,
       name,
       source: "db",
       is_private: current.is_private,
     };
-    warmRuntimes = warmRuntimes.map((runtime) =>
+    sandboxSpecs = sandboxSpecs.map((runtime) =>
       runtime.name === name ? updated : runtime,
     );
     return HttpResponse.json(updated);
   }),
 
   http.get("/api/admin/warm-runtimes/:name/access", ({ params }) => {
-    const runtime = warmRuntimes.find((item) => item.name === params.name);
+    const runtime = sandboxSpecs.find((item) => item.name === params.name);
     if (!runtime) {
       return HttpResponse.json({ detail: "not found" }, { status: 404 });
     }
-    return HttpResponse.json<WarmRuntimeAccess>({
+    return HttpResponse.json<SandboxSpecAccess>({
       is_private: runtime.is_private,
       orgs: runtime.is_private ? accessOrgs : [],
     });
@@ -88,14 +88,14 @@ export const WARM_RUNTIMES_HANDLERS = [
     "/api/admin/warm-runtimes/:name/access",
     async ({ params, request }) => {
       const body = (await request.json()) as Omit<
-        UpdateWarmRuntimeAccessParams,
+        UpdateSandboxSpecAccessParams,
         "name"
       >;
       const name = String(params.name);
-      if (!warmRuntimes.some((runtime) => runtime.name === name)) {
+      if (!sandboxSpecs.some((runtime) => runtime.name === name)) {
         return HttpResponse.json({ detail: "not found" }, { status: 404 });
       }
-      warmRuntimes = warmRuntimes.map((runtime) =>
+      sandboxSpecs = sandboxSpecs.map((runtime) =>
         runtime.name === name
           ? { ...runtime, is_private: body.is_private }
           : runtime,
@@ -103,7 +103,7 @@ export const WARM_RUNTIMES_HANDLERS = [
       accessOrgs = body.is_private
         ? body.org_ids.map((id) => ({ id, name: id }))
         : [];
-      return HttpResponse.json<WarmRuntimeAccess>({
+      return HttpResponse.json<SandboxSpecAccess>({
         is_private: body.is_private,
         orgs: accessOrgs,
       });
@@ -112,7 +112,7 @@ export const WARM_RUNTIMES_HANDLERS = [
 
   http.delete("/api/admin/warm-runtimes/:name", ({ params }) => {
     const name = String(params.name);
-    warmRuntimes = warmRuntimes.filter((runtime) => runtime.name !== name);
+    sandboxSpecs = sandboxSpecs.filter((runtime) => runtime.name !== name);
     return new HttpResponse(null, { status: 204 });
   }),
 ];

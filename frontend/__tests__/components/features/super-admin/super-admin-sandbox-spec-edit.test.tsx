@@ -3,9 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoutesStub } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { warmRuntimesService } from "#/api/warm-runtimes-service/warm-runtimes-service.api";
-import { SuperAdminWarmRuntimeEdit } from "#/components/features/super-admin/super-admin-warm-runtime-edit";
-import { CONFIGMAP_RUNTIME, LARGE_RUNTIME } from "./warm-runtime-fixtures";
+import { sandboxSpecsService } from "#/api/sandbox-specs-service/sandbox-specs-service.api";
+import { SuperAdminSandboxSpecEdit } from "#/components/features/super-admin/super-admin-sandbox-spec-edit";
+import { CONFIGMAP_RUNTIME, LARGE_RUNTIME } from "./sandbox-spec-fixtures";
 
 function renderPage(path: string) {
   const queryClient = new QueryClient({
@@ -18,11 +18,11 @@ function renderPage(path: string) {
     },
     {
       path: "/super-admin/warm-runtimes/new",
-      Component: SuperAdminWarmRuntimeEdit,
+      Component: SuperAdminSandboxSpecEdit,
     },
     {
       path: "/super-admin/warm-runtimes/edit/:name",
-      Component: SuperAdminWarmRuntimeEdit,
+      Component: SuperAdminSandboxSpecEdit,
     },
   ]);
   render(
@@ -33,14 +33,14 @@ function renderPage(path: string) {
 }
 
 const input = (suffix: string) =>
-  screen.getByTestId<HTMLInputElement>(`super-admin-warm-runtime-${suffix}`);
+  screen.getByTestId<HTMLInputElement>(`super-admin-sandbox-spec-${suffix}`);
 
 const submitButton = () =>
-  screen.getByTestId("super-admin-warm-runtime-form-submit");
+  screen.getByTestId("super-admin-sandbox-spec-form-submit");
 
-describe("Super Admin warm runtime form", () => {
+describe("Super Admin sandbox spec form", () => {
   beforeEach(() => {
-    vi.spyOn(warmRuntimesService, "listWarmRuntimes").mockResolvedValue([
+    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
       CONFIGMAP_RUNTIME,
       LARGE_RUNTIME,
     ]);
@@ -53,11 +53,11 @@ describe("Super Admin warm runtime form", () => {
   it("creates a runtime from the filled-in form and returns to the list", async () => {
     const user = userEvent.setup();
     const createRuntime = vi
-      .spyOn(warmRuntimesService, "createWarmRuntime")
+      .spyOn(sandboxSpecsService, "createSandboxSpec")
       .mockResolvedValue({ ...LARGE_RUNTIME, name: "big" });
     renderPage("/super-admin/warm-runtimes/new");
 
-    await screen.findByTestId("super-admin-warm-runtime-form");
+    await screen.findByTestId("super-admin-sandbox-spec-form");
     expect(submitButton()).toBeDisabled();
 
     await user.type(input("name"), "big");
@@ -91,34 +91,34 @@ describe("Super Admin warm runtime form", () => {
   it("stays on the form when creation fails", async () => {
     const user = userEvent.setup();
     const createRuntime = vi
-      .spyOn(warmRuntimesService, "createWarmRuntime")
+      .spyOn(sandboxSpecsService, "createSandboxSpec")
       .mockRejectedValue(new Error("conflict"));
     renderPage("/super-admin/warm-runtimes/new");
 
-    await screen.findByTestId("super-admin-warm-runtime-form");
+    await screen.findByTestId("super-admin-sandbox-spec-form");
     await user.type(input("name"), "big");
     await user.type(input("image"), "img:1");
     await user.click(submitButton());
 
     await waitFor(() => expect(createRuntime).toHaveBeenCalled());
     expect(screen.queryByTestId("list-page")).not.toBeInTheDocument();
-    expect(screen.getByTestId("super-admin-warm-runtime-form")).toBeVisible();
+    expect(screen.getByTestId("super-admin-sandbox-spec-form")).toBeVisible();
   });
 
   it("explains a malformed name and environment line and blocks saving", async () => {
     const user = userEvent.setup();
     renderPage("/super-admin/warm-runtimes/new");
 
-    await screen.findByTestId("super-admin-warm-runtime-form");
+    await screen.findByTestId("super-admin-sandbox-spec-form");
     await user.type(input("name"), "bad name");
     await user.type(input("image"), "img:1");
     await user.type(input("environment"), "oops");
 
     expect(
-      screen.getByText("SUPER_ADMIN$WARM_RUNTIME_NAME_INVALID"),
+      screen.getByText("SUPER_ADMIN$SANDBOX_SPEC_NAME_INVALID"),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("SUPER_ADMIN$WARM_RUNTIME_ENVIRONMENT_INVALID"),
+      screen.getByText("SUPER_ADMIN$SANDBOX_SPEC_ENVIRONMENT_INVALID"),
     ).toBeInTheDocument();
     expect(submitButton()).toBeDisabled();
   });
@@ -126,11 +126,11 @@ describe("Super Admin warm runtime form", () => {
   it("loads an existing runtime, locks its name and saves the changes", async () => {
     const user = userEvent.setup();
     const updateRuntime = vi
-      .spyOn(warmRuntimesService, "updateWarmRuntime")
+      .spyOn(sandboxSpecsService, "updateSandboxSpec")
       .mockResolvedValue({ ...LARGE_RUNTIME, idle_seconds: 60 });
     renderPage("/super-admin/warm-runtimes/edit/large");
 
-    await screen.findByTestId("super-admin-warm-runtime-form");
+    await screen.findByTestId("super-admin-sandbox-spec-form");
     expect(input("name")).toBeDisabled();
     expect(input("name").value).toBe("large");
     expect(input("image").value).toBe("registry.example/custom:2");
@@ -158,7 +158,7 @@ describe("Super Admin warm runtime form", () => {
     renderPage("/super-admin/warm-runtimes/edit/v1_current");
 
     expect(
-      await screen.findByTestId("super-admin-warm-runtime-configmap-hint"),
+      await screen.findByTestId("super-admin-sandbox-spec-configmap-hint"),
     ).toBeInTheDocument();
   });
 
@@ -166,10 +166,10 @@ describe("Super Admin warm runtime form", () => {
     renderPage("/super-admin/warm-runtimes/edit/ghost");
 
     expect(
-      await screen.findByTestId("super-admin-warm-runtime-not-found"),
+      await screen.findByTestId("super-admin-sandbox-spec-not-found"),
     ).toBeInTheDocument();
     expect(
-      screen.queryByTestId("super-admin-warm-runtime-form"),
+      screen.queryByTestId("super-admin-sandbox-spec-form"),
     ).not.toBeInTheDocument();
   });
 });
