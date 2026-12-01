@@ -1,25 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
-  EMPTY_WARM_RUNTIME_FORM,
-  buildWarmRuntimePayload,
+  EMPTY_SANDBOX_SPEC_FORM,
+  buildSandboxSpecPayload,
   summarizeResources,
   toFormState,
-  validateWarmRuntimeForm,
-} from "#/components/features/super-admin/warm-runtime-form";
-import { CONFIGMAP_RUNTIME, LARGE_RUNTIME } from "./warm-runtime-fixtures";
+  validateSandboxSpecForm,
+} from "#/components/features/super-admin/sandbox-spec-form";
+import { CONFIGMAP_RUNTIME, LARGE_RUNTIME } from "./sandbox-spec-fixtures";
 
-const valid = { ...EMPTY_WARM_RUNTIME_FORM, name: "big", image: "img:1" };
+const valid = { ...EMPTY_SANDBOX_SPEC_FORM, name: "big", image: "img:1" };
 
-describe("warm runtime form", () => {
+describe("sandbox spec form", () => {
   it("round-trips an existing runtime through the form", () => {
     const { name, source, is_private: isPrivate, ...fields } = LARGE_RUNTIME;
 
-    expect(buildWarmRuntimePayload(toFormState(LARGE_RUNTIME))).toEqual(fields);
+    expect(buildSandboxSpecPayload(toFormState(LARGE_RUNTIME))).toEqual(fields);
     expect([name, source, isPrivate]).toEqual(["large", "db", true]);
   });
 
   it("omits empty optional values from the payload", () => {
-    expect(buildWarmRuntimePayload(valid)).toEqual({
+    expect(buildSandboxSpecPayload(valid)).toEqual({
       image: "img:1",
       working_dir: "/home/openhands/workspace",
       command: [],
@@ -37,7 +37,7 @@ describe("warm runtime form", () => {
   });
 
   it("splits environment lines on the first equals sign and ignores blank lines", () => {
-    const payload = buildWarmRuntimePayload({
+    const payload = buildSandboxSpecPayload({
       ...valid,
       environment: "A=1\n\n  B = x=y \nC=",
     });
@@ -46,7 +46,7 @@ describe("warm runtime form", () => {
   });
 
   it("sends only the resource sections that have values", () => {
-    const payload = buildWarmRuntimePayload({ ...valid, memoryLimit: " 4Gi " });
+    const payload = buildSandboxSpecPayload({ ...valid, memoryLimit: " 4Gi " });
 
     expect(payload.resources).toEqual({
       requests: null,
@@ -55,7 +55,7 @@ describe("warm runtime form", () => {
   });
 
   it("accepts a complete new runtime", () => {
-    expect(validateWarmRuntimeForm(valid, { isNew: true })).toEqual({});
+    expect(validateSandboxSpecForm(valid, { isNew: true })).toEqual({});
   });
 
   it.each([
@@ -69,7 +69,7 @@ describe("warm runtime form", () => {
     [{ count: "-1" }, "count", "integer"],
     [{ runAsUser: "abc" }, "runAsUser", "integer"],
   ])("rejects %j", (override, field, kind) => {
-    const errors = validateWarmRuntimeForm(
+    const errors = validateSandboxSpecForm(
       { ...valid, ...override },
       { isNew: true },
     );
@@ -79,18 +79,18 @@ describe("warm runtime form", () => {
 
   it("accepts zero warm instances", () => {
     expect(
-      validateWarmRuntimeForm({ ...valid, count: "0" }, { isNew: true }),
+      validateSandboxSpecForm({ ...valid, count: "0" }, { isNew: true }),
     ).toEqual({});
   });
 
   it("does not validate the name of an existing runtime", () => {
     expect(
-      validateWarmRuntimeForm({ ...valid, name: "" }, { isNew: false }),
+      validateSandboxSpecForm({ ...valid, name: "" }, { isNew: false }),
     ).toEqual({});
   });
 
   it("points at the first malformed environment line", () => {
-    const errors = validateWarmRuntimeForm(
+    const errors = validateSandboxSpecForm(
       { ...valid, environment: "A=1\n\nnot-a-pair\n=x" },
       { isNew: true },
     );

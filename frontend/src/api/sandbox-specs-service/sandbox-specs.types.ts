@@ -1,22 +1,22 @@
-export interface WarmRuntimeResourceValues {
+export interface SandboxSpecResourceValues {
   cpu?: string | null;
   memory?: string | null;
   ephemeral_storage?: string | null;
 }
 
-export interface WarmRuntimeResources {
-  requests?: WarmRuntimeResourceValues | null;
-  limits?: WarmRuntimeResourceValues | null;
+export interface SandboxSpecResources {
+  requests?: SandboxSpecResourceValues | null;
+  limits?: SandboxSpecResourceValues | null;
 }
 
 /** The settings a super admin can change; everything but `name`. */
-export interface WarmRuntimeFields {
+export interface SandboxSpecFields {
   image: string;
   working_dir: string;
   command: string[];
   args: string[];
   environment: Record<string, string>;
-  resources: WarmRuntimeResources | null;
+  resources: SandboxSpecResources | null;
   idle_seconds: number | null;
   persistent_storage_size: string | null;
   count: number | null;
@@ -27,33 +27,33 @@ export interface WarmRuntimeFields {
 }
 
 /** `db` was saved through runtime-api's API; `file` comes from its ConfigMap. */
-export type WarmRuntimeSource = "db" | "file";
+export type SandboxSpecSource = "db" | "file";
 
-export interface WarmRuntime extends WarmRuntimeFields {
+export interface SandboxSpec extends SandboxSpecFields {
   name: string;
-  source: WarmRuntimeSource | null;
+  source: SandboxSpecSource | null;
   /** A private runtime is usable only by the organizations granted access. */
   is_private: boolean;
 }
 
-export interface WarmRuntimeAccessOrg {
+export interface SandboxSpecAccessOrg {
   id: string;
   name: string;
 }
 
-export interface WarmRuntimeAccess {
+export interface SandboxSpecAccess {
   is_private: boolean;
-  orgs: WarmRuntimeAccessOrg[];
+  orgs: SandboxSpecAccessOrg[];
 }
 
-export interface UpdateWarmRuntimeAccessParams {
+export interface UpdateSandboxSpecAccessParams {
   name: string;
   is_private: boolean;
   org_ids: string[];
 }
 
-export interface WarmRuntimeList {
-  configs: WarmRuntime[];
+export interface SandboxSpecList {
+  configs: SandboxSpec[];
 }
 
-export type CreateWarmRuntimeParams = WarmRuntimeFields & { name: string };
+export type CreateSandboxSpecParams = SandboxSpecFields & { name: string };
