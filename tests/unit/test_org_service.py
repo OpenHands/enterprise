@@ -1829,6 +1829,77 @@ async def test_update_org_with_permissions_member_cannot_turn_off_shared_convers
 
 
 @pytest.mark.asyncio
+async def test_update_org_with_permissions_admin_turns_off_all_hands_mode(
+    async_session_maker, session_maker
+):
+    """
+    GIVEN: An org admin, in an org that has All Hands Mode on
+    WHEN: The admin turns All Hands Mode off
+    THEN: The org keeps the setting off
+    """
+    # Arrange
+    org_id = uuid.uuid4()
+    user_id = str(uuid.uuid4())
+    _add_org_with_member(session_maker, org_id, user_id, 'admin')
+
+    from server.routes.org_models import OrgUpdate
+
+    update_data = OrgUpdate(enable_all_hands_mode=False)
+
+    with (
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch('storage.org_member_store.a_session_maker', async_session_maker),
+        patch('storage.role_store.a_session_maker', async_session_maker),
+    ):
+        # Act
+        await OrgService.update_org_with_permissions(
+            org_id=org_id,
+            update_data=update_data,
+            user_id=user_id,
+        )
+
+    # Assert
+    with session_maker() as session:
+        assert session.get(Org, org_id).enable_all_hands_mode is False
+
+
+@pytest.mark.asyncio
+async def test_update_org_with_permissions_member_cannot_turn_off_all_hands_mode(
+    async_session_maker, session_maker
+):
+    """
+    GIVEN: An org member without the admin or owner role
+    WHEN: The member tries to turn All Hands Mode off
+    THEN: PermissionError is raised and All Hands Mode stays on
+    """
+    # Arrange
+    org_id = uuid.uuid4()
+    user_id = str(uuid.uuid4())
+    _add_org_with_member(session_maker, org_id, user_id, 'member')
+
+    from server.routes.org_models import OrgUpdate
+
+    update_data = OrgUpdate(enable_all_hands_mode=False)
+
+    with (
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch('storage.org_member_store.a_session_maker', async_session_maker),
+        patch('storage.role_store.a_session_maker', async_session_maker),
+    ):
+        # Act
+        with pytest.raises(PermissionError):
+            await OrgService.update_org_with_permissions(
+                org_id=org_id,
+                update_data=update_data,
+                user_id=user_id,
+            )
+
+    # Assert
+    with session_maker() as session:
+        assert session.get(Org, org_id).enable_all_hands_mode is True
+
+
+@pytest.mark.asyncio
 async def test_update_org_with_permissions_database_error(
     async_session_maker, session_maker
 ):

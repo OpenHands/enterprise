@@ -17,6 +17,7 @@ import { useSandboxSpecs } from "#/hooks/query/use-sandbox-specs";
 import { useUpdateOrgDefaultSandboxSpec } from "#/hooks/mutation/use-update-org-default-sandbox-spec";
 import { useOrganizations } from "#/hooks/query/use-organizations";
 import { useUpdateSharedConversationDiscovery } from "#/hooks/mutation/use-update-shared-conversation-discovery";
+import { useUpdateAllHandsMode } from "#/hooks/mutation/use-update-all-hands-mode";
 import { mutateWithToast } from "#/utils/mutate-with-toast";
 import { extractErrorMessage } from "#/utils/extract-error-message";
 import { Text } from "#/ui/typography";
@@ -40,6 +41,7 @@ function ManageOrg() {
   const { hasPermission } = usePermission();
   const updateSharedConversationDiscovery =
     useUpdateSharedConversationDiscovery();
+  const updateAllHandsMode = useUpdateAllHandsMode();
   const updateDefaultSandboxSpec = useUpdateOrgDefaultSandboxSpec();
   const { data: sandboxSpecsPage, isLoading: sandboxSpecsLoading } =
     useSandboxSpecs();
@@ -62,6 +64,14 @@ function ManageOrg() {
     hasPermission("edit_org_settings") &&
     !!organization &&
     organization.is_personal !== true;
+  // All Hands Mode is for automations that run as a service account, which
+  // only team orgs have, and only while service accounts are turned on.
+  const canEditAllHandsMode =
+    !!me &&
+    hasPermission("edit_org_settings") &&
+    !!organization &&
+    organization.is_personal !== true &&
+    config?.feature_flags?.enable_service_accounts === true;
   // In org-only installs with a single visible org, git claims are not
   // needed while the server routes unclaimed automation events to the
   // default org: resolver conversations follow the user's current org.
@@ -77,6 +87,13 @@ function ManageOrg() {
 
   const handleToggleSharedConversationDiscovery = async (value: boolean) => {
     await mutateWithToast(updateSharedConversationDiscovery, value, {
+      success: false,
+      error: (err) => extractErrorMessage(err, t(I18nKey.ERROR$GENERIC)),
+    }).catch(() => null);
+  };
+
+  const handleToggleAllHandsMode = async (value: boolean) => {
+    await mutateWithToast(updateAllHandsMode, value, {
       success: false,
       error: (err) => extractErrorMessage(err, t(I18nKey.ERROR$GENERIC)),
     }).catch(() => null);
@@ -172,6 +189,20 @@ function ManageOrg() {
             hint={t(I18nKey.ORG$DISCOVER_SHARED_CONVERSATIONS_HINT)}
           >
             {t(I18nKey.ORG$DISCOVER_SHARED_CONVERSATIONS)}
+          </SettingsSwitch>
+        </div>
+      )}
+
+      {canEditAllHandsMode && (
+        <div className="mt-2 w-full border-t border-[var(--oh-border)] pt-6">
+          <SettingsSwitch
+            testId="all-hands-mode-switch"
+            isToggled={organization?.enable_all_hands_mode !== false}
+            onToggle={handleToggleAllHandsMode}
+            isDisabled={updateAllHandsMode.isPending}
+            hint={t(I18nKey.ORG$ALL_HANDS_MODE_HINT)}
+          >
+            {t(I18nKey.ORG$ALL_HANDS_MODE)}
           </SettingsSwitch>
         </div>
       )}

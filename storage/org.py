@@ -82,6 +82,13 @@ class Org(Base):
     enable_shared_conversation_discovery: Mapped[bool] = mapped_column(
         nullable=False, server_default=true()
     )
+    # Org Admin switch for All Hands Mode ("All Hands Mode" on Settings >
+    # Organization), on for every org by default. While it is off, no member
+    # can follow up on a service account automation's conversation, whatever
+    # the automation's own setting says.
+    enable_all_hands_mode: Mapped[bool] = mapped_column(
+        nullable=False, server_default=true()
+    )
     sandbox_grouping_strategy: Mapped[str | None] = mapped_column(String, nullable=True)
     # Name of the sandbox spec used for this org's new sandboxes, unless the
     # user picked another. Must be a spec the org may use (see
