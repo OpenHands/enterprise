@@ -1,6 +1,6 @@
-import type { WarmRuntime } from "#/api/warm-runtimes-service/warm-runtimes.types";
+import type { SandboxSpec } from "#/api/sandbox-specs-service/sandbox-specs.types";
 
-export const CONFIGMAP_RUNTIME: WarmRuntime = {
+export const CONFIGMAP_RUNTIME: SandboxSpec = {
   name: "v1_current",
   image: "ghcr.io/openhands/agent-server:1",
   working_dir: "/workspace",
@@ -19,7 +19,7 @@ export const CONFIGMAP_RUNTIME: WarmRuntime = {
   is_private: false,
 };
 
-export const LARGE_RUNTIME: WarmRuntime = {
+export const LARGE_RUNTIME: SandboxSpec = {
   ...CONFIGMAP_RUNTIME,
   name: "large",
   image: "registry.example/custom:2",

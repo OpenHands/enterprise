@@ -1,15 +1,15 @@
 import type {
-  WarmRuntime,
-  WarmRuntimeFields,
-  WarmRuntimeResourceValues,
-  WarmRuntimeResources,
-} from "#/api/warm-runtimes-service/warm-runtimes.types";
+  SandboxSpec,
+  SandboxSpecFields,
+  SandboxSpecResourceValues,
+  SandboxSpecResources,
+} from "#/api/sandbox-specs-service/sandbox-specs.types";
 
-export const WARM_RUNTIME_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+export const SANDBOX_SPEC_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 
 const DEFAULT_WORKING_DIR = "/home/openhands/workspace";
 
-export interface WarmRuntimeFormState {
+export interface SandboxSpecFormState {
   name: string;
   image: string;
   workingDir: string;
@@ -34,7 +34,7 @@ export interface WarmRuntimeFormState {
   fuseS3Mount: boolean;
 }
 
-export type WarmRuntimeFormErrorKey =
+export type SandboxSpecFormErrorKey =
   | "name"
   | "image"
   | "workingDir"
@@ -45,11 +45,11 @@ export type WarmRuntimeFormErrorKey =
   | "runAsGroup"
   | "fsGroup";
 
-export type WarmRuntimeFormErrors = Partial<
-  Record<WarmRuntimeFormErrorKey, "required" | "invalid" | "integer">
+export type SandboxSpecFormErrors = Partial<
+  Record<SandboxSpecFormErrorKey, "required" | "invalid" | "integer">
 > & { environmentLine?: number };
 
-export const EMPTY_WARM_RUNTIME_FORM: WarmRuntimeFormState = {
+export const EMPTY_SANDBOX_SPEC_FORM: SandboxSpecFormState = {
   name: "",
   image: "",
   workingDir: DEFAULT_WORKING_DIR,
@@ -85,7 +85,7 @@ const toEnvironmentText = (environment: Record<string, string>) =>
     .map(([key, value]) => `${key}=${value}`)
     .join("\n");
 
-export const toFormState = (runtime: WarmRuntime): WarmRuntimeFormState => ({
+export const toFormState = (runtime: SandboxSpec): SandboxSpecFormState => ({
   name: runtime.name,
   image: runtime.image,
   workingDir: runtime.working_dir,
@@ -136,15 +136,15 @@ const integerError = (value: string, minimum: number) => {
     : ("integer" as const);
 };
 
-export const validateWarmRuntimeForm = (
-  form: WarmRuntimeFormState,
+export const validateSandboxSpecForm = (
+  form: SandboxSpecFormState,
   { isNew }: { isNew: boolean },
-): WarmRuntimeFormErrors => {
-  const errors: WarmRuntimeFormErrors = {};
+): SandboxSpecFormErrors => {
+  const errors: SandboxSpecFormErrors = {};
   if (isNew) {
     if (!form.name.trim()) {
       errors.name = "required";
-    } else if (!WARM_RUNTIME_NAME_PATTERN.test(form.name.trim())) {
+    } else if (!SANDBOX_SPEC_NAME_PATTERN.test(form.name.trim())) {
       errors.name = "invalid";
     }
   }
@@ -173,8 +173,8 @@ const resourceValues = (
   cpu: string,
   memory: string,
   ephemeralStorage: string,
-): WarmRuntimeResourceValues | null => {
-  const values: WarmRuntimeResourceValues = {};
+): SandboxSpecResourceValues | null => {
+  const values: SandboxSpecResourceValues = {};
   if (cpu.trim()) values.cpu = cpu.trim();
   if (memory.trim()) values.memory = memory.trim();
   if (ephemeralStorage.trim()) {
@@ -184,8 +184,8 @@ const resourceValues = (
 };
 
 const buildResources = (
-  form: WarmRuntimeFormState,
-): WarmRuntimeResources | null => {
+  form: SandboxSpecFormState,
+): SandboxSpecResources | null => {
   const requests = resourceValues(
     form.cpuRequest,
     form.memoryRequest,
@@ -205,10 +205,10 @@ const buildResources = (
 const toOptionalNumber = (value: string) =>
   value.trim() ? Number(value) : null;
 
-/** Assumes `validateWarmRuntimeForm` returned no errors. */
-export const buildWarmRuntimePayload = (
-  form: WarmRuntimeFormState,
-): WarmRuntimeFields => ({
+/** Assumes `validateSandboxSpecForm` returned no errors. */
+export const buildSandboxSpecPayload = (
+  form: SandboxSpecFormState,
+): SandboxSpecFields => ({
   image: form.image.trim(),
   working_dir: form.workingDir.trim(),
   command: fromLines(form.command),
@@ -225,7 +225,7 @@ export const buildWarmRuntimePayload = (
 });
 
 /** "2 · 4Gi" (CPU · memory) from a runtime's limits, falling back to requests. */
-export const summarizeResources = (runtime: WarmRuntime) => {
+export const summarizeResources = (runtime: SandboxSpec) => {
   const { requests, limits } = runtime.resources ?? {};
   const cpu = limits?.cpu ?? requests?.cpu;
   const memory = limits?.memory ?? requests?.memory;
