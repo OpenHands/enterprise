@@ -5,8 +5,8 @@ import { createRoutesStub } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { superAdminService } from "#/api/super-admin-service/super-admin-service.api";
 import type { SuperAdminApiOrg } from "#/api/super-admin-service/super-admin-service.api";
-import { warmRuntimesService } from "#/api/warm-runtimes-service/warm-runtimes-service.api";
-import { SuperAdminWarmRuntimePermissions } from "#/components/features/super-admin/super-admin-warm-runtime-permissions";
+import { sandboxSpecsService } from "#/api/sandbox-specs-service/sandbox-specs-service.api";
+import { SuperAdminSandboxSpecPermissions } from "#/components/features/super-admin/super-admin-sandbox-spec-permissions";
 
 const org = (id: string, name: string): SuperAdminApiOrg => ({
   id,
@@ -27,27 +27,27 @@ function renderPage() {
   });
   const RouterStub = createRoutesStub([
     {
-      path: "/super-admin/warm-runtimes/permissions/:name",
-      Component: SuperAdminWarmRuntimePermissions,
+      path: "/super-admin/sandbox-specs/permissions/:name",
+      Component: SuperAdminSandboxSpecPermissions,
     },
     {
-      path: "/super-admin/warm-runtimes",
+      path: "/super-admin/sandbox-specs",
       Component: () => <p data-testid="list-page" />,
     },
   ]);
   render(
     <QueryClientProvider client={queryClient}>
       <RouterStub
-        initialEntries={["/super-admin/warm-runtimes/permissions/large"]}
+        initialEntries={["/super-admin/sandbox-specs/permissions/large"]}
       />
     </QueryClientProvider>,
   );
 }
 
 const saveButton = () =>
-  screen.getByTestId("super-admin-warm-runtime-permissions-submit");
+  screen.getByTestId("super-admin-sandbox-spec-permissions-submit");
 
-describe("Super Admin warm runtime permissions", () => {
+describe("Super Admin sandbox spec permissions", () => {
   beforeEach(() => {
     vi.spyOn(superAdminService, "listOrganizations").mockResolvedValue({
       items: [ACME, GLOBEX],
@@ -62,31 +62,31 @@ describe("Super Admin warm runtime permissions", () => {
   });
 
   it("shows a public runtime without an organization list", async () => {
-    vi.spyOn(warmRuntimesService, "getWarmRuntimeAccess").mockResolvedValue({
+    vi.spyOn(sandboxSpecsService, "getSandboxSpecAccess").mockResolvedValue({
       is_private: false,
       orgs: [],
     });
     renderPage();
 
     const toggle = await screen.findByTestId(
-      "super-admin-warm-runtime-private",
+      "super-admin-sandbox-spec-private",
     );
 
     expect(toggle).not.toBeChecked();
     expect(
-      screen.queryByTestId("super-admin-warm-runtime-add-org"),
+      screen.queryByTestId("super-admin-sandbox-spec-add-org"),
     ).not.toBeInTheDocument();
     expect(saveButton()).toBeDisabled();
   });
 
   it("makes a runtime private and grants it to an organization", async () => {
     const user = userEvent.setup();
-    vi.spyOn(warmRuntimesService, "getWarmRuntimeAccess").mockResolvedValue({
+    vi.spyOn(sandboxSpecsService, "getSandboxSpecAccess").mockResolvedValue({
       is_private: false,
       orgs: [],
     });
     const update = vi
-      .spyOn(warmRuntimesService, "updateWarmRuntimeAccess")
+      .spyOn(sandboxSpecsService, "updateSandboxSpecAccess")
       .mockResolvedValue({
         is_private: true,
         orgs: [{ id: ACME.id, name: ACME.name }],
@@ -94,12 +94,12 @@ describe("Super Admin warm runtime permissions", () => {
     renderPage();
 
     await user.click(
-      await screen.findByTestId("super-admin-warm-runtime-private"),
+      await screen.findByTestId("super-admin-sandbox-spec-private"),
     );
     expect(
-      screen.getByTestId("super-admin-warm-runtime-no-allowed-orgs"),
+      screen.getByTestId("super-admin-sandbox-spec-no-allowed-orgs"),
     ).toBeInTheDocument();
-    await user.click(screen.getByTestId("super-admin-warm-runtime-add-org"));
+    await user.click(screen.getByTestId("super-admin-sandbox-spec-add-org"));
     await user.click(await screen.findByText("Acme"));
     await user.click(saveButton());
 
@@ -114,7 +114,7 @@ describe("Super Admin warm runtime permissions", () => {
 
   it("lists the granted organizations and revokes one", async () => {
     const user = userEvent.setup();
-    vi.spyOn(warmRuntimesService, "getWarmRuntimeAccess").mockResolvedValue({
+    vi.spyOn(sandboxSpecsService, "getSandboxSpecAccess").mockResolvedValue({
       is_private: true,
       orgs: [
         { id: ACME.id, name: ACME.name },
@@ -122,17 +122,17 @@ describe("Super Admin warm runtime permissions", () => {
       ],
     });
     const update = vi
-      .spyOn(warmRuntimesService, "updateWarmRuntimeAccess")
+      .spyOn(sandboxSpecsService, "updateSandboxSpecAccess")
       .mockResolvedValue({ is_private: true, orgs: [] });
     renderPage();
 
     expect(
       await screen.findByTestId(
-        `super-admin-warm-runtime-allowed-org-${ACME.id}`,
+        `super-admin-sandbox-spec-allowed-org-${ACME.id}`,
       ),
     ).toHaveTextContent("Acme");
     await user.click(
-      screen.getByTestId(`super-admin-warm-runtime-remove-org-${ACME.id}`),
+      screen.getByTestId(`super-admin-sandbox-spec-remove-org-${ACME.id}`),
     );
     await user.click(saveButton());
 
@@ -147,17 +147,17 @@ describe("Super Admin warm runtime permissions", () => {
 
   it("drops the grants when the runtime is made public again", async () => {
     const user = userEvent.setup();
-    vi.spyOn(warmRuntimesService, "getWarmRuntimeAccess").mockResolvedValue({
+    vi.spyOn(sandboxSpecsService, "getSandboxSpecAccess").mockResolvedValue({
       is_private: true,
       orgs: [{ id: ACME.id, name: ACME.name }],
     });
     const update = vi
-      .spyOn(warmRuntimesService, "updateWarmRuntimeAccess")
+      .spyOn(sandboxSpecsService, "updateSandboxSpecAccess")
       .mockResolvedValue({ is_private: false, orgs: [] });
     renderPage();
 
     await user.click(
-      await screen.findByTestId("super-admin-warm-runtime-private"),
+      await screen.findByTestId("super-admin-sandbox-spec-private"),
     );
     await user.click(saveButton());
 
@@ -171,13 +171,13 @@ describe("Super Admin warm runtime permissions", () => {
   });
 
   it("explains when the runtime cannot be loaded", async () => {
-    vi.spyOn(warmRuntimesService, "getWarmRuntimeAccess").mockRejectedValue(
+    vi.spyOn(sandboxSpecsService, "getSandboxSpecAccess").mockRejectedValue(
       new Error("not found"),
     );
     renderPage();
 
     expect(
-      await screen.findByTestId("super-admin-warm-runtime-permissions-error"),
+      await screen.findByTestId("super-admin-sandbox-spec-permissions-error"),
     ).toBeInTheDocument();
   });
 });

@@ -1,0 +1,97 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { sandboxSpecsService } from "#/api/sandbox-specs-service/sandbox-specs-service.api";
+import type {
+  CreateSandboxSpecParams,
+  UpdateSandboxSpecAccessParams,
+  SandboxSpecFields,
+} from "#/api/sandbox-specs-service/sandbox-specs.types";
+import { SANDBOX_SPECS_QUERY_KEY } from "#/hooks/query/use-super-admin-sandbox-specs";
+import { I18nKey } from "#/i18n/declaration";
+import {
+  displayErrorToast,
+  displaySuccessToast,
+} from "#/utils/custom-toast-handlers";
+import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message";
+
+export const useCreateSandboxSpec = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: (params: CreateSandboxSpecParams) =>
+      sandboxSpecsService.createSandboxSpec(params),
+    onSuccess: () => {
+      displaySuccessToast(t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_CREATE_SUCCESS));
+      queryClient.invalidateQueries({ queryKey: SANDBOX_SPECS_QUERY_KEY });
+    },
+    onError: (error) => {
+      displayErrorToast(
+        retrieveAxiosErrorMessage(error) ||
+          t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_CREATE_ERROR),
+      );
+    },
+  });
+};
+
+export const useUpdateSandboxSpec = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: (params: SandboxSpecFields & { name: string }) =>
+      sandboxSpecsService.updateSandboxSpec(params),
+    onSuccess: () => {
+      displaySuccessToast(t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_UPDATE_SUCCESS));
+      queryClient.invalidateQueries({ queryKey: SANDBOX_SPECS_QUERY_KEY });
+    },
+    onError: (error) => {
+      displayErrorToast(
+        retrieveAxiosErrorMessage(error) ||
+          t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_UPDATE_ERROR),
+      );
+    },
+  });
+};
+
+export const useDeleteSandboxSpec = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: ({ name }: { name: string }) =>
+      sandboxSpecsService.deleteSandboxSpec({ name }),
+    onSuccess: () => {
+      displaySuccessToast(t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_DELETE_SUCCESS));
+      queryClient.invalidateQueries({ queryKey: SANDBOX_SPECS_QUERY_KEY });
+    },
+    onError: (error) => {
+      displayErrorToast(
+        retrieveAxiosErrorMessage(error) ||
+          t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_DELETE_ERROR),
+      );
+    },
+  });
+};
+
+export const useUpdateSandboxSpecAccess = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: (params: UpdateSandboxSpecAccessParams) =>
+      sandboxSpecsService.updateSandboxSpecAccess(params),
+    onSuccess: () => {
+      displaySuccessToast(
+        t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS_SUCCESS),
+      );
+      queryClient.invalidateQueries({ queryKey: SANDBOX_SPECS_QUERY_KEY });
+    },
+    onError: (error) => {
+      displayErrorToast(
+        retrieveAxiosErrorMessage(error) ||
+          t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS_ERROR),
+      );
+    },
+  });
+};

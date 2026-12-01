@@ -42601,24 +42601,24 @@
     "uk": "Reset the password if this email already belongs to an existing account. Leave unchecked to avoid replacing an existing password.",
     "ca": "Reset the password if this email already belongs to an existing account. Leave unchecked to avoid replacing an existing password."
   },
-  "SUPER_ADMIN$NAV_WARM_RUNTIMES": {
-    "en": "Warm runtimes",
-    "ja": "Warm runtimes",
-    "zh-CN": "Warm runtimes",
-    "zh-TW": "Warm runtimes",
-    "ko-KR": "Warm runtimes",
-    "no": "Warm runtimes",
-    "it": "Warm runtimes",
-    "pt": "Warm runtimes",
-    "es": "Warm runtimes",
-    "ar": "Warm runtimes",
-    "fr": "Warm runtimes",
-    "tr": "Warm runtimes",
-    "de": "Warm runtimes",
-    "uk": "Warm runtimes",
-    "ca": "Warm runtimes"
+  "SUPER_ADMIN$NAV_SANDBOX_SPECS": {
+    "en": "Sandbox Spec",
+    "ja": "Sandbox Spec",
+    "zh-CN": "Sandbox Spec",
+    "zh-TW": "Sandbox Spec",
+    "ko-KR": "Sandbox Spec",
+    "no": "Sandbox Spec",
+    "it": "Sandbox Spec",
+    "pt": "Sandbox Spec",
+    "es": "Sandbox Spec",
+    "ar": "Sandbox Spec",
+    "fr": "Sandbox Spec",
+    "tr": "Sandbox Spec",
+    "de": "Sandbox Spec",
+    "uk": "Sandbox Spec",
+    "ca": "Sandbox Spec"
   },
-  "SUPER_ADMIN$WARM_RUNTIMES_SUBLINE": {
+  "SUPER_ADMIN$SANDBOX_SPECS_SUBLINE": {
     "en": "The sandbox images, resources and timeouts users can choose from.",
     "ja": "The sandbox images, resources and timeouts users can choose from.",
     "zh-CN": "The sandbox images, resources and timeouts users can choose from.",
@@ -42635,126 +42635,126 @@
     "uk": "The sandbox images, resources and timeouts users can choose from.",
     "ca": "The sandbox images, resources and timeouts users can choose from."
   },
-  "SUPER_ADMIN$ADD_WARM_RUNTIME": {
-    "en": "Add warm runtime",
-    "ja": "Add warm runtime",
-    "zh-CN": "Add warm runtime",
-    "zh-TW": "Add warm runtime",
-    "ko-KR": "Add warm runtime",
-    "no": "Add warm runtime",
-    "it": "Add warm runtime",
-    "pt": "Add warm runtime",
-    "es": "Add warm runtime",
-    "ar": "Add warm runtime",
-    "fr": "Add warm runtime",
-    "tr": "Add warm runtime",
-    "de": "Add warm runtime",
-    "uk": "Add warm runtime",
-    "ca": "Add warm runtime"
+  "SUPER_ADMIN$ADD_SANDBOX_SPEC": {
+    "en": "Add sandbox spec",
+    "ja": "Add sandbox spec",
+    "zh-CN": "Add sandbox spec",
+    "zh-TW": "Add sandbox spec",
+    "ko-KR": "Add sandbox spec",
+    "no": "Add sandbox spec",
+    "it": "Add sandbox spec",
+    "pt": "Add sandbox spec",
+    "es": "Add sandbox spec",
+    "ar": "Add sandbox spec",
+    "fr": "Add sandbox spec",
+    "tr": "Add sandbox spec",
+    "de": "Add sandbox spec",
+    "uk": "Add sandbox spec",
+    "ca": "Add sandbox spec"
   },
-  "SUPER_ADMIN$EDIT_WARM_RUNTIME": {
-    "en": "Edit warm runtime",
-    "ja": "Edit warm runtime",
-    "zh-CN": "Edit warm runtime",
-    "zh-TW": "Edit warm runtime",
-    "ko-KR": "Edit warm runtime",
-    "no": "Edit warm runtime",
-    "it": "Edit warm runtime",
-    "pt": "Edit warm runtime",
-    "es": "Edit warm runtime",
-    "ar": "Edit warm runtime",
-    "fr": "Edit warm runtime",
-    "tr": "Edit warm runtime",
-    "de": "Edit warm runtime",
-    "uk": "Edit warm runtime",
-    "ca": "Edit warm runtime"
+  "SUPER_ADMIN$EDIT_SANDBOX_SPEC": {
+    "en": "Edit sandbox spec",
+    "ja": "Edit sandbox spec",
+    "zh-CN": "Edit sandbox spec",
+    "zh-TW": "Edit sandbox spec",
+    "ko-KR": "Edit sandbox spec",
+    "no": "Edit sandbox spec",
+    "it": "Edit sandbox spec",
+    "pt": "Edit sandbox spec",
+    "es": "Edit sandbox spec",
+    "ar": "Edit sandbox spec",
+    "fr": "Edit sandbox spec",
+    "tr": "Edit sandbox spec",
+    "de": "Edit sandbox spec",
+    "uk": "Edit sandbox spec",
+    "ca": "Edit sandbox spec"
   },
-  "SUPER_ADMIN$CREATE_WARM_RUNTIME": {
-    "en": "Create warm runtime",
-    "ja": "Create warm runtime",
-    "zh-CN": "Create warm runtime",
-    "zh-TW": "Create warm runtime",
-    "ko-KR": "Create warm runtime",
-    "no": "Create warm runtime",
-    "it": "Create warm runtime",
-    "pt": "Create warm runtime",
-    "es": "Create warm runtime",
-    "ar": "Create warm runtime",
-    "fr": "Create warm runtime",
-    "tr": "Create warm runtime",
-    "de": "Create warm runtime",
-    "uk": "Create warm runtime",
-    "ca": "Create warm runtime"
+  "SUPER_ADMIN$CREATE_SANDBOX_SPEC": {
+    "en": "Create sandbox spec",
+    "ja": "Create sandbox spec",
+    "zh-CN": "Create sandbox spec",
+    "zh-TW": "Create sandbox spec",
+    "ko-KR": "Create sandbox spec",
+    "no": "Create sandbox spec",
+    "it": "Create sandbox spec",
+    "pt": "Create sandbox spec",
+    "es": "Create sandbox spec",
+    "ar": "Create sandbox spec",
+    "fr": "Create sandbox spec",
+    "tr": "Create sandbox spec",
+    "de": "Create sandbox spec",
+    "uk": "Create sandbox spec",
+    "ca": "Create sandbox spec"
   },
-  "SUPER_ADMIN$BACK_TO_WARM_RUNTIMES": {
-    "en": "Back to warm runtimes",
-    "ja": "Back to warm runtimes",
-    "zh-CN": "Back to warm runtimes",
-    "zh-TW": "Back to warm runtimes",
-    "ko-KR": "Back to warm runtimes",
-    "no": "Back to warm runtimes",
-    "it": "Back to warm runtimes",
-    "pt": "Back to warm runtimes",
-    "es": "Back to warm runtimes",
-    "ar": "Back to warm runtimes",
-    "fr": "Back to warm runtimes",
-    "tr": "Back to warm runtimes",
-    "de": "Back to warm runtimes",
-    "uk": "Back to warm runtimes",
-    "ca": "Back to warm runtimes"
+  "SUPER_ADMIN$BACK_TO_SANDBOX_SPECS": {
+    "en": "Back to Sandbox Spec",
+    "ja": "Back to Sandbox Spec",
+    "zh-CN": "Back to Sandbox Spec",
+    "zh-TW": "Back to Sandbox Spec",
+    "ko-KR": "Back to Sandbox Spec",
+    "no": "Back to Sandbox Spec",
+    "it": "Back to Sandbox Spec",
+    "pt": "Back to Sandbox Spec",
+    "es": "Back to Sandbox Spec",
+    "ar": "Back to Sandbox Spec",
+    "fr": "Back to Sandbox Spec",
+    "tr": "Back to Sandbox Spec",
+    "de": "Back to Sandbox Spec",
+    "uk": "Back to Sandbox Spec",
+    "ca": "Back to Sandbox Spec"
   },
-  "SUPER_ADMIN$EMPTY_WARM_RUNTIMES": {
-    "en": "No warm runtimes are configured.",
-    "ja": "No warm runtimes are configured.",
-    "zh-CN": "No warm runtimes are configured.",
-    "zh-TW": "No warm runtimes are configured.",
-    "ko-KR": "No warm runtimes are configured.",
-    "no": "No warm runtimes are configured.",
-    "it": "No warm runtimes are configured.",
-    "pt": "No warm runtimes are configured.",
-    "es": "No warm runtimes are configured.",
-    "ar": "No warm runtimes are configured.",
-    "fr": "No warm runtimes are configured.",
-    "tr": "No warm runtimes are configured.",
-    "de": "No warm runtimes are configured.",
-    "uk": "No warm runtimes are configured.",
-    "ca": "No warm runtimes are configured."
+  "SUPER_ADMIN$EMPTY_SANDBOX_SPECS": {
+    "en": "No sandbox specs are configured.",
+    "ja": "No sandbox specs are configured.",
+    "zh-CN": "No sandbox specs are configured.",
+    "zh-TW": "No sandbox specs are configured.",
+    "ko-KR": "No sandbox specs are configured.",
+    "no": "No sandbox specs are configured.",
+    "it": "No sandbox specs are configured.",
+    "pt": "No sandbox specs are configured.",
+    "es": "No sandbox specs are configured.",
+    "ar": "No sandbox specs are configured.",
+    "fr": "No sandbox specs are configured.",
+    "tr": "No sandbox specs are configured.",
+    "de": "No sandbox specs are configured.",
+    "uk": "No sandbox specs are configured.",
+    "ca": "No sandbox specs are configured."
   },
-  "SUPER_ADMIN$DELETE_WARM_RUNTIME_TITLE": {
-    "en": "Delete warm runtime",
-    "ja": "Delete warm runtime",
-    "zh-CN": "Delete warm runtime",
-    "zh-TW": "Delete warm runtime",
-    "ko-KR": "Delete warm runtime",
-    "no": "Delete warm runtime",
-    "it": "Delete warm runtime",
-    "pt": "Delete warm runtime",
-    "es": "Delete warm runtime",
-    "ar": "Delete warm runtime",
-    "fr": "Delete warm runtime",
-    "tr": "Delete warm runtime",
-    "de": "Delete warm runtime",
-    "uk": "Delete warm runtime",
-    "ca": "Delete warm runtime"
+  "SUPER_ADMIN$DELETE_SANDBOX_SPEC_TITLE": {
+    "en": "Delete sandbox spec",
+    "ja": "Delete sandbox spec",
+    "zh-CN": "Delete sandbox spec",
+    "zh-TW": "Delete sandbox spec",
+    "ko-KR": "Delete sandbox spec",
+    "no": "Delete sandbox spec",
+    "it": "Delete sandbox spec",
+    "pt": "Delete sandbox spec",
+    "es": "Delete sandbox spec",
+    "ar": "Delete sandbox spec",
+    "fr": "Delete sandbox spec",
+    "tr": "Delete sandbox spec",
+    "de": "Delete sandbox spec",
+    "uk": "Delete sandbox spec",
+    "ca": "Delete sandbox spec"
   },
-  "SUPER_ADMIN$DELETE_WARM_RUNTIME_CONFIRM": {
-    "en": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "ja": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "zh-CN": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "zh-TW": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "ko-KR": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "no": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "it": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "pt": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "es": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "ar": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "fr": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "tr": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "de": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "uk": "Delete warm runtime <name>{{name}}</name>? This cannot be undone.",
-    "ca": "Delete warm runtime <name>{{name}}</name>? This cannot be undone."
+  "SUPER_ADMIN$DELETE_SANDBOX_SPEC_CONFIRM": {
+    "en": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "ja": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "zh-CN": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "zh-TW": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "ko-KR": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "no": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "it": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "pt": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "es": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "ar": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "fr": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "tr": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "de": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "uk": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone.",
+    "ca": "Delete sandbox spec <name>{{name}}</name>? This cannot be undone."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_NAME": {
+  "SUPER_ADMIN$SANDBOX_SPEC_NAME": {
     "en": "Name",
     "ja": "Name",
     "zh-CN": "Name",
@@ -42771,7 +42771,7 @@
     "uk": "Name",
     "ca": "Name"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_NAME_INVALID": {
+  "SUPER_ADMIN$SANDBOX_SPEC_NAME_INVALID": {
     "en": "Use letters, numbers, dots, dashes and underscores (up to 63 characters).",
     "ja": "Use letters, numbers, dots, dashes and underscores (up to 63 characters).",
     "zh-CN": "Use letters, numbers, dots, dashes and underscores (up to 63 characters).",
@@ -42788,7 +42788,7 @@
     "uk": "Use letters, numbers, dots, dashes and underscores (up to 63 characters).",
     "ca": "Use letters, numbers, dots, dashes and underscores (up to 63 characters)."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_IMAGE": {
+  "SUPER_ADMIN$SANDBOX_SPEC_IMAGE": {
     "en": "Image",
     "ja": "Image",
     "zh-CN": "Image",
@@ -42805,7 +42805,7 @@
     "uk": "Image",
     "ca": "Image"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_WORKING_DIR": {
+  "SUPER_ADMIN$SANDBOX_SPEC_WORKING_DIR": {
     "en": "Working directory",
     "ja": "Working directory",
     "zh-CN": "Working directory",
@@ -42822,7 +42822,7 @@
     "uk": "Working directory",
     "ca": "Working directory"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COMMAND": {
+  "SUPER_ADMIN$SANDBOX_SPEC_COMMAND": {
     "en": "Command",
     "ja": "Command",
     "zh-CN": "Command",
@@ -42839,7 +42839,7 @@
     "uk": "Command",
     "ca": "Command"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COMMAND_HINT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_COMMAND_HINT": {
     "en": "One argument per line. Leave empty to use the image entrypoint.",
     "ja": "One argument per line. Leave empty to use the image entrypoint.",
     "zh-CN": "One argument per line. Leave empty to use the image entrypoint.",
@@ -42856,7 +42856,7 @@
     "uk": "One argument per line. Leave empty to use the image entrypoint.",
     "ca": "One argument per line. Leave empty to use the image entrypoint."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ARGS": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ARGS": {
     "en": "Arguments",
     "ja": "Arguments",
     "zh-CN": "Arguments",
@@ -42873,7 +42873,7 @@
     "uk": "Arguments",
     "ca": "Arguments"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ARGS_HINT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ARGS_HINT": {
     "en": "Passed to the command or entrypoint, one per line.",
     "ja": "Passed to the command or entrypoint, one per line.",
     "zh-CN": "Passed to the command or entrypoint, one per line.",
@@ -42890,7 +42890,7 @@
     "uk": "Passed to the command or entrypoint, one per line.",
     "ca": "Passed to the command or entrypoint, one per line."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ENVIRONMENT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ENVIRONMENT": {
     "en": "Environment variables",
     "ja": "Environment variables",
     "zh-CN": "Environment variables",
@@ -42907,7 +42907,7 @@
     "uk": "Environment variables",
     "ca": "Environment variables"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ENVIRONMENT_HINT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ENVIRONMENT_HINT": {
     "en": "One KEY=value per line.",
     "ja": "One KEY=value per line.",
     "zh-CN": "One KEY=value per line.",
@@ -42924,7 +42924,7 @@
     "uk": "One KEY=value per line.",
     "ca": "One KEY=value per line."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ENVIRONMENT_INVALID": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ENVIRONMENT_INVALID": {
     "en": "Line {{line}} must look like KEY=value.",
     "ja": "Line {{line}} must look like KEY=value.",
     "zh-CN": "Line {{line}} must look like KEY=value.",
@@ -42941,7 +42941,7 @@
     "uk": "Line {{line}} must look like KEY=value.",
     "ca": "Line {{line}} must look like KEY=value."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_RESOURCES": {
+  "SUPER_ADMIN$SANDBOX_SPEC_RESOURCES": {
     "en": "Resources",
     "ja": "Resources",
     "zh-CN": "Resources",
@@ -42958,7 +42958,7 @@
     "uk": "Resources",
     "ca": "Resources"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_RESOURCES_HINT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_RESOURCES_HINT": {
     "en": "Use Kubernetes quantities such as 500m or 4Gi. Empty fields use the runtime-api defaults.",
     "ja": "Use Kubernetes quantities such as 500m or 4Gi. Empty fields use the runtime-api defaults.",
     "zh-CN": "Use Kubernetes quantities such as 500m or 4Gi. Empty fields use the runtime-api defaults.",
@@ -42975,7 +42975,7 @@
     "uk": "Use Kubernetes quantities such as 500m or 4Gi. Empty fields use the runtime-api defaults.",
     "ca": "Use Kubernetes quantities such as 500m or 4Gi. Empty fields use the runtime-api defaults."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_CPU_REQUEST": {
+  "SUPER_ADMIN$SANDBOX_SPEC_CPU_REQUEST": {
     "en": "CPU request",
     "ja": "CPU request",
     "zh-CN": "CPU request",
@@ -42992,7 +42992,7 @@
     "uk": "CPU request",
     "ca": "CPU request"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_CPU_LIMIT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_CPU_LIMIT": {
     "en": "CPU limit",
     "ja": "CPU limit",
     "zh-CN": "CPU limit",
@@ -43009,7 +43009,7 @@
     "uk": "CPU limit",
     "ca": "CPU limit"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_MEMORY_REQUEST": {
+  "SUPER_ADMIN$SANDBOX_SPEC_MEMORY_REQUEST": {
     "en": "Memory request",
     "ja": "Memory request",
     "zh-CN": "Memory request",
@@ -43026,7 +43026,7 @@
     "uk": "Memory request",
     "ca": "Memory request"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_MEMORY_LIMIT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_MEMORY_LIMIT": {
     "en": "Memory limit",
     "ja": "Memory limit",
     "zh-CN": "Memory limit",
@@ -43043,7 +43043,7 @@
     "uk": "Memory limit",
     "ca": "Memory limit"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_EPHEMERAL_STORAGE_REQUEST": {
+  "SUPER_ADMIN$SANDBOX_SPEC_EPHEMERAL_STORAGE_REQUEST": {
     "en": "Ephemeral storage request",
     "ja": "Ephemeral storage request",
     "zh-CN": "Ephemeral storage request",
@@ -43060,7 +43060,7 @@
     "uk": "Ephemeral storage request",
     "ca": "Ephemeral storage request"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_EPHEMERAL_STORAGE_LIMIT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_EPHEMERAL_STORAGE_LIMIT": {
     "en": "Ephemeral storage limit",
     "ja": "Ephemeral storage limit",
     "zh-CN": "Ephemeral storage limit",
@@ -43077,7 +43077,7 @@
     "uk": "Ephemeral storage limit",
     "ca": "Ephemeral storage limit"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_LIFECYCLE": {
+  "SUPER_ADMIN$SANDBOX_SPEC_LIFECYCLE": {
     "en": "Timeouts and storage",
     "ja": "Timeouts and storage",
     "zh-CN": "Timeouts and storage",
@@ -43094,7 +43094,7 @@
     "uk": "Timeouts and storage",
     "ca": "Timeouts and storage"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_IDLE_SECONDS": {
+  "SUPER_ADMIN$SANDBOX_SPEC_IDLE_SECONDS": {
     "en": "Idle timeout (seconds)",
     "ja": "Idle timeout (seconds)",
     "zh-CN": "Idle timeout (seconds)",
@@ -43111,24 +43111,24 @@
     "uk": "Idle timeout (seconds)",
     "ca": "Idle timeout (seconds)"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_IDLE_SECONDS_HINT": {
-    "en": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "ja": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "zh-CN": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "zh-TW": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "ko-KR": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "no": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "it": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "pt": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "es": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "ar": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "fr": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "tr": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "de": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "uk": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
-    "ca": "How long a runtime can sit idle before it is paused or stopped. Empty uses the runtime-api default."
+  "SUPER_ADMIN$SANDBOX_SPEC_IDLE_SECONDS_HINT": {
+    "en": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "ja": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "zh-CN": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "zh-TW": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "ko-KR": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "no": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "it": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "pt": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "es": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "ar": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "fr": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "tr": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "de": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "uk": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default.",
+    "ca": "How long a sandbox can sit idle before it is paused or stopped. Empty uses the runtime-api default."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COUNT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_COUNT": {
     "en": "Warm instances",
     "ja": "Warm instances",
     "zh-CN": "Warm instances",
@@ -43145,24 +43145,24 @@
     "uk": "Warm instances",
     "ca": "Warm instances"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COUNT_HINT": {
-    "en": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "ja": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "zh-CN": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "zh-TW": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "ko-KR": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "no": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "it": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "pt": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "es": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "ar": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "fr": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "tr": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "de": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "uk": "How many runtimes to keep ready. With 0, a runtime starts cold when selected.",
-    "ca": "How many runtimes to keep ready. With 0, a runtime starts cold when selected."
+  "SUPER_ADMIN$SANDBOX_SPEC_COUNT_HINT": {
+    "en": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "ja": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "zh-CN": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "zh-TW": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "ko-KR": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "no": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "it": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "pt": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "es": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "ar": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "fr": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "tr": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "de": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "uk": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected.",
+    "ca": "How many sandboxes to keep ready. With 0, a sandbox starts cold when selected."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PERSISTENT_STORAGE_SIZE": {
+  "SUPER_ADMIN$SANDBOX_SPEC_PERSISTENT_STORAGE_SIZE": {
     "en": "Workspace volume size",
     "ja": "Workspace volume size",
     "zh-CN": "Workspace volume size",
@@ -43179,7 +43179,7 @@
     "uk": "Workspace volume size",
     "ca": "Workspace volume size"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PERSISTENT_STORAGE_SIZE_HINT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_PERSISTENT_STORAGE_SIZE_HINT": {
     "en": "Applies to new workspaces only. Existing workspaces are not resized.",
     "ja": "Applies to new workspaces only. Existing workspaces are not resized.",
     "zh-CN": "Applies to new workspaces only. Existing workspaces are not resized.",
@@ -43196,7 +43196,7 @@
     "uk": "Applies to new workspaces only. Existing workspaces are not resized.",
     "ca": "Applies to new workspaces only. Existing workspaces are not resized."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_FUSE_S3_MOUNT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_FUSE_S3_MOUNT": {
     "en": "S3-backed workspace",
     "ja": "S3-backed workspace",
     "zh-CN": "S3-backed workspace",
@@ -43213,7 +43213,7 @@
     "uk": "S3-backed workspace",
     "ca": "S3-backed workspace"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_FUSE_S3_MOUNT_HINT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_FUSE_S3_MOUNT_HINT": {
     "en": "Store the workspace in S3 instead of a volume. The image must include fusey.",
     "ja": "Store the workspace in S3 instead of a volume. The image must include fusey.",
     "zh-CN": "Store the workspace in S3 instead of a volume. The image must include fusey.",
@@ -43230,7 +43230,7 @@
     "uk": "Store the workspace in S3 instead of a volume. The image must include fusey.",
     "ca": "Store the workspace in S3 instead of a volume. The image must include fusey."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_SECURITY": {
+  "SUPER_ADMIN$SANDBOX_SPEC_SECURITY": {
     "en": "Security context",
     "ja": "Security context",
     "zh-CN": "Security context",
@@ -43247,7 +43247,7 @@
     "uk": "Security context",
     "ca": "Security context"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_RUN_AS_USER": {
+  "SUPER_ADMIN$SANDBOX_SPEC_RUN_AS_USER": {
     "en": "Run as user",
     "ja": "Run as user",
     "zh-CN": "Run as user",
@@ -43264,7 +43264,7 @@
     "uk": "Run as user",
     "ca": "Run as user"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_RUN_AS_GROUP": {
+  "SUPER_ADMIN$SANDBOX_SPEC_RUN_AS_GROUP": {
     "en": "Run as group",
     "ja": "Run as group",
     "zh-CN": "Run as group",
@@ -43281,7 +43281,7 @@
     "uk": "Run as group",
     "ca": "Run as group"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_FS_GROUP": {
+  "SUPER_ADMIN$SANDBOX_SPEC_FS_GROUP": {
     "en": "Filesystem group",
     "ja": "Filesystem group",
     "zh-CN": "Filesystem group",
@@ -43298,7 +43298,7 @@
     "uk": "Filesystem group",
     "ca": "Filesystem group"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_INTEGER_INVALID": {
+  "SUPER_ADMIN$SANDBOX_SPEC_INTEGER_INVALID": {
     "en": "Enter a valid whole number.",
     "ja": "Enter a valid whole number.",
     "zh-CN": "Enter a valid whole number.",
@@ -43315,75 +43315,75 @@
     "uk": "Enter a valid whole number.",
     "ca": "Enter a valid whole number."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PROPAGATION_HINT": {
-    "en": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "ja": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "zh-CN": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "zh-TW": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "ko-KR": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "no": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "it": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "pt": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "es": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "ar": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "fr": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "tr": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "de": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "uk": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker.",
-    "ca": "Changes apply to new runtimes only and can take about a minute to appear in the runtime picker."
+  "SUPER_ADMIN$SANDBOX_SPEC_PROPAGATION_HINT": {
+    "en": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "ja": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "zh-CN": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "zh-TW": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "ko-KR": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "no": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "it": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "pt": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "es": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "ar": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "fr": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "tr": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "de": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "uk": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker.",
+    "ca": "Changes apply to new sandboxes only and can take about a minute to appear in the sandbox spec picker."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_NOT_FOUND": {
-    "en": "This warm runtime no longer exists.",
-    "ja": "This warm runtime no longer exists.",
-    "zh-CN": "This warm runtime no longer exists.",
-    "zh-TW": "This warm runtime no longer exists.",
-    "ko-KR": "This warm runtime no longer exists.",
-    "no": "This warm runtime no longer exists.",
-    "it": "This warm runtime no longer exists.",
-    "pt": "This warm runtime no longer exists.",
-    "es": "This warm runtime no longer exists.",
-    "ar": "This warm runtime no longer exists.",
-    "fr": "This warm runtime no longer exists.",
-    "tr": "This warm runtime no longer exists.",
-    "de": "This warm runtime no longer exists.",
-    "uk": "This warm runtime no longer exists.",
-    "ca": "This warm runtime no longer exists."
+  "SUPER_ADMIN$SANDBOX_SPEC_NOT_FOUND": {
+    "en": "This sandbox spec no longer exists.",
+    "ja": "This sandbox spec no longer exists.",
+    "zh-CN": "This sandbox spec no longer exists.",
+    "zh-TW": "This sandbox spec no longer exists.",
+    "ko-KR": "This sandbox spec no longer exists.",
+    "no": "This sandbox spec no longer exists.",
+    "it": "This sandbox spec no longer exists.",
+    "pt": "This sandbox spec no longer exists.",
+    "es": "This sandbox spec no longer exists.",
+    "ar": "This sandbox spec no longer exists.",
+    "fr": "This sandbox spec no longer exists.",
+    "tr": "This sandbox spec no longer exists.",
+    "de": "This sandbox spec no longer exists.",
+    "uk": "This sandbox spec no longer exists.",
+    "ca": "This sandbox spec no longer exists."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_EDIT_CONFIGMAP_HINT": {
-    "en": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "ja": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "zh-CN": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "zh-TW": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "ko-KR": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "no": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "it": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "pt": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "es": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "ar": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "fr": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "tr": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "de": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "uk": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
-    "ca": "This runtime is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it."
+  "SUPER_ADMIN$SANDBOX_SPEC_EDIT_CONFIGMAP_HINT": {
+    "en": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "ja": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "zh-CN": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "zh-TW": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "ko-KR": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "no": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "it": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "pt": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "es": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "ar": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "fr": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "tr": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "de": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "uk": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it.",
+    "ca": "This sandbox spec is defined in the runtime-api ConfigMap. Saving stores a database entry that takes precedence over it."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_CONFIGMAP_NOTICE": {
-    "en": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "ja": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "zh-CN": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "zh-TW": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "ko-KR": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "no": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "it": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "pt": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "es": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "ar": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "fr": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "tr": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "de": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "uk": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them.",
-    "ca": "Runtimes marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any runtime here replaces all of them."
+  "SUPER_ADMIN$SANDBOX_SPEC_CONFIGMAP_NOTICE": {
+    "en": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "ja": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "zh-CN": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "zh-TW": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "ko-KR": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "no": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "it": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "pt": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "es": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "ar": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "fr": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "tr": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "de": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "uk": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them.",
+    "ca": "Sandbox specs marked ConfigMap are defined by the installation. Unless runtime-api has WARM_RUNTIME_CONFIG_OVERLAY enabled, saving any sandbox spec here replaces all of them."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_DELETE_CONFIGMAP": {
+  "SUPER_ADMIN$SANDBOX_SPEC_DELETE_CONFIGMAP": {
     "en": "Defined in the runtime-api ConfigMap, so it cannot be deleted here.",
     "ja": "Defined in the runtime-api ConfigMap, so it cannot be deleted here.",
     "zh-CN": "Defined in the runtime-api ConfigMap, so it cannot be deleted here.",
@@ -43400,7 +43400,7 @@
     "uk": "Defined in the runtime-api ConfigMap, so it cannot be deleted here.",
     "ca": "Defined in the runtime-api ConfigMap, so it cannot be deleted here."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COL_RESOURCES": {
+  "SUPER_ADMIN$SANDBOX_SPEC_COL_RESOURCES": {
     "en": "CPU · Memory",
     "ja": "CPU · Memory",
     "zh-CN": "CPU · Memory",
@@ -43417,7 +43417,7 @@
     "uk": "CPU · Memory",
     "ca": "CPU · Memory"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COL_IDLE_TIMEOUT": {
+  "SUPER_ADMIN$SANDBOX_SPEC_COL_IDLE_TIMEOUT": {
     "en": "Idle timeout",
     "ja": "Idle timeout",
     "zh-CN": "Idle timeout",
@@ -43434,7 +43434,7 @@
     "uk": "Idle timeout",
     "ca": "Idle timeout"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COL_SOURCE": {
+  "SUPER_ADMIN$SANDBOX_SPEC_COL_SOURCE": {
     "en": "Source",
     "ja": "Source",
     "zh-CN": "Source",
@@ -43451,7 +43451,7 @@
     "uk": "Source",
     "ca": "Source"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_SOURCE_FILE": {
+  "SUPER_ADMIN$SANDBOX_SPEC_SOURCE_FILE": {
     "en": "ConfigMap",
     "ja": "ConfigMap",
     "zh-CN": "ConfigMap",
@@ -43468,7 +43468,7 @@
     "uk": "ConfigMap",
     "ca": "ConfigMap"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_SOURCE_DB": {
+  "SUPER_ADMIN$SANDBOX_SPEC_SOURCE_DB": {
     "en": "Database",
     "ja": "Database",
     "zh-CN": "Database",
@@ -43485,143 +43485,143 @@
     "uk": "Database",
     "ca": "Database"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_CREATE_SUCCESS": {
-    "en": "Warm runtime created.",
-    "ja": "Warm runtime created.",
-    "zh-CN": "Warm runtime created.",
-    "zh-TW": "Warm runtime created.",
-    "ko-KR": "Warm runtime created.",
-    "no": "Warm runtime created.",
-    "it": "Warm runtime created.",
-    "pt": "Warm runtime created.",
-    "es": "Warm runtime created.",
-    "ar": "Warm runtime created.",
-    "fr": "Warm runtime created.",
-    "tr": "Warm runtime created.",
-    "de": "Warm runtime created.",
-    "uk": "Warm runtime created.",
-    "ca": "Warm runtime created."
+  "SUPER_ADMIN$SANDBOX_SPEC_CREATE_SUCCESS": {
+    "en": "Sandbox spec created.",
+    "ja": "Sandbox spec created.",
+    "zh-CN": "Sandbox spec created.",
+    "zh-TW": "Sandbox spec created.",
+    "ko-KR": "Sandbox spec created.",
+    "no": "Sandbox spec created.",
+    "it": "Sandbox spec created.",
+    "pt": "Sandbox spec created.",
+    "es": "Sandbox spec created.",
+    "ar": "Sandbox spec created.",
+    "fr": "Sandbox spec created.",
+    "tr": "Sandbox spec created.",
+    "de": "Sandbox spec created.",
+    "uk": "Sandbox spec created.",
+    "ca": "Sandbox spec created."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_CREATE_ERROR": {
-    "en": "Failed to create warm runtime.",
-    "ja": "Failed to create warm runtime.",
-    "zh-CN": "Failed to create warm runtime.",
-    "zh-TW": "Failed to create warm runtime.",
-    "ko-KR": "Failed to create warm runtime.",
-    "no": "Failed to create warm runtime.",
-    "it": "Failed to create warm runtime.",
-    "pt": "Failed to create warm runtime.",
-    "es": "Failed to create warm runtime.",
-    "ar": "Failed to create warm runtime.",
-    "fr": "Failed to create warm runtime.",
-    "tr": "Failed to create warm runtime.",
-    "de": "Failed to create warm runtime.",
-    "uk": "Failed to create warm runtime.",
-    "ca": "Failed to create warm runtime."
+  "SUPER_ADMIN$SANDBOX_SPEC_CREATE_ERROR": {
+    "en": "Failed to create sandbox spec.",
+    "ja": "Failed to create sandbox spec.",
+    "zh-CN": "Failed to create sandbox spec.",
+    "zh-TW": "Failed to create sandbox spec.",
+    "ko-KR": "Failed to create sandbox spec.",
+    "no": "Failed to create sandbox spec.",
+    "it": "Failed to create sandbox spec.",
+    "pt": "Failed to create sandbox spec.",
+    "es": "Failed to create sandbox spec.",
+    "ar": "Failed to create sandbox spec.",
+    "fr": "Failed to create sandbox spec.",
+    "tr": "Failed to create sandbox spec.",
+    "de": "Failed to create sandbox spec.",
+    "uk": "Failed to create sandbox spec.",
+    "ca": "Failed to create sandbox spec."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_UPDATE_SUCCESS": {
-    "en": "Warm runtime updated.",
-    "ja": "Warm runtime updated.",
-    "zh-CN": "Warm runtime updated.",
-    "zh-TW": "Warm runtime updated.",
-    "ko-KR": "Warm runtime updated.",
-    "no": "Warm runtime updated.",
-    "it": "Warm runtime updated.",
-    "pt": "Warm runtime updated.",
-    "es": "Warm runtime updated.",
-    "ar": "Warm runtime updated.",
-    "fr": "Warm runtime updated.",
-    "tr": "Warm runtime updated.",
-    "de": "Warm runtime updated.",
-    "uk": "Warm runtime updated.",
-    "ca": "Warm runtime updated."
+  "SUPER_ADMIN$SANDBOX_SPEC_UPDATE_SUCCESS": {
+    "en": "Sandbox spec updated.",
+    "ja": "Sandbox spec updated.",
+    "zh-CN": "Sandbox spec updated.",
+    "zh-TW": "Sandbox spec updated.",
+    "ko-KR": "Sandbox spec updated.",
+    "no": "Sandbox spec updated.",
+    "it": "Sandbox spec updated.",
+    "pt": "Sandbox spec updated.",
+    "es": "Sandbox spec updated.",
+    "ar": "Sandbox spec updated.",
+    "fr": "Sandbox spec updated.",
+    "tr": "Sandbox spec updated.",
+    "de": "Sandbox spec updated.",
+    "uk": "Sandbox spec updated.",
+    "ca": "Sandbox spec updated."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_UPDATE_ERROR": {
-    "en": "Failed to update warm runtime.",
-    "ja": "Failed to update warm runtime.",
-    "zh-CN": "Failed to update warm runtime.",
-    "zh-TW": "Failed to update warm runtime.",
-    "ko-KR": "Failed to update warm runtime.",
-    "no": "Failed to update warm runtime.",
-    "it": "Failed to update warm runtime.",
-    "pt": "Failed to update warm runtime.",
-    "es": "Failed to update warm runtime.",
-    "ar": "Failed to update warm runtime.",
-    "fr": "Failed to update warm runtime.",
-    "tr": "Failed to update warm runtime.",
-    "de": "Failed to update warm runtime.",
-    "uk": "Failed to update warm runtime.",
-    "ca": "Failed to update warm runtime."
+  "SUPER_ADMIN$SANDBOX_SPEC_UPDATE_ERROR": {
+    "en": "Failed to update sandbox spec.",
+    "ja": "Failed to update sandbox spec.",
+    "zh-CN": "Failed to update sandbox spec.",
+    "zh-TW": "Failed to update sandbox spec.",
+    "ko-KR": "Failed to update sandbox spec.",
+    "no": "Failed to update sandbox spec.",
+    "it": "Failed to update sandbox spec.",
+    "pt": "Failed to update sandbox spec.",
+    "es": "Failed to update sandbox spec.",
+    "ar": "Failed to update sandbox spec.",
+    "fr": "Failed to update sandbox spec.",
+    "tr": "Failed to update sandbox spec.",
+    "de": "Failed to update sandbox spec.",
+    "uk": "Failed to update sandbox spec.",
+    "ca": "Failed to update sandbox spec."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_DELETE_SUCCESS": {
-    "en": "Warm runtime deleted.",
-    "ja": "Warm runtime deleted.",
-    "zh-CN": "Warm runtime deleted.",
-    "zh-TW": "Warm runtime deleted.",
-    "ko-KR": "Warm runtime deleted.",
-    "no": "Warm runtime deleted.",
-    "it": "Warm runtime deleted.",
-    "pt": "Warm runtime deleted.",
-    "es": "Warm runtime deleted.",
-    "ar": "Warm runtime deleted.",
-    "fr": "Warm runtime deleted.",
-    "tr": "Warm runtime deleted.",
-    "de": "Warm runtime deleted.",
-    "uk": "Warm runtime deleted.",
-    "ca": "Warm runtime deleted."
+  "SUPER_ADMIN$SANDBOX_SPEC_DELETE_SUCCESS": {
+    "en": "Sandbox spec deleted.",
+    "ja": "Sandbox spec deleted.",
+    "zh-CN": "Sandbox spec deleted.",
+    "zh-TW": "Sandbox spec deleted.",
+    "ko-KR": "Sandbox spec deleted.",
+    "no": "Sandbox spec deleted.",
+    "it": "Sandbox spec deleted.",
+    "pt": "Sandbox spec deleted.",
+    "es": "Sandbox spec deleted.",
+    "ar": "Sandbox spec deleted.",
+    "fr": "Sandbox spec deleted.",
+    "tr": "Sandbox spec deleted.",
+    "de": "Sandbox spec deleted.",
+    "uk": "Sandbox spec deleted.",
+    "ca": "Sandbox spec deleted."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_DELETE_ERROR": {
-    "en": "Failed to delete warm runtime.",
-    "ja": "Failed to delete warm runtime.",
-    "zh-CN": "Failed to delete warm runtime.",
-    "zh-TW": "Failed to delete warm runtime.",
-    "ko-KR": "Failed to delete warm runtime.",
-    "no": "Failed to delete warm runtime.",
-    "it": "Failed to delete warm runtime.",
-    "pt": "Failed to delete warm runtime.",
-    "es": "Failed to delete warm runtime.",
-    "ar": "Failed to delete warm runtime.",
-    "fr": "Failed to delete warm runtime.",
-    "tr": "Failed to delete warm runtime.",
-    "de": "Failed to delete warm runtime.",
-    "uk": "Failed to delete warm runtime.",
-    "ca": "Failed to delete warm runtime."
+  "SUPER_ADMIN$SANDBOX_SPEC_DELETE_ERROR": {
+    "en": "Failed to delete sandbox spec.",
+    "ja": "Failed to delete sandbox spec.",
+    "zh-CN": "Failed to delete sandbox spec.",
+    "zh-TW": "Failed to delete sandbox spec.",
+    "ko-KR": "Failed to delete sandbox spec.",
+    "no": "Failed to delete sandbox spec.",
+    "it": "Failed to delete sandbox spec.",
+    "pt": "Failed to delete sandbox spec.",
+    "es": "Failed to delete sandbox spec.",
+    "ar": "Failed to delete sandbox spec.",
+    "fr": "Failed to delete sandbox spec.",
+    "tr": "Failed to delete sandbox spec.",
+    "de": "Failed to delete sandbox spec.",
+    "uk": "Failed to delete sandbox spec.",
+    "ca": "Failed to delete sandbox spec."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PERMISSIONS": {
-    "en": "Permissions",
-    "ja": "Permissions",
-    "zh-CN": "Permissions",
-    "zh-TW": "Permissions",
-    "ko-KR": "Permissions",
-    "no": "Permissions",
-    "it": "Permissions",
-    "pt": "Permissions",
-    "es": "Permissions",
-    "ar": "Permissions",
-    "fr": "Permissions",
-    "tr": "Permissions",
-    "de": "Permissions",
-    "uk": "Permissions",
-    "ca": "Permissions"
+  "SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS": {
+    "en": "Org Permissions",
+    "ja": "Org Permissions",
+    "zh-CN": "Org Permissions",
+    "zh-TW": "Org Permissions",
+    "ko-KR": "Org Permissions",
+    "no": "Org Permissions",
+    "it": "Org Permissions",
+    "pt": "Org Permissions",
+    "es": "Org Permissions",
+    "ar": "Org Permissions",
+    "fr": "Org Permissions",
+    "tr": "Org Permissions",
+    "de": "Org Permissions",
+    "uk": "Org Permissions",
+    "ca": "Org Permissions"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PERMISSIONS_SUBLINE": {
-    "en": "Choose who can use this warm runtime.",
-    "ja": "Choose who can use this warm runtime.",
-    "zh-CN": "Choose who can use this warm runtime.",
-    "zh-TW": "Choose who can use this warm runtime.",
-    "ko-KR": "Choose who can use this warm runtime.",
-    "no": "Choose who can use this warm runtime.",
-    "it": "Choose who can use this warm runtime.",
-    "pt": "Choose who can use this warm runtime.",
-    "es": "Choose who can use this warm runtime.",
-    "ar": "Choose who can use this warm runtime.",
-    "fr": "Choose who can use this warm runtime.",
-    "tr": "Choose who can use this warm runtime.",
-    "de": "Choose who can use this warm runtime.",
-    "uk": "Choose who can use this warm runtime.",
-    "ca": "Choose who can use this warm runtime."
+  "SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS_SUBLINE": {
+    "en": "Choose which organizations can use this sandbox spec.",
+    "ja": "Choose which organizations can use this sandbox spec.",
+    "zh-CN": "Choose which organizations can use this sandbox spec.",
+    "zh-TW": "Choose which organizations can use this sandbox spec.",
+    "ko-KR": "Choose which organizations can use this sandbox spec.",
+    "no": "Choose which organizations can use this sandbox spec.",
+    "it": "Choose which organizations can use this sandbox spec.",
+    "pt": "Choose which organizations can use this sandbox spec.",
+    "es": "Choose which organizations can use this sandbox spec.",
+    "ar": "Choose which organizations can use this sandbox spec.",
+    "fr": "Choose which organizations can use this sandbox spec.",
+    "tr": "Choose which organizations can use this sandbox spec.",
+    "de": "Choose which organizations can use this sandbox spec.",
+    "uk": "Choose which organizations can use this sandbox spec.",
+    "ca": "Choose which organizations can use this sandbox spec."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PRIVATE": {
+  "SUPER_ADMIN$SANDBOX_SPEC_PRIVATE": {
     "en": "Private",
     "ja": "Private",
     "zh-CN": "Private",
@@ -43638,41 +43638,41 @@
     "uk": "Private",
     "ca": "Private"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PRIVATE_HINT": {
-    "en": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "ja": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "zh-CN": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "zh-TW": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "ko-KR": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "no": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "it": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "pt": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "es": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "ar": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "fr": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "tr": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "de": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "uk": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it.",
-    "ca": "A private warm runtime can only be used by the organizations listed below. Until you add one, nobody can use it."
+  "SUPER_ADMIN$SANDBOX_SPEC_PRIVATE_HINT": {
+    "en": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "ja": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "zh-CN": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "zh-TW": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "ko-KR": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "no": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "it": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "pt": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "es": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "ar": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "fr": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "tr": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "de": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "uk": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it.",
+    "ca": "A private sandbox spec can only be used by the organizations listed below. Until you add one, nobody can use it."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_COL_ACCESS": {
-    "en": "Access",
-    "ja": "Access",
-    "zh-CN": "Access",
-    "zh-TW": "Access",
-    "ko-KR": "Access",
-    "no": "Access",
-    "it": "Access",
-    "pt": "Access",
-    "es": "Access",
-    "ar": "Access",
-    "fr": "Access",
-    "tr": "Access",
-    "de": "Access",
-    "uk": "Access",
-    "ca": "Access"
+  "SUPER_ADMIN$SANDBOX_SPEC_COL_ACCESS": {
+    "en": "Org Permissions",
+    "ja": "Org Permissions",
+    "zh-CN": "Org Permissions",
+    "zh-TW": "Org Permissions",
+    "ko-KR": "Org Permissions",
+    "no": "Org Permissions",
+    "it": "Org Permissions",
+    "pt": "Org Permissions",
+    "es": "Org Permissions",
+    "ar": "Org Permissions",
+    "fr": "Org Permissions",
+    "tr": "Org Permissions",
+    "de": "Org Permissions",
+    "uk": "Org Permissions",
+    "ca": "Org Permissions"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ACCESS_PUBLIC": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ACCESS_PUBLIC": {
     "en": "Public",
     "ja": "Public",
     "zh-CN": "Public",
@@ -43689,7 +43689,7 @@
     "uk": "Public",
     "ca": "Public"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ALLOWED_ORGS": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ALLOWED_ORGS": {
     "en": "Allowed organizations",
     "ja": "Allowed organizations",
     "zh-CN": "Allowed organizations",
@@ -43706,24 +43706,24 @@
     "uk": "Allowed organizations",
     "ca": "Allowed organizations"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_NO_ALLOWED_ORGS": {
-    "en": "No organizations yet. Nobody can use this warm runtime.",
-    "ja": "No organizations yet. Nobody can use this warm runtime.",
-    "zh-CN": "No organizations yet. Nobody can use this warm runtime.",
-    "zh-TW": "No organizations yet. Nobody can use this warm runtime.",
-    "ko-KR": "No organizations yet. Nobody can use this warm runtime.",
-    "no": "No organizations yet. Nobody can use this warm runtime.",
-    "it": "No organizations yet. Nobody can use this warm runtime.",
-    "pt": "No organizations yet. Nobody can use this warm runtime.",
-    "es": "No organizations yet. Nobody can use this warm runtime.",
-    "ar": "No organizations yet. Nobody can use this warm runtime.",
-    "fr": "No organizations yet. Nobody can use this warm runtime.",
-    "tr": "No organizations yet. Nobody can use this warm runtime.",
-    "de": "No organizations yet. Nobody can use this warm runtime.",
-    "uk": "No organizations yet. Nobody can use this warm runtime.",
-    "ca": "No organizations yet. Nobody can use this warm runtime."
+  "SUPER_ADMIN$SANDBOX_SPEC_NO_ALLOWED_ORGS": {
+    "en": "No organizations yet. Nobody can use this sandbox spec.",
+    "ja": "No organizations yet. Nobody can use this sandbox spec.",
+    "zh-CN": "No organizations yet. Nobody can use this sandbox spec.",
+    "zh-TW": "No organizations yet. Nobody can use this sandbox spec.",
+    "ko-KR": "No organizations yet. Nobody can use this sandbox spec.",
+    "no": "No organizations yet. Nobody can use this sandbox spec.",
+    "it": "No organizations yet. Nobody can use this sandbox spec.",
+    "pt": "No organizations yet. Nobody can use this sandbox spec.",
+    "es": "No organizations yet. Nobody can use this sandbox spec.",
+    "ar": "No organizations yet. Nobody can use this sandbox spec.",
+    "fr": "No organizations yet. Nobody can use this sandbox spec.",
+    "tr": "No organizations yet. Nobody can use this sandbox spec.",
+    "de": "No organizations yet. Nobody can use this sandbox spec.",
+    "uk": "No organizations yet. Nobody can use this sandbox spec.",
+    "ca": "No organizations yet. Nobody can use this sandbox spec."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_ADD_ORG": {
+  "SUPER_ADMIN$SANDBOX_SPEC_ADD_ORG": {
     "en": "Add organization",
     "ja": "Add organization",
     "zh-CN": "Add organization",
@@ -43740,39 +43740,39 @@
     "uk": "Add organization",
     "ca": "Add organization"
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PERMISSIONS_SUCCESS": {
-    "en": "Permissions saved.",
-    "ja": "Permissions saved.",
-    "zh-CN": "Permissions saved.",
-    "zh-TW": "Permissions saved.",
-    "ko-KR": "Permissions saved.",
-    "no": "Permissions saved.",
-    "it": "Permissions saved.",
-    "pt": "Permissions saved.",
-    "es": "Permissions saved.",
-    "ar": "Permissions saved.",
-    "fr": "Permissions saved.",
-    "tr": "Permissions saved.",
-    "de": "Permissions saved.",
-    "uk": "Permissions saved.",
-    "ca": "Permissions saved."
+  "SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS_SUCCESS": {
+    "en": "Org permissions saved.",
+    "ja": "Org permissions saved.",
+    "zh-CN": "Org permissions saved.",
+    "zh-TW": "Org permissions saved.",
+    "ko-KR": "Org permissions saved.",
+    "no": "Org permissions saved.",
+    "it": "Org permissions saved.",
+    "pt": "Org permissions saved.",
+    "es": "Org permissions saved.",
+    "ar": "Org permissions saved.",
+    "fr": "Org permissions saved.",
+    "tr": "Org permissions saved.",
+    "de": "Org permissions saved.",
+    "uk": "Org permissions saved.",
+    "ca": "Org permissions saved."
   },
-  "SUPER_ADMIN$WARM_RUNTIME_PERMISSIONS_ERROR": {
-    "en": "Failed to save permissions.",
-    "ja": "Failed to save permissions.",
-    "zh-CN": "Failed to save permissions.",
-    "zh-TW": "Failed to save permissions.",
-    "ko-KR": "Failed to save permissions.",
-    "no": "Failed to save permissions.",
-    "it": "Failed to save permissions.",
-    "pt": "Failed to save permissions.",
-    "es": "Failed to save permissions.",
-    "ar": "Failed to save permissions.",
-    "fr": "Failed to save permissions.",
-    "tr": "Failed to save permissions.",
-    "de": "Failed to save permissions.",
-    "uk": "Failed to save permissions.",
-    "ca": "Failed to save permissions."
+  "SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS_ERROR": {
+    "en": "Failed to save org permissions.",
+    "ja": "Failed to save org permissions.",
+    "zh-CN": "Failed to save org permissions.",
+    "zh-TW": "Failed to save org permissions.",
+    "ko-KR": "Failed to save org permissions.",
+    "no": "Failed to save org permissions.",
+    "it": "Failed to save org permissions.",
+    "pt": "Failed to save org permissions.",
+    "es": "Failed to save org permissions.",
+    "ar": "Failed to save org permissions.",
+    "fr": "Failed to save org permissions.",
+    "tr": "Failed to save org permissions.",
+    "de": "Failed to save org permissions.",
+    "uk": "Failed to save org permissions.",
+    "ca": "Failed to save org permissions."
   },
   "ORG$DEFAULT_SANDBOX_SPEC": {
     "en": "Default sandbox",
