@@ -268,6 +268,7 @@ function WarmRuntimeForm({ runtime }: { runtime: WarmRuntime | null }) {
           testId="super-admin-warm-runtime-count"
           label={t(I18nKey.SUPER_ADMIN$WARM_RUNTIME_COUNT)}
           type="text"
+          placeholder="0"
           value={form.count}
           description={
             <p className="text-xs text-tertiary-alt">
