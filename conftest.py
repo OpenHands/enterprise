@@ -6,7 +6,8 @@ through ``workerinput``, and removes it when the run ends. Because the
 controller is the process that created it, Ryuk also removes the container if
 the run is killed before these hooks get to run.
 
-It also gives every test process one encryption key (see below).
+It also fills the tree-sitter parser cache once, before workers start, and
+gives every test process one encryption key (see below).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import os
 
 import freezegun
 import pytest
+from tree_sitter_language_pack import get_parser
 
 from tests import postgres_testdb
 
@@ -36,6 +38,11 @@ def pytest_configure(config: pytest.Config) -> None:
     # An xdist worker is handed the address of the controller's container.
     if hasattr(config, 'workerinput') or config.option.collectonly:
         return
+    # tree-sitter-language-pack downloads its manifest and parsers into
+    # ~/.cache on first use, and xdist workers that all do that at once can
+    # read a half-written manifest ("JSON parse error: expected value").
+    # Fetch it once here, before any worker starts.
+    get_parser('python')
     config.stash[postgres_testdb.TEST_SERVER] = postgres_testdb.start_server()
 
 
