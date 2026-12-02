@@ -641,10 +641,8 @@ class RemoteSandboxService(SandboxService):
             await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
 
             # Get sandbox spec
-            user_default_spec_id = await self.user_context.get_default_sandbox_spec_id()
             sandbox_spec = await resolve_sandbox_spec(
                 sandbox_spec_id,
-                user_default_spec_id,
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),

@@ -162,6 +162,20 @@ describe("Content", () => {
       );
     });
   });
+
+  it("should not offer a default sandbox", async () => {
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      default_sandbox_spec_id: "registry.example/agent-server:custom",
+    });
+
+    renderAppSettingsScreen();
+    await screen.findByTestId("enable-sound-notifications-switch");
+
+    expect(
+      screen.queryByTestId("default-sandbox-spec-input"),
+    ).not.toBeInTheDocument();
+  });
 });
 
 describe("Form submission", () => {
@@ -391,6 +405,25 @@ describe("Form submission", () => {
     expect(saveSettingsSpy).toHaveBeenCalled();
 
     await waitFor(() => expect(submit).toBeDisabled());
+  });
+
+  it("should not send a default sandbox", async () => {
+    const saveSettingsSpy = vi.spyOn(SettingsService, "saveSettings");
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      default_sandbox_spec_id: "registry.example/agent-server:custom",
+    });
+    renderAppSettingsScreen();
+
+    await userEvent.click(
+      await screen.findByTestId("enable-sound-notifications-switch"),
+    );
+    await userEvent.click(await screen.findByTestId("submit-button"));
+
+    await waitFor(() => expect(saveSettingsSpy).toHaveBeenCalled());
+    expect(saveSettingsSpy.mock.calls[0][0]).not.toHaveProperty(
+      "default_sandbox_spec_id",
+    );
   });
 });
 
