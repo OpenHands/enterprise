@@ -119,6 +119,14 @@ class SandboxInfo(BaseModel):
             'ImagePullBackOff), surfaced when a sandbox is stuck or errored.'
         ),
     )
+    from_warm_pool: bool | None = Field(
+        default=None,
+        description=(
+            'Whether the sandbox was taken from a warm pool rather than newly '
+            'created. Set only in the response to starting a sandbox, and only '
+            'when the provider reports it.'
+        ),
+    )
 
 
 class AgentProfileSandboxStartRequest(BaseModel):

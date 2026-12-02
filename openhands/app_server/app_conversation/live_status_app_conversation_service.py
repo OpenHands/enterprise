@@ -1916,6 +1916,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     started_by=SandboxStartedBy.APP_CONVERSATION,
                     profile_sandbox=profile_sandbox,
                 )
+                task.sandbox_from_warm_pool = sandbox.from_warm_pool
             task.sandbox_id = sandbox.id
         else:
             sandbox_info = await self.sandbox_service.get_sandbox(
