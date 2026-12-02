@@ -70,6 +70,10 @@ class WarmRuntimeFields(BaseModel):
     run_as_group: int | None = None
     fs_group: int | None = None
     fuse_s3_mount: bool | None = None
+    image_pull_secrets: list[str] | None = Field(
+        default=None,
+        description='Names of image pull secrets in the sandbox namespace.',
+    )
 
 
 class WarmRuntimeResponse(WarmRuntimeFields):

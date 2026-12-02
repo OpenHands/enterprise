@@ -24,6 +24,8 @@ export interface SandboxSpecFields {
   run_as_group: number | null;
   fs_group: number | null;
   fuse_s3_mount: boolean | null;
+  /** Names of image pull secrets in the sandbox namespace. */
+  image_pull_secrets?: string[] | null;
 }
 
 /** `db` was saved through runtime-api's API; `file` comes from its ConfigMap. */

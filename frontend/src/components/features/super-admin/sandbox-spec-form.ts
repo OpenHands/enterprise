@@ -12,6 +12,8 @@ const DEFAULT_WORKING_DIR = "/home/openhands/workspace";
 export interface SandboxSpecFormState {
   name: string;
   image: string;
+  /** One secret name per line. */
+  imagePullSecrets: string;
   workingDir: string;
   /** One entry per line. */
   command: string;
@@ -52,6 +54,7 @@ export type SandboxSpecFormErrors = Partial<
 export const EMPTY_SANDBOX_SPEC_FORM: SandboxSpecFormState = {
   name: "",
   image: "",
+  imagePullSecrets: "",
   workingDir: DEFAULT_WORKING_DIR,
   command: "",
   args: "",
@@ -88,6 +91,7 @@ const toEnvironmentText = (environment: Record<string, string>) =>
 export const toFormState = (runtime: SandboxSpec): SandboxSpecFormState => ({
   name: runtime.name,
   image: runtime.image,
+  imagePullSecrets: (runtime.image_pull_secrets ?? []).join("\n"),
   workingDir: runtime.working_dir,
   command: runtime.command.join("\n"),
   args: runtime.args.join("\n"),
@@ -205,6 +209,11 @@ const buildResources = (
 const toOptionalNumber = (value: string) =>
   value.trim() ? Number(value) : null;
 
+const toOptionalLines = (text: string) => {
+  const lines = fromLines(text);
+  return lines.length > 0 ? lines : undefined;
+};
+
 /** Assumes `validateSandboxSpecForm` returned no errors. */
 export const buildSandboxSpecPayload = (
   form: SandboxSpecFormState,
@@ -222,6 +231,8 @@ export const buildSandboxSpecPayload = (
   run_as_group: toOptionalNumber(form.runAsGroup),
   fs_group: toOptionalNumber(form.fsGroup),
   fuse_s3_mount: form.fuseS3Mount || null,
+  // Left out of the request when empty: a save replaces the whole spec.
+  image_pull_secrets: toOptionalLines(form.imagePullSecrets),
 });
 
 /** "2 · 4Gi" (CPU · memory) from a runtime's limits, falling back to requests. */
