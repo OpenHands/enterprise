@@ -23,6 +23,7 @@ export const LARGE_RUNTIME: SandboxSpec = {
   ...CONFIGMAP_RUNTIME,
   name: "large",
   image: "registry.example/custom:2",
+  image_pull_secrets: ["ecr-pull"],
   command: ["agent-server", "--verbose"],
   environment: { HEADER: "X-Key=${SESSION_API_KEY}" },
   resources: {
