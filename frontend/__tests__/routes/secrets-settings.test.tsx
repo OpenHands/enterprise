@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
+import { http, HttpResponse } from "msw";
 import { createRoutesStub, Outlet } from "react-router";
 import SecretsSettingsScreen, { clientLoader } from "#/routes/secrets-settings";
 import { SecretsService } from "#/api/secrets-service";
@@ -12,6 +13,7 @@ import {
 import SettingsService from "#/api/settings-service/settings-service.api";
 import OptionService from "#/api/option-service/option-service.api";
 import { MOCK_DEFAULT_USER_SETTINGS } from "#/mocks/handlers";
+import { server } from "#/mocks/node";
 import { OrganizationMember } from "#/types/org";
 import * as orgStore from "#/stores/selected-organization-store";
 import { organizationService } from "#/api/organization-service/organization-service.api";
@@ -277,6 +279,7 @@ describe("Secret actions", () => {
   it("should edit a secret", async () => {
     const searchSecretsSpy = vi.spyOn(SecretsService, "searchSecrets");
     const updateSecretSpy = vi.spyOn(SecretsService, "updateSecret");
+    const createSecretSpy = vi.spyOn(SecretsService, "createSecret");
     searchSecretsSpy.mockResolvedValue(createMockSecretsPage(MOCK_SECRETS));
     updateSecretSpy.mockResolvedValue(true);
     renderSecretsSettings();
@@ -300,9 +303,11 @@ describe("Secret actions", () => {
     const descriptionInput = within(editForm).getByTestId("description-input");
     const submitButton = within(editForm).getByTestId("submit-button");
 
-    // should not show value input
-    const valueInput = within(editForm).queryByTestId("value-input");
-    expect(valueInput).not.toBeInTheDocument();
+    // value input starts blank; leaving it blank keeps the existing value
+    const valueInput = within(editForm).getByLabelText(
+      "SECRETS$SECRET_VALUE_LEAVE_BLANK",
+    );
+    expect(valueInput).toHaveValue("");
 
     expect(nameInput).toHaveValue("My_Secret_1");
     expect(descriptionInput).toHaveValue("My first secret");
@@ -334,10 +339,87 @@ describe("Secret actions", () => {
       expect(screen.queryByTestId("edit-secret-form")).not.toBeInTheDocument();
     });
 
+    // the value was left blank, so it is not overwritten
+    expect(createSecretSpy).not.toHaveBeenCalled();
+
     // Wait for updated data after query invalidation
     const secretsAfterEdit = await screen.findAllByTestId("secret-item");
     expect(secretsAfterEdit).toHaveLength(2);
     expect(secretsAfterEdit[0]).toHaveTextContent(/my_edited_secret/i);
+  });
+
+  it("should replace the value of a secret when a new value is entered", async () => {
+    // Arrange
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage(MOCK_SECRETS),
+    );
+    const updateSecretSpy = vi
+      .spyOn(SecretsService, "updateSecret")
+      .mockResolvedValue(true);
+    const createSecretSpy = vi
+      .spyOn(SecretsService, "createSecret")
+      .mockResolvedValue(true);
+    renderSecretsSettings();
+    const secrets = await screen.findAllByTestId("secret-item");
+    await userEvent.click(within(secrets[0]).getByTestId("edit-secret-button"));
+    const editForm = screen.getByTestId("edit-secret-form");
+
+    // Act
+    await userEvent.type(
+      within(editForm).getByTestId("value-input"),
+      "my-rotated-value",
+    );
+    await userEvent.click(within(editForm).getByTestId("submit-button"));
+
+    // Assert - the value is written after the name/description update
+    await waitFor(() => {
+      expect(createSecretSpy).toHaveBeenCalledWith(
+        "My_Secret_1",
+        "my-rotated-value",
+        "My first secret",
+      );
+    });
+    expect(updateSecretSpy.mock.invocationCallOrder[0]).toBeLessThan(
+      createSecretSpy.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("should reload the list when the value cannot be saved after a rename", async () => {
+    // Arrange
+    const searchSecretsSpy = vi
+      .spyOn(SecretsService, "searchSecrets")
+      .mockResolvedValue(createMockSecretsPage(MOCK_SECRETS));
+    vi.spyOn(SecretsService, "updateSecret").mockResolvedValue(true);
+    vi.spyOn(SecretsService, "createSecret").mockRejectedValue(
+      new Error("Failed to save the value"),
+    );
+    renderSecretsSettings();
+    const secrets = await screen.findAllByTestId("secret-item");
+    await userEvent.click(within(secrets[0]).getByTestId("edit-secret-button"));
+    const editForm = screen.getByTestId("edit-secret-form");
+    const nameInput = within(editForm).getByTestId("name-input");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "My_Renamed_Secret");
+    await userEvent.type(
+      within(editForm).getByTestId("value-input"),
+      "my-rotated-value",
+    );
+    searchSecretsSpy.mockResolvedValue(
+      createMockSecretsPage([
+        { name: "My_Renamed_Secret", description: "My first secret" },
+        MOCK_SECRETS[1],
+      ]),
+    );
+
+    // Act
+    await userEvent.click(within(editForm).getByTestId("submit-button"));
+
+    // Assert - the rename already went through, so the list shows it
+    await waitFor(() => {
+      expect(screen.getAllByTestId("secret-item")[0]).toHaveTextContent(
+        "My_Renamed_Secret",
+      );
+    });
   });
 
   it("should be able to cancel the create or edit form", async () => {
@@ -399,10 +481,6 @@ describe("Secret actions", () => {
     // enter details
     const nameInput = within(editForm).getByTestId("name-input");
     const submitButton = within(editForm).getByTestId("submit-button");
-
-    // should not show value input
-    const valueInput = within(editForm).queryByTestId("value-input");
-    expect(valueInput).not.toBeInTheDocument();
 
     await userEvent.clear(nameInput);
     await userEvent.type(nameInput, "My_Edited_Secret");
@@ -978,6 +1056,10 @@ describe("Organization-scoped secrets", () => {
     const updateOrgSecretSpy = vi
       .spyOn(organizationService, "updateOrgSecret")
       .mockResolvedValue(true);
+    const replaceOrgSecretValueSpy = vi.spyOn(
+      organizationService,
+      "replaceOrgSecretValue",
+    );
     renderSaasSecretsSettings("admin");
 
     const [orgItem] = await getOrgSecretItems();
@@ -1004,6 +1086,55 @@ describe("Organization-scoped secrets", () => {
       "Org_Shared_Secret",
       { name: "Org_Shared_Secret", description: "rotated last week" },
     );
+
+    // the value was left blank, so it is not replaced
+    await waitFor(() => {
+      expect(screen.queryByTestId("edit-secret-form")).not.toBeInTheDocument();
+    });
+    expect(replaceOrgSecretValueSpy).not.toHaveBeenCalled();
+  });
+
+  it("should replace the value of an org-scoped secret when a new value is entered", async () => {
+    // Arrange
+    mockPersonalAndOrgSecrets();
+    vi.spyOn(organizationService, "updateOrgSecret").mockResolvedValue(true);
+    const currentVersion = "11111111-1111-4111-8111-111111111111";
+    let replacement: Record<string, unknown> | undefined;
+    server.use(
+      http.get(
+        "/api/organizations/org-1/secrets/Org_Shared_Secret/version",
+        () => HttpResponse.json({ version: currentVersion }),
+      ),
+      http.put(
+        "/api/organizations/org-1/secrets/Org_Shared_Secret/value",
+        async ({ request }) => {
+          replacement = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json({ version: currentVersion });
+        },
+      ),
+    );
+    renderSaasSecretsSettings("admin");
+    const [orgItem] = await getOrgSecretItems();
+    await userEvent.click(
+      await within(orgItem).findByTestId("edit-secret-button"),
+    );
+    const editForm = await screen.findByTestId("edit-secret-form");
+
+    // Act
+    await userEvent.type(
+      within(editForm).getByTestId("value-input"),
+      "rotated-org-value",
+    );
+    await userEvent.click(within(editForm).getByTestId("submit-button"));
+
+    // Assert - replaces the value against the version it just read
+    await waitFor(() => {
+      expect(replacement).toEqual({
+        value: "rotated-org-value",
+        expected_version: currentVersion,
+        request_id: expect.any(String),
+      });
+    });
   });
 
   it("should not request org secrets in OSS mode", async () => {

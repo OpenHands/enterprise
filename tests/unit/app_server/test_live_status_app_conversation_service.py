@@ -4505,6 +4505,62 @@ class TestLiveStatusAppConversationService:
         self.mock_sandbox_service.start_sandbox.assert_not_called()
         assert task.sandbox_id == running.id
 
+    @pytest.mark.parametrize('from_warm_pool', [True, False])
+    async def test_wait_for_sandbox_start_reports_whether_a_new_sandbox_was_warm(
+        self, from_warm_pool
+    ):
+        """The task says whether its new sandbox came from the warm pool as soon
+        as it starts waiting for the sandbox."""
+        # Arrange
+        started = self._sandbox(SandboxStatus.STARTING, None).model_copy(
+            update={'from_warm_pool': from_warm_pool}
+        )
+        self.service._find_running_sandbox_for_user = AsyncMock(return_value=None)
+        self.mock_sandbox_service.start_sandbox = AsyncMock(return_value=started)
+        self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(
+            return_value=self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        )
+        task = AppConversationStartTask(
+            created_by_user_id='test_user_123',
+            request=AppConversationStartRequest(),
+        )
+
+        # Act
+        reported = [
+            (update.status, update.sandbox_from_warm_pool)
+            async for update in self.service._wait_for_sandbox_start(task)
+        ]
+
+        # Assert
+        assert reported == [
+            (AppConversationStartTaskStatus.WAITING_FOR_SANDBOX, from_warm_pool)
+        ]
+
+    async def test_wait_for_sandbox_start_does_not_report_a_reused_sandbox_as_warm(
+        self,
+    ):
+        """Only a sandbox the task started is reported: a reused one was not
+        taken from the warm pool for this conversation."""
+        # Arrange
+        running = self._sandbox(SandboxStatus.RUNNING, 'session-key').model_copy(
+            update={'from_warm_pool': True}
+        )
+        self.service._find_running_sandbox_for_user = AsyncMock(return_value=running)
+        self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(
+            return_value=running
+        )
+        task = AppConversationStartTask(
+            created_by_user_id='test_user_123',
+            request=AppConversationStartRequest(),
+        )
+
+        # Act
+        async for _ in self.service._wait_for_sandbox_start(task):
+            pass
+
+        # Assert
+        assert task.sandbox_from_warm_pool is None
+
     @pytest.mark.asyncio
     async def test_wait_for_sandbox_start_starts_a_new_sandbox_on_the_requested_spec(
         self, monkeypatch
@@ -6417,6 +6473,48 @@ class TestLiveStatusAppConversationService:
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail == detail
         self.service._wait_for_sandbox_start.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('llm', 'llm_model', 'refused'),
+        [
+            ({}, None, True),
+            ({}, 'openhands/team-route', False),
+            ({'model': 'openhands/team-route', 'api_key': 'sk-gateway'}, None, False),
+        ],
+        ids=['no-default', 'selected-model', 'saved-member-model'],
+    )
+    @pytest.mark.asyncio
+    async def test_start_without_any_model_fails_before_sandbox(
+        self, monkeypatch, llm, llm_model, refused
+    ):
+        """A self-hosted install with no default model refuses an unselected launch."""
+        from openhands.sdk.settings import default_agent_settings
+        from server import constants
+
+        llm = {'model': default_agent_settings().llm.model, **llm}
+        monkeypatch.setattr(constants, 'DEPLOYMENT_MODE', 'self_hosted')
+        monkeypatch.setattr(constants, 'ENABLE_LEGACY_LITELLM', True)
+        monkeypatch.setattr(constants, 'LITELLM_DEFAULT_MODEL', None)
+        monkeypatch.setattr(constants, 'OPENHANDS_LLM_PROVIDER_ROUTE', None)
+        self.mock_user = UserInfo(id='member-1', agent_settings={'llm': llm})
+        self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
+        self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
+        self.service._wait_for_sandbox_start = Mock(
+            side_effect=RuntimeError('stop at sandbox start')
+        )
+        request = AppConversationStartRequest(llm_model=llm_model)
+
+        if refused:
+            with pytest.raises(HTTPException) as exc_info:
+                async for _ in self.service._start_app_conversation(request):
+                    pass
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.detail == constants.NO_DEFAULT_MODEL_DETAIL
+            self.service._wait_for_sandbox_start.assert_not_called()
+        else:
+            async for _ in self.service._start_app_conversation(request):
+                pass
+            self.service._wait_for_sandbox_start.assert_called_once()
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'

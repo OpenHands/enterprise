@@ -235,29 +235,25 @@ async def test_resolve_existing_sandbox_spec_falls_back_to_the_default():
 
 
 _DEFAULT = SandboxSpecInfo(id='image:default', command=None)
-_PERSONAL = SandboxSpecInfo(id='image:personal', command=None)
 _PROFILE = SandboxSpecInfo(id='image:profile', command=None)
 _EXPLICIT = SandboxSpecInfo(id='image:explicit', command=None)
-_SPECS = PresetSandboxSpecService(specs=[_DEFAULT, _PERSONAL, _PROFILE, _EXPLICIT])
+_SPECS = PresetSandboxSpecService(specs=[_DEFAULT, _PROFILE, _EXPLICIT])
 _LOG = logging.getLogger(__name__)
 
 
 @pytest.mark.parametrize(
-    ('explicit', 'personal', 'profile', 'expected'),
+    ('explicit', 'profile', 'expected'),
     [
-        ('image:explicit', 'image:personal', 'image:profile', _EXPLICIT),
-        (None, 'image:personal', 'image:profile', _PERSONAL),
-        (None, None, 'image:profile', _PROFILE),
-        (None, None, None, _DEFAULT),
-        # Unadvertised saved images fall through, one tier at a time.
-        (None, 'image:retired', 'image:profile', _PROFILE),
-        (None, None, 'image:retired', _DEFAULT),
-        (None, 'image:retired', 'image:retired', _DEFAULT),
+        ('image:explicit', 'image:profile', _EXPLICIT),
+        (None, 'image:profile', _PROFILE),
+        (None, None, _DEFAULT),
+        # An unadvertised saved image falls through.
+        (None, 'image:retired', _DEFAULT),
     ],
 )
-async def test_resolve_sandbox_spec_precedence(explicit, personal, profile, expected):
+async def test_resolve_sandbox_spec_precedence(explicit, profile, expected):
     resolved = await resolve_sandbox_spec(
-        explicit, personal, _SPECS, _LOG, AsyncMock(return_value=profile)
+        explicit, _SPECS, _LOG, AsyncMock(return_value=profile)
     )
 
     assert resolved is expected
@@ -268,7 +264,6 @@ async def test_resolve_sandbox_spec_rejects_an_unknown_explicit_spec():
     with pytest.raises(ValueError, match='image:retired'):
         await resolve_sandbox_spec(
             'image:retired',
-            'image:personal',
             _SPECS,
             _LOG,
             AsyncMock(return_value='image:profile'),
@@ -276,12 +271,11 @@ async def test_resolve_sandbox_spec_rejects_an_unknown_explicit_spec():
 
 
 async def test_resolve_sandbox_spec_skips_the_profile_lookup_when_not_needed():
-    """The effective profile is resolved only when no explicit or valid
-    personal image already chose the spec."""
+    """The effective profile is resolved only when no explicit image already
+    chose the spec."""
     lookup = AsyncMock(return_value='image:profile')
 
-    await resolve_sandbox_spec('image:explicit', None, _SPECS, _LOG, lookup)
-    await resolve_sandbox_spec(None, 'image:personal', _SPECS, _LOG, lookup)
+    await resolve_sandbox_spec('image:explicit', _SPECS, _LOG, lookup)
 
     lookup.assert_not_awaited()
 

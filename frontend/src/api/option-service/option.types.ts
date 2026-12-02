@@ -127,6 +127,11 @@ export interface WebClientFeatureFlags {
    *  is installed on. Resolved from the GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS database
    *  flag, then the env var; off by default. */
   github_scope_repo_search_to_installations?: boolean;
+  /** When true, Org Admins get the "Sandbox Specs" settings page and the
+   *  server serves their organization's sandbox specs. Resolved from the
+   *  ENABLE_ORG_SANDBOX_SPECS database flag only (no env var); off by
+   *  default (OHE-4265). */
+  enable_org_sandbox_specs?: boolean;
 }
 
 /** One entry of a model picker; built from what an ACP session reported. */

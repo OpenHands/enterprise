@@ -68,3 +68,24 @@ describe("isSettingsPageHidden - service accounts", () => {
     ).toBe(false);
   });
 });
+
+describe("isSettingsPageHidden - org sandbox specs", () => {
+  const path = "/settings/sandbox-specs";
+
+  it("hides the page until enable_org_sandbox_specs is on", () => {
+    expect(isSettingsPageHidden(path, undefined)).toBe(true);
+    expect(
+      isSettingsPageHidden(path, {
+        enable_org_sandbox_specs: false,
+      } as WebClientFeatureFlags),
+    ).toBe(true);
+  });
+
+  it("shows the page when enable_org_sandbox_specs is true", () => {
+    expect(
+      isSettingsPageHidden(path, {
+        enable_org_sandbox_specs: true,
+      } as WebClientFeatureFlags),
+    ).toBe(false);
+  });
+});

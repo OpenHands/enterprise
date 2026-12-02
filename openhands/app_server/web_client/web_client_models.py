@@ -135,6 +135,13 @@ class WebClientFeatureFlags(BaseModel):
     # to the env var of the same name, so a Super Admin can toggle it without
     # a redeploy. Default False keeps searching personal repos.
     github_scope_repo_search_to_installations: bool = False
+    # Org-managed sandbox specs (OHE-4265): when true, the settings shell shows
+    # Org Admins the "Sandbox Specs" page and the server serves
+    # /api/organizations/{org_id}/sandbox-specs (403 otherwise).
+    # Database-only: resolved per request from the ENABLE_ORG_SANDBOX_SPECS
+    # flag a Super Admin sets, never from the environment. Default False, so
+    # only Super Admins manage sandbox specs until one turns it on.
+    enable_org_sandbox_specs: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

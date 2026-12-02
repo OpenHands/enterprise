@@ -699,6 +699,40 @@ class TestSandboxLifecycle:
         remote_sandbox_service.db_session.commit.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'runtime_fields,expected',
+        [
+            ({'from_warm_pool': True}, True),
+            ({'from_warm_pool': False}, False),
+            ({}, None),
+        ],
+    )
+    async def test_start_sandbox_reports_whether_the_runtime_came_from_the_warm_pool(
+        self,
+        remote_sandbox_service,
+        mock_sandbox_spec_service,
+        runtime_fields,
+        expected,
+    ):
+        """The runtime API's answer is passed on, and stays unknown when an
+        older runtime API does not give one."""
+        # Arrange
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            **create_runtime_data(status='starting'),
+            **runtime_fields,
+        }
+        remote_sandbox_service.httpx_client.request.return_value = mock_response
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        remote_sandbox_service.db_session.add = MagicMock()
+
+        # Act
+        sandbox_info = await remote_sandbox_service.start_sandbox()
+
+        # Assert
+        assert sandbox_info.from_warm_pool is expected
+
+    @pytest.mark.asyncio
     async def test_start_sandbox_with_specific_spec(
         self, remote_sandbox_service, mock_sandbox_spec_service
     ):

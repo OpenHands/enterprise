@@ -135,3 +135,19 @@ async def test_deleting_an_org_removes_its_grants(
     rule = await _rule(async_session_maker, 'private')
     assert rule is not None
     assert rule.org_ids == ()
+
+
+async def test_deleting_an_org_keeps_the_spec_it_owned_private(
+    async_session_maker, session_maker, orgs
+):
+    owner, other, _ = orgs
+    async with async_session_maker() as session:
+        await store.add_owned_rule(session, 'owned', owner.id)
+        await session.commit()
+
+    with session_maker() as session:
+        session.delete(session.get(Org, owner.id))
+        session.commit()
+
+    async with async_session_maker() as session:
+        assert await store.filter_accessible(session, ['owned'], other.id) == set()
