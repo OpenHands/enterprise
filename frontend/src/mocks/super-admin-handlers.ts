@@ -65,6 +65,8 @@ type MockAdminUser = {
     role: string;
     status: string;
   }[];
+  credit_bump_count: number;
+  last_credit_bump_at: string | null;
 };
 
 const MOCK_ADMIN_USERS: MockAdminUser[] = [
@@ -73,6 +75,8 @@ const MOCK_ADMIN_USERS: MockAdminUser[] = [
     email: "me@acme.org",
     name: "openhands",
     status: "active" as const,
+    credit_bump_count: 2,
+    last_credit_bump_at: "2026-11-28T12:00:00Z",
     memberships: [
       {
         org_id: "2",
@@ -93,6 +97,8 @@ const MOCK_ADMIN_USERS: MockAdminUser[] = [
     email: "alex@acme.org",
     name: "Alex Rivera",
     status: "active" as const,
+    credit_bump_count: 0,
+    last_credit_bump_at: null,
     memberships: [
       {
         org_id: "2",
@@ -187,6 +193,8 @@ const FRESH_SA_ADMIN_USER: MockAdminUser = {
   email: "me@acme.org",
   name: "openhands",
   status: "active",
+  credit_bump_count: 0,
+  last_credit_bump_at: null,
   memberships: [
     {
       org_id: "2",
@@ -316,6 +324,8 @@ function matchesSearch(request: Request, ...fields: (string | null)[]) {
 function withSuperAdminFlag(user: MockAdminUser) {
   return {
     ...user,
+    credit_bump_count: user.credit_bump_count ?? 0,
+    last_credit_bump_at: user.last_credit_bump_at ?? null,
     is_super_admin: superAdmins.some((admin) => admin.user_id === user.user_id),
   };
 }
@@ -464,6 +474,52 @@ export const SUPER_ADMIN_HANDLERS = [
     );
   }),
 
+  http.get("/api/admin/directory/users/:userId/credits", ({ params }) => {
+    const target = adminUsers.find((user) => user.user_id === params.userId);
+    if (!target) {
+      return HttpResponse.json({ detail: "User not found" }, { status: 404 });
+    }
+    return HttpResponse.json({
+      user_id: target.user_id,
+      email: target.email,
+      team_id: target.user_id,
+      current_budget: 100,
+      current_spend: 24.5,
+      successful_bump_count: target.credit_bump_count,
+      last_bumped_at: target.last_credit_bump_at,
+    });
+  }),
+
+  http.post(
+    "/api/admin/directory/users/:userId/credits/bump",
+    async ({ params, request }) => {
+      const target = adminUsers.find((user) => user.user_id === params.userId);
+      if (!target) {
+        return HttpResponse.json({ detail: "User not found" }, { status: 404 });
+      }
+      const body = (await request.json()) as { budget_increment?: number };
+      if (!body.budget_increment || body.budget_increment <= 0) {
+        return HttpResponse.json(
+          { detail: "budget_increment must be a positive number" },
+          { status: 422 },
+        );
+      }
+      target.credit_bump_count += 1;
+      target.last_credit_bump_at = new Date().toISOString();
+      return HttpResponse.json({
+        user_id: target.user_id,
+        email: target.email,
+        team_id: target.user_id,
+        budget_increment: body.budget_increment,
+        previous_budget: 100,
+        new_budget: 100 + body.budget_increment,
+        member_count: 1,
+        successful_bump_count: target.credit_bump_count,
+        created_at: target.last_credit_bump_at,
+      });
+    },
+  ),
+
   http.get("/api/admin/directory/users/:userId", ({ params }) => {
     const target = adminUsers.find((user) => user.user_id === params.userId);
     if (!target) {
@@ -583,6 +639,8 @@ export const SUPER_ADMIN_HANDLERS = [
         email,
         name: email.split("@")[0],
         status: "active",
+        credit_bump_count: 0,
+        last_credit_bump_at: null,
         memberships: [
           {
             org_id: orgId,

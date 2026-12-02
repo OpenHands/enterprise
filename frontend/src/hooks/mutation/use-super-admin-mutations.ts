@@ -92,6 +92,41 @@ export const useDeleteSuperAdminOrganization = () => {
   });
 };
 
+export const useBumpSuperAdminUserCredits = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: ({
+      userId,
+      budgetIncrement,
+      reason,
+    }: {
+      userId: string;
+      budgetIncrement: number;
+      reason?: string;
+    }) =>
+      superAdminService.bumpUserCredits({ userId, budgetIncrement, reason }),
+    onSuccess: (data) => {
+      displaySuccessToast(
+        t(I18nKey.SUPER_ADMIN$USER_CREDITS_BUMP_SUCCESS, {
+          amount: data.budget_increment,
+        }),
+      );
+      queryClient.invalidateQueries({ queryKey: SUPER_ADMIN_QUERY_KEYS.users });
+      queryClient.invalidateQueries({
+        queryKey: SUPER_ADMIN_QUERY_KEYS.userCredits,
+      });
+    },
+    onError: (error) => {
+      displayErrorToast(
+        retrieveAxiosErrorMessage(error) ||
+          t(I18nKey.SUPER_ADMIN$USER_CREDITS_BUMP_ERROR),
+      );
+    },
+  });
+};
+
 export const useUpdateSuperAdminUserStatus = () => {
   const queryClient = useQueryClient();
   const { t } = useTranslation();

@@ -51,6 +51,11 @@ from server.routes.org_models import (
 )
 from server.services.email_service import EmailService
 from server.services.org_member_service import OrgMemberService
+from server.services.user_credit_bump_service import (
+    UserCreditBumpResult,
+    UserCreditBumpService,
+    UserCreditSummary,
+)
 from server.verified_models.default_profile import DEFAULT_LLM_PROFILE_NAME
 from storage.agent_profile_resolution import load_llm_profiles, member_mcp_config
 from storage.auth_provider import AuthProvider
@@ -69,6 +74,7 @@ from storage.org_store import OrgStore
 from storage.role import Role
 from storage.role_store import RoleStore
 from storage.user import ACCOUNT_TYPE_SERVICE, User
+from storage.user_credit_bump_store import UserCreditBumpStore
 from storage.user_store import SuperAdminRevokeResult, UserStore
 from utils.identity import display_name_for_user
 from utils.sql import escape_ilike
@@ -146,6 +152,8 @@ class AdminUserResponse(BaseModel):
     memberships: list[AdminMembershipResponse] = Field(default_factory=list)
     status: UserAccountStatus = 'active'
     is_super_admin: bool = False
+    credit_bump_count: int = 0
+    last_credit_bump_at: str | None = None
 
 
 class AdminUserListResponse(PageMeta):
@@ -158,6 +166,13 @@ class AdminUserStatusUpdate(BaseModel):
     """Disable (``inactive``) or re-enable (``active``) a user's sign-in."""
 
     status: UserAccountStatus
+
+
+class AdminUserCreditBumpRequest(BaseModel):
+    """Increase a user's LiteLLM personal workspace budget."""
+
+    budget_increment: float = Field(gt=0)
+    reason: str | None = Field(default=None, max_length=1024)
 
 
 class AdminUserGroupsUpdate(BaseModel):
@@ -263,6 +278,10 @@ async def _admin_user_response(user: User) -> AdminUserResponse:
         )
     memberships.sort(key=lambda membership: membership.org_name.lower())
     super_role = await RoleStore.get_role_by_id(user.role_id) if user.role_id else None
+    async with a_session_maker() as session:
+        bump_store = UserCreditBumpStore(session)
+        credit_bump_count = await bump_store.count_successful_for_user(user.id)
+        latest_bump = await bump_store.latest_successful_for_user(user.id)
     return AdminUserResponse(
         user_id=str(user.id),
         email=user.email,
@@ -271,6 +290,10 @@ async def _admin_user_response(user: User) -> AdminUserResponse:
         status='inactive' if user.is_disabled else 'active',
         is_super_admin=super_role is not None
         and super_role.name == RoleName.ADMIN.value,
+        credit_bump_count=credit_bump_count,
+        last_credit_bump_at=latest_bump.completed_at.isoformat()
+        if latest_bump and latest_bump.completed_at
+        else None,
     )
 
 
@@ -516,6 +539,12 @@ async def list_admin_users(
                     .where(OrgMember.user_id.in_([user.id for user in users]))
                 )
             ).all()
+        credit_bump_counts = {}
+        if users:
+            credit_bump_counts = await UserCreditBumpStore(
+                session
+            ).successful_counts_for_users([user.id for user in users])
+
         invitation_rows = []
         if invitee_emails:
             invitation_rows = (
@@ -554,6 +583,7 @@ async def list_admin_users(
             status='inactive' if user.is_disabled else 'active',
             is_super_admin=user.role is not None
             and user.role.name == RoleName.ADMIN.value,
+            credit_bump_count=credit_bump_counts.get(user.id, 0),
         )
         for user in users
     ]
@@ -604,6 +634,36 @@ async def get_admin_user(
             status_code=status.HTTP_404_NOT_FOUND, detail='User not found'
         )
     return await _admin_user_response(user)
+
+
+@instance_admin_router.get(
+    '/directory/users/{user_id}/credits',
+    response_model=UserCreditSummary,
+)
+async def get_admin_user_credits(
+    user_id: UUID,
+    _: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> UserCreditSummary:
+    async with a_session_maker() as session:
+        return await UserCreditBumpService(session).get_summary(user_id)
+
+
+@instance_admin_router.post(
+    '/directory/users/{user_id}/credits/bump',
+    response_model=UserCreditBumpResult,
+)
+async def bump_admin_user_credits(
+    user_id: UUID,
+    body: AdminUserCreditBumpRequest,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> UserCreditBumpResult:
+    async with a_session_maker() as session:
+        return await UserCreditBumpService(session).bump_user_credits(
+            user_id=user_id,
+            requested_by_user_id=caller_user_id,
+            budget_increment=body.budget_increment,
+            reason=body.reason,
+        )
 
 
 @instance_admin_router.patch(

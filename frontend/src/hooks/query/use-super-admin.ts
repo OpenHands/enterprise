@@ -13,6 +13,7 @@ export const SUPER_ADMIN_QUERY_KEYS = {
   users: ["super-admin", "users"] as const,
   instanceSettings: ["super-admin", "instance-settings"] as const,
   setupState: ["super-admin", "setup-state"] as const,
+  userCredits: ["super-admin", "user-credits"] as const,
 };
 
 export const useSuperAdmins = (
@@ -80,6 +81,17 @@ export const useSuperAdminUser = (userId: string | null | undefined) =>
     queryKey: [...SUPER_ADMIN_QUERY_KEYS.users, "detail", userId] as const,
     queryFn: () => superAdminService.getUser({ userId: userId as string }),
     enabled: !!userId,
+  });
+
+export const useSuperAdminUserCredits = (
+  userId: string | null | undefined,
+  enabled = true,
+) =>
+  useQuery({
+    queryKey: [...SUPER_ADMIN_QUERY_KEYS.userCredits, userId] as const,
+    queryFn: () =>
+      superAdminService.getUserCredits({ userId: userId as string }),
+    enabled: enabled && !!userId,
   });
 
 /** Company name and logo for the instance. Readable by any signed-in user. */

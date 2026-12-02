@@ -2234,3 +2234,70 @@ async def test_other_accounts_leave_the_automation_step_to_the_automation_servic
     # Assert
     assert resp.json()['guide_steps']['automation'] is False
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_bump_user_credits_records_success(
+    mock_app, grant_manage_super_admins, async_session_maker, create_user
+):
+    user = create_user(email='credit-user@example.com')
+    team = {
+        'team_info': {'max_budget': 100.0, 'spend': 12.5},
+        'team_memberships': [{'user_id': str(user.id)}],
+    }
+    get_team = AsyncMock(return_value=team)
+    update_team = AsyncMock()
+    update_user_in_team = AsyncMock()
+
+    with (
+        patch('server.routes.instance_admin.a_session_maker', async_session_maker),
+        patch(
+            'server.services.user_credit_bump_service.is_litellm_enabled',
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            'server.services.user_credit_bump_service.LiteLlmManager.get_team',
+            get_team,
+        ),
+        patch(
+            'server.services.user_credit_bump_service.LiteLlmManager.update_team',
+            update_team,
+        ),
+        patch(
+            'server.services.user_credit_bump_service.LiteLlmManager.update_user_in_team',
+            update_user_in_team,
+        ),
+    ):
+        async with _client(mock_app) as client:
+            resp = await client.post(
+                f'/api/admin/directory/users/{user.id}/credits/bump',
+                json={'budget_increment': 25, 'reason': 'support request'},
+            )
+            list_resp = await client.get('/api/admin/directory/users')
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body['previous_budget'] == 100.0
+    assert body['new_budget'] == 125.0
+    assert body['successful_bump_count'] == 1
+    update_team.assert_awaited_once_with(str(user.id), None, 125.0)
+    update_user_in_team.assert_awaited_once_with(str(user.id), str(user.id), 125.0)
+    listed_user = next(
+        item for item in list_resp.json()['items'] if item['user_id'] == str(user.id)
+    )
+    assert listed_user['credit_bump_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_bump_user_credits_rejects_non_positive_amount(
+    mock_app, grant_manage_super_admins, create_user
+):
+    user = create_user(email='credit-user@example.com')
+
+    async with _client(mock_app) as client:
+        resp = await client.post(
+            f'/api/admin/directory/users/{user.id}/credits/bump',
+            json={'budget_increment': 0},
+        )
+
+    assert resp.status_code == 422

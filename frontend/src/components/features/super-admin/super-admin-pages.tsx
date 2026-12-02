@@ -55,6 +55,7 @@ import { InstanceOfflineLicense } from "./instance-offline-license";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
 import { CreatePasswordUserModal } from "./create-password-user-modal";
+import { SuperAdminUserCreditsModal } from "./super-admin-user-credits-modal";
 import type {
   SuperAdminAdminRow,
   SuperAdminMembership,
@@ -388,6 +389,8 @@ export function SuperAdminUsers() {
   const [userToGrant, setUserToGrant] = useState<SuperAdminUserRow | null>(
     null,
   );
+  const [userForCreditBump, setUserForCreditBump] =
+    useState<SuperAdminUserRow | null>(null);
   const { data, isLoading, isError } = useSuperAdminUsers({
     page,
     limit: PAGE_SIZE,
@@ -427,6 +430,8 @@ export function SuperAdminUsers() {
               : deriveUserStatus(user.memberships),
           isPendingInvite: user.user_id === null,
           isSuperAdmin: user.is_super_admin,
+          creditBumpCount: user.credit_bump_count ?? 0,
+          lastCreditBumpAt: user.last_credit_bump_at,
         };
       }),
     [data, t],
@@ -501,13 +506,13 @@ export function SuperAdminUsers() {
           {
             key: "name",
             header: t(I18nKey.SUPER_ADMIN$COL_NAME),
-            className: cn("w-[20%]", USER_TABLE_CELL_CLASS_NAME),
+            className: cn("w-[17%]", USER_TABLE_CELL_CLASS_NAME),
             render: (row) => <span className="block truncate">{row.name}</span>,
           },
           {
             key: "email",
             header: t(I18nKey.ORG$CONTACT_EMAIL),
-            className: cn("w-[28%]", USER_TABLE_CELL_CLASS_NAME),
+            className: cn("w-[22%]", USER_TABLE_CELL_CLASS_NAME),
             render: (row) => (
               <span className="block truncate text-[var(--oh-muted)]">
                 {row.email}
@@ -517,7 +522,7 @@ export function SuperAdminUsers() {
           {
             key: "org",
             header: t(I18nKey.SUPER_ADMIN$COL_ORG),
-            className: cn("w-[24%]", USER_TABLE_CELL_CLASS_NAME),
+            className: cn("w-[22%]", USER_TABLE_CELL_CLASS_NAME),
             render: (row) => (
               <SuperAdminUserMemberships
                 memberships={row.memberships}
@@ -530,7 +535,7 @@ export function SuperAdminUsers() {
           {
             key: "role",
             header: t(I18nKey.SUPER_ADMIN$COL_ROLE),
-            className: cn("w-[14%]", USER_TABLE_CELL_CLASS_NAME),
+            className: cn("w-[12%]", USER_TABLE_CELL_CLASS_NAME),
             render: (row) => (
               <SuperAdminUserMemberships
                 memberships={row.memberships}
@@ -539,9 +544,15 @@ export function SuperAdminUsers() {
             ),
           },
           {
+            key: "credits",
+            header: t(I18nKey.SUPER_ADMIN$COL_CREDIT_BUMPS),
+            className: cn("w-[11%]", USER_TABLE_CELL_CLASS_NAME),
+            render: (row) => row.creditBumpCount ?? 0,
+          },
+          {
             key: "status",
             header: t(I18nKey.SUPER_ADMIN$COL_STATUS),
-            className: cn("w-[12%]", USER_TABLE_CELL_CLASS_NAME),
+            className: cn("w-[10%]", USER_TABLE_CELL_CLASS_NAME),
             render: (row) => <SuperAdminStatusLabel status={row.status} />,
           },
           {
@@ -562,6 +573,11 @@ export function SuperAdminUsers() {
                       label: t(I18nKey.SUPER_ADMIN$MANAGE_USER),
                       testId: `super-admin-manage-user-${row.id}`,
                       onSelect: () => setManagedUserId(row.id),
+                    },
+                    {
+                      label: t(I18nKey.SUPER_ADMIN$USER_CREDITS_BUMP_ACTION),
+                      testId: `super-admin-bump-credits-${row.id}`,
+                      onSelect: () => setUserForCreditBump(row),
                     },
                     {
                       label: t(I18nKey.SUPER_ADMIN$GRANT_ADMIN),
@@ -613,6 +629,12 @@ export function SuperAdminUsers() {
           organizations={teamOrgOptions}
           isSelf={managedUser.id === userId}
           onClose={() => setManagedUserId(null)}
+        />
+      ) : null}
+      {userForCreditBump ? (
+        <SuperAdminUserCreditsModal
+          user={userForCreditBump}
+          onClose={() => setUserForCreditBump(null)}
         />
       ) : null}
       {userToGrant ? (

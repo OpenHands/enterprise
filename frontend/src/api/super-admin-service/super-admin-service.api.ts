@@ -67,6 +67,30 @@ export interface SuperAdminApiUser {
   memberships: SuperAdminApiMembership[];
   status: "active" | "inactive";
   is_super_admin: boolean;
+  credit_bump_count?: number;
+  last_credit_bump_at?: string | null;
+}
+
+export interface SuperAdminUserCredits {
+  user_id: string;
+  email: string | null;
+  team_id: string;
+  current_budget: number | null;
+  current_spend: number;
+  successful_bump_count: number;
+  last_bumped_at: string | null;
+}
+
+export interface SuperAdminUserCreditBumpResult {
+  user_id: string;
+  email: string | null;
+  team_id: string;
+  budget_increment: number;
+  previous_budget: number | null;
+  new_budget: number;
+  member_count: number;
+  successful_bump_count: number;
+  created_at: string;
 }
 
 export type SuperAdminGroupAction =
@@ -151,6 +175,29 @@ export const superAdminService = {
   getUser: async ({ userId }: { userId: string }) => {
     const { data } = await openHands.get<SuperAdminApiUser>(
       `/api/admin/directory/users/${userId}`,
+    );
+    return data;
+  },
+
+  getUserCredits: async ({ userId }: { userId: string }) => {
+    const { data } = await openHands.get<SuperAdminUserCredits>(
+      `/api/admin/directory/users/${userId}/credits`,
+    );
+    return data;
+  },
+
+  bumpUserCredits: async ({
+    userId,
+    budgetIncrement,
+    reason,
+  }: {
+    userId: string;
+    budgetIncrement: number;
+    reason?: string;
+  }) => {
+    const { data } = await openHands.post<SuperAdminUserCreditBumpResult>(
+      `/api/admin/directory/users/${userId}/credits/bump`,
+      { budget_increment: budgetIncrement, reason: reason || null },
     );
     return data;
   },

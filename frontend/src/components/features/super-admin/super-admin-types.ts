@@ -29,6 +29,8 @@ export interface SuperAdminUserRow {
   /** A pending invitation whose address has no account yet. */
   isPendingInvite?: boolean;
   isSuperAdmin?: boolean;
+  creditBumpCount?: number;
+  lastCreditBumpAt?: string | null;
 }
 
 export interface SuperAdminAdminRow {
