@@ -28,6 +28,7 @@ from openhands.app_server.app_conversation.codex_credential_binding import (
 )
 from openhands.app_server.config import (
     depends_sandbox_service,
+    depends_sandbox_spec_service,
     depends_user_context,
     get_app_conversation_service,
     get_global_config,
@@ -37,14 +38,17 @@ from openhands.app_server.config import (
 )
 from openhands.app_server.integrations.provider import CustomSecret
 from openhands.app_server.sandbox.sandbox_models import (
+    AgentProfileSandboxStartRequest,
     SandboxInfo,
     SandboxPage,
     SecretNameItem,
     SecretNamesResponse,
+    StartedSandboxInfo,
 )
 from openhands.app_server.sandbox.sandbox_service import (
     SandboxService,
 )
+from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.sandbox.session_auth import validate_session_key
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_router import _secrets_write_lock
@@ -75,6 +79,7 @@ router = APIRouter(
     prefix='/sandboxes', tags=['Sandbox'], dependencies=get_dependencies()
 )
 sandbox_service_dependency = depends_sandbox_service()
+sandbox_spec_service_dependency = depends_sandbox_spec_service()
 user_context_dependency = depends_user_context()
 db_session_dependency = depends_db_session()
 
@@ -128,6 +133,65 @@ async def start_sandbox(
     await require_can_start_conversation(await user_context.get_user_id())
     info = await sandbox_service.start_sandbox(sandbox_spec_id)
     return info
+
+
+# A separate route rather than a parameter on ``POST ''``: an app server that
+# predates it answers 404/405 without starting anything, where an unknown
+# query parameter would be ignored and a sandbox started on another spec.
+@router.post(
+    '/start-with-agent-profile',
+    responses={
+        404: {
+            'description': "The Agent Profile is not in the caller's organization "
+            "(detail code 'agent_profile_not_found')"
+        },
+        422: {
+            'description': 'The Agent Profile cannot be launched, or its sandbox '
+            'spec is not available to the organization'
+        },
+    },
+)
+async def start_sandbox_with_agent_profile(
+    request: AgentProfileSandboxStartRequest,
+    user_context: UserContext = user_context_dependency,
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+) -> StartedSandboxInfo:
+    """Start a sandbox on an Agent Profile's sandbox spec.
+
+    The profile resolves as a conversation launch with it would in the
+    caller's effective organization, so a profile that cannot launch is
+    refused here, before anything is allocated. Its sandbox spec wins over the
+    caller's saved default; a profile without one gets the organization's
+    default, then the deployment's. With Agent Profiles off, the sandbox
+    starts as ``POST ''`` would and ``agent_profile_id`` is None.
+    """
+    from server.licensing.limits import require_can_start_conversation
+
+    await require_can_start_conversation(await user_context.get_user_id())
+    user = await user_context.get_user_info(
+        override_agent_profile_id=request.agent_profile_id
+    )
+    launched = user.active_agent_profile_id
+    if launched is None:
+        info = await sandbox_service.start_sandbox()
+        return StartedSandboxInfo(**info.model_dump(), agent_profile_id=None)
+    spec_id = user.active_agent_profile_sandbox_spec_id
+    if spec_id is None:
+        spec_id = (await sandbox_spec_service.get_default_sandbox_spec()).id
+    elif await sandbox_spec_service.get_sandbox_spec(spec_id) is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                'code': 'agent_profile_sandbox_spec_unavailable',
+                'message': (
+                    f'Sandbox spec {spec_id!r} of the selected Agent Profile '
+                    'is not available. Choose another sandbox spec for the profile.'
+                ),
+            },
+        )
+    info = await sandbox_service.start_sandbox(spec_id)
+    return StartedSandboxInfo(**info.model_dump(), agent_profile_id=launched)
 
 
 @router.post('/{sandbox_id}/pause', responses={404: {'description': 'Item not found'}})
