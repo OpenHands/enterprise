@@ -42686,6 +42686,23 @@
     "uk": "The sandbox images, resources and timeouts users can choose from.",
     "ca": "The sandbox images, resources and timeouts users can choose from."
   },
+  "SUPER_ADMIN$SANDBOX_SPEC_IMAGE_DOCS_LINK": {
+    "en": "Learn how to build a custom agent server image",
+    "ja": "Learn how to build a custom agent server image",
+    "zh-CN": "Learn how to build a custom agent server image",
+    "zh-TW": "Learn how to build a custom agent server image",
+    "ko-KR": "Learn how to build a custom agent server image",
+    "no": "Learn how to build a custom agent server image",
+    "it": "Learn how to build a custom agent server image",
+    "pt": "Learn how to build a custom agent server image",
+    "es": "Learn how to build a custom agent server image",
+    "ar": "Learn how to build a custom agent server image",
+    "fr": "Learn how to build a custom agent server image",
+    "tr": "Learn how to build a custom agent server image",
+    "de": "Learn how to build a custom agent server image",
+    "uk": "Learn how to build a custom agent server image",
+    "ca": "Learn how to build a custom agent server image"
+  },
   "SUPER_ADMIN$ADD_SANDBOX_SPEC": {
     "en": "Add sandbox spec",
     "ja": "Add sandbox spec",
