@@ -683,7 +683,38 @@ def _load_persisted_agent_settings(
     discriminated :data:`AgentSettingsConfig` union. Rows without a
     ``schema_version`` are migrated as legacy rows, not rejected as requests.
     """
-    return validate_agent_settings(data or {}, persisted=True)
+    return validate_agent_settings(
+        _infer_untyped_skill_triggers(data or {}), persisted=True
+    )
+
+
+_TRIGGER_TYPE_BY_FIELD = {'keywords': 'keyword', 'triggers': 'task', 'paths': 'path'}
+
+
+def _infer_untyped_skill_triggers(data: Any) -> Any:
+    """Tag stored skill triggers that lack ``type`` by their one list field."""
+    context = data.get('agent_context') if isinstance(data, Mapping) else None
+    if not isinstance(context, Mapping):
+        return data
+    skills = context.get('skills')
+    if not isinstance(skills, list):
+        return data
+    fixed_skills = []
+    for skill in skills:
+        trigger = skill.get('trigger') if isinstance(skill, Mapping) else None
+        if isinstance(trigger, Mapping) and 'type' not in trigger:
+            types = {
+                _TRIGGER_TYPE_BY_FIELD[key]
+                for key in trigger
+                if key in _TRIGGER_TYPE_BY_FIELD
+            }
+            if len(types) == 1:
+                skill = {**skill, 'trigger': {**trigger, 'type': types.pop()}}
+        fixed_skills.append(skill)
+    if fixed_skills == skills:
+        return data
+    logger.warning('Inferred type for untyped skill triggers in persisted settings')
+    return {**data, 'agent_context': {**context, 'skills': fixed_skills}}
 
 
 def agent_llm(agent_settings: AgentSettingsConfig) -> LLM | None:
