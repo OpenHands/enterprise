@@ -11,11 +11,15 @@ A config's ``source`` is ``db`` when saved through runtime-api's API and
 ``file`` when it comes from the installer-managed ConfigMap. Saving a ``file``
 config stores a database entry that takes precedence; deleting that entry
 reverts to the ConfigMap. Only ``db`` configs can be deleted.
+
+A saved config can be tested: the ``/{name}/test`` routes start a sandbox from
+it, report whether it started and why not, and stop it.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -24,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
 from server.services.warm_runtime_admin_service import (
+    TEST_ID_PATTERN,
     WarmRuntimeAdminError,
     warm_runtime_admin_service,
 )
@@ -35,6 +40,37 @@ warm_runtime_admin_router = APIRouter(prefix='/api/admin/warm-runtimes', tags=['
 NAME_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$'
 
 RuntimeName = Annotated[str, Field(pattern=NAME_PATTERN)]
+
+TestId = Annotated[str, Field(pattern=TEST_ID_PATTERN)]
+
+# How long a conversation waits for its sandbox by default, and how long
+# runtime-api gives a pod to appear.
+TEST_TIMEOUT_SECONDS = 120
+
+# What runtime-api's status_detail starts with when a container cannot start.
+_IMAGE_PULL_FAILURES = ('ErrImagePull', 'ImagePullBackOff')
+_CONTAINER_CREATE_FAILURES = ('CreateContainerConfigError', 'CreateContainerError')
+# Words registries and the kubelet use in an image pull error. A registry
+# answers for a repository that does not exist as it does for a private one,
+# so an error with both kinds of words is a refusal.
+_PERMISSION_MARKERS = (
+    'denied',
+    'unauthorized',
+    'forbidden',
+    'authentication',
+    'credentials',
+)
+_NOT_FOUND_MARKERS = ('not found', 'manifest unknown', 'name unknown')
+# The scheduler's words for a pod that no node has room for.
+_RESOURCE_MARKERS = (
+    'Insufficient cpu',
+    'Insufficient memory',
+    'Insufficient ephemeral-storage',
+)
+
+TestFailureReason = Literal[
+    'image_not_found', 'permission_denied', 'invalid_resources', 'timeout', 'unknown'
+]
 
 
 class ResourceValues(BaseModel):
@@ -110,8 +146,69 @@ class WarmRuntimeAccessUpdate(BaseModel):
     )
 
 
+class WarmRuntimeTestStarted(BaseModel):
+    id: str
+
+
+class WarmRuntimeTestResponse(BaseModel):
+    status: Literal['starting', 'passed', 'failed']
+    reason: TestFailureReason | None = None
+    detail: str | None = Field(
+        default=None,
+        description='What runtime-api reported about the pod, as it reported it.',
+    )
+
+
 def _to_http_error(exc: WarmRuntimeAdminError) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+def _failure_reason(detail: str | None, image: str) -> TestFailureReason | None:
+    """Name the cause in runtime-api's status_detail, when it has a known one."""
+    if not detail:
+        return None
+    if detail.startswith(_IMAGE_PULL_FAILURES):
+        # The error quotes the image, whose own name can hold one of the words.
+        words = detail.lower().replace(image.lower(), '')
+        if any(marker in words for marker in _PERMISSION_MARKERS):
+            return 'permission_denied'
+        if any(marker in words for marker in _NOT_FOUND_MARKERS):
+            return 'image_not_found'
+        return None
+    if any(marker in detail for marker in _RESOURCE_MARKERS):
+        return 'invalid_resources'
+    return None
+
+
+def _seconds_starting(runtime: dict[str, Any]) -> float:
+    changed = runtime.get('last_state_change')
+    if not changed:
+        return 0.0
+    changed_at = datetime.fromisoformat(changed)
+    if changed_at.tzinfo is None:
+        changed_at = changed_at.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - changed_at).total_seconds()
+
+
+def _test_result(runtime: dict[str, Any]) -> WarmRuntimeTestResponse:
+    runtime_status = runtime.get('status')
+    if runtime_status == 'running':
+        return WarmRuntimeTestResponse(status='passed')
+    detail = runtime.get('status_detail')
+    reason = _failure_reason(detail, runtime.get('image') or '')
+    # runtime-api keeps a runtime in ``starting`` while its image cannot be
+    # pulled or its container cannot be created, so those end the test here.
+    if runtime_status != 'starting' or (detail or '').startswith(
+        _IMAGE_PULL_FAILURES + _CONTAINER_CREATE_FAILURES
+    ):
+        return WarmRuntimeTestResponse(
+            status='failed', reason=reason or 'unknown', detail=detail
+        )
+    if _seconds_starting(runtime) > TEST_TIMEOUT_SECONDS:
+        return WarmRuntimeTestResponse(
+            status='failed', reason=reason or 'timeout', detail=detail
+        )
+    return WarmRuntimeTestResponse(status='starting')
 
 
 def _payload(fields: WarmRuntimeFields) -> dict[str, Any]:
@@ -292,3 +389,64 @@ async def update_warm_runtime_access(
             key=lambda org: org.name.lower(),
         ),
     )
+
+
+async def _test_runtime(name: str, test_id: str) -> dict[str, Any]:
+    """The runtime of a test of this config; 404 for any other runtime."""
+    try:
+        runtime = await warm_runtime_admin_service.get_test(test_id)
+    except WarmRuntimeAdminError as exc:
+        raise _to_http_error(exc) from exc
+    if runtime.get('warm_runtime_config_name') != name:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, 'Test not found')
+    return runtime
+
+
+@warm_runtime_admin_router.post('/{name}/test')
+async def start_warm_runtime_test(
+    name: RuntimeName,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> WarmRuntimeTestStarted:
+    config = (await _existing()).get(name)
+    if config is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
+        )
+    try:
+        test_id = await warm_runtime_admin_service.start_test(name, config)
+    except WarmRuntimeAdminError as exc:
+        raise _to_http_error(exc) from exc
+    logger.info(
+        'warm_runtimes:test_started',
+        extra={
+            'caller_user_id': caller_user_id,
+            'runtime_name': name,
+            'test_id': test_id,
+        },
+    )
+    return WarmRuntimeTestStarted(id=test_id)
+
+
+@warm_runtime_admin_router.get('/{name}/test/{test_id}')
+async def get_warm_runtime_test(
+    name: RuntimeName,
+    test_id: TestId,
+    _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> WarmRuntimeTestResponse:
+    return _test_result(await _test_runtime(name, test_id))
+
+
+@warm_runtime_admin_router.delete(
+    '/{name}/test/{test_id}', status_code=status.HTTP_204_NO_CONTENT
+)
+async def stop_warm_runtime_test(
+    name: RuntimeName,
+    test_id: TestId,
+    _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> Response:
+    runtime = await _test_runtime(name, test_id)
+    try:
+        await warm_runtime_admin_service.stop_test(runtime['runtime_id'])
+    except WarmRuntimeAdminError as exc:
+        raise _to_http_error(exc) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

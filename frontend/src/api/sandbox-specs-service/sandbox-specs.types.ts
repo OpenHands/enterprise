@@ -59,3 +59,18 @@ export interface SandboxSpecList {
 }
 
 export type CreateSandboxSpecParams = SandboxSpecFields & { name: string };
+
+export type SandboxSpecTestReason =
+  | "image_not_found"
+  | "permission_denied"
+  | "invalid_resources"
+  | "timeout"
+  | "unknown";
+
+/** Whether a sandbox started from the spec, and why not. */
+export interface SandboxSpecTest {
+  status: "starting" | "passed" | "failed";
+  reason: SandboxSpecTestReason | null;
+  /** What the runtime reported about the sandbox, in its own words. */
+  detail: string | null;
+}

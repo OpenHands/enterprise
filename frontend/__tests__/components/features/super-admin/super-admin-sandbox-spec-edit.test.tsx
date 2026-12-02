@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoutesStub } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sandboxSpecsService } from "#/api/sandbox-specs-service/sandbox-specs-service.api";
+import type { SandboxSpecTest } from "#/api/sandbox-specs-service/sandbox-specs.types";
 import { SuperAdminSandboxSpecEdit } from "#/components/features/super-admin/super-admin-sandbox-spec-edit";
 import { CONFIGMAP_RUNTIME, LARGE_RUNTIME } from "./sandbox-spec-fixtures";
 
@@ -25,7 +26,7 @@ function renderPage(path: string) {
       Component: SuperAdminSandboxSpecEdit,
     },
   ]);
-  render(
+  return render(
     <QueryClientProvider client={queryClient}>
       <RouterStub initialEntries={[path]} />
     </QueryClientProvider>,
@@ -50,11 +51,15 @@ describe("Super Admin sandbox spec form", () => {
     vi.restoreAllMocks();
   });
 
-  it("creates a runtime from the filled-in form and returns to the list", async () => {
+  it("creates a runtime from the filled-in form and opens it for editing", async () => {
     const user = userEvent.setup();
+    const created = { ...LARGE_RUNTIME, name: "big" };
     const createRuntime = vi
       .spyOn(sandboxSpecsService, "createSandboxSpec")
-      .mockResolvedValue({ ...LARGE_RUNTIME, name: "big" });
+      .mockResolvedValue(created);
+    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
+      created,
+    ]);
     renderPage("/super-admin/sandbox-specs/new");
 
     await screen.findByTestId("super-admin-sandbox-spec-form");
@@ -85,7 +90,9 @@ describe("Super Admin sandbox spec form", () => {
         fuse_s3_mount: null,
       }),
     );
-    expect(await screen.findByTestId("list-page")).toBeInTheDocument();
+    await waitFor(() => expect(input("name")).toBeDisabled());
+    expect(input("name").value).toBe("big");
+    expect(screen.queryByTestId("list-page")).not.toBeInTheDocument();
   });
 
   it("sends the image pull secrets entered for a new runtime, one per line", async () => {
@@ -192,5 +199,186 @@ describe("Super Admin sandbox spec form", () => {
     expect(
       screen.queryByTestId("super-admin-sandbox-spec-form"),
     ).not.toBeInTheDocument();
+  });
+
+  describe("testing a runtime", () => {
+    const TEST_ID = "spec-test-1";
+    const STARTING: SandboxSpecTest = {
+      status: "starting",
+      reason: null,
+      detail: null,
+    };
+    const PASSED: SandboxSpecTest = {
+      status: "passed",
+      reason: null,
+      detail: null,
+    };
+
+    /** A test that starts and then reports `result` every time it is asked. */
+    const mockTest = (result: SandboxSpecTest) => ({
+      start: vi
+        .spyOn(sandboxSpecsService, "startSandboxSpecTest")
+        .mockResolvedValue(TEST_ID),
+      get: vi
+        .spyOn(sandboxSpecsService, "getSandboxSpecTest")
+        .mockResolvedValue(result),
+      stop: vi
+        .spyOn(sandboxSpecsService, "stopSandboxSpecTest")
+        .mockResolvedValue(),
+    });
+
+    const testButton = () =>
+      screen.getByTestId("super-admin-sandbox-spec-test");
+
+    const openSavedRuntime = async () => {
+      const view = renderPage("/super-admin/sandbox-specs/edit/large");
+      await screen.findByTestId("super-admin-sandbox-spec-form");
+      return view;
+    };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("follows a test until its sandbox has started", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const { start, get } = mockTest(PASSED);
+      get.mockResolvedValueOnce(STARTING);
+      await openSavedRuntime();
+
+      await user.click(testButton());
+      await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+      expect(
+        screen.getByText("SUPER_ADMIN$SANDBOX_SPEC_TEST_STARTING"),
+      ).toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(
+        await screen.findByText("SUPER_ADMIN$SANDBOX_SPEC_TEST_PASSED"),
+      ).toBeInTheDocument();
+      expect(start).toHaveBeenCalledExactlyOnceWith("large");
+    });
+
+    it.each([
+      ["image_not_found", "SUPER_ADMIN$SANDBOX_SPEC_TEST_IMAGE_NOT_FOUND"],
+      ["permission_denied", "SUPER_ADMIN$SANDBOX_SPEC_TEST_PERMISSION_DENIED"],
+      ["invalid_resources", "SUPER_ADMIN$SANDBOX_SPEC_TEST_INVALID_RESOURCES"],
+      ["timeout", "SUPER_ADMIN$SANDBOX_SPEC_TEST_TIMEOUT"],
+      ["unknown", "SUPER_ADMIN$SANDBOX_SPEC_TEST_UNKNOWN"],
+    ] as const)(
+      "names %s as the cause of a failed test, with what the runtime reported",
+      async (reason, message) => {
+        const user = userEvent.setup();
+        const detail = "ErrImagePull: registry.example/custom:2: not found";
+        mockTest({ status: "failed", reason, detail });
+        await openSavedRuntime();
+
+        await user.click(testButton());
+
+        expect(await screen.findByText(message)).toBeInTheDocument();
+        expect(screen.getByText(detail)).toBeInTheDocument();
+      },
+    );
+
+    it("stops the sandbox once the test is over", async () => {
+      const user = userEvent.setup();
+      const { stop } = mockTest(PASSED);
+      await openSavedRuntime();
+
+      await user.click(testButton());
+
+      await waitFor(() =>
+        expect(stop).toHaveBeenCalledExactlyOnceWith({
+          name: "large",
+          id: TEST_ID,
+        }),
+      );
+    });
+
+    it("stops the sandbox when the admin leaves before the test is over", async () => {
+      const user = userEvent.setup();
+      const { get, stop } = mockTest(STARTING);
+      const view = await openSavedRuntime();
+      await user.click(testButton());
+      await waitFor(() => expect(get).toHaveBeenCalled());
+
+      view.unmount();
+
+      await waitFor(() =>
+        expect(stop).toHaveBeenCalledExactlyOnceWith({
+          name: "large",
+          id: TEST_ID,
+        }),
+      );
+    });
+
+    it("tests a runtime again once its changes are saved", async () => {
+      const user = userEvent.setup();
+      vi.spyOn(sandboxSpecsService, "updateSandboxSpec").mockResolvedValue({
+        ...LARGE_RUNTIME,
+        idle_seconds: 60,
+      });
+      const { start } = mockTest(PASSED);
+      await openSavedRuntime();
+
+      await user.clear(input("idle-seconds"));
+      await user.type(input("idle-seconds"), "60");
+      await user.click(submitButton());
+
+      expect(
+        await screen.findByText("SUPER_ADMIN$SANDBOX_SPEC_TEST_PASSED"),
+      ).toBeInTheDocument();
+      expect(start).toHaveBeenCalledExactlyOnceWith("large");
+    });
+
+    it("tests a new runtime as soon as it is created", async () => {
+      const user = userEvent.setup();
+      const created = { ...LARGE_RUNTIME, name: "big" };
+      vi.spyOn(sandboxSpecsService, "createSandboxSpec").mockResolvedValue(
+        created,
+      );
+      vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
+        created,
+      ]);
+      const { start } = mockTest(PASSED);
+      renderPage("/super-admin/sandbox-specs/new");
+      await screen.findByTestId("super-admin-sandbox-spec-form");
+
+      await user.type(input("name"), "big");
+      await user.type(input("image"), "img:1");
+      await user.click(submitButton());
+
+      expect(
+        await screen.findByText("SUPER_ADMIN$SANDBOX_SPEC_TEST_PASSED"),
+      ).toBeInTheDocument();
+      expect(start).toHaveBeenCalledExactlyOnceWith("big");
+    });
+
+    it("does not test a runtime that has unsaved changes", async () => {
+      const user = userEvent.setup();
+      await openSavedRuntime();
+
+      await user.type(input("image"), "-next");
+
+      expect(testButton()).toBeDisabled();
+    });
+
+    it("reports a test that could not be started", async () => {
+      const user = userEvent.setup();
+      const { start, get } = mockTest(PASSED);
+      start.mockRejectedValue(new Error("runtime-api is unreachable"));
+      await openSavedRuntime();
+
+      await user.click(testButton());
+
+      expect(
+        await screen.findByText("SUPER_ADMIN$SANDBOX_SPEC_TEST_UNKNOWN"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("runtime-api is unreachable"),
+      ).toBeInTheDocument();
+      expect(get).not.toHaveBeenCalled();
+    });
   });
 });
