@@ -128,6 +128,19 @@ async def test_create_then_list_returns_the_saved_config(client, as_super_admin)
     assert config['idle_seconds'] == 600
 
 
+async def test_image_pull_secrets_are_saved_and_listed(
+    client, as_super_admin, runtime_api
+):
+    body = {**BODY, 'image_pull_secrets': ['ecr-pull']}
+
+    created = await client.post(BASE, json=body)
+    listed = await client.get(BASE)
+
+    assert created.status_code == 201
+    assert runtime_api.state.configs['large']['image_pull_secrets'] == ['ecr-pull']
+    assert listed.json()['configs'][0]['image_pull_secrets'] == ['ecr-pull']
+
+
 async def test_create_duplicate_name_conflicts(client, as_super_admin):
     await client.post(BASE, json=BODY)
 

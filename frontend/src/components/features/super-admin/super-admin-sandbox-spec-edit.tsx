@@ -176,6 +176,19 @@ function SandboxSpecForm({
           showRequiredTag
           autoComplete="off"
         />
+        <SettingsTextarea
+          testId="super-admin-sandbox-spec-image-pull-secrets"
+          label={t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_IMAGE_PULL_SECRETS)}
+          value={form.imagePullSecrets}
+          description={
+            <p className="text-xs text-tertiary-alt">
+              {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_IMAGE_PULL_SECRETS_HINT)}
+            </p>
+          }
+          onChange={setField("imagePullSecrets")}
+          rows={2}
+          showOptionalTag
+        />
         <SettingsInput
           testId="super-admin-sandbox-spec-working-dir"
           label={t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_WORKING_DIR)}

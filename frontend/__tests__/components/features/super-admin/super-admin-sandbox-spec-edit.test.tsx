@@ -95,6 +95,26 @@ describe("Super Admin sandbox spec form", () => {
     expect(screen.queryByTestId("list-page")).not.toBeInTheDocument();
   });
 
+  it("sends the image pull secrets entered for a new runtime, one per line", async () => {
+    const user = userEvent.setup();
+    const createRuntime = vi
+      .spyOn(sandboxSpecsService, "createSandboxSpec")
+      .mockResolvedValue({ ...LARGE_RUNTIME, name: "big" });
+    renderPage("/super-admin/sandbox-specs/new");
+
+    await screen.findByTestId("super-admin-sandbox-spec-form");
+    await user.type(input("name"), "big");
+    await user.type(input("image"), "img:1");
+    await user.type(input("image-pull-secrets"), "ecr{Enter}{Enter}ghcr");
+    await user.click(submitButton());
+
+    await waitFor(() =>
+      expect(createRuntime).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ image_pull_secrets: ["ecr", "ghcr"] }),
+      ),
+    );
+  });
+
   it("stays on the form when creation fails", async () => {
     const user = userEvent.setup();
     const createRuntime = vi
@@ -141,6 +161,7 @@ describe("Super Admin sandbox spec form", () => {
     expect(input("name")).toBeDisabled();
     expect(input("name").value).toBe("large");
     expect(input("image").value).toBe("registry.example/custom:2");
+    expect(input("image-pull-secrets").value).toBe("ecr-pull");
     expect(input("command").value).toBe("agent-server\n--verbose");
     expect(input("cpu-limit").value).toBe("2");
     expect(input("idle-seconds").value).toBe("900");
