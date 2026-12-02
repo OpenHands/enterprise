@@ -3,9 +3,16 @@
 Like runtime-api, it authenticates every request with ``X-API-Key``. A saved
 config replaces a ConfigMap (``source: file``) config of the same name, and
 deleting the saved one brings the ConfigMap config back.
+
+It also starts, reports and stops runtimes. A started runtime stays
+``starting``; a test sets ``app.state.runtimes[session_id]`` to the state it
+needs.
 """
 
+from datetime import UTC, datetime
+
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 API_KEY = 'runtime-api-key'
 
@@ -14,6 +21,7 @@ def create_fake_runtime_api() -> FastAPI:
     app = FastAPI()
     app.state.configs = {}
     app.state.overridden_file_configs = {}
+    app.state.runtimes = {}
 
     def require_api_key(x_api_key: str | None):
         if x_api_key != API_KEY:
@@ -58,5 +66,39 @@ def create_fake_runtime_api() -> FastAPI:
         if restored:
             request.app.state.configs[name] = restored
         return {'message': 'deleted'}
+
+    @app.post('/start')
+    def start(request: Request, body: dict, x_api_key: str | None = Header(None)):
+        require_api_key(x_api_key)
+        runtimes = request.app.state.runtimes
+        runtimes[body['session_id']] = {
+            'runtime_id': f'runtime-{len(runtimes) + 1}',
+            'session_id': body['session_id'],
+            'status': 'starting',
+            'status_detail': None,
+            'image': body['image'],
+            'warm_runtime_config_name': body['warm_runtime_config_name'],
+            'last_state_change': datetime.now(UTC).isoformat(),
+        }
+        return runtimes[body['session_id']]
+
+    @app.get('/sessions/{session_id}')
+    def get_session(
+        session_id: str, request: Request, x_api_key: str | None = Header(None)
+    ):
+        require_api_key(x_api_key)
+        runtime = request.app.state.runtimes.get(session_id)
+        if runtime is None:
+            # runtime-api reports its own errors under ``error``.
+            return JSONResponse({'error': 'Runtime not found'}, status_code=404)
+        return runtime
+
+    @app.post('/stop')
+    def stop(request: Request, body: dict, x_api_key: str | None = Header(None)):
+        require_api_key(x_api_key)
+        for runtime in request.app.state.runtimes.values():
+            if runtime['runtime_id'] == body['runtime_id']:
+                runtime['status'] = 'stopped'
+        return {'message': 'stopped'}
 
     return app
