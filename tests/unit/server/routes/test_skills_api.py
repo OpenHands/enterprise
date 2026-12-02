@@ -622,6 +622,87 @@ class TestMarketplaceSkillsCloneFailures:
         assert env['GIT_CONFIG_VALUE_1'] == 'Authorization: Bearer tok'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'source, repo',
+        [
+            (
+                'https://bitbucket.dc.example.com/projects/ACME/repos/marketplace/browse',
+                'ACME/marketplace',
+            ),
+            (
+                'https://bitbucket.dc.example.com/projects/ACME/repos/marketplace',
+                'ACME/marketplace',
+            ),
+            (
+                'https://bitbucket.dc.example.com/users/jane/repos/marketplace/browse',
+                '~jane/marketplace',
+            ),
+        ],
+    )
+    async def test_clone_bbdc_browser_url_resolves_the_repository(self, source, repo):
+        """A BBDC browser URL resolves to the same repository as its clone URL."""
+        handler = AsyncMock()
+        dc_url = 'https://user:pat@bitbucket.dc.example.com/scm/acme/marketplace.git'
+        handler.get_authenticated_git_url.return_value = dc_url
+
+        mock_user_context = MagicMock()
+        mock_user_context.get_provider_tokens = AsyncMock(
+            return_value={
+                ProviderType.BITBUCKET_DATA_CENTER: ProviderToken(
+                    host='bitbucket.dc.example.com'
+                )
+            }
+        )
+        mock_user_context.get_user_id = AsyncMock(return_value='test-user')
+        mock_user_context.get_provider_handler = AsyncMock(return_value=handler)
+
+        marketplace = MarketplaceRegistration(name='browser', source=source)
+
+        with patch(
+            'openhands.app_server.user.skills_router.subprocess.run',
+            return_value=MagicMock(returncode=0),
+        ) as mock_run:
+            with patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')):
+                await _clone_marketplace_repo(marketplace, mock_user_context)
+
+        handler.get_authenticated_git_url.assert_awaited_once_with(
+            repo, specified_provider=ProviderType.BITBUCKET_DATA_CENTER
+        )
+        assert _clone_url(mock_run) == dc_url
+
+    @pytest.mark.asyncio
+    async def test_clone_reports_unreachable_repository_on_connected_host(self):
+        """A connected host whose repository cannot be resolved is not called unsupported."""
+        handler = AsyncMock()
+        handler.get_authenticated_git_url.side_effect = Exception('not found')
+
+        mock_user_context = MagicMock()
+        mock_user_context.get_provider_tokens = AsyncMock(
+            return_value={
+                ProviderType.BITBUCKET_DATA_CENTER: ProviderToken(
+                    host='bitbucket.dc.example.com'
+                )
+            }
+        )
+        mock_user_context.get_user_id = AsyncMock(return_value='test-user')
+        mock_user_context.get_provider_handler = AsyncMock(return_value=handler)
+
+        marketplace = MarketplaceRegistration(
+            name='missing',
+            source='https://bitbucket.dc.example.com/scm/acme/missing.git',
+        )
+
+        with patch(
+            'openhands.app_server.user.skills_router.subprocess.run'
+        ) as mock_run:
+            result = await _clone_marketplace_repo(marketplace, mock_user_context)
+
+        assert result[0] is None
+        assert 'Could not open this repository with your connected account' in result[1]
+        assert 'No connected account' not in result[1]
+        mock_run.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_clone_refuses_unmatched_custom_host_url(self):
         """A full-URL source on a host matching no provider is refused (no SSRF)."""
         mock_user_context = MagicMock()
@@ -646,7 +727,8 @@ class TestMarketplaceSkillsCloneFailures:
             result = await _clone_marketplace_repo(marketplace, mock_user_context)
 
         assert result[0] is None
-        assert 'Unsupported marketplace host' in result[1]
+        assert 'No connected account for this host' in result[1]
+        assert 'Settings > Integrations' in result[1]
         mock_run.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1216,7 +1298,12 @@ class TestMarketplaceCheck:
                 'error',
                 'not_found',
             ),
-            ('acme: Unsupported marketplace host: x', 'error', 'not_found'),
+            ('acme: No connected account for this host: x', 'error', 'not_found'),
+            (
+                'acme: Could not open this repository with your connected account: x',
+                'error',
+                'not_found',
+            ),
             (
                 "acme: Git checkout failed: error: pathspec 'v9' did not match",
                 'error',
