@@ -21,9 +21,12 @@ export const useCreateSandboxSpec = () => {
   return useMutation({
     mutationFn: (params: CreateSandboxSpecParams) =>
       sandboxSpecsService.createSandboxSpec(params),
-    onSuccess: () => {
+    onSuccess: async () => {
       displaySuccessToast(t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_CREATE_SUCCESS));
-      queryClient.invalidateQueries({ queryKey: SANDBOX_SPECS_QUERY_KEY });
+      // Awaited so that the page a create opens already has the new spec.
+      await queryClient.invalidateQueries({
+        queryKey: SANDBOX_SPECS_QUERY_KEY,
+      });
     },
     onError: (error) => {
       displayErrorToast(

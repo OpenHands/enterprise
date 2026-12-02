@@ -324,6 +324,9 @@ export function AgentProfileForm({
             ...Object.keys(SandboxGroupingStrategyOptions).map((key) => ({
               key,
               label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
+              description: t(
+                `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION` as I18nKey,
+              ),
             })),
           ]}
           selectedKey={state.sandboxGroupingStrategy ?? DEPLOYMENT_DEFAULT_KEY}

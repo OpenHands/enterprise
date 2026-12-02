@@ -11,7 +11,10 @@ import {
   newAgentProfileFormState,
 } from "#/components/features/settings/agent-profiles/agent-profile-form-state";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
-import type { SandboxGroupingStrategy } from "#/types/settings";
+import {
+  SandboxGroupingStrategyOptions,
+  type SandboxGroupingStrategy,
+} from "#/types/settings";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -255,6 +258,21 @@ describe("Agent Profile sandbox grouping strategy", () => {
     );
 
     expect(onChange).toHaveBeenCalledWith({ sandboxGroupingStrategy: null });
+  });
+
+  it("describes each sandbox grouping strategy option", async () => {
+    renderForm(null);
+
+    await openDropdown();
+
+    Object.keys(SandboxGroupingStrategyOptions).forEach((key) => {
+      const option = screen.getByRole("option", {
+        name: `SETTINGS$SANDBOX_GROUPING_${key}`,
+      });
+      expect(option).toHaveAccessibleDescription(
+        `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION`,
+      );
+    });
   });
 });
 

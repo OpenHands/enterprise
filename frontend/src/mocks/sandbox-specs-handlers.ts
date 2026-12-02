@@ -5,7 +5,9 @@ import type {
   SandboxSpec,
   SandboxSpecAccess,
   SandboxSpecFields,
+  SandboxSpecTest,
 } from "#/api/sandbox-specs-service/sandbox-specs.types";
+import { randomUUID } from "#/utils/random-uuid";
 
 let sandboxSpecs: SandboxSpec[] = [
   {
@@ -115,4 +117,23 @@ export const SANDBOX_SPECS_HANDLERS = [
     sandboxSpecs = sandboxSpecs.filter((runtime) => runtime.name !== name);
     return new HttpResponse(null, { status: 204 });
   }),
+
+  http.post("/api/admin/warm-runtimes/:name/test", () =>
+    HttpResponse.json({
+      id: `spec-test-${randomUUID().replaceAll("-", "")}`,
+    }),
+  ),
+
+  http.get("/api/admin/warm-runtimes/:name/test/:id", () =>
+    HttpResponse.json<SandboxSpecTest>({
+      status: "passed",
+      reason: null,
+      detail: null,
+    }),
+  ),
+
+  http.delete(
+    "/api/admin/warm-runtimes/:name/test/:id",
+    () => new HttpResponse(null, { status: 204 }),
+  ),
 ];

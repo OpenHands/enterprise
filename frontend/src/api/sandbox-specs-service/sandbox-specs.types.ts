@@ -24,6 +24,8 @@ export interface SandboxSpecFields {
   run_as_group: number | null;
   fs_group: number | null;
   fuse_s3_mount: boolean | null;
+  /** Names of image pull secrets in the sandbox namespace. */
+  image_pull_secrets?: string[] | null;
 }
 
 /** `db` was saved through runtime-api's API; `file` comes from its ConfigMap. */
@@ -57,3 +59,18 @@ export interface SandboxSpecList {
 }
 
 export type CreateSandboxSpecParams = SandboxSpecFields & { name: string };
+
+export type SandboxSpecTestReason =
+  | "image_not_found"
+  | "permission_denied"
+  | "invalid_resources"
+  | "timeout"
+  | "unknown";
+
+/** Whether a sandbox started from the spec, and why not. */
+export interface SandboxSpecTest {
+  status: "starting" | "passed" | "failed";
+  reason: SandboxSpecTestReason | null;
+  /** What the runtime reported about the sandbox, in its own words. */
+  detail: string | null;
+}

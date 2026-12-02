@@ -1,14 +1,19 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams } from "react-router";
 import { FaChevronLeft } from "react-icons/fa6";
 import { SettingsSwitch } from "#/components/features/settings/settings-switch";
 import {
   useCreateSandboxSpec,
   useUpdateSandboxSpec,
 } from "#/hooks/mutation/use-sandbox-spec-mutations";
+import { useSandboxSpecTest } from "#/hooks/query/use-sandbox-spec-test";
 import { useSuperAdminSandboxSpecs } from "#/hooks/query/use-super-admin-sandbox-specs";
-import type { SandboxSpec } from "#/api/sandbox-specs-service/sandbox-specs.types";
+import type {
+  SandboxSpec,
+  SandboxSpecTest,
+  SandboxSpecTestReason,
+} from "#/api/sandbox-specs-service/sandbox-specs.types";
 import { cn } from "#/utils/utils";
 import { I18nKey } from "#/i18n/declaration";
 import { SUPER_ADMIN_PATHS } from "#/constants/super-admin-nav";
@@ -26,12 +31,61 @@ import {
   toFormState,
   validateSandboxSpecForm,
 } from "./sandbox-spec-form";
+import { sandboxSpecPath } from "./super-admin-sandbox-specs";
+
+const TEST_FAILURE_MESSAGES: Record<SandboxSpecTestReason, I18nKey> = {
+  image_not_found: I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST_IMAGE_NOT_FOUND,
+  permission_denied: I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST_PERMISSION_DENIED,
+  invalid_resources: I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST_INVALID_RESOURCES,
+  timeout: I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST_TIMEOUT,
+  unknown: I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST_UNKNOWN,
+};
+
+type SandboxSpecTestControls = ReturnType<typeof useSandboxSpecTest>;
 
 function SectionTitle({ children }: { children: string }) {
   return <h3 className="text-sm font-semibold text-white">{children}</h3>;
 }
 
-function SandboxSpecForm({ runtime }: { runtime: SandboxSpec | null }) {
+function SandboxSpecTestResult({ result }: { result: SandboxSpecTest }) {
+  const { t } = useTranslation();
+  const testId = "super-admin-sandbox-spec-test-result";
+
+  if (result.status === "starting") {
+    return (
+      <p data-testid={testId} className="text-sm text-[var(--oh-muted)]">
+        {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST_STARTING)}
+      </p>
+    );
+  }
+  if (result.status === "passed") {
+    return (
+      <p data-testid={testId} className="text-sm text-success">
+        {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST_PASSED)}
+      </p>
+    );
+  }
+  return (
+    <div data-testid={testId} className="flex flex-col gap-1 text-red-400">
+      <p className="text-sm">
+        {t(TEST_FAILURE_MESSAGES[result.reason ?? "unknown"])}
+      </p>
+      {result.detail ? (
+        <p className="text-xs break-words whitespace-pre-wrap">
+          {result.detail}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function SandboxSpecForm({
+  runtime,
+  test,
+}: {
+  runtime: SandboxSpec | null;
+  test: SandboxSpecTestControls;
+}) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const createRuntime = useCreateSandboxSpec();
@@ -70,11 +124,18 @@ function SandboxSpecForm({ runtime }: { runtime: SandboxSpec | null }) {
       createRuntime.mutate(
         { name: form.name.trim(), ...payload },
         {
-          onSuccess: () => navigate(SUPER_ADMIN_PATHS.sandboxSpecs),
+          // The new spec's own page tests it and shows how that went.
+          onSuccess: (created) =>
+            navigate(sandboxSpecPath(created.name), {
+              state: { runTest: true },
+            }),
         },
       );
     } else {
-      updateRuntime.mutate({ name: runtime.name, ...payload });
+      updateRuntime.mutate(
+        { name: runtime.name, ...payload },
+        { onSuccess: () => test.start(runtime.name) },
+      );
     }
   };
 
@@ -114,6 +175,19 @@ function SandboxSpecForm({ runtime }: { runtime: SandboxSpec | null }) {
           onChange={setField("image")}
           showRequiredTag
           autoComplete="off"
+        />
+        <SettingsTextarea
+          testId="super-admin-sandbox-spec-image-pull-secrets"
+          label={t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_IMAGE_PULL_SECRETS)}
+          value={form.imagePullSecrets}
+          description={
+            <p className="text-xs text-tertiary-alt">
+              {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_IMAGE_PULL_SECRETS_HINT)}
+            </p>
+          }
+          onChange={setField("imagePullSecrets")}
+          rows={2}
+          showOptionalTag
         />
         <SettingsInput
           testId="super-admin-sandbox-spec-working-dir"
@@ -346,17 +420,31 @@ function SandboxSpecForm({ runtime }: { runtime: SandboxSpec | null }) {
       <p className="text-xs text-tertiary-alt">
         {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PROPAGATION_HINT)}
       </p>
-      <BrandButton
-        testId="super-admin-sandbox-spec-form-submit"
-        type="submit"
-        variant="primary"
-        className="self-start"
-        isDisabled={!canSubmit || isPending}
-      >
-        {isNew
-          ? t(I18nKey.SUPER_ADMIN$CREATE_SANDBOX_SPEC)
-          : t(I18nKey.SETTINGS$SAVE_CHANGES)}
-      </BrandButton>
+      <div className="flex items-center gap-2">
+        <BrandButton
+          testId="super-admin-sandbox-spec-form-submit"
+          type="submit"
+          variant="primary"
+          isDisabled={!canSubmit || isPending}
+        >
+          {isNew
+            ? t(I18nKey.SUPER_ADMIN$CREATE_SANDBOX_SPEC)
+            : t(I18nKey.SETTINGS$SAVE_CHANGES)}
+        </BrandButton>
+        {/* The test starts the saved spec, not what the form holds. */}
+        {runtime ? (
+          <BrandButton
+            testId="super-admin-sandbox-spec-test"
+            type="button"
+            variant="secondary"
+            isDisabled={isDirty || isPending || test.isRunning}
+            onClick={() => test.start(runtime.name)}
+          >
+            {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_TEST)}
+          </BrandButton>
+        ) : null}
+      </div>
+      {test.result ? <SandboxSpecTestResult result={test.result} /> : null}
     </form>
   );
 }
@@ -366,10 +454,23 @@ function SandboxSpecForm({ runtime }: { runtime: SandboxSpec | null }) {
 export function SuperAdminSandboxSpecEdit() {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const location = useLocation();
   const { name } = useParams<{ name: string }>();
   const isNew = name === undefined;
   const { data, isLoading, isError } = useSuperAdminSandboxSpecs();
   const runtime = isNew ? null : data?.find((item) => item.name === name);
+  // Held here because the form below is replaced whenever its spec is saved.
+  const test = useSandboxSpecTest(name);
+
+  // A create lands here asking for a test. The request is cleared so that
+  // reloading or coming back to this page does not test again.
+  const runTest = Boolean(location.state?.runTest);
+  useEffect(() => {
+    if (name && runTest) {
+      navigate(location.pathname, { replace: true, state: null });
+      test.start(name);
+    }
+  }, [name, runTest]);
 
   return (
     <div
@@ -397,7 +498,7 @@ export function SuperAdminSandboxSpecEdit() {
         }
         subtitle={isNew ? "" : (name ?? "")}
       />
-      {isNew ? <SandboxSpecForm runtime={null} /> : null}
+      {isNew ? <SandboxSpecForm runtime={null} test={test} /> : null}
       {!isNew && isLoading ? (
         <p className="text-sm text-[var(--oh-muted)]">
           {t(I18nKey.SUPER_ADMIN$LOADING)}
@@ -417,7 +518,11 @@ export function SuperAdminSandboxSpecEdit() {
         </p>
       ) : null}
       {runtime ? (
-        <SandboxSpecForm key={JSON.stringify(runtime)} runtime={runtime} />
+        <SandboxSpecForm
+          key={JSON.stringify(runtime)}
+          runtime={runtime}
+          test={test}
+        />
       ) : null}
     </div>
   );
