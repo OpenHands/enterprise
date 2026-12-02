@@ -77,6 +77,7 @@ from openhands.app_server.config import (
     depends_sandbox_spec_service,
     depends_user_context,
     get_app_conversation_service,
+    get_httpx_client,
 )
 from openhands.app_server.integrations.provider import (
     CustomSecretScope,
@@ -839,6 +840,50 @@ async def _save_router_profile(
     await _raise_agent_server_status(response)
 
 
+async def _delete_router_profile(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    profile_name: str,
+    headers: dict[str, str],
+) -> None:
+    response = await httpx_client.delete(
+        f'{agent_server_url}/api/profiles/{profile_name}',
+        headers=headers,
+        timeout=30.0,
+    )
+    await _raise_agent_server_status(response)
+
+
+async def _cleanup_router_profile(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    profile_name: str,
+    headers: dict[str, str],
+) -> None:
+    try:
+        await _delete_router_profile(
+            httpx_client,
+            agent_server_url=agent_server_url,
+            profile_name=profile_name,
+            headers=headers,
+        )
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != status.HTTP_404_NOT_FOUND:
+            logger.warning(
+                'Failed to delete transient router profile %r: %s - %s',
+                profile_name,
+                e.response.status_code,
+                e.response.text,
+            )
+    except httpx.RequestError:
+        logger.warning(
+            'Failed to reach agent server while deleting transient router profile %r',
+            profile_name,
+        )
+
+
 async def _model_router_has_route(
     httpx_client: httpx.AsyncClient,
     *,
@@ -931,6 +976,24 @@ def _agent_server_error_status(status_code: int) -> int:
     ):
         return status_code
     return status.HTTP_502_BAD_GATEWAY
+
+
+def _model_router_switch_error_status(response: httpx.Response) -> int:
+    if response.status_code == status.HTTP_409_CONFLICT:
+        return status.HTTP_409_CONFLICT
+    return _agent_server_error_status(response.status_code)
+
+
+def _model_router_switch_error_detail(response: httpx.Response) -> str:
+    if response.status_code == status.HTTP_409_CONFLICT:
+        if 'Profile limit reached' in response.text:
+            return (
+                'The conversation sandbox cannot save another temporary LLM '
+                'profile because its agent-server profile store is full. Start '
+                'a new conversation to switch profiles.'
+            )
+        return 'Agent server conflict while switching profiles.'
+    return f'Agent server error: {response.status_code}'
 
 
 async def _post_agent_server_conversation_config(
@@ -1190,8 +1253,9 @@ async def switch_conversation_profile(
     """Switch the running conversation's LLM to a saved profile.
 
     Profiles live in the app-server's user settings, not on the sandbox FS,
-    so we resolve the profile here, upsert a content-addressed sandbox profile,
-    and pin the conversation's model router to that profile's route.
+    so we resolve the profile here, save a content-addressed sandbox profile
+    long enough for the model router to load it, and pin the conversation's
+    model router to that profile's route.
     """
     if user_settings is None:
         raise HTTPException(
@@ -1293,6 +1357,7 @@ async def switch_conversation_profile(
         action='switching LLM profiles in a running conversation',
     )
 
+    router_profile_saved = False
     try:
         await _save_router_profile(
             httpx_client,
@@ -1301,6 +1366,7 @@ async def switch_conversation_profile(
             llm_payload=llm_payload,
             headers=headers,
         )
+        router_profile_saved = True
         if not await _model_router_has_route(
             httpx_client,
             agent_server_url=ctx.agent_server_url,
@@ -1340,8 +1406,8 @@ async def switch_conversation_profile(
             stack_info=True,
         )
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
+            status_code=_model_router_switch_error_status(e.response),
+            detail=_model_router_switch_error_detail(e.response),
         ) from e
     except httpx.RequestError as e:
         logger.exception(
@@ -1352,6 +1418,14 @@ async def switch_conversation_profile(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail='Failed to reach agent server.',
         ) from e
+    finally:
+        if router_profile_saved:
+            await _cleanup_router_profile(
+                httpx_client,
+                agent_server_url=ctx.agent_server_url,
+                profile_name=router_profile_name,
+                headers=headers,
+            )
 
     # Persist the new model so the chat header reflects the swap on next fetch.
     await _persist_conversation_model(
@@ -2082,6 +2156,8 @@ _WORKSPACE_LIST_EXCLUDED_DIRS = (
 
 # Cap the number of files returned so a giant repo doesn't overwhelm the UI.
 _WORKSPACE_LIST_MAX_FILES = 2000
+_WORKSPACE_LIST_SCAN_TIMEOUT = 40.0
+_WORKSPACE_LIST_REQUEST_TIMEOUT = 2 * _WORKSPACE_LIST_SCAN_TIMEOUT + 5.0
 
 
 def _build_workspace_list_command() -> str:
@@ -2199,69 +2275,35 @@ def _resolve_file_path(
     return file_path
 
 
-@router.get('/{conversation_id}/files')
-async def list_conversation_files(
-    conversation_id: UUID,
-    path: Annotated[
-        str | None,
-        Query(
-            description=(
-                'Optional absolute path to the workspace directory to list. '
-                'When omitted, or when it does not match the selected '
-                "repository's folder, that folder is listed."
-            ),
-        ),
-    ] = None,
-    repository: RepositoryQuery = None,
-    app_conversation_service: AppConversationService = (
-        app_conversation_service_dependency
-    ),
-    sandbox_service: SandboxService = sandbox_service_dependency,
-    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
-    httpx_client: httpx.AsyncClient = httpx_client_dependency,
-) -> list[str]:
-    """List every regular file under a conversation workspace directory.
+class _WorkspaceListing:
+    task: asyncio.Task[Any]
+    started: bool = False
 
-    Mirrors the git-proxy endpoints: browsers can't reach runtime sandboxes
-    directly (no CORS for non-localhost origins), so the frontend hits this on
-    the cloud API host and we make the runtime hop server-side using the
-    sandbox's session API key. Unlike `/git/changes` (which only reports
-    modified/untracked files), this enumerates the full tree so the Files tab
-    matches the local-backend experience. Paths are returned relative to the
-    listed directory (e.g. ``src/index.html``).
-    """
-    ctx = await _get_agent_server_context(
-        conversation_id,
-        app_conversation_service,
-        sandbox_service,
-        sandbox_spec_service,
-    )
-    if isinstance(ctx, JSONResponse):
-        raise HTTPException(
-            status_code=ctx.status_code,
-            detail=f'Conversation {conversation_id} is not reachable',
-        )
-    if ctx is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Sandbox is paused; resume it before listing files.',
-        )
 
-    cwd = _resolve_workspace_dir(path, ctx, repository)
+_workspace_listings: dict[
+    tuple[UUID, str, str, str, SecretStr | None], _WorkspaceListing
+] = {}
+
+
+async def _run_workspace_listing(cwd: str, ctx: AgentServerContext) -> Any:
     headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
     try:
-        upstream = await httpx_client.post(
-            f'{ctx.agent_server_url}/api/bash/execute_bash_command',
-            json={
-                'command': _build_workspace_list_command(),
-                'cwd': cwd,
-                'timeout': 30,
-            },
-            headers=headers,
-            timeout=40.0,
-        )
+        async with (
+            asyncio.timeout(_WORKSPACE_LIST_SCAN_TIMEOUT),
+            get_httpx_client(InjectorState()) as httpx_client,
+        ):
+            upstream = await httpx_client.post(
+                f'{ctx.agent_server_url}/api/bash/execute_bash_command',
+                json={
+                    'command': _build_workspace_list_command(),
+                    'cwd': cwd,
+                    'timeout': 30,
+                },
+                headers=headers,
+                timeout=_WORKSPACE_LIST_SCAN_TIMEOUT,
+            )
         upstream.raise_for_status()
-        data = upstream.json()
+        return upstream.json()
     except httpx.HTTPStatusError as e:
         logger.exception(
             'Agent server returned error listing files: %s - %s',
@@ -2281,13 +2323,114 @@ async def list_conversation_files(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail='Agent server returned unexpected response.',
         ) from e
-    except httpx.RequestError as e:
+    except (TimeoutError, httpx.RequestError) as e:
         logger.exception(
             'Failed to reach agent server listing files: %s', e, stack_info=True
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail='Failed to reach agent server.',
+        ) from e
+
+
+def _shared_workspace_listing(
+    conversation_id: UUID,
+    cwd: str,
+    ctx: AgentServerContext,
+) -> asyncio.Task[Any]:
+    key = (
+        conversation_id,
+        cwd,
+        ctx.sandbox.id,
+        ctx.agent_server_url,
+        SecretStr(ctx.session_api_key) if ctx.session_api_key else None,
+    )
+    latest = _workspace_listings.get(key)
+    if latest is not None and not latest.started:
+        return latest.task
+
+    running = latest.task if latest is not None else None
+    listing = _WorkspaceListing()
+
+    async def _run() -> Any:
+        if running is not None:
+            await asyncio.wait([running])
+        listing.started = True
+        return await _run_workspace_listing(cwd, ctx)
+
+    def _forget(done: asyncio.Task[Any]) -> None:
+        if _workspace_listings.get(key) is listing:
+            del _workspace_listings[key]
+        # Observe failures even if all waiters have disconnected.
+        if not done.cancelled():
+            done.exception()
+
+    listing.task = asyncio.create_task(_run())
+    _workspace_listings[key] = listing
+    listing.task.add_done_callback(_forget)
+    return listing.task
+
+
+@router.get('/{conversation_id}/files')
+async def list_conversation_files(
+    conversation_id: UUID,
+    path: Annotated[
+        str | None,
+        Query(
+            description=(
+                'Optional absolute path to the workspace directory to list. '
+                'When omitted, or when it does not match the selected '
+                "repository's folder, that folder is listed."
+            ),
+        ),
+    ] = None,
+    repository: RepositoryQuery = None,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+) -> list[str]:
+    """List every regular file under a conversation workspace directory.
+
+    Mirrors the git-proxy endpoints: browsers can't reach runtime sandboxes
+    directly (no CORS for non-localhost origins), so the frontend hits this on
+    the cloud API host and we make the runtime hop server-side using the
+    sandbox's session API key. Unlike `/git/changes` (which only reports
+    modified/untracked files), this enumerates the full tree so the Files tab
+    matches the local-backend experience. Paths are returned relative to the
+    listed directory (e.g. ``src/index.html``).
+    """
+    deadline = asyncio.timeout(_WORKSPACE_LIST_REQUEST_TIMEOUT)
+    try:
+        async with deadline:
+            ctx = await _get_agent_server_context(
+                conversation_id,
+                app_conversation_service,
+                sandbox_service,
+                sandbox_spec_service,
+            )
+            if isinstance(ctx, JSONResponse):
+                raise HTTPException(
+                    status_code=ctx.status_code,
+                    detail=f'Conversation {conversation_id} is not reachable',
+                )
+            if ctx is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail='Sandbox is paused; resume it before listing files.',
+                )
+
+            cwd = _resolve_workspace_dir(path, ctx, repository)
+            data = await asyncio.shield(
+                _shared_workspace_listing(conversation_id, cwd, ctx)
+            )
+    except TimeoutError as e:
+        if not deadline.expired():
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail='Timed out listing workspace files.',
         ) from e
 
     if not isinstance(data, dict) or data.get('exit_code') != 0:

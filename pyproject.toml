@@ -1,6 +1,6 @@
 [project]
 name = "openhands-ai"
-version = "1.100.0"
+version = "1.104.0"
 description = "OpenHands Enterprise: the OpenHands app server plus the SaaS/enterprise server that runs on top of it"
 requires-python = ">=3.12,<3.14"
 
@@ -33,7 +33,7 @@ dependencies = [
   "e2b==2.64.0",
   "fastapi",
   "fastmcp>=4.2.0,<5",
-  "filelock>=4.2.12",
+  "filelock>=4.3.0",
   "gitpython==3.2.1",
   "google-api-python-client>=2.202.0",              # For Google Sheets API
   "google-auth-httplib2==0.4.4",                    # For Google Sheets authentication
@@ -54,17 +54,17 @@ dependencies = [
   "jupyter-kernel-gateway==3.0.1",
   "k8s-agent-sandbox[async]==1.0.12",
   "kubernetes>=37.0.3",
-  "libtmux>=0.64.0",
+  "libtmux>=0.67.0",
   "limits==5.8.0",
-  "litellm==1.108.3",                               # Exact pin; openhands-sdk 1.65.0 requires litellm>=1.108.3,<1.109. Bump explicitly when upgrading to ensure only the tested version is used.
+  "litellm==1.108.3",                               # Exact pin; openhands-sdk 1.63.1 requires litellm>=1.108.3,<1.109. Bump explicitly when upgrading to ensure only the tested version is used.
   "lmnr>=0.7.20",
   "mcp==2.3.0",
   "memory-profiler==0.61.0",
   "numpy==2.5.5",
   "openai==2.33.0",                                 # Pin because litellm 1.84.1 requires 2.33.0 and is incompatible with >=1.100.0 (BerriAI/litellm#13711). litellm 1.94.0 allows >=2.20.0, so this pin could be relaxed but is kept for stability.
-  "openhands-agent-server==1.65.0",
-  "openhands-sdk==1.65.0",
-  "openhands-tools==1.65.0",
+  "openhands-agent-server==1.66.0",
+  "openhands-sdk==1.66.0",
+  "openhands-tools==1.66.0",
   "opentelemetry-api==1.39.1",
   "opentelemetry-exporter-otlp-proto-grpc==1.39.1",
   "orjson==3.13.0",                                 # Pinned to fix CVE-2025-67221
@@ -109,7 +109,7 @@ dependencies = [
   "shellingham==1.5.4",
   "slack-sdk==3.48.0",
   "sqlalchemy[asyncio]==2.1.9",
-  "sse-starlette==3.7.0",
+  "sse-starlette==3.7.1",
   "starlette==1.10.0",
   "stripe==17.1.0",
   "tenacity==9.1.4",
