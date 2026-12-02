@@ -850,6 +850,9 @@ class Settings(BaseModel):
     # ``active_agent_profile_sandbox_grouping_strategy``); it only rebuilds the
     # archive path of a conversation that predates path pinning.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
+    # The sandbox spec a user saved in Application settings before the setting
+    # was removed (OHE-4264). Nothing reads it: a new sandbox takes its spec
+    # from the Agent Profile (see ``active_agent_profile_sandbox_spec_id``).
     default_sandbox_spec_id: str | None = None
     llm_profiles: LLMProfiles = Field(
         default_factory=LLMProfiles,

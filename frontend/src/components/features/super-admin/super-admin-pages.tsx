@@ -19,6 +19,7 @@ import {
   useSetFactoriesEnabled,
   useSetGithubRepoSearchScopedToInstallations,
   useSetOrgMcpServersEnabled,
+  useSetOrgSandboxSpecsEnabled,
   useSetServiceAccountsEnabled,
   useUpdateSetupState,
 } from "#/hooks/mutation/use-super-admin-mutations";
@@ -52,6 +53,7 @@ import { SuperAdminDashboard } from "./super-admin-dashboard";
 import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
+import { OrgSandboxSpecLimitsSetting } from "./org-sandbox-spec-limits-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
 import { CreatePasswordUserModal } from "./create-password-user-modal";
@@ -832,6 +834,12 @@ export function SuperAdminInstance() {
     useSetFactoriesEnabled();
   const { mutate: setCanvasAppsEnabled, isPending: isSettingCanvasApps } =
     useSetCanvasAppsEnabled();
+  const orgSandboxSpecsEnabled =
+    config?.feature_flags?.enable_org_sandbox_specs === true;
+  const {
+    mutate: setOrgSandboxSpecsEnabled,
+    isPending: isSettingOrgSandboxSpecs,
+  } = useSetOrgSandboxSpecsEnabled();
   const {
     mutate: setGithubRepoSearchScoped,
     isPending: isSettingGithubRepoSearchScope,
@@ -903,6 +911,20 @@ export function SuperAdminInstance() {
       >
         {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_CANVAS_APPS)}
       </SettingsSwitch>
+      <div className="flex flex-col gap-1">
+        <SettingsSwitch
+          testId="super-admin-instance-enable-org-sandbox-specs"
+          isToggled={orgSandboxSpecsEnabled}
+          isDisabled={isSettingOrgSandboxSpecs}
+          onToggle={(enabled) => setOrgSandboxSpecsEnabled(enabled)}
+        >
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS)}
+        </SettingsSwitch>
+        <p className="text-xs text-[var(--oh-muted)]">
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT)}
+        </p>
+      </div>
+      {orgSandboxSpecsEnabled ? <OrgSandboxSpecLimitsSetting /> : null}
       <div className="flex flex-col gap-1">
         <SettingsSwitch
           testId="super-admin-instance-scope-github-repo-search"

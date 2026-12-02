@@ -416,9 +416,6 @@ async def resolver_sandbox_factory(async_session_maker, monkeypatch):
 
         def build(context, backend='docker'):
             monkeypatch.setattr(
-                context, 'get_default_sandbox_spec_id', AsyncMock(return_value=None)
-            )
-            monkeypatch.setattr(
                 context,
                 'get_agent_profile_sandbox_spec_id',
                 AsyncMock(return_value=None),

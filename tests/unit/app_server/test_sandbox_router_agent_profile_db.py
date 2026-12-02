@@ -222,7 +222,6 @@ class _RecordingSandboxService:
     async def _start(self, sandbox_spec_id=None, profile_sandbox=None, **_):
         spec = await resolve_sandbox_spec(
             sandbox_spec_id,
-            await self.user_context.get_default_sandbox_spec_id(),
             self.spec_service,
             logging.getLogger(__name__),
             agent_profile_spec_lookup(self.user_context, profile_sandbox),

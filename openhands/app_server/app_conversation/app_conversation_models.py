@@ -611,6 +611,14 @@ class AppConversationStartTask(OpenHandsModel):
     sandbox_id: str | None = Field(
         default=None, description='The id of the sandbox, if READY'
     )
+    sandbox_from_warm_pool: bool | None = Field(
+        default=None,
+        description=(
+            'Whether the sandbox this task started was taken from a warm pool '
+            'rather than newly created. None when the task reused a sandbox or '
+            'the provider does not report it.'
+        ),
+    )
     agent_server_url: str | None = Field(
         default=None, description='The agent server url, if READY'
     )

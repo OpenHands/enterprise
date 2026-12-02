@@ -161,10 +161,10 @@ async def start_sandbox_with_agent_profile(
 
     The profile resolves as a conversation launch with it would in the
     caller's effective organization, so a profile that cannot launch is
-    refused here, before anything is allocated. Its sandbox spec wins over the
-    caller's saved default; a profile without one gets the organization's
-    default, then the deployment's. With Agent Profiles off, the sandbox
-    starts as ``POST ''`` would and ``agent_profile_id`` is None.
+    refused here, before anything is allocated. A profile without a sandbox
+    spec gets the organization's default, then the deployment's. With Agent
+    Profiles off, the sandbox starts as ``POST ''`` would and
+    ``agent_profile_id`` is None.
     """
     from server.licensing.limits import require_can_start_conversation
 
