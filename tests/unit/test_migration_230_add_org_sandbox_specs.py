@@ -1,4 +1,4 @@
-"""Real-DB test for migration 229: org-owned sandbox specs and their limits."""
+"""Real-DB test for migration 230: org-owned sandbox specs and their limits."""
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
@@ -15,7 +15,7 @@ def test_upgrade_leaves_existing_specs_without_an_owner(
 ):
     # Arrange
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '228'
+        test_database.server, test_database.name, 'downgrade', '229'
     )
     with engine.begin() as conn:
         conn.execute(
@@ -28,7 +28,7 @@ def test_upgrade_leaves_existing_specs_without_an_owner(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '229'
+        test_database.server, test_database.name, 'upgrade', '230'
     )
 
     # Assert
@@ -48,7 +48,7 @@ def test_downgrade_drops_the_owner_and_the_limits(
 ):
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '228'
+        test_database.server, test_database.name, 'downgrade', '229'
     )
 
     # Assert

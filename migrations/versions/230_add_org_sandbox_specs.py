@@ -2,8 +2,8 @@
 
 Existing specs have no owner, so they stay managed by Super Admins only.
 
-Revision ID: 229
-Revises: 228
+Revision ID: 230
+Revises: 229
 Create Date: 2026-12-02
 """
 
@@ -12,8 +12,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '229'
-down_revision: str | None = '228'
+revision: str = '230'
+down_revision: str | None = '229'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
