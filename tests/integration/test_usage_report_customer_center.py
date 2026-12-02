@@ -71,24 +71,27 @@ def run_compose_usage_report() -> WorkerRelease:
     )
 
 
-def test_staff_see_the_compose_workers_release(page: Page):
-    account_url = os.getenv('CUSTOMER_CENTER_E2E_ACCOUNT_URL')
-    staff_email = os.getenv('CUSTOMER_CENTER_E2E_STAFF_EMAIL')
-    staff_password = os.getenv('CUSTOMER_CENTER_E2E_STAFF_PASSWORD')
-    if not (account_url and staff_email and staff_password):
-        pytest.skip(
-            'Configure CUSTOMER_CENTER_E2E_ACCOUNT_URL, CUSTOMER_CENTER_E2E_STAFF_EMAIL, '
-            'and CUSTOMER_CENTER_E2E_STAFF_PASSWORD for the local Compose test.'
-        )
+_ACCOUNT_URL = os.getenv('CUSTOMER_CENTER_E2E_ACCOUNT_URL', '')
+_STAFF_EMAIL = os.getenv('CUSTOMER_CENTER_E2E_STAFF_EMAIL', '')
+_STAFF_PASSWORD = os.getenv('CUSTOMER_CENTER_E2E_STAFF_PASSWORD', '')
 
-    page.goto(urljoin(account_url, '/signin'))
-    page.get_by_label('Work email').fill(staff_email)
-    page.get_by_label('Password', exact=True).fill(staff_password)
+
+@pytest.mark.skipif(
+    not (_ACCOUNT_URL and _STAFF_EMAIL and _STAFF_PASSWORD),
+    reason=(
+        'Configure CUSTOMER_CENTER_E2E_ACCOUNT_URL, CUSTOMER_CENTER_E2E_STAFF_EMAIL, '
+        'and CUSTOMER_CENTER_E2E_STAFF_PASSWORD for the local Compose test.'
+    ),
+)
+def test_staff_see_the_compose_workers_release(page: Page):
+    page.goto(urljoin(_ACCOUNT_URL, '/signin'))
+    page.get_by_label('Work email').fill(_STAFF_EMAIL)
+    page.get_by_label('Password', exact=True).fill(_STAFF_PASSWORD)
     page.get_by_role('button', name='Sign in', exact=True).click()
     expect(page.get_by_role('link', name='Accounts', exact=True)).to_be_visible()
 
     release = run_compose_usage_report()
-    page.goto(account_url)
+    page.goto(_ACCOUNT_URL)
 
     install = page.get_by_role('region', name=release.instance_id, exact=True)
     version = install.get_by_text('Current version', exact=True).locator('..')
