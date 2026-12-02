@@ -130,7 +130,6 @@ class SandboxSpecServiceInjector(
 
 async def resolve_sandbox_spec(
     sandbox_spec_id: str | None,
-    user_default_spec_id: str | None,
     sandbox_spec_service: SandboxSpecService,
     logger: logging.Logger,
     profile_spec_lookup: ProfileSpecLookup | None = None,
@@ -139,27 +138,16 @@ async def resolve_sandbox_spec(
 
     Resolution order:
     1. ``sandbox_spec_id`` (caller-explicit) — not found is a hard error.
-    2. ``user_default_spec_id`` (user preference) — if missing, log a warning
-       and fall through.
-    3. ``profile_spec_lookup()`` (the Agent Profile's sandbox spec), awaited
-       only when no tier above chose a spec — if missing, log a warning and
+    2. ``profile_spec_lookup()`` (the Agent Profile's sandbox spec), awaited
+       only when no explicit spec was given — if missing, log a warning and
        fall through.
-    4. System default (first spec returned by the service).
+    3. System default (first spec returned by the service).
     """
     if sandbox_spec_id is not None:
         spec = await sandbox_spec_service.get_sandbox_spec(sandbox_spec_id)
         if spec is None:
             raise ValueError(f'Sandbox Spec {sandbox_spec_id!r} not found')
         return spec
-
-    if user_default_spec_id is not None:
-        spec = await sandbox_spec_service.get_sandbox_spec(user_default_spec_id)
-        if spec is not None:
-            return spec
-        logger.warning(
-            'User default sandbox spec %r not found; falling back.',
-            user_default_spec_id,
-        )
 
     profile_spec_id = await profile_spec_lookup() if profile_spec_lookup else None
     if profile_spec_id is not None:

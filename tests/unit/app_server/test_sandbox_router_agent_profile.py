@@ -151,7 +151,6 @@ class _SandboxService:
     async def _start(self, sandbox_spec_id=None, profile_sandbox=None, **_):
         spec = await resolve_sandbox_spec(
             sandbox_spec_id,
-            await self.user_context.get_default_sandbox_spec_id(),
             self.spec_service,
             logging.getLogger(__name__),
             agent_profile_spec_lookup(self.user_context, profile_sandbox),
@@ -285,7 +284,7 @@ def test_profiles_off_starts_as_the_plain_route_with_a_null_echo(org_a):
     response, start, _seen = _start(org, ids['small'], profiles_enabled=False)
 
     assert response.status_code == 200
-    assert response.json()['sandbox_spec_id'] == PERSONAL
+    assert response.json()['sandbox_spec_id'] == ORG_DEFAULT
     assert response.json()['agent_profile_id'] is None
     assert start.await_args.args == ()
     assert start.await_args.kwargs == {}
@@ -308,7 +307,7 @@ def test_the_plain_route_is_unchanged(org_a):
     )
 
     assert response.status_code == 200
-    assert response.json()['sandbox_spec_id'] == PERSONAL
+    assert response.json()['sandbox_spec_id'] == ORG_DEFAULT
     assert 'agent_profile_id' not in response.json()
     assert seen.override_calls == []
     assert start.await_args.args == (None,)
