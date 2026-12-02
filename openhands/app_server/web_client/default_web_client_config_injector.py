@@ -463,6 +463,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_canvas_apps': await _resolve_flag_or_env(
                     'ENABLE_CANVAS_APPS', False
                 ),
+                'enable_org_sandbox_specs': await _resolve_flag_or_env(
+                    'ENABLE_ORG_SANDBOX_SPECS', False
+                ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
                 'enable_litellm': enable_litellm,
                 # LiteLLM off means BYOK is the only LLM source; force it on
