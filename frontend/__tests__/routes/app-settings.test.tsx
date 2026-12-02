@@ -132,6 +132,16 @@ describe("Content", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("should not offer a sandbox grouping strategy", async () => {
+    renderAppSettingsScreen();
+
+    await screen.findByTestId("enable-sound-notifications-switch");
+
+    expect(
+      screen.queryByTestId("sandbox-grouping-strategy-input"),
+    ).not.toBeInTheDocument();
+  });
+
   it("should render the language options", async () => {
     renderAppSettingsScreen();
 
@@ -181,6 +191,25 @@ describe("Form submission", () => {
         user_consents_to_analytics: true,
         enable_sound_notifications: true,
       }),
+    );
+  });
+
+  it("should not send a sandbox grouping strategy", async () => {
+    const saveSettingsSpy = vi.spyOn(SettingsService, "saveSettings");
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      sandbox_grouping_strategy: "GROUP_BY_NEWEST",
+    });
+    renderAppSettingsScreen();
+
+    await userEvent.click(
+      await screen.findByTestId("enable-sound-notifications-switch"),
+    );
+    await userEvent.click(await screen.findByTestId("submit-button"));
+
+    await waitFor(() => expect(saveSettingsSpy).toHaveBeenCalled());
+    expect(saveSettingsSpy.mock.calls[0][0]).not.toHaveProperty(
+      "sandbox_grouping_strategy",
     );
   });
 

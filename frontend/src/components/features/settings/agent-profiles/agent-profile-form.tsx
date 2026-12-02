@@ -12,7 +12,12 @@ import { SettingsInput } from "#/components/features/settings/settings-input";
 import { SettingsSwitch } from "#/components/features/settings/settings-switch";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
 import { I18nKey } from "#/i18n/declaration";
-import type { SettingsFieldSchema, SettingsSchema } from "#/types/settings";
+import {
+  SandboxGroupingStrategyOptions,
+  type SandboxGroupingStrategy,
+  type SettingsFieldSchema,
+  type SettingsSchema,
+} from "#/types/settings";
 import { Typography } from "#/ui/typography";
 import { CUSTOM_PRESET, detectPreset } from "#/utils/acp-agent-form";
 import {
@@ -38,8 +43,9 @@ import {
 } from "./profile-behavior-form";
 import { ProfileScopeList, type ProfileScopeItem } from "./profile-scope-list";
 
-// Sentinel dropdown key for "no spec": real spec ids are image references.
-const DEFAULT_SANDBOX_SPEC_KEY = "__deployment_default__";
+// Sentinel dropdown key for "the deployment default": real spec ids are image
+// references, and no grouping strategy is named this.
+const DEPLOYMENT_DEFAULT_KEY = "__deployment_default__";
 
 interface AgentProfileFormProps {
   state: AgentProfileFormState;
@@ -187,7 +193,7 @@ export function AgentProfileForm({
   // be seen and replaced; launches skip it and saving it is rejected.
   const sandboxSpecItems = [
     {
-      key: DEFAULT_SANDBOX_SPEC_KEY,
+      key: DEPLOYMENT_DEFAULT_KEY,
       label: t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER),
     },
     ...sandboxSpecIds.map((id) => ({ key: id, label: id })),
@@ -283,13 +289,13 @@ export function AgentProfileForm({
             I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER,
           )}
           items={sandboxSpecItems}
-          selectedKey={state.sandboxSpecId ?? DEFAULT_SANDBOX_SPEC_KEY}
+          selectedKey={state.sandboxSpecId ?? DEPLOYMENT_DEFAULT_KEY}
           isLoading={sandboxSpecsLoading}
           isDisabled={isDisabled}
           onSelectionChange={(key) =>
             onChange({
               sandboxSpecId:
-                key && key !== DEFAULT_SANDBOX_SPEC_KEY ? String(key) : null,
+                key && key !== DEPLOYMENT_DEFAULT_KEY ? String(key) : null,
             })
           }
           wrapperClassName="w-full min-w-0 xl:max-w-[calc(50%-0.5rem)]"
@@ -300,6 +306,37 @@ export function AgentProfileForm({
         >
           {t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_HINT)}
         </Typography.Text>
+      </section>
+
+      {/* How new conversations share running sandboxes; empty = the deployment default */}
+      <section className="grid gap-4 xl:grid-cols-2">
+        <SettingsDropdownInput
+          testId="agent-profile-sandbox-grouping-strategy"
+          name="agent-profile-sandbox-grouping-strategy"
+          label={t(I18nKey.SETTINGS$SANDBOX_GROUPING_STRATEGY)}
+          items={[
+            {
+              key: DEPLOYMENT_DEFAULT_KEY,
+              label: t(
+                I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER,
+              ),
+            },
+            ...Object.keys(SandboxGroupingStrategyOptions).map((key) => ({
+              key,
+              label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
+            })),
+          ]}
+          selectedKey={state.sandboxGroupingStrategy ?? DEPLOYMENT_DEFAULT_KEY}
+          isDisabled={isDisabled}
+          onSelectionChange={(key) =>
+            onChange({
+              sandboxGroupingStrategy:
+                key && key !== DEPLOYMENT_DEFAULT_KEY
+                  ? (String(key) as SandboxGroupingStrategy)
+                  : null,
+            })
+          }
+        />
       </section>
 
       {/* OpenHands: tools — the standard set shaped by two switches, or a hand-picked list */}

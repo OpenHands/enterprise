@@ -11,6 +11,7 @@ import {
   newAgentProfileFormState,
 } from "#/components/features/settings/agent-profiles/agent-profile-form-state";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
+import type { SandboxGroupingStrategy } from "#/types/settings";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -157,6 +158,103 @@ describe("Agent Profile sandbox image", () => {
         "SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_UNAVAILABLE:registry.example/gone:1",
       );
     });
+  });
+});
+
+describe("Agent Profile sandbox grouping strategy", () => {
+  const credentialForm: AcpCredentialForm = {
+    fields: [],
+    values: {},
+    setValue: () => {},
+    secretExists: () => false,
+    hasValueFor: () => false,
+    conflicts: [],
+    isDirty: false,
+    save: async () => true,
+    reset: () => {},
+    isSaving: false,
+  };
+
+  function renderForm(sandboxGroupingStrategy: SandboxGroupingStrategy | null) {
+    const onChange = vi.fn();
+    render(
+      <AgentProfileForm
+        state={{ ...newAgentProfileFormState(deps), sandboxGroupingStrategy }}
+        onChange={onChange}
+        isDisabled={false}
+        isAcpEnabled={false}
+        acpProviders={[]}
+        llmProfiles={[]}
+        schema={null}
+        tools={[]}
+        mcpServers={[]}
+        secrets={[]}
+        skills={[]}
+        credentialForm={credentialForm}
+      />,
+    );
+    return onChange;
+  }
+
+  async function openDropdown() {
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByTestId("agent-profile-sandbox-grouping-strategy"),
+    );
+    return user;
+  }
+
+  it("round-trips the stored strategy and clears it to the deployment default", () => {
+    const state = agentProfileFormStateFromProfile(
+      {
+        agent_kind: "openhands",
+        id: "p1",
+        name: "reviewer",
+        revision: 1,
+        llm_profile_ref: "Default",
+        sandbox_grouping_strategy: "GROUP_BY_NEWEST",
+      },
+      deps,
+    );
+
+    expect(state.sandboxGroupingStrategy).toBe("GROUP_BY_NEWEST");
+    expect(
+      buildAgentProfileSaveInput(state, deps).sandbox_grouping_strategy,
+    ).toBe("GROUP_BY_NEWEST");
+    expect(
+      buildAgentProfileSaveInput(
+        { ...state, sandboxGroupingStrategy: null },
+        deps,
+      ).sandbox_grouping_strategy,
+    ).toBeNull();
+  });
+
+  it("sets the strategy picked from the dropdown", async () => {
+    const onChange = renderForm(null);
+
+    const user = await openDropdown();
+    await user.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$SANDBOX_GROUPING_GROUP_BY_NEWEST",
+      }),
+    );
+
+    expect(onChange).toHaveBeenCalledWith({
+      sandboxGroupingStrategy: "GROUP_BY_NEWEST",
+    });
+  });
+
+  it("offers a deployment-default option that resets the strategy", async () => {
+    const onChange = renderForm("GROUP_BY_NEWEST");
+
+    const user = await openDropdown();
+    await user.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER",
+      }),
+    );
+
+    expect(onChange).toHaveBeenCalledWith({ sandboxGroupingStrategy: null });
   });
 });
 

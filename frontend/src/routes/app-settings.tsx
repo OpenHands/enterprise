@@ -21,10 +21,6 @@ import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message"
 import { AppSettingsInputsSkeleton } from "#/components/features/settings/app-settings/app-settings-inputs-skeleton";
 import { AboutSection } from "#/components/features/settings/app-settings/about-section";
 import { useConfig } from "#/hooks/query/use-config";
-import {
-  SandboxGroupingStrategy,
-  SandboxGroupingStrategyOptions,
-} from "#/types/settings";
 import { createPermissionGuard } from "#/utils/org/permission-guard";
 import { useSandboxSpecs } from "#/hooks/query/use-sandbox-specs";
 import { useEffectiveAgentProfileSandboxSpec } from "#/hooks/query/use-effective-agent-profile-image";
@@ -78,12 +74,6 @@ function AppSettingsScreen() {
     solvabilityAnalysisSwitchHasChanged,
     setSolvabilityAnalysisSwitchHasChanged,
   ] = React.useState(false);
-  const [
-    sandboxGroupingStrategyHasChanged,
-    setSandboxGroupingStrategyHasChanged,
-  ] = React.useState(false);
-  const [selectedSandboxGroupingStrategy, setSelectedSandboxGroupingStrategy] =
-    React.useState<SandboxGroupingStrategy | null>(null);
   const [sandboxSpecIdHasChanged, setSandboxSpecIdHasChanged] =
     React.useState(false);
   const [selectedSandboxSpecId, setSelectedSandboxSpecId] = React.useState<
@@ -117,11 +107,6 @@ function AppSettingsScreen() {
     const enableSolvabilityAnalysis =
       formData.get("enable-solvability-analysis-switch")?.toString() === "on";
 
-    const sandboxGroupingStrategy =
-      selectedSandboxGroupingStrategy ||
-      settings?.sandbox_grouping_strategy ||
-      DEFAULT_SETTINGS.sandbox_grouping_strategy;
-
     const defaultSandboxSpecId =
       selectedSandboxSpecId !== undefined
         ? selectedSandboxSpecId
@@ -141,7 +126,6 @@ function AppSettingsScreen() {
       enable_sound_notifications: enableSoundNotifications,
       enable_proactive_conversation_starters: enableProactiveConversations,
       enable_solvability_analysis: enableSolvabilityAnalysis,
-      sandbox_grouping_strategy: sandboxGroupingStrategy,
       default_sandbox_spec_id: defaultSandboxSpecId,
       git_user_name: gitUserName,
       git_user_email: gitUserEmail,
@@ -165,8 +149,6 @@ function AppSettingsScreen() {
         setAnalyticsSwitchHasChanged(false);
         setSoundNotificationsSwitchHasChanged(false);
         setProactiveConversationsSwitchHasChanged(false);
-        setSandboxGroupingStrategyHasChanged(false);
-        setSelectedSandboxGroupingStrategy(null);
         setSandboxSpecIdHasChanged(false);
         setSelectedSandboxSpecId(undefined);
         setGitUserNameHasChanged(false);
@@ -215,15 +197,6 @@ function AppSettingsScreen() {
     );
   };
 
-  const handleSandboxGroupingStrategyChange = (key: React.Key | null) => {
-    const newStrategy = key?.toString() as SandboxGroupingStrategy | undefined;
-    setSelectedSandboxGroupingStrategy(newStrategy || null);
-    const currentStrategy =
-      settings?.sandbox_grouping_strategy ||
-      DEFAULT_SETTINGS.sandbox_grouping_strategy;
-    setSandboxGroupingStrategyHasChanged(newStrategy !== currentStrategy);
-  };
-
   const handleSandboxSpecIdChange = (key: React.Key | null) => {
     const newSpecId = key?.toString() ?? null;
     setSelectedSandboxSpecId(newSpecId);
@@ -252,7 +225,6 @@ function AppSettingsScreen() {
     !soundNotificationsSwitchHasChanged &&
     !proactiveConversationsSwitchHasChanged &&
     !solvabilityAnalysisSwitchHasChanged &&
-    !sandboxGroupingStrategyHasChanged &&
     !sandboxSpecIdHasChanged &&
     !gitUserNameHasChanged &&
     !gitUserEmailHasChanged &&
@@ -327,24 +299,6 @@ function AppSettingsScreen() {
                 {t(I18nKey.SETTINGS$SOLVABILITY_ANALYSIS)}
               </SettingsSwitch>
             )}
-
-            <SettingsDropdownInput
-              testId="sandbox-grouping-strategy-input"
-              name="sandbox-grouping-strategy-input"
-              label={t(I18nKey.SETTINGS$SANDBOX_GROUPING_STRATEGY)}
-              items={Object.keys(SandboxGroupingStrategyOptions).map((key) => ({
-                key,
-                label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
-              }))}
-              selectedKey={
-                selectedSandboxGroupingStrategy ||
-                settings.sandbox_grouping_strategy ||
-                DEFAULT_SETTINGS.sandbox_grouping_strategy
-              }
-              isClearable={false}
-              onSelectionChange={handleSandboxGroupingStrategyChange}
-              wrapperClassName="w-full min-w-0"
-            />
 
             <SettingsDropdownInput
               testId="default-sandbox-spec-input"

@@ -666,8 +666,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     export_lock_refresh_interval_seconds: int = 30
     export_lock_required: bool | None = None
     enable_child_conversation_launcher: bool = False
-    # Deployment-configured default grouping strategy, used when a user/org
-    # has not set ``sandbox_grouping_strategy`` on their own settings. See
+    # Deployment-configured default grouping strategy, used when the launched
+    # Agent Profile sets no ``sandbox_grouping_strategy``. See
     # ``_get_sandbox_grouping_strategy``.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
 
@@ -751,17 +751,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
         return system_message_suffix
 
-    async def _get_sandbox_grouping_strategy(self) -> SandboxGroupingStrategy:
+    async def _get_sandbox_grouping_strategy(
+        self, profile_sandbox: AgentProfileSandboxSpec | None = None
+    ) -> SandboxGroupingStrategy:
         """Get the effective sandbox grouping strategy.
 
-        Precedence: the user/org-configured value from settings, else this
-        service's deployment-configured default (``self.sandbox_grouping_strategy``,
-        set via ``LiveStatusAppConversationServiceInjector``), else
-        ``NO_GROUPING``.
+        Precedence: the strategy of the Agent Profile the launch resolved
+        (``profile_sandbox``), else this service's deployment-configured
+        default (``self.sandbox_grouping_strategy``, set via
+        ``LiveStatusAppConversationServiceInjector``), else ``NO_GROUPING``.
         """
-        user_info = await self.user_context.get_user_info()
         return (
-            user_info.sandbox_grouping_strategy
+            (profile_sandbox.grouping_strategy if profile_sandbox else None)
             or self.sandbox_grouping_strategy
             or SandboxGroupingStrategy.NO_GROUPING
         )
@@ -1055,8 +1056,16 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_spec_id = getattr(
                 user, 'active_agent_profile_sandbox_spec_id', None
             )
+            profile_grouping_strategy = getattr(
+                user, 'active_agent_profile_sandbox_grouping_strategy', None
+            )
             profile_sandbox = AgentProfileSandboxSpec(
-                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
+                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None,
+                grouping_strategy=(
+                    profile_grouping_strategy
+                    if isinstance(profile_grouping_strategy, SandboxGroupingStrategy)
+                    else None
+                ),
             )
             async for updated_task in self._wait_for_sandbox_start(
                 task, profile_sandbox=profile_sandbox
@@ -1085,7 +1094,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             conversation_id = request.conversation_id or uuid4()
 
             # Setup working dir based on grouping
-            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy()
+            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy(
+                profile_sandbox
+            )
             working_dir = grouped_workspace_dir(
                 sandbox_spec.working_dir,
                 sandbox_grouping_strategy,
@@ -1656,15 +1667,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 result[stored_conversation.sandbox_id].append(stored_conversation.id)
         return result
 
-    async def _find_running_sandbox_for_user(self) -> SandboxInfo | None:
+    async def _find_running_sandbox_for_user(
+        self, profile_sandbox: AgentProfileSandboxSpec | None = None
+    ) -> SandboxInfo | None:
         """Find a running sandbox for the current user based on the grouping strategy.
+
+        Args:
+            profile_sandbox: The launch's resolved Agent Profile, which may set
+                the grouping strategy.
 
         Returns:
             SandboxInfo if a running sandbox is found, None otherwise.
         """
         try:
             user_id = await self.user_context.get_user_id()
-            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy()
+            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy(
+                profile_sandbox
+            )
 
             # If no grouping, return None to force creation of a new sandbox
             if sandbox_grouping_strategy == SandboxGroupingStrategy.NO_GROUPING:
@@ -1896,7 +1915,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 await self._require_selectable_sandbox_spec(requested_spec_id)
             # An explicit spec never reuses a grouped sandbox.
             sandbox = (
-                await self._find_running_sandbox_for_user()
+                await self._find_running_sandbox_for_user(profile_sandbox)
                 if requested_spec_id is None
                 else None
             )
@@ -4951,8 +4970,8 @@ class LiveStatusAppConversationServiceInjector(AppConversationServiceInjector):
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = Field(
         default=None,
         description=(
-            'Deployment-wide default sandbox grouping strategy, used when a '
-            'user/org has not explicitly configured one. Falls back to '
+            'Deployment-wide default sandbox grouping strategy, used when the '
+            'launched Agent Profile does not set one. Falls back to '
             'NO_GROUPING when unset.'
         ),
     )
