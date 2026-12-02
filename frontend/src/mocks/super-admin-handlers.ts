@@ -455,6 +455,10 @@ export const SUPER_ADMIN_HANDLERS = [
     });
   }),
 
+  http.get("/api/admin/directory/user-credits/capability", () =>
+    HttpResponse.json({ supported: true, reason: null }),
+  ),
+
   http.get("/api/admin/directory/users", ({ request }) => {
     ensureFreshSaAdminState(request);
     return HttpResponse.json(

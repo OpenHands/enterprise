@@ -27,6 +27,7 @@ import {
   useSuperAdminOrganizations,
   useSuperAdmins,
   useSuperAdminTeamOrganizations,
+  useSuperAdminUserCreditCapability,
   useSuperAdminUsers,
 } from "#/hooks/query/use-super-admin";
 import { useClampPage } from "#/hooks/use-clamp-page";
@@ -400,6 +401,8 @@ export function SuperAdminUsers() {
     mintLinkOpen || managedUserId !== null,
   );
   const grant = useGrantSuperAdmin();
+  const { data: creditCapability } = useSuperAdminUserCreditCapability();
+  const creditBumpsSupported = creditCapability?.supported === true;
 
   const users: SuperAdminUserRow[] = useMemo(
     () =>
@@ -545,7 +548,9 @@ export function SuperAdminUsers() {
           },
           {
             key: "credits",
-            header: t(I18nKey.SUPER_ADMIN$COL_CREDIT_BUMPS),
+            header: creditBumpsSupported
+              ? t(I18nKey.SUPER_ADMIN$COL_CREDIT_BUMPS)
+              : t(I18nKey.SUPER_ADMIN$COL_CREDIT_BUMPS_DISABLED),
             className: cn("w-[11%]", USER_TABLE_CELL_CLASS_NAME),
             render: (row) => row.creditBumpCount ?? 0,
           },
@@ -578,6 +583,11 @@ export function SuperAdminUsers() {
                       label: t(I18nKey.SUPER_ADMIN$USER_CREDITS_BUMP_ACTION),
                       testId: `super-admin-bump-credits-${row.id}`,
                       onSelect: () => setUserForCreditBump(row),
+                      isDisabled: !creditBumpsSupported,
+                      title: !creditBumpsSupported
+                        ? creditCapability?.reason ||
+                          t(I18nKey.SUPER_ADMIN$USER_CREDITS_UNSUPPORTED)
+                        : undefined,
                     },
                     {
                       label: t(I18nKey.SUPER_ADMIN$GRANT_ADMIN),
@@ -631,7 +641,7 @@ export function SuperAdminUsers() {
           onClose={() => setManagedUserId(null)}
         />
       ) : null}
-      {userForCreditBump ? (
+      {userForCreditBump && creditBumpsSupported ? (
         <SuperAdminUserCreditsModal
           user={userForCreditBump}
           onClose={() => setUserForCreditBump(null)}

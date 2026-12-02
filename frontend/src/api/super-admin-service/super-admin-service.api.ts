@@ -71,6 +71,11 @@ export interface SuperAdminApiUser {
   last_credit_bump_at?: string | null;
 }
 
+export interface SuperAdminUserCreditCapability {
+  supported: boolean;
+  reason: string | null;
+}
+
 export interface SuperAdminUserCredits {
   user_id: string;
   email: string | null;
@@ -175,6 +180,13 @@ export const superAdminService = {
   getUser: async ({ userId }: { userId: string }) => {
     const { data } = await openHands.get<SuperAdminApiUser>(
       `/api/admin/directory/users/${userId}`,
+    );
+    return data;
+  },
+
+  getUserCreditCapability: async () => {
+    const { data } = await openHands.get<SuperAdminUserCreditCapability>(
+      `/api/admin/directory/user-credits/capability`,
     );
     return data;
   },

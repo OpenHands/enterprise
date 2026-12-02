@@ -2256,6 +2256,14 @@ async def test_bump_user_credits_records_success(
             AsyncMock(return_value=True),
         ),
         patch(
+            'server.services.user_credit_bump_service.LITE_LLM_API_URL',
+            'http://litellm.example',
+        ),
+        patch(
+            'server.services.user_credit_bump_service.LITE_LLM_API_KEY',
+            'test-master-key',
+        ),
+        patch(
             'server.services.user_credit_bump_service.LiteLlmManager.get_team',
             get_team,
         ),
@@ -2301,3 +2309,46 @@ async def test_bump_user_credits_rejects_non_positive_amount(
         )
 
     assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_user_credit_capability_reports_disabled_litellm(
+    mock_app, grant_manage_super_admins
+):
+    with patch(
+        'server.services.user_credit_bump_service.is_litellm_enabled',
+        AsyncMock(return_value=False),
+    ):
+        async with _client(mock_app) as client:
+            resp = await client.get('/api/admin/directory/user-credits/capability')
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        'supported': False,
+        'reason': 'LiteLLM is disabled for this deployment',
+    }
+
+
+@pytest.mark.asyncio
+async def test_user_credit_capability_reports_supported_litellm(
+    mock_app, grant_manage_super_admins
+):
+    with (
+        patch(
+            'server.services.user_credit_bump_service.is_litellm_enabled',
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            'server.services.user_credit_bump_service.LITE_LLM_API_URL',
+            'http://litellm.example',
+        ),
+        patch(
+            'server.services.user_credit_bump_service.LITE_LLM_API_KEY',
+            'test-master-key',
+        ),
+    ):
+        async with _client(mock_app) as client:
+            resp = await client.get('/api/admin/directory/user-credits/capability')
+
+    assert resp.status_code == 200
+    assert resp.json() == {'supported': True, 'reason': None}

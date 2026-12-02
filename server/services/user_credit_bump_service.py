@@ -11,10 +11,16 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.constants import LITE_LLM_API_KEY, LITE_LLM_API_URL
 from storage.lite_llm_manager import LiteLlmManager, is_litellm_enabled
 from storage.user import ACCOUNT_TYPE_SERVICE, User
 from storage.user_credit_bump import UserCreditBump
 from storage.user_credit_bump_store import UserCreditBumpStore
+
+
+class UserCreditCapability(BaseModel):
+    supported: bool
+    reason: str | None = None
 
 
 class UserCreditSummary(BaseModel):
@@ -103,11 +109,32 @@ class UserCreditBumpService:
             )
         return user
 
-    async def _require_litellm(self) -> None:
+    @staticmethod
+    async def get_capability() -> UserCreditCapability:
         if not await is_litellm_enabled():
+            return UserCreditCapability(
+                supported=False,
+                reason='LiteLLM is disabled for this deployment',
+            )
+        if not LITE_LLM_API_URL:
+            return UserCreditCapability(
+                supported=False,
+                reason='LiteLLM API URL is not configured',
+            )
+        if not LITE_LLM_API_KEY:
+            return UserCreditCapability(
+                supported=False,
+                reason='LiteLLM API key is not configured',
+            )
+        return UserCreditCapability(supported=True)
+
+    async def _require_litellm(self) -> None:
+        capability = await self.get_capability()
+        if not capability.supported:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail='LiteLLM is not enabled for this deployment',
+                detail=capability.reason
+                or 'LiteLLM is not available for this deployment',
             )
 
     async def _resolve_team(self, user: User) -> _ResolvedTeam:

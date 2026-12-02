@@ -54,6 +54,7 @@ from server.services.org_member_service import OrgMemberService
 from server.services.user_credit_bump_service import (
     UserCreditBumpResult,
     UserCreditBumpService,
+    UserCreditCapability,
     UserCreditSummary,
 )
 from server.verified_models.default_profile import DEFAULT_LLM_PROFILE_NAME
@@ -634,6 +635,16 @@ async def get_admin_user(
             status_code=status.HTTP_404_NOT_FOUND, detail='User not found'
         )
     return await _admin_user_response(user)
+
+
+@instance_admin_router.get(
+    '/directory/user-credits/capability',
+    response_model=UserCreditCapability,
+)
+async def get_user_credit_capability(
+    _caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> UserCreditCapability:
+    return await UserCreditBumpService.get_capability()
 
 
 @instance_admin_router.get(

@@ -13,6 +13,7 @@ export const SUPER_ADMIN_QUERY_KEYS = {
   users: ["super-admin", "users"] as const,
   instanceSettings: ["super-admin", "instance-settings"] as const,
   setupState: ["super-admin", "setup-state"] as const,
+  userCreditCapability: ["super-admin", "user-credit-capability"] as const,
   userCredits: ["super-admin", "user-credits"] as const,
 };
 
@@ -81,6 +82,14 @@ export const useSuperAdminUser = (userId: string | null | undefined) =>
     queryKey: [...SUPER_ADMIN_QUERY_KEYS.users, "detail", userId] as const,
     queryFn: () => superAdminService.getUser({ userId: userId as string }),
     enabled: !!userId,
+  });
+
+export const useSuperAdminUserCreditCapability = () =>
+  useQuery({
+    queryKey: SUPER_ADMIN_QUERY_KEYS.userCreditCapability,
+    queryFn: () => superAdminService.getUserCreditCapability(),
+    staleTime: 60_000,
+    meta: { disableToast: true },
   });
 
 export const useSuperAdminUserCredits = (

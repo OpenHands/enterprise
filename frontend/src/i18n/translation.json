@@ -44368,5 +44368,39 @@
     "de": "Could not bump credits for this user.",
     "uk": "Could not bump credits for this user.",
     "ca": "Could not bump credits for this user."
+  },
+  "SUPER_ADMIN$COL_CREDIT_BUMPS_DISABLED": {
+    "en": "Credit bumps unavailable",
+    "ja": "Credit bumps unavailable",
+    "zh-CN": "Credit bumps unavailable",
+    "zh-TW": "Credit bumps unavailable",
+    "ko-KR": "Credit bumps unavailable",
+    "no": "Credit bumps unavailable",
+    "it": "Credit bumps unavailable",
+    "pt": "Credit bumps unavailable",
+    "es": "Credit bumps unavailable",
+    "ar": "Credit bumps unavailable",
+    "fr": "Credit bumps unavailable",
+    "tr": "Credit bumps unavailable",
+    "de": "Credit bumps unavailable",
+    "uk": "Credit bumps unavailable",
+    "ca": "Credit bumps unavailable"
+  },
+  "SUPER_ADMIN$USER_CREDITS_UNSUPPORTED": {
+    "en": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "ja": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "zh-CN": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "zh-TW": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "ko-KR": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "no": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "it": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "pt": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "es": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "ar": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "fr": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "tr": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "de": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "uk": "Credit bumping requires LiteLLM to be enabled and configured.",
+    "ca": "Credit bumping requires LiteLLM to be enabled and configured."
   }
 }
