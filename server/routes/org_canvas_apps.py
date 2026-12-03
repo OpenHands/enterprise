@@ -81,7 +81,9 @@ MAX_STORAGE_VALUE_BYTES = 1024 * 1024
 _STORAGE_KEY = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
 MAX_STORAGE_KEY_LENGTH = 256
 # Agent Canvas's local backend saves a segment as '<segment>.json', which must
-# fit a 255-byte file name, so a key stored here also works there.
+# fit a 255-byte file name, so a key stored here also works there. For the same
+# reason only the last segment may end in '.json': key 'a' is the file 'a.json'
+# there, so key 'a.json/b' could not sit next to it.
 MAX_STORAGE_KEY_SEGMENT_LENGTH = 250
 
 # The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
@@ -475,20 +477,23 @@ def _storage(
 
 
 def _check_storage_key(key: str) -> None:
+    segments = key.split('/')
     if (
         len(key) > MAX_STORAGE_KEY_LENGTH
         or not _STORAGE_KEY.fullmatch(key)
         or any(
             segment in ('.', '..') or len(segment) > MAX_STORAGE_KEY_SEGMENT_LENGTH
-            for segment in key.split('/')
+            for segment in segments
         )
+        or any(segment.endswith('.json') for segment in segments[:-1])
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
                 f'Invalid key. Use 1 to {MAX_STORAGE_KEY_LENGTH} letters, digits, '
                 "'.', '_', '-' and '/', with no empty, '.' or '..' segment and "
-                f'at most {MAX_STORAGE_KEY_SEGMENT_LENGTH} characters per segment.'
+                f'at most {MAX_STORAGE_KEY_SEGMENT_LENGTH} characters per segment. '
+                "Only the last segment may end in '.json'."
             ),
         )
 

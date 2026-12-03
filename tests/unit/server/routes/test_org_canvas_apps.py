@@ -891,6 +891,8 @@ class TestOrgCanvasAppStorage:
             'x' * 128 + '/' + 'x' * 128,
             'x' * 251,
             'a/' + 'x' * 251,
+            'a.json/b',
+            'a/b.json/c',
             'a%20b',
             'caf%C3%A9',
             'a%3Fb',
@@ -909,6 +911,8 @@ class TestOrgCanvasAppStorage:
             'too-long',
             'segment-too-long',
             'last-segment-too-long',
+            'json-segment',
+            'inner-json-segment',
             'space',
             'non-ascii',
             'question-mark',
@@ -932,7 +936,17 @@ class TestOrgCanvasAppStorage:
 
     @pytest.mark.parametrize(
         'key',
-        ['a', 'x' * 250, 'x' * 250 + '/' + 'x' * 5, 'A-z_0.9/b..c/.d/e.', '...', '_/-'],
+        [
+            'a',
+            'x' * 250,
+            'x' * 250 + '/' + 'x' * 5,
+            'A-z_0.9/b..c/.d/e.',
+            '...',
+            '_/-',
+            'a.json',
+            'a/b.json',
+            'a.jsonx/b',
+        ],
     )
     async def test_a_valid_key_is_accepted(self, storage_client, org_id, key):
         # Act
