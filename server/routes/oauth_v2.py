@@ -805,6 +805,9 @@ async def oauth_v2_callback(
     redirect_url = state_data.redirect_url or '/'
 
     if state_data.mode == 'login':
+        # Sets first_login_at and last_login_at, as the legacy Keycloak callback does.
+        await UserStore.record_login(user_id)
+
         # Mirror the legacy Keycloak callback: derive ``accepted_tos`` from
         # the user row so the cookie reflects the real TOS state, and
         # redirect to the TOS page when it has not been accepted yet.
