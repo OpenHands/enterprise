@@ -41,8 +41,9 @@ export interface MarketplaceCheckResponse {
   // How a repository that passed will be read: through its marketplace file,
   // as a plain folder of skills, or as a plugin whose skills alone will load.
   layout?: "marketplace" | "skills" | "plugin" | null;
-  // With "ok": visibility as the git provider reports it for this user; null
-  // when the provider could not confirm it (never a guess).
+  // With "ok": visibility as the git provider reports it for this user
+  // ("private" means not public: private or internal); null when the
+  // provider could not confirm it (never a guess).
   visibility?: "public" | "private" | null;
 }
 

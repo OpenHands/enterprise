@@ -472,3 +472,29 @@ async def test_check_result_never_carries_the_token(case):
     dumped = result.model_dump_json()
     assert _TOKEN not in dumped
     assert 'svc-reader' not in dumped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', CASES, ids=lambda c: c.id)
+async def test_provider_error_text_never_reaches_logs_or_the_result(case, caplog):
+    """A provider client's error can echo the request: log only its class."""
+    leaky = RuntimeError(
+        f'401 for https://x-token-auth:{_TOKEN}@{case.api_host}/acme/skills '
+        f'headers={{"Authorization": "Bearer {_TOKEN}"}}'
+    )
+    provider, git = FakeProvider(None, error=leaky), FakeGit()
+    caplog.set_level('DEBUG', logger='openhands')
+
+    result = await _run_check(case, provider, git)
+
+    assert result.visibility is None
+    # Every record, including the clone path's when the API failure stops
+    # the clone on a self-hosted host (the check then reports not found and
+    # never asks for visibility).
+    logged = '\n'.join(r.getMessage() for r in caplog.records)
+    if result.status == 'ok':
+        assert 'Could not confirm marketplace repository visibility' in logged
+        assert 'error=RuntimeError' in logged
+    for leaked in (_TOKEN, 'Authorization', 'Bearer', 'x-token-auth'):
+        assert leaked not in logged
+        assert leaked not in result.model_dump_json()

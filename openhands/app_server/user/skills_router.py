@@ -855,7 +855,7 @@ async def _confirmed_visibility(
     provider the source names (or whose host it matches). Anything the
     provider does not establish returns ``None``: unknown, never "private".
     """
-    provider: ProviderType | None
+    provider: ProviderType | None = None
     try:
         matched = await _match_url_source_to_provider(source, user_context)
         if matched is not None:
@@ -884,7 +884,13 @@ async def _confirmed_visibility(
             return None
         return 'public' if details.is_public else 'private'
     except Exception as e:  # noqa: BLE001 - visibility is informational only
-        logger.debug(f'Could not confirm marketplace repository visibility: {e}')
+        # Only the provider and the exception class: a provider client's
+        # exception text can echo request URLs, headers or response bodies.
+        logger.debug(
+            'Could not confirm marketplace repository visibility '
+            f'(provider={provider.value if provider else "unknown"}, '
+            f'error={type(e).__name__})'
+        )
         return None
 
 

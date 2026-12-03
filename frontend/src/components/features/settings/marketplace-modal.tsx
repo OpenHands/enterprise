@@ -26,10 +26,10 @@ const checkAllowsSave = (result: MarketplaceCheckResponse) =>
 const isPluginWithoutMarketplace = (result?: MarketplaceCheckResponse) =>
   result?.status === "ok" && result.layout === "plugin";
 
-// The git provider confirmed the repository is private. An org marketplace
-// then loads only for members whose own Git access can read it, so it is saved
-// on a second click, after the admin has seen why. A check that could not
-// confirm visibility never counts as private.
+// The git provider reports the repository is not public (private or
+// internal). An org marketplace then loads only for members whose own Git
+// access can read it, so it is saved on a second click, after the admin has
+// seen why. A check that could not confirm visibility never counts.
 const isConfirmedPrivate = (result?: MarketplaceCheckResponse) =>
   result?.status === "ok" && result.visibility === "private";
 
