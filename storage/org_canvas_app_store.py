@@ -6,15 +6,20 @@ for themselves. Callers authorize who may add or remove an app.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, exists, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
 from storage.database import a_session_maker
-from storage.org_canvas_app import StoredOrgCanvasApp, StoredOrgMemberCanvasApp
+from storage.org_canvas_app import (
+    StoredCanvasAppBundle,
+    StoredOrgCanvasApp,
+    StoredOrgMemberCanvasApp,
+)
 
 
 class OrgCanvasAppAlreadyExistsError(Exception):
@@ -55,8 +60,27 @@ class OrgCanvasAppStore:
             )
             return [(app, app.name in enabled) for app in apps]
 
-    async def create(self, app: StoredOrgCanvasApp) -> None:
+    async def create(self, app: StoredOrgCanvasApp, bundle: bytes) -> None:
+        """Add the app with ``bundle`` as its entrypoint.
+
+        The entrypoint is stored once for every organization that approves the
+        same code.
+        """
+        sha256 = hashlib.sha256(bundle).hexdigest()
         async with a_session_maker() as session:
+            # DO UPDATE rather than DO NOTHING: it locks the bundle row until
+            # this transaction ends, so ``delete`` cannot remove it before the
+            # app below references it. If ``delete`` removes it first, the
+            # insert is retried and stores it again.
+            await session.execute(
+                pg_insert(StoredCanvasAppBundle)
+                .values(sha256=sha256, content=bundle)
+                .on_conflict_do_update(
+                    index_elements=[StoredCanvasAppBundle.sha256],
+                    set_={'sha256': sha256},
+                )
+            )
+            app.bundle_sha256 = sha256
             session.add(app)
             try:
                 await session.commit()
@@ -66,17 +90,48 @@ class OrgCanvasAppStore:
     async def delete(self, name: str) -> bool:
         """Remove the app, and with it every member's enablement of it.
 
+        Its entrypoint goes too, unless another organization's app uses it.
         Returns whether the organization had an app of that name.
         """
         async with a_session_maker() as session:
+            # Lock the bundle row first, the same order ``create`` takes its
+            # locks in. While it is held no app can start or finish
+            # referencing the bundle, so the check below sees every app that
+            # references it.
+            sha256 = (
+                await session.execute(
+                    select(StoredCanvasAppBundle.sha256)
+                    .join(
+                        StoredOrgCanvasApp,
+                        StoredOrgCanvasApp.bundle_sha256
+                        == StoredCanvasAppBundle.sha256,
+                    )
+                    .where(
+                        StoredOrgCanvasApp.org_id == self.org_id,
+                        StoredOrgCanvasApp.name == name,
+                    )
+                    .with_for_update(of=StoredCanvasAppBundle)
+                )
+            ).scalar_one_or_none()
+            if sha256 is None:
+                return False
             result = await session.execute(
                 delete(StoredOrgCanvasApp).where(
                     StoredOrgCanvasApp.org_id == self.org_id,
                     StoredOrgCanvasApp.name == name,
+                    StoredOrgCanvasApp.bundle_sha256 == sha256,
+                )
+            )
+            if result.rowcount == 0:
+                return False
+            await session.execute(
+                delete(StoredCanvasAppBundle).where(
+                    StoredCanvasAppBundle.sha256 == sha256,
+                    ~exists().where(StoredOrgCanvasApp.bundle_sha256 == sha256),
                 )
             )
             await session.commit()
-        return result.rowcount > 0
+        return True
 
     async def set_enabled(self, user_id: UUID, name: str, enabled: bool) -> None:
         """Switch the app on or off for ``user_id`` only."""
@@ -101,13 +156,33 @@ class OrgCanvasAppStore:
                 )
             await session.commit()
 
-    async def get_bundle(self, name: str) -> bytes | None:
+    async def get_bundle_sha256(self, name: str) -> str | None:
+        """The SHA-256 of the app's entrypoint, without loading the entrypoint."""
         async with a_session_maker() as session:
             return (
                 await session.execute(
-                    select(StoredOrgCanvasApp.bundle).where(
+                    select(StoredOrgCanvasApp.bundle_sha256).where(
                         StoredOrgCanvasApp.org_id == self.org_id,
                         StoredOrgCanvasApp.name == name,
                     )
                 )
             ).scalar_one_or_none()
+
+    async def get_bundle(self, name: str) -> tuple[str, bytes] | None:
+        """The app's entrypoint and its SHA-256."""
+        async with a_session_maker() as session:
+            row = (
+                await session.execute(
+                    select(StoredCanvasAppBundle.sha256, StoredCanvasAppBundle.content)
+                    .join(
+                        StoredOrgCanvasApp,
+                        StoredOrgCanvasApp.bundle_sha256
+                        == StoredCanvasAppBundle.sha256,
+                    )
+                    .where(
+                        StoredOrgCanvasApp.org_id == self.org_id,
+                        StoredOrgCanvasApp.name == name,
+                    )
+                )
+            ).one_or_none()
+            return None if row is None else (row.sha256, row.content)

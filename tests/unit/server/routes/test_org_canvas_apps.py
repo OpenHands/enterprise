@@ -7,7 +7,9 @@ that gates every route, and the store error mapping. The store itself is
 covered by ``tests/unit/storage/test_org_canvas_app_store.py``.
 """
 
+import hashlib
 import json
+import os
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ from httpx import ASGITransport, AsyncClient
 
 from openhands.app_server.user_auth import get_user_id
 from server.routes.org_canvas_apps import (
+    MAX_BUNDLE_BYTES,
     org_canvas_apps_router,
     user_context_dependency,
     validate_canvas_apps_enabled,
@@ -37,6 +40,8 @@ from storage.org_canvas_app_store import (
 TEST_USER_ID = str(uuid.uuid4())
 FLAG = 'ENABLE_CANVAS_APPS'
 BUNDLE = 'export function activate() {}\n'
+BUNDLE_SHA256 = hashlib.sha256(BUNDLE.encode()).hexdigest()
+ETAG = f'"{BUNDLE_SHA256}"'
 MANIFEST = {
     'schema_version': 1,
     'name': 'board',
@@ -270,11 +275,44 @@ class TestInstallOrgCanvasApp:
         assert body['resolved_ref'] == commit
         # Approving an app switches it on for nobody.
         assert body['enabled'] is False
-        (stored,) = store.create.call_args.args
+        stored, bundle = store.create.call_args.args
         assert stored.org_id == org_id
-        assert stored.bundle == BUNDLE.encode()
+        assert bundle == BUNDLE.encode()
         assert stored.resolved_ref == commit
         assert not clone.path.exists()
+
+    @pytest.mark.parametrize(
+        ('size', 'expected'),
+        [
+            (MAX_BUNDLE_BYTES, status.HTTP_200_OK),
+            (MAX_BUNDLE_BYTES + 1, status.HTTP_422_UNPROCESSABLE_ENTITY),
+        ],
+    )
+    def test_entrypoint_size_limit_is_16_mb(
+        self, mock_app, org_id, clone, size, expected
+    ):
+        # Arrange
+        clone.commit()
+        os.truncate(clone.package / 'extension.js', size)
+        store = _store(create=AsyncMock(return_value=None))
+
+        # Act
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_store(store),
+            _patch_clone(clone.path),
+        ):
+            response = _install(mock_app, org_id)
+
+        # Assert
+        assert response.status_code == expected
+        if expected == status.HTTP_200_OK:
+            assert len(store.create.call_args.args[1]) == MAX_BUNDLE_BYTES
+        else:
+            assert '16 MB' in response.json()['detail']
+            store.create.assert_not_called()
 
     def test_app_with_a_managed_backend_is_refused(self, mock_app, org_id, clone):
         # Arrange
@@ -494,14 +532,22 @@ class TestUninstallOrgCanvasApp:
 
 
 class TestOrgCanvasAppBundle:
-    def _get(self, mock_app, org_id):
+    def _get(self, mock_app, org_id, if_none_match: str | None = None):
+        headers = {} if if_none_match is None else {'If-None-Match': if_none_match}
         return TestClient(mock_app).get(
-            f'/api/organizations/{org_id}/canvas-extensions/installed/board/bundle'
+            f'/api/organizations/{org_id}/canvas-extensions/installed/board/bundle',
+            headers=headers,
+        )
+
+    def _store(self) -> MagicMock:
+        return _store(
+            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
+            get_bundle=AsyncMock(return_value=(BUNDLE_SHA256, BUNDLE.encode())),
         )
 
     def test_member_loads_the_stored_entrypoint_as_javascript(self, mock_app, org_id):
         # Arrange
-        store = _store(get_bundle=AsyncMock(return_value=BUNDLE.encode()))
+        store = self._store()
 
         # Act
         with _patch_role('member'), _patch_store(store):
@@ -511,10 +557,88 @@ class TestOrgCanvasAppBundle:
         assert response.status_code == status.HTTP_200_OK
         assert response.text == BUNDLE
         assert response.headers['content-type'].startswith('text/javascript')
+        assert response.headers['etag'] == ETAG
+        assert response.headers['cache-control'] == 'private, no-cache'
+        assert 'immutable' not in response.headers['cache-control']
 
-    def test_app_the_org_does_not_have_returns_404(self, mock_app, org_id):
+    @pytest.mark.parametrize(
+        'if_none_match',
+        [
+            ETAG,
+            f'W/{ETAG}',
+            f'"older", {ETAG}',
+            f' "older" ,, W/{ETAG} , ',
+            '*',
+        ],
+    )
+    def test_unchanged_entrypoint_is_not_sent_again(
+        self, mock_app, org_id, if_none_match
+    ):
         # Arrange
-        store = _store(get_bundle=AsyncMock(return_value=None))
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_304_NOT_MODIFIED
+        assert response.content == b''
+        assert response.headers['etag'] == ETAG
+        assert response.headers['cache-control'] == 'private, no-cache'
+        store.get_bundle.assert_not_called()
+
+    @pytest.mark.parametrize(
+        'if_none_match',
+        [
+            '"older"',
+            BUNDLE_SHA256,
+            f'{ETAG} "older"',
+            '"older", *',
+            f'"{BUNDLE_SHA256[:-1]}"',
+        ],
+    )
+    def test_entrypoint_is_sent_when_the_tag_does_not_match(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert response.text == BUNDLE
+        assert response.headers['etag'] == ETAG
+
+    @pytest.mark.parametrize('if_none_match', [None, '*', ETAG])
+    def test_app_the_org_does_not_have_returns_404(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange
+        store = _store(
+            get_bundle_sha256=AsyncMock(return_value=None),
+            get_bundle=AsyncMock(return_value=None),
+        )
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert 'etag' not in response.headers
+
+    def test_app_removed_while_its_entrypoint_is_read_returns_404(
+        self, mock_app, org_id
+    ):
+        # Arrange
+        store = _store(
+            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
+            get_bundle=AsyncMock(return_value=None),
+        )
 
         # Act
         with _patch_role('member'), _patch_store(store):

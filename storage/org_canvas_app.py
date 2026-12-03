@@ -1,8 +1,10 @@
 """Agent Canvas Apps approved for an organization, and who enabled them (OHE-3773).
 
 An approved app is stored as the manifest and entrypoint of the exact commit
-that was fetched, so members only ever load that code. A member row means that
-member has the app enabled; removing the app removes those rows with it.
+that was fetched, so members only ever load that code. Each entrypoint is
+stored once, keyed by its SHA-256, and shared by every organization that
+approved the same code. A member row means that member has the app enabled;
+removing the app removes those rows with it.
 """
 
 from datetime import datetime
@@ -22,6 +24,20 @@ from sqlalchemy.orm import Mapped, mapped_column
 from storage.base import Base
 
 
+class StoredCanvasAppBundle(Base):
+    """An app entrypoint, stored once whichever organizations approved it.
+
+    Removing an app removes its entrypoint once no other app uses it. Deleting
+    an organization cascades past that, so its entrypoints stay behind.
+    """
+
+    __tablename__ = 'canvas_app_bundle'
+
+    # Lowercase hex SHA-256 of ``content``; also the bundle's ETag.
+    sha256: Mapped[str] = mapped_column(String, primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+
 class StoredOrgCanvasApp(Base):
     __tablename__ = 'org_canvas_app'
 
@@ -34,8 +50,10 @@ class StoredOrgCanvasApp(Base):
     resolved_ref: Mapped[str] = mapped_column(String, nullable=False)
     repo_path: Mapped[str | None] = mapped_column(String, nullable=True)
     manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    # The entrypoint file. Deferred so listing the apps does not load it.
-    bundle: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, deferred=True)
+    # The entrypoint file.
+    bundle_sha256: Mapped[str] = mapped_column(
+        ForeignKey('canvas_app_bundle.sha256'), nullable=False, index=True
+    )
     installed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )

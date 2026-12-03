@@ -1,13 +1,16 @@
 """Real-DB tests for OrgCanvasAppStore (Agent Canvas Apps approved for an org)."""
 
+import asyncio
+import hashlib
 from datetime import UTC, datetime
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select, text
+from sqlalchemy.orm import sessionmaker
 
-from storage.org_canvas_app import StoredOrgCanvasApp
+from storage.org_canvas_app import StoredCanvasAppBundle, StoredOrgCanvasApp
 from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
@@ -20,6 +23,8 @@ ORG_ID = UUID('d4444444-4444-4444-4444-444444444444')
 ALICE = UUID('d5555555-5555-5555-5555-555555555555')
 BOB = UUID('d6666666-6666-6666-6666-666666666666')
 BUNDLE = b'export function activate() {}\n'
+BUNDLE_SHA256 = hashlib.sha256(BUNDLE).hexdigest()
+OTHER_BUNDLE = b'export function activate() { return 1 }\n'
 
 
 def _app(name: str = 'board', org_id: UUID = ORG_ID) -> StoredOrgCanvasApp:
@@ -37,7 +42,6 @@ def _app(name: str = 'board', org_id: UUID = ORG_ID) -> StoredOrgCanvasApp:
             'version': '0.1.0',
             'entrypoint': 'extension.js',
         },
-        bundle=BUNDLE,
         installed_at=datetime(2026, 11, 27, tzinfo=UTC),
     )
 
@@ -78,7 +82,7 @@ async def _enabled(store: OrgCanvasAppStore, user_id: UUID) -> dict[str, bool]:
 
 async def test_a_member_switches_an_app_on_for_themselves_only(store, members):
     # Arrange
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
 
     # Act
     await store.set_enabled(ALICE, 'board', True)
@@ -90,7 +94,7 @@ async def test_a_member_switches_an_app_on_for_themselves_only(store, members):
 
 async def test_a_member_switches_an_app_off_again(store, members):
     # Arrange
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
     await store.set_enabled(ALICE, 'board', True)
 
     # Act
@@ -107,16 +111,16 @@ async def test_an_app_the_org_does_not_have_cannot_be_switched_on(store, members
 
 async def test_an_org_cannot_have_two_apps_of_the_same_name(store):
     # Arrange
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
 
     # Act / Assert
     with pytest.raises(OrgCanvasAppAlreadyExistsError):
-        await store.create(_app('board'))
+        await store.create(_app('board'), BUNDLE)
 
 
 async def test_removing_an_app_switches_it_off_for_every_member(store, members):
     # Arrange
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
     await store.set_enabled(ALICE, 'board', True)
     await store.set_enabled(BOB, 'board', True)
 
@@ -127,7 +131,7 @@ async def test_removing_an_app_switches_it_off_for_every_member(store, members):
     assert removed is True
     assert await _enabled(store, ALICE) == {}
     # Approving the same name again does not bring anyone's choice back.
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
     assert await _enabled(store, ALICE) == {'board': False}
     assert await _enabled(store, BOB) == {'board': False}
 
@@ -138,21 +142,21 @@ async def test_removing_an_app_the_org_does_not_have_reports_nothing_removed(sto
 
 async def test_the_stored_entrypoint_is_served_until_the_app_is_removed(store):
     # Arrange
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
 
     # Act
     stored = await store.get_bundle('board')
     await store.delete('board')
 
     # Assert
-    assert stored == BUNDLE
+    assert stored == (BUNDLE_SHA256, BUNDLE)
     assert await store.get_bundle('board') is None
 
 
 async def test_apps_belong_to_one_org(store, members, async_session_maker, create_org):
     # Arrange
     other_org = create_org()
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
 
     # Act
     with patch('storage.org_canvas_app_store.a_session_maker', async_session_maker):
@@ -169,7 +173,7 @@ async def test_a_member_with_an_app_switched_on_can_still_leave_the_org(
     store, members, session_maker
 ):
     # Arrange
-    await store.create(_app('board'))
+    await store.create(_app('board'), BUNDLE)
     await store.set_enabled(ALICE, 'board', True)
     await store.set_enabled(BOB, 'board', True)
 
@@ -184,3 +188,159 @@ async def test_a_member_with_an_app_switched_on_can_still_leave_the_org(
 
     # Assert
     assert await _enabled(store, BOB) == {'board': True}
+
+
+def _stored_bundles(session_maker: sessionmaker) -> set[str]:
+    with session_maker() as session:
+        return set(session.execute(select(StoredCanvasAppBundle.sha256)).scalars())
+
+
+@pytest.fixture
+def other_store(store, create_org) -> OrgCanvasAppStore:
+    """The store of a second organization."""
+    return OrgCanvasAppStore(create_org().id)
+
+
+async def test_orgs_approving_the_same_code_share_one_stored_entrypoint(
+    store, other_store, session_maker
+):
+    # Act
+    await store.create(_app('board'), BUNDLE)
+    await other_store.create(_app('board', other_store.org_id), BUNDLE)
+
+    # Assert
+    assert _stored_bundles(session_maker) == {BUNDLE_SHA256}
+    assert await store.get_bundle_sha256('board') == BUNDLE_SHA256
+    assert await other_store.get_bundle('board') == (BUNDLE_SHA256, BUNDLE)
+
+
+async def test_different_code_is_stored_separately(store, other_store, session_maker):
+    # Act
+    await store.create(_app('board'), BUNDLE)
+    await other_store.create(_app('board', other_store.org_id), OTHER_BUNDLE)
+
+    # Assert
+    other_sha256 = hashlib.sha256(OTHER_BUNDLE).hexdigest()
+    assert _stored_bundles(session_maker) == {BUNDLE_SHA256, other_sha256}
+    assert await other_store.get_bundle('board') == (other_sha256, OTHER_BUNDLE)
+
+
+async def test_removing_an_app_keeps_the_entrypoint_another_org_uses(
+    store, other_store, session_maker
+):
+    # Arrange
+    await store.create(_app('board'), BUNDLE)
+    await other_store.create(_app('board', other_store.org_id), BUNDLE)
+
+    # Act
+    removed = await store.delete('board')
+
+    # Assert
+    assert removed is True
+    assert await store.get_bundle_sha256('board') is None
+    assert await other_store.get_bundle('board') == (BUNDLE_SHA256, BUNDLE)
+    assert _stored_bundles(session_maker) == {BUNDLE_SHA256}
+
+
+async def test_removing_the_last_app_using_an_entrypoint_removes_it(
+    store, other_store, session_maker
+):
+    # Arrange
+    await store.create(_app('board'), BUNDLE)
+    await store.create(_app('notes'), BUNDLE)
+    await other_store.create(_app('board', other_store.org_id), OTHER_BUNDLE)
+
+    # Act
+    await store.delete('board')
+    kept_while_notes_uses_it = _stored_bundles(session_maker)
+    await store.delete('notes')
+
+    # Assert
+    other_sha256 = hashlib.sha256(OTHER_BUNDLE).hexdigest()
+    assert kept_while_notes_uses_it == {BUNDLE_SHA256, other_sha256}
+    assert _stored_bundles(session_maker) == {other_sha256}
+
+
+async def test_an_app_can_be_approved_again_after_its_entrypoint_was_removed(
+    store, session_maker
+):
+    # Arrange
+    await store.create(_app('board'), BUNDLE)
+    await store.delete('board')
+
+    # Act
+    await store.create(_app('board'), BUNDLE)
+
+    # Assert
+    assert await store.get_bundle('board') == (BUNDLE_SHA256, BUNDLE)
+    assert _stored_bundles(session_maker) == {BUNDLE_SHA256}
+
+
+async def _until_sessions_wait_on_a_lock(
+    session_maker: sessionmaker, count: int
+) -> None:
+    for _ in range(200):
+        with session_maker() as session:
+            waiting = session.execute(
+                text(
+                    'SELECT count(*) FROM pg_stat_activity '
+                    'WHERE datname = current_database() '
+                    "AND wait_event_type = 'Lock'"
+                )
+            ).scalar_one()
+        if waiting >= count:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f'fewer than {count} sessions wait on a lock')
+
+
+async def test_an_install_racing_the_removal_of_its_entrypoint_stores_it_again(
+    store, other_store, async_session_maker, session_maker
+):
+    # Arrange
+    await store.create(_app('board'), BUNDLE)
+
+    # Act: a removal of the last app using the entrypoint has deleted it but
+    # not committed yet when another org approves the same code.
+    async with async_session_maker() as removal:
+        await removal.execute(
+            delete(StoredOrgCanvasApp).where(StoredOrgCanvasApp.org_id == ORG_ID)
+        )
+        await removal.execute(delete(StoredCanvasAppBundle))
+        install = asyncio.create_task(
+            other_store.create(_app('board', other_store.org_id), BUNDLE)
+        )
+        await _until_sessions_wait_on_a_lock(session_maker, 1)
+        await removal.commit()
+    await install
+
+    # Assert
+    assert await other_store.get_bundle('board') == (BUNDLE_SHA256, BUNDLE)
+
+
+async def test_a_removal_racing_an_install_of_the_same_code_keeps_the_entrypoint(
+    store, other_store, async_session_maker, session_maker
+):
+    # Arrange
+    await store.create(_app('board'), BUNDLE)
+
+    # Act: hold the other org's row so its install stops after storing the
+    # entrypoint and before adding its app, then remove the last app using it.
+    async with async_session_maker() as blocker:
+        await blocker.execute(
+            text('SELECT 1 FROM org WHERE id = :id FOR UPDATE'),
+            {'id': other_store.org_id},
+        )
+        install = asyncio.create_task(
+            other_store.create(_app('board', other_store.org_id), BUNDLE)
+        )
+        await _until_sessions_wait_on_a_lock(session_maker, 1)
+        removal = asyncio.create_task(store.delete('board'))
+        await _until_sessions_wait_on_a_lock(session_maker, 2)
+        await blocker.rollback()
+    await install
+    removed = await removal
+
+    # Assert
+    assert removed is True
+    assert await other_store.get_bundle('board') == (BUNDLE_SHA256, BUNDLE)

@@ -14,13 +14,14 @@ managed backend is refused: there is no agent-server here to run it.
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import ValidationError
 
 from openhands.agent_server.canvas_extensions.installed import (
@@ -62,7 +63,13 @@ from storage.org_store import OrgStore
 
 # The largest entrypoint an app may ship. Agent Canvas imports the whole file
 # into the page, and it is stored in the database.
-MAX_BUNDLE_BYTES = 5 * 1024 * 1024
+MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+
+# One element of an If-None-Match list: an entity tag, or nothing, as lists
+# may hold empty elements (RFC 9110 sections 5.6.1 and 8.8.3).
+_ENTITY_TAG_LIST_ELEMENT = re.compile(
+    r'[ \t]*(?:(?:W/)?"([\x21\x23-\x7e\x80-\xff]*)")?[ \t]*(?:,|\Z)'
+)
 
 user_context_dependency = depends_user_context()
 
@@ -273,11 +280,10 @@ async def install_org_canvas_app(
         resolved_ref=fetched.resolved_ref,
         repo_path=registration.repo_path,
         manifest=fetched.manifest.model_dump(mode='json'),
-        bundle=fetched.bundle,
         installed_at=utc_now(),
     )
     try:
-        await OrgCanvasAppStore(org_id).create(app)
+        await OrgCanvasAppStore(org_id).create(app, fetched.bundle)
     except OrgCanvasAppAlreadyExistsError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -347,17 +353,62 @@ async def uninstall_org_canvas_app(
     )
 
 
+def _none_match(if_none_match: str, etag: str) -> bool:
+    """Whether an If-None-Match value names the entity tag ``"<etag>"``.
+
+    Follows RFC 9110 section 13.1.2: ``*`` names any current representation,
+    and tags compare weakly, so ``W/"x"`` names ``"x"`` too. A malformed
+    value names nothing.
+    """
+    if if_none_match.strip(' \t') == '*':
+        return True
+    opaque_tags: set[str | None] = set()
+    position = 0
+    while position < len(if_none_match):
+        element = _ENTITY_TAG_LIST_ELEMENT.match(if_none_match, position)
+        if element is None:
+            return False
+        opaque_tags.add(element.group(1))
+        position = element.end()
+    return etag in opaque_tags
+
+
+def _bundle_cache_headers(sha256: str) -> dict[str, str]:
+    return {'ETag': f'"{sha256}"', 'Cache-Control': 'private, no-cache'}
+
+
 @org_canvas_apps_router.get('/{org_id}/canvas-extensions/installed/{name}/bundle')
 async def get_org_canvas_app_bundle(
     org_id: UUID,
     name: str,
     user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    if_none_match: str | None = Header(default=None),
 ) -> Response:
-    """Serve an approved app's stored entrypoint. Available to all org members."""
-    bundle = await OrgCanvasAppStore(org_id).get_bundle(name)
+    """Serve an approved app's stored entrypoint. Available to all org members.
+
+    The ETag is the entrypoint's SHA-256. Browsers revalidate on every load
+    and get 304 Not Modified while the app is unchanged. The URL names no
+    revision, so the response is never ``immutable``.
+    """
+    store = OrgCanvasAppStore(org_id)
+    sha256 = await store.get_bundle_sha256(name)
+    bundle = None
+    if sha256 is not None:
+        if if_none_match is not None and _none_match(if_none_match, sha256):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers=_bundle_cache_headers(sha256),
+            )
+        bundle = await store.get_bundle(name)
     if bundle is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Canvas extension '{name}' bundle not found",
         )
-    return Response(content=bundle, media_type='text/javascript')
+    # The ETag comes from the same read as the content, so they always agree.
+    sha256, content = bundle
+    return Response(
+        content=content,
+        media_type='text/javascript',
+        headers=_bundle_cache_headers(sha256),
+    )
