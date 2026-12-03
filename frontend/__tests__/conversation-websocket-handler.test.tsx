@@ -22,7 +22,6 @@ import {
   createMockUserMessageEvent,
   createMockConversationErrorEvent,
   createMockServerErrorEvent,
-  createMockAgentErrorEvent,
   createMockBrowserObservationEvent,
   createMockBrowserNavigateActionEvent,
   createMockExecuteBashActionEvent,
@@ -297,6 +296,38 @@ describe("Conversation WebSocket Handler", () => {
           "Your session has expired. Please log in again.",
         );
       });
+    });
+
+    it("shows actionable copy when an auto-load marketplace failed to load", async () => {
+      // The agent-server reports each auto-load marketplace it could not load
+      // (e.g. a private repo this member cannot read) as a non-fatal
+      // ConversationErrorEvent; the conversation keeps running.
+      const detail =
+        "Marketplace 'acme' (https://github.com/acme/private-skills.git) " +
+        "could not be loaded, so its plugin skills, agents and hooks are " +
+        "unavailable: Failed to fetch plugin";
+      const marketplaceError = createMockConversationErrorEvent({
+        code: "MarketplaceLoadError",
+        detail,
+      });
+
+      mswServer.use(
+        wsLink.addEventListener("connection", ({ client, server }) => {
+          server.connect();
+          client.send(JSON.stringify(marketplaceError));
+        }),
+      );
+
+      renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("error-message")).toHaveTextContent(
+          "CONVERSATION$MARKETPLACE_LOAD_FAILED",
+        );
+      });
+      expect(screen.getByTestId("error-message")).toHaveTextContent(
+        "Marketplace 'acme'",
+      );
     });
 
     it("should update error message store on ServerErrorEvent", async () => {

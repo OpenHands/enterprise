@@ -150,6 +150,11 @@ class MarketplaceCheckResponse(BaseModel):
     skill_count: int = 0
     # How a repository that passed will be read, so the client can explain it.
     layout: MarketplaceLayout | None = None
+    # With ``ok``: the repository's visibility as the git provider reports it
+    # for the checking user. ``None`` when the provider could not confirm it,
+    # so a client never calls a repository private on a guess. A private
+    # marketplace loads only for members whose own Git access can read it.
+    visibility: Literal['public', 'private'] | None = None
 
 
 def _parse_skill_frontmatter(file_path: Path) -> dict | None:
@@ -824,6 +829,42 @@ async def _unconnected_named_provider(
     return provider
 
 
+async def _confirmed_visibility(
+    source: str, user_context: UserContext
+) -> Literal['public', 'private'] | None:
+    """The repository's visibility from the git provider's API, if it says.
+
+    Uses the user's own provider tokens and the provider the source names (or
+    whose host it matches). Any failure returns ``None``: unknown, never
+    "private".
+    """
+    provider: ProviderType | None
+    try:
+        matched = await _match_url_source_to_provider(source, user_context)
+        if matched is not None:
+            provider, repo = matched
+        else:
+            if _split_git_url_source(source) is not None:
+                return None
+            provider = explicit_source_provider(source)
+            _, repo = _parse_marketplace_source(source)
+        if not repo or '/' not in repo or '://' in repo:
+            return None
+        handler = await user_context.get_provider_handler()
+        if provider is not None:
+            if provider not in handler.provider_tokens:
+                return None
+            details = await handler.get_service(
+                provider
+            ).get_repository_details_from_repo_name(repo)
+        else:
+            details = await handler.verify_repo_provider(repo, is_optional=True)
+        return 'public' if details.is_public else 'private'
+    except Exception as e:  # noqa: BLE001 - visibility is informational only
+        logger.debug(f'Could not confirm marketplace repository visibility: {e}')
+        return None
+
+
 @router.post('/marketplace-check', response_model=MarketplaceCheckResponse)
 async def check_marketplace(
     marketplace: MarketplaceRegistration,
@@ -878,4 +919,5 @@ async def check_marketplace(
         plugin_count=len(preview.plugins),
         skill_count=len(preview.skills),
         layout=preview.marketplace_layouts.get(marketplace.name),
+        visibility=await _confirmed_visibility(marketplace.source, user_context),
     )

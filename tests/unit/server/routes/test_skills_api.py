@@ -1412,6 +1412,125 @@ class TestMarketplaceCheck:
         )
 
 
+def _user_context_with_repository(
+    provider: ProviderType,
+    *,
+    is_public: bool | None = None,
+    error: Exception | None = None,
+) -> MagicMock:
+    """A user with a ``provider`` token whose API reports the repo's visibility."""
+    service = MagicMock()
+    if error is not None:
+        service.get_repository_details_from_repo_name = AsyncMock(side_effect=error)
+    else:
+        service.get_repository_details_from_repo_name = AsyncMock(
+            return_value=Repository(
+                id='1',
+                full_name='acme/skills',
+                git_provider=provider,
+                is_public=bool(is_public),
+            )
+        )
+    handler = MagicMock()
+    handler.provider_tokens = {provider: MagicMock()}
+    handler.get_service = MagicMock(return_value=service)
+    user_context = _user_context_with_tokens(provider)
+    user_context.get_provider_handler = AsyncMock(return_value=handler)
+    return user_context
+
+
+class TestMarketplaceCheckVisibility:
+    """A passing check says the repo is private only when the provider says so.
+
+    Members load a private org marketplace only with their own Git access, so
+    the settings UI warns on a confirmed private source, and never on a guess.
+    """
+
+    @pytest.mark.asyncio
+    async def test_private_repository_confirmed_by_the_provider(self):
+        user_context = _user_context_with_repository(
+            ProviderType.GITHUB, is_public=False
+        )
+
+        result, _ = await _check('github:acme/skills', user_context=user_context)
+
+        assert (result.status, result.visibility) == ('ok', 'private')
+        service = user_context.get_provider_handler.return_value.get_service
+        service.assert_called_once_with(ProviderType.GITHUB)
+        service.return_value.get_repository_details_from_repo_name.assert_awaited_once_with(
+            'acme/skills'
+        )
+
+    @pytest.mark.asyncio
+    async def test_public_repository_is_reported_public(self):
+        user_context = _user_context_with_repository(
+            ProviderType.GITHUB, is_public=True
+        )
+
+        result, _ = await _check('github:acme/skills', user_context=user_context)
+
+        assert (result.status, result.visibility) == ('ok', 'public')
+
+    @pytest.mark.asyncio
+    async def test_provider_lookup_failure_is_unknown_not_private(self):
+        user_context = _user_context_with_repository(
+            ProviderType.GITHUB, error=RuntimeError('503 from provider')
+        )
+
+        result, _ = await _check('github:acme/skills', user_context=user_context)
+
+        assert (result.status, result.visibility) == ('ok', None)
+
+    @pytest.mark.asyncio
+    async def test_named_provider_without_a_token_is_unknown(self):
+        """No GitLab token: never ask another provider about a GitLab repo."""
+        user_context = _user_context_with_repository(
+            ProviderType.GITHUB, is_public=False
+        )
+
+        result, _ = await _check(
+            'https://gitlab.com/acme/skills', user_context=user_context
+        )
+
+        assert (result.status, result.visibility) == ('ok', None)
+
+    @pytest.mark.asyncio
+    async def test_url_source_on_a_connected_host_is_looked_up_on_that_provider(
+        self,
+    ):
+        user_context = _user_context_with_repository(
+            ProviderType.GITLAB, is_public=False
+        )
+
+        result, _ = await _check(
+            'https://gitlab.example.com/acme/skills',
+            provider_match=(ProviderType.GITLAB, 'acme/skills'),
+            user_context=user_context,
+        )
+
+        assert (result.status, result.visibility) == ('ok', 'private')
+
+    @pytest.mark.asyncio
+    async def test_failed_check_never_reports_visibility(self):
+        """Not found is ambiguous (private or missing): no visibility claim."""
+        user_context = _user_context_with_repository(
+            ProviderType.GITHUB, is_public=False
+        )
+
+        result, _ = await _check(
+            'github:acme/skills',
+            preview=_preview(errors=[_PRIVATE_CLONE_FAILED]),
+            user_context=user_context,
+        )
+
+        assert (result.status, result.reason, result.visibility) == (
+            'error',
+            'not_found',
+            None,
+        )
+        user_context.get_provider_handler.assert_not_called()
+
+
 def test_marketplace_check_endpoint_validates_and_normalizes(test_client):
     with (
         patch(

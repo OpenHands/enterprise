@@ -53,6 +53,7 @@ import { classifyBudgetOrCreditError, trackError } from "#/utils/error-handler";
 import { useReadConversationFile } from "#/hooks/mutation/use-read-conversation-file";
 import useMetricsStore from "#/stores/metrics-store";
 import { I18nKey } from "#/i18n/declaration";
+import { getMarketplaceLoadErrorMessage } from "#/utils/marketplace-load-error";
 import { useConversationHistory } from "#/hooks/query/use-conversation-history";
 import { setConversationState } from "#/utils/conversation-local-storage";
 
@@ -405,8 +406,12 @@ export function ConversationWebSocketProvider({
               },
             });
             const budgetErrorKey = getBudgetErrorMessageKey(errorEvent.detail);
+            const marketplaceMessage =
+              getMarketplaceLoadErrorMessage(errorEvent);
             if (budgetErrorKey) {
               setErrorMessage(budgetErrorKey);
+            } else if (marketplaceMessage) {
+              setErrorMessage(marketplaceMessage);
             } else {
               setErrorMessage(errorEvent.detail);
             }
@@ -586,8 +591,12 @@ export function ConversationWebSocketProvider({
               },
             });
             const budgetErrorKey = getBudgetErrorMessageKey(errorEvent.detail);
+            const marketplaceMessage =
+              getMarketplaceLoadErrorMessage(errorEvent);
             if (budgetErrorKey) {
               setErrorMessage(budgetErrorKey);
+            } else if (marketplaceMessage) {
+              setErrorMessage(marketplaceMessage);
             } else {
               setErrorMessage(errorEvent.detail);
             }
