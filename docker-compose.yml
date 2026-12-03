@@ -68,6 +68,9 @@ services:
       # The app uses its own password login, so Keycloak is not needed.
       ENABLE_INTEGRATED_IDP: 'true'
       ENABLE_OAUTH_V2_LOGIN: '1'
+      # Azure DevOps repository picker: discover the connected account's organizations.
+      # OPENHANDS_AZURE_DEVOPS_SERVICE_CLS in .env still takes precedence.
+      OPENHANDS_AZURE_DEVOPS_DEFAULT_SERVICE_CLS: integrations.azure_devops.azure_devops_service.ComposeAzureDevOpsService
       ENABLE_SUPER_ADMIN: ${ENABLE_SUPER_ADMIN:-1}
       # Emails in this list (comma separated) are made super admins. If unset, the first user to sign in is automatically made super admins.
       SUPER_ADMIN_EMAILS: ${SUPER_ADMIN_EMAILS:-}
