@@ -750,6 +750,49 @@ describe("MarketplaceModal private organization sources", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("drops the warning when the admin switches the source to personal", async () => {
+    checkSpy.mockResolvedValue(checkResult({ visibility: "private" }));
+    renderWithProviders(
+      <MarketplaceModal {...baseProps} allowScopeSelection />,
+    );
+    const user = userEvent.setup();
+
+    await addOrgMarketplace(user);
+    expect(
+      await screen.findByTestId("marketplace-private-warning"),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByTestId("marketplace-scope-select"),
+      "personal",
+    );
+
+    // The warning and the org note concern org scope only; a personal
+    // marketplace loads with the admin's own access.
+    expect(
+      screen.queryByTestId("marketplace-private-warning"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("marketplace-org-access-note"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("marketplace-save-button")).not.toHaveTextContent(
+      "SETTINGS$MARKETPLACE_SAVE_ANYWAY",
+    );
+
+    // Saving rechecks and saves straight away, as personal.
+    await user.click(screen.getByTestId("marketplace-save-button"));
+
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "acme", scope: "personal" }),
+      ),
+    );
+    expect(checkSpy).toHaveBeenCalledTimes(2);
+    expect(
+      screen.queryByTestId("marketplace-private-warning"),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps the neutral not-found message for an org source it cannot read", async () => {
     checkSpy.mockResolvedValue(
       checkResult({ status: "error", reason: "not_found" }),

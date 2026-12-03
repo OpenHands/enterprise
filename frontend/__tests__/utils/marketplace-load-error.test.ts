@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import translations from "#/i18n/translation.json";
-import { getMarketplaceLoadErrorMessage } from "#/utils/marketplace-load-error";
+import { parseMarketplaceLoadError } from "#/utils/marketplace-load-error";
+import sdkEvent from "../fixtures/marketplace-load-error-event.json";
 
 // The detail the pinned agent-server (SDK 1.66.0) sends for an auto-load
 // marketplace it could not load: its own format, with credentials in the
@@ -29,50 +30,57 @@ const PROVIDER_SOURCES = [
   ["Unresolved owner/repo", "acme/skills"],
 ] as const;
 
-describe("getMarketplaceLoadErrorMessage", () => {
-  it("adds actionable copy naming the marketplace and keeps the detail", () => {
-    const message = getMarketplaceLoadErrorMessage({
-      code: "MarketplaceLoadError",
-      detail: DETAIL,
-    });
+const event = (overrides: Record<string, unknown> = {}) => ({
+  id: "event-1",
+  kind: "ConversationErrorEvent",
+  source: "environment",
+  code: "MarketplaceLoadError",
+  detail: DETAIL,
+  ...overrides,
+});
 
-    expect(message).toContain("CONVERSATION$MARKETPLACE_LOAD_FAILED");
-    expect(message).toContain(DETAIL);
+describe("parseMarketplaceLoadError", () => {
+  it("reads the event the pinned SDK emits", () => {
+    // The fixture is the SDK's own output, checked by the backend contract
+    // test (tests/unit/app_server/test_marketplace_load_error_contract.py).
+    expect(parseMarketplaceLoadError(sdkEvent)).toEqual({
+      eventId: sdkEvent.id,
+      name: "acme",
+      detail: sdkEvent.detail,
+    });
+    expect(sdkEvent.detail).not.toMatch(/synthetic-token|x-token-auth/);
   });
 
   it.each(PROVIDER_SOURCES)(
-    "handles a %s marketplace failure the same way",
+    "reads a %s marketplace failure the same way",
     (_provider, source) => {
       const detail = sdkDetail("acme-skills", source);
 
-      const message = getMarketplaceLoadErrorMessage({
-        code: "MarketplaceLoadError",
+      expect(parseMarketplaceLoadError(event({ detail }))).toEqual({
+        eventId: "event-1",
+        name: "acme-skills",
         detail,
       });
-
-      expect(message).toBe(`CONVERSATION$MARKETPLACE_LOAD_FAILED\n\n${detail}`);
     },
   );
 
-  it("leaves other conversation errors alone", () => {
+  it("ignores every other error", () => {
     expect(
-      getMarketplaceLoadErrorMessage({
-        code: "PluginLoadError",
-        detail: DETAIL,
-      }),
+      parseMarketplaceLoadError(event({ code: "PluginLoadError" })),
     ).toBeNull();
     expect(
-      getMarketplaceLoadErrorMessage({ code: "LLMError", detail: "boom" }),
+      parseMarketplaceLoadError(event({ code: "LLMError", detail: "boom" })),
+    ).toBeNull();
+    expect(
+      parseMarketplaceLoadError(event({ kind: "ServerErrorEvent" })),
     ).toBeNull();
   });
 
-  it("falls back to the raw detail when the marketplace is not named", () => {
+  it("ignores a marketplace error it cannot identify", () => {
     expect(
-      getMarketplaceLoadErrorMessage({
-        code: "MarketplaceLoadError",
-        detail: "unexpected shape",
-      }),
+      parseMarketplaceLoadError(event({ detail: "unexpected shape" })),
     ).toBeNull();
+    expect(parseMarketplaceLoadError(event({ id: undefined }))).toBeNull();
   });
 });
 

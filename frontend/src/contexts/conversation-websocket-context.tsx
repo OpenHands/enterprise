@@ -53,10 +53,8 @@ import { classifyBudgetOrCreditError, trackError } from "#/utils/error-handler";
 import { useReadConversationFile } from "#/hooks/mutation/use-read-conversation-file";
 import useMetricsStore from "#/stores/metrics-store";
 import { I18nKey } from "#/i18n/declaration";
-import {
-  getMarketplaceLoadErrorMessage,
-  isMarketplaceLoadErrorMessage,
-} from "#/utils/marketplace-load-error";
+import { parseMarketplaceLoadError } from "#/utils/marketplace-load-error";
+import { useMarketplaceWarningStore } from "#/stores/marketplace-warning-store";
 import { useConversationHistory } from "#/hooks/query/use-conversation-history";
 import { setConversationState } from "#/utils/conversation-local-storage";
 
@@ -163,9 +161,6 @@ export function ConversationWebSocketProvider({
 
       if (isBudgetError && !isAgentEvent) {
         return; // Keep budget error visible
-      }
-      if (isMarketplaceLoadErrorMessage(currentError)) {
-        return; // Keep until dismissed: later events don't resolve it
       }
 
       removeErrorMessage();
@@ -411,13 +406,18 @@ export function ConversationWebSocketProvider({
                 errorCode: errorEvent.code,
               },
             });
+            const marketplaceWarning = parseMarketplaceLoadError(errorEvent);
             const budgetErrorKey = getBudgetErrorMessageKey(errorEvent.detail);
-            const marketplaceMessage =
-              getMarketplaceLoadErrorMessage(errorEvent);
-            if (budgetErrorKey) {
+            if (marketplaceWarning) {
+              // Non-fatal and kept apart from the error banner: it neither
+              // replaces nor clears the conversation's current error.
+              if (conversationId) {
+                useMarketplaceWarningStore
+                  .getState()
+                  .addMarketplaceWarning(conversationId, marketplaceWarning);
+              }
+            } else if (budgetErrorKey) {
               setErrorMessage(budgetErrorKey);
-            } else if (marketplaceMessage) {
-              setErrorMessage(marketplaceMessage);
             } else {
               setErrorMessage(errorEvent.detail);
             }
@@ -596,13 +596,18 @@ export function ConversationWebSocketProvider({
                 errorCode: errorEvent.code,
               },
             });
+            const marketplaceWarning = parseMarketplaceLoadError(errorEvent);
             const budgetErrorKey = getBudgetErrorMessageKey(errorEvent.detail);
-            const marketplaceMessage =
-              getMarketplaceLoadErrorMessage(errorEvent);
-            if (budgetErrorKey) {
+            if (marketplaceWarning) {
+              // Non-fatal and kept apart from the error banner: it neither
+              // replaces nor clears the conversation's current error.
+              if (conversationId) {
+                useMarketplaceWarningStore
+                  .getState()
+                  .addMarketplaceWarning(conversationId, marketplaceWarning);
+              }
+            } else if (budgetErrorKey) {
               setErrorMessage(budgetErrorKey);
-            } else if (marketplaceMessage) {
-              setErrorMessage(marketplaceMessage);
             } else {
               setErrorMessage(errorEvent.detail);
             }
