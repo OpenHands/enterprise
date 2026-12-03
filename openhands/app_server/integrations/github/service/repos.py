@@ -313,8 +313,8 @@ class GitHubReposMixin(GitHubMixinBase):
         try:
             response, _ = await self._make_request(url, params)
         except UnknownException as e:
-            # GitHub answers 422 when the searched org or user does not exist or
-            # the token cannot see it. That is an empty result, not a server error.
+            # GitHub answers 422 when the searched org does not exist or the token
+            # cannot see it. For a search, that means no results.
             cause = e.__cause__
             if (
                 isinstance(cause, httpx.HTTPStatusError)
