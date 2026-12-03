@@ -23,7 +23,7 @@ from openhands.app_server.event_callback import trajectory_router
     [
         ('POST', 'journal?first=1'),
         ('PUT', 'journal/fragments/' + 'a' * 64),
-        ('POST', f'admissions/{uuid4()}'),
+        ('POST', 'admissions/{run_id}'),
     ],
 )
 async def test_trajectory_writes_require_a_sandbox_session_key(
@@ -33,12 +33,13 @@ async def test_trajectory_writes_require_a_sandbox_session_key(
     monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation))
     app = FastAPI()
     app.include_router(trajectory_router.router)
+    endpoint = suffix.format(run_id=uuid4())
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url='http://test'
     ) as client:
         response = await client.request(
             method,
-            f'/webhooks/trajectories/{conversation}/{uuid4()}/{suffix}',
+            f'/webhooks/trajectories/{conversation}/{uuid4()}/{endpoint}',
             headers={'Authorization': 'Bearer test-service-account-key'},
             json={'origin': 'evaluation'},
         )
