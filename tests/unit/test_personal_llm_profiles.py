@@ -416,3 +416,51 @@ class TestAgentProfileOptionsLlmProfiles:
             ('TeamB', 'organization', False),
         ]
         assert response.json()['capabilities']['can_manage_org_llm_profiles'] is False
+
+
+class TestMaterializeMatchesLaunch:
+    @pytest.mark.asyncio
+    async def test_dry_run_resolves_personal_profiles_from_this_membership_only(
+        self, async_session_maker, two_orgs
+    ):
+        from server.routes.agent_profiles import materialize_agent_profile
+
+        async def _get_org(org_id, user_id):  # noqa: ARG001
+            async with async_session_maker() as session:
+                return await session.get(Org, org_id)
+
+        await _activate_personal_profile(async_session_maker, ORG_B, 'TeamA')
+        async with async_session_maker() as session:
+            user = await session.get(User, USER_ID)
+            user.llm_profiles = _llm_profiles('TeamA', 'org-a-secret')
+            await session.commit()
+
+        with (
+            patch('server.routes.agent_profiles.a_session_maker', async_session_maker),
+            patch(
+                'server.routes.agent_profiles.OrgService.get_org_by_id',
+                side_effect=_get_org,
+            ),
+        ):
+            leaked = await materialize_agent_profile(
+                name='mine',
+                scope='personal',
+                effective_org_id=ORG_B,
+                user_id=str(USER_ID),
+            )
+            await _set_member(
+                async_session_maker,
+                ORG_B,
+                llm_profiles=_llm_profiles('TeamA', 'my-own-key'),
+            )
+            own = await materialize_agent_profile(
+                name='mine',
+                scope='personal',
+                effective_org_id=ORG_B,
+                user_id=str(USER_ID),
+            )
+
+        assert leaked.valid is False
+        assert any('TeamA' in error for error in leaked.errors)
+        assert own.valid is True
+        assert own.llm_profile_resolved is True
