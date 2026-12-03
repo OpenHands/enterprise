@@ -805,6 +805,9 @@ async def oauth_v2_callback(
     redirect_url = state_data.redirect_url or '/'
 
     if state_data.mode == 'login':
+        # A sign-in counts even when the terms of service are not yet accepted.
+        await UserStore.record_login(user_id)
+
         # Mirror the legacy Keycloak callback: derive ``accepted_tos`` from
         # the user row so the cookie reflects the real TOS state, and
         # redirect to the TOS page when it has not been accepted yet.
