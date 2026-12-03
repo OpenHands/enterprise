@@ -56,6 +56,29 @@ vi.mock("#/hooks/query/use-user-conversation", () => ({
 
 const { wsLink, server: mswServer } = conversationWebSocketTestSetup();
 
+// The setup's default handler also calls server.connect() for every socket.
+// No real server listens on localhost:3000, so shortly after the mocked events
+// the socket errors and the provider sets "Failed to connect to server". A
+// test about how events change the banner must therefore check the sequence
+// of banner values the events produced, not whatever the store holds once
+// that unrelated connection error has landed.
+const CONNECTION_ERROR = "Failed to connect to server";
+
+function recordErrorMessages() {
+  const values: (string | null)[] = [];
+  const unsubscribe = useErrorMessageStore.subscribe((state) => {
+    values.push(state.errorMessage);
+  });
+  return {
+    // Every banner value up to the unrelated connection error.
+    beforeConnectionError: () => {
+      const end = values.indexOf(CONNECTION_ERROR);
+      return end === -1 ? [...values] : values.slice(0, end);
+    },
+    unsubscribe,
+  };
+}
+
 beforeAll(() => {
   // The global MSW server from vitest.setup.ts is already running
   // We just need to start our WebSocket-specific server
@@ -374,14 +397,18 @@ describe("Conversation WebSocket Handler", () => {
         }),
       );
 
+      const recorded = recordErrorMessages();
       renderWithWebSocketContext(<ErrorMessageStoreComponent />);
 
       await waitFor(() => {
         expect(useEventStore.getState().events.length).toBe(3);
       });
-      expect(useErrorMessageStore.getState().errorMessage).toBe(
-        `CONVERSATION$MARKETPLACE_LOAD_FAILED\n\n${detail}`,
-      );
+      recorded.unsubscribe();
+      // Set once and never cleared by the user or agent events after it.
+      const banner = `CONVERSATION$MARKETPLACE_LOAD_FAILED\n\n${detail}`;
+      const values = recorded.beforeConnectionError();
+      expect(values).toContain(banner);
+      expect(values.slice(values.indexOf(banner))).toEqual([banner]);
     });
 
     it("shows no marketplace warning when every marketplace loaded", async () => {
@@ -485,6 +512,7 @@ describe("Conversation WebSocket Handler", () => {
       );
 
       expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+      const recorded = recordErrorMessages();
 
       renderWithWebSocketContext(
         <ConnectionStatusComponent />,
@@ -506,10 +534,14 @@ describe("Conversation WebSocket Handler", () => {
       await waitFor(
         () => {
           expect(useEventStore.getState().events.length).toBe(2);
-          expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+          const values = recorded.beforeConnectionError();
+          const set = values.indexOf(createMockServerErrorEvent().detail);
+          expect(set).toBeGreaterThanOrEqual(0);
+          expect(values.slice(set + 1)).toContain(null);
         },
         { timeout: 5000 },
       );
+      recorded.unsubscribe();
     });
 
     it("should show friendly i18n message for budget ConversationErrorEvent", async () => {
@@ -801,6 +833,7 @@ describe("Conversation WebSocket Handler", () => {
       );
 
       expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+      const recorded = recordErrorMessages();
 
       renderWithWebSocketContext(
         <ConnectionStatusComponent />,
@@ -818,8 +851,12 @@ describe("Conversation WebSocket Handler", () => {
       // then cleared by the second successful event (MessageEvent).
       await waitFor(() => {
         expect(useEventStore.getState().events.length).toBe(2);
-        expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+        const values = recorded.beforeConnectionError();
+        const set = values.indexOf(createMockConversationErrorEvent().detail);
+        expect(set).toBeGreaterThanOrEqual(0);
+        expect(values.slice(set + 1)).toContain(null);
       });
+      recorded.unsubscribe();
     });
 
     it("should not create duplicate events when WebSocket reconnects with resend_all=true", async () => {
