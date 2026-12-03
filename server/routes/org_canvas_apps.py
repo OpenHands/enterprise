@@ -81,11 +81,8 @@ MAX_STORAGE_VALUE_BYTES = 1024 * 1024
 _STORAGE_KEY = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
 MAX_STORAGE_KEY_LENGTH = 256
 
-# One element of an If-None-Match list: an entity tag, or nothing, as lists
-# may hold empty elements (RFC 9110 sections 5.6.1 and 8.8.3).
-_ENTITY_TAG_LIST_ELEMENT = re.compile(
-    r'[ \t]*(?:(?:W/)?"([\x21\x23-\x7e\x80-\xff]*)")?[ \t]*(?:,|\Z)'
-)
+# The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
+_ENTITY_TAG_CHARACTERS = re.compile(r'[\x21\x23-\x7e\x80-\xff]*')
 
 user_context_dependency = depends_user_context()
 
@@ -378,15 +375,35 @@ def _none_match(if_none_match: str, etag: str) -> bool:
     """
     if if_none_match.strip(' \t') == '*':
         return True
-    opaque_tags: set[str | None] = set()
-    position = 0
-    while position < len(if_none_match):
-        element = _ENTITY_TAG_LIST_ELEMENT.match(if_none_match, position)
-        if element is None:
-            return False
-        opaque_tags.add(element.group(1))
-        position = element.end()
-    return etag in opaque_tags
+    # One pass over the list, which may hold empty elements (RFC 9110 section
+    # 5.6.1). A regular expression here backtracks badly on long whitespace.
+    end = len(if_none_match)
+    named = False
+    position = _skip_whitespace(if_none_match, 0)
+    while position < end:
+        if if_none_match.startswith('W/', position):
+            position += 2
+            if not if_none_match.startswith('"', position):
+                return False
+        if if_none_match.startswith('"', position):
+            close = if_none_match.find('"', position + 1)
+            if close < 0 or not _ENTITY_TAG_CHARACTERS.fullmatch(
+                if_none_match, position + 1, close
+            ):
+                return False
+            named = named or if_none_match[position + 1 : close] == etag
+            position = _skip_whitespace(if_none_match, close + 1)
+        if position < end:
+            if if_none_match[position] != ',':
+                return False
+            position = _skip_whitespace(if_none_match, position + 1)
+    return named
+
+
+def _skip_whitespace(value: str, position: int) -> int:
+    while position < len(value) and value[position] in ' \t':
+        position += 1
+    return position
 
 
 def _bundle_cache_headers(sha256: str) -> dict[str, str]:
