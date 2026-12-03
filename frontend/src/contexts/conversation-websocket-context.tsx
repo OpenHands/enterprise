@@ -55,6 +55,7 @@ import useMetricsStore from "#/stores/metrics-store";
 import { I18nKey } from "#/i18n/declaration";
 import { useConversationHistory } from "#/hooks/query/use-conversation-history";
 import { setConversationState } from "#/utils/conversation-local-storage";
+import { randomUUID } from "#/utils/random-uuid";
 
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export type V1_WebSocketConnectionState =
@@ -986,7 +987,7 @@ export function ConversationWebSocketProvider({
         }
 
         try {
-          const requestId = queuedRetry?.requestId ?? crypto.randomUUID();
+          const requestId = queuedRetry?.requestId ?? randomUUID();
           pendingQueue.current = {
             targetId: conversationId,
             content: JSON.stringify(message),
@@ -1018,7 +1019,7 @@ export function ConversationWebSocketProvider({
               "This sandbox does not support trajectory receipts for this conversation.",
             );
           }
-          const requestId = retryId ?? crypto.randomUUID();
+          const requestId = retryId ?? randomUUID();
           pendingIngress.current = { targetId, content, requestId };
           await sendWithAcknowledgment(currentSocket, message, requestId);
           if (pendingIngress.current?.requestId === requestId) {
