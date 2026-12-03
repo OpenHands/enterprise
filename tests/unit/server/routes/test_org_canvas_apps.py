@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -568,6 +569,8 @@ class TestOrgCanvasAppBundle:
             f'W/{ETAG}',
             f'"older", {ETAG}',
             f' "older" ,, W/{ETAG} , ',
+            f'"a,b", {ETAG}',
+            '\t' * 1000 + ETAG,
             '*',
         ],
     )
@@ -596,6 +599,9 @@ class TestOrgCanvasAppBundle:
             f'{ETAG} "older"',
             '"older", *',
             f'"{BUNDLE_SHA256[:-1]}"',
+            f'W/ {ETAG}',
+            f'"older {ETAG}',
+            '\t' * 1000 + 'x',
         ],
     )
     def test_entrypoint_is_sent_when_the_tag_does_not_match(
@@ -612,6 +618,23 @@ class TestOrgCanvasAppBundle:
         assert response.status_code == status.HTTP_200_OK
         assert response.text == BUNDLE
         assert response.headers['etag'] == ETAG
+
+    def test_long_whitespace_in_the_tag_list_is_answered_quickly(
+        self, mock_app, org_id
+    ):
+        # Arrange: a pattern that backtracks takes minutes on this header.
+        store = self._store()
+        if_none_match = '\t' * 200_000 + 'x'
+
+        # Act
+        started = time.perf_counter()
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+        elapsed = time.perf_counter() - started
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert elapsed < 5
 
     @pytest.mark.parametrize('if_none_match', [None, '*', ETAG])
     def test_app_the_org_does_not_have_returns_404(
