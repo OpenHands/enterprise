@@ -81,6 +81,60 @@ describe("marketplace warning store", () => {
     expect(warningsOf("conv-a")).toEqual([["e9", "acme"]]);
   });
 
+  // A marketplace that failed twice (e1, then e3) and was dismissed: after a
+  // reload the main and planning sockets may replay the failures in either
+  // order, and neither may come back.
+  const reload = () =>
+    useMarketplaceWarningStore.setState({
+      warningsByConversation: {},
+      seenEventIdsByConversation: {},
+    });
+
+  it.each([
+    ["older first", ["e1", "e3"], ["e1", "e3"]],
+    ["older first, replayed newest first", ["e1", "e3"], ["e3", "e1"]],
+    ["newest first", ["e3", "e1"], ["e1", "e3"]],
+    ["newest first, replayed newest first", ["e3", "e1"], ["e3", "e1"]],
+  ])(
+    "keeps every earlier failure of a dismissed marketplace dismissed (%s)",
+    (_label, arrival, replay) => {
+      arrival.forEach((id) =>
+        store().addMarketplaceWarning("conv-a", warning(id)),
+      );
+      store().addMarketplaceWarning("conv-a", warning("p1", "platform"));
+      const [shown] = store().warningsByConversation["conv-a"];
+      expect(shown.name).toBe("acme");
+
+      store().dismissMarketplaceWarning("conv-a", shown.eventId);
+      expect(
+        [
+          ...(getConversationState("conv-a").dismissedMarketplaceWarnings ??
+            []),
+        ].sort(),
+      ).toEqual(["e1", "e3"]);
+
+      reload();
+      replay.forEach((id) =>
+        store().addMarketplaceWarning("conv-a", warning(id)),
+      );
+      store().addMarketplaceWarning("conv-a", warning("p1", "platform"));
+
+      // Only the other marketplace's warning is back.
+      expect(warningsOf("conv-a")).toEqual([["p1", "platform"]]);
+
+      // A genuinely new failure of the dismissed marketplace is shown.
+      store().addMarketplaceWarning("conv-a", warning("e9"));
+      expect(warningsOf("conv-a")).toEqual([
+        ["p1", "platform"],
+        ["e9", "acme"],
+      ]);
+
+      // Another conversation is untouched.
+      store().addMarketplaceWarning("conv-b", warning("e1"));
+      expect(warningsOf("conv-b")).toEqual([["e1", "acme"]]);
+    },
+  );
+
   it("does not carry a dismissal to another conversation", () => {
     store().addMarketplaceWarning("conv-a", warning("e1"));
     store().dismissMarketplaceWarning("conv-a", "e1");

@@ -23,8 +23,11 @@ function dismissedWarnings(conversationId: string): string[] {
 
 interface MarketplaceWarningState {
   warningsByConversation: Record<string, MarketplaceLoadWarning[]>;
-  /** Every warning event id each conversation has received. */
-  seenEventIdsByConversation: Record<string, string[]>;
+  /**
+   * Every warning event each conversation has received: event id to the
+   * marketplace's name.
+   */
+  seenEventIdsByConversation: Record<string, Record<string, string>>;
   addMarketplaceWarning: (
     conversationId: string,
     warning: MarketplaceLoadWarning,
@@ -43,8 +46,8 @@ export const useMarketplaceWarningStore = create<MarketplaceWarningState>(
         if (dismissed.includes(warning.eventId)) {
           return state;
         }
-        const seen = state.seenEventIdsByConversation[conversationId] ?? [];
-        if (seen.includes(warning.eventId)) {
+        const seen = state.seenEventIdsByConversation[conversationId] ?? {};
+        if (warning.eventId in seen) {
           // A replay (reconnect): already shown, replaced or dismissed.
           return state;
         }
@@ -61,17 +64,27 @@ export const useMarketplaceWarningStore = create<MarketplaceWarningState>(
           },
           seenEventIdsByConversation: {
             ...state.seenEventIdsByConversation,
-            [conversationId]: [...seen, warning.eventId],
+            [conversationId]: { ...seen, [warning.eventId]: warning.name },
           },
         };
       }),
 
     dismissMarketplaceWarning: (conversationId, eventId) =>
       set((state) => {
+        // Dismiss every failure of this marketplace seen so far, not only the
+        // one shown: after a reload the replay would otherwise bring back an
+        // older one (in either arrival order). A later failure is a new event
+        // and is still shown.
+        const seen = state.seenEventIdsByConversation[conversationId] ?? {};
+        const ids = new Set([
+          eventId,
+          ...Object.keys(seen).filter((id) => seen[id] === seen[eventId]),
+        ]);
         const dismissed = dismissedWarnings(conversationId);
-        if (!dismissed.includes(eventId)) {
+        const added = [...ids].filter((id) => !dismissed.includes(id));
+        if (added.length) {
           setConversationState(conversationId, {
-            dismissedMarketplaceWarnings: [...dismissed, eventId],
+            dismissedMarketplaceWarnings: [...dismissed, ...added],
           });
         }
         const current = state.warningsByConversation[conversationId] ?? [];
