@@ -18,9 +18,10 @@ variable, default value) pair. It is the starting point for both read paths:
 
 To migrate an env-var toggle to a DB-managed flag, register it via
 ``register_env_default`` (or add it to ``_ENV_FLAG_DEFAULTS``). Callers:
-``resolve`` is the fault-tolerant async entry point; ``resolve_env_default``
-is the synchronous half for callers that cannot await ``is_enabled`` (module
-import time, sync helpers).
+``resolve`` is the fault-tolerant async entry point; ``is_switched_on`` is
+its context-free counterpart that reads only the global switch;
+``resolve_env_default`` is the synchronous half for callers that cannot await
+``is_enabled`` (module import time, sync helpers).
 """
 
 import hashlib
@@ -237,6 +238,31 @@ class FeatureFlagService:
                 'Failed to evaluate feature flag %r; falling back to default', key
             )
             return _env_fallback(key) if default is None else default
+
+    async def is_switched_on(self, key: str) -> bool:
+        """Whether ``key``'s global switch is on, whatever its targeting rules.
+
+        For callers with no user or org to evaluate the flag for, which only
+        need to know the feature exists on this instance (the web-client
+        config endpoint), while routes that have the context call ``resolve``.
+        A flag whose include rules target some organizations is off for an
+        anonymous ``is_enabled`` call but switched on here. Only the global
+        switch is revealed, never who the rules include or exclude.
+
+        Fault-tolerant like ``resolve``: a flag with no database row, or an
+        error while loading it, resolves to the registered default (env var /
+        default value; False for unregistered keys).
+        """
+        try:
+            flag, _rules = await self._load(key)
+        except Exception:
+            logger.exception(
+                'Failed to load feature flag %r; falling back to default', key
+            )
+            return _env_fallback(key)
+        if flag is None:
+            return _env_fallback(key)
+        return bool(flag.enabled)
 
     async def _load(self, key: str) -> tuple[FeatureFlag | None, list[FeatureFlagRule]]:
         import time

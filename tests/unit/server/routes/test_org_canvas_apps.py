@@ -27,6 +27,7 @@ from server.routes.org_canvas_apps import (
     validate_canvas_apps_enabled,
 )
 from server.services.feature_flag_service import FeatureFlagService
+from storage.feature_flag import FeatureFlagRuleEffect
 from storage.feature_flag_store import FeatureFlagStore
 from storage.org_canvas_app import StoredOrgCanvasApp
 from storage.org_canvas_app_store import (
@@ -581,7 +582,7 @@ async def test_routes_return_403_until_the_switch_is_turned_on(
 
     # Assert
     assert response.status_code == status.HTTP_403_FORBIDDEN
-    assert 'turned off' in response.json()['detail']
+    assert 'not turned on' in response.json()['detail']
 
 
 async def test_routes_answer_once_a_super_admin_turns_the_switch_on(
@@ -601,3 +602,84 @@ async def test_routes_answer_once_a_super_admin_turns_the_switch_on(
     # Assert
     assert response.status_code == status.HTTP_200_OK
     assert response.json() == {'canvas_extensions': []}
+
+
+PILOT_ORG_ID = uuid.uuid4()
+OTHER_ORG_ID = uuid.uuid4()
+INCLUDE = FeatureFlagRuleEffect.INCLUDE
+EXCLUDE = FeatureFlagRuleEffect.EXCLUDE
+
+
+async def _list_as_member(gated_client, *org_ids: uuid.UUID) -> list[int]:
+    """List each org's apps as a member of it; returns the status codes."""
+    store = _store(list_for=AsyncMock(return_value=[]))
+    with _patch_role('member'), _patch_store(store):
+        async with gated_client as client:
+            return [
+                (
+                    await client.get(
+                        f'/api/organizations/{org_id}/canvas-extensions/installed'
+                    )
+                ).status_code
+                for org_id in org_ids
+            ]
+
+
+@pytest.mark.parametrize(
+    ('flag_enabled', 'rules', 'expected'),
+    [
+        (True, [], (200, 200)),
+        (True, [{'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)}], (200, 403)),
+        (True, [{'effect': EXCLUDE, 'org_id': str(PILOT_ORG_ID)}], (403, 200)),
+        (False, [{'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)}], (403, 403)),
+        (True, [{'effect': INCLUDE, 'user_id': TEST_USER_ID}], (200, 200)),
+        (True, [{'effect': INCLUDE, 'user_id': str(uuid.uuid4())}], (403, 403)),
+        (
+            True,
+            [
+                {'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)},
+                {'effect': EXCLUDE, 'user_id': TEST_USER_ID},
+            ],
+            (403, 403),
+        ),
+    ],
+    ids=[
+        'no-rules-every-org',
+        'include-pilot-org',
+        'exclude-pilot-org',
+        'switch-off-with-include',
+        'include-caller',
+        'include-another-user',
+        'exclude-caller-in-pilot-org',
+    ],
+)
+async def test_flag_rules_decide_per_org_and_user(
+    gated_client, flag_db, flag_enabled, rules, expected
+):
+    # Arrange
+    await FeatureFlagStore.create_flag(key=FLAG, enabled=flag_enabled)
+    for rule in rules:
+        await FeatureFlagStore.create_rule(FLAG, **rule)
+
+    # Act
+    statuses = await _list_as_member(gated_client, PILOT_ORG_ID, OTHER_ORG_ID)
+
+    # Assert
+    assert tuple(statuses) == expected
+
+
+async def test_flag_error_fails_closed(gated_client, flag_db):
+    # Arrange
+    await FeatureFlagStore.create_flag(key=FLAG, enabled=True)
+    await FeatureFlagStore.create_rule(FLAG, INCLUDE, org_id=str(PILOT_ORG_ID))
+    get_flag = patch(
+        'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+        AsyncMock(side_effect=RuntimeError('db down')),
+    )
+
+    # Act
+    with get_flag:
+        statuses = await _list_as_member(gated_client, PILOT_ORG_ID)
+
+    # Assert
+    assert statuses == [status.HTTP_403_FORBIDDEN]
