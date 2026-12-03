@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -32,6 +32,7 @@ from openhands.app_server.web_client.default_web_client_config_injector import (
     DefaultWebClientConfigInjector,
 )
 from openhands.app_server.web_client.web_client_models import WebClientFeatureFlags
+from server import dependency_checks
 from server.licensing import sso, usage_report
 from server.licensing.usage_report import UsageReport, sandbox_strategy
 from storage.auth_provider import AuthProvider
@@ -82,6 +83,8 @@ def report_db(async_session_maker, oauth_v2_stores):
     with (
         patch('server.licensing.usage_report.a_session_maker', async_session_maker),
         patch('storage.instance_settings_store.a_session_maker', async_session_maker),
+        patch.object(dependency_checks, 'a_session_maker', async_session_maker),
+        patch.object(dependency_checks, 'check_redis', AsyncMock()),
     ):
         yield async_session_maker
 
@@ -144,6 +147,7 @@ def _report(**overrides) -> UsageReport:
         'license_key': LICENSE_KEY,
         'instance_id': 'instance-1',
         'ohe_version': __version__,
+        'status': 'healthy',
         'conversations': 3,
         'users': 2,
         'automations': None,
@@ -162,6 +166,11 @@ def test_usage_report_trims_the_version_before_checking_its_length():
     report = _report(ohe_version=f'  {version}  ')
 
     assert report.ohe_version == version
+
+
+def test_usage_report_rejects_an_unknown_health_status():
+    with pytest.raises(ValidationError, match='status'):
+        _report(status='offline')
 
 
 @pytest.mark.parametrize('version', ['v' * 101, '   ', 123])
@@ -238,6 +247,7 @@ async def test_reports_lifetime_totals_and_settings(report_db, create_user, crea
         license_key=LICENSE_KEY,
         instance_id=str(settings.instance_id),
         ohe_version=__version__,
+        status='healthy',
         conversations=3,
         users=2,
         automations=None,
@@ -469,7 +479,20 @@ async def test_run_does_nothing_with_an_offline_license(monkeypatch):
 
 
 @pytest.mark.usefixtures('docker_sandbox', 'personal_workspaces', 'no_sso')
-async def test_run_sends_a_report_to_the_license_server(report_db, monkeypatch):
+@pytest.mark.parametrize(
+    ('failed_probe', 'expected_status'),
+    [(None, 'healthy'), ('check_database', 'degraded'), ('check_redis', 'degraded')],
+    ids=['available', 'database-probe-fails', 'redis-probe-fails'],
+)
+async def test_run_sends_a_report_to_the_license_server(
+    report_db, monkeypatch, failed_probe, expected_status
+):
+    if failed_probe is not None:
+        monkeypatch.setattr(
+            dependency_checks,
+            failed_probe,
+            AsyncMock(side_effect=ConnectionError('unavailable')),
+        )
     monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
     monkeypatch.setenv('LICENSE_SERVER_URL', 'https://cc.example/')
     monkeypatch.delenv('LICENSE_ENFORCEMENT_ENABLED', raising=False)
@@ -484,6 +507,7 @@ async def test_run_sends_a_report_to_the_license_server(report_db, monkeypatch):
     payload = json.loads(request.content)
     assert payload['license_key'] == LICENSE_KEY
     assert payload['ohe_version'] == __version__
+    assert payload['status'] == expected_status
 
 
 @pytest.mark.usefixtures('docker_sandbox', 'personal_workspaces', 'no_sso')
