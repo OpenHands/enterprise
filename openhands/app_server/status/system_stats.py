@@ -15,6 +15,12 @@ import psutil
 
 from openhands.app_server.version import get_version
 
+APP_SERVER_CAPABILITIES = [
+    'conversation_configuration_additions_v1',
+    'conversation_mcp_install_v1',
+    'conversation_model_router_routes_v1',
+]
+
 _start_time = time.time()
 _last_execution_time = time.time()
 
@@ -47,6 +53,7 @@ def get_system_info() -> dict[str, object]:
         'idle_time': idle_time,
         'app_version': get_version(),
         'sdk_version': get_sdk_version(),
+        'capabilities': APP_SERVER_CAPABILITIES,
         'resources': get_system_stats(),
     }
 

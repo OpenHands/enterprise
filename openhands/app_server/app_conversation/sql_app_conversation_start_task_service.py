@@ -23,7 +23,17 @@ from typing import AsyncGenerator, cast
 from uuid import UUID
 
 from fastapi import Request
-from sqlalchemy import JSON, Enum, ForeignKey, Integer, String, func, select, update
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Enum,
+    ForeignKey,
+    Integer,
+    String,
+    func,
+    select,
+    update,
+)
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -64,6 +74,7 @@ class StoredAppConversationStartTask(Base):
     detail: Mapped[str | None] = mapped_column(String, nullable=True)
     app_conversation_id: Mapped[UUID | None] = mapped_column(nullable=True)
     sandbox_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    sandbox_from_warm_pool: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     agent_server_url: Mapped[str | None] = mapped_column(String, nullable=True)
     title_generation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     git_provider_id: Mapped[int | None] = mapped_column(

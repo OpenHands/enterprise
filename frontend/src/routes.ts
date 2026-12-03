@@ -59,6 +59,7 @@ export default [
       route("api-keys", "routes/api-keys.tsx"),
       route("org-members", "routes/manage-organization-members.tsx"),
       route("service-accounts", "routes/service-accounts.tsx"),
+      route("sandbox-specs", "routes/org-sandbox-specs.tsx"),
       route("org", "routes/manage-org.tsx"),
       route("usage-monitoring", "routes/usage-monitoring.tsx"),
       route("admin-dashboard", "routes/admin-dashboard.tsx"),
@@ -82,6 +83,19 @@ export default [
       route(
         "auth-providers/:providerId/users",
         "routes/super-admin-auth-provider-users.tsx",
+      ),
+      route("sandbox-specs", "routes/super-admin-sandbox-specs.tsx"),
+      route("sandbox-specs/new", "routes/super-admin-sandbox-spec-edit.tsx", {
+        id: "super-admin-sandbox-spec-new",
+      }),
+      route(
+        "sandbox-specs/edit/:name",
+        "routes/super-admin-sandbox-spec-edit.tsx",
+        { id: "super-admin-sandbox-spec-edit" },
+      ),
+      route(
+        "sandbox-specs/permissions/:name",
+        "routes/super-admin-sandbox-spec-permissions.tsx",
       ),
       route("license", "routes/super-admin-license.tsx"),
     ]),

@@ -4,28 +4,51 @@ import { organizationService } from "#/api/organization-service/organization-ser
 
 export const useUpdateSecret = () =>
   useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       secretToEdit,
       name,
+      value,
       description,
       isShared,
       organizationId,
     }: {
       secretToEdit: string;
       name: string;
+      /** New value. Omit to keep the stored one. */
+      value?: string;
       description?: string;
       /** When true (and organizationId is set), update the org-shared
        * secret via the org-secrets endpoint. */
       isShared?: boolean;
       organizationId?: string | null;
     }) => {
+      // Neither update endpoint changes the value, so a new one is written
+      // separately. It goes second: a rejected rename then leaves the stored
+      // value untouched.
       if (isShared && organizationId) {
-        return organizationService.updateOrgSecret(
+        const updated = await organizationService.updateOrgSecret(
           organizationId,
           secretToEdit,
           { name, description },
         );
+        if (value) {
+          await organizationService.replaceOrgSecretValue(
+            organizationId,
+            name,
+            value,
+          );
+        }
+        return updated;
       }
-      return SecretsService.updateSecret(secretToEdit, name, description);
+      const updated = await SecretsService.updateSecret(
+        secretToEdit,
+        name,
+        description,
+      );
+      if (value) {
+        // Creating a secret under an existing name overwrites its value.
+        await SecretsService.createSecret(name, value, description);
+      }
+      return updated;
     },
   });

@@ -28,6 +28,7 @@ from server.routes.org_models import (
     GitOrgClaimResponse,
     InsufficientPermissionError,
     InvalidRoleError,
+    InvalidSandboxSpecError,
     LastOwnerError,
     LiteLLMIntegrationError,
     MemberUpdateError,
@@ -956,6 +957,11 @@ async def update_org(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(e),
         ) from e
+    except InvalidSandboxSpecError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(e),
+        ) from e
     except PermissionError as e:
         # User lacks permission for LLM settings
         raise HTTPException(
@@ -1300,6 +1306,7 @@ def _build_budget_response(state: dict) -> OrgBudgetSettingsResponse:
         reset_day=settings.reset_day,
         slack_channel=settings.slack_channel,
         slack_team_id=settings.slack_team_id,
+        limit_reached_instructions=settings.limit_reached_instructions,
         default_user_monthly_limit=settings.default_user_monthly_limit,
         cycle_start_at=cycle.start_at,
         cycle_end_at=cycle.end_at,
