@@ -58,9 +58,6 @@ class SpecifyUserContext(UserContext):
     async def get_user_git_info(self) -> UserGitInfo | None:
         raise NotImplementedError()
 
-    async def get_default_sandbox_spec_id(self) -> str | None:
-        return None
-
 
 @dataclass(frozen=True)
 class SandboxUserContext(SpecifyUserContext):

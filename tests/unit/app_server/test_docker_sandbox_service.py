@@ -38,6 +38,9 @@ from openhands.app_server.sandbox.docker_sandbox_spec_service import (
 )
 from openhands.app_server.sandbox.lifecycle.settings import SandboxLifecycleSettings
 from openhands.app_server.sandbox.managed_sandbox_service import ProviderOutcome
+from openhands.app_server.sandbox.preset_sandbox_spec_service import (
+    PresetSandboxSpecService,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -52,13 +55,20 @@ from openhands.app_server.sandbox.sandbox_service import (
     LLM_API_KEY_REFRESH_URL_VARIABLE,
     WEBHOOK_CALLBACK_VARIABLE,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
+    SandboxSpecInfo,
+)
 from openhands.app_server.sandbox.sandbox_store import (
     DOCKER_BACKEND,
     LifecycleState,
     StoredSandbox,
     hash_session_api_key,
 )
-from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
+from openhands.app_server.settings.settings_models import (
+    SandboxGroupingStrategy,
+    Settings,
+)
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
@@ -113,13 +123,11 @@ async def _row_exists(db_session, sandbox_id: str) -> bool:
     return result.scalar_one_or_none() is not None
 
 
-def _user_context(
-    user_id: str | None = OWNER_ID, default_sandbox_spec_id: str | None = None
-) -> AsyncMock:
-    """Mock UserContext resolving to the given user and default spec."""
+def _user_context(user_id: str | None = OWNER_ID) -> AsyncMock:
+    """Mock UserContext resolving to the given user."""
     context = AsyncMock(spec=UserContext)
     context.get_user_id.return_value = user_id
-    context.get_default_sandbox_spec_id.return_value = default_sandbox_spec_id
+    context.get_agent_profile_sandbox_spec_id.return_value = None
     return context
 
 
@@ -2248,7 +2256,7 @@ class TestDockerSandboxServiceOwnership:
 
     @patch('openhands.app_server.sandbox.docker_sandbox_service.base62.encodebytes')
     @patch('os.urandom')
-    async def test_start_sandbox_honors_user_default_sandbox_spec(
+    async def test_start_sandbox_uses_profile_image(
         self,
         mock_urandom,
         mock_encodebytes,
@@ -2256,54 +2264,94 @@ class TestDockerSandboxServiceOwnership:
         mock_sandbox_spec_service,
         mock_running_container,
     ):
-        """Test that the user's default spec is resolved at start time."""
-        # Setup
+        """The launching profile's image is used."""
         mock_urandom.side_effect = [b'container_id', b'session_key']
         mock_encodebytes.side_effect = ['test_container_id', 'test_session_key']
-        service.user_context.get_default_sandbox_spec_id.return_value = 'user-default'
         service.docker_client.containers.run.return_value = mock_running_container
 
         with (
             patch.object(service, '_find_unused_port', side_effect=[12345, 12346]),
             patch.object(service, 'pause_old_sandboxes', return_value=[]),
         ):
-            # Execute
-            await service.start_sandbox()
+            await service.start_sandbox(
+                profile_sandbox=AgentProfileSandboxSpec(spec_id='profile-image')
+            )
 
-        # Verify
         mock_sandbox_spec_service.get_sandbox_spec.assert_called_once_with(
-            'user-default'
+            'profile-image'
         )
         mock_sandbox_spec_service.get_default_sandbox_spec.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ('profile_sandbox', 'expected_lookup'),
+        [
+            # The public start endpoint: the effective profile's image applies.
+            (None, 'org-default-image'),
+            # A launch whose profile has no image: no other profile's image.
+            (AgentProfileSandboxSpec(spec_id=None), None),
+        ],
+        ids=['direct-start', 'launch-snapshot-without-image'],
+    )
     @patch('openhands.app_server.sandbox.docker_sandbox_service.base62.encodebytes')
     @patch('os.urandom')
-    async def test_start_sandbox_explicit_spec_beats_user_default(
+    async def test_start_sandbox_effective_profile_image_only_without_snapshot(
         self,
         mock_urandom,
         mock_encodebytes,
         service,
         mock_sandbox_spec_service,
         mock_running_container,
+        profile_sandbox,
+        expected_lookup,
     ):
-        """Test that an explicit spec id wins over the user's default."""
-        # Setup
         mock_urandom.side_effect = [b'container_id', b'session_key']
         mock_encodebytes.side_effect = ['test_container_id', 'test_session_key']
-        service.user_context.get_default_sandbox_spec_id.return_value = 'user-default'
+        service.user_context.get_agent_profile_sandbox_spec_id.return_value = (
+            'org-default-image'
+        )
         service.docker_client.containers.run.return_value = mock_running_container
 
         with (
             patch.object(service, '_find_unused_port', side_effect=[12345, 12346]),
             patch.object(service, 'pause_old_sandboxes', return_value=[]),
         ):
-            # Execute
-            await service.start_sandbox(sandbox_spec_id='explicit-spec')
+            await service.start_sandbox(profile_sandbox=profile_sandbox)
 
-        # Verify
-        mock_sandbox_spec_service.get_sandbox_spec.assert_called_once_with(
-            'explicit-spec'
+        if expected_lookup is None:
+            mock_sandbox_spec_service.get_sandbox_spec.assert_not_called()
+            mock_sandbox_spec_service.get_default_sandbox_spec.assert_called_once()
+        else:
+            mock_sandbox_spec_service.get_sandbox_spec.assert_called_once_with(
+                expected_lookup
+            )
+
+    @pytest.mark.parametrize(
+        ('profile_spec_id', 'expected_spec_id'),
+        [('profile-image', 'profile-image'), (None, 'default-image')],
+        ids=['profile-with-image', 'profile-without-image'],
+    )
+    async def test_start_sandbox_ignores_a_saved_default_sandbox(
+        self, service, mock_running_container, profile_spec_id, expected_spec_id
+    ):
+        """A Default Sandbox saved in Application settings no longer applies."""
+        saved_settings = Settings(default_sandbox_spec_id='saved-image')
+        service.user_context = AuthUserContext(
+            user_auth=DefaultUserAuth(_settings=saved_settings)
         )
+        service.sandbox_spec_service = PresetSandboxSpecService(
+            specs=[
+                SandboxSpecInfo(id=spec_id, command=None)
+                for spec_id in ('default-image', 'saved-image', 'profile-image')
+            ]
+        )
+        service.docker_client.containers.run.return_value = mock_running_container
+
+        with patch.object(service, 'pause_old_sandboxes', return_value=[]):
+            started = await service.start_sandbox(
+                profile_sandbox=AgentProfileSandboxSpec(spec_id=profile_spec_id)
+            )
+
+        assert started.sandbox_spec_id == expected_spec_id
 
     async def test_search_sandboxes_filters_by_owner(
         self, user_a_service, store, user_b_container, mock_running_container

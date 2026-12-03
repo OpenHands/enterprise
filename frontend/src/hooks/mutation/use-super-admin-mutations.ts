@@ -321,3 +321,19 @@ export const useSetFactoriesEnabled = () =>
     description: "Enable Factories",
     configFlags: ["enable_factories"],
   });
+
+/** Writes the ``ENABLE_CANVAS_APPS`` database flag. */
+export const useSetCanvasAppsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_CANVAS_APPS",
+    description: "Enable Agent Canvas Apps",
+    configFlags: ["enable_canvas_apps"],
+  });
+
+/** Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag. */
+export const useSetOrgSandboxSpecsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_ORG_SANDBOX_SPECS",
+    description: "Let Org Admins manage Sandbox Specs",
+    configFlags: ["enable_org_sandbox_specs"],
+  });

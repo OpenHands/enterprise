@@ -17,6 +17,7 @@ import {
   OrgMcpServerPage,
   OrgMcpServerUpdate,
 } from "#/api/org-mcp-servers.types";
+import { randomUUID } from "#/utils/random-uuid";
 
 type OrganizationSettingsResponse = Pick<
   Settings,
@@ -83,6 +84,8 @@ export const organizationService = {
     orgId: string;
     name?: string;
     enable_shared_conversation_discovery?: boolean;
+    /** An empty string clears the default. */
+    default_sandbox_spec_name?: string;
   }) => {
     const { data } = await openHands.patch<Organization>(
       `/api/organizations/${orgId}`,
@@ -602,6 +605,22 @@ export const organizationService = {
       payload,
     );
     return status === 200;
+  },
+
+  // updateOrgSecret never changes the value. A replacement is conditional on
+  // the version read just before it, so a concurrent one is rejected (409).
+  replaceOrgSecretValue: async (
+    orgId: string,
+    secretName: string,
+    value: string,
+  ) => {
+    const url = `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}`;
+    const { data } = await openHands.get<{ version: string }>(`${url}/version`);
+    await openHands.put(`${url}/value`, {
+      value,
+      expected_version: data.version,
+      request_id: randomUUID(),
+    });
   },
 
   deleteOrgSecret: async (orgId: string, secretName: string) => {
