@@ -107,6 +107,7 @@ export function SecretForm({
   const handleEditSecret = (
     secretToEdit: string,
     name: string,
+    value: string | undefined,
     description: string | undefined,
     isShared: boolean,
   ) => {
@@ -114,6 +115,7 @@ export function SecretForm({
       {
         secretToEdit,
         name,
+        value,
         description,
         isShared,
         organizationId,
@@ -121,6 +123,8 @@ export function SecretForm({
       {
         onSettled: onCancel,
         onSuccess: invalidateSecrets,
+        // A failed value write can follow a rename that already went through.
+        onError: invalidateSecrets,
       },
     );
   };
@@ -155,9 +159,11 @@ export function SecretForm({
 
         handleCreateSecret(name, value, description || undefined, isShared);
       } else if (mode === "edit" && selectedSecret) {
+        // A blank value keeps the stored one.
         handleEditSecret(
           selectedSecret,
           name,
+          value || undefined,
           description || undefined,
           isShared,
         );
@@ -191,18 +197,20 @@ export function SecretForm({
       />
       {error && <p className="text-red-500 text-sm">{error}</p>}
 
-      {mode === "add" && (
-        <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
-          <span className="text-sm">{t(I18nKey.FORM$VALUE)}</span>
-          <MaskedSecretTextarea
-            testId="value-input"
-            toggleTestId="toggle-value-visibility"
-            name="secret-value"
-            required
-            rows={8}
-          />
-        </label>
-      )}
+      <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
+        <span className="text-sm">
+          {mode === "add"
+            ? t(I18nKey.FORM$VALUE)
+            : t(I18nKey.SECRETS$SECRET_VALUE_LEAVE_BLANK)}
+        </span>
+        <MaskedSecretTextarea
+          testId="value-input"
+          toggleTestId="toggle-value-visibility"
+          name="secret-value"
+          required={mode === "add"}
+          rows={8}
+        />
+      </label>
 
       <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
         <div className="flex items-center gap-2">

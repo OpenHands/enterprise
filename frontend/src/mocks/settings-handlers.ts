@@ -54,7 +54,6 @@ export const createMockWebClientConfig = (
     hide_users_page: false,
     hide_billing_page: false,
     hide_integrations_page: false,
-    enable_onboarding: false,
     enable_agent_canvas_banner: false,
     enable_byor_export: false,
     enable_super_admin: false,
@@ -542,8 +541,6 @@ const personalProfiles = {
   active: "default" as string | null,
 };
 
-// --- Handlers for options/config/settings ---
-
 export const SETTINGS_HANDLERS = [
   // V0 (legacy) models endpoint – still used for default_model
   http.get("/api/options/models", async () =>
@@ -558,13 +555,11 @@ export const SETTINGS_HANDLERS = [
     }),
   ),
 
-  // V1 providers search
   http.get("/api/v1/config/providers/search", async ({ request }) => {
     const url = new URL(request.url);
     const query = url.searchParams.get("query")?.toLowerCase();
     const verifiedEq = url.searchParams.get("verified__eq");
 
-    // Build unique provider list from models
     const seen = new Set<string>();
     let providers: { name: string; verified: boolean }[] = [];
     for (const model of MOCK_MODELS) {
@@ -589,7 +584,6 @@ export const SETTINGS_HANDLERS = [
     return HttpResponse.json({ items: providers, next_page_id: null });
   }),
 
-  // V1 models search
   http.get("/api/v1/config/models/search", async ({ request }) => {
     const url = new URL(request.url);
     const query = url.searchParams.get("query")?.toLowerCase();
@@ -639,13 +633,14 @@ export const SETTINGS_HANDLERS = [
         hide_users_page: false,
         hide_billing_page: false,
         hide_integrations_page: false,
-        enable_onboarding: false,
         enable_automations: true,
         enable_agent_canvas_banner: false,
         enable_byor_export: false,
         enable_super_admin: mockSaas,
         enable_org_mcp_servers:
           import.meta.env.VITE_MOCK_ORG_MCP_SERVERS === "true",
+        enable_org_sandbox_specs:
+          import.meta.env.VITE_MOCK_ORG_SANDBOX_SPECS === "true",
       },
       providers_configured: [],
       maintenance_start_time: null,
@@ -676,6 +671,7 @@ export const SETTINGS_HANDLERS = [
       items: [
         {
           id: "default-sandbox",
+          name: "Default sandbox",
           command: null,
           created_at: "2026-01-01T00:00:00Z",
           initial_env: {},
@@ -768,7 +764,6 @@ export const SETTINGS_HANDLERS = [
         };
       }
 
-      // Apply top-level fields (excluding nested settings)
       for (const [key, value] of Object.entries(body)) {
         if (
           key !== "agent_settings_diff" &&
@@ -814,7 +809,6 @@ export const SETTINGS_HANDLERS = [
     return HttpResponse.json(null, { status: 400 });
   }),
 
-  // Personal LLM profiles
   http.get("/api/v1/settings/profiles", () =>
     HttpResponse.json({
       profiles: Array.from(personalProfiles.profiles.values()),

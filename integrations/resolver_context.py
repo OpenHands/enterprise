@@ -6,13 +6,17 @@ from uuid import UUID
 from openhands.app_server.integrations.provider import (
     PROVIDER_TOKEN_TYPE,
     ProviderHandler,
+    custom_secret_to_static,
 )
 from openhands.app_server.integrations.service_types import ProviderType, UserGitInfo
 from openhands.app_server.settings.provider_connections import ProviderConnections
-from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.user.user_context import (
+    UserContext,
+    effective_agent_profile_sandbox_spec_id,
+)
 from openhands.app_server.user.user_models import NamedOAuthSecrets, UserInfo
 from openhands.app_server.user_auth.user_auth import UserAuth
-from openhands.sdk.secret import SecretSource, StaticSecret
+from openhands.sdk.secret import SecretSource
 
 
 class ResolverUserContext(UserContext):
@@ -59,7 +63,9 @@ class ResolverUserContext(UserContext):
 
         return UserInfo(id=user_id)
 
-    async def get_provider_handler(self) -> ProviderHandler:
+    async def get_provider_handler(
+        self, git_provider_id: int | None = None
+    ) -> ProviderHandler:
         """Get or create a ProviderHandler for git operations."""
         if self._provider_handler is None:
             provider_tokens = await self.saas_user_auth.get_provider_tokens()
@@ -78,6 +84,7 @@ class ResolverUserContext(UserContext):
         repository: str,
         is_optional: bool = False,
         specified_provider: ProviderType | None = None,
+        git_provider_id: int | None = None,
     ) -> str:
         provider_handler = await self.get_provider_handler()
         url = await provider_handler.get_authenticated_git_url(
@@ -87,7 +94,9 @@ class ResolverUserContext(UserContext):
         )
         return url
 
-    async def get_latest_token(self, provider_type: ProviderType) -> str | None:
+    async def get_latest_token(
+        self, provider_type: ProviderType, git_provider_id: int | None = None
+    ) -> str | None:
         # Return the appropriate token string from git_provider_tokens
         provider_tokens = await self.saas_user_auth.get_provider_tokens()
         if provider_tokens:
@@ -97,7 +106,7 @@ class ResolverUserContext(UserContext):
         return None
 
     async def get_provider_tokens(
-        self, as_env_vars: bool = False
+        self, as_env_vars: bool = False, git_provider_id: int | None = None
     ) -> PROVIDER_TOKEN_TYPE | dict[str, str] | None:
         return await self.saas_user_auth.get_provider_tokens()
 
@@ -106,16 +115,19 @@ class ResolverUserContext(UserContext):
         secrets = await self.saas_user_auth.get_secrets()
         if secrets:
             # Convert custom secrets to StaticSecret objects for SDK compatibility
-            # secrets.custom_secrets is of type Mapping[str, CustomSecret]
-            converted_secrets = {}
-            for key, custom_secret in secrets.custom_secrets.items():
-                # Extract the secret value from CustomSecret and convert to StaticSecret
-                secret_source: SecretSource = StaticSecret(value=custom_secret.secret)
-                converted_secrets[key] = secret_source
-            return converted_secrets
+            # secrets.custom_secrets is of type Mapping[str, CustomSecret].
+            # The shared conversion also carries the description and scope, so
+            # the resolver path advertises secrets identically to the regular
+            # conversation path.
+            return {
+                key: custom_secret_to_static(custom_secret)
+                for key, custom_secret in secrets.custom_secrets.items()
+            }
         return {}
 
-    async def get_named_oauth_secrets(self) -> NamedOAuthSecrets | None:
+    async def get_named_oauth_secrets(
+        self, git_provider_id: int | None = None
+    ) -> NamedOAuthSecrets | None:
         get_named_oauth_secrets = getattr(
             self.saas_user_auth, 'get_named_oauth_secrets', None
         )
@@ -151,6 +163,5 @@ class ResolverUserContext(UserContext):
     async def get_user_git_info(self) -> UserGitInfo | None:
         return await self.saas_user_auth.get_user_git_info()
 
-    async def get_default_sandbox_spec_id(self) -> str | None:
-        user_info = await self.get_user_info()
-        return user_info.default_sandbox_spec_id
+    async def get_agent_profile_sandbox_spec_id(self) -> str | None:
+        return await effective_agent_profile_sandbox_spec_id(self)

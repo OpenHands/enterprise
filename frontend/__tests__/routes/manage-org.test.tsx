@@ -6,6 +6,7 @@ import { createRoutesStub } from "react-router";
 import { selectOrganization } from "test-utils";
 import ManageOrg from "#/routes/manage-org";
 import { organizationService } from "#/api/organization-service/organization-service.api";
+import { SandboxService } from "#/api/sandbox-service/sandbox-service.api";
 import SettingsScreen, { clientLoader } from "#/routes/settings";
 import {
   resetOrgMockData,
@@ -101,7 +102,6 @@ vi.mock("#/hooks/query/use-is-authed", () => ({
 describe("Manage Org Route", () => {
   const getMeSpy = vi.spyOn(organizationService, "getMe");
 
-  // Test data constants
   const TEST_USERS: Record<"OWNER" | "ADMIN", OrganizationMember> = {
     OWNER: {
       org_id: "1",
@@ -129,7 +129,6 @@ describe("Manage Org Route", () => {
     },
   };
 
-  // Helper function to set up user mock
   const setupUserMock = (userData: {
     org_id: string;
     user_id: string;
@@ -176,7 +175,6 @@ describe("Manage Org Route", () => {
           hide_users_page: false,
           hide_billing_page: false,
           hide_integrations_page: false,
-          enable_onboarding: false,
         },
       }),
     );
@@ -187,13 +185,9 @@ describe("Manage Org Route", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
-    // Reset organization mock data to ensure clean state between tests
     resetOrgMockData();
-    // Reset Zustand store to ensure clean state between tests
     useSelectedOrganizationStore.setState({ organizationId: null });
-    // Clear module-level queryClient used by clientLoader
     mockQueryClient.clear();
-    // Clear test queryClient
     queryClient?.clear();
   });
 
@@ -265,7 +259,6 @@ describe("Manage Org Route", () => {
     });
 
     it("should NOT allow roles other than owners to change org name", async () => {
-      // Set admin role before rendering
       setupUserMock(TEST_USERS.ADMIN);
 
       renderManageOrg();
@@ -332,8 +325,138 @@ describe("Manage Org Route", () => {
         screen.queryByTestId("delete-org-confirmation"),
       ).not.toBeInTheDocument();
 
-      // expect to have navigated to home screen
       await screen.findByTestId("home-screen");
+    });
+
+    it("should let an org admin turn off shared conversation discovery", async () => {
+      // Arrange
+      setupUserMock(TEST_USERS.ADMIN);
+      const updateOrganizationSpy = vi
+        .spyOn(organizationService, "updateOrganization")
+        .mockResolvedValue({
+          ...INITIAL_MOCK_ORGS[3],
+          enable_shared_conversation_discovery: false,
+        });
+      renderManageOrg();
+      await screen.findByTestId("manage-org-screen");
+      await selectOrganization({ orgIndex: 3 }); // user is admin in org 4 (All Hands AI)
+
+      // Act
+      await userEvent.click(
+        await screen.findByText("ORG$DISCOVER_SHARED_CONVERSATIONS"),
+      );
+
+      // Assert
+      expect(updateOrganizationSpy).toHaveBeenCalledWith({
+        orgId: "4",
+        enable_shared_conversation_discovery: false,
+      });
+    });
+
+    describe("default sandbox", () => {
+      const enableSandboxSelector = (enabled: boolean) => {
+        vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+          createMockWebClientConfig({
+            app_mode: "saas",
+            feature_flags: {
+              enable_billing: true,
+              hide_llm_settings: false,
+              enable_jira: false,
+              enable_jira_dc: false,
+              enable_linear: false,
+              hide_users_page: false,
+              hide_billing_page: false,
+              hide_integrations_page: false,
+              enable_sandbox_selector: enabled,
+            },
+          }),
+        );
+      };
+
+      beforeEach(() => {
+        vi.spyOn(SandboxService, "searchSandboxSpecs").mockResolvedValue({
+          items: [
+            {
+              id: "small",
+              name: "small",
+              command: null,
+              created_at: "2026-01-01T00:00:00Z",
+              initial_env: {},
+              working_dir: "/workspace",
+            },
+            {
+              id: "large",
+              name: "large",
+              command: null,
+              created_at: "2026-01-01T00:00:00Z",
+              initial_env: {},
+              working_dir: "/workspace",
+            },
+          ],
+          next_page_id: null,
+        });
+      });
+
+      it("should let an org admin pick the default sandbox from the available ones", async () => {
+        // Arrange
+        enableSandboxSelector(true);
+        setupUserMock(TEST_USERS.ADMIN);
+        const updateOrganizationSpy = vi
+          .spyOn(organizationService, "updateOrganization")
+          .mockResolvedValue({
+            ...INITIAL_MOCK_ORGS[3],
+            default_sandbox_spec_name: "large",
+          });
+        renderManageOrg();
+        await screen.findByTestId("manage-org-screen");
+        await selectOrganization({ orgIndex: 3 });
+
+        // Act
+        await userEvent.click(
+          await screen.findByTestId("org-default-sandbox-spec-input"),
+        );
+        await userEvent.click(await screen.findByText("large"));
+
+        // Assert
+        await waitFor(() =>
+          expect(updateOrganizationSpy).toHaveBeenCalledWith({
+            orgId: "4",
+            default_sandbox_spec_name: "large",
+          }),
+        );
+      });
+
+      it("should not offer the default sandbox while the sandbox selector is off", async () => {
+        // Arrange
+        enableSandboxSelector(false);
+        setupUserMock(TEST_USERS.ADMIN);
+        renderManageOrg();
+        await screen.findByTestId("manage-org-screen");
+
+        // Act
+        await selectOrganization({ orgIndex: 3 });
+
+        // Assert
+        await screen.findByTestId("discover-shared-conversations-switch");
+        expect(
+          screen.queryByTestId("org-default-sandbox-spec-input"),
+        ).not.toBeInTheDocument();
+      });
+    });
+
+    it("should not offer shared conversation discovery in a personal workspace", async () => {
+      // Arrange
+      renderManageOrg();
+      await screen.findByTestId("manage-org-screen");
+
+      // Act
+      await selectOrganization({ orgIndex: 0 });
+
+      // Assert
+      await screen.findByTestId("delete-org-bar");
+      expect(
+        screen.queryByTestId("discover-shared-conversations-switch"),
+      ).not.toBeInTheDocument();
     });
 
     it.todo("should be able to update the organization billing info");
@@ -449,7 +572,6 @@ describe("Manage Org Route", () => {
             hide_users_page: false,
             hide_billing_page: false,
             hide_integrations_page: false,
-            enable_onboarding: false,
           },
         }),
       );
@@ -492,7 +614,9 @@ describe("Manage Org Route", () => {
       ).toBeTruthy();
     });
 
-    it("should hide the section in org-only installs with a single team org", async () => {
+    // An org-only install (personal workspaces hidden) where the user
+    // belongs to a single team org.
+    const seedOrgOnlyInstall = (defaultOrgFallbackActive: boolean) => {
       vi.spyOn(OptionService, "getConfig").mockResolvedValue(
         createMockWebClientConfig({
           app_mode: "saas",
@@ -505,7 +629,6 @@ describe("Manage Org Route", () => {
             hide_users_page: false,
             hide_billing_page: false,
             hide_integrations_page: false,
-            enable_onboarding: false,
             hide_personal_workspaces: true,
           },
         }),
@@ -513,17 +636,38 @@ describe("Manage Org Route", () => {
       queryClient.setQueryData(["organizations"], {
         items: [MOCK_TEAM_ORG_ACME],
         currentOrgId: MOCK_TEAM_ORG_ACME.id,
+        defaultOrgFallbackActive,
       });
+    };
 
+    it("should hide the section in org-only installs while unclaimed Git events fall back to the default org", async () => {
+      // Arrange
+      seedOrgOnlyInstall(true);
+
+      // Act
       renderManageOrg();
       await screen.findByTestId("manage-org-screen");
 
+      // Assert
       await waitFor(() => {
         expect(screen.getByTestId("org-name")).toBeInTheDocument();
       });
       expect(
         screen.queryByTestId("git-conversation-routing"),
       ).not.toBeInTheDocument();
+    });
+
+    it("should show the section in org-only installs once the default-org fallback is off", async () => {
+      // Arrange
+      seedOrgOnlyInstall(false);
+
+      // Act
+      renderManageOrg();
+
+      // Assert
+      expect(
+        await screen.findByTestId("git-conversation-routing"),
+      ).toBeInTheDocument();
     });
   });
 });

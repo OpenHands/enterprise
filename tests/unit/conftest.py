@@ -54,6 +54,10 @@ from storage.org_member import OrgMember
 from storage.org_user_budget_override import OrgUserBudgetOverride  # noqa: F401
 from storage.quota_increase_request import QuotaIncreaseRequest  # noqa: F401
 from storage.role import Role
+from storage.sandbox_spec_access import (  # noqa: F401
+    StoredSandboxSpecAccess,
+    StoredSandboxSpecOrgGrant,
+)
 from storage.slack_conversation import SlackConversation  # noqa: F401
 from storage.stored_conversation_metadata import StoredConversationMetadata
 from storage.stored_conversation_metadata_saas import (
@@ -274,9 +278,11 @@ def create_git_provider(
     """Factory for OAuth2 ``auth_providers`` rows, git providers by default."""
 
     async def _create(
-        provider_type: ProviderType = ProviderType.GITLAB, is_idp: bool = False
+        provider_type: ProviderType = ProviderType.GITLAB,
+        is_idp: bool = False,
+        host: str | None = None,
     ) -> AuthProvider:
-        host = f'https://{provider_type.value}.example.com'
+        host = host or f'https://{provider_type.value}.example.com'
         provider = AuthProvider(
             title=provider_type.value,
             is_idp=is_idp,
