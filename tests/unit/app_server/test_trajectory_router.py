@@ -18,6 +18,35 @@ from openhands.app_server.event_callback import trajectory_router
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'suffix'),
+    [
+        ('POST', 'journal?first=1'),
+        ('PUT', 'journal/fragments/' + 'a' * 64),
+        ('POST', f'admissions/{uuid4()}'),
+    ],
+)
+async def test_trajectory_writes_require_a_sandbox_session_key(
+    method, suffix, monkeypatch
+):
+    conversation = uuid4()
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation))
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.request(
+            method,
+            f'/webhooks/trajectories/{conversation}/{uuid4()}/{suffix}',
+            headers={'Authorization': 'Bearer test-service-account-key'},
+            json={'origin': 'evaluation'},
+        )
+    assert response.status_code == 401
+    assert response.json()['detail'] == 'X-Session-API-Key header is required'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failed_write', ['put', 'advance'])
 async def test_sdk_drains_into_cloud_with_existing_auth_scope(
     tmp_path, monkeypatch, failed_write
