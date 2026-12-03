@@ -390,6 +390,35 @@ describe("useSettingsNavItems", () => {
       ).toBeDefined();
     });
 
+    it("shows sandbox specs only with edit_org_settings in a team org", async () => {
+      mockConfigWithFeatureFlags("saas", { enable_org_sandbox_specs: true });
+      mockOrgTypeAndAccess.isTeamOrg = true;
+      mockOrgTypeAndAccess.organizationId = "org-123";
+      mockMe.data = { role: "admin", permissions: MOCK_ROLE_PERMISSIONS.admin };
+
+      const { result, rerender } = renderHook(() => useSettingsNavItems(), {
+        wrapper,
+      });
+
+      await waitFor(() => {
+        expect(
+          findItemByPath(result.current, "/settings/sandbox-specs"),
+        ).toBeDefined();
+      });
+
+      mockMe.data = {
+        role: "member",
+        permissions: MOCK_ROLE_PERMISSIONS.member,
+      };
+      rerender();
+
+      await waitFor(() => {
+        expect(
+          findItemByPath(result.current, "/settings/sandbox-specs"),
+        ).toBeUndefined();
+      });
+    });
+
     it("should still show org-members for a super admin when isPersonalOrg is true and enable_integrated_idp is on", async () => {
       mockConfigWithFeatureFlags("saas", { enable_integrated_idp: true });
       mockOrgTypeAndAccess.isPersonalOrg = true;
@@ -444,7 +473,6 @@ describe("useSettingsNavItems", () => {
 
       const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
-      // Wait for config to load
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
         expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
@@ -526,7 +554,6 @@ describe("useSettingsNavItems", () => {
 
       const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
-      // Wait for config to load
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
         expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
@@ -553,7 +580,6 @@ describe("useSettingsNavItems", () => {
 
       const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
-      // Wait for config to load
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
         expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
@@ -576,7 +602,6 @@ describe("useSettingsNavItems", () => {
 
       const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
-      // Wait for config to load
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
         expect(findItemByPath(result.current, "/settings/user")).toBeDefined();

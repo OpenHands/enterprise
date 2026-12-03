@@ -44,9 +44,13 @@ from openhands.app_server.sandbox.sandbox_models import (
 from openhands.app_server.sandbox.sandbox_service import (
     SandboxService,
 )
-from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
+    SandboxSpecInfo,
+)
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
+    agent_profile_spec_lookup,
     get_agent_server_env,
     resolve_sandbox_spec,
 )
@@ -408,6 +412,7 @@ class E2BSandboxService(ManagedSandboxService):
         sandbox_id: str | None = None,
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> SandboxInfo:
         """Start a new sandbox and initialize its agent server.
 
@@ -429,13 +434,12 @@ class E2BSandboxService(ManagedSandboxService):
         # Enforce sandbox limits by cleaning up old sandboxes
         await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
 
-        user_default_spec_id = await self.user_context.get_default_sandbox_spec_id()
         sandbox_spec = _as_e2b_spec(
             await resolve_sandbox_spec(
                 sandbox_spec_id,
-                user_default_spec_id,
                 self.sandbox_spec_service,
                 _logger,
+                agent_profile_spec_lookup(self.user_context, profile_sandbox),
             )
         )
 

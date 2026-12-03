@@ -796,6 +796,7 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_revision',
         'active_agent_profile_scope',
         'active_agent_profile_secret_refs',
+        'active_agent_profile_sandbox_spec_id',
         'org_user_managed_mcp_server_names',
     ]
 )
@@ -848,6 +849,9 @@ class Settings(BaseModel):
     # ``LiveStatusAppConversationServiceInjector.sandbox_grouping_strategy``),
     # and ultimately to ``SandboxGroupingStrategy.NO_GROUPING``.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
+    # The sandbox spec a user saved in Application settings before the setting
+    # was removed (OHE-4264). Nothing reads it: a new sandbox takes its spec
+    # from the Agent Profile (see ``active_agent_profile_sandbox_spec_id``).
     default_sandbox_spec_id: str | None = None
     llm_profiles: LLMProfiles = Field(
         default_factory=LLMProfiles,
@@ -871,6 +875,11 @@ class Settings(BaseModel):
     # only (OHE-3088). Same non-persisted contract as the two fields above.
     active_agent_profile_scope: Literal['personal', 'org'] | None = None
     active_agent_profile_secret_refs: list[str] | None = None
+    # The launched profile's sandbox spec (``AgentProfile.sandbox.spec_id``),
+    # taken from the same snapshot as the id/revision above so the new
+    # sandbox's spec matches the recorded provenance. Same non-persisted
+    # contract.
+    active_agent_profile_sandbox_spec_id: str | None = None
     # Organization MCP server listings (OHE-3091) merged into the launch view's
     # ``mcp_config`` that each member connects to with a personal secret
     # (``managed_by='user'``). Conversation-start drops the ones whose
@@ -1253,6 +1262,9 @@ class GETSettingsModel(Settings):
     )
     llm_api_key_set: bool
     search_api_key_set: bool = False
+    # Whether conversation start would refuse this user for having no model
+    # (self-hosted, no install default); None when it could not be determined.
+    no_default_model: bool | None = None
 
     model_config = ConfigDict(use_enum_values=True)
 

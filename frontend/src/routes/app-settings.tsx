@@ -26,7 +26,6 @@ import {
   SandboxGroupingStrategyOptions,
 } from "#/types/settings";
 import { createPermissionGuard } from "#/utils/org/permission-guard";
-import { useSandboxSpecs } from "#/hooks/query/use-sandbox-specs";
 import { GpgKeyModal } from "#/components/features/settings/git-settings/gpg-key-modal";
 import {
   formControlSwitchDescriptionClassName,
@@ -46,8 +45,6 @@ function AppSettingsScreen() {
   const { mutate: saveSettings, isPending } = useSaveSettings();
   const { data: settings, isLoading } = useSettings();
   const { data: config } = useConfig();
-  const { data: sandboxSpecsPage, isLoading: sandboxSpecsLoading } =
-    useSandboxSpecs();
   const isSaasMode = config?.app_mode === "saas";
   const isEnterpriseSelfHosted =
     isSaasMode && config?.feature_flags?.deployment_mode === "self_hosted";
@@ -74,11 +71,6 @@ function AppSettingsScreen() {
   ] = React.useState(false);
   const [selectedSandboxGroupingStrategy, setSelectedSandboxGroupingStrategy] =
     React.useState<SandboxGroupingStrategy | null>(null);
-  const [sandboxSpecIdHasChanged, setSandboxSpecIdHasChanged] =
-    React.useState(false);
-  const [selectedSandboxSpecId, setSelectedSandboxSpecId] = React.useState<
-    string | null | undefined
-  >(undefined);
   const [gitUserNameHasChanged, setGitUserNameHasChanged] =
     React.useState(false);
   const [gitUserEmailHasChanged, setGitUserEmailHasChanged] =
@@ -112,11 +104,6 @@ function AppSettingsScreen() {
       settings?.sandbox_grouping_strategy ||
       DEFAULT_SETTINGS.sandbox_grouping_strategy;
 
-    const defaultSandboxSpecId =
-      selectedSandboxSpecId !== undefined
-        ? selectedSandboxSpecId
-        : (settings?.default_sandbox_spec_id ?? null);
-
     const gitUserName =
       formData.get("git-user-name-input")?.toString() ||
       DEFAULT_SETTINGS.git_user_name;
@@ -132,7 +119,6 @@ function AppSettingsScreen() {
       enable_proactive_conversation_starters: enableProactiveConversations,
       enable_solvability_analysis: enableSolvabilityAnalysis,
       sandbox_grouping_strategy: sandboxGroupingStrategy,
-      default_sandbox_spec_id: defaultSandboxSpecId,
       git_user_name: gitUserName,
       git_user_email: gitUserEmail,
       git_full_clone: gitFullClone,
@@ -157,8 +143,6 @@ function AppSettingsScreen() {
         setProactiveConversationsSwitchHasChanged(false);
         setSandboxGroupingStrategyHasChanged(false);
         setSelectedSandboxGroupingStrategy(null);
-        setSandboxSpecIdHasChanged(false);
-        setSelectedSandboxSpecId(undefined);
         setGitUserNameHasChanged(false);
         setGitUserEmailHasChanged(false);
         setGitFullCloneHasChanged(false);
@@ -214,13 +198,6 @@ function AppSettingsScreen() {
     setSandboxGroupingStrategyHasChanged(newStrategy !== currentStrategy);
   };
 
-  const handleSandboxSpecIdChange = (key: React.Key | null) => {
-    const newSpecId = key?.toString() ?? null;
-    setSelectedSandboxSpecId(newSpecId);
-    const currentSpecId = settings?.default_sandbox_spec_id ?? null;
-    setSandboxSpecIdHasChanged(newSpecId !== currentSpecId);
-  };
-
   const checkIfGitUserNameHasChanged = (value: string) => {
     const currentValue = settings?.git_user_name;
     setGitUserNameHasChanged(value !== currentValue);
@@ -243,7 +220,6 @@ function AppSettingsScreen() {
     !proactiveConversationsSwitchHasChanged &&
     !solvabilityAnalysisSwitchHasChanged &&
     !sandboxGroupingStrategyHasChanged &&
-    !sandboxSpecIdHasChanged &&
     !gitUserNameHasChanged &&
     !gitUserEmailHasChanged &&
     !gitFullCloneHasChanged;
@@ -325,6 +301,9 @@ function AppSettingsScreen() {
               items={Object.keys(SandboxGroupingStrategyOptions).map((key) => ({
                 key,
                 label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
+                description: t(
+                  `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION` as I18nKey,
+                ),
               }))}
               selectedKey={
                 selectedSandboxGroupingStrategy ||
@@ -333,26 +312,6 @@ function AppSettingsScreen() {
               }
               isClearable={false}
               onSelectionChange={handleSandboxGroupingStrategyChange}
-              wrapperClassName="w-full min-w-0"
-            />
-
-            <SettingsDropdownInput
-              testId="default-sandbox-spec-input"
-              name="default-sandbox-spec-input"
-              label={t(I18nKey.SETTINGS$DEFAULT_SANDBOX_SPEC)}
-              placeholder={t(I18nKey.SETTINGS$DEFAULT_SANDBOX_SPEC_PLACEHOLDER)}
-              items={(sandboxSpecsPage?.items ?? []).map((spec) => ({
-                key: spec.id,
-                label: spec.name ?? spec.id,
-              }))}
-              selectedKey={
-                selectedSandboxSpecId !== undefined
-                  ? selectedSandboxSpecId
-                  : settings.default_sandbox_spec_id
-              }
-              isClearable
-              isLoading={sandboxSpecsLoading}
-              onSelectionChange={handleSandboxSpecIdChange}
               wrapperClassName="w-full min-w-0"
             />
 

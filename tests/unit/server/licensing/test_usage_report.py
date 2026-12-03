@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from openhands.app_server.config import get_global_config
 from openhands.app_server.integrations.service_types import ProviderType
@@ -27,6 +27,7 @@ from openhands.app_server.sandbox.remote_sandbox_service import (
     RemoteSandboxServiceInjector,
 )
 from openhands.app_server.utils.logger import openhands_logger
+from openhands.app_server.version import __version__
 from openhands.app_server.web_client.default_web_client_config_injector import (
     DefaultWebClientConfigInjector,
 )
@@ -142,6 +143,7 @@ def _report(**overrides) -> UsageReport:
     values: dict = {
         'license_key': LICENSE_KEY,
         'instance_id': 'instance-1',
+        'ohe_version': __version__,
         'conversations': 3,
         'users': 2,
         'automations': None,
@@ -152,6 +154,27 @@ def _report(**overrides) -> UsageReport:
     }
     values.update(overrides)
     return UsageReport(**values)
+
+
+def test_usage_report_trims_the_version_before_checking_its_length():
+    version = 'v' * 100
+
+    report = _report(ohe_version=f'  {version}  ')
+
+    assert report.ohe_version == version
+
+
+@pytest.mark.parametrize('version', ['v' * 101, '   ', 123])
+def test_usage_report_rejects_an_invalid_version(version):
+    with pytest.raises(ValidationError, match='ohe_version'):
+        _report(ohe_version=version)
+
+
+def test_usage_report_requires_the_version():
+    report = _report().model_dump(exclude={'ohe_version'})
+
+    with pytest.raises(ValidationError, match='ohe_version'):
+        UsageReport.model_validate(report)
 
 
 async def _add_conversations(session_maker, count: int, **kwargs) -> None:
@@ -214,6 +237,7 @@ async def test_reports_lifetime_totals_and_settings(report_db, create_user, crea
     assert report == UsageReport(
         license_key=LICENSE_KEY,
         instance_id=str(settings.instance_id),
+        ohe_version=__version__,
         conversations=3,
         users=2,
         automations=None,
@@ -457,7 +481,9 @@ async def test_run_sends_a_report_to_the_license_server(report_db, monkeypatch):
 
     [request] = customer_center.requests
     assert str(request.url) == 'https://cc.example/api/v1/usage-reports'
-    assert json.loads(request.content)['license_key'] == LICENSE_KEY
+    payload = json.loads(request.content)
+    assert payload['license_key'] == LICENSE_KEY
+    assert payload['ohe_version'] == __version__
 
 
 @pytest.mark.usefixtures('docker_sandbox', 'personal_workspaces', 'no_sso')

@@ -1,6 +1,6 @@
 """Store for the one-row ``instance_settings`` table."""
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -91,6 +91,33 @@ class InstanceSettingsStore:
             if offline_license
             else None,
         }
+        async with a_session_maker() as session:
+            await session.execute(
+                insert(InstanceSettings)
+                .values(id=1, **values)
+                .on_conflict_do_update(
+                    index_elements=[InstanceSettings.id], set_=values
+                )
+            )
+            await session.commit()
+
+    @staticmethod
+    async def get_org_sandbox_spec_limits() -> dict[str, Any] | None:
+        """The limits a Super Admin saved for org-created sandbox specs, if any."""
+        async with a_session_maker() as session:
+            return await session.scalar(
+                select(InstanceSettings.org_sandbox_spec_limits).where(
+                    InstanceSettings.id == 1
+                )
+            )
+
+    @staticmethod
+    async def save_org_sandbox_spec_limits(limits: dict[str, Any]) -> None:
+        """Save the limits in place of the ones saved before.
+
+        The row is created if it does not exist yet.
+        """
+        values = {'org_sandbox_spec_limits': limits}
         async with a_session_maker() as session:
             await session.execute(
                 insert(InstanceSettings)

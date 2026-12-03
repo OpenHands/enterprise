@@ -91,7 +91,12 @@ app.add_middleware(LocalhostCORSMiddleware)
 app.add_middleware(CacheControlMiddleware)
 app.add_middleware(
     RateLimitMiddleware,
-    rate_limiter=InMemoryRateLimiter(requests=10, seconds=1),
+    rate_limiter=InMemoryRateLimiter(
+        requests=int(
+            os.getenv('RATE_LIMIT_APP_SERVER_PER_IP_REQUESTS_PER_SECOND', '10')
+        ),
+        seconds=1,
+    ),
 )
 # OHE-2815: must be added last so the header is applied to every response,
 # including the SPA static mount and the CSP report endpoint itself.

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -47,6 +47,7 @@ from server.constants import (
     canonicalize_bundled_proxy_llm,
     is_agent_profiles_enabled,
     is_bundled_proxy_base_url,
+    is_install_llm_placeholder,
     is_model_router_enabled,
     should_use_direct_llm_defaults,
 )
@@ -120,6 +121,17 @@ class ManagedLlmKeyRotation:
     old_key: str | None = None
     new_key: str | None = None
     openhands_type: bool = False
+
+
+class ResolvedAgentProfile(NamedTuple):
+    """One launch profile snapshot. Every field is read from the same profile
+    object so the launch, its provenance and its new sandbox agree."""
+
+    settings: dict[str, Any]
+    profile_id: str
+    revision: int
+    secret_refs: list[str] | None
+    sandbox_spec_id: str | None
 
 
 def managed_llm_key_config_from_model(
@@ -314,7 +326,7 @@ class SaasSettingsStore(SettingsStore):
         effective_llm_api_key: SecretStr | None,
         override_agent_profile_id: str | None = None,
         llm_profiles: LLMProfiles | None = None,
-    ) -> tuple[dict[str, Any], str, int, list[str] | None] | None:
+    ) -> ResolvedAgentProfile | None:
         """Resolve one personal or org profile snapshot or reject the launch."""
         raw_envelope = org.agent_profiles
         personal_envelope = org_member.agent_profiles
@@ -381,11 +393,12 @@ class SaasSettingsStore(SettingsStore):
             raise HTTPException(
                 503, detail={'code': 'agent_profile_store_unavailable'}
             ) from exc
-        return (
+        return ResolvedAgentProfile(
             launched.settings.model_dump(mode='json', context={'expose_secrets': True}),
             str(profile.id),
             profile.revision,
             profile.secret_refs,
+            profile.sandbox.spec_id if profile.sandbox is not None else None,
         )
 
     @staticmethod
@@ -552,7 +565,21 @@ class SaasSettingsStore(SettingsStore):
                 )
                 merged_agent_settings['mcp_config'] = {}
         effective_llm_api_key = self._get_effective_llm_api_key(org, org_member)
-        if effective_llm_api_key is not None:
+        llm_dict = merged_agent_settings.get('llm')
+        install_placeholder = isinstance(llm_dict, dict) and (
+            is_install_llm_placeholder(
+                llm_dict.get('model'),
+                llm_dict.get('base_url'),
+                effective_llm_api_key
+                if org_member.has_custom_llm_api_key or org._llm_api_key
+                else None,
+                llm_dict.get('provider_connection_id'),
+            )
+        )
+        if install_placeholder and isinstance(llm_dict, dict):
+            # A provisioned gateway key does not configure the SDK placeholder.
+            llm_dict.pop('api_key', None)
+        elif effective_llm_api_key is not None:
             merged_agent_settings.setdefault('llm', {})['api_key'] = (
                 effective_llm_api_key.get_secret_value()
                 if isinstance(effective_llm_api_key, SecretStr)
@@ -647,6 +674,7 @@ class SaasSettingsStore(SettingsStore):
                 has_default_llm
                 and isinstance(legacy_llm, dict)
                 and legacy_llm.get('model')
+                and not install_placeholder
             ):
                 seeded_payload = {
                     'profiles': {'Default': dict(legacy_llm)},
@@ -698,6 +726,15 @@ class SaasSettingsStore(SettingsStore):
                         if isinstance(default_llm.api_key, SecretStr)
                         else default_llm.api_key
                     )
+                elif (
+                    deployment_default_materialized
+                    and install_placeholder
+                    and effective_llm_api_key is not None
+                    and is_bundled_proxy_base_url(default_llm.base_url)
+                ):
+                    # The placeholder dropped the managed key above; the
+                    # deployment default it was replaced with launches with it.
+                    merged_llm['api_key'] = effective_llm_api_key.get_secret_value()
                 merged_agent_settings['llm'] = merged_llm
                 kwargs['agent_settings'] = merged_agent_settings
 
@@ -757,16 +794,14 @@ class SaasSettingsStore(SettingsStore):
                 else None
             )
             if resolved is not None:
-                (
-                    resolved_dump,
-                    resolved_id,
-                    resolved_revision,
-                    resolved_secret_refs,
-                ) = resolved
-                kwargs['agent_settings'] = resolved_dump
+                resolved_id = resolved.profile_id
+                kwargs['agent_settings'] = resolved.settings
                 kwargs['active_agent_profile_id'] = resolved_id
-                kwargs['active_agent_profile_revision'] = resolved_revision
-                kwargs['active_agent_profile_secret_refs'] = resolved_secret_refs
+                kwargs['active_agent_profile_revision'] = resolved.revision
+                kwargs['active_agent_profile_secret_refs'] = resolved.secret_refs
+                kwargs['active_agent_profile_sandbox_spec_id'] = (
+                    resolved.sandbox_spec_id
+                )
                 # Which collection the launched profile came from, read by
                 # conversation-start's secrets setup: an org-scoped profile
                 # with an explicit list resolves it against the org-shared
