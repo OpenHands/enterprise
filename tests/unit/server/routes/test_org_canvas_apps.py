@@ -36,6 +36,7 @@ from storage.org_canvas_app_store import (
 )
 
 TEST_USER_ID = str(uuid.uuid4())
+TEST_EMAIL = 'member@acme.example'
 FLAG = 'ENABLE_CANVAS_APPS'
 BUNDLE = 'export function activate() {}\n'
 MANIFEST = {
@@ -560,12 +561,27 @@ def test_every_route_is_gated():
     assert listed == routed
 
 
+def _gated_client(email: str | None = TEST_EMAIL) -> AsyncClient:
+    """The router as deployed, for a cookie session whose user has ``email``."""
+    app = _build_app()
+    user_auth = MagicMock(
+        get_user_email=AsyncMock(return_value=email),
+        get_api_key_org_id=MagicMock(return_value=None),
+        is_service_account=MagicMock(return_value=False),
+    )
+
+    @app.middleware('http')
+    async def authenticate(request, call_next):
+        request.state.user_auth = user_auth
+        return await call_next(request)
+
+    return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
+
+
 @pytest.fixture
 def gated_client():
     """The router as deployed: the instance switch decides."""
-    return AsyncClient(
-        transport=ASGITransport(app=_build_app()), base_url='http://test'
-    )
+    return _gated_client()
 
 
 @pytest.mark.parametrize(('method', 'suffix', 'body'), GATED_ROUTES)
@@ -634,6 +650,9 @@ async def _list_as_member(gated_client, *org_ids: uuid.UUID) -> list[int]:
         (False, [{'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)}], (403, 403)),
         (True, [{'effect': INCLUDE, 'user_id': TEST_USER_ID}], (200, 200)),
         (True, [{'effect': INCLUDE, 'user_id': str(uuid.uuid4())}], (403, 403)),
+        (True, [{'effect': INCLUDE, 'email_pattern': '%@acme.example'}], (200, 200)),
+        (True, [{'effect': INCLUDE, 'email_pattern': '%@other.example'}], (403, 403)),
+        (True, [{'effect': EXCLUDE, 'email_pattern': '%@acme.example'}], (403, 403)),
         (
             True,
             [
@@ -650,6 +669,9 @@ async def _list_as_member(gated_client, *org_ids: uuid.UUID) -> list[int]:
         'switch-off-with-include',
         'include-caller',
         'include-another-user',
+        'include-caller-email',
+        'include-another-email',
+        'exclude-caller-email',
         'exclude-caller-in-pilot-org',
     ],
 )
@@ -666,6 +688,24 @@ async def test_flag_rules_decide_per_org_and_user(
 
     # Assert
     assert tuple(statuses) == expected
+
+
+@pytest.mark.parametrize(
+    ('effect', 'expected'),
+    [(INCLUDE, [403]), (EXCLUDE, [200])],
+    ids=['include-grants-nobody', 'exclude-excludes-nobody'],
+)
+async def test_email_rules_do_not_match_a_caller_without_email(
+    flag_db, effect, expected
+):
+    # Arrange
+    await FeatureFlagStore.create_flag(key=FLAG, enabled=True)
+    await FeatureFlagStore.create_rule(FLAG, effect, email_pattern='%')
+    # Act
+    statuses = await _list_as_member(_gated_client(email=None), PILOT_ORG_ID)
+
+    # Assert
+    assert statuses == expected
 
 
 async def test_flag_error_fails_closed(gated_client, flag_db):
