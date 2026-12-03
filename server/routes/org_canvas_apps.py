@@ -80,6 +80,9 @@ MAX_STORAGE_VALUE_BYTES = 1024 * 1024
 # A storage key: segments of letters, digits, '.', '_' and '-' joined by '/'.
 _STORAGE_KEY = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
 MAX_STORAGE_KEY_LENGTH = 256
+# Agent Canvas's local backend saves a segment as '<segment>.json', which must
+# fit a 255-byte file name, so a key stored here also works there.
+MAX_STORAGE_KEY_SEGMENT_LENGTH = 250
 
 # The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
 _ENTITY_TAG_CHARACTERS = re.compile(r'[\x21\x23-\x7e\x80-\xff]*')
@@ -475,13 +478,17 @@ def _check_storage_key(key: str) -> None:
     if (
         len(key) > MAX_STORAGE_KEY_LENGTH
         or not _STORAGE_KEY.fullmatch(key)
-        or any(segment in ('.', '..') for segment in key.split('/'))
+        or any(
+            segment in ('.', '..') or len(segment) > MAX_STORAGE_KEY_SEGMENT_LENGTH
+            for segment in key.split('/')
+        )
     ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
                 f'Invalid key. Use 1 to {MAX_STORAGE_KEY_LENGTH} letters, digits, '
-                "'.', '_', '-' and '/', with no empty, '.' or '..' segment."
+                "'.', '_', '-' and '/', with no empty, '.' or '..' segment and "
+                f'at most {MAX_STORAGE_KEY_SEGMENT_LENGTH} characters per segment.'
             ),
         )
 

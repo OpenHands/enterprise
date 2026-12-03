@@ -888,7 +888,9 @@ class TestOrgCanvasAppStorage:
             '%2E%2E',
             'a/%2E/b',
             'a/%2E%2E',
-            'x' * 257,
+            'x' * 128 + '/' + 'x' * 128,
+            'x' * 251,
+            'a/' + 'x' * 251,
             'a%20b',
             'caf%C3%A9',
             'a%3Fb',
@@ -905,6 +907,8 @@ class TestOrgCanvasAppStorage:
             'dot-segment',
             'dot-dot-segment',
             'too-long',
+            'segment-too-long',
+            'last-segment-too-long',
             'space',
             'non-ascii',
             'question-mark',
@@ -924,9 +928,11 @@ class TestOrgCanvasAppStorage:
         # Assert
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
         assert 'Invalid key' in response.json()['detail']
+        assert '250 characters' in response.json()['detail']
 
     @pytest.mark.parametrize(
-        'key', ['a', 'x' * 256, 'A-z_0.9/b..c/.d/e.', '...', '_/-']
+        'key',
+        ['a', 'x' * 250, 'x' * 250 + '/' + 'x' * 5, 'A-z_0.9/b..c/.d/e.', '...', '_/-'],
     )
     async def test_a_valid_key_is_accepted(self, storage_client, org_id, key):
         # Act
