@@ -564,12 +564,21 @@ async def put_org_canvas_app_storage_value(
 ) -> CanvasAppStorageKeyResponse:
     """Store a JSON value under ``key``. Any org member.
 
-    413 when the JSON-encoded value is larger than 1 MiB, 409 when a new key
-    would take the app past its key limit for this scope.
+    422 when the value holds NaN, Infinity or a lone surrogate, which JSON
+    cannot store; 413 when the JSON-encoded value is larger than 1 MiB, 409
+    when a new key would take the app past its key limit for this scope.
     """
     _check_storage_key(key)
-    encoded = json.dumps(body.value, ensure_ascii=False, separators=(',', ':'))
-    if len(encoded.encode('utf-8', 'surrogatepass')) > MAX_STORAGE_VALUE_BYTES:
+    try:
+        encoded = json.dumps(
+            body.value, ensure_ascii=False, separators=(',', ':'), allow_nan=False
+        ).encode('utf-8')
+    except ValueError:  # NaN or Infinity; UnicodeEncodeError for a lone surrogate
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='The value must not hold NaN, Infinity or a lone surrogate.',
+        ) from None
+    if len(encoded) > MAX_STORAGE_VALUE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail='The value is larger than 1 MiB.',

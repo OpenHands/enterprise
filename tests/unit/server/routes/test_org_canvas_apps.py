@@ -984,6 +984,42 @@ class TestOrgCanvasAppStorage:
             assert '1 MiB' in put.json()['detail']
             assert got.status_code == status.HTTP_404_NOT_FOUND
 
+    @pytest.mark.parametrize(
+        'body',
+        [
+            b'{"value": "a\\ud800b"}',
+            b'{"value": {"\\udfff": 1}}',
+            b'{"value": NaN}',
+            b'{"value": Infinity}',
+            b'{"value": [-Infinity]}',
+        ],
+        ids=[
+            'lone-surrogate',
+            'lone-surrogate-in-name',
+            'nan',
+            'infinity',
+            '-infinity',
+        ],
+    )
+    async def test_a_value_json_cannot_store_returns_422(
+        self, storage_client, org_id, body
+    ):
+        """JSON.stringify sends a lone surrogate as an escape; NaN and Infinity
+        are not JSON. Neither can be stored, so nothing is."""
+        # Act
+        put = await storage_client.put(
+            _url(org_id, 'k'),
+            content=body,
+            headers={'Content-Type': 'application/json'},
+        )
+        got = await storage_client.get(_url(org_id, 'k'))
+        listed = await storage_client.get(_url(org_id))
+
+        # Assert
+        assert put.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert got.status_code == status.HTTP_404_NOT_FOUND
+        assert listed.json() == {'keys': []}
+
     @pytest.mark.parametrize('scope', ['user', 'org'])
     async def test_a_new_key_past_1000_returns_409_but_replacing_one_works(
         self, storage_client, org_id, session_maker, scope
