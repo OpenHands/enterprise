@@ -2399,6 +2399,96 @@ class TestLiveStatusAppConversationService:
 
         assert request.title_llm_profile == 'Titles'
 
+    async def _build_request_on(self, sandbox):
+        real_llm = LLM(model='gpt-4', api_key=SecretStr('test-key'))
+        mock_agent = Mock(spec=Agent)
+        mock_agent.llm = real_llm
+        mock_agent.condenser = None
+        self.mock_user_context.get_user_info.return_value = self.mock_user
+        self.service._setup_secrets_for_git_providers = AsyncMock(return_value={})
+        self.service._configure_llm_and_mcp = AsyncMock(return_value=(real_llm, {}))
+        self.service._load_skills_and_update_agent = AsyncMock(return_value=mock_agent)
+        return await self.service._build_start_conversation_request_for_user(
+            user=self.mock_user,
+            sandbox=sandbox,
+            conversation_id=uuid4(),
+            initial_message=None,
+            system_message_suffix=None,
+            git_provider=None,
+            working_dir='/test/dir',
+            remote_workspace=Mock(spec=AsyncRemoteWorkspace),
+            selected_repository='test_repo',
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('analyzer', [None, 'none'])
+    async def test_build_request_on_a_managed_sandbox_explicitly_confirms(
+        self, analyzer
+    ):
+        """The actual start request on a managed sandbox carries the SDK's
+        ExplicitConfirm policy and no security analyzer, as the managed agent
+        server requires. Uses the SDK's ExplicitConfirm when the installed SDK
+        has it; otherwise a stand-in checks the same wiring."""
+        from openhands.app_server.sandbox import managed_confirmation as mc
+        from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+
+        sdk_policy = mc.explicit_confirm_policy()
+        expected = sdk_policy if sdk_policy is not None else AlwaysConfirm()
+        self.mock_user.confirmation_mode = True
+        self.mock_user.security_analyzer = analyzer
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key').model_copy(
+            update={'managed_confirmation_key_id': 'kid-1'}
+        )
+        launch = mc.ManagedConfirmationLaunch(
+            key_id='kid-1',
+            jwks={
+                'keys': [
+                    {'kty': 'EC', 'crv': 'P-256', 'x': 'x', 'y': 'y', 'kid': 'kid-1'}
+                ]
+            },
+        )
+        base = (
+            'openhands.app_server.app_conversation.live_status_app_conversation_service'
+        )
+        mc.set_managed_confirmation_provider(lambda: launch)
+        try:
+            with (
+                patch.object(mc, 'explicit_confirm_policy', return_value=expected),
+                patch(
+                    f'{base}.managed_confirmation_policy',
+                    wraps=mc.managed_confirmation_policy,
+                ) as policy,
+            ):
+                request = await self._build_request_on(sandbox)
+        finally:
+            mc.set_managed_confirmation_provider(None)
+
+        policy.assert_called_once()
+        assert policy.call_args.kwargs['sandbox_key_id'] == 'kid-1'
+        assert request.confirmation_policy == expected
+        if sdk_policy is not None:
+            assert type(request.confirmation_policy).__name__ == 'ExplicitConfirm'
+        assert request.security_analyzer is None
+
+    @pytest.mark.asyncio
+    async def test_build_request_on_a_sandbox_double_without_the_managed_field(
+        self,
+    ):
+        """A sandbox without ``managed_confirmation_key_id`` (another sandbox
+        service, or a strict test double) is unmanaged: the settings' own
+        policy, never an error."""
+        from openhands.sdk.security.confirmation_policy import AlwaysConfirm
+
+        self.mock_user.confirmation_mode = True
+        self.mock_user.security_analyzer = None
+        assert not hasattr(self.mock_sandbox, 'managed_confirmation_key_id')
+
+        request = await self._build_request_on(self.mock_sandbox)
+
+        assert isinstance(request.confirmation_policy, AlwaysConfirm)
+        assert type(request.confirmation_policy).__name__ == 'AlwaysConfirm'
+        assert request.security_analyzer is None
+
     @pytest.mark.asyncio
     async def test_build_request_carries_hook_project_dir_on_a_supporting_agent_server(
         self,
@@ -4433,6 +4523,194 @@ class TestLiveStatusAppConversationService:
 
         assert result is legacy_sandbox
 
+    # --- Managed tool confirmation boundary (SDK v15 managed agent server) ---
+
+    def _with_key(self, sandbox: SandboxInfo, key_id: str | None) -> SandboxInfo:
+        return sandbox.model_copy(update={'managed_confirmation_key_id': key_id})
+
+    @pytest.mark.asyncio
+    async def test_grouping_never_puts_a_regular_conversation_on_a_managed_sandbox(
+        self,
+    ):
+        image = 'ghcr.io/openhands/agent-server:1.57.0-python'
+        managed = self._with_key(
+            self._running_sandbox('managed', image, datetime(2026, 10, 2)), 'kid-1'
+        )
+        self._search_returns(managed)
+
+        assert await self.service._find_running_sandbox_for_user() is None
+        assert await self.service._find_running_sandbox_for_user(None) is None
+
+    @pytest.mark.asyncio
+    async def test_grouping_puts_a_managed_conversation_only_on_a_matching_sandbox(
+        self,
+    ):
+        image = 'ghcr.io/openhands/agent-server:1.57.0-python'
+        unmanaged = self._running_sandbox('plain', image, datetime(2026, 10, 3))
+        rotated = self._with_key(
+            self._running_sandbox('rotated', image, datetime(2026, 10, 2)), 'old-kid'
+        )
+        managed = self._with_key(
+            self._running_sandbox('managed', image, datetime(2026, 10, 1)), 'kid-1'
+        )
+        self._search_returns(unmanaged, rotated, managed)
+
+        assert await self.service._find_running_sandbox_for_user('kid-1') is managed
+        assert await self.service._find_running_sandbox_for_user(None) is unmanaged
+
+        self._search_returns(unmanaged, rotated)
+        assert await self.service._find_running_sandbox_for_user('kid-1') is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('managed_key_id', [None, 'kid-1'])
+    async def test_new_sandbox_is_launched_managed_only_when_the_conversation_is(
+        self, managed_key_id
+    ):
+        from openhands.app_server.sandbox.managed_confirmation import (
+            selected_managed_key_id,
+        )
+
+        running = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        selected: list[str | None] = []
+
+        async def start_sandbox(**_):
+            selected.append(selected_managed_key_id())
+            return running
+
+        self.service._find_running_sandbox_for_user = AsyncMock(return_value=None)
+        self.mock_sandbox_service.start_sandbox = AsyncMock(side_effect=start_sandbox)
+        self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(
+            return_value=running
+        )
+        task = AppConversationStartTask(
+            created_by_user_id='test_user_123',
+            request=AppConversationStartRequest(),
+        )
+
+        async for _ in self.service._wait_for_sandbox_start(
+            task, managed_key_id=managed_key_id
+        ):
+            pass
+
+        assert selected == [managed_key_id]
+        assert selected_managed_key_id() is None
+        self.service._find_running_sandbox_for_user.assert_awaited_once_with(
+            managed_key_id
+        )
+
+    async def _wait_on_explicit_sandbox(self, sandbox, managed_key_id):
+        self.mock_sandbox_service.get_sandbox = AsyncMock(return_value=sandbox)
+        self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(
+            return_value=sandbox
+        )
+        task = AppConversationStartTask(
+            created_by_user_id='test_user_123',
+            request=AppConversationStartRequest(sandbox_id=sandbox.id),
+        )
+        with patch(
+            'openhands.app_server.app_conversation.live_status_app_conversation_service.get_credential_org_id',
+            AsyncMock(return_value=None),
+        ):
+            async for _ in self.service._wait_for_sandbox_start(
+                task, managed_key_id=managed_key_id
+            ):
+                pass
+        return task
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'managed_key_id', [None, 'rotated-kid'], ids=['unmanaged', 'other-key']
+    )
+    async def test_explicit_reuse_of_a_managed_sandbox_needs_its_key(
+        self, managed_key_id
+    ):
+        sandbox = self._with_key(
+            self._sandbox(SandboxStatus.RUNNING, 'session-key'), 'kid-1'
+        )
+
+        with pytest.raises(SandboxError, match='managed tool confirmation'):
+            await self._wait_on_explicit_sandbox(sandbox, managed_key_id)
+
+        self.mock_sandbox_service.wait_for_sandbox_running.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_explicit_reuse_of_a_managed_sandbox_with_its_key(self):
+        sandbox = self._with_key(
+            self._sandbox(SandboxStatus.RUNNING, 'session-key'), 'kid-1'
+        )
+
+        task = await self._wait_on_explicit_sandbox(sandbox, 'kid-1')
+
+        assert task.sandbox_id == sandbox.id
+
+    @pytest.mark.asyncio
+    async def test_explicit_reuse_of_an_unmanaged_sandbox_by_a_managed_conversation(
+        self,
+    ):
+        """A conversation that selected a managed key would lose attributed
+        confirmation on an unmanaged sandbox: a clear incompatibility."""
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+
+        with pytest.raises(SandboxError, match='does not run managed tool'):
+            await self._wait_on_explicit_sandbox(sandbox, 'kid-1')
+
+        self.mock_sandbox_service.wait_for_sandbox_running.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_explicit_reuse_of_an_unmanaged_sandbox_without_a_managed_key(
+        self,
+    ):
+        """Regular, ConfirmRisky and legacy requests keep working."""
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+
+        task = await self._wait_on_explicit_sandbox(sandbox, None)
+
+        assert task.sandbox_id == sandbox.id
+
+    @pytest.mark.parametrize(
+        ('acp', 'confirmation_mode', 'analyzer', 'expected'),
+        [
+            (False, True, None, 'kid-1'),
+            (False, True, 'llm', None),
+            (False, False, None, None),
+            (True, True, None, None),  # ACP never takes the managed policy
+        ],
+    )
+    def test_conversation_managed_key_id(
+        self, acp, confirmation_mode, analyzer, expected
+    ):
+        from types import SimpleNamespace
+
+        from openhands.app_server.sandbox import managed_confirmation as mc
+
+        user = SimpleNamespace(
+            agent_settings=(
+                ACPAgentSettings(acp_server='codex', acp_model='gpt-5.5/high')
+                if acp
+                else OpenHandsAgentSettings(llm=LLM(model='gpt-4'))
+            ),
+            conversation_settings=SimpleNamespace(
+                confirmation_mode=confirmation_mode, security_analyzer=analyzer
+            ),
+        )
+        launch = mc.ManagedConfirmationLaunch(
+            key_id='kid-1',
+            jwks={
+                'keys': [
+                    {'kty': 'EC', 'crv': 'P-256', 'x': 'x', 'y': 'y', 'kid': 'kid-1'}
+                ]
+            },
+        )
+        mc.set_managed_confirmation_provider(lambda: launch)
+        try:
+            with patch.object(mc, 'explicit_confirm_policy', return_value=object()):
+                assert (
+                    LiveStatusAppConversationService._conversation_managed_key_id(user)
+                    == expected
+                )
+        finally:
+            mc.set_managed_confirmation_provider(None)
+
     @pytest.mark.asyncio
     async def test_wait_for_sandbox_start_records_a_new_sandbox_as_conversation_started(
         self,
@@ -5728,7 +6006,7 @@ class TestLiveStatusAppConversationService:
         self.mock_app_conversation_info_service.complete_title_generation = AsyncMock()
         original_wait = self.service._wait_for_sandbox_start
 
-        async def wait_for_sandbox(task, profile_sandbox=None):
+        async def wait_for_sandbox(task, profile_sandbox=None, managed_key_id=None):
             for _ in range(10):
                 if task.title_generation.status != 'pending':
                     break
@@ -5815,7 +6093,7 @@ class TestLiveStatusAppConversationService:
             side_effect=lambda task: task
         )
 
-        async def fail_start(task, profile_sandbox=None):
+        async def fail_start(task, profile_sandbox=None, managed_key_id=None):
             raise error
             yield task
 
@@ -5870,7 +6148,9 @@ class TestLiveStatusAppConversationService:
         mock_remote_workspace_class.return_value = mock_remote_workspace
 
         # Mock the wait for sandbox and setup scripts
-        async def mock_wait_for_sandbox(task, profile_sandbox=None):
+        async def mock_wait_for_sandbox(
+            task, profile_sandbox=None, managed_key_id=None
+        ):
             task.sandbox_id = self.mock_sandbox.id
             yield task
 
@@ -6174,7 +6454,9 @@ class TestLiveStatusAppConversationService:
         )
         mock_remote_workspace_class.return_value = Mock()
 
-        async def mock_wait_for_sandbox(task, profile_sandbox=None):
+        async def mock_wait_for_sandbox(
+            task, profile_sandbox=None, managed_key_id=None
+        ):
             task.sandbox_id = self.mock_sandbox.id
             yield task
 
@@ -6554,7 +6836,9 @@ class TestLiveStatusAppConversationService:
         )
         mock_remote_workspace_class.return_value = Mock()
 
-        async def mock_wait_for_sandbox(task, profile_sandbox=None):
+        async def mock_wait_for_sandbox(
+            task, profile_sandbox=None, managed_key_id=None
+        ):
             task.sandbox_id = self.mock_sandbox.id
             yield task
 
@@ -6632,7 +6916,9 @@ class TestLiveStatusAppConversationService:
         )
         mock_remote_workspace_class.return_value = Mock()
 
-        async def mock_wait_for_sandbox(task, profile_sandbox=None):
+        async def mock_wait_for_sandbox(
+            task, profile_sandbox=None, managed_key_id=None
+        ):
             task.sandbox_id = self.mock_sandbox.id
             yield task
 
@@ -6789,7 +7075,9 @@ class TestLiveStatusAppConversationService:
         )
         mock_remote_workspace_class.return_value = Mock()
 
-        async def mock_wait_for_sandbox(task, profile_sandbox=None):
+        async def mock_wait_for_sandbox(
+            task, profile_sandbox=None, managed_key_id=None
+        ):
             task.sandbox_id = self.mock_sandbox.id
             yield task
 
@@ -7232,7 +7520,9 @@ class TestLiveStatusAppConversationService:
         )
         mock_remote_workspace_class.return_value = Mock()
 
-        async def mock_wait_for_sandbox(task, profile_sandbox=None):
+        async def mock_wait_for_sandbox(
+            task, profile_sandbox=None, managed_key_id=None
+        ):
             task.sandbox_id = self.mock_sandbox.id
             yield task
 
@@ -7380,7 +7670,7 @@ class TestLiveStatusAppConversationService:
         )
         seen: list[AgentProfileSandboxSpec | None] = []
 
-        async def wait_for_sandbox(task, profile_sandbox=None):
+        async def wait_for_sandbox(task, profile_sandbox=None, managed_key_id=None):
             seen.append(profile_sandbox)
             task.sandbox_id = self.mock_sandbox.id
             yield task
@@ -7414,7 +7704,7 @@ class TestLiveStatusAppConversationService:
         self.service._process_pending_messages = AsyncMock()
         seen: list[AgentProfileSandboxSpec | None] = []
 
-        async def wait_for_sandbox(task, profile_sandbox=None):
+        async def wait_for_sandbox(task, profile_sandbox=None, managed_key_id=None):
             seen.append(profile_sandbox)
             task.sandbox_id = self.mock_sandbox.id
             yield task

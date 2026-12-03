@@ -19,6 +19,9 @@ from openhands.app_server.app import app as base_app  # noqa: E402
 from openhands.app_server.middleware import (  # noqa: E402
     CacheControlMiddleware,
 )
+from openhands.app_server.sandbox.managed_confirmation import (  # noqa: E402
+    set_managed_confirmation_provider,
+)
 from openhands.app_server.static import SPAStaticFiles  # noqa: E402
 from server.auth.auth_error import ExpiredError, NoCredentialsError  # noqa: E402
 from server.auth.constants import (  # noqa: E402
@@ -32,8 +35,13 @@ from server.auth.constants import (  # noqa: E402
     GITLAB_APP_CLIENT_ID,
     is_oauth_v2_login_enabled,
 )
+from server.auth.confirmation_attestation import (  # noqa: E402
+    get_confirmation_attestation_signer,
+)
 from server.auth.external_mcp import mount_external_mcp  # noqa: E402
 from server.constants import (  # noqa: E402
+    EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED,
+    EXPLICIT_CONFIRMATION_MANAGED_LAUNCH_ENABLED,
     PERMITTED_CORS_ORIGINS,
     USER_PROVISIONING_ENABLED,
 )
@@ -104,6 +112,11 @@ from server.routes.super_admins import (  # noqa: E402
     super_admin_router,
 )
 from server.routes.tool_catalog import router as tool_catalog_router  # noqa: E402
+from server.routes.tool_confirmation_decisions import (  # noqa: E402
+    managed_confirmation_launch,
+    sandbox_isolated_from_app_server,
+    tool_confirmation_decisions_router,
+)
 from server.routes.user_app_settings import user_app_settings_router  # noqa: E402
 from server.routes.user_provisioning import (  # noqa: E402
     user_provisioning_router,
@@ -280,6 +293,38 @@ if USER_PROVISIONING_ENABLED:
     # staging and production; enabled per-environment via Helm.
     base_app.include_router(user_provisioning_router)
     logger.info('user_provisioning_router:enabled')
+
+
+def _confirmation_sandbox_isolated() -> bool:
+    """Startup diagnostics only; requests re-check the topology themselves."""
+    try:
+        return sandbox_isolated_from_app_server()
+    except Exception:
+        logger.exception('tool_confirmation_decisions:sandbox_topology_unreadable')
+        return False
+
+
+if EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED:
+    # Opt-in: explicit tool-confirmation decisions through the App Server,
+    # attributed to the verified principal that submitted them.
+    base_app.include_router(tool_confirmation_decisions_router)
+    logger.info('tool_confirmation_decisions_router:enabled')
+    # Validate the attestation signer now, so a missing or invalid key is
+    # visible at startup. Either way managed decisions stay off (fail closed).
+    if get_confirmation_attestation_signer() is None:
+        logger.warning('tool_confirmation_decisions:managed_decisions_disabled')
+    elif not _confirmation_sandbox_isolated():
+        # Only K8s agent sandboxes are isolated *and* have a verified managed
+        # launch path; process sandboxes share the App Server's account.
+        logger.warning(
+            'tool_confirmation_decisions:managed_decisions_disabled_sandbox_not_isolated'
+        )
+    elif EXPLICIT_CONFIRMATION_MANAGED_LAUNCH_ENABLED:
+        # Opt-in: new K8s agent sandboxes get OH_MANAGED_CONFIRMATION=1 and the
+        # signer's public JWKS at /api/init; conversations on them start with
+        # explicit confirmation. The provider re-checks both on every launch.
+        set_managed_confirmation_provider(managed_confirmation_launch)
+        logger.info('tool_confirmation_decisions:managed_launch_enabled')
 base_app.include_router(
     org_profiles_router, prefix='/api/organizations'
 )  # Add routes for org LLM profiles

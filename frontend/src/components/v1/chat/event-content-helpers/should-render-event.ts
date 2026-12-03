@@ -9,6 +9,7 @@ import {
   isHookExecutionEvent,
   isACPToolCallEvent,
   isStreamingDeltaEvent,
+  isConfirmationDecisionEvent,
   isV1Event,
 } from "#/types/v1/type-guards";
 
@@ -56,6 +57,11 @@ export const shouldRenderEvent = (event: OpenHandsEvent) => {
   }
 
   if (isHookExecutionEvent(event)) {
+    return true;
+  }
+
+  // Explicit tool-confirmation decisions: the audit line in the timeline.
+  if (isConfirmationDecisionEvent(event)) {
     return true;
   }
 

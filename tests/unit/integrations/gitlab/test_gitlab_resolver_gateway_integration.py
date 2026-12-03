@@ -181,7 +181,7 @@ def _build_real_service(
         return_value=_real_start_request()
     )
 
-    async def mock_wait_for_sandbox(task, profile_sandbox=None):
+    async def mock_wait_for_sandbox(task, profile_sandbox=None, managed_key_id=None):
         task.sandbox_id = sandbox.id
         yield task
 
