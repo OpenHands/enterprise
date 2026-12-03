@@ -1240,6 +1240,25 @@ def test_callback_login_refuses_a_disabled_user(client, jwt_svc, record_login):
     record_login.assert_not_awaited()
 
 
+def test_callback_login_fails_when_the_login_cannot_be_recorded(
+    client, jwt_svc, record_login
+):
+    """A failed login write is not swallowed, as in the legacy callback."""
+    record_login.side_effect = RuntimeError('database unavailable')
+    fake_user = MagicMock()
+    fake_user.id = uuid4()
+    fake_user.accepted_tos = datetime.now(timezone.utc)
+
+    with pytest.raises(RuntimeError, match='database unavailable'):
+        _login_callback(
+            client,
+            jwt_svc,
+            _fake_provider(),
+            {'sub': 'ext-sub-1', 'email': 'a@b.com'},
+            fake_user,
+        )
+
+
 def test_callback_login_refuses_a_new_user_past_the_license_limit(client, jwt_svc):
     """A new user past the seat limit is sent to the login page to read why."""
     # Arrange
