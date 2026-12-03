@@ -1,16 +1,31 @@
-"""Real-DB tests for OrgCanvasAppStore (Agent Canvas Apps approved for an org)."""
+"""Real-DB tests for the stores of Agent Canvas Apps approved for an org.
+
+Covers ``OrgCanvasAppStore`` and ``OrgCanvasAppStorageStore``.
+"""
 
 import asyncio
+import contextlib
 import hashlib
 from datetime import UTC, datetime
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import Insert, delete, insert, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
-from storage.org_canvas_app import StoredCanvasAppBundle, StoredOrgCanvasApp
+from storage.org_canvas_app import (
+    StoredCanvasAppBundle,
+    StoredOrgCanvasApp,
+    StoredOrgCanvasAppStorage,
+)
+from storage.org_canvas_app_storage_store import (
+    MAX_STORAGE_KEYS,
+    OrgCanvasAppStorageFullError,
+    OrgCanvasAppStorageKeyNotFoundError,
+    OrgCanvasAppStorageStore,
+)
 from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
@@ -344,3 +359,303 @@ async def test_a_removal_racing_an_install_of_the_same_code_keeps_the_entrypoint
     # Assert
     assert removed is True
     assert await other_store.get_bundle('board') == (BUNDLE_SHA256, BUNDLE)
+
+
+# --- What an app stores ---
+
+
+def _storage(user_id: UUID | None, name: str = 'board') -> OrgCanvasAppStorageStore:
+    return OrgCanvasAppStorageStore(ORG_ID, name, user_id)
+
+
+@pytest.fixture
+async def board(store, members, async_session_maker):
+    """The ``board`` app approved for ``ORG_ID``; its storage on the test DB."""
+    await store.create(_app('board'), BUNDLE)
+    with patch(
+        'storage.org_canvas_app_storage_store.a_session_maker', async_session_maker
+    ):
+        yield
+
+
+def _fill(session_maker: sessionmaker, user_id: UUID | None, count: int) -> None:
+    """Store ``count`` keys for ``board`` without going through the store."""
+    with session_maker() as session:
+        session.execute(
+            insert(StoredOrgCanvasAppStorage),
+            [
+                {
+                    'org_id': ORG_ID,
+                    'name': 'board',
+                    'user_id': user_id,
+                    'key': f'fill/{index:04d}',
+                    'value': index,
+                }
+                for index in range(count)
+            ],
+        )
+        session.commit()
+
+
+def _stored_owners(session_maker: sessionmaker) -> list[UUID | None]:
+    with session_maker() as session:
+        return list(
+            session.execute(
+                select(StoredOrgCanvasAppStorage.user_id).order_by(
+                    StoredOrgCanvasAppStorage.user_id.nulls_first()
+                )
+            ).scalars()
+        )
+
+
+@pytest.mark.parametrize('user_id', [ALICE, None], ids=['user', 'org'])
+async def test_a_value_is_stored_read_listed_and_deleted(board, user_id):
+    # Arrange
+    storage = _storage(user_id)
+    value = {'title': 'Sprint', 'cards': [1, 2.5, 'three', None, True]}
+
+    # Act
+    await storage.put('boards/sprint', value)
+    read = await storage.get('boards/sprint')
+    listed = await storage.list_keys()
+    await storage.delete('boards/sprint')
+
+    # Assert
+    assert read == value
+    assert listed == ['boards/sprint']
+    assert await storage.list_keys() == []
+    with pytest.raises(OrgCanvasAppStorageKeyNotFoundError):
+        await storage.get('boards/sprint')
+
+
+async def test_storing_a_key_again_replaces_its_value(board):
+    # Arrange
+    await _storage(ALICE).put('k', [1])
+
+    # Act
+    await _storage(ALICE).put('k', {'two': 2})
+
+    # Assert
+    assert await _storage(ALICE).get('k') == {'two': 2}
+    assert await _storage(ALICE).list_keys() == ['k']
+
+
+@pytest.mark.parametrize('value', [None, 0, '', [], {}, 'a\u0000b'])
+async def test_any_json_value_is_stored_as_is(board, value):
+    # Act
+    await _storage(ALICE).put('k', value)
+    await _storage(ALICE).put('k', value)
+
+    # Assert
+    assert await _storage(ALICE).get('k') == value
+
+
+async def test_a_member_sees_only_their_own_keys_and_the_orgs(board):
+    # Act
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(BOB).put('k', 'bob')
+    await _storage(None).put('k', 'org')
+    await _storage(BOB).delete('k')
+
+    # Assert
+    assert await _storage(ALICE).get('k') == 'alice'
+    assert await _storage(None).get('k') == 'org'
+    with pytest.raises(OrgCanvasAppStorageKeyNotFoundError):
+        await _storage(BOB).get('k')
+
+
+async def test_an_absent_key_cannot_be_deleted(board):
+    with pytest.raises(OrgCanvasAppStorageKeyNotFoundError):
+        await _storage(ALICE).delete('missing')
+
+
+@pytest.mark.parametrize(
+    'use',
+    [
+        lambda storage: storage.list_keys(),
+        lambda storage: storage.get('k'),
+        lambda storage: storage.put('k', 1),
+        lambda storage: storage.delete('k'),
+    ],
+    ids=['list', 'get', 'put', 'delete'],
+)
+async def test_an_app_the_org_has_not_approved_stores_nothing(
+    board, other_store, session_maker, use
+):
+    # Arrange: another organization approved an app of that name.
+    await other_store.create(_app('notes', other_store.org_id), BUNDLE)
+
+    # Act / Assert
+    with pytest.raises(OrgCanvasAppNotFoundError):
+        await use(_storage(ALICE, 'notes'))
+    assert _stored_owners(session_maker) == []
+
+
+async def test_keys_are_listed_by_prefix_in_code_point_order(board):
+    # Arrange
+    for key in ['b', 'a_b', 'B', 'a/x', 'a.b', 'ab', 'a-b', 'A', 'a/x/y']:
+        await _storage(ALICE).put(key, key)
+
+    # Act
+    everything = await _storage(ALICE).list_keys()
+    under_a = await _storage(ALICE).list_keys('a')
+    under_a_slash = await _storage(ALICE).list_keys('a/')
+    # ``_`` and ``%`` match only themselves, not any character.
+    under_a_underscore = await _storage(ALICE).list_keys('a_')
+    under_percent = await _storage(ALICE).list_keys('%')
+
+    # Assert
+    assert everything == ['A', 'B', 'a-b', 'a.b', 'a/x', 'a/x/y', 'a_b', 'ab', 'b']
+    assert under_a == ['a-b', 'a.b', 'a/x', 'a/x/y', 'a_b', 'ab']
+    assert under_a_slash == ['a/x', 'a/x/y']
+    assert under_a_underscore == ['a_b']
+    assert under_percent == []
+
+
+async def test_a_new_key_past_the_limit_is_refused(board, session_maker):
+    # Arrange
+    _fill(session_maker, ALICE, MAX_STORAGE_KEYS - 1)
+    await _storage(ALICE).put('last', 1)
+
+    # Act / Assert
+    with pytest.raises(OrgCanvasAppStorageFullError):
+        await _storage(ALICE).put('one-too-many', 1)
+    assert len(await _storage(ALICE).list_keys()) == MAX_STORAGE_KEYS
+
+
+async def test_a_key_can_still_be_replaced_or_deleted_at_the_limit(
+    board, session_maker
+):
+    # Arrange
+    _fill(session_maker, ALICE, MAX_STORAGE_KEYS)
+
+    # Act
+    await _storage(ALICE).put('fill/0000', 'replaced')
+    await _storage(ALICE).delete('fill/0001')
+    await _storage(ALICE).put('new', 'fits again')
+
+    # Assert
+    assert await _storage(ALICE).get('fill/0000') == 'replaced'
+    assert await _storage(ALICE).get('new') == 'fits again'
+
+
+async def test_the_limit_counts_each_owner_and_app_separately(
+    board, store, session_maker
+):
+    # Arrange
+    await store.create(_app('notes'), BUNDLE)
+    _fill(session_maker, ALICE, MAX_STORAGE_KEYS)
+
+    # Act
+    await _storage(BOB).put('k', 1)
+    await _storage(None).put('k', 1)
+    await _storage(ALICE, 'notes').put('k', 1)
+
+    # Assert
+    with pytest.raises(OrgCanvasAppStorageFullError):
+        await _storage(ALICE).put('k', 1)
+
+
+@pytest.fixture
+def inserts_wait_for_each_other():
+    """Hold each storage INSERT until two are waiting, or for one second.
+
+    Two writes that both counted the keys before either inserted get there
+    together; a write that cannot start until the other commits waits alone.
+    """
+    execute = AsyncSession.execute
+    waiting = 0
+    both = asyncio.Event()
+
+    async def _execute(self, statement, *args, **kwargs):
+        nonlocal waiting
+        if (
+            isinstance(statement, Insert)
+            and statement.table.name == 'org_canvas_app_storage'
+        ):
+            waiting += 1
+            if waiting == 2:
+                both.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(both.wait(), 1)
+        return await execute(self, statement, *args, **kwargs)
+
+    with patch.object(AsyncSession, 'execute', _execute):
+        yield
+
+
+@pytest.mark.parametrize('user_id', [ALICE, None], ids=['user', 'org'])
+async def test_two_new_keys_written_at_once_cannot_pass_the_limit(
+    board, session_maker, inserts_wait_for_each_other, user_id
+):
+    # Arrange
+    _fill(session_maker, user_id, MAX_STORAGE_KEYS - 1)
+
+    # Act
+    results = await asyncio.gather(
+        _storage(user_id).put('x', 1),
+        _storage(user_id).put('y', 1),
+        return_exceptions=True,
+    )
+
+    # Assert
+    assert sorted(type(result).__name__ for result in results) == [
+        'NoneType',
+        'OrgCanvasAppStorageFullError',
+    ]
+    assert len(await _storage(user_id).list_keys()) == MAX_STORAGE_KEYS
+
+
+async def test_storage_outlives_removing_and_approving_the_app_again(board, store):
+    # Arrange
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(None).put('k', 'org')
+
+    # Act
+    await store.delete('board')
+    with pytest.raises(OrgCanvasAppNotFoundError):
+        await _storage(ALICE).get('k')
+    await store.create(_app('board'), OTHER_BUNDLE)
+
+    # Assert
+    assert await _storage(ALICE).get('k') == 'alice'
+    assert await _storage(None).get('k') == 'org'
+
+
+async def test_a_member_leaving_takes_only_their_own_keys(board, session_maker):
+    # Arrange
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(BOB).put('k', 'bob')
+    await _storage(None).put('k', 'org')
+
+    # Act
+    with session_maker() as session:
+        session.execute(
+            delete(OrgMember).where(
+                OrgMember.org_id == ORG_ID, OrgMember.user_id == ALICE
+            )
+        )
+        session.commit()
+
+    # Assert
+    assert _stored_owners(session_maker) == [None, BOB]
+
+
+async def test_deleting_the_org_takes_its_keys(
+    board, other_store, async_session_maker, session_maker
+):
+    # Arrange
+    await other_store.create(_app('board', other_store.org_id), BUNDLE)
+    await OrgCanvasAppStorageStore(other_store.org_id, 'board', None).put('k', 1)
+    await _storage(None).put('k', 'kept')
+
+    # Act
+    with session_maker() as session:
+        session.execute(
+            text('DELETE FROM org WHERE id = :o'), {'o': other_store.org_id}
+        )
+        session.commit()
+
+    # Assert
+    assert _stored_owners(session_maker) == [None]
+    assert await _storage(None).get('k') == 'kept'

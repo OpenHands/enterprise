@@ -4,7 +4,8 @@ An instance Super Admin approves an app for an organization from a Git source.
 The server fetches it once and stores the manifest and entrypoint of that exact
 commit, so members only ever load the approved code. Every member can list the
 organization's apps and switch each one on or off for themselves. Removing an
-app also switches it off for every member.
+app also switches it off for every member. An app can store small JSON values
+for each member and for the whole organization; they outlive the app's removal.
 
 The paths and payloads mirror the agent-server's ``/api/canvas-extensions`` so
 Agent Canvas uses one contract for both backends. An app that declares a
@@ -14,15 +15,17 @@ managed backend is refused: there is no agent-server here to run it.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from openhands.agent_server.canvas_extensions.installed import (
     CanvasExtensionInstallationInterface,
@@ -54,6 +57,12 @@ from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
 from server.services.feature_flag_service import feature_flag_service
 from storage.org_canvas_app import StoredOrgCanvasApp
+from storage.org_canvas_app_storage_store import (
+    MAX_STORAGE_KEYS,
+    OrgCanvasAppStorageFullError,
+    OrgCanvasAppStorageKeyNotFoundError,
+    OrgCanvasAppStorageStore,
+)
 from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
@@ -64,6 +73,18 @@ from storage.org_store import OrgStore
 # The largest entrypoint an app may ship. Agent Canvas imports the whole file
 # into the page, and it is stored in the database.
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+
+# The largest value an app may store under one key, JSON-encoded as UTF-8.
+MAX_STORAGE_VALUE_BYTES = 1024 * 1024
+
+# A storage key: segments of letters, digits, '.', '_' and '-' joined by '/'.
+_STORAGE_KEY = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
+MAX_STORAGE_KEY_LENGTH = 256
+# Agent Canvas's local backend saves a segment as '<segment>.json', which must
+# fit a 255-byte file name, so a key stored here also works there. For the same
+# reason only the last segment may end in '.json': key 'a' is the file 'a.json'
+# there, so key 'a.json/b' could not sit next to it.
+MAX_STORAGE_KEY_SEGMENT_LENGTH = 250
 
 # The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
 _ENTITY_TAG_CHARACTERS = re.compile(r'[\x21\x23-\x7e\x80-\xff]*')
@@ -429,3 +450,184 @@ async def get_org_canvas_app_bundle(
         media_type='text/javascript',
         headers=_bundle_cache_headers(sha256),
     )
+
+
+StorageScope = Literal['user', 'org']
+
+
+class CanvasAppStorageKeysResponse(BaseModel):
+    keys: list[str]
+
+
+class CanvasAppStorageValue(BaseModel):
+    value: Any
+
+
+class CanvasAppStorageKeyResponse(BaseModel):
+    key: str
+
+
+def _storage(
+    org_id: UUID, name: str, scope: StorageScope, user_id: str
+) -> OrgCanvasAppStorageStore:
+    """The caller's own keys of the app, or the organization's."""
+    return OrgCanvasAppStorageStore(
+        org_id, name, UUID(user_id) if scope == 'user' else None
+    )
+
+
+def _check_storage_key(key: str) -> None:
+    segments = key.split('/')
+    if (
+        len(key) > MAX_STORAGE_KEY_LENGTH
+        or not _STORAGE_KEY.fullmatch(key)
+        or any(
+            segment in ('.', '..') or len(segment) > MAX_STORAGE_KEY_SEGMENT_LENGTH
+            for segment in segments
+        )
+        or any(segment.endswith('.json') for segment in segments[:-1])
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f'Invalid key. Use 1 to {MAX_STORAGE_KEY_LENGTH} letters, digits, '
+                "'.', '_', '-' and '/', with no empty, '.' or '..' segment and "
+                f'at most {MAX_STORAGE_KEY_SEGMENT_LENGTH} characters per segment. '
+                "Only the last segment may end in '.json'."
+            ),
+        )
+
+
+def _app_not_installed(name: str) -> HTTPException:
+    # Not 404: Agent Canvas reads a storage 404 as an absent key.
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=f"Canvas extension '{name}' is not installed in this organization",
+    )
+
+
+def _key_not_found(key: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, detail=f"Key '{key}' not found"
+    )
+
+
+@org_canvas_apps_router.get(
+    '/{org_id}/canvas-extensions/installed/{name}/storage',
+    response_model=CanvasAppStorageKeysResponse,
+)
+async def list_org_canvas_app_storage(
+    org_id: UUID,
+    name: str,
+    scope: StorageScope = 'user',
+    prefix: str = '',
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+) -> CanvasAppStorageKeysResponse:
+    """List the app's keys that start with ``prefix``, sorted. Any org member.
+
+    ``scope=user`` lists the caller's own keys, ``scope=org`` the keys every
+    member shares.
+    """
+    try:
+        keys = await _storage(org_id, name, scope, user_id).list_keys(prefix)
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    return CanvasAppStorageKeysResponse(keys=keys)
+
+
+@org_canvas_apps_router.get(
+    '/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    response_model=CanvasAppStorageValue,
+)
+async def get_org_canvas_app_storage_value(
+    org_id: UUID,
+    name: str,
+    key: str,
+    scope: StorageScope = 'user',
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+) -> CanvasAppStorageValue:
+    """Read the value the app stored under ``key``. Any org member.
+
+    404 only when the key is absent; 409 when the organization has not
+    approved the app.
+    """
+    _check_storage_key(key)
+    try:
+        value = await _storage(org_id, name, scope, user_id).get(key)
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    except OrgCanvasAppStorageKeyNotFoundError:
+        raise _key_not_found(key) from None
+    return CanvasAppStorageValue(value=value)
+
+
+@org_canvas_apps_router.put(
+    '/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    response_model=CanvasAppStorageKeyResponse,
+    dependencies=[Depends(reject_service_account)],
+)
+async def put_org_canvas_app_storage_value(
+    org_id: UUID,
+    name: str,
+    key: str,
+    body: CanvasAppStorageValue,
+    scope: StorageScope = 'user',
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+) -> CanvasAppStorageKeyResponse:
+    """Store a JSON value under ``key``. Any org member.
+
+    422 when the value holds NaN, Infinity or a lone surrogate, which JSON
+    cannot store; 413 when the JSON-encoded value is larger than 1 MiB, 409
+    when a new key would take the app past its key limit for this scope.
+    """
+    _check_storage_key(key)
+    try:
+        encoded = json.dumps(
+            body.value, ensure_ascii=False, separators=(',', ':'), allow_nan=False
+        ).encode('utf-8')
+    except ValueError:  # NaN or Infinity; UnicodeEncodeError for a lone surrogate
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='The value must not hold NaN, Infinity or a lone surrogate.',
+        ) from None
+    if len(encoded) > MAX_STORAGE_VALUE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail='The value is larger than 1 MiB.',
+        )
+    try:
+        await _storage(org_id, name, scope, user_id).put(key, body.value)
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    except OrgCanvasAppStorageFullError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f'The app already stores {MAX_STORAGE_KEYS} keys here. Delete '
+                'one before adding another.'
+            ),
+        ) from None
+    return CanvasAppStorageKeyResponse(key=key)
+
+
+@org_canvas_apps_router.delete(
+    '/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    response_model=CanvasAppStorageKeyResponse,
+    dependencies=[Depends(reject_service_account)],
+)
+async def delete_org_canvas_app_storage_value(
+    org_id: UUID,
+    name: str,
+    key: str,
+    scope: StorageScope = 'user',
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+) -> CanvasAppStorageKeyResponse:
+    """Remove ``key`` from the app's storage. Any org member."""
+    _check_storage_key(key)
+    try:
+        await _storage(org_id, name, scope, user_id).delete(key)
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    except OrgCanvasAppStorageKeyNotFoundError:
+        raise _key_not_found(key) from None
+    return CanvasAppStorageKeyResponse(key=key)
