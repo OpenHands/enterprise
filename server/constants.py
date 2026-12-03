@@ -134,6 +134,8 @@ PERSONAL_WORKSPACE_VERSION = max(PERSONAL_WORKSPACE_VERSION_TO_MODEL.keys())
 LITE_LLM_API_URL = os.environ.get(
     'LITE_LLM_API_URL', 'https://llm-proxy.app.all-hands.dev'
 )
+# Base URL for server-to-LiteLLM calls; unset falls back to LITE_LLM_API_URL.
+LITE_LLM_ADMIN_URL = os.environ.get('LITE_LLM_ADMIN_URL') or None
 LITE_LLM_TEAM_ID = os.environ.get('LITE_LLM_TEAM_ID', None)
 LITE_LLM_API_KEY = os.environ.get('LITE_LLM_API_KEY', None)
 

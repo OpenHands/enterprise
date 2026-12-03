@@ -1800,6 +1800,26 @@ class TestLiteLlmManager:
                 )
 
     @pytest.mark.asyncio
+    async def test_get_team_uses_admin_url_when_set(
+        self, mock_http_client, mock_team_response
+    ):
+        mock_http_client.get.return_value = mock_team_response
+
+        with (
+            patch('storage.lite_llm_manager.LITE_LLM_API_KEY', 'test-key'),
+            patch('storage.lite_llm_manager.LITE_LLM_API_URL', 'https://public.test'),
+            patch(
+                'storage.lite_llm_manager.LITE_LLM_ADMIN_URL',
+                'http://litellm.litellm.svc:4000',
+            ),
+        ):
+            await LiteLlmManager._get_team(mock_http_client, 'test-team-id')
+
+        mock_http_client.get.assert_called_once_with(
+            'http://litellm.litellm.svc:4000/team/info?team_id=test-team-id'
+        )
+
+    @pytest.mark.asyncio
     async def test_create_user_success(self, mock_http_client, mock_response):
         """Test successful _create_user operation returns True."""
         mock_http_client.post.return_value = mock_response
