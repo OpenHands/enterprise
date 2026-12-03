@@ -842,7 +842,6 @@ def test_callback_login_persists_tokens_and_sets_cookie(client, jwt_svc, record_
     assert kwargs['access_token'] == 'at-123'
     assert kwargs['refresh_token'] == 'rt-123'
     assert kwargs['access_token_expires_at'] is not None
-    # The sign-in is recorded for the user the login resolved to.
     record_login.assert_awaited_once_with(str(user_id))
 
 
@@ -1172,7 +1171,6 @@ def test_callback_login_redirects_to_tos_when_not_accepted(
     assert 'redirect_url=%2Fdone' in location
     # Cookie is still set (with accepted_tos=False) so the TOS page can accept.
     assert 'openhands_auth' in response.cookies
-    # The user signed in, so the login counts before the TOS is accepted.
     record_login.assert_awaited_once()
 
 

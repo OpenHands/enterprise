@@ -805,7 +805,7 @@ async def oauth_v2_callback(
     redirect_url = state_data.redirect_url or '/'
 
     if state_data.mode == 'login':
-        # Sets first_login_at and last_login_at, as the legacy Keycloak callback does.
+        # A sign-in counts even when the terms of service are not yet accepted.
         await UserStore.record_login(user_id)
 
         # Mirror the legacy Keycloak callback: derive ``accepted_tos`` from
