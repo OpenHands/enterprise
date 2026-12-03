@@ -78,7 +78,7 @@ const CANVAS_PERSONAL_AGENT_SETTINGS_PATHS = new Set<string>([
 ]);
 
 const canvasAgentsPath = (orgId: string | null) =>
-  `/canvas/agents${orgId ? `?${ORG_QUERY_PARAM}=${encodeURIComponent(orgId)}` : ""}`;
+  `/canvas/settings/agents${orgId ? `?${ORG_QUERY_PARAM}=${encodeURIComponent(orgId)}` : ""}`;
 
 /**
  * Empty loader data for successful permission checks.

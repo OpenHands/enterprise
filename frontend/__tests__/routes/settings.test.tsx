@@ -652,7 +652,7 @@ describe("Settings Screen", () => {
       ).not.toBeInTheDocument();
     });
 
-    it("should list the org-default and personal pages together under the Settings header for an admin in a team org", async () => {
+    it("should keep only org-scoped agent resources in Enterprise settings for an admin when Canvas agent profiles are on", async () => {
       // Arrange
       seedTeamOrgUser("admin");
       mockQueryClient.setQueryData(["web-client-config"], {
@@ -660,6 +660,7 @@ describe("Settings Screen", () => {
         feature_flags: {
           enable_model_router: true,
           enable_agent_profiles_page: true,
+          enable_org_mcp_servers: true,
         },
       });
 
@@ -671,30 +672,46 @@ describe("Settings Screen", () => {
       const accountHeader = await within(navbar).findByText(
         "USER$ACCOUNT_SETTINGS",
       );
+      const orgHeader = within(navbar).getByText(
+        "SETTINGS$ORG_SETTINGS_HEADER",
+      );
       const settingsHeader = within(navbar).getByText("Settings");
-      const settingsGroup = within(navbar)
-        .getAllByRole("link")
-        .filter(
-          (link) =>
-            settingsHeader.compareDocumentPosition(link) &
-              Node.DOCUMENT_POSITION_FOLLOWING &&
-            link.compareDocumentPosition(accountHeader) &
-              Node.DOCUMENT_POSITION_FOLLOWING,
-        )
-        .map((link) => link.getAttribute("href"));
-      expect(settingsGroup).toEqual([
-        "/settings/org-defaults",
-        "/settings/org-defaults/model-router",
-        "/settings/agents",
-        "/settings/agent-context",
-        "/settings/org-defaults/condenser",
-        "/settings/org-defaults/verification",
+      const linksBetween = (start: Element, end: Element) =>
+        within(navbar)
+          .getAllByRole("link")
+          .filter(
+            (link) =>
+              start.compareDocumentPosition(link) &
+                Node.DOCUMENT_POSITION_FOLLOWING &&
+              link.compareDocumentPosition(end) &
+                Node.DOCUMENT_POSITION_FOLLOWING,
+          )
+          .map((link) => link.getAttribute("href"));
+
+      expect(linksBetween(orgHeader, settingsHeader)).toEqual(
+        expect.arrayContaining([
+          "/settings/secrets",
+          "/settings/mcp",
+          "/settings/skills",
+        ]),
+      );
+      expect(linksBetween(settingsHeader, accountHeader)).toEqual([
         "/settings/api-keys",
-        "/settings/secrets",
-        "/settings/mcp",
-        "/settings/skills",
         "/settings/integrations",
       ]);
+      const hrefs = within(navbar)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href"));
+      for (const movedToCanvas of [
+        "/settings/agents",
+        "/settings/agent-context",
+        "/settings/org-defaults",
+        "/settings/org-defaults/model-router",
+        "/settings/org-defaults/condenser",
+        "/settings/org-defaults/verification",
+      ]) {
+        expect(hrefs).not.toContain(movedToCanvas);
+      }
     });
   });
 
@@ -1434,7 +1451,9 @@ describe("clientLoader redirect behavior", () => {
     )) as Response;
 
     expect(response.status).toBe(302);
-    expect(response.headers.get("Location")).toBe("/canvas/agents?org=org-1");
+    expect(response.headers.get("Location")).toBe(
+      "/canvas/settings/agents?org=org-1",
+    );
   });
 
   it.each(["/settings/agent", "/settings/org-defaults"])(

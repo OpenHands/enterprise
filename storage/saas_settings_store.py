@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import joinedload
 
+from openhands.app_server.settings.agent_profiles import AgentProfiles
 from openhands.app_server.settings.llm_profiles import (
     LLMProfiles,
     detach_provider_connection,
@@ -63,6 +64,8 @@ from server.verified_models.default_profile import (
     uses_deployment_default_profile,
 )
 from storage.agent_profile_resolution import (
+    AgentProfileScope,
+    agent_profile_llm_profiles,
     apply_provider_connection,
     load_agent_profiles,
     load_llm_profiles,
@@ -326,7 +329,6 @@ class SaasSettingsStore(SettingsStore):
         effective_llm_api_key: SecretStr | None,
         override_agent_profile_id: str | None = None,
         llm_profiles: LLMProfiles | None = None,
-        personal_llm_profiles: LLMProfiles | None = None,
     ) -> ResolvedAgentProfile | None:
         """Resolve one personal or org profile snapshot or reject the launch."""
         raw_envelope = org.agent_profiles
@@ -349,11 +351,12 @@ class SaasSettingsStore(SettingsStore):
             return None
         active_id = str(active_id)
         profile = None
-        found_scope = None
-        for scope, envelope, profiles in (
+        found_scope: AgentProfileScope | None = None
+        candidates: tuple[tuple[AgentProfileScope, Any, AgentProfiles], ...] = (
             ('personal', personal_envelope, load_member_agent_profiles(org_member)),
             ('org', raw_envelope, load_agent_profiles(org)),
-        ):
+        )
+        for scope, envelope, profiles in candidates:
             if active_id not in (envelope or {}).get('profiles', {}):
                 continue
             name = profiles.name_for_id(active_id)
@@ -376,10 +379,12 @@ class SaasSettingsStore(SettingsStore):
                 org_launch_stores(
                     org,
                     mcp_config,
-                    llm_profiles=self._profile_launch_llm_profiles(
-                        llm_profiles,
-                        personal_llm_profiles,
-                        include_personal=found_scope == 'personal',
+                    llm_profiles=agent_profile_llm_profiles(
+                        llm_profiles
+                        if llm_profiles is not None
+                        else load_llm_profiles(org),
+                        org_member,
+                        found_scope,
                     ),
                     fallback_api_key=effective_llm_api_key,
                 ),
@@ -407,26 +412,6 @@ class SaasSettingsStore(SettingsStore):
             profile.secret_refs,
             profile.sandbox.spec_id if profile.sandbox is not None else None,
         )
-
-    @staticmethod
-    def _profile_launch_llm_profiles(
-        organization: LLMProfiles | None,
-        personal: LLMProfiles | None,
-        *,
-        include_personal: bool,
-    ) -> LLMProfiles | None:
-        if not include_personal or personal is None:
-            return organization
-        if organization is None:
-            return personal
-        merged = LLMProfiles.model_validate(
-            organization.model_dump(mode='python', context={'expose_secrets': True})
-        )
-        for name, llm in personal.profiles.items():
-            merged.save(name, llm, include_secrets=True)
-        if personal.active in merged.profiles:
-            merged.active = personal.active
-        return merged
 
     @staticmethod
     def _apply_org_model_router(
@@ -733,7 +718,6 @@ class SaasSettingsStore(SettingsStore):
         persist_seeded_default = seeded_default and openhands_default_model_name is None
 
         live_llm_profiles: LLMProfiles | None = None
-        personal_llm_profiles = LLMProfiles.model_validate(user.llm_profiles or {})
         deployment_default_materialized = uses_deployment_default_profile(
             LLMProfiles.model_validate(kwargs.get('llm_profiles') or {})
         )
@@ -817,7 +801,6 @@ class SaasSettingsStore(SettingsStore):
                     effective_llm_api_key,
                     override_agent_profile_id,
                     live_llm_profiles,
-                    personal_llm_profiles,
                 )
                 if await is_agent_profiles_enabled()
                 else None
