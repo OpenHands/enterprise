@@ -405,10 +405,16 @@ async def test_unreadable_source_is_not_found_with_no_visibility_claim(case):
         ),
     ],
 )
-async def test_public_host_url_is_never_looked_up_on_a_self_hosted_server(
+async def test_public_host_url_resolved_on_a_self_hosted_server_claims_nothing(
     source, provider_type, self_hosted
 ):
-    """A token for a self-hosted server says nothing about a cloud repository."""
+    """A token for a self-hosted server says nothing about a cloud repository.
+
+    The existing clone routing resolves a public-host URL with the provider's
+    only token, which here belongs to a self-hosted server, so the
+    same-named repository there is what is fetched. That repository is not
+    the one the URL names, so no visibility is reported for it.
+    """
     case = next(c for c in CASES if c.provider == provider_type)
     provider = FakeProvider(case.private_reply)
     git = FakeGit()
@@ -421,7 +427,11 @@ async def test_public_host_url_is_never_looked_up_on_a_self_hosted_server(
         tokens=tokens,
     )
 
-    assert result.visibility is None
+    assert (result.status, result.visibility) == ('ok', None)
+    # Only the self-hosted server was asked, and it is what git fetched.
+    assert provider.hosts and all(h.endswith(self_hosted) for h in provider.hosts)
+    assert git.clone_hosts == [self_hosted]
+    assert urlparse(source).hostname not in provider.hosts
 
 
 @pytest.mark.asyncio
@@ -488,13 +498,147 @@ async def test_provider_error_text_never_reaches_logs_or_the_result(case, caplog
     result = await _run_check(case, provider, git)
 
     assert result.visibility is None
-    # Every record, including the clone path's when the API failure stops
-    # the clone on a self-hosted host (the check then reports not found and
-    # never asks for visibility).
+    # Every record: the clone path logs the provider and the exception class.
     logged = '\n'.join(r.getMessage() for r in caplog.records)
-    if result.status == 'ok':
-        assert 'Could not confirm marketplace repository visibility' in logged
-        assert 'error=RuntimeError' in logged
+    assert (
+        'Failed to get an authenticated marketplace URL '
+        f'(provider={case.provider.value}, error=RuntimeError)'
+    ) in logged
     for leaked in (_TOKEN, 'Authorization', 'Bearer', 'x-token-auth'):
         assert leaked not in logged
         assert leaked not in result.model_dump_json()
+
+
+def _two_provider_check(source: str, github: FakeProvider, gitlab: FakeProvider):
+    """Run the check for a user with both a GitHub and a GitLab.com token."""
+    git = FakeGit()
+    tokens = {
+        ProviderType.GITHUB: ProviderToken(token=SecretStr(_TOKEN)),
+        ProviderType.GITLAB: ProviderToken(token=SecretStr(_TOKEN)),
+    }
+    marketplace = MarketplaceRegistration(name='acme', source=source)
+
+    async def run():
+        with (
+            patch.object(
+                GitHubMixinBase,
+                '_make_request',
+                new=lambda self, url, *a, **kw: github.make_request(
+                    self, url, *a, **kw
+                ),
+            ),
+            patch.object(
+                GitLabMixinBase,
+                '_make_request',
+                new=lambda self, url, *a, **kw: gitlab.make_request(
+                    self, url, *a, **kw
+                ),
+            ),
+            patch(f'{_ROUTER}.subprocess.run', side_effect=git.run),
+        ):
+            return await check_marketplace(
+                marketplace, user_context=_user_context(tokens)
+            )
+
+    return run(), git
+
+
+@pytest.mark.asyncio
+async def test_same_named_repository_on_another_provider_is_not_reported():
+    """GitHub can't resolve the repo; GitLab has a private one with its name.
+
+    The URL names github.com, so the check clones the public GitHub source
+    anonymously and must not borrow GitLab's answer about its namesake.
+    """
+    github = FakeProvider(None, error=RuntimeError('503 synthetic'))
+    gitlab = FakeProvider(_gitlab('private'))
+    run, git = _two_provider_check('https://github.com/acme/skills', github, gitlab)
+
+    result = await run
+
+    assert (result.status, result.visibility) == ('ok', None)
+    assert git.clone_hosts == ['github.com']
+    assert gitlab.hosts == []
+
+
+@pytest.mark.asyncio
+async def test_bare_source_reports_the_provider_that_was_cloned():
+    """A bare owner/repo goes to the first provider that has it, and only
+    that provider's answer is reported, even when another has a namesake."""
+    github = FakeProvider(_github(False))
+    gitlab = FakeProvider(_gitlab('private'))
+    run, git = _two_provider_check('acme/skills', github, gitlab)
+
+    result = await run
+
+    assert (result.status, result.visibility) == ('ok', 'public')
+    assert git.clone_hosts == ['github.com']
+
+
+@pytest.mark.asyncio
+async def test_bare_source_falls_through_to_the_provider_that_has_it():
+    github = FakeProvider(None, error=RuntimeError('404 synthetic'))
+    gitlab = FakeProvider(_gitlab('private'))
+    run, git = _two_provider_check('acme/skills', github, gitlab)
+
+    result = await run
+
+    assert (result.status, result.visibility) == ('ok', 'private')
+    assert git.clone_hosts == ['gitlab.com']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'source', ['github:acme/skills', 'https://github.com/acme/skills']
+)
+async def test_named_source_that_falls_back_to_a_public_clone_claims_nothing(
+    source,
+):
+    """The provider lookup fails, so the source is cloned anonymously from
+    the public host: that clone says nothing about who else can read it."""
+    case = next(c for c in CASES if c.id == 'github-cloud-url')
+    provider = FakeProvider(None, error=RuntimeError('503 synthetic'))
+    git = FakeGit()
+
+    result = await _run_check(
+        ProviderCase('fallback', case.provider, source, None, '', '', {}, None),
+        provider,
+        git,
+    )
+
+    assert (result.status, result.visibility) == ('ok', None)
+    assert set(provider.hosts) == {'api.github.com'}
+    assert git.clone_hosts == ['github.com']
+
+
+@pytest.mark.asyncio
+async def test_network_failure_during_clone_reports_unchecked_without_visibility():
+    """git times out after the provider confirmed the repo: unchecked, no claim."""
+    case = next(c for c in CASES if c.id == 'github-cloud-url')
+    provider = FakeProvider(case.private_reply)
+    git = FakeGit()
+
+    def timeout(argv, *args, **kwargs):
+        if argv[:2] == ['git', 'clone'] and '--' in argv:
+            raise subprocess.TimeoutExpired(argv, 120)
+        return git.run(argv, *args, **kwargs)
+
+    marketplace = MarketplaceRegistration(name='acme', source=case.source)
+    with (
+        patch.object(
+            GitHubMixinBase,
+            '_make_request',
+            new=lambda self, url, *a, **kw: provider.make_request(self, url, *a, **kw),
+        ),
+        patch(f'{_ROUTER}.subprocess.run', side_effect=timeout),
+    ):
+        result = await check_marketplace(
+            marketplace,
+            user_context=_user_context({case.provider: _token(case)}),
+        )
+
+    assert (result.status, result.reason, result.visibility) == (
+        'unchecked',
+        'failed',
+        None,
+    )

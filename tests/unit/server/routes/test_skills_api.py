@@ -463,9 +463,18 @@ class TestMarketplaceSkillsCloneFailures:
     @pytest.mark.asyncio
     async def test_clone_bbdc_personal_url_uses_pinned_authenticated_url(self):
         """A BBDC personal-repo URL clones via the host-matched, pinned token URL."""
-        handler = AsyncMock()
         dc_url = 'https://user:pat@bitbucket.dc.example.com/scm/~jane/marketplace.git'
-        handler.get_authenticated_git_url.return_value = dc_url
+        repository = Repository(
+            id='1',
+            full_name='~jane/marketplace',
+            git_provider=ProviderType.BITBUCKET_DATA_CENTER,
+            is_public=False,
+        )
+        service = AsyncMock()
+        service.get_repository_details_from_repo_name.return_value = repository
+        handler = AsyncMock()
+        handler.get_service = MagicMock(return_value=service)
+        handler.get_authenticated_git_url_for_repository.return_value = dc_url
 
         mock_user_context = MagicMock()
         mock_user_context.get_provider_tokens = AsyncMock(
@@ -491,9 +500,12 @@ class TestMarketplaceSkillsCloneFailures:
             with patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')):
                 await _clone_marketplace_repo(marketplace, mock_user_context)
 
-        handler.get_authenticated_git_url.assert_awaited_once_with(
-            '~jane/marketplace',
-            specified_provider=ProviderType.BITBUCKET_DATA_CENTER,
+        handler.get_service.assert_called_once_with(ProviderType.BITBUCKET_DATA_CENTER)
+        service.get_repository_details_from_repo_name.assert_awaited_once_with(
+            '~jane/marketplace'
+        )
+        handler.get_authenticated_git_url_for_repository.assert_awaited_once_with(
+            repository
         )
         assert _clone_url(mock_run) == dc_url
 
@@ -728,10 +740,24 @@ class TestMarketplaceSkillsCloneFailures:
             name='private', source='github:acme/private-skills'
         )
 
+        repository = Repository(
+            id='1',
+            full_name='acme/private-skills',
+            git_provider=ProviderType.GITHUB,
+            is_public=False,
+        )
+        service = AsyncMock()
+        service.get_repository_details_from_repo_name.return_value = repository
+
         with (
             patch.object(
-                ProviderHandler, 'get_authenticated_git_url', return_value=github_url
-            ) as mock_resolve,
+                ProviderHandler, 'get_service', return_value=service
+            ) as mock_get_service,
+            patch.object(
+                ProviderHandler,
+                'get_authenticated_git_url_for_repository',
+                return_value=github_url,
+            ) as mock_build,
             patch(
                 'openhands.app_server.user.skills_router.subprocess.run',
                 return_value=MagicMock(returncode=0),
@@ -740,9 +766,11 @@ class TestMarketplaceSkillsCloneFailures:
         ):
             await _clone_marketplace_repo(marketplace, mock_user_context)
 
-        mock_resolve.assert_awaited_once_with(
-            'acme/private-skills', specified_provider=ProviderType.GITHUB
+        mock_get_service.assert_called_once_with(ProviderType.GITHUB)
+        service.get_repository_details_from_repo_name.assert_awaited_once_with(
+            'acme/private-skills'
         )
+        mock_build.assert_awaited_once_with(repository)
         assert _clone_url(mock_run) == github_url
 
     @pytest.mark.asyncio
@@ -1410,125 +1438,6 @@ class TestMarketplaceCheck:
             'not_found',
             None,
         )
-
-
-def _user_context_with_repository(
-    provider: ProviderType,
-    *,
-    is_public: bool | None = None,
-    error: Exception | None = None,
-) -> MagicMock:
-    """A user with a ``provider`` token whose API reports the repo's visibility."""
-    service = MagicMock()
-    if error is not None:
-        service.get_repository_details_from_repo_name = AsyncMock(side_effect=error)
-    else:
-        service.get_repository_details_from_repo_name = AsyncMock(
-            return_value=Repository(
-                id='1',
-                full_name='acme/skills',
-                git_provider=provider,
-                is_public=bool(is_public),
-            )
-        )
-    handler = MagicMock()
-    handler.provider_tokens = {provider: MagicMock()}
-    handler.get_service = MagicMock(return_value=service)
-    user_context = _user_context_with_tokens(provider)
-    user_context.get_provider_handler = AsyncMock(return_value=handler)
-    return user_context
-
-
-class TestMarketplaceCheckVisibility:
-    """A passing check says the repo is private only when the provider says so.
-
-    Members load a private org marketplace only with their own Git access, so
-    the settings UI warns on a confirmed private source, and never on a guess.
-    """
-
-    @pytest.mark.asyncio
-    async def test_private_repository_confirmed_by_the_provider(self):
-        user_context = _user_context_with_repository(
-            ProviderType.GITHUB, is_public=False
-        )
-
-        result, _ = await _check('github:acme/skills', user_context=user_context)
-
-        assert (result.status, result.visibility) == ('ok', 'private')
-        service = user_context.get_provider_handler.return_value.get_service
-        service.assert_called_once_with(ProviderType.GITHUB)
-        service.return_value.get_repository_details_from_repo_name.assert_awaited_once_with(
-            'acme/skills'
-        )
-
-    @pytest.mark.asyncio
-    async def test_public_repository_is_reported_public(self):
-        user_context = _user_context_with_repository(
-            ProviderType.GITHUB, is_public=True
-        )
-
-        result, _ = await _check('github:acme/skills', user_context=user_context)
-
-        assert (result.status, result.visibility) == ('ok', 'public')
-
-    @pytest.mark.asyncio
-    async def test_provider_lookup_failure_is_unknown_not_private(self):
-        user_context = _user_context_with_repository(
-            ProviderType.GITHUB, error=RuntimeError('503 from provider')
-        )
-
-        result, _ = await _check('github:acme/skills', user_context=user_context)
-
-        assert (result.status, result.visibility) == ('ok', None)
-
-    @pytest.mark.asyncio
-    async def test_named_provider_without_a_token_is_unknown(self):
-        """No GitLab token: never ask another provider about a GitLab repo."""
-        user_context = _user_context_with_repository(
-            ProviderType.GITHUB, is_public=False
-        )
-
-        result, _ = await _check(
-            'https://gitlab.com/acme/skills', user_context=user_context
-        )
-
-        assert (result.status, result.visibility) == ('ok', None)
-
-    @pytest.mark.asyncio
-    async def test_url_source_on_a_connected_host_is_looked_up_on_that_provider(
-        self,
-    ):
-        user_context = _user_context_with_repository(
-            ProviderType.GITLAB, is_public=False
-        )
-
-        result, _ = await _check(
-            'https://gitlab.example.com/acme/skills',
-            provider_match=(ProviderType.GITLAB, 'acme/skills'),
-            user_context=user_context,
-        )
-
-        assert (result.status, result.visibility) == ('ok', 'private')
-
-    @pytest.mark.asyncio
-    async def test_failed_check_never_reports_visibility(self):
-        """Not found is ambiguous (private or missing): no visibility claim."""
-        user_context = _user_context_with_repository(
-            ProviderType.GITHUB, is_public=False
-        )
-
-        result, _ = await _check(
-            'github:acme/skills',
-            preview=_preview(errors=[_PRIVATE_CLONE_FAILED]),
-            user_context=user_context,
-        )
-
-        assert (result.status, result.reason, result.visibility) == (
-            'error',
-            'not_found',
-            None,
-        )
-        user_context.get_provider_handler.assert_not_called()
 
 
 def test_marketplace_check_endpoint_validates_and_normalizes(test_client):
