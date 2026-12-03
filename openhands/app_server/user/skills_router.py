@@ -151,8 +151,9 @@ class MarketplaceCheckResponse(BaseModel):
     # How a repository that passed will be read, so the client can explain it.
     layout: MarketplaceLayout | None = None
     # With ``ok``: the repository's visibility as the git provider reports it
-    # for the checking user. ``None`` when the provider could not confirm it,
-    # so a client never calls a repository private on a guess. A private
+    # for the checking user; ``private`` means not public (private or
+    # internal). ``None`` when the provider could not confirm it, so a client
+    # never calls a repository private on a guess. A private
     # marketplace loads only for members whose own Git access can read it.
     visibility: Literal['public', 'private'] | None = None
 
@@ -829,14 +830,30 @@ async def _unconnected_named_provider(
     return provider
 
 
+# Providers whose repository details carry the visibility the provider itself
+# reports. Azure DevOps details always say not public (the service does not
+# read the project's visibility), so they establish nothing.
+_VISIBILITY_REPORTING_PROVIDERS = frozenset(
+    {
+        ProviderType.GITHUB,
+        ProviderType.GITLAB,
+        ProviderType.BITBUCKET,
+        ProviderType.BITBUCKET_DATA_CENTER,
+        ProviderType.FORGEJO,
+    }
+)
+
+
 async def _confirmed_visibility(
     source: str, user_context: UserContext
 ) -> Literal['public', 'private'] | None:
     """The repository's visibility from the git provider's API, if it says.
 
-    Uses the user's own provider tokens and the provider the source names (or
-    whose host it matches). Any failure returns ``None``: unknown, never
-    "private".
+    ``'private'`` means the provider reports the repository as not public
+    (private, or GitHub/GitLab internal), so it loads only for members whose
+    own Git access can read it. Uses the user's own provider tokens and the
+    provider the source names (or whose host it matches). Anything the
+    provider does not establish returns ``None``: unknown, never "private".
     """
     provider: ProviderType | None
     try:
@@ -845,6 +862,10 @@ async def _confirmed_visibility(
             provider, repo = matched
         else:
             if _split_git_url_source(source) is not None:
+                # A URL on a public host (github.com, gitlab.com,
+                # bitbucket.org) that no token's host matched: the user's
+                # token for that provider is for another (self-hosted) host,
+                # so its API would describe a different repository.
                 return None
             provider = explicit_source_provider(source)
             _, repo = _parse_marketplace_source(source)
@@ -859,6 +880,8 @@ async def _confirmed_visibility(
             ).get_repository_details_from_repo_name(repo)
         else:
             details = await handler.verify_repo_provider(repo, is_optional=True)
+        if details.git_provider not in _VISIBILITY_REPORTING_PROVIDERS:
+            return None
         return 'public' if details.is_public else 'private'
     except Exception as e:  # noqa: BLE001 - visibility is informational only
         logger.debug(f'Could not confirm marketplace repository visibility: {e}')

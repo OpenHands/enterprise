@@ -1,0 +1,474 @@
+"""The marketplace check's visibility signal, provider by provider.
+
+Each case runs the real ``check_marketplace``: the real source parser, host
+routing, authenticated-URL resolution and provider service classes. Only the
+provider's HTTP replies (synthetic JSON) and ``git clone`` are faked, so no
+provider, network or credential is touched.
+
+``visibility`` drives the settings warning for an organization marketplace:
+``'private'`` (not public) is shown only when the provider itself says so;
+anything the provider does not establish is ``None`` and shows no warning.
+"""
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlparse
+
+import pytest
+from pydantic import SecretStr
+
+from openhands.app_server.integrations.azure_devops.azure_devops_service import (
+    AzureDevOpsService,
+)
+from openhands.app_server.integrations.bitbucket.service.base import (
+    BitBucketMixinBase,
+)
+from openhands.app_server.integrations.bitbucket_data_center.service.base import (
+    BitbucketDCMixinBase,
+)
+from openhands.app_server.integrations.forgejo.service.base import ForgejoMixinBase
+from openhands.app_server.integrations.github.service.base import GitHubMixinBase
+from openhands.app_server.integrations.gitlab.service.base import GitLabMixinBase
+from openhands.app_server.integrations.provider import (
+    ProviderHandler,
+    ProviderToken,
+    ProviderType,
+)
+from openhands.app_server.settings.settings_models import MarketplaceRegistration
+from openhands.app_server.user.skills_router import check_marketplace
+
+_ROUTER = 'openhands.app_server.user.skills_router'
+
+# Synthetic credentials only. The Data Center form names its git user so the
+# service does not probe the server for one.
+_TOKEN = 'synthetic-token-not-real'
+_DC_TOKEN = 'svc-reader:synthetic-token-not-real'
+
+_SERVICE_BASES = {
+    ProviderType.GITHUB: GitHubMixinBase,
+    ProviderType.GITLAB: GitLabMixinBase,
+    ProviderType.BITBUCKET: BitBucketMixinBase,
+    ProviderType.BITBUCKET_DATA_CENTER: BitbucketDCMixinBase,
+    ProviderType.FORGEJO: ForgejoMixinBase,
+    ProviderType.AZURE_DEVOPS: AzureDevOpsService,
+}
+
+
+def _github(private: bool) -> dict:
+    return {
+        'id': 1,
+        'full_name': 'acme/skills',
+        'private': private,
+        'owner': {'type': 'Organization'},
+        'default_branch': 'main',
+    }
+
+
+def _gitlab(visibility: str) -> dict:
+    return {
+        'id': 1,
+        'path_with_namespace': 'acme/skills',
+        'visibility': visibility,
+        'namespace': {'kind': 'group'},
+        'default_branch': 'main',
+    }
+
+
+def _bitbucket(private: bool) -> dict:
+    return {
+        'uuid': '{1}',
+        'slug': 'skills',
+        'workspace': {'slug': 'acme'},
+        'is_private': private,
+        'mainbranch': {'name': 'main'},
+    }
+
+
+def _bitbucket_dc(public: bool) -> dict:
+    return {'id': 1, 'slug': 'skills', 'project': {'key': 'ACME'}, 'public': public}
+
+
+def _forgejo(private: bool) -> dict:
+    return {
+        'id': 1,
+        'full_name': 'acme/skills',
+        'private': private,
+        'owner': {'type': 'organization'},
+        'default_branch': 'main',
+    }
+
+
+def _azure_devops() -> dict:
+    # The repository API carries no visibility; the project's is elsewhere.
+    return {'id': 'r1', 'name': 'skills', 'defaultBranch': 'refs/heads/main'}
+
+
+@dataclass
+class ProviderCase:
+    """One supported marketplace source form for a provider."""
+
+    id: str
+    provider: ProviderType
+    source: str
+    # The host the user's token is for (None: the provider's cloud default).
+    token_host: str | None
+    # The host the provider API is called on, and git clones from.
+    api_host: str
+    clone_host: str
+    private_reply: dict
+    public_reply: dict | None
+    # What a private reply establishes: Azure DevOps details say nothing.
+    private_visibility: str | None = 'private'
+
+
+CASES = [
+    ProviderCase(
+        'github-cloud-url',
+        ProviderType.GITHUB,
+        'https://github.com/acme/skills',
+        None,
+        'api.github.com',
+        'github.com',
+        _github(True),
+        _github(False),
+    ),
+    ProviderCase(
+        'github-cloud-prefix',
+        ProviderType.GITHUB,
+        'github:acme/skills',
+        None,
+        'api.github.com',
+        'github.com',
+        _github(True),
+        _github(False),
+    ),
+    ProviderCase(
+        'github-cloud-ssh',
+        ProviderType.GITHUB,
+        'git@github.com:acme/skills.git',
+        None,
+        'api.github.com',
+        'github.com',
+        _github(True),
+        _github(False),
+    ),
+    ProviderCase(
+        'github-enterprise-server',
+        ProviderType.GITHUB,
+        'https://ghe.example.com/acme/skills.git',
+        'ghe.example.com',
+        'ghe.example.com',
+        'ghe.example.com',
+        _github(True),
+        _github(False),
+    ),
+    ProviderCase(
+        'gitlab-com',
+        ProviderType.GITLAB,
+        'https://gitlab.com/acme/skills',
+        None,
+        'gitlab.com',
+        'gitlab.com',
+        _gitlab('private'),
+        _gitlab('public'),
+    ),
+    ProviderCase(
+        'gitlab-internal',
+        ProviderType.GITLAB,
+        'https://gitlab.com/acme/skills',
+        None,
+        'gitlab.com',
+        'gitlab.com',
+        _gitlab('internal'),
+        None,
+    ),
+    ProviderCase(
+        'gitlab-self-managed',
+        ProviderType.GITLAB,
+        'https://gitlab.example.com/acme/skills.git',
+        'gitlab.example.com',
+        'gitlab.example.com',
+        'gitlab.example.com',
+        _gitlab('private'),
+        _gitlab('public'),
+    ),
+    ProviderCase(
+        'bitbucket-cloud',
+        ProviderType.BITBUCKET,
+        'https://bitbucket.org/acme/skills.git',
+        None,
+        'api.bitbucket.org',
+        'bitbucket.org',
+        _bitbucket(True),
+        _bitbucket(False),
+    ),
+    ProviderCase(
+        'bitbucket-data-center',
+        ProviderType.BITBUCKET_DATA_CENTER,
+        'https://bitbucket.example.com/scm/acme/skills.git',
+        'bitbucket.example.com',
+        'bitbucket.example.com',
+        'bitbucket.example.com',
+        _bitbucket_dc(False),
+        _bitbucket_dc(True),
+    ),
+    ProviderCase(
+        'forgejo-connected-host',
+        ProviderType.FORGEJO,
+        'https://forgejo.example.com/acme/skills.git',
+        'forgejo.example.com',
+        'forgejo.example.com',
+        'forgejo.example.com',
+        _forgejo(True),
+        _forgejo(False),
+    ),
+    ProviderCase(
+        'azure-devops',
+        ProviderType.AZURE_DEVOPS,
+        'https://dev.azure.com/acme/Platform/_git/skills',
+        None,
+        'dev.azure.com',
+        'dev.azure.com',
+        _azure_devops(),
+        None,
+        private_visibility=None,
+    ),
+]
+
+
+def _token(case: ProviderCase) -> ProviderToken:
+    secret = (
+        _DC_TOKEN if case.provider == ProviderType.BITBUCKET_DATA_CENTER else _TOKEN
+    )
+    return ProviderToken(token=SecretStr(secret), host=case.token_host)
+
+
+def _user_context(tokens: dict[ProviderType, ProviderToken]) -> MagicMock:
+    """A user whose provider tokens are exactly ``tokens`` (synthetic)."""
+    provider_tokens = MappingProxyType(tokens)
+    user_context = MagicMock()
+    user_context.get_provider_tokens = AsyncMock(return_value=provider_tokens)
+    user_context.get_user_id = AsyncMock(return_value='user-1')
+    user_context.get_latest_token = AsyncMock(return_value=None)
+
+    async def handler():
+        return ProviderHandler(
+            provider_tokens=provider_tokens, external_auth_id='user-1'
+        )
+
+    user_context.get_provider_handler = AsyncMock(side_effect=handler)
+
+    async def authenticated_url(repo, is_optional=False):
+        return await (await handler()).get_authenticated_git_url(
+            repo, is_optional=is_optional
+        )
+
+    user_context.get_authenticated_git_url = AsyncMock(side_effect=authenticated_url)
+    return user_context
+
+
+class FakeProvider:
+    """Synthetic provider API: one reply for the repository, or an error."""
+
+    def __init__(self, reply: dict | None, error: Exception | None = None):
+        self.reply = reply
+        self.error = error
+        self.hosts: list[str] = []
+
+    async def make_request(self, service: Any, url: str, *args, **kwargs):
+        self.hosts.append(urlparse(url).hostname or '')
+        if self.error is not None:
+            raise self.error
+        if url.endswith('/default-branch'):
+            return {'displayId': 'main'}, {}
+        return self.reply, {}
+
+
+class FakeGit:
+    """``git clone`` that writes a one-skill repository, or fails like git."""
+
+    def __init__(self, succeed: bool = True):
+        self.succeed = succeed
+        self.clone_hosts: list[str] = []
+
+    def run(self, argv, *args, **kwargs):
+        if argv[:2] == ['git', 'clone'] and '--' not in argv:
+            # Any other clone (e.g. the public extensions repository): fail
+            # fast, never reach the network.
+            return subprocess.CompletedProcess(argv, 128, '', 'offline')
+        if argv[:2] == ['git', 'clone']:
+            url = argv[argv.index('--') + 1]
+            self.clone_hosts.append(urlparse(url).hostname or '')
+            if not self.succeed:
+                return subprocess.CompletedProcess(
+                    argv, 128, '', "fatal: repository 'x' not found"
+                )
+            skill = Path(argv[-1]) / 'skills' / 'triage'
+            skill.mkdir(parents=True)
+            (skill / 'SKILL.md').write_text(
+                '---\nname: triage\ndescription: Synthetic skill\n---\nBody\n'
+            )
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+
+async def _run_check(
+    case: ProviderCase,
+    provider: FakeProvider,
+    git: FakeGit,
+    tokens: dict[ProviderType, ProviderToken] | None = None,
+):
+    marketplace = MarketplaceRegistration(name='acme', source=case.source)
+    user_context = _user_context(
+        tokens if tokens is not None else {case.provider: _token(case)}
+    )
+    with (
+        patch.object(
+            _SERVICE_BASES[case.provider],
+            '_make_request',
+            new=lambda self, url, *a, **kw: provider.make_request(self, url, *a, **kw),
+        ),
+        patch(f'{_ROUTER}.subprocess.run', side_effect=git.run),
+    ):
+        return await check_marketplace(marketplace, user_context=user_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', CASES, ids=lambda c: c.id)
+async def test_private_source_is_reported_only_when_the_provider_says(case):
+    provider, git = FakeProvider(case.private_reply), FakeGit()
+
+    result = await _run_check(case, provider, git)
+
+    assert result.status == 'ok'
+    assert result.visibility == case.private_visibility
+    # Routed to the provider and host the source names, never another one.
+    assert set(provider.hosts) == {case.api_host}
+    assert git.clone_hosts == [case.clone_host]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'case', [c for c in CASES if c.public_reply is not None], ids=lambda c: c.id
+)
+async def test_public_source_is_reported_public(case):
+    provider, git = FakeProvider(case.public_reply), FakeGit()
+
+    result = await _run_check(case, provider, git)
+
+    assert (result.status, result.visibility) == ('ok', 'public')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', CASES, ids=lambda c: c.id)
+async def test_provider_api_failure_is_unknown_not_private(case):
+    """Clone works but the provider API fails (rate limit, outage, 404)."""
+    provider = FakeProvider(None, error=RuntimeError('503 synthetic'))
+    git = FakeGit()
+
+    result = await _run_check(case, provider, git)
+
+    # A public cloud host falls back to an anonymous clone and passes; a host
+    # only a connected provider serves needs that provider's API to build its
+    # credentialed URL, so the existing check reports it not found. Either
+    # way, nothing is claimed about visibility.
+    assert (result.status, result.reason) in {('ok', None), ('error', 'not_found')}
+    assert result.visibility is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', CASES, ids=lambda c: c.id)
+async def test_unreadable_source_is_not_found_with_no_visibility_claim(case):
+    """git reports a private repo it can't read exactly like a missing one."""
+    provider, git = FakeProvider(case.private_reply), FakeGit(succeed=False)
+
+    result = await _run_check(case, provider, git)
+
+    assert result.status == 'error'
+    assert result.reason == 'not_found'
+    assert result.visibility is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('source', 'provider_type', 'self_hosted'),
+    [
+        ('https://github.com/acme/skills', ProviderType.GITHUB, 'ghe.example.com'),
+        ('https://gitlab.com/acme/skills', ProviderType.GITLAB, 'gitlab.example.com'),
+        (
+            'https://bitbucket.org/acme/skills',
+            ProviderType.BITBUCKET,
+            'bitbucket.example.com',
+        ),
+    ],
+)
+async def test_public_host_url_is_never_looked_up_on_a_self_hosted_server(
+    source, provider_type, self_hosted
+):
+    """A token for a self-hosted server says nothing about a cloud repository."""
+    case = next(c for c in CASES if c.provider == provider_type)
+    provider = FakeProvider(case.private_reply)
+    git = FakeGit()
+    tokens = {provider_type: ProviderToken(token=SecretStr(_TOKEN), host=self_hosted)}
+
+    result = await _run_check(
+        ProviderCase('mismatch', provider_type, source, self_hosted, '', '', {}, None),
+        provider,
+        git,
+        tokens=tokens,
+    )
+
+    assert result.visibility is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'source',
+    [
+        'https://github.com/acme/skills',
+        'https://gitlab.com/acme/skills',
+        'https://bitbucket.org/acme/skills',
+    ],
+)
+async def test_public_cloud_source_without_a_token_claims_nothing(source):
+    """Personal or public use with no provider connected: clone, no claim."""
+    git = FakeGit()
+    marketplace = MarketplaceRegistration(name='acme', source=source)
+    with patch(f'{_ROUTER}.subprocess.run', side_effect=git.run):
+        result = await check_marketplace(marketplace, user_context=_user_context({}))
+
+    assert (result.status, result.visibility) == ('ok', None)
+    assert git.clone_hosts == [urlparse(source).hostname]
+
+
+@pytest.mark.asyncio
+async def test_unconnected_self_hosted_host_is_not_checked():
+    """A host no connected provider serves is refused before any clone."""
+    git = FakeGit()
+    marketplace = MarketplaceRegistration(
+        name='acme', source='https://git.example.net/acme/skills.git'
+    )
+    with patch(f'{_ROUTER}.subprocess.run', side_effect=git.run):
+        result = await check_marketplace(marketplace, user_context=_user_context({}))
+
+    assert (result.status, result.reason, result.visibility) == (
+        'unchecked',
+        'unknown_host',
+        None,
+    )
+    assert git.clone_hosts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', CASES, ids=lambda c: c.id)
+async def test_check_result_never_carries_the_token(case):
+    provider, git = FakeProvider(case.private_reply), FakeGit()
+
+    result = await _run_check(case, provider, git)
+
+    dumped = result.model_dump_json()
+    assert _TOKEN not in dumped
+    assert 'svc-reader' not in dumped

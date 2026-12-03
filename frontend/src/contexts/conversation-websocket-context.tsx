@@ -53,7 +53,10 @@ import { classifyBudgetOrCreditError, trackError } from "#/utils/error-handler";
 import { useReadConversationFile } from "#/hooks/mutation/use-read-conversation-file";
 import useMetricsStore from "#/stores/metrics-store";
 import { I18nKey } from "#/i18n/declaration";
-import { getMarketplaceLoadErrorMessage } from "#/utils/marketplace-load-error";
+import {
+  getMarketplaceLoadErrorMessage,
+  isMarketplaceLoadErrorMessage,
+} from "#/utils/marketplace-load-error";
 import { useConversationHistory } from "#/hooks/query/use-conversation-history";
 import { setConversationState } from "#/utils/conversation-local-storage";
 
@@ -160,6 +163,9 @@ export function ConversationWebSocketProvider({
 
       if (isBudgetError && !isAgentEvent) {
         return; // Keep budget error visible
+      }
+      if (isMarketplaceLoadErrorMessage(currentError)) {
+        return; // Keep until dismissed: later events don't resolve it
       }
 
       removeErrorMessage();

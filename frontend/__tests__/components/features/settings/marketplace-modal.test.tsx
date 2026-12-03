@@ -619,12 +619,10 @@ describe("MarketplaceModal", () => {
 describe("MarketplaceModal private organization sources", () => {
   const addOrgMarketplace = async (
     user: ReturnType<typeof userEvent.setup>,
+    source = "github:acme/skills",
   ) => {
     await user.type(screen.getByPlaceholderText("e.g., my-skills"), "acme");
-    await user.type(
-      screen.getByPlaceholderText("github:owner/repo"),
-      "github:acme/skills",
-    );
+    await user.type(screen.getByPlaceholderText("github:owner/repo"), source);
     await user.selectOptions(
       screen.getByTestId("marketplace-scope-select"),
       "org",
@@ -669,31 +667,45 @@ describe("MarketplaceModal private organization sources", () => {
     ).toBeInTheDocument();
   });
 
-  it("warns before saving an org source the provider confirms is private", async () => {
-    checkSpy.mockResolvedValue(checkResult({ visibility: "private" }));
-    renderWithProviders(
-      <MarketplaceModal {...baseProps} allowScopeSelection />,
-    );
-    const user = userEvent.setup();
+  // The warning follows the check's provider-confirmed visibility only; the
+  // client never reads the provider from the address.
+  it.each([
+    ["GitHub", "github:acme/skills"],
+    ["GitHub Enterprise Server", "https://ghe.example.com/acme/skills.git"],
+    ["GitLab self-managed", "https://gitlab.example.com/acme/skills.git"],
+    ["Bitbucket Cloud", "https://bitbucket.org/acme/skills.git"],
+    [
+      "Bitbucket Data Center",
+      "https://bitbucket.example.com/scm/acme/skills.git",
+    ],
+  ])(
+    "warns before saving a confirmed-private %s org source",
+    async (_p, source) => {
+      checkSpy.mockResolvedValue(checkResult({ visibility: "private" }));
+      renderWithProviders(
+        <MarketplaceModal {...baseProps} allowScopeSelection />,
+      );
+      const user = userEvent.setup();
 
-    await addOrgMarketplace(user);
+      await addOrgMarketplace(user, source);
 
-    expect(
-      await screen.findByTestId("marketplace-private-warning"),
-    ).toHaveTextContent("SETTINGS$MARKETPLACE_CHECK_PRIVATE_ORG");
-    expect(screen.getByTestId("marketplace-save-button")).toHaveTextContent(
-      "SETTINGS$MARKETPLACE_SAVE_ANYWAY",
-    );
-    expect(onSave).not.toHaveBeenCalled();
+      expect(
+        await screen.findByTestId("marketplace-private-warning"),
+      ).toHaveTextContent("SETTINGS$MARKETPLACE_CHECK_PRIVATE_ORG");
+      expect(screen.getByTestId("marketplace-save-button")).toHaveTextContent(
+        "SETTINGS$MARKETPLACE_SAVE_ANYWAY",
+      );
+      expect(onSave).not.toHaveBeenCalled();
 
-    // The admin has seen the warning: the next click saves without rechecking.
-    await user.click(screen.getByTestId("marketplace-save-button"));
+      // The admin has seen the warning: the next click saves without rechecking.
+      await user.click(screen.getByTestId("marketplace-save-button"));
 
-    expect(onSave).toHaveBeenCalledWith(
-      expect.objectContaining({ name: "acme", scope: "org" }),
-    );
-    expect(checkSpy).toHaveBeenCalledTimes(1);
-  });
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "acme", source, scope: "org" }),
+      );
+      expect(checkSpy).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([
     ["public", "public" as const],

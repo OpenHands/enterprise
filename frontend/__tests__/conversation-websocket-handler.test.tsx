@@ -298,36 +298,118 @@ describe("Conversation WebSocket Handler", () => {
       });
     });
 
-    it("shows actionable copy when an auto-load marketplace failed to load", async () => {
-      // The agent-server reports each auto-load marketplace it could not load
-      // (e.g. a private repo this member cannot read) as a non-fatal
-      // ConversationErrorEvent; the conversation keeps running.
+    // The agent-server reports each auto-load marketplace it could not load
+    // (e.g. a private repo this member cannot read) as a non-fatal
+    // ConversationErrorEvent in its own provider-neutral format, with
+    // credentials redacted; the conversation keeps running.
+    it.each([
+      ["GitHub", "https://****@github.com/acme/private-skills.git"],
+      [
+        "GitLab self-managed",
+        "https://****@gitlab.example.com/acme/skills.git",
+      ],
+      [
+        "Bitbucket Data Center",
+        "https://****@bitbucket.example.com/scm/acme/skills.git",
+      ],
+      ["Azure DevOps", "https://dev.azure.com/acme/Platform/_git/skills"],
+    ])(
+      "shows actionable copy when a %s auto-load marketplace failed to load",
+      async (_provider, source) => {
+        const detail =
+          `Marketplace 'acme' (${source}) could not be loaded, so its plugin ` +
+          "skills, agents and hooks are unavailable: Failed to fetch plugin " +
+          `from ${source}`;
+        const marketplaceError = createMockConversationErrorEvent({
+          code: "MarketplaceLoadError",
+          detail,
+        });
+
+        mswServer.use(
+          wsLink.addEventListener("connection", ({ client, server }) => {
+            server.connect();
+            client.send(JSON.stringify(marketplaceError));
+          }),
+        );
+
+        // Record every banner message: a socket a previous test left behind
+        // can report its own close into the shared store afterwards.
+        const banners: string[] = [];
+        const unsubscribe = useErrorMessageStore.subscribe((state) => {
+          if (state.errorMessage) banners.push(state.errorMessage);
+        });
+
+        renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+        await waitFor(() => {
+          expect(banners).toContain(
+            `CONVERSATION$MARKETPLACE_LOAD_FAILED\n\n${detail}`,
+          );
+        });
+        unsubscribe();
+      },
+    );
+
+    it("keeps the marketplace warning up while the conversation continues", async () => {
+      // The agent-server reports the failure once, when it loads plugins, and
+      // the agent's own events follow straight after: they must not clear it.
+      const source = "https://****@gitlab.example.com/acme/skills.git";
       const detail =
-        "Marketplace 'acme' (https://github.com/acme/private-skills.git) " +
-        "could not be loaded, so its plugin skills, agents and hooks are " +
-        "unavailable: Failed to fetch plugin";
-      const marketplaceError = createMockConversationErrorEvent({
-        code: "MarketplaceLoadError",
-        detail,
-      });
+        `Marketplace 'acme' (${source}) could not be loaded, so its plugin ` +
+        `skills, agents and hooks are unavailable: Failed to fetch plugin from ${source}`;
+      const events = [
+        createMockConversationErrorEvent({
+          id: "marketplace-error",
+          code: "MarketplaceLoadError",
+          detail,
+        }),
+        createMockUserMessageEvent({ id: "user-1" }),
+        createMockMessageEvent({ id: "agent-1" }),
+      ];
 
       mswServer.use(
         wsLink.addEventListener("connection", ({ client, server }) => {
           server.connect();
-          client.send(JSON.stringify(marketplaceError));
+          events.forEach((event) => client.send(JSON.stringify(event)));
         }),
       );
 
       renderWithWebSocketContext(<ErrorMessageStoreComponent />);
 
       await waitFor(() => {
-        expect(screen.getByTestId("error-message")).toHaveTextContent(
-          "CONVERSATION$MARKETPLACE_LOAD_FAILED",
-        );
+        expect(useEventStore.getState().events.length).toBe(3);
       });
-      expect(screen.getByTestId("error-message")).toHaveTextContent(
-        "Marketplace 'acme'",
+      expect(useErrorMessageStore.getState().errorMessage).toBe(
+        `CONVERSATION$MARKETPLACE_LOAD_FAILED\n\n${detail}`,
       );
+    });
+
+    it("shows no marketplace warning when every marketplace loaded", async () => {
+      // A member who can read the org marketplace gets no error event; the
+      // conversation's ordinary events flow and no banner is set.
+      const agentMessage = createMockMessageEvent({ id: "loaded-ok" });
+
+      mswServer.use(
+        wsLink.addEventListener("connection", ({ client, server }) => {
+          server.connect();
+          client.send(JSON.stringify(agentMessage));
+        }),
+      );
+
+      const banners: string[] = [];
+      const unsubscribe = useErrorMessageStore.subscribe((state) => {
+        if (state.errorMessage) banners.push(state.errorMessage);
+      });
+
+      renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+      await waitFor(() => {
+        expect(useEventStore.getState().events.length).toBe(1);
+      });
+      unsubscribe();
+      expect(
+        banners.filter((m) => m.includes("MARKETPLACE_LOAD_FAILED")),
+      ).toEqual([]);
     });
 
     it("should update error message store on ServerErrorEvent", async () => {

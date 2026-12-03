@@ -9,6 +9,21 @@ export const MARKETPLACE_LOAD_ERROR_CODE = "MarketplaceLoadError";
 // Its detail starts "Marketplace '<name>' (<source, credentials redacted>)".
 const MARKETPLACE_NAME_RE = /^Marketplace '([^']+)'/;
 
+// Banner texts this module produced, so the conversation can keep them up.
+const issuedMessages = new Set<string>();
+
+/**
+ * Whether ``message`` is a marketplace load warning. The agent-server reports
+ * the failure once, when it loads plugins, and the conversation's next events
+ * follow straight after, so the banner must not be cleared by them: it stays
+ * until the user dismisses it or leaves the conversation.
+ */
+export function isMarketplaceLoadErrorMessage(
+  message: string | null | undefined,
+): boolean {
+  return !!message && issuedMessages.has(message);
+}
+
 /**
  * Actionable banner text for a marketplace that failed to auto-load in this
  * conversation, or null for any other error.
@@ -29,5 +44,7 @@ export function getMarketplaceLoadErrorMessage(error: {
   const message = i18n.t(I18nKey.CONVERSATION$MARKETPLACE_LOAD_FAILED, {
     name,
   });
-  return detail ? `${message}\n\n${detail}` : message;
+  const text = detail ? `${message}\n\n${detail}` : message;
+  issuedMessages.add(text);
+  return text;
 }
