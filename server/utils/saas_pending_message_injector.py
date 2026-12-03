@@ -119,6 +119,8 @@ class SaasSQLPendingMessageService(SQLPendingMessageService):
         conversation_id: str,
         content: list[TextContent | ImageContent],
         role: str = 'user',
+        *,
+        message_id: UUID | None = None,
     ) -> PendingMessageResponse:
         """Queue a message with ownership validation.
 
@@ -134,7 +136,9 @@ class SaasSQLPendingMessageService(SQLPendingMessageService):
             AuthError: If user doesn't own the conversation
         """
         await self._validate_conversation_ownership(conversation_id)
-        return await super().add_message(conversation_id, content, role)
+        return await super().add_message(
+            conversation_id, content, role, message_id=message_id
+        )
 
     async def get_pending_messages(self, conversation_id: str):
         """Get pending messages with ownership validation.

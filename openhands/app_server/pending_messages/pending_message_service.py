@@ -4,10 +4,12 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, AsyncGenerator
+from uuid import UUID, uuid4
 
 from fastapi import Request
 from pydantic import TypeAdapter
-from sqlalchemy import JSON, String, func, select
+from sqlalchemy import JSON, String, delete, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,6 +51,8 @@ class PendingMessageService(ABC):
         conversation_id: str,
         content: list[TextContent | ImageContent],
         role: str = 'user',
+        *,
+        message_id: UUID | None = None,
     ) -> PendingMessageResponse:
         """Queue a message for delivery when conversation becomes ready."""
 
@@ -59,6 +63,9 @@ class PendingMessageService(ABC):
     @abstractmethod
     async def count_pending_messages(self, conversation_id: str) -> int:
         """Count pending messages for a conversation."""
+
+    @abstractmethod
+    async def delete_message(self, conversation_id: str, message_id: str) -> None: ...
 
     @abstractmethod
     async def delete_messages_for_conversation(self, conversation_id: str) -> int:
@@ -85,10 +92,13 @@ class SQLPendingMessageService(PendingMessageService):
         conversation_id: str,
         content: list[TextContent | ImageContent],
         role: str = 'user',
+        *,
+        message_id: UUID | None = None,
     ) -> PendingMessageResponse:
         """Queue a message for delivery when conversation becomes ready."""
         # Create the pending message
         pending_message = PendingMessage(
+            id=str(message_id or uuid4()),
             conversation_id=conversation_id,
             role=role,
             content=content,
@@ -112,7 +122,32 @@ class SQLPendingMessageService(PendingMessageService):
             content=content_json,
             created_at=pending_message.created_at,
         )
-        self.db_session.add(stored_message)
+        if message_id is not None:
+            inserted = await self.db_session.scalar(
+                insert(StoredPendingMessage)
+                .values(
+                    id=stored_message.id,
+                    conversation_id=conversation_id,
+                    role=role,
+                    content=content_json,
+                    created_at=stored_message.created_at,
+                )
+                .on_conflict_do_nothing(index_elements=[StoredPendingMessage.id])
+                .returning(StoredPendingMessage.id)
+            )
+            if inserted is None:
+                existing = await self.db_session.get(
+                    StoredPendingMessage, stored_message.id
+                )
+                if existing is None or (
+                    existing.conversation_id != conversation_id
+                    or existing.role != role
+                    or existing.content != content_json
+                ):
+                    raise ValueError('Pending message identity conflicts')
+                position = max(0, position - 1)
+        else:
+            self.db_session.add(stored_message)
         await self.db_session.commit()
 
         return PendingMessageResponse(
@@ -149,6 +184,15 @@ class SQLPendingMessageService(PendingMessageService):
         )
         result = await self.db_session.execute(count_stmt)
         return result.scalar() or 0
+
+    async def delete_message(self, conversation_id: str, message_id: str) -> None:
+        await self.db_session.execute(
+            delete(StoredPendingMessage).where(
+                StoredPendingMessage.conversation_id == conversation_id,
+                StoredPendingMessage.id == message_id,
+            )
+        )
+        await self.db_session.commit()
 
     async def delete_messages_for_conversation(self, conversation_id: str) -> int:
         """Delete all pending messages for a conversation, returning count deleted."""

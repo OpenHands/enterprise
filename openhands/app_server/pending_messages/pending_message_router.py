@@ -1,18 +1,37 @@
 """REST API router for pending messages."""
 
 import logging
+import os
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import TypeAdapter, ValidationError
 
 from openhands.agent_server.models import ImageContent, TextContent
-from openhands.app_server.config import depends_pending_message_service
+from openhands.app_server.app_conversation.app_conversation_info_service import (
+    AppConversationInfoService,
+)
+from openhands.app_server.app_conversation.app_conversation_start_task_service import (
+    AppConversationStartTaskService,
+)
+from openhands.app_server.config import (
+    depends_app_conversation_info_service,
+    depends_app_conversation_start_task_service,
+    depends_pending_message_service,
+    depends_user_context,
+)
+from openhands.app_server.event_callback.trajectory_router import (
+    TrajectoryIngress,
+    enrolled,
+    ingress_message_evidence,
+)
 from openhands.app_server.pending_messages.pending_message_models import (
     PendingMessageResponse,
 )
 from openhands.app_server.pending_messages.pending_message_service import (
     PendingMessageService,
 )
+from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils.dependencies import get_dependencies
 
 logger = logging.getLogger(__name__)
@@ -31,6 +50,55 @@ router = APIRouter(
 
 # Create dependency at module level
 pending_message_service_dependency = depends_pending_message_service()
+start_task_service_dependency = depends_app_conversation_start_task_service()
+conversation_info_service_dependency = depends_app_conversation_info_service()
+user_context_dependency = depends_user_context()
+
+
+async def _enrolled_queue_target(
+    queue_id: str,
+    tasks: AppConversationStartTaskService,
+    conversations: AppConversationInfoService,
+    user_context: UserContext,
+) -> tuple[UUID, str] | None:
+    if not os.environ.get('OPENHANDS_TRAJECTORY_CLOUD_IDS'):
+        return None
+    identifier = queue_id.removeprefix('task-')
+    try:
+        target = UUID(identifier)
+    except ValueError:
+        return None
+    if queue_id.startswith('task-'):
+        task = await tasks.get_app_conversation_start_task(target)
+        if task is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, 'Conversation queue was not found'
+            )
+        requested_target = task.app_conversation_id or task.request.conversation_id
+        if requested_target is None or not enrolled(requested_target):
+            return None
+        target = requested_target
+        owner = task.created_by_user_id
+    else:
+        if not enrolled(target):
+            return None
+        conversation = await conversations.get_app_conversation_info(target)
+        if conversation is not None:
+            owner = conversation.created_by_user_id
+        else:
+            tasks_for_target = await tasks.search_app_conversation_start_tasks(
+                requested_conversation_id__eq=target, limit=1
+            )
+            owner = (
+                tasks_for_target.items[0].created_by_user_id
+                if tasks_for_target.items
+                else None
+            )
+    if not owner or owner != await user_context.get_user_id():
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, 'Conversation queue was not found'
+        )
+    return target, owner
 
 
 @router.post(
@@ -40,6 +108,9 @@ async def queue_pending_message(
     conversation_id: str,
     request: Request,
     pending_service: PendingMessageService = pending_message_service_dependency,
+    tasks: AppConversationStartTaskService = start_task_service_dependency,
+    conversations: AppConversationInfoService = conversation_info_service_dependency,
+    user_context: UserContext = user_context_dependency,
 ) -> PendingMessageResponse:
     """Queue a message for delivery when conversation becomes ready.
 
@@ -84,7 +155,42 @@ async def queue_pending_message(
             detail=f'Invalid content format: {e}',
         ) from e
 
-    # Rate limit: max 10 pending messages per conversation
+    enrolled_target = await _enrolled_queue_target(
+        conversation_id, tasks, conversations, user_context
+    )
+    ingress = None
+    if enrolled_target is not None:
+        target, owner = enrolled_target
+        supplied = request.headers.get('Idempotency-Key')
+        try:
+            reference = UUID(supplied) if supplied is not None else uuid4()
+        except ValueError as exc:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid Idempotency-Key'
+            ) from exc
+        conversation_id = str(target)
+        ingress = TrajectoryIngress(target, owner, reference)
+        evidence = ingress_message_evidence(
+            {
+                'role': role,
+                'content': [item.model_dump(mode='json') for item in content],
+                'run': True,
+            },
+            'queued',
+        )
+        if await ingress.read('requested') is not None:
+            await ingress.write('requested', evidence)
+            if await ingress.read('completed') is not None:
+                return PendingMessageResponse(
+                    id=str(reference), queued=False, position=0
+                )
+            pending = await pending_service.get_pending_messages(conversation_id)
+            for position, row in enumerate(pending, start=1):
+                if row.id == str(reference):
+                    return PendingMessageResponse(
+                        id=row.id, queued=True, position=position
+                    )
+
     pending_count = await pending_service.count_pending_messages(conversation_id)
     if pending_count >= 10:
         raise HTTPException(
@@ -92,11 +198,18 @@ async def queue_pending_message(
             detail='Too many pending messages. Maximum 10 messages per conversation.',
         )
 
-    response = await pending_service.add_message(
-        conversation_id=conversation_id,
-        content=content,
-        role=role,
-    )
+    if ingress is not None:
+        await ingress.write('requested', evidence)
+        response = await pending_service.add_message(
+            conversation_id=conversation_id,
+            content=content,
+            role=role,
+            message_id=ingress.reference,
+        )
+    else:
+        response = await pending_service.add_message(
+            conversation_id=conversation_id, content=content, role=role
+        )
 
     logger.info(
         f'Queued pending message {response.id} for conversation {conversation_id} '

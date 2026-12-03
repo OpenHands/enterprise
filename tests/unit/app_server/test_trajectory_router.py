@@ -24,6 +24,7 @@ from openhands.app_server.event_callback import trajectory_router
         ('POST', 'journal?first=1'),
         ('PUT', 'journal/fragments/' + 'a' * 64),
         ('POST', 'admissions/{run_id}'),
+        ('PUT', 'ingress/{run_id}'),
     ],
 )
 async def test_trajectory_writes_require_a_sandbox_session_key(
@@ -45,6 +46,98 @@ async def test_trajectory_writes_require_a_sandbox_session_key(
         )
     assert response.status_code == 401
     assert response.json()['detail'] == 'X-Session-API-Key header is required'
+
+
+@pytest.mark.asyncio
+async def test_forwarded_receipt_reconciles_using_cloud_request(monkeypatch, tmp_path):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='owner'
+    )
+    reference = uuid4()
+    ingress = trajectory_router.TrajectoryIngress(
+        info.id, info.created_by_user_id, reference
+    )
+    store = archive.DirectoryStore(tmp_path)
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    digest = 'a' * 64
+    receipt = {
+        'phase': 'accepted',
+        'kind': 'input',
+        'channel': 'agent_server_api',
+        'input_sha256': digest,
+        'run_requested': True,
+        'event_id': str(reference),
+        'forwarded': True,
+    }
+    address = f'/webhooks/trajectories/{info.id}/{uuid4()}/ingress/{reference}'
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        assert (await client.put(address, json=receipt)).status_code == 409
+        await ingress.dispatch(
+            {
+                'kind': 'input',
+                'channel': 'queued',
+                'author': 'unknown',
+                'input_sha256': digest,
+                'run_requested': True,
+            }
+        )
+        await ingress.ambiguous()
+        assert (
+            await client.put(address, json={**receipt, 'input_sha256': 'b' * 64})
+        ).status_code == 409
+        assert (await client.put(address, json=receipt)).status_code == 204
+        assert (await client.put(address, json=receipt)).status_code == 204
+    accepted = await ingress.read('accepted')
+    assert accepted['channel'] == 'queued'
+    assert accepted['event_id'] == reference.hex
+    assert await ingress.read('completed') is None
+
+
+@pytest.mark.asyncio
+async def test_direct_completion_requires_prior_acceptance(monkeypatch, tmp_path):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    store = archive.DirectoryStore(tmp_path)
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='owner'
+    )
+    reference = uuid4()
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    body = {
+        'kind': 'input',
+        'channel': 'websocket',
+        'input_sha256': 'a' * 64,
+        'run_requested': True,
+        'event_id': str(reference),
+    }
+    address = f'/webhooks/trajectories/{info.id}/{uuid4()}/ingress/{reference}'
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+
+        async def submit(phase):
+            return (
+                await client.put(address, json={**body, 'phase': phase})
+            ).status_code
+
+        assert await submit('requested') == 204
+        assert await submit('completed') == 409
+        assert await submit('accepted') == 204
+        assert await submit('completed') == 204
+        assert await submit('completed') == 204
+    assert store.head(f'{reference.hex}/completed.json') is not None
 
 
 @pytest.mark.asyncio
