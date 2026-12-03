@@ -1,18 +1,17 @@
 import json
 from datetime import UTC, datetime
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
 
-from openhands.agent_server.models import TextContent
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartRequest,
 )
 from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
     StoredAppConversationStartTask,
 )
-from openhands.app_server.event_callback.trajectory_router import input_checksum
 from openhands.app_server.pending_messages.pending_message_service import (
     StoredPendingMessage,
 )
@@ -96,16 +95,11 @@ def test_first_enrollment_snapshot_inventories_both_queue_aliases(
     assert {row['phase'] for row in rows} == {'requested'}
     assert {row['channel'] for row in rows} == {'queued'}
     assert all(row['run_requested'] and 'event_id' not in row for row in rows)
-    assert {row['input_sha256'] for row in rows} == {
-        input_checksum(
-            {
-                'role': 'user',
-                'content': [
-                    TextContent(text='synthetic input').model_dump(mode='json')
-                ],
-            }
-        )
-    }
+    expected_input = (
+        b'{"content":[{"cache_prompt":false,"text":"synthetic input","type":"text"}],'
+        b'"role":"user"}'
+    )
+    assert {row['input_sha256'] for row in rows} == {sha256(expected_input).hexdigest()}
     assert b'synthetic input' not in report.read_bytes()
     assert report.stat().st_mode & 0o777 == 0o600
     with session_maker() as session:
