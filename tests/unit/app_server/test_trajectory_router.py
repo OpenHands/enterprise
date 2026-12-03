@@ -58,8 +58,14 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
 
     class LoseFirstReply(httpx.ASGITransport):
         lost = False
+        fragment_requests = 0
+        interrupt_fragments = False
 
         async def handle_async_request(self, request):
+            if request.method == 'PUT' and self.interrupt_fragments:
+                self.fragment_requests += 1
+                if self.fragment_requests == 2:
+                    raise httpx.ReadError('fragment upload interrupted')
             response = await super().handle_async_request(request)
             if (
                 not self.lost
@@ -70,9 +76,8 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
                 raise httpx.ReadError('acknowledgment was lost')
             return response
 
-    async with httpx.AsyncClient(
-        transport=LoseFirstReply(app=app), base_url='http://test'
-    ) as client:
+    transport = LoseFirstReply(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
         monkeypatch.delenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', raising=False)
         assert (await client.get(f'{root}/journal')).status_code == 404
         monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation))
@@ -98,18 +103,33 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
         assert failure.value.response.headers['Retry-After'] == '2'
         assert (await client.get(f'{root}/journal')).json() == {'acked_through': 0}
         with pytest.raises(httpx.ReadError):
-            await publisher._drain(client, f'{root}/journal', journal)
-        await publisher._drain(client, f'{root}/journal', journal)
+            await publisher._drain(client, f'{root}/journal', journal, after=0)
         journal.append('run_end', {'status': 'finished'}, run_id=run)
-        await publisher._drain(client, f'{root}/journal', journal)
+        await publisher._drain(client, f'{root}/journal', journal, after=0)
         assert (await client.get(f'{root}/journal')).json() == {'acked_through': 2}
         response = await client.post(f'{root}/journal?first=4', content=b'{}\n')
         assert response.status_code == 409
+        if failed_write == 'advance':
+            large = 'data' * (2**20 + 10)
+            journal.append('test_record', {}, payloads=(large,))
+            journal.append('test_record', {}, payloads=('tail',))
+            transport.interrupt_fragments = True
+            with pytest.raises(httpx.ReadError, match='fragment upload interrupted'):
+                await publisher._drain(client, f'{root}/journal', journal, after=2)
+            assert (await client.get(f'{root}/journal')).json() == {'acked_through': 2}
+            transport.interrupt_fragments = False
+            assert await publisher._drain(
+                client, f'{root}/journal', journal, after=2
+            ) == (4, True)
 
     head = store.head(f'shadow/v1/{conversation}/head.json')
     assert head is not None
     seal = archive.read_seal(store, archive.ObjectRef.model_validate_json(head.data))
     assert seal.runs == {run: 'finished'}
+    if failed_write == 'advance':
+        records = list(archive.read_segments(store, seal))
+        assert records[-2].payloads == (large,)
+        assert records[-1].payloads == ('tail',)
 
 
 @pytest.mark.asyncio
@@ -127,6 +147,20 @@ async def test_s3_watermark_distinguishes_a_missing_bucket_from_an_empty_archive
         trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
     )
     s3 = Mock()
+
+    def conditional_write(**kwargs):
+        if kwargs.get('IfMatch') or conditional_write.seeded:
+            raise ClientError(
+                {
+                    'Error': {'Code': 'PreconditionFailed'},
+                    'ResponseMetadata': {'HTTPStatusCode': 412},
+                },
+                'PutObject',
+            )
+        conditional_write.seeded = True
+
+    conditional_write.seeded = False
+    s3.put_object.side_effect = conditional_write
     s3_client = Mock(return_value=s3)
     monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', s3_client)
     gcs_client = Mock(side_effect=AssertionError('S3 configuration used GCS'))

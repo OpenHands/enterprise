@@ -1,4 +1,5 @@
 import hashlib
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -205,3 +206,27 @@ class S3Archive(_ArchivePrefix):
             current = self.head(key)
             if current is None or current.data != data:
                 raise OSError('Trajectory head changed during publish') from exc
+
+
+@lru_cache(maxsize=32)
+def require_s3_conditional_writes(client: Any, bucket: str) -> None:
+    probe = dict(
+        Bucket=bucket, Key='trajectory-pilot/conditional-write-probe', Body=b'1'
+    )
+    try:
+        client.put_object(**probe, IfNoneMatch='*')
+    except ClientError as exc:
+        if exc.response['ResponseMetadata']['HTTPStatusCode'] != 412:
+            raise
+
+    for condition in (
+        {'IfNoneMatch': '*'},
+        {'IfMatch': '"00000000000000000000000000000000"'},
+    ):
+        try:
+            client.put_object(**probe, **condition)
+        except ClientError as exc:
+            if exc.response['ResponseMetadata']['HTTPStatusCode'] != 412:
+                raise
+        else:
+            raise OSError('Trajectory storage requires conditional S3 writes')

@@ -10,7 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, AsyncGenerator, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -602,6 +602,7 @@ async def update_app_conversation(
 async def send_message_to_conversation(
     conversation_id: UUID,
     request: AppSendMessageRequest,
+    user_context: UserContext = user_context_dependency,
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
@@ -711,21 +712,44 @@ async def send_message_to_conversation(
 
     agent_server_url = sandbox_url_for_app_server(agent_server_url)
 
+    from openhands.app_server.event_callback.trajectory_router import (
+        enrolled,
+        ingress_channel,
+        input_checksum,
+        record_ingress,
+    )
+
+    message = {
+        'role': request.role,
+        'content': [item.model_dump(mode='json') for item in request.content],
+        'run': request.run,
+    }
+    headers = (
+        {'X-Session-API-Key': sandbox.session_api_key}
+        if sandbox.session_api_key
+        else {}
+    )
+    reference = None
+    if enrolled(conversation_id):
+        reference = uuid4()
+        evidence = {
+            'kind': 'input',
+            'channel': ingress_channel(user_context),
+            'author': 'unknown',
+            'input_sha256': input_checksum(message),
+            'run_requested': request.run,
+        }
+        await record_ingress(
+            conversation_id, conversation.created_by_user_id, reference, evidence
+        )
+        headers['X-OpenHands-Trajectory-Ingress'] = reference.hex
+
     # Send message to agent server
     try:
-        content_json = [item.model_dump() for item in request.content]
         response = await httpx_client.post(
             f'{agent_server_url}/api/conversations/{conversation_id}/events',
-            json={
-                'role': request.role,
-                'content': content_json,
-                'run': request.run,
-            },
-            headers=(
-                {'X-Session-API-Key': sandbox.session_api_key}
-                if sandbox.session_api_key
-                else {}
-            ),
+            json=message,
+            headers=headers,
             timeout=30.0,
         )
         response.raise_for_status()
@@ -745,6 +769,15 @@ async def send_message_to_conversation(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail='Failed to reach agent server.',
         ) from e
+
+    if reference is not None:
+        await record_ingress(
+            conversation_id,
+            conversation.created_by_user_id,
+            reference,
+            evidence,
+            accepted=True,
+        )
 
     return AppSendMessageResponse(
         success=True,

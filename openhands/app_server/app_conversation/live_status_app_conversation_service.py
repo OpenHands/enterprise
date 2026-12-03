@@ -1132,6 +1132,29 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 if sandbox.session_api_key
                 else {}
             )
+            from openhands.app_server.event_callback.trajectory_router import (
+                enrolled,
+                ingress_channel,
+                input_checksum,
+                record_ingress,
+            )
+
+            captured_launch = enrolled(conversation_id)
+            if captured_launch:
+                initial = body_json.get('initial_message')
+                evidence = {
+                    'kind': 'launch',
+                    'launch_ref': task.id.hex,
+                    'channel': ingress_channel(self.user_context),
+                    'author': 'system' if request.suggested_task else 'unknown',
+                    'declared_trigger': request.trigger.value
+                    if request.trigger
+                    else None,
+                    'input_sha256': input_checksum(initial) if initial else None,
+                    'run_requested': initial is not None,
+                }
+                await record_ingress(conversation_id, user.id, task.id, evidence)
+                headers['X-OpenHands-Trajectory-Ingress'] = task.id.hex
             response = await self.httpx_client.post(
                 f'{agent_server_url}/api/conversations',
                 json=body_json,
@@ -1155,6 +1178,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         + '; rebuild/re-pin the image if not.'
                     ) from exc
                 raise
+            if captured_launch:
+                await record_ingress(
+                    conversation_id, user.id, task.id, evidence, accepted=True
+                )
             info = ConversationInfo.model_validate(response.json())
             # Determine kind / llm_model from the request we built (its
             # ``agent`` is the source of truth here): the response echoes

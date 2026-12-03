@@ -7,6 +7,7 @@ This module tests the send-message endpoint, focusing on:
 - Error handling
 """
 
+from json import loads
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -22,12 +23,14 @@ from openhands.app_server.app_conversation.app_conversation_models import (
 from openhands.app_server.app_conversation.app_conversation_router import (
     send_message_to_conversation,
 )
+from openhands.app_server.event_callback import trajectory_router
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     ExposedUrl,
     SandboxInfo,
     SandboxStatus,
 )
+from openhands.app_server.user_auth.user_auth import AuthType
 
 
 def _make_mock_conversation(conversation_id=None, user_id='test-user', sandbox_id=None):
@@ -98,6 +101,49 @@ def _make_mock_httpx_client(status_code=200, raise_error=None):
         client.post = AsyncMock(return_value=response)
 
     return client
+
+
+@pytest.mark.asyncio
+async def test_enrolled_input_receipts_are_written_before_and_after_forwarding(
+    monkeypatch, tmp_path
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    conversation = _make_mock_conversation()
+    request = _make_mock_request(run=False)
+    store = archive.DirectoryStore(tmp_path)
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation.id))
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    user_context = MagicMock()
+    user_context.user_auth.get_auth_type.return_value = AuthType.BEARER
+    client = AsyncMock()
+
+    async def forward(url, *, json, headers, timeout):
+        assert timeout == 30.0
+        ref = headers['X-OpenHands-Trajectory-Ingress']
+        assert store.head(f'{ref}/requested.json') is not None
+        assert store.head(f'{ref}/accepted.json') is None
+        return httpx.Response(200, request=httpx.Request('POST', url))
+
+    client.post.side_effect = forward
+    result = await send_message_to_conversation(
+        conversation_id=conversation.id,
+        request=request,
+        user_context=user_context,
+        app_conversation_service=_make_mock_conversation_service(conversation),
+        sandbox_service=_make_mock_sandbox_service(_make_mock_sandbox()),
+        httpx_client=client,
+    )
+    assert result.success
+    call = client.post.call_args.kwargs
+    ref = call['headers']['X-OpenHands-Trajectory-Ingress']
+    accepted = store.head(f'{ref}/accepted.json')
+    assert accepted is not None
+    receipt = loads(accepted.data)
+    assert receipt['author'] == 'unknown'
+    assert receipt['channel'] == 'api'
+    assert receipt['input_sha256'] == trajectory_router.input_checksum(call['json'])
 
 
 @pytest.mark.asyncio
