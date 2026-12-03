@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -90,13 +91,24 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
         lost = False
         fragment_requests = 0
         interrupt_fragments = False
+        lose_fragment = False
 
         async def handle_async_request(self, request):
             if request.method == 'PUT' and self.interrupt_fragments:
                 self.fragment_requests += 1
                 if self.fragment_requests == 2:
                     raise httpx.ReadError('fragment upload interrupted')
+            lose_fragment = (
+                self.lose_fragment and request.url.params.get('fragmented') == 'true'
+            )
+            if lose_fragment:
+                self.lose_fragment = False
+                first = json.loads(request.content)['fragments'][0]
+                (store.root / first['key']).unlink()
             response = await super().handle_async_request(request)
+            if lose_fragment:
+                assert response.status_code == 503
+                assert response.headers['Retry-After'] == '2'
             if (
                 not self.lost
                 and request.method == 'POST'
@@ -148,9 +160,13 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
                 await publisher._drain(client, f'{root}/journal', journal, after=2)
             assert (await client.get(f'{root}/journal')).json() == {'acked_through': 2}
             transport.interrupt_fragments = False
-            assert await publisher._drain(
-                client, f'{root}/journal', journal, after=2
-            ) == (4, True)
+            stream = publisher._Stream(f'{root}/journal', journal, after=2)
+            transport.lose_fragment = True
+            await stream.flush(client, 0)
+            assert not stream.stopped and not stream.caught_up
+            assert (await client.get(f'{root}/journal')).json() == {'acked_through': 2}
+            await stream.flush(client, stream.retry_at)
+            assert stream.caught_up and stream.after == 4
 
     head = store.head(f'shadow/v1/{conversation}/head.json')
     assert head is not None
@@ -281,16 +297,39 @@ async def test_sdk_upload_and_verified_read_through_minio(
         assert await publisher._drain(client, stream, journal) == (2, True)
         assert await publisher._drain(client, stream, journal) == (2, True)
 
-    store = trajectory_router._store(info, UUID(capture), 'journal')
-    head = store.head(f'shadow/v1/{info.id}/head.json')
-    assert head is not None
-    seal = archive.read_seal(store, archive.ObjectRef.model_validate_json(head.data))
-    assert seal.runs == {run: 'finished'}
-    assert seal.segments[0].object.generation.startswith('version:') == versioned
-    assert [item.record.sequence for item in archive.read_segments(store, seal)] == [
-        1,
-        2,
-    ]
+        store = trajectory_router._store(info, UUID(capture), 'journal')
+        head_key = f'shadow/v1/{info.id}/head.json'
+        head = store.head(head_key)
+        assert head is not None
+        seal = archive.read_seal(
+            store, archive.ObjectRef.model_validate_json(head.data)
+        )
+        assert seal.runs == {run: 'finished'}
+        assert [
+            item.record.sequence for item in archive.read_segments(store, seal)
+        ] == [
+            1,
+            2,
+        ]
+        ref = seal.segments[0].object
+        assert ref.generation.startswith('version:') == versioned
+        key = store._key(ref.key)
+        s3.put_object(
+            Bucket=bucket, Key=key, Body=store.get(ref) if versioned else b'replacement'
+        )
+        if versioned:
+            assert (await client.get(stream)).json() == {'acked_through': 2}
+            s3.delete_object(
+                Bucket=bucket,
+                Key=key,
+                VersionId=ref.generation.removeprefix('version:'),
+            )
+        assert (await client.get(stream)).status_code == 503
+        journal.append('test_record', {}, payloads=('tail',))
+        tail, _ = publisher.batch_after(journal, 2)
+        response = await client.post(stream, params={'first': 3}, content=tail)
+        assert response.status_code == 409
+        assert store.head(head_key) == head
 
     store.advance('cas-test.json', None, b'first')
     previous = store.head('cas-test.json')
