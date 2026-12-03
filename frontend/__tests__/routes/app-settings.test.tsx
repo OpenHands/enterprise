@@ -9,6 +9,7 @@ import OptionService from "#/api/option-service/option-service.api";
 import { MOCK_DEFAULT_USER_SETTINGS } from "#/mocks/handlers";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { AvailableLanguages } from "#/i18n";
+import { SandboxGroupingStrategyOptions } from "#/types/settings";
 import * as CaptureConsent from "#/utils/handle-capture-consent";
 import * as ToastHandlers from "#/utils/custom-toast-handlers";
 import { useSelectedOrganizationStore } from "#/stores/selected-organization-store";
@@ -37,7 +38,6 @@ const renderAppSettingsScreen = () =>
 
 describe("clientLoader permission checks", () => {
   it("should export a clientLoader for route protection", () => {
-    // This test verifies the clientLoader is exported (for consistency with other routes)
     expect(clientLoader).toBeDefined();
     expect(typeof clientLoader).toBe("function");
   });
@@ -144,6 +144,38 @@ describe("Content", () => {
       expect(option).toBeInTheDocument();
     });
   });
+
+  it("should describe each sandbox grouping strategy option", async () => {
+    renderAppSettingsScreen();
+
+    const strategy = await screen.findByTestId(
+      "sandbox-grouping-strategy-input",
+    );
+    await userEvent.click(strategy);
+
+    Object.keys(SandboxGroupingStrategyOptions).forEach((key) => {
+      const option = screen.getByRole("option", {
+        name: `SETTINGS$SANDBOX_GROUPING_${key}`,
+      });
+      expect(option).toHaveAccessibleDescription(
+        `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION`,
+      );
+    });
+  });
+
+  it("should not offer a default sandbox", async () => {
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      default_sandbox_spec_id: "registry.example/agent-server:custom",
+    });
+
+    renderAppSettingsScreen();
+    await screen.findByTestId("enable-sound-notifications-switch");
+
+    expect(
+      screen.queryByTestId("default-sandbox-spec-input"),
+    ).not.toBeInTheDocument();
+  });
 });
 
 describe("Form submission", () => {
@@ -164,19 +196,16 @@ describe("Form submission", () => {
     expect(analytics).not.toBeChecked();
     expect(sound).not.toBeChecked();
 
-    // change language
     await userEvent.click(language);
     const norsk = screen.getByText("Norsk");
     await userEvent.click(norsk);
     expect(language).toHaveValue("Norsk");
 
-    // toggle options
     await userEvent.click(analytics);
     expect(analytics).toBeChecked();
     await userEvent.click(sound);
     expect(sound).toBeChecked();
 
-    // submit the form
     const submit = await screen.findByTestId("submit-button");
     await userEvent.click(submit);
     expect(saveSettingsSpy).toHaveBeenCalledWith(
@@ -235,7 +264,6 @@ describe("Form submission", () => {
     const submit = await screen.findByTestId("submit-button");
     expect(submit).toBeDisabled();
 
-    // Language check
     const language = await screen.findByTestId("language-input");
     await userEvent.click(language);
     const norsk = screen.getByText("Norsk");
@@ -247,7 +275,6 @@ describe("Form submission", () => {
     await userEvent.click(english);
     expect(submit).toBeDisabled();
 
-    // Analytics check
     const analytics = await screen.findByTestId("enable-analytics-switch");
     await userEvent.click(analytics);
     expect(submit).not.toBeDisabled();
@@ -255,7 +282,6 @@ describe("Form submission", () => {
     await userEvent.click(analytics);
     expect(submit).toBeDisabled();
 
-    // Sound check
     const sound = await screen.findByTestId(
       "enable-sound-notifications-switch",
     );
@@ -351,7 +377,6 @@ describe("Form submission", () => {
     await userEvent.click(sound);
     expect(submit).not.toBeDisabled();
 
-    // submit the form
     await userEvent.click(submit);
 
     expect(submit).toHaveTextContent("Saving...");
@@ -376,11 +401,29 @@ describe("Form submission", () => {
     await userEvent.click(sound);
     expect(submit).not.toBeDisabled();
 
-    // submit the form
     await userEvent.click(submit);
     expect(saveSettingsSpy).toHaveBeenCalled();
 
     await waitFor(() => expect(submit).toBeDisabled());
+  });
+
+  it("should not send a default sandbox", async () => {
+    const saveSettingsSpy = vi.spyOn(SettingsService, "saveSettings");
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      default_sandbox_spec_id: "registry.example/agent-server:custom",
+    });
+    renderAppSettingsScreen();
+
+    await userEvent.click(
+      await screen.findByTestId("enable-sound-notifications-switch"),
+    );
+    await userEvent.click(await screen.findByTestId("submit-button"));
+
+    await waitFor(() => expect(saveSettingsSpy).toHaveBeenCalled());
+    expect(saveSettingsSpy.mock.calls[0][0]).not.toHaveProperty(
+      "default_sandbox_spec_id",
+    );
   });
 });
 
@@ -397,7 +440,6 @@ describe("Status toasts", () => {
 
     renderAppSettingsScreen();
 
-    // Toggle setting to change
     const sound = await screen.findByTestId(
       "enable-sound-notifications-switch",
     );
@@ -421,7 +463,6 @@ describe("Status toasts", () => {
 
     renderAppSettingsScreen();
 
-    // Toggle setting to change
     const sound = await screen.findByTestId(
       "enable-sound-notifications-switch",
     );

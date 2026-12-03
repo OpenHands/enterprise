@@ -30,6 +30,10 @@ from storage.proactive_convos import ProactiveConversation
 from storage.quota_increase_request import QuotaIncreaseRequest
 from storage.resend_synced_user import ResendSyncedUser
 from storage.role import Role
+from storage.sandbox_spec_access import (
+    StoredSandboxSpecAccess,
+    StoredSandboxSpecOrgGrant,
+)
 from storage.slack_conversation import SlackConversation
 from storage.slack_team import SlackTeam
 from storage.slack_user import SlackUser
@@ -45,6 +49,7 @@ from storage.subscription_access_status import SubscriptionAccessStatus
 from storage.user import User
 from storage.user_repo_map import UserRepositoryMap
 from storage.user_settings import UserSettings
+from storage.worklog import Worklog, WorklogEntry
 
 __all__ = [
     'ApiKey',
@@ -82,6 +87,8 @@ __all__ = [
     'ProactiveConversation',
     'ResendSyncedUser',
     'Role',
+    'StoredSandboxSpecAccess',
+    'StoredSandboxSpecOrgGrant',
     'SlackConversation',
     'SlackTeam',
     'SlackUser',
@@ -97,4 +104,6 @@ __all__ = [
     'UserRepositoryMap',
     'UserSettings',
     'WebhookStatus',
+    'Worklog',
+    'WorklogEntry',
 ]

@@ -7,6 +7,7 @@ Preview→Build plan contract — never reconstructed from the sandbox-spec base
 plus a repo name.
 """
 
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -85,6 +86,16 @@ def _httpx_client(response=None):
     return client
 
 
+@contextmanager
+def _listing_client(client):
+    with patch(
+        'openhands.app_server.app_conversation.app_conversation_router.'
+        'get_httpx_client',
+    ) as get_client:
+        get_client.return_value.__aenter__.return_value = client
+        yield
+
+
 class TestGroupedWorkspaceRootResolution:
     """Resolve cwd from the launch-pinned working dir, not the sandbox-spec base."""
 
@@ -98,10 +109,13 @@ class TestGroupedWorkspaceRootResolution:
             archive_workspace_path=f'/workspace/project/{conv_id.hex}',
         )
         client = _httpx_client()
-        with patch(
-            'openhands.app_server.app_conversation.app_conversation_router.'
-            '_get_agent_server_context',
-            new=AsyncMock(return_value=ctx),
+        with (
+            patch(
+                'openhands.app_server.app_conversation.app_conversation_router.'
+                '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            _listing_client(client),
         ):
             await list_conversation_files(
                 conversation_id=conv_id,
@@ -109,7 +123,6 @@ class TestGroupedWorkspaceRootResolution:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
         assert client.post.await_args.kwargs['json']['cwd'] == (
             f'/workspace/project/{conv_id.hex}/enterprise'
@@ -125,10 +138,13 @@ class TestGroupedWorkspaceRootResolution:
             archive_workspace_path=f'/workspace/project/{conv_id.hex}',
         )
         client = _httpx_client()
-        with patch(
-            'openhands.app_server.app_conversation.app_conversation_router.'
-            '_get_agent_server_context',
-            new=AsyncMock(return_value=ctx),
+        with (
+            patch(
+                'openhands.app_server.app_conversation.app_conversation_router.'
+                '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            _listing_client(client),
         ):
             await list_conversation_files(
                 conversation_id=conv_id,
@@ -136,7 +152,6 @@ class TestGroupedWorkspaceRootResolution:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
         assert client.post.await_args.kwargs['json']['cwd'] == (
             f'/workspace/project/{conv_id.hex}'
@@ -243,10 +258,13 @@ class TestWorkspaceContainment:
             archive_workspace_path=f'/workspace/project/{conv_id.hex}',
         )
         client = _httpx_client()
-        with patch(
-            'openhands.app_server.app_conversation.app_conversation_router.'
-            '_get_agent_server_context',
-            new=AsyncMock(return_value=ctx),
+        with (
+            patch(
+                'openhands.app_server.app_conversation.app_conversation_router.'
+                '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            _listing_client(client),
         ):
             await list_conversation_files(
                 conversation_id=conv_id,
@@ -254,7 +272,6 @@ class TestWorkspaceContainment:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
         assert client.post.await_args.kwargs['json']['cwd'] == (
             f'/workspace/project/{conv_id.hex}/enterprise'
@@ -270,10 +287,13 @@ class TestWorkspaceContainment:
             archive_workspace_path=f'/workspace/project/{conv_id.hex}',
         )
         client = _httpx_client()
-        with patch(
-            'openhands.app_server.app_conversation.app_conversation_router.'
-            '_get_agent_server_context',
-            new=AsyncMock(return_value=ctx),
+        with (
+            patch(
+                'openhands.app_server.app_conversation.app_conversation_router.'
+                '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            _listing_client(client),
         ):
             await list_conversation_files(
                 conversation_id=conv_id,
@@ -281,7 +301,6 @@ class TestWorkspaceContainment:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
-                httpx_client=client,
             )
         assert client.post.await_args.kwargs['json']['cwd'] == (
             f'/workspace/project/{conv_id.hex}/enterprise'

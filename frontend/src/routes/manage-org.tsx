@@ -11,7 +11,14 @@ import { DeleteOrgConfirmationModal } from "#/components/features/org/delete-org
 import { GitConversationRouting } from "#/components/features/org/git-conversation-routing";
 import { ChangeOrgNameModal } from "#/components/features/org/change-org-name-modal";
 import { BrandButton } from "#/components/features/settings/brand-button";
+import { SettingsSwitch } from "#/components/features/settings/settings-switch";
+import { SettingsDropdownInput } from "#/components/features/settings/settings-dropdown-input";
+import { useSandboxSpecs } from "#/hooks/query/use-sandbox-specs";
+import { useUpdateOrgDefaultSandboxSpec } from "#/hooks/mutation/use-update-org-default-sandbox-spec";
 import { useOrganizations } from "#/hooks/query/use-organizations";
+import { useUpdateSharedConversationDiscovery } from "#/hooks/mutation/use-update-shared-conversation-discovery";
+import { mutateWithToast } from "#/utils/mutate-with-toast";
+import { extractErrorMessage } from "#/utils/extract-error-message";
 import { Text } from "#/ui/typography";
 import { cn } from "#/utils/utils";
 import {
@@ -31,6 +38,11 @@ function ManageOrg() {
   const { data: orgsData } = useOrganizations();
 
   const { hasPermission } = usePermission();
+  const updateSharedConversationDiscovery =
+    useUpdateSharedConversationDiscovery();
+  const updateDefaultSandboxSpec = useUpdateOrgDefaultSandboxSpec();
+  const { data: sandboxSpecsPage, isLoading: sandboxSpecsLoading } =
+    useSandboxSpecs();
 
   const [changeOrgNameFormVisible, setChangeOrgNameFormVisible] =
     React.useState(false);
@@ -40,15 +52,46 @@ function ManageOrg() {
   const canChangeOrgName = !!me && hasPermission("change_organization_name");
   const canDeleteOrg = !!me && hasPermission("delete_organization");
   const canManageOrgClaims = !!me && hasPermission("manage_org_claims");
+  const canEditDefaultSandboxSpec =
+    !!me &&
+    hasPermission("edit_org_settings") &&
+    config?.feature_flags?.enable_sandbox_selector === true;
+  // The Shared Conversations list only exists in team orgs.
+  const canEditSharedConversationDiscovery =
+    !!me &&
+    hasPermission("edit_org_settings") &&
+    !!organization &&
+    organization.is_personal !== true;
   // In org-only installs with a single visible org, git claims are not
-  // needed: resolver conversations follow the user's current org and
-  // unclaimed automation events fall back to the default org. The section
-  // reappears as soon as a second org exists, when claims become the
-  // routing mechanism again.
+  // needed while the server routes unclaimed automation events to the
+  // default org: resolver conversations follow the user's current org.
+  // That fallback depends on the team orgs in the install, not on the orgs
+  // this user sees, so the server reports it. The section reappears as
+  // soon as a second team org exists, when claims become the routing
+  // mechanism again.
   const hideGitConversationRouting =
     config?.feature_flags?.hide_personal_workspaces === true &&
+    orgsData?.defaultOrgFallbackActive === true &&
     orgsData?.organizations?.length === 1 &&
     orgsData.organizations[0]?.is_personal !== true;
+
+  const handleToggleSharedConversationDiscovery = async (value: boolean) => {
+    await mutateWithToast(updateSharedConversationDiscovery, value, {
+      success: false,
+      error: (err) => extractErrorMessage(err, t(I18nKey.ERROR$GENERIC)),
+    }).catch(() => null);
+  };
+
+  const handleDefaultSandboxSpecChange = async (key: React.Key | null) => {
+    await mutateWithToast(
+      updateDefaultSandboxSpec,
+      key === null ? null : String(key),
+      {
+        success: false,
+        error: (err) => extractErrorMessage(err, t(I18nKey.ERROR$GENERIC)),
+      },
+    ).catch(() => null);
+  };
 
   return (
     <div
@@ -92,6 +135,46 @@ function ManageOrg() {
           )}
         </div>
       </div>
+
+      {canEditDefaultSandboxSpec && (
+        <div className="mt-2 flex w-full flex-col gap-2 border-t border-[var(--oh-border)] pt-6">
+          <SettingsDropdownInput
+            testId="org-default-sandbox-spec-input"
+            name="org-default-sandbox-spec-input"
+            label={t(I18nKey.ORG$DEFAULT_SANDBOX_SPEC)}
+            placeholder={t(I18nKey.ORG$DEFAULT_SANDBOX_SPEC_PLACEHOLDER)}
+            items={(sandboxSpecsPage?.items ?? []).map((spec) => ({
+              key: spec.id,
+              label: spec.name ?? spec.id,
+            }))}
+            selectedKey={organization?.default_sandbox_spec_name ?? null}
+            isClearable
+            isLoading={sandboxSpecsLoading}
+            isDisabled={updateDefaultSandboxSpec.isPending}
+            onSelectionChange={handleDefaultSandboxSpecChange}
+            wrapperClassName="w-full min-w-0"
+          />
+          <p className="text-xs text-tertiary-alt">
+            {t(I18nKey.ORG$DEFAULT_SANDBOX_SPEC_HINT)}
+          </p>
+        </div>
+      )}
+
+      {canEditSharedConversationDiscovery && (
+        <div className="mt-2 w-full border-t border-[var(--oh-border)] pt-6">
+          <SettingsSwitch
+            testId="discover-shared-conversations-switch"
+            isToggled={
+              organization?.enable_shared_conversation_discovery !== false
+            }
+            onToggle={handleToggleSharedConversationDiscovery}
+            isDisabled={updateSharedConversationDiscovery.isPending}
+            hint={t(I18nKey.ORG$DISCOVER_SHARED_CONVERSATIONS_HINT)}
+          >
+            {t(I18nKey.ORG$DISCOVER_SHARED_CONVERSATIONS)}
+          </SettingsSwitch>
+        </div>
+      )}
 
       {canManageOrgClaims && !hideGitConversationRouting && (
         <div className="mt-2 w-full border-t border-[var(--oh-border)] pt-6">
