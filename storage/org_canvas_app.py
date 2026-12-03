@@ -4,7 +4,8 @@ An approved app is stored as the manifest and entrypoint of the exact commit
 that was fetched, so members only ever load that code. Each entrypoint is
 stored once, keyed by its SHA-256, and shared by every organization that
 approved the same code. A member row means that member has the app enabled;
-removing the app removes those rows with it.
+removing the app removes those rows with it. What an app stores for a member
+or for the organization stays when the app is removed.
 """
 
 from datetime import datetime
@@ -13,11 +14,15 @@ from uuid import UUID
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Identity,
+    Index,
     LargeBinary,
     String,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -77,3 +82,49 @@ class StoredOrgMemberCanvasApp(Base):
     org_id: Mapped[UUID] = mapped_column(primary_key=True)
     user_id: Mapped[UUID] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String, primary_key=True)
+
+
+class StoredOrgCanvasAppStorage(Base):
+    """One key an app stored, for a member or for the whole organization.
+
+    ``user_id`` is the member the key belongs to, or ``NULL`` for a key shared
+    with the organization. There is no foreign key to the app: removing and
+    approving an app again (how an app is updated) keeps its keys. Deleting
+    the organization removes them, and removing a member removes theirs.
+    """
+
+    __tablename__ = 'org_canvas_app_storage'
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ['org_id', 'user_id'],
+            ['org_member.org_id', 'org_member.user_id'],
+            ondelete='CASCADE',
+        ),
+        Index(
+            'uq_org_canvas_app_storage_user_key',
+            'org_id',
+            'name',
+            'user_id',
+            'key',
+            unique=True,
+            postgresql_where=text('user_id IS NOT NULL'),
+        ),
+        Index(
+            'uq_org_canvas_app_storage_org_key',
+            'org_id',
+            'name',
+            'key',
+            unique=True,
+            postgresql_where=text('user_id IS NULL'),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    org_id: Mapped[UUID] = mapped_column(
+        ForeignKey('org.id', ondelete='CASCADE'), nullable=False
+    )
+    # The app's name.
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    user_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    key: Mapped[str] = mapped_column(String, nullable=False)
+    value: Mapped[Any] = mapped_column(JSON, nullable=False)
