@@ -15,6 +15,7 @@ from openhands.app_server.utils.http_session import httpx_verify_option
 from server.auth.token_manager import TokenManager
 from server.constants import (
     ENABLE_LEGACY_LITELLM,
+    LITE_LLM_ADMIN_URL,
     LITE_LLM_API_KEY,
     LITE_LLM_API_URL,
     LITE_LLM_TEAM_ID,
@@ -28,6 +29,11 @@ from server.constants import (
 )
 from server.logger import logger
 from storage.user_settings import UserSettings
+
+
+def _admin_url() -> str | None:
+    return LITE_LLM_ADMIN_URL or LITE_LLM_API_URL
+
 
 # Timeout in seconds for LiteLLM management API requests.
 LITELLM_MANAGEMENT_TIMEOUT = float(os.getenv('LITELLM_MANAGEMENT_TIMEOUT', '5'))
@@ -1034,7 +1040,7 @@ class LiteLlmManager:
             json_data['max_budget'] = max_budget
 
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/new',
+            f'{_admin_url()}/team/new',
             json=json_data,
         )
 
@@ -1074,7 +1080,7 @@ class LiteLlmManager:
             return None
         """Get a team from litellm with the id matching that given."""
         response = await client.get(
-            f'{LITE_LLM_API_URL}/team/info?team_id={team_id}',
+            f'{_admin_url()}/team/info?team_id={team_id}',
         )
         response.raise_for_status()
         return response.json()
@@ -1118,7 +1124,7 @@ class LiteLlmManager:
             json_data['team_alias'] = team_alias
 
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/update',
+            f'{_admin_url()}/team/update',
             json=json_data,
         )
 
@@ -1148,7 +1154,7 @@ class LiteLlmManager:
 
         # LiteLLM 1.94 refreshes team auth caches here; /team/block does not.
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/update',
+            f'{_admin_url()}/team/update',
             json={'team_id': team_id, 'blocked': blocked},
         )
         response.raise_for_status()
@@ -1165,7 +1171,7 @@ class LiteLlmManager:
 
         # This endpoint needs user_api_key_cache_ttl=0 to block warm keys immediately.
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/block', json={'team_id': team_id}
+            f'{_admin_url()}/team/block', json={'team_id': team_id}
         )
         response.raise_for_status()
         result = response.json()
@@ -1189,7 +1195,7 @@ class LiteLlmManager:
             return False
         try:
             response = await client.get(
-                f'{LITE_LLM_API_URL}/user/info?user_id={user_id}',
+                f'{_admin_url()}/user/info?user_id={user_id}',
             )
             if response.is_success:
                 user_data = response.json()
@@ -1222,7 +1228,7 @@ class LiteLlmManager:
             logger.warning('LiteLLM API configuration not found')
             return False
         response = await client.post(
-            f'{LITE_LLM_API_URL}/user/new',
+            f'{_admin_url()}/user/new',
             json={
                 'user_email': email,
                 'models': [],
@@ -1246,7 +1252,7 @@ class LiteLlmManager:
             )
             # Litellm insists on unique email addresses - it is possible the email address was registered with a different user.
             response = await client.post(
-                f'{LITE_LLM_API_URL}/user/new',
+                f'{_admin_url()}/user/new',
                 json={
                     'user_email': None,
                     'models': [],
@@ -1312,7 +1318,7 @@ class LiteLlmManager:
             return None
         """Get a user from litellm with the id matching that given."""
         response = await client.get(
-            f'{LITE_LLM_API_URL}/user/info?user_id={user_id}',
+            f'{_admin_url()}/user/info?user_id={user_id}',
         )
         response.raise_for_status()
         return response.json()
@@ -1337,7 +1343,7 @@ class LiteLlmManager:
         payload.update(kwargs)
 
         response = await client.post(
-            f'{LITE_LLM_API_URL}/user/update',
+            f'{_admin_url()}/user/update',
             json=payload,
         )
 
@@ -1373,7 +1379,7 @@ class LiteLlmManager:
         payload.update(kwargs)
 
         response = await client.post(
-            f'{LITE_LLM_API_URL}/key/update',
+            f'{_admin_url()}/key/update',
             json=payload,
         )
 
@@ -1420,7 +1426,7 @@ class LiteLlmManager:
             return []
 
         response = await client.get(
-            f'{LITE_LLM_API_URL}/key/list',
+            f'{_admin_url()}/key/list',
             params={'user_id': keycloak_user_id},
         )
 
@@ -1485,7 +1491,7 @@ class LiteLlmManager:
             logger.warning('LiteLLM API configuration not found')
             return
         response = await client.post(
-            f'{LITE_LLM_API_URL}/user/delete', json={'user_ids': [keycloak_user_id]}
+            f'{_admin_url()}/user/delete', json={'user_ids': [keycloak_user_id]}
         )
 
         if not response.is_success:
@@ -1519,7 +1525,7 @@ class LiteLlmManager:
             logger.warning('LiteLLM API configuration not found')
             return
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/delete',
+            f'{_admin_url()}/team/delete',
             json={'team_ids': [team_id]},
         )
 
@@ -1583,7 +1589,7 @@ class LiteLlmManager:
             json_data['max_budget_in_team'] = max_budget
 
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/member_add',
+            f'{_admin_url()}/team/member_add',
             json=json_data,
         )
 
@@ -1741,7 +1747,7 @@ class LiteLlmManager:
             json_data['max_budget_in_team'] = max_budget
 
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/member_update',
+            f'{_admin_url()}/team/member_update',
             json=json_data,
         )
 
@@ -1773,7 +1779,7 @@ class LiteLlmManager:
             logger.warning('LiteLLM API configuration not found')
             return
         response = await client.post(
-            f'{LITE_LLM_API_URL}/team/member_delete',
+            f'{_admin_url()}/team/member_delete',
             json={
                 'team_id': team_id,
                 'user_id': keycloak_user_id,
@@ -1831,7 +1837,7 @@ class LiteLlmManager:
             json_data['metadata'] = metadata
 
         response = await client.post(
-            f'{LITE_LLM_API_URL}/key/generate',
+            f'{_admin_url()}/key/generate',
             json=json_data,
         )
         # Failed to generate user key for team - this is an unforeseen error state...
@@ -1911,7 +1917,7 @@ class LiteLlmManager:
             ) as client:
                 # Using /v1/models endpoint as it's lightweight and requires authentication
                 response = await client.get(
-                    f'{LITE_LLM_API_URL}/v1/models',
+                    f'{_admin_url()}/v1/models',
                     headers={
                         'Authorization': f'Bearer {key}',
                     },
@@ -2010,9 +2016,7 @@ class LiteLlmManager:
                     verify=httpx_verify_option(),
                     timeout=KEY_VERIFICATION_TIMEOUT,
                 ) as client:
-                    r = await client.get(
-                        f'{LITE_LLM_API_URL}{path}', headers=headers or {}
-                    )
+                    r = await client.get(f'{_admin_url()}{path}', headers=headers or {})
                     out[f'{prefix}_status'] = r.status_code
             except Exception as e:
                 out[f'{prefix}_error'] = f'{type(e).__name__}: {str(e)[:160]}'
@@ -2058,7 +2062,7 @@ class LiteLlmManager:
         if not org_member or not org_member.llm_api_key:
             return {}
         response = await client.get(
-            f'{LITE_LLM_API_URL}/key/info?key={org_member.llm_api_key}'
+            f'{_admin_url()}/key/info?key={org_member.llm_api_key}'
         )
         response.raise_for_status()
         response_json = response.json()
@@ -2099,7 +2103,7 @@ class LiteLlmManager:
 
         try:
             response = await client.get(
-                f'{LITE_LLM_API_URL}/user/info?user_id={keycloak_user_id}',
+                f'{_admin_url()}/user/info?user_id={keycloak_user_id}',
                 headers={'x-goog-api-key': LITE_LLM_API_KEY},
             )
         except Exception as e:
@@ -2262,7 +2266,7 @@ class LiteLlmManager:
             logger.warning('LiteLLM API configuration not found')
             return
         response = await client.post(
-            f'{LITE_LLM_API_URL}/key/delete',
+            f'{_admin_url()}/key/delete',
             json={
                 'key_aliases': [key_alias],
             },
@@ -2296,7 +2300,7 @@ class LiteLlmManager:
         ):
             raise ValueError('LiteLLM API configuration not found')
         response = await client.post(
-            f'{LITE_LLM_API_URL}/key/delete',
+            f'{_admin_url()}/key/delete',
             json={'key_aliases': [key_alias]},
         )
         if response.status_code == 404:
@@ -2317,7 +2321,7 @@ class LiteLlmManager:
             logger.warning('LiteLLM API configuration not found')
             return
         response = await client.post(
-            f'{LITE_LLM_API_URL}/key/delete',
+            f'{_admin_url()}/key/delete',
             json={
                 'keys': [key_id],
             },
