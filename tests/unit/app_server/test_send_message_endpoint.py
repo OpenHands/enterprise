@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import HTTPException, status
+from fastapi import FastAPI, HTTPException, status
 
 from openhands.agent_server.models import TextContent
 from openhands.app_server.app_conversation.app_conversation_models import (
@@ -21,7 +21,12 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppSendMessageRequest,
 )
 from openhands.app_server.app_conversation.app_conversation_router import (
+    app_conversation_service_dependency,
+    httpx_client_dependency,
+    router,
+    sandbox_service_dependency,
     send_message_to_conversation,
+    user_context_dependency,
 )
 from openhands.app_server.event_callback import trajectory_router
 from openhands.app_server.sandbox.sandbox_models import (
@@ -118,13 +123,22 @@ async def test_enrolled_input_receipts_are_written_before_and_after_forwarding(
     user_context = MagicMock()
     user_context.user_auth.get_auth_type.return_value = AuthType.BEARER
     client = AsyncMock()
+    client.get.return_value = httpx.Response(
+        200,
+        json={'capabilities': ['trajectory_ingress_idempotency_v1']},
+        request=httpx.Request('GET', 'http://localhost/server_info'),
+    )
 
     async def forward(url, *, json, headers, timeout):
         assert timeout == 30.0
         ref = headers['X-OpenHands-Trajectory-Ingress']
         assert store.head(f'{ref}/requested.json') is not None
         assert store.head(f'{ref}/accepted.json') is None
-        return httpx.Response(200, request=httpx.Request('POST', url))
+        return httpx.Response(
+            200,
+            request=httpx.Request('POST', url),
+            headers={trajectory_router.EVENT_ID_HEADER: ref},
+        )
 
     client.post.side_effect = forward
     result = await send_message_to_conversation(
@@ -144,6 +158,100 @@ async def test_enrolled_input_receipts_are_written_before_and_after_forwarding(
     assert receipt['author'] == 'unknown'
     assert receipt['channel'] == 'api'
     assert receipt['input_sha256'] == trajectory_router.input_checksum(call['json'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'first_response', ['pre_append_503', 'lost_reply', 'legacy', 'capture_disabled']
+)
+async def test_proxy_retry_requires_idempotent_sdk(
+    monkeypatch, tmp_path, first_response
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    conversation = _make_mock_conversation()
+    reference = uuid4()
+    store = archive.DirectoryStore(tmp_path)
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation.id))
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    messages = {}
+    forwarded = []
+
+    async def agent(request):
+        if request.method == 'GET':
+            assert request.url.path == '/server_info'
+            capabilities = (
+                ['trajectory_ingress_idempotency_v1']
+                if first_response != 'legacy'
+                else []
+            )
+            return httpx.Response(200, json={'capabilities': capabilities})
+        payload = loads(request.content)
+        forwarded.append(payload)
+        assert request.headers[trajectory_router.INGRESS_HEADER] == reference.hex
+        if first_response == 'capture_disabled':
+            return httpx.Response(412)
+        if len(forwarded) == 1 and first_response == 'pre_append_503':
+            return httpx.Response(503)
+        messages.setdefault(reference, payload)
+        if len(forwarded) == 1 and first_response != 'pre_append_503':
+            raise httpx.ReadError('reply lost', request=request)
+        return httpx.Response(
+            200, headers={trajectory_router.EVENT_ID_HEADER: reference.hex}
+        )
+
+    app = FastAPI()
+    app.include_router(router)
+    context = MagicMock()
+    context.user_auth.get_auth_type.return_value = AuthType.COOKIE
+    app.dependency_overrides[user_context_dependency.dependency] = lambda: context
+    app.dependency_overrides[app_conversation_service_dependency.dependency] = lambda: (
+        _make_mock_conversation_service(conversation)
+    )
+    app.dependency_overrides[sandbox_service_dependency.dependency] = lambda: (
+        _make_mock_sandbox_service(_make_mock_sandbox())
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(agent)) as upstream:
+        app.dependency_overrides[httpx_client_dependency.dependency] = lambda: upstream
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url='http://test'
+        ) as client:
+            path = f'/app-conversations/{conversation.id}/send-message'
+            body = _make_mock_request().model_dump(mode='json')
+            headers = {'Idempotency-Key': str(reference)}
+            first = await client.post(path, headers=headers, json=body)
+            if first_response == 'legacy':
+                assert first.status_code == 412
+                assert forwarded == []
+                assert store.head(f'{reference.hex}/dispatched.json') is None
+                return
+            if first_response == 'capture_disabled':
+                assert first.status_code == 412
+                assert messages == {}
+                assert store.head(f'{reference.hex}/cancelled.json') is not None
+                assert store.head(f'{reference.hex}/accepted.json') is None
+                return
+            assert first.status_code == 502
+            assert store.head(f'{reference.hex}/ambiguous.json') is not None
+            assert store.head(f'{reference.hex}/accepted.json') is None
+            retry = await client.post(path, headers=headers, json=body)
+            assert retry.status_code == 200
+            assert retry.json()['success']
+            assert forwarded == [body, body]
+            assert len(messages) == 1
+            assert store.head(f'{reference.hex}/completed.json') is not None
+            assert (
+                await client.post(path, headers=headers, json=body)
+            ).status_code == 200
+            assert len(forwarded) == 2
+            conflict = await client.post(
+                path,
+                headers=headers,
+                json=_make_mock_request('changed').model_dump(mode='json'),
+            )
+            assert conflict.status_code == 409
+            assert len(forwarded) == 2
 
 
 @pytest.mark.asyncio

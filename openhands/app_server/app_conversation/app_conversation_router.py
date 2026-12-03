@@ -13,7 +13,7 @@ from typing import Annotated, Any, AsyncGenerator, Literal
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -608,6 +608,7 @@ async def send_message_to_conversation(
     ),
     sandbox_service: SandboxService = sandbox_service_dependency,
     httpx_client: httpx.AsyncClient = httpx_client_dependency,
+    idempotency_key: Annotated[UUID | None, Header(alias='Idempotency-Key')] = None,
 ) -> AppSendMessageResponse:
     """Send a follow-up message to an existing conversation.
 
@@ -713,10 +714,10 @@ async def send_message_to_conversation(
     agent_server_url = sandbox_url_for_app_server(agent_server_url)
 
     from openhands.app_server.event_callback.trajectory_router import (
+        TrajectoryIngress,
         enrolled,
+        forward_ingress_message,
         ingress_channel,
-        input_checksum,
-        record_ingress,
     )
 
     message = {
@@ -729,35 +730,30 @@ async def send_message_to_conversation(
         if sandbox.session_api_key
         else {}
     )
-    reference = None
-    if enrolled(conversation_id):
-        reference = uuid4()
-        evidence = {
-            'kind': 'input',
-            'channel': ingress_channel(user_context),
-            'author': 'unknown',
-            'input_sha256': input_checksum(message),
-            'run_requested': request.run,
-        }
-        await record_ingress(
-            conversation_id, conversation.created_by_user_id, reference, evidence
-        )
-        headers['X-OpenHands-Trajectory-Ingress'] = reference.hex
-
-    # Send message to agent server
+    url = f'{agent_server_url}/api/conversations/{conversation_id}/events'
     try:
-        response = await httpx_client.post(
-            f'{agent_server_url}/api/conversations/{conversation_id}/events',
-            json=message,
-            headers=headers,
-            timeout=30.0,
-        )
-        response.raise_for_status()
+        if enrolled(conversation_id):
+            ingress = TrajectoryIngress(
+                conversation_id,
+                conversation.created_by_user_id,
+                idempotency_key or uuid4(),
+            )
+            await forward_ingress_message(
+                httpx_client,
+                url,
+                message,
+                headers,
+                ingress,
+                ingress_channel(user_context),
+            )
+        else:
+            response = await httpx_client.post(
+                url, json=message, headers=headers, timeout=30.0
+            )
+            response.raise_for_status()
     except httpx.HTTPStatusError as e:
         logger.exception(
-            f'Agent server returned error when sending message: '
-            f'{e.response.status_code} - {e.response.text}',
-            stack_info=True,
+            'Agent server rejected message with HTTP %s', e.response.status_code
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -769,15 +765,6 @@ async def send_message_to_conversation(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail='Failed to reach agent server.',
         ) from e
-
-    if reference is not None:
-        await record_ingress(
-            conversation_id,
-            conversation.created_by_user_id,
-            reference,
-            evidence,
-            accepted=True,
-        )
 
     return AppSendMessageResponse(
         success=True,

@@ -5,13 +5,28 @@ covering message queuing, retrieval, counting, deletion, and
 conversation_id updates against the test database.
 """
 
+from types import SimpleNamespace
 from typing import AsyncGenerator
 from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.agent_server.models import TextContent
+from openhands.app_server.app_conversation.app_conversation_models import (
+    AppConversationStartRequest,
+    AppConversationStartTask,
+)
+from openhands.app_server.app_conversation.live_status_app_conversation_service import (
+    LiveStatusAppConversationService,
+)
+from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+    SQLAppConversationStartTaskService,
+)
+from openhands.app_server.event_callback import trajectory_router
+from openhands.app_server.pending_messages import pending_message_router
 from openhands.app_server.pending_messages.pending_message_models import (
     PendingMessageResponse,
 )
@@ -287,3 +302,119 @@ class TestSQLPendingMessageService:
         assert len(messages2) == 1
         assert messages1[0].content[0].text == 'Conv1 msg'
         assert messages2[0].content[0].text == 'Conv2 msg'
+
+
+@pytest.mark.asyncio
+async def test_queue_recovers_with_original_reference_and_keeps_later_rows(
+    service, sample_content, monkeypatch, tmp_path
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    conversation_id = uuid4()
+    task_id = uuid4()
+    queue_id = f'task-{task_id.hex}'
+    first = await service.add_message(queue_id, sample_content)
+    second = await service.add_message(queue_id, [TextContent(text='later')])
+    store = archive.DirectoryStore(tmp_path)
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation_id))
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    posts = []
+    available = False
+
+    async def agent(request):
+        if request.method == 'GET':
+            return httpx.Response(
+                200, json={'capabilities': ['trajectory_ingress_idempotency_v1']}
+            )
+        reference = request.headers[trajectory_router.INGRESS_HEADER]
+        posts.append(reference)
+        if not available:
+            return httpx.Response(503)
+        return httpx.Response(
+            200, headers={trajectory_router.EVENT_ID_HEADER: reference}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(agent)) as client:
+        app = SimpleNamespace(pending_message_service=service, httpx_client=client)
+        arguments = (app, task_id, conversation_id, 'http://sandbox', 'key', 'owner')
+        await LiveStatusAppConversationService._process_pending_messages(*arguments)
+        recovered = await service.get_pending_messages(str(conversation_id))
+        assert [row.id for row in recovered] == [first.id, second.id]
+        assert set(posts) == {first.id.replace('-', '')}
+        available = True
+        await LiveStatusAppConversationService._process_pending_messages(*arguments)
+    assert posts[-2:] == [first.id.replace('-', ''), second.id.replace('-', '')]
+    assert await service.get_pending_messages(str(conversation_id)) == []
+
+
+@pytest.mark.asyncio
+async def test_enrolled_queue_is_in_object_inventory_before_http_acceptance(
+    service, async_session, monkeypatch, tmp_path
+):
+    from unittest.mock import AsyncMock
+
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    target = uuid4()
+    owner = str(uuid4())
+    tasks = SQLAppConversationStartTaskService(async_session, user_id=owner)
+    task = await tasks.save_app_conversation_start_task(
+        AppConversationStartTask(
+            created_by_user_id=owner,
+            request=AppConversationStartRequest(conversation_id=target),
+        )
+    )
+    ordinary = await tasks.save_app_conversation_start_task(
+        AppConversationStartTask(
+            created_by_user_id=owner, request=AppConversationStartRequest()
+        )
+    )
+    store = archive.DirectoryStore(tmp_path)
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(target))
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    app = FastAPI()
+    app.include_router(pending_message_router.router)
+    app.dependency_overrides[
+        pending_message_router.pending_message_service_dependency.dependency
+    ] = lambda: service
+    app.dependency_overrides[
+        pending_message_router.start_task_service_dependency.dependency
+    ] = lambda: tasks
+    app.dependency_overrides[
+        pending_message_router.conversation_info_service_dependency.dependency
+    ] = lambda: SimpleNamespace(get_app_conversation_info=AsyncMock(return_value=None))
+    app.dependency_overrides[
+        pending_message_router.user_context_dependency.dependency
+    ] = lambda: SimpleNamespace(get_user_id=AsyncMock(return_value=owner))
+    aliases = [f'task-{task.id.hex}', str(target)]
+    references = [uuid4(), uuid4()]
+    content = {'content': [{'type': 'text', 'text': 'queued before startup'}]}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        for alias, reference in zip(aliases, references, strict=True):
+            address = f'/conversations/{alias}/pending-messages'
+            headers = {'Idempotency-Key': str(reference)}
+            response = await client.post(address, headers=headers, json=content)
+            assert response.status_code == 201
+            assert response.json()['queued']
+            assert response.json()['id'] == str(reference)
+            receipt = await trajectory_router.TrajectoryIngress(
+                target, owner, reference
+            ).read('requested')
+            assert receipt['conversation_id'] == str(target)
+            assert receipt['channel'] == 'queued'
+            assert store.head(f'{reference.hex}/dispatched.json') is None
+            assert (
+                await client.post(address, headers=headers, json=content)
+            ).json() == response.json()
+        ordinary_response = await client.post(
+            f'/conversations/task-{ordinary.id.hex}/pending-messages', json=content
+        )
+        assert ordinary_response.status_code == 201
+        assert ordinary_response.json()['queued']
+        assert len(list(tmp_path.glob('*/requested.json'))) == 2
+    pending = await service.get_pending_messages(str(target))
+    assert {row.id for row in pending} == {str(reference) for reference in references}

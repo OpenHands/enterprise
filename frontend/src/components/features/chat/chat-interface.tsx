@@ -189,9 +189,7 @@ export function ChatInterface() {
     const result = await send(
       createChatMessage(prompt, imageUrls, uploadedFiles, timestamp),
     );
-    // Only show optimistic UI if message was sent immediately via WebSocket
-    // If queued for later delivery, the message will appear when actually delivered
-    if (!result.queued) {
+    if (!result.queued && !result.acknowledged) {
       setOptimisticUserMessage(content);
     }
     setMessageToSend("");

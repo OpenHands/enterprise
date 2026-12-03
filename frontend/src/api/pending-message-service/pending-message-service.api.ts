@@ -28,10 +28,14 @@ class PendingMessageService {
   static async queueMessage(
     conversationId: string,
     message: QueuePendingMessageRequest,
+    idempotencyKey?: string,
   ): Promise<PendingMessageResponse> {
     const { data } = await openHands.post<PendingMessageResponse>(
       `/api/v1/conversations/${conversationId}/pending-messages`,
       message,
+      idempotencyKey
+        ? { headers: { "Idempotency-Key": idempotencyKey } }
+        : undefined,
     );
     return data;
   }
