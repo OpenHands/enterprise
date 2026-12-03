@@ -1,10 +1,7 @@
 import { ConfirmationDecisionEvent } from "#/types/v1/core";
 
 export type ConfirmationDecisionOutcome =
-  | "approved"
-  | "rejected"
-  | "superseded"
-  | "recorded";
+  "approved" | "rejected" | "superseded" | "recorded";
 
 export interface ConfirmationDecisionDisplay {
   outcome: ConfirmationDecisionOutcome;

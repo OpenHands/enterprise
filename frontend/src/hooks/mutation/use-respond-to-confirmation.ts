@@ -19,8 +19,7 @@ interface ManagedConfirmationVariables {
 }
 
 export type RespondToConfirmationVariables =
-  | DirectConfirmationVariables
-  | ManagedConfirmationVariables;
+  DirectConfirmationVariables | ManagedConfirmationVariables;
 
 export const useRespondToConfirmation = () =>
   useMutation({

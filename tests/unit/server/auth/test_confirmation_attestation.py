@@ -189,9 +189,7 @@ def test_without_a_digest_the_claim_set_is_unchanged():
 
 def test_digest_claim_cannot_be_altered_without_the_key():
     signer = ConfirmationAttestationSigner(key_id='k', private_key=p256_key())
-    header, payload, signature = sign(signer, actions_sha256=ACTIONS_DIGEST).split(
-        '.'
-    )
+    header, payload, signature = sign(signer, actions_sha256=ACTIONS_DIGEST).split('.')
     other = sign(signer, actions_sha256='f' * 64).split('.')[1]
     with pytest.raises(jwt.InvalidSignatureError):
         verify('.'.join([header, other, signature]), signer.public_jwks())

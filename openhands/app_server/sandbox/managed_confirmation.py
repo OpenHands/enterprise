@@ -134,14 +134,16 @@ def get_managed_confirmation_launch() -> ManagedConfirmationLaunch | None:
     if _provider is None or explicit_confirm_policy() is None:
         return None
     try:
-        launch = _provider()
+        # Typed as ``object``: the provider is registered at runtime, and a
+        # wrong result is checked here rather than trusted.
+        launch: object = _provider()
     except Exception:
         _logger.exception('managed_confirmation_provider_failed')
         return None
-    if launch is not None and not isinstance(launch, ManagedConfirmationLaunch):
-        _logger.error('managed_confirmation_provider_invalid')
-        return None
-    return launch
+    if launch is None or isinstance(launch, ManagedConfirmationLaunch):
+        return launch
+    _logger.error('managed_confirmation_provider_invalid')
+    return None
 
 
 def strip_reserved_env(env: dict[str, str]) -> dict[str, str]:

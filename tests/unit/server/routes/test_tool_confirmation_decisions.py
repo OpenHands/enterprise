@@ -21,8 +21,8 @@ file, shared deployment or real credential is involved.
 """
 
 import json
-import uuid
 import time
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -51,12 +51,12 @@ from server.routes.tool_confirmation_decisions import (
     MANAGED_MODE_CAPABILITY,
     RuntimeTarget,
     current_pending_confirmation,
-    runtime_actions_digest,
     get_attestation_signer,
     get_decision_http_client,
     get_runtime_resolver,
     managed_confirmation_launch,
     resolve_decision_actor,
+    runtime_actions_digest,
     sandbox_isolated_from_app_server,
     tool_confirmation_decisions_router,
 )
@@ -1514,9 +1514,7 @@ async def test_malformed_runtime_digest_fails_closed(
 ):
     conversation_id = add_conversation(session_maker, human.id, org.id)
     caller.auth = cookie_auth(human, org.id)
-    agent_server.info['confirmation_records'] = [
-        pending_record(actions_digest=digest)
-    ]
+    agent_server.info['confirmation_records'] = [pending_record(actions_digest=digest)]
 
     decision = await client.post(
         url(conversation_id), json={'request_id': REQUEST_ID, 'accept': True}

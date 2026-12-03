@@ -24,6 +24,9 @@ from openhands.app_server.sandbox.managed_confirmation import (  # noqa: E402
 )
 from openhands.app_server.static import SPAStaticFiles  # noqa: E402
 from server.auth.auth_error import ExpiredError, NoCredentialsError  # noqa: E402
+from server.auth.confirmation_attestation import (  # noqa: E402
+    get_confirmation_attestation_signer,
+)
 from server.auth.constants import (  # noqa: E402
     AZURE_DEVOPS_CLIENT_ID,
     BITBUCKET_APP_CLIENT_ID,
@@ -34,9 +37,6 @@ from server.auth.constants import (  # noqa: E402
     GITHUB_APP_CLIENT_ID,
     GITLAB_APP_CLIENT_ID,
     is_oauth_v2_login_enabled,
-)
-from server.auth.confirmation_attestation import (  # noqa: E402
-    get_confirmation_attestation_signer,
 )
 from server.auth.external_mcp import mount_external_mcp  # noqa: E402
 from server.constants import (  # noqa: E402

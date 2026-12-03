@@ -412,9 +412,7 @@ async def get_confirmation_state(
     pending = current_pending_confirmation(info.get('confirmation_records'))
     if mode == MODE_MANAGED and pending is not None:
         try:
-            runtime_actions_digest(
-                info.get('confirmation_records'), pending.request_id
-            )
+            runtime_actions_digest(info.get('confirmation_records'), pending.request_id)
         except MalformedActionsDigestError:
             # The decision endpoint would refuse: do not offer the action.
             logger.warning('tool_confirmation_actions_digest_malformed')
