@@ -2,7 +2,7 @@
 
 Each case runs the real ``check_marketplace``: the real source parser, host
 routing, authenticated-URL resolution and provider service classes. Only the
-provider's HTTP replies (synthetic JSON) and ``git clone`` are faked, so no
+provider's HTTP replies and the bounded file fetch are faked, so no
 provider, network or credential is touched.
 
 ``visibility`` drives the settings warning for an organization marketplace:
@@ -10,7 +10,6 @@ provider, network or credential is touched.
 anything the provider does not establish is ``None`` and shows no warning.
 """
 
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -40,6 +39,7 @@ from openhands.app_server.integrations.provider import (
 )
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.skills_router import check_marketplace
+from openhands.app_server.utils.bounded_git import GitError, GitTimeoutError
 
 _ROUTER = 'openhands.app_server.user.skills_router'
 
@@ -289,30 +289,21 @@ class FakeProvider:
 
 
 class FakeGit:
-    """``git clone`` that writes a one-skill repository, or fails like git."""
+    """A bounded file fetch that writes one skill or fails like git."""
 
     def __init__(self, succeed: bool = True):
         self.succeed = succeed
         self.clone_hosts: list[str] = []
 
-    def run(self, argv, *args, **kwargs):
-        if argv[:2] == ['git', 'clone'] and '--' not in argv:
-            # Any other clone (e.g. the public extensions repository): fail
-            # fast, never reach the network.
-            return subprocess.CompletedProcess(argv, 128, '', 'offline')
-        if argv[:2] == ['git', 'clone']:
-            url = argv[argv.index('--') + 1]
-            self.clone_hosts.append(urlparse(url).hostname or '')
-            if not self.succeed:
-                return subprocess.CompletedProcess(
-                    argv, 128, '', "fatal: repository 'x' not found"
-                )
-            skill = Path(argv[-1]) / 'skills' / 'triage'
-            skill.mkdir(parents=True)
-            (skill / 'SKILL.md').write_text(
-                '---\nname: triage\ndescription: Synthetic skill\n---\nBody\n'
-            )
-        return subprocess.CompletedProcess(argv, 0, '', '')
+    async def fetch(self, *, clone_url: str, dest: Path, **kwargs):
+        self.clone_hosts.append(urlparse(clone_url).hostname or '')
+        if not self.succeed:
+            raise GitError("fatal: repository 'x' not found")
+        skill = dest / 'skills' / 'triage'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text(
+            '---\nname: triage\ndescription: Synthetic skill\n---\nBody\n'
+        )
 
 
 async def _run_check(
@@ -331,7 +322,8 @@ async def _run_check(
             '_make_request',
             new=lambda self, url, *a, **kw: provider.make_request(self, url, *a, **kw),
         ),
-        patch(f'{_ROUTER}.subprocess.run', side_effect=git.run),
+        patch(f'{_ROUTER}._fetch_marketplace_files', side_effect=git.fetch),
+        patch(f'{_ROUTER}._load_global_skills', return_value=[]),
     ):
         return await check_marketplace(marketplace, user_context=user_context)
 
@@ -447,7 +439,10 @@ async def test_public_cloud_source_without_a_token_claims_nothing(source):
     """Personal or public use with no provider connected: clone, no claim."""
     git = FakeGit()
     marketplace = MarketplaceRegistration(name='acme', source=source)
-    with patch(f'{_ROUTER}.subprocess.run', side_effect=git.run):
+    with (
+        patch(f'{_ROUTER}._fetch_marketplace_files', side_effect=git.fetch),
+        patch(f'{_ROUTER}._load_global_skills', return_value=[]),
+    ):
         result = await check_marketplace(marketplace, user_context=_user_context({}))
 
     assert (result.status, result.visibility) == ('ok', None)
@@ -461,7 +456,10 @@ async def test_unconnected_self_hosted_host_is_not_checked():
     marketplace = MarketplaceRegistration(
         name='acme', source='https://git.example.net/acme/skills.git'
     )
-    with patch(f'{_ROUTER}.subprocess.run', side_effect=git.run):
+    with (
+        patch(f'{_ROUTER}._fetch_marketplace_files', side_effect=git.fetch),
+        patch(f'{_ROUTER}._load_global_skills', return_value=[]),
+    ):
         result = await check_marketplace(marketplace, user_context=_user_context({}))
 
     assert (result.status, result.reason, result.visibility) == (
@@ -534,7 +532,8 @@ def _two_provider_check(source: str, github: FakeProvider, gitlab: FakeProvider)
                     self, url, *a, **kw
                 ),
             ),
-            patch(f'{_ROUTER}.subprocess.run', side_effect=git.run),
+            patch(f'{_ROUTER}._fetch_marketplace_files', side_effect=git.fetch),
+            patch(f'{_ROUTER}._load_global_skills', return_value=[]),
         ):
             return await check_marketplace(
                 marketplace, user_context=_user_context(tokens)
@@ -616,12 +615,9 @@ async def test_network_failure_during_clone_reports_unchecked_without_visibility
     """git times out after the provider confirmed the repo: unchecked, no claim."""
     case = next(c for c in CASES if c.id == 'github-cloud-url')
     provider = FakeProvider(case.private_reply)
-    git = FakeGit()
 
-    def timeout(argv, *args, **kwargs):
-        if argv[:2] == ['git', 'clone'] and '--' in argv:
-            raise subprocess.TimeoutExpired(argv, 120)
-        return git.run(argv, *args, **kwargs)
+    async def timeout(**kwargs):
+        raise GitTimeoutError('git timed out')
 
     marketplace = MarketplaceRegistration(name='acme', source=case.source)
     with (
@@ -630,7 +626,8 @@ async def test_network_failure_during_clone_reports_unchecked_without_visibility
             '_make_request',
             new=lambda self, url, *a, **kw: provider.make_request(self, url, *a, **kw),
         ),
-        patch(f'{_ROUTER}.subprocess.run', side_effect=timeout),
+        patch(f'{_ROUTER}._fetch_marketplace_files', side_effect=timeout),
+        patch(f'{_ROUTER}._load_global_skills', return_value=[]),
     ):
         result = await check_marketplace(
             marketplace,

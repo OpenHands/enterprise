@@ -74,7 +74,7 @@ def _fake_provider(
     enabled: bool = True,
     allow_registration: bool = True,
     allow_match_by_email: bool = True,
-    legacy_keycloak_type: ProviderType | None = None,
+    legacy_keycloak_git_provider_id: int | None = None,
 ) -> AuthProvider:
     now = datetime(2026, 1, 1, tzinfo=timezone.utc)
     provider = AuthProvider(
@@ -89,7 +89,7 @@ def _fake_provider(
             provider_type=ProviderType(category),
             client_id=client_id,
             client_secret=client_secret,
-            legacy_keycloak_type=legacy_keycloak_type,
+            legacy_keycloak_git_provider_id=legacy_keycloak_git_provider_id,
         ),
     )
     provider.id = provider_id
@@ -496,20 +496,29 @@ async def test_update_provider_omitted_details_untouched(
     assert 'details' not in update_mock.call_args.kwargs
 
 
-async def _patch_oauth_details(app, details: dict) -> OAuthProviderDetails:
-    """PATCH ``details`` onto a row whose ``legacy_keycloak_type`` is github
-    and return the ``details`` forwarded to the store."""
+async def _patch_oauth_details(
+    app, details: dict, extra_rows: dict[int, AuthProvider] | None = None
+):
+    """PATCH ``details`` onto a Keycloak login row that federates the GitHub
+    git provider (id 5) and return the response and the ``details`` forwarded
+    to the store (``None`` if the store was not called)."""
     existing = _fake_provider(
         1,
         'enterprise_sso',
         is_idp=True,
         client_secret='old-secret',
-        legacy_keycloak_type=ProviderType.GITHUB,
+        legacy_keycloak_git_provider_id=5,
     )
+    rows = {
+        1: existing,
+        5: _fake_provider(5, 'github'),
+        6: _fake_provider(6, 'gitlab', title='GitLab'),
+        **(extra_rows or {}),
+    }
     with (
         patch(
             'server.routes.oauth_providers_admin.AuthProviderStore.get_by_id',
-            AsyncMock(return_value=existing),
+            AsyncMock(side_effect=lambda provider_id: rows.get(provider_id)),
         ),
         patch(
             'server.routes.oauth_providers_admin.AuthProviderStore.update',
@@ -528,60 +537,98 @@ async def _patch_oauth_details(app, details: dict) -> OAuthProviderDetails:
                     }
                 },
             )
-    assert resp.status_code == 200
-    return update_mock.call_args.kwargs['details']
+    forwarded = (
+        update_mock.call_args.kwargs['details'] if update_mock.await_count else None
+    )
+    return resp, forwarded
 
 
 @pytest.mark.asyncio
-async def test_update_provider_keeps_unsent_legacy_keycloak_type(
+async def test_update_provider_keeps_unsent_legacy_keycloak_git_provider_id(
     mock_app,
     grant_manage_oauth_providers,
 ):
-    details = await _patch_oauth_details(mock_app, {'scopes': ['openid']})
+    resp, details = await _patch_oauth_details(mock_app, {'scopes': ['openid']})
 
-    assert details.legacy_keycloak_type == ProviderType.GITHUB
+    assert resp.status_code == 200
+    assert details.legacy_keycloak_git_provider_id == 5
     assert details.scopes == ['openid']
     assert details.client_secret.get_secret_value() == 'old-secret'
 
 
 @pytest.mark.asyncio
-async def test_update_provider_explicit_null_clears_legacy_keycloak_type(
+async def test_update_provider_explicit_null_clears_legacy_keycloak_git_provider_id(
     mock_app,
     grant_manage_oauth_providers,
 ):
-    details = await _patch_oauth_details(mock_app, {'legacy_keycloak_type': None})
+    resp, details = await _patch_oauth_details(
+        mock_app, {'legacy_keycloak_git_provider_id': None}
+    )
 
-    assert details.legacy_keycloak_type is None
+    assert resp.status_code == 200
+    assert details.legacy_keycloak_git_provider_id is None
 
 
 @pytest.mark.asyncio
-async def test_update_provider_sets_legacy_keycloak_type(
+async def test_update_provider_sets_legacy_keycloak_git_provider_id(
     mock_app,
     grant_manage_oauth_providers,
 ):
-    details = await _patch_oauth_details(mock_app, {'legacy_keycloak_type': 'gitlab'})
+    resp, details = await _patch_oauth_details(
+        mock_app, {'legacy_keycloak_git_provider_id': 6}
+    )
 
-    assert details.legacy_keycloak_type == ProviderType.GITLAB
+    assert resp.status_code == 200
+    assert details.legacy_keycloak_git_provider_id == 6
 
 
 @pytest.mark.asyncio
-async def test_update_provider_rejects_enterprise_sso_legacy_keycloak_type(
+@pytest.mark.parametrize(
+    'git_provider_id', [1, 999], ids=['not-a-git-provider', 'missing-row']
+)
+async def test_update_provider_rejects_legacy_keycloak_git_provider_id_without_git_row(
+    mock_app, grant_manage_oauth_providers, git_provider_id
+):
+    resp, details = await _patch_oauth_details(
+        mock_app, {'legacy_keycloak_git_provider_id': git_provider_id}
+    )
+
+    assert resp.status_code == 400
+    assert 'legacy_keycloak_git_provider_id' in resp.json()['detail']
+    assert details is None
+
+
+@pytest.mark.asyncio
+async def test_create_provider_rejects_legacy_keycloak_git_provider_id_without_git_row(
     mock_app, grant_manage_oauth_providers
 ):
-    async with _client(mock_app) as client:
-        resp = await client.patch(
-            '/api/admin/oauth-providers/1',
-            json={
-                'details': {
-                    'kind': 'OAuthProviderDetails',
-                    'provider_type': 'enterprise_sso',
-                    'client_id': 'cid',
-                    'legacy_keycloak_type': 'enterprise_sso',
-                }
-            },
-        )
+    with (
+        patch(
+            'server.routes.oauth_providers_admin.AuthProviderStore.get_by_id',
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            'server.routes.oauth_providers_admin.AuthProviderStore.create',
+            AsyncMock(),
+        ) as create_mock,
+    ):
+        async with _client(mock_app) as client:
+            resp = await client.post(
+                '/api/admin/oauth-providers',
+                json={
+                    'title': 'Log in with GitHub',
+                    'is_idp': True,
+                    'details': {
+                        'kind': 'OAuthProviderDetails',
+                        'provider_type': 'enterprise_sso',
+                        'client_id': 'cid',
+                        'legacy_keycloak_git_provider_id': 999,
+                    },
+                },
+            )
 
-    assert resp.status_code == 422
+    assert resp.status_code == 400
+    create_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio

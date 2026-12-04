@@ -1,6 +1,7 @@
+import asyncio
 import json
 import os
-import subprocess
+import tempfile
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,10 +29,17 @@ from openhands.app_server.user.skills_router import (
     MarketplaceSkillsPreviewResponse,
     _bearer_auth_git_env,
     _clone_marketplace_repo,
+    _RepoPathNotFoundError,
     check_marketplace,
     get_marketplace_skills,
 )
 from openhands.app_server.user_auth.user_auth import UserAuth
+from openhands.app_server.utils.bounded_git import (
+    FileTooLargeError,
+    GitError,
+    GitRefError,
+    GitTimeoutError,
+)
 from openhands.sdk.context import AgentContext
 
 
@@ -297,10 +305,12 @@ def test_skills_search_pagination(test_client, tmp_path, extensions_dir):
 # Tests for marketplace-skills endpoint git clone failures
 
 
-def _clone_url(mock_run: MagicMock) -> str:
-    """Return the URL passed to the first ``git clone`` call."""
-    argv = mock_run.call_args_list[0][0][0]
-    return argv[argv.index('--') + 1]
+_FETCH = f'{_ROUTER}._fetch_marketplace_files'
+
+
+def _clone_url(mock_fetch: MagicMock) -> str:
+    """Return the URL the marketplace files were fetched from."""
+    return mock_fetch.call_args.kwargs['clone_url']
 
 
 class TestMarketplaceSkillsCloneFailures:
@@ -341,13 +351,7 @@ class TestMarketplaceSkillsCloneFailures:
             source='github:owner/nonexistent-repo-12345',
         )
 
-        # Mock subprocess.run to raise TimeoutExpired
-        with patch(
-            'openhands.app_server.user.skills_router.subprocess.run'
-        ) as mock_run:
-            mock_run.side_effect = subprocess.TimeoutExpired(
-                cmd='git clone', timeout=120
-            )
+        with patch(_FETCH, AsyncMock(side_effect=GitTimeoutError('git timed out'))):
             result = await _clone_marketplace_repo(marketplace, mock_user_context)
 
         assert result[0] is None
@@ -365,15 +369,7 @@ class TestMarketplaceSkillsCloneFailures:
             source='github:owner/nonexistent-repo-xyz',
         )
 
-        # Mock subprocess.run to return error
-        mock_result = MagicMock()
-        mock_result.returncode = 128
-        mock_result.stderr = 'Repository not found'
-
-        with patch(
-            'openhands.app_server.user.skills_router.subprocess.run'
-        ) as mock_run:
-            mock_run.return_value = mock_result
+        with patch(_FETCH, AsyncMock(side_effect=GitError('Repository not found'))):
             result = await _clone_marketplace_repo(marketplace, mock_user_context)
 
         assert result[0] is None
@@ -393,28 +389,10 @@ class TestMarketplaceSkillsCloneFailures:
             ref='0123456789abcdef0123456789abcdef01234567',
         )
 
-        # Mock subprocess.run for clone success, checkout failure
-        mock_clone_result = MagicMock()
-        mock_clone_result.returncode = 0
-
-        mock_checkout_result = MagicMock()
-        mock_checkout_result.returncode = 128
-        mock_checkout_result.stderr = ' reference is not a tree'
-
-        def run_side_effect(cmd, *args, **kwargs):
-            if 'checkout' in cmd:
-                return mock_checkout_result
-            return mock_clone_result
-
         with patch(
-            'openhands.app_server.user.skills_router.subprocess.run'
-        ) as mock_run:
-            with patch('openhands.app_server.user.skills_router._cleanup_clone_dir'):
-                with patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')):
-                    mock_run.side_effect = run_side_effect
-                    result = await _clone_marketplace_repo(
-                        marketplace, mock_user_context
-                    )
+            _FETCH, AsyncMock(side_effect=GitRefError(' reference is not a tree'))
+        ):
+            result = await _clone_marketplace_repo(marketplace, mock_user_context)
 
         assert result[0] is None
         assert 'Git checkout failed' in result[1]
@@ -432,30 +410,8 @@ class TestMarketplaceSkillsCloneFailures:
             repo_path='nonexistent/skills/dir',
         )
 
-        mock_clone_result = MagicMock()
-        mock_clone_result.returncode = 0
-
-        def run_side_effect(cmd, *args, **kwargs):
-            return mock_clone_result
-
-        with patch(
-            'openhands.app_server.user.skills_router.subprocess.run'
-        ) as mock_run:
-            with patch(
-                'openhands.app_server.user.skills_router.Path.exists'
-            ) as mock_exists:
-                with patch(
-                    'openhands.app_server.user.skills_router._cleanup_clone_dir'
-                ):
-                    with patch(
-                        'tempfile.mkdtemp', return_value=Path('/tmp/test_clone')
-                    ):
-                        mock_run.side_effect = run_side_effect
-                        # First call is clone, exists() returns False for repo_path
-                        mock_exists.return_value = False
-                        result = await _clone_marketplace_repo(
-                            marketplace, mock_user_context
-                        )
+        with patch(_FETCH, AsyncMock(side_effect=_RepoPathNotFoundError())):
+            result = await _clone_marketplace_repo(marketplace, mock_user_context)
 
         assert result[0] is None
         assert 'Repo path not found' in result[1]
@@ -492,11 +448,7 @@ class TestMarketplaceSkillsCloneFailures:
             source='https://bitbucket.dc.example.com/scm/~jane/marketplace.git',
         )
 
-        mock_clone = MagicMock(returncode=0)
-        with patch(
-            'openhands.app_server.user.skills_router.subprocess.run',
-            return_value=mock_clone,
-        ) as mock_run:
+        with patch(_FETCH, AsyncMock()) as mock_fetch:
             with patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')):
                 await _clone_marketplace_repo(marketplace, mock_user_context)
 
@@ -507,7 +459,7 @@ class TestMarketplaceSkillsCloneFailures:
         handler.get_authenticated_git_url_for_repository.assert_awaited_once_with(
             repository
         )
-        assert _clone_url(mock_run) == dc_url
+        assert _clone_url(mock_fetch) == dc_url
 
     @pytest.mark.asyncio
     async def test_clone_azure_devops_encoded_url_encodes_project_once(self):
@@ -537,13 +489,9 @@ class TestMarketplaceSkillsCloneFailures:
             source='https://acme@dev.azure.com/acme/Web%20Apps/_git/skills',
         )
 
-        mock_clone = MagicMock(returncode=0)
         with (
             patch.object(handler, 'get_service', return_value=service),
-            patch(
-                'openhands.app_server.user.skills_router.subprocess.run',
-                return_value=mock_clone,
-            ) as mock_run,
+            patch(_FETCH, AsyncMock()) as mock_fetch,
             patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')),
         ):
             await _clone_marketplace_repo(marketplace, mock_user_context)
@@ -551,11 +499,11 @@ class TestMarketplaceSkillsCloneFailures:
         service.get_repository_details_from_repo_name.assert_awaited_once_with(
             'acme/Web Apps/skills'
         )
-        assert _clone_url(mock_run) == (
+        assert _clone_url(mock_fetch) == (
             'https://acme:pat@dev.azure.com/acme/Web%20Apps/_git/skills'
         )
         # PATs are already in the URL; no extra header is configured.
-        assert mock_run.call_args.kwargs['env'] is None
+        assert mock_fetch.call_args.kwargs['env'] is None
 
     @pytest.mark.asyncio
     async def test_clone_azure_devops_entra_token_sent_as_header_not_url(self):
@@ -586,24 +534,19 @@ class TestMarketplaceSkillsCloneFailures:
             source='https://acme@dev.azure.com/acme/Web%20Apps/_git/skills',
         )
 
-        mock_clone = MagicMock(returncode=0)
         with (
             patch.object(handler, 'get_service', return_value=service),
-            patch(
-                'openhands.app_server.user.skills_router.subprocess.run',
-                return_value=mock_clone,
-            ) as mock_run,
+            patch(_FETCH, AsyncMock()) as mock_fetch,
             patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')),
             patch.dict(os.environ, {'GIT_CONFIG_COUNT': '0'}),
         ):
             await _clone_marketplace_repo(marketplace, mock_user_context)
 
-        clone_argv = mock_run.call_args[0][0]
-        assert _clone_url(mock_run) == (
+        assert _clone_url(mock_fetch) == (
             'https://dev.azure.com/acme/Web%20Apps/_git/skills'
         )
-        assert not any(token in arg for arg in clone_argv)
-        env = mock_run.call_args.kwargs['env']
+        assert token not in _clone_url(mock_fetch)
+        env = mock_fetch.call_args.kwargs['env']
         assert env['GIT_CONFIG_COUNT'] == '1'
         assert env['GIT_CONFIG_KEY_0'] == 'http.https://dev.azure.com/.extraheader'
         assert env['GIT_CONFIG_VALUE_0'] == f'Authorization: Bearer {token}'
@@ -652,14 +595,12 @@ class TestMarketplaceSkillsCloneFailures:
             source='https://attacker.example.com/scm/proj/repo.git',
         )
 
-        with patch(
-            'openhands.app_server.user.skills_router.subprocess.run'
-        ) as mock_run:
+        with patch(_FETCH, AsyncMock()) as mock_fetch:
             result = await _clone_marketplace_repo(marketplace, mock_user_context)
 
         assert result[0] is None
         assert 'Unsupported marketplace host' in result[1]
-        mock_run.assert_not_called()
+        mock_fetch.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_clone_public_github_url_works_with_non_github_provider(self):
@@ -680,16 +621,12 @@ class TestMarketplaceSkillsCloneFailures:
             source='https://github.com/OpenHands/skills.git',
         )
 
-        mock_clone = MagicMock(returncode=0)
-        with patch(
-            'openhands.app_server.user.skills_router.subprocess.run',
-            return_value=mock_clone,
-        ) as mock_run:
+        with patch(_FETCH, AsyncMock()) as mock_fetch:
             with patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')):
                 await _clone_marketplace_repo(marketplace, mock_user_context)
 
         # Not refused; cloned from the public github.com domain (no credentials).
-        assert _clone_url(mock_run) == 'https://github.com/OpenHands/skills.git'
+        assert _clone_url(mock_fetch) == 'https://github.com/OpenHands/skills.git'
         mock_user_context.get_provider_handler.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -709,11 +646,8 @@ class TestMarketplaceSkillsCloneFailures:
         marketplace = MarketplaceRegistration(name='dotnet', source=source)
 
         with (
-            patch.object(ProviderHandler, 'get_authenticated_git_url') as mock_resolve,
-            patch(
-                'openhands.app_server.user.skills_router.subprocess.run',
-                return_value=MagicMock(returncode=0),
-            ) as mock_run,
+            patch.object(ProviderHandler, 'get_service') as mock_resolve,
+            patch(_FETCH, AsyncMock()) as mock_fetch,
             patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')),
         ):
             result = await _clone_marketplace_repo(marketplace, mock_user_context)
@@ -721,8 +655,8 @@ class TestMarketplaceSkillsCloneFailures:
         assert result == (Path('/tmp/test_clone'), '')
         mock_resolve.assert_not_called()
         mock_user_context.get_provider_handler.assert_not_awaited()
-        assert _clone_url(mock_run) == 'https://github.com/dotnet/skills.git'
-        assert mock_run.call_args_list[0].kwargs['env'] is None
+        assert _clone_url(mock_fetch) == 'https://github.com/dotnet/skills.git'
+        assert mock_fetch.call_args.kwargs['env'] is None
 
     @pytest.mark.asyncio
     async def test_github_source_resolves_only_against_github(self):
@@ -758,10 +692,7 @@ class TestMarketplaceSkillsCloneFailures:
                 'get_authenticated_git_url_for_repository',
                 return_value=github_url,
             ) as mock_build,
-            patch(
-                'openhands.app_server.user.skills_router.subprocess.run',
-                return_value=MagicMock(returncode=0),
-            ) as mock_run,
+            patch(_FETCH, AsyncMock()) as mock_fetch,
             patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')),
         ):
             await _clone_marketplace_repo(marketplace, mock_user_context)
@@ -771,21 +702,15 @@ class TestMarketplaceSkillsCloneFailures:
             'acme/private-skills'
         )
         mock_build.assert_awaited_once_with(repository)
-        assert _clone_url(mock_run) == github_url
+        assert _clone_url(mock_fetch) == github_url
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'ref, clone_flags, checkout',
-        [
-            (None, ['--depth', '1'], False),
-            ('v1.2', ['--depth', '1', '--branch', 'v1.2'], False),
-            ('0123456789abcdef0123456789abcdef01234567', [], True),
-        ],
+        'ref, pinned_sha',
+        [(None, None), ('v1.2', None), ('a' * 40, 'a' * 40)],
     )
-    async def test_clone_is_shallow_unless_ref_is_commit_sha(
-        self, ref, clone_flags, checkout
-    ):
-        """Branches and tags clone shallow; only a commit SHA needs history."""
+    async def test_only_a_commit_sha_is_pinned(self, ref, pinned_sha):
+        """A branch or tag is passed as the ref; a full SHA is fetched alone."""
         mock_user_context = MagicMock()
         mock_user_context.get_provider_tokens = AsyncMock(return_value=None)
         marketplace = MarketplaceRegistration(
@@ -793,25 +718,59 @@ class TestMarketplaceSkillsCloneFailures:
         )
 
         with (
-            patch(
-                'openhands.app_server.user.skills_router.subprocess.run',
-                return_value=MagicMock(returncode=0),
-            ) as mock_run,
+            patch(_FETCH, AsyncMock()) as mock_fetch,
             patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')),
         ):
             await _clone_marketplace_repo(marketplace, mock_user_context)
 
-        clone_argv = mock_run.call_args_list[0][0][0]
-        assert clone_argv == [
-            'git',
-            'clone',
-            *clone_flags,
-            '--',
-            'https://github.com/dotnet/skills.git',
-            '/tmp/test_clone',
+        assert mock_fetch.call_args.kwargs['ref'] == ref
+        assert mock_fetch.call_args.kwargs['pinned_sha'] == pinned_sha
+        assert _clone_url(mock_fetch) == 'https://github.com/dotnet/skills.git'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'error',
+        [
+            GitError('Repository not found'),
+            GitTimeoutError('git timed out'),
+            GitRefError('not our ref'),
+            FileTooLargeError('File too large: SKILL.md'),
+            RuntimeError('boom'),
+            asyncio.CancelledError(),
+        ],
+    )
+    async def test_temp_dir_is_removed_whatever_the_fetch_does(
+        self, error, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+        mock_user_context = MagicMock()
+        mock_user_context.get_provider_tokens = AsyncMock(return_value=None)
+        marketplace = MarketplaceRegistration(
+            name='dotnet', source='github:dotnet/skills'
+        )
+
+        async def fail(*, dest, **_):
+            (dest / 'partial.pack').write_bytes(b'x' * 1024)
+            raise error
+
+        with patch(_FETCH, fail):
+            try:
+                await _clone_marketplace_repo(marketplace, mock_user_context)
+            except asyncio.CancelledError:
+                pass
+
+        assert list(tmp_path.glob('openhands_marketplace_*')) == []
+
+    def test_marketplace_list_is_capped(self):
+        marketplaces = [
+            {'name': f'm{i}', 'source': 'github:acme/skills'} for i in range(26)
         ]
-        checkout_calls = [c for c in mock_run.call_args_list if 'checkout' in c[0][0]]
-        assert len(checkout_calls) == (1 if checkout else 0)
+
+        response = TestClient(app).post(
+            '/api/v1/skills/marketplace-skills', json=marketplaces
+        )
+
+        assert response.status_code == 422
 
 
 # Tests for marketplace-skills endpoint built-in skill name conflicts
