@@ -126,5 +126,5 @@ async def record_audit_event(
     except Exception:
         logger.exception(
             'audit_event_write_failed',
-            extra={'action': action, 'org_id': str(org_id), 'user_id': user_id},
+            extra={'org_id': str(org_id), 'user_id': user_id},
         )
