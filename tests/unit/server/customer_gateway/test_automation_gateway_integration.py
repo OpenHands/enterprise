@@ -57,6 +57,7 @@ from openhands.sdk import LLM, Agent
 from openhands.sdk.workspace import LocalWorkspace
 from server.customer_gateway import service as gw_service
 from server.customer_gateway.tokens import verify_inference_token
+from storage.customer_gateway_store import OrgGateway
 
 RELAY = 'https://app.example/api/customer-gateway/v1'
 ON_ENV = {
@@ -87,7 +88,7 @@ def _sandbox(owner_user_id: str, org_id) -> SandboxInfo:
 
 
 def _gw(org_id):
-    return gw_service.OrgGateway(
+    return OrgGateway(
         org_id,
         'gw',
         {

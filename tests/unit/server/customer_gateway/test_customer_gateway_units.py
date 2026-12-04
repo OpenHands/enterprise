@@ -28,17 +28,19 @@ from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.workspace import LocalWorkspace
 from server.customer_gateway import config, service
 from server.customer_gateway.config import get_settings
-from server.customer_gateway.profile import ProfileError, parse_profile
 from server.customer_gateway.tokens import (
     InvalidInferenceToken,
     mint_inference_token,
     verify_inference_token,
 )
+from server.llm_gateway.contract import GatewayConfigError
+from server.llm_gateway.openai_compatible import parse_config
+from storage.customer_gateway_store import OrgGateway
 
 JWT = JwtService(
     keys=[EncryptionKey(kid='test', key=SecretStr('test_secret'), active=True)]
 )
-PROFILE = parse_profile(
+PROFILE = parse_config(
     {
         'base_url': 'https://gw.customer.example/v1',
         'models': {
@@ -259,7 +261,7 @@ async def test_on_env_rewires_refresh_only_for_gateway_org(monkeypatch):
     for k, v in ON_ENV.items():
         monkeypatch.setenv(k, v)
     org = uuid4()
-    gw = service.OrgGateway(org, 'gw', {})
+    gw = OrgGateway(org, 'gw', {})
     with patch.object(
         service.CustomerGatewayStore,
         'get_enabled_org_gateway',
@@ -294,14 +296,14 @@ async def test_on_env_rewires_refresh_only_for_gateway_org(monkeypatch):
     ],
 )
 def test_profile_rejects(bad):
-    with pytest.raises(ProfileError):
-        parse_profile({'base_url': 'https://gw/v1', 'models': {'a': 'b'}, **bad})
+    with pytest.raises(GatewayConfigError):
+        parse_config({'base_url': 'https://gw/v1', 'models': {'a': 'b'}, **bad})
 
 
 def test_profile_default_alias_is_optional():
     raw = {'base_url': 'https://gw/v1', 'models': {'a': 'b'}}
-    assert parse_profile(raw).default_alias is None
-    assert parse_profile({**raw, 'default_alias': 'a'}).default_alias == 'a'
+    assert parse_config(raw).default_alias is None
+    assert parse_config({**raw, 'default_alias': 'a'}).default_alias == 'a'
 
 
 def _on(monkeypatch):
@@ -310,7 +312,7 @@ def _on(monkeypatch):
 
 
 def _gw(org):
-    return service.OrgGateway(
+    return OrgGateway(
         org,
         'gw',
         {'base_url': PROFILE.base_url, 'models': PROFILE.models},

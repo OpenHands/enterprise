@@ -1,11 +1,14 @@
-"""Contract and generic OpenAI-compatible driver (no database)."""
+"""Contract, generic OpenAI-compatible driver and get_gateway (no database: the store
+boundary is stubbed; gateway_config storage is covered in tests/unit/storage)."""
 
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from server.llm_gateway import registry
 from server.llm_gateway.contract import (
     CallContext,
     GatewayClient,
@@ -19,7 +22,12 @@ from server.llm_gateway.openai_compatible import (
     OpenAICompatibleGatewayClient,
     parse_config,
 )
-from storage.customer_gateway_store import CustomerGatewayDenied, MemberResolution
+from storage.customer_gateway_store import (
+    CustomerGatewayDenied,
+    CustomerGatewayStore,
+    MemberResolution,
+    OrgGateway,
+)
 
 ORG, USER = uuid4(), uuid4()
 KEY = 'sk-member-0123456789'
@@ -44,6 +52,19 @@ def _driver(raw=RAW, allow_http=False):
 async def _resolve(driver, model, credential=RES):
     return await driver.resolve_call_target(
         member_id=USER, org_id=ORG, model=model, ctx=CallContext('rid', credential)
+    )
+
+
+def _switch(monkeypatch, on: bool):
+    if not on:
+        monkeypatch.delenv('CUSTOMER_GATEWAY_ENABLED', raising=False)
+        return
+    monkeypatch.setenv('CUSTOMER_GATEWAY_ENABLED', 'true')
+    monkeypatch.setenv(
+        'CUSTOMER_GATEWAY_RELAY_URL', 'https://app/api/customer-gateway/v1'
+    )
+    monkeypatch.setenv(
+        'CUSTOMER_GATEWAY_TOKEN_URL', 'https://app/api/customer-gateway/token'
     )
 
 
@@ -136,3 +157,44 @@ async def test_probe_reports_unreachable_without_raising():
 
     result = await _driver().probe(transport=httpx.MockTransport(handler))
     assert not result.ok and result.detail == 'unreachable: ConnectError'
+
+
+async def test_get_gateway_with_relay_off_returns_before_any_database_access(
+    monkeypatch,
+):
+    _switch(monkeypatch, on=False)
+    lookup = AsyncMock()
+    with patch.object(CustomerGatewayStore, 'get_enabled_org_gateway', lookup):
+        assert await registry.get_gateway(ORG) is None
+    lookup.assert_not_awaited()
+
+
+async def test_get_gateway_binds_the_driver_to_the_org_row(monkeypatch):
+    _switch(monkeypatch, on=True)
+    row = OrgGateway(ORG, 'gw-1', RAW, ENABLED_SINCE)
+    with patch.object(
+        CustomerGatewayStore, 'get_enabled_org_gateway', AsyncMock(return_value=row)
+    ):
+        gateway = await registry.get_gateway(ORG)
+        assert await registry.get_gateway(None) is None
+    assert isinstance(gateway, OpenAICompatibleGatewayClient)
+    assert (gateway.org_id, gateway.gateway_id, gateway.enabled_since) == (
+        ORG,
+        'gw-1',
+        ENABLED_SINCE,
+    )
+    assert gateway.config.models == RAW['models']
+
+
+async def test_get_gateway_refuses_an_unknown_driver_kind(monkeypatch):
+    _switch(monkeypatch, on=True)
+    row = OrgGateway(ORG, 'gw-1', RAW, ENABLED_SINCE, kind='not_a_driver')
+    with (
+        patch.object(
+            CustomerGatewayStore,
+            'get_enabled_org_gateway',
+            AsyncMock(return_value=row),
+        ),
+        pytest.raises(GatewayConfigError, match='not_a_driver'),
+    ):
+        await registry.get_gateway(ORG)

@@ -86,13 +86,10 @@ def deployment_switch_on() -> bool:
 
 
 async def gateway_enabled_for_org(credential_org_id: UUID | None) -> bool:
+    """True when the org's gateway is delivered through the relay. No database access
+    while the deployment switch is off."""
     svc = _svc()
-    if svc is None or credential_org_id is None or svc.get_settings() is None:
-        return False
-    return (
-        await svc.CustomerGatewayStore.get_enabled_org_gateway(credential_org_id)
-        is not None
-    )
+    return svc is not None and await svc.relay_gateway(credential_org_id) is not None
 
 
 def is_gateway_error(exc: BaseException) -> bool:
