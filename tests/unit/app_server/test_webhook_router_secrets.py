@@ -125,6 +125,20 @@ def test_missing_access_token_is_unauthorized():
     assert _get(None).status_code == 401
 
 
+def test_token_signed_by_a_rotated_out_key_is_unauthorized():
+    retired = JwtService([EncryptionKey(key=SecretStr('b' * 32))])
+    token = retired.create_jws_token(
+        payload={'user_id': 'user-1', 'provider_type': 'github'},
+        audience=JwtAudience.SECRET_LOOKUP,
+    )
+
+    assert _get_with_token(token).status_code == 401
+
+
+def test_malformed_access_token_is_unauthorized():
+    assert _get_with_token('not-a-jwt').status_code == 401
+
+
 def test_session_cookie_is_not_a_lookup_token():
     """A signed-in user's ``openhands_auth`` cookie names a user too, but it
     must not be exchangeable for that user's git provider token."""
