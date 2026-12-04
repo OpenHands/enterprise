@@ -147,6 +147,13 @@ class AgentType(Enum):
     PLAN = 'plan'
 
 
+class SandboxWorkspace(Enum):
+    """Where a conversation started from another one keeps its files."""
+
+    NEW = 'new'
+    SAME = 'same'
+
+
 class PluginSpec(PluginSource):
     """Specification for loading a plugin into a conversation.
 
@@ -438,6 +445,25 @@ class AppConversationStartRequest(OpenHandsModel):
     trigger: ConversationTrigger | None = None
     pr_number: list[int] = Field(default_factory=list)
     parent_conversation_id: OpenHandsUUID | None = None
+    source_conversation_id: OpenHandsUUID | None = Field(
+        default=None,
+        description=(
+            'Start a new top-level conversation in the sandbox of this existing '
+            'conversation, with its repositories and none of its chat history. '
+            'Requires sandbox_workspace. Cannot be combined with sandbox_spec_id '
+            'or parent_conversation_id.'
+        ),
+    )
+    sandbox_workspace: SandboxWorkspace | None = Field(
+        default=None,
+        description=(
+            'Where a conversation started with source_conversation_id keeps its '
+            "files. 'new' gives it a folder of its own, so its repositories are "
+            "checked out separately. 'same' starts it in the folder of the "
+            'source conversation and leaves that checkout, its branch and its '
+            'uncommitted changes as they are.'
+        ),
+    )
     agent_type: AgentType = Field(default=AgentType.DEFAULT)
 
     public: bool | None = None
@@ -525,6 +551,25 @@ class AppConversationStartRequest(OpenHandsModel):
             raise ValueError(
                 'sandbox_spec_id and parent_conversation_id cannot be combined; '
                 'child conversations use the sandbox of their parent'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _validate_source_conversation(self) -> 'AppConversationStartRequest':
+        if (self.source_conversation_id is None) != (self.sandbox_workspace is None):
+            raise ValueError(
+                'source_conversation_id and sandbox_workspace must be set together'
+            )
+        if self.source_conversation_id is None:
+            return self
+        if self.sandbox_spec_id is not None:
+            raise ValueError(
+                'sandbox_spec_id and source_conversation_id cannot be combined; '
+                'the conversation uses the sandbox of its source'
+            )
+        if self.parent_conversation_id is not None:
+            raise ValueError(
+                'parent_conversation_id and source_conversation_id cannot be combined'
             )
         return self
 
