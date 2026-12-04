@@ -377,7 +377,7 @@ async def test_managed_provider_token_is_never_embedded_in_git_url(
             provider: ProviderToken(
                 token=SecretStr(token),
                 host=host,
-                allow_token_in_url=False,
+                managed=True,
             )
         }
     )

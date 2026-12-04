@@ -87,7 +87,7 @@ async def test_bitbucket_connection_is_encrypted_and_resolves_provider_token(
     assert provider == ProviderType.BITBUCKET_DATA_CENTER
     assert token.token == SecretStr('repository-token')
     assert token.host == 'bitbucket.example.com'
-    assert token.allow_token_in_url is False
+    assert token.managed is True
 
     async with async_session_maker() as session:
         raw = (
@@ -155,7 +155,7 @@ async def test_github_app_connection_mints_current_installation_token(
     assert provider == ProviderType.GITHUB
     assert token.token == SecretStr('ghs-current-installation-token')
     assert token.host is None
-    assert token.allow_token_in_url is False
+    assert token.managed is True
     mint.assert_awaited_once_with(123, 456, private_key.get_secret_value())
 
 

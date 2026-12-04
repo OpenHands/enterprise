@@ -51,7 +51,10 @@ class ProviderToken(BaseModel):
     token: SecretStr | None = Field(default=None)
     user_id: str | None = Field(default=None)
     host: str | None = Field(default=None)
-    allow_token_in_url: bool = Field(default=True, exclude=True)
+    # Resolved fresh by the app server on each request (a service account's
+    # admin-managed connection): never embedded in a Git URL, and never refreshed
+    # through the linked-account token stores, which hold nothing for it.
+    managed: bool = Field(default=False, exclude=True)
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -672,7 +675,7 @@ class ProviderHandler:
             git_token = provider_token.token
             if git_token:
                 token_value = git_token.get_secret_value()
-                if not provider_token.allow_token_in_url:
+                if provider_token.managed:
                     if provider == ProviderType.GITHUB:
                         return f'{protocol}://{domain}/{repo_name}.git'
                     if provider == ProviderType.BITBUCKET_DATA_CENTER:

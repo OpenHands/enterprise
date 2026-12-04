@@ -110,7 +110,7 @@ class ServiceAccountGitConnectionService:
             token=SecretStr(token),
             user_id=None,
             host=connection.host,
-            allow_token_in_url=False,
+            managed=True,
         )
 
     async def _validate_github_credentials(

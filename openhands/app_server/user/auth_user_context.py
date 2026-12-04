@@ -209,6 +209,12 @@ class AuthUserContext(UserContext):
         self, provider_type: ProviderType, git_provider_id: int | None = None
     ) -> str | None:
         provider_handler = await self.get_provider_handler(git_provider_id)
+        provider_token = provider_handler.provider_tokens.get(provider_type)
+        if provider_token is None:
+            return None
+        if provider_token.managed:
+            managed_token = provider_token.token
+            return managed_token.get_secret_value() if managed_token else None
         service = provider_handler.get_service(provider_type)
         token = await service.get_latest_token()
         if isinstance(token, SecretStr):
