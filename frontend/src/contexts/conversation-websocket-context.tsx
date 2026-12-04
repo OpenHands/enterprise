@@ -971,7 +971,10 @@ export function ConversationWebSocketProvider({
           ? queued
           : null;
 
-      if (currentSocket?.readyState !== WebSocket.OPEN || queuedRetry) {
+      if (
+        currentSocket?.readyState !== WebSocket.OPEN ||
+        (trajectoryIngress && queuedRetry)
+      ) {
         if (retryId) {
           const error = new Error(
             "Message acceptance is unconfirmed. Retry after reconnecting.",

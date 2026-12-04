@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Request
 from pydantic import TypeAdapter
-from sqlalchemy import JSON, String, delete, func, select
+from sqlalchemy import JSON, String, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
@@ -16,6 +16,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from openhands.agent_server.models import ImageContent, TextContent
 from openhands.app_server.pending_messages.pending_message_models import (
     PendingMessage,
+    PendingMessageDeliveryStatus,
     PendingMessageResponse,
 )
 from openhands.app_server.services.injector import Injector, InjectorState
@@ -40,6 +41,7 @@ class StoredPendingMessage(Base):
     created_at: Mapped[datetime] = mapped_column(
         UtcDateTime, server_default=func.now(), index=True
     )
+    delivery_status: Mapped[str | None] = mapped_column(String(20))
 
 
 class PendingMessageService(ABC):
@@ -66,6 +68,16 @@ class PendingMessageService(ABC):
 
     @abstractmethod
     async def delete_message(self, conversation_id: str, message_id: str) -> None: ...
+
+    @abstractmethod
+    async def claim_message_delivery(
+        self, conversation_id: str, message_id: str
+    ) -> bool: ...
+
+    @abstractmethod
+    async def allow_message_retry(
+        self, conversation_id: str, message_id: str
+    ) -> None: ...
 
     @abstractmethod
     async def delete_messages_for_conversation(self, conversation_id: str) -> int:
@@ -173,6 +185,11 @@ class SQLPendingMessageService(PendingMessageService):
                 role=msg.role,
                 content=_content_type_adapter.validate_python(msg.content),
                 created_at=msg.created_at,
+                delivery_status=(
+                    PendingMessageDeliveryStatus(msg.delivery_status)
+                    if msg.delivery_status is not None
+                    else None
+                ),
             )
             for msg in stored_messages
         ]
@@ -191,6 +208,39 @@ class SQLPendingMessageService(PendingMessageService):
                 StoredPendingMessage.conversation_id == conversation_id,
                 StoredPendingMessage.id == message_id,
             )
+        )
+        await self.db_session.commit()
+
+    async def claim_message_delivery(
+        self, conversation_id: str, message_id: str
+    ) -> bool:
+        claimed = await self.db_session.scalar(
+            update(StoredPendingMessage)
+            .where(
+                StoredPendingMessage.conversation_id == conversation_id,
+                StoredPendingMessage.id == message_id,
+                or_(
+                    StoredPendingMessage.delivery_status.is_(None),
+                    StoredPendingMessage.delivery_status
+                    == PendingMessageDeliveryStatus.RETRYABLE,
+                ),
+            )
+            .values(delivery_status=PendingMessageDeliveryStatus.UNCONFIRMED)
+            .returning(StoredPendingMessage.id)
+        )
+        await self.db_session.commit()
+        return claimed is not None
+
+    async def allow_message_retry(self, conversation_id: str, message_id: str) -> None:
+        await self.db_session.execute(
+            update(StoredPendingMessage)
+            .where(
+                StoredPendingMessage.conversation_id == conversation_id,
+                StoredPendingMessage.id == message_id,
+                StoredPendingMessage.delivery_status
+                == PendingMessageDeliveryStatus.UNCONFIRMED,
+            )
+            .values(delivery_status=PendingMessageDeliveryStatus.RETRYABLE)
         )
         await self.db_session.commit()
 

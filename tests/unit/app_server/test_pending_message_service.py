@@ -5,6 +5,8 @@ covering message queuing, retrieval, counting, deletion, and
 conversation_id updates against the test database.
 """
 
+import asyncio
+import json
 from types import SimpleNamespace
 from typing import AsyncGenerator
 from uuid import uuid4
@@ -28,11 +30,13 @@ from openhands.app_server.app_conversation.sql_app_conversation_start_task_servi
 from openhands.app_server.event_callback import trajectory_router
 from openhands.app_server.pending_messages import pending_message_router
 from openhands.app_server.pending_messages.pending_message_models import (
+    PendingMessageDeliveryStatus,
     PendingMessageResponse,
 )
 from openhands.app_server.pending_messages.pending_message_service import (
     SQLPendingMessageService,
 )
+from openhands.app_server.sandbox.sandbox_models import AGENT_SERVER, SandboxStatus
 
 
 @pytest.fixture
@@ -302,6 +306,205 @@ class TestSQLPendingMessageService:
         assert len(messages2) == 1
         assert messages1[0].content[0].text == 'Conv1 msg'
         assert messages2[0].content[0].text == 'Conv2 msg'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('failure', 'attempts', 'retained'),
+    [
+        ('none', 1, None),
+        ('temporary_connect', 2, None),
+        ('connect', 2, PendingMessageDeliveryStatus.RETRYABLE),
+        ('http_500', 1, PendingMessageDeliveryStatus.UNCONFIRMED),
+        ('read_timeout', 1, PendingMessageDeliveryStatus.UNCONFIRMED),
+    ],
+)
+async def test_ordinary_queue_drains_later_messages_after_a_failed_send(
+    service, monkeypatch, failure, attempts, retained
+):
+    monkeypatch.delenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', raising=False)
+    conversation_id = uuid4()
+    task_id = uuid4()
+    queue_url = f'/conversations/task-{task_id.hex}/pending-messages'
+    app = FastAPI()
+    app.include_router(pending_message_router.router)
+    app.dependency_overrides[
+        pending_message_router.pending_message_service_dependency.dependency
+    ] = lambda: service
+    app.dependency_overrides[
+        pending_message_router.start_task_service_dependency.dependency
+    ] = lambda: None
+    app.dependency_overrides[
+        pending_message_router.conversation_info_service_dependency.dependency
+    ] = lambda: None
+    app.dependency_overrides[
+        pending_message_router.user_context_dependency.dependency
+    ] = lambda: None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://enterprise'
+    ) as client:
+        message_ids = []
+        for position, text in enumerate(('first', 'middle', 'last'), start=1):
+            response = await client.post(
+                queue_url,
+                headers={'Idempotency-Key': 'legacy client value'},
+                json={'content': [{'type': 'text', 'text': text}]},
+            )
+            assert response.status_code == 201
+            assert response.json()['position'] == position
+            message_ids.append(response.json()['id'])
+
+    posts = []
+    saved = []
+    recovered = False
+
+    def agent(request):
+        body = json.loads(request.content)
+        text = body['content'][0]['text']
+        assert body == {
+            'role': 'user',
+            'content': [{'type': 'text', 'text': text, 'cache_prompt': False}],
+            'run': True,
+        }
+        assert request.url.path == f'/api/conversations/{conversation_id}/events'
+        assert request.headers['X-Session-API-Key'] == 'key'
+        assert trajectory_router.INGRESS_HEADER not in request.headers
+        posts.append(text)
+        if text == 'middle' and not recovered:
+            if failure == 'connect' or (
+                failure == 'temporary_connect' and posts.count('middle') == 1
+            ):
+                raise httpx.ConnectError('connection refused', request=request)
+            if failure == 'read_timeout':
+                saved.append(text)
+                raise httpx.ReadTimeout('response lost', request=request)
+            if failure == 'http_500':
+                return httpx.Response(500)
+        saved.append(text)
+        return httpx.Response(200, json={'success': True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(agent)) as client:
+        app_service = SimpleNamespace(
+            pending_message_service=service, httpx_client=client
+        )
+        args = (app_service, task_id, conversation_id, 'http://sandbox', 'key')
+        await LiveStatusAppConversationService._process_pending_messages(*args)
+        assert posts == ['first', *(['middle'] * attempts), 'last']
+        pending = await service.get_pending_messages(str(conversation_id))
+        assert await service.count_pending_messages(f'task-{task_id.hex}') == 0
+        if retained is None:
+            assert pending == []
+        else:
+            assert [(row.id, row.delivery_status) for row in pending] == [
+                (message_ids[1], retained)
+            ]
+            assert pending[0].content[0].text == 'middle'
+        recovered = True
+        await LiveStatusAppConversationService._process_pending_messages(*args)
+
+    if retained == PendingMessageDeliveryStatus.RETRYABLE:
+        assert posts[-2:] == ['last', 'middle']
+        assert saved == ['first', 'last', 'middle']
+        assert await service.get_pending_messages(str(conversation_id)) == []
+    elif retained == PendingMessageDeliveryStatus.UNCONFIRMED:
+        assert posts == ['first', 'middle', 'last']
+        assert [
+            row.id for row in await service.get_pending_messages(str(conversation_id))
+        ] == [message_ids[1]]
+    else:
+        assert saved == ['first', 'middle', 'last']
+
+
+@pytest.mark.asyncio
+async def test_only_one_worker_can_claim_a_pending_message(service, async_engine):
+    queue_id = str(uuid4())
+    message = await service.add_message(queue_id, [TextContent(text='queued')])
+    sessions = async_sessionmaker(async_engine, expire_on_commit=False)
+
+    async def claim():
+        async with sessions() as session:
+            worker = SQLPendingMessageService(db_session=session)
+            return await worker.claim_message_delivery(queue_id, message.id)
+
+    assert sorted(await asyncio.gather(claim(), claim())) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
+    service, monkeypatch
+):
+    monkeypatch.delenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', raising=False)
+    conversation_id = uuid4()
+    queue_id = str(conversation_id)
+    unresolved = await service.add_message(queue_id, [TextContent(text='uncertain')])
+    retryable = await service.add_message(queue_id, [TextContent(text='unsent')])
+    for row in (unresolved, retryable):
+        assert await service.claim_message_delivery(queue_id, row.id)
+        assert not await service.claim_message_delivery(queue_id, row.id)
+    await service.allow_message_retry(queue_id, retryable.id)
+
+    user_id = 'another-user'
+    app = FastAPI()
+    app.include_router(pending_message_router.router)
+    app.dependency_overrides[
+        pending_message_router.pending_message_service_dependency.dependency
+    ] = lambda: service
+    app.dependency_overrides[
+        pending_message_router.conversation_info_service_dependency.dependency
+    ] = lambda: SimpleNamespace(get_app_conversation_info=get_conversation)
+    app.dependency_overrides[
+        pending_message_router.user_context_dependency.dependency
+    ] = lambda: SimpleNamespace(get_user_id=get_user)
+    app.dependency_overrides[
+        pending_message_router.sandbox_service_dependency.dependency
+    ] = lambda: SimpleNamespace(get_sandbox=get_sandbox)
+
+    async def get_conversation(lookup_id):
+        assert lookup_id == conversation_id
+        return SimpleNamespace(created_by_user_id='owner', sandbox_id='sandbox')
+
+    async def get_user():
+        return user_id
+
+    async def get_sandbox(sandbox_id):
+        assert sandbox_id == 'sandbox'
+        return SimpleNamespace(
+            status=SandboxStatus.RUNNING,
+            exposed_urls=[SimpleNamespace(name=AGENT_SERVER, url='http://sandbox')],
+            session_api_key='key',
+        )
+
+    posts = []
+
+    def agent(request):
+        assert request.url.path == f'/api/conversations/{conversation_id}/events'
+        posts.append(json.loads(request.content)['content'][0]['text'])
+        return httpx.Response(200, json={'success': True})
+
+    url = f'/conversations/{conversation_id}/pending-messages'
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(agent)) as sandbox_client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url='http://enterprise'
+        ) as client,
+    ):
+        app.dependency_overrides[
+            pending_message_router.httpx_client_dependency.dependency
+        ] = lambda: sandbox_client
+        assert (await client.get(url)).status_code == 404
+        assert (await client.post(f'{url}/{retryable.id}/retry')).status_code == 404
+
+        user_id = 'owner'
+        response = await client.get(url)
+        assert response.status_code == 200
+        assert [(row['id'], row['delivery_status']) for row in response.json()] == [
+            (unresolved.id, 'unconfirmed'),
+            (retryable.id, 'retryable'),
+        ]
+        assert (await client.post(f'{url}/{unresolved.id}/retry')).status_code == 409
+        assert (await client.post(f'{url}/{retryable.id}/retry')).status_code == 204
+        assert [row['id'] for row in (await client.get(url)).json()] == [unresolved.id]
+    assert posts == ['unsent']
 
 
 @pytest.mark.asyncio

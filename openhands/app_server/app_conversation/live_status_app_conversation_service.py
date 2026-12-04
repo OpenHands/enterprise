@@ -128,6 +128,9 @@ from openhands.app_server.integrations.service_types import SuggestedTask
 from openhands.app_server.mcp.mcp_secret_references import (
     mcp_server_secret_references,
 )
+from openhands.app_server.pending_messages.pending_message_delivery import (
+    deliver_pending_message,
+)
 from openhands.app_server.pending_messages.pending_message_service import (
     PendingMessageService,
 )
@@ -4397,6 +4400,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         pending = await self.pending_message_service.get_pending_messages(conversation)
         url = f'{agent_server_url}/api/conversations/{conversation}/events'
         headers = {'X-Session-API-Key': session_api_key}
+        if not enrolled(conversation_id):
+            for message in pending:
+                await deliver_pending_message(
+                    self.pending_message_service,
+                    self.httpx_client,
+                    url,
+                    headers,
+                    message,
+                )
+            return
+
         for message in pending:
             body = {
                 'role': message.role,
@@ -4404,23 +4418,15 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 'run': True,
             }
             try:
-                if enrolled(conversation_id):
-                    ingress = TrajectoryIngress(
-                        conversation_id, owner, UUID(message.id)
+                ingress = TrajectoryIngress(conversation_id, owner, UUID(message.id))
+                try:
+                    await forward_ingress_message(
+                        self.httpx_client, url, body, headers, ingress, 'queued'
                     )
-                    try:
-                        await forward_ingress_message(
-                            self.httpx_client, url, body, headers, ingress, 'queued'
-                        )
-                    except httpx.HTTPError:
-                        await forward_ingress_message(
-                            self.httpx_client, url, body, headers, ingress, 'queued'
-                        )
-                else:
-                    response = await self.httpx_client.post(
-                        url, json=body, headers=headers, timeout=30.0
+                except httpx.HTTPError:
+                    await forward_ingress_message(
+                        self.httpx_client, url, body, headers, ingress, 'queued'
                     )
-                    response.raise_for_status()
                 await self.pending_message_service.delete_message(
                     conversation, message.id
                 )
