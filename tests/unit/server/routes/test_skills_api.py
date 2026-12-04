@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
-from openhands.sdk.context import AgentContext
 from pydantic import SecretStr
 
 from openhands.app_server.app import app
@@ -41,6 +40,7 @@ from openhands.app_server.utils.bounded_git import (
     GitRefError,
     GitTimeoutError,
 )
+from openhands.sdk.context import AgentContext
 
 
 class MockUserAuth(UserAuth):
