@@ -641,6 +641,7 @@ export const SETTINGS_HANDLERS = [
           import.meta.env.VITE_MOCK_ORG_MCP_SERVERS === "true",
         enable_org_sandbox_specs:
           import.meta.env.VITE_MOCK_ORG_SANDBOX_SPECS === "true",
+        enable_audit_log: import.meta.env.VITE_MOCK_AUDIT_LOG === "true",
       },
       providers_configured: [],
       maintenance_start_time: null,

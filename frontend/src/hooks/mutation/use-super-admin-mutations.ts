@@ -337,3 +337,11 @@ export const useSetOrgSandboxSpecsEnabled = () =>
     description: "Let Org Admins manage Sandbox Specs",
     configFlags: ["enable_org_sandbox_specs"],
   });
+
+/** Writes the ``ENABLE_AUDIT_LOG`` database flag. */
+export const useSetAuditLogEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_AUDIT_LOG",
+    description: "Show Org Owners and Admins the Audit Log",
+    configFlags: ["enable_audit_log"],
+  });
