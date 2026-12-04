@@ -195,6 +195,10 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
         'POST',
         '/api/v1/conversations/{conversation_id}/pending-messages/{message_id}/retry',
     ): _RUN_NEEDS,
+    (
+        'POST',
+        '/api/v1/conversations/{conversation_id}/pending-messages/{message_id}/resolve',
+    ): 'reconciles one retained message in a conversation owned by the caller',
     ('POST', '/api/v1/sandboxes'): _RUN_NEEDS,
     ('POST', '/api/v1/sandboxes/start-with-agent-profile'): _RUN_NEEDS,
     ('POST', '/api/v1/sandboxes/{sandbox_id}/pause'): _RUN_NEEDS,
