@@ -849,6 +849,9 @@ class Settings(BaseModel):
     # ``LiveStatusAppConversationServiceInjector.sandbox_grouping_strategy``),
     # and ultimately to ``SandboxGroupingStrategy.NO_GROUPING``.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
+    # The sandbox spec a user saved in Application settings before the setting
+    # was removed (OHE-4264). Nothing reads it: a new sandbox takes its spec
+    # from the Agent Profile (see ``active_agent_profile_sandbox_spec_id``).
     default_sandbox_spec_id: str | None = None
     llm_profiles: LLMProfiles = Field(
         default_factory=LLMProfiles,

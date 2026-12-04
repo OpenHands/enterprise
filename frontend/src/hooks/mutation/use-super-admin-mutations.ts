@@ -329,3 +329,11 @@ export const useSetCanvasAppsEnabled = () =>
     description: "Enable Agent Canvas Apps",
     configFlags: ["enable_canvas_apps"],
   });
+
+/** Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag. */
+export const useSetOrgSandboxSpecsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_ORG_SANDBOX_SPECS",
+    description: "Let Org Admins manage Sandbox Specs",
+    configFlags: ["enable_org_sandbox_specs"],
+  });

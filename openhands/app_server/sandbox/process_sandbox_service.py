@@ -92,7 +92,6 @@ class ProcessSandboxService(SandboxService):
     agent_server_module: str
     health_check_path: str
     httpx_client: httpx.AsyncClient
-    default_sandbox_spec_id: str | None = None
 
     def __post_init__(self):
         """Initialize the service after dataclass creation."""
@@ -326,7 +325,6 @@ class ProcessSandboxService(SandboxService):
         # Get sandbox spec
         sandbox_spec = await resolve_sandbox_spec(
             sandbox_spec_id,
-            self.default_sandbox_spec_id,
             self.sandbox_spec_service,
             _logger,
             agent_profile_spec_lookup(None, profile_sandbox),
@@ -481,7 +479,6 @@ class ProcessSandboxServiceInjector(SandboxServiceInjector):
             get_user_context(state, request) as user_context,
         ):
             user_id = await user_context.get_user_id()
-            default_sandbox_spec_id = await user_context.get_default_sandbox_spec_id()
             yield ProcessSandboxService(
                 user_id=user_id,
                 sandbox_spec_service=sandbox_spec_service,
@@ -491,5 +488,4 @@ class ProcessSandboxServiceInjector(SandboxServiceInjector):
                 agent_server_module=self.agent_server_module,
                 health_check_path=self.health_check_path,
                 httpx_client=httpx_client,
-                default_sandbox_spec_id=default_sandbox_spec_id,
             )

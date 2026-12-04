@@ -243,6 +243,7 @@ class RemoteSandboxService(SandboxService):
             created_at=stored.created_at,
             status_detail=runtime.get('status_detail') if runtime else None,
             last_termination=runtime.get('last_termination') if runtime else None,
+            from_warm_pool=runtime.get('from_warm_pool') if runtime else None,
         )
 
     def _sync_session_api_key_hash(
@@ -640,10 +641,8 @@ class RemoteSandboxService(SandboxService):
             await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
 
             # Get sandbox spec
-            user_default_spec_id = await self.user_context.get_default_sandbox_spec_id()
             sandbox_spec = await resolve_sandbox_spec(
                 sandbox_spec_id,
-                user_default_spec_id,
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),

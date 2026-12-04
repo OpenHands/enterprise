@@ -255,10 +255,15 @@ class AzureDevOpsService(
 
 
 # Dynamic class loading to support custom implementations (e.g., SaaS)
-azure_devops_service_cls = os.environ.get(
-    'OPENHANDS_AZURE_DEVOPS_SERVICE_CLS',
-    'openhands.app_server.integrations.azure_devops.azure_devops_service.AzureDevOpsService',
-)
+def _azure_devops_service_cls() -> str:
+    """OPENHANDS_AZURE_DEVOPS_SERVICE_CLS when set (even blank), else the
+    deployment's OPENHANDS_AZURE_DEVOPS_DEFAULT_SERVICE_CLS, else the base class."""
+    return os.environ.get(
+        'OPENHANDS_AZURE_DEVOPS_SERVICE_CLS',
+        os.environ.get('OPENHANDS_AZURE_DEVOPS_DEFAULT_SERVICE_CLS')
+        or 'openhands.app_server.integrations.azure_devops.azure_devops_service.AzureDevOpsService',
+    )
+
 
 # Lazy loading to avoid circular imports
 _azure_devops_service_impl = None
@@ -269,7 +274,7 @@ def get_azure_devops_service_impl():
     global _azure_devops_service_impl
     if _azure_devops_service_impl is None:
         _azure_devops_service_impl = get_impl(  # type: ignore[misc]
-            AzureDevOpsService, azure_devops_service_cls
+            AzureDevOpsService, _azure_devops_service_cls()
         )
     return _azure_devops_service_impl
 

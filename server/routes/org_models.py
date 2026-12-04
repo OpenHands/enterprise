@@ -232,7 +232,9 @@ class OrgResponse(BaseModel):
     id: str
     name: str
     contact_name: str
-    contact_email: str
+    # Nullable in the database (personal workspaces can have none). Always
+    # present in the payload; ``OrgCreate`` still requires one on create.
+    contact_email: str | None
     conversation_expiration: int | None = None
     remote_runtime_resource_factor: int | None = None
     billing_margin: float | None = None
@@ -276,7 +278,7 @@ class OrgResponse(BaseModel):
             id=str(org.id),
             name=org.name,
             contact_name=org.contact_name,  # type: ignore[arg-type]
-            contact_email=org.contact_email,  # type: ignore[arg-type]
+            contact_email=org.contact_email,
             conversation_expiration=org.conversation_expiration,
             remote_runtime_resource_factor=org.remote_runtime_resource_factor,
             billing_margin=org.billing_margin,

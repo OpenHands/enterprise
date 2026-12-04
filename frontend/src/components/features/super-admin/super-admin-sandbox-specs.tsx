@@ -6,6 +6,7 @@ import { OrgModal } from "#/components/shared/modals/org-modal";
 import { useDeleteSandboxSpec } from "#/hooks/mutation/use-sandbox-spec-mutations";
 import { useSuperAdminSandboxSpecs } from "#/hooks/query/use-super-admin-sandbox-specs";
 import type { SandboxSpec } from "#/api/sandbox-specs-service/sandbox-specs.types";
+import LinkExternalIcon from "#/icons/link-external.svg?react";
 import { I18nKey } from "#/i18n/declaration";
 import {
   SUPER_ADMIN_NAV_ITEMS,
@@ -18,6 +19,9 @@ import {
   SuperAdminTable,
 } from "./super-admin-chrome";
 import { summarizeResources } from "./sandbox-spec-form";
+
+const CUSTOM_IMAGE_DOCS_URL =
+  "https://docs.openhands.dev/enterprise/custom-sandbox-images/building-custom-images";
 
 const navCopy = () =>
   SUPER_ADMIN_NAV_ITEMS.find(
@@ -60,7 +64,26 @@ export function SuperAdminSandboxSpecs() {
     >
       <SuperAdminPageHeader
         title={t(copy.text)}
-        subtitle={t(copy.subtitle)}
+        subtitle={
+          <>
+            {t(copy.subtitle)}{" "}
+            <a
+              data-testid="super-admin-sandbox-specs-docs-link"
+              href={CUSTOM_IMAGE_DOCS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 underline underline-offset-2"
+            >
+              {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_IMAGE_DOCS_LINK)}
+              <LinkExternalIcon
+                width={12}
+                height={12}
+                color="currentColor"
+                aria-hidden="true"
+              />
+            </a>
+          </>
+        }
         action={
           <BrandButton
             type="button"

@@ -133,6 +133,20 @@ describe("Super Admin Sandbox Specs page", () => {
     ).toBeInTheDocument();
   });
 
+  it("links to the docs on building a custom image, opening them in a new tab", async () => {
+    renderPage();
+
+    const docsLink = await screen.findByRole("link", {
+      name: "SUPER_ADMIN$SANDBOX_SPEC_IMAGE_DOCS_LINK",
+    });
+
+    expect(docsLink).toHaveAttribute(
+      "href",
+      "https://docs.openhands.dev/enterprise/custom-sandbox-images/building-custom-images",
+    );
+    expect(docsLink).toHaveAttribute("target", "_blank");
+  });
+
   it("opens the create page from the add button", async () => {
     const user = userEvent.setup();
     renderPage();
