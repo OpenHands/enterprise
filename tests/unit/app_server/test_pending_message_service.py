@@ -7,13 +7,15 @@ conversation_id updates against the test database.
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import AsyncGenerator
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from google.api_core.exceptions import ServiceUnavailable
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.agent_server.models import TextContent
@@ -27,7 +29,10 @@ from openhands.app_server.app_conversation.live_status_app_conversation_service 
 from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
     SQLAppConversationStartTaskService,
 )
-from openhands.app_server.event_callback import trajectory_router
+from openhands.app_server.event_callback import (
+    trajectory_ingress_outbox,
+    trajectory_router,
+)
 from openhands.app_server.pending_messages import pending_message_router
 from openhands.app_server.pending_messages.pending_message_models import (
     PendingMessageDeliveryStatus,
@@ -54,6 +59,14 @@ async def async_session(async_engine) -> AsyncGenerator[AsyncSession, None]:
 def service(async_session) -> SQLPendingMessageService:
     """Create a SQLPendingMessageService instance for testing."""
     return SQLPendingMessageService(db_session=async_session)
+
+
+@pytest.fixture
+def ingress_outbox(async_session_maker, monkeypatch):
+    async def get_sessions():
+        return async_session_maker
+
+    monkeypatch.setattr(trajectory_ingress_outbox, 'ingress_sessions', get_sessions)
 
 
 @pytest.fixture
@@ -509,7 +522,7 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
 
 @pytest.mark.asyncio
 async def test_queue_recovers_with_original_reference_and_keeps_later_rows(
-    service, sample_content, monkeypatch, tmp_path
+    service, sample_content, monkeypatch, tmp_path, ingress_outbox
 ):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
@@ -532,6 +545,16 @@ async def test_queue_recovers_with_original_reference_and_keeps_later_rows(
             )
         reference = request.headers[trajectory_router.INGRESS_HEADER]
         posts.append(reference)
+        ingress = trajectory_router.TrajectoryIngress(
+            conversation_id, 'owner', UUID(reference)
+        )
+        assert await ingress.read(
+            'requested'
+        ) == trajectory_router.ingress_message_evidence(
+            json.loads(request.content), 'queued'
+        )
+        assert await ingress.read('dispatched') is not None
+        assert await ingress.read('accepted') is None
         if not available:
             return httpx.Response(503)
         return httpx.Response(
@@ -545,15 +568,53 @@ async def test_queue_recovers_with_original_reference_and_keeps_later_rows(
         recovered = await service.get_pending_messages(str(conversation_id))
         assert [row.id for row in recovered] == [first.id, second.id]
         assert set(posts) == {first.id.replace('-', '')}
+        first_ingress = trajectory_router.TrajectoryIngress(
+            conversation_id, 'owner', UUID(first.id)
+        )
+        assert await first_ingress.read('ambiguous') == {}
+        assert await first_ingress.read('completed') is None
         available = True
         await LiveStatusAppConversationService._process_pending_messages(*arguments)
     assert posts[-2:] == [first.id.replace('-', ''), second.id.replace('-', '')]
     assert await service.get_pending_messages(str(conversation_id)) == []
+    for row in (first, second):
+        ingress = trajectory_router.TrajectoryIngress(
+            conversation_id, 'owner', UUID(row.id)
+        )
+        accepted = await ingress.read('accepted')
+        assert accepted is not None
+        assert accepted['event_id'] == ingress.reference.hex
+        assert await ingress.read('completed') == {}
+        assert await ingress.read_archive('accepted') is None
+    phases = []
+
+    async def publish(entry):
+        phases.append((entry.reference, entry.phase))
+        await trajectory_router.publish_ingress(entry)
+
+    while await trajectory_ingress_outbox.publish_next_ingress(publish):
+        pass
+    assert phases == [
+        (UUID(first.id), phase)
+        for phase in ('requested', 'dispatched', 'ambiguous', 'accepted', 'completed')
+    ] + [
+        (UUID(second.id), phase)
+        for phase in ('requested', 'dispatched', 'accepted', 'completed')
+    ]
+    for row in (first, second):
+        ingress = trajectory_router.TrajectoryIngress(
+            conversation_id, 'owner', UUID(row.id)
+        )
+        accepted = await ingress.read_archive('accepted')
+        assert accepted is not None
+        assert accepted['conversation_id'] == str(conversation_id)
+        assert accepted['event_id'] == ingress.reference.hex
+        assert await ingress.read_archive('completed') is not None
 
 
 @pytest.mark.asyncio
-async def test_enrolled_queue_is_in_object_inventory_before_http_acceptance(
-    service, async_session, monkeypatch, tmp_path
+async def test_enrolled_queue_inventory_survives_archive_outage_before_dispatch(
+    service, async_session, monkeypatch, tmp_path, ingress_outbox
 ):
     from unittest.mock import AsyncMock
 
@@ -576,7 +637,11 @@ async def test_enrolled_queue_is_in_object_inventory_before_http_acceptance(
     )
     store = archive.DirectoryStore(tmp_path)
     monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(target))
-    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+
+    def unavailable(_prefix):
+        raise ServiceUnavailable('simulated outage')
+
+    monkeypatch.setattr(trajectory_router, '_configured_store', unavailable)
     app = FastAPI()
     app.include_router(pending_message_router.router)
     app.dependency_overrides[
@@ -594,6 +659,16 @@ async def test_enrolled_queue_is_in_object_inventory_before_http_acceptance(
     aliases = [f'task-{task.id.hex}', str(target)]
     references = [uuid4(), uuid4()]
     content = {'content': [{'type': 'text', 'text': 'queued before startup'}]}
+    expected = trajectory_router.ingress_message_evidence(
+        {
+            'role': 'user',
+            'content': [
+                TextContent(text='queued before startup').model_dump(mode='json')
+            ],
+            'run': True,
+        },
+        'queued',
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url='http://test'
     ) as client:
@@ -607,9 +682,8 @@ async def test_enrolled_queue_is_in_object_inventory_before_http_acceptance(
             receipt = await trajectory_router.TrajectoryIngress(
                 target, owner, reference
             ).read('requested')
-            assert receipt['conversation_id'] == str(target)
-            assert receipt['channel'] == 'queued'
-            assert store.head(f'{reference.hex}/dispatched.json') is None
+            assert receipt == expected
+            assert store.head(f'{reference.hex}/requested.json') is None
             assert (
                 await client.post(address, headers=headers, json=content)
             ).json() == response.json()
@@ -618,6 +692,25 @@ async def test_enrolled_queue_is_in_object_inventory_before_http_acceptance(
         )
         assert ordinary_response.status_code == 201
         assert ordinary_response.json()['queued']
-        assert len(list(tmp_path.glob('*/requested.json'))) == 2
+    now = datetime.now(UTC)
+    assert await trajectory_ingress_outbox.publish_next_ingress(
+        trajectory_router.publish_ingress, now=now
+    )
+    assert not list(tmp_path.glob('*/requested.json'))
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    for _ in references:
+        assert await trajectory_ingress_outbox.publish_next_ingress(
+            trajectory_router.publish_ingress, now=now + timedelta(seconds=2)
+        )
+    assert len(list(tmp_path.glob('*/requested.json'))) == 2
+    for reference in references:
+        ingress = trajectory_router.TrajectoryIngress(target, owner, reference)
+        assert await ingress.read_archive('requested') == {
+            **expected,
+            'conversation_id': str(target),
+            'ingress_ref': reference.hex,
+            'phase': 'requested',
+        }
+        assert await ingress.read_archive('dispatched') is None
     pending = await service.get_pending_messages(str(target))
     assert {row.id for row in pending} == {str(reference) for reference in references}
