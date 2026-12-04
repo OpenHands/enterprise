@@ -142,6 +142,12 @@ class WebClientFeatureFlags(BaseModel):
     # flag a Super Admin sets, never from the environment. Default False, so
     # only Super Admins manage sandbox specs until one turns it on.
     enable_org_sandbox_specs: bool = False
+    # Audit log (OHE-4287): when true, the settings shell shows Org Owners and
+    # Admins the "Audit log" page and the server serves
+    # /api/organizations/{org_id}/audit-events (403 otherwise). Events are
+    # recorded whether or not this is on. Database-only: resolved per request
+    # from the ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
+    enable_audit_log: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')
