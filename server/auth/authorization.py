@@ -78,6 +78,8 @@ class Permission(str, Enum):
     # LLM Settings
     VIEW_LLM_SETTINGS = 'view_llm_settings'
     EDIT_LLM_SETTINGS = 'edit_llm_settings'
+    # Members' keys for the org's customer-owned LLM gateway. Admin/Owner only.
+    MANAGE_ORG_LLM_GATEWAY_CREDENTIALS = 'manage_org_llm_gateway_credentials'
 
     # Billing
     VIEW_BILLING = 'view_billing'
@@ -159,6 +161,11 @@ class Permission(str, Enum):
     # ``superadmin`` super role.
     MANAGE_WARM_RUNTIMES = 'manage_warm_runtimes'
 
+    # Instance-level administration of customer-owned LLM gateway configurations
+    # (``gateway_config``). A gateway's address is a URL the server calls, so no
+    # org-scoped role implies it. Granted only to the ``superadmin`` super role.
+    MANAGE_LLM_GATEWAY = 'manage_llm_gateway'
+
 
 class RoleName(str, Enum):
     """Role names used in the system.
@@ -211,6 +218,7 @@ ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.MANAGE_API_KEYS,
             Permission.VIEW_LLM_SETTINGS,
             Permission.EDIT_LLM_SETTINGS,
+            Permission.MANAGE_ORG_LLM_GATEWAY_CREDENTIALS,
             Permission.VIEW_BILLING,
             Permission.ADD_CREDITS,
             # Organization Members
@@ -252,6 +260,7 @@ ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.MANAGE_API_KEYS,
             Permission.VIEW_LLM_SETTINGS,
             Permission.EDIT_LLM_SETTINGS,
+            Permission.MANAGE_ORG_LLM_GATEWAY_CREDENTIALS,
             Permission.VIEW_BILLING,
             Permission.ADD_CREDITS,
             # Organization Members
@@ -329,6 +338,8 @@ SUPER_ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.CREATE_SIGNUP_LINK,
             Permission.MANAGE_OAUTH_PROVIDERS,
             Permission.MANAGE_WARM_RUNTIMES,
+            Permission.MANAGE_LLM_GATEWAY,
+            Permission.MANAGE_ORG_LLM_GATEWAY_CREDENTIALS,
         ]
     ),
     RoleName.MEMBER: frozenset(),

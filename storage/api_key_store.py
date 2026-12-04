@@ -79,6 +79,12 @@ class ApiKeyStore:
         return name is not None and name.startswith(cls.SYSTEM_KEY_NAME_PREFIX)
 
     @classmethod
+    def is_sandbox_held_key_name(cls, name: str | None) -> bool:
+        """Keys created for a run and handed to its sandbox: the system
+        ``OPENHANDS_API_KEY`` and ``MCP_API_KEY``. Agent code can read them."""
+        return cls.is_system_key_name(name) or name == 'MCP_API_KEY'
+
+    @classmethod
     def make_system_key_name(cls, name: str) -> str:
         """Create a system key name with the appropriate prefix.
 
