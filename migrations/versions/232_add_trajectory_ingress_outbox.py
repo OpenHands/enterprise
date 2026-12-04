@@ -71,4 +71,14 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(f'LOCK TABLE {_OUTBOX} IN ACCESS EXCLUSIVE MODE')
+    op.execute(
+        f"""
+        DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM {_OUTBOX} WHERE NOT published) THEN
+                RAISE EXCEPTION 'Cannot drop the trajectory outbox with unpublished receipts';
+            END IF;
+        END $$
+        """
+    )
     op.drop_table(_OUTBOX)

@@ -9,12 +9,10 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-import pytest_asyncio
 from botocore.exceptions import ClientError
 from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import Forbidden, ServiceUnavailable
 from google.auth.exceptions import RefreshError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
@@ -26,22 +24,6 @@ from openhands.app_server.event_callback import (
     trajectory_router,
     webhook_router,
 )
-
-
-@pytest_asyncio.fixture
-async def ingress_outbox(tmp_path, monkeypatch):
-    database = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "outbox.sqlite3"}')
-    table = trajectory_ingress_outbox.StoredTrajectoryIngress.__table__
-    async with database.begin() as connection:
-        await connection.run_sync(table.create)
-    sessions = async_sessionmaker(database, expire_on_commit=False)
-
-    async def get_sessions():
-        return sessions
-
-    monkeypatch.setattr(trajectory_ingress_outbox, 'ingress_sessions', get_sessions)
-    yield
-    await database.dispose()
 
 
 @pytest.mark.parametrize('representation', ['upper', 'compact', 'padded'])
@@ -268,7 +250,7 @@ async def test_forward_trajectory_ingress_distinguishes_sandbox_disabled(
 
 @pytest.mark.asyncio
 async def test_forwarded_receipt_reconciles_using_cloud_request(
-    monkeypatch, tmp_path, ingress_outbox
+    monkeypatch, tmp_path, app_db_session
 ):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
@@ -323,7 +305,7 @@ async def test_forwarded_receipt_reconciles_using_cloud_request(
 
 @pytest.mark.asyncio
 async def test_cloud_forwards_during_archive_outage_and_publishes_receipts_afterward(
-    monkeypatch, tmp_path, ingress_outbox
+    monkeypatch, tmp_path, app_db_session
 ):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
