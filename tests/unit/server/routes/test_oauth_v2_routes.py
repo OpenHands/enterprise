@@ -657,6 +657,35 @@ def test_check_git_provider_tests_the_token_against_its_own_gitlab(
     assert check.await_args.args[3] == 'gitlab.other.example.org'
 
 
+@pytest.mark.parametrize(
+    ('stored_host', 'provider_url', 'expected_host'),
+    [
+        (None, 'https://ghe.example.com', 'ghe.example.com'),
+        # The user's stored host is keyed by type, so it may be the other GitHub's.
+        ('ghe.example.com', 'https://github.com', 'github.com'),
+        ('ghe.example.com', 'https://ghe.other.example.org', 'ghe.other.example.org'),
+    ],
+    ids=['enterprise', 'cloud-ignores-enterprise-host', 'second-enterprise'],
+)
+def test_check_git_provider_tests_the_token_against_its_own_github(
+    client, app, stored_host, provider_url, expected_host
+):
+    """A GitHub Enterprise Server token is not sent to ``api.github.com``."""
+    _override_user_context(app, uuid4())
+    _override_secrets(
+        app,
+        Secrets(provider_tokens={ProviderType.GITHUB: ProviderToken(host=stored_host)}),
+    )
+    provider = _fake_provider(provider_id=2, category='github')
+    provider.details.authorization_url = f'{provider_url}/login/oauth/authorize'
+    provider.details.token_url = f'{provider_url}/login/oauth/access_token'
+    with _patch_check(provider, 'valid') as check:
+        response = client.post('/oauth/git-providers/2/check')
+
+    assert response.status_code == 200
+    assert check.await_args.args[3] == expected_host
+
+
 def test_check_git_provider_not_linked(client, app):
     _override_user_context(app, uuid4())
     _override_secrets(app, None)
