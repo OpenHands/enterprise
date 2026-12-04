@@ -109,7 +109,6 @@ def _fake_provider(
     is_idp: bool = False,
     client_secret: str | None = 'secret',
     userinfo_url: str | None = 'https://example.com/user',
-    legacy_keycloak_type: str | None = None,
     legacy_keycloak_git_provider_id: int | None = None,
     enabled: bool = True,
     attribute_mapping: dict[str, str] | None = None,
@@ -134,9 +133,6 @@ def _fake_provider(
         userinfo_url=userinfo_url,
         scopes=['repo'],
         permitted_drift_seconds=60,
-        legacy_keycloak_type=(
-            ProviderType(legacy_keycloak_type) if legacy_keycloak_type else None
-        ),
         legacy_keycloak_git_provider_id=legacy_keycloak_git_provider_id,
         attribute_mapping=attribute_mapping or {},
     )
@@ -886,11 +882,11 @@ class _FakeTokenStore:
         ]
 
 
-# ── callback login flow: legacy_keycloak_type git-provider token fetch ───────
+# ── callback login flow: legacy Keycloak git-provider token fetch ────────────
 
 
 def test_callback_login_legacy_keycloak_stores_real_git_token(client, jwt_svc):
-    """A login via a row with ``legacy_keycloak_type`` set also fetches the real
+    """A login via a row with ``legacy_keycloak_git_provider_id`` set also fetches the real
     GitHub token from Keycloak's broker endpoint and stores it under the
     git-provider row for that brand, in addition to the Keycloak
     token pair stored under the login row itself."""
@@ -898,11 +894,9 @@ def test_callback_login_legacy_keycloak_stores_real_git_token(client, jwt_svc):
         provider_id=1,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='github',
         legacy_keycloak_git_provider_id=42,
     )
-    git_provider = MagicMock()
-    git_provider.id = 42
+    git_provider = _fake_provider(provider_id=42, category='github')
     user_id = uuid4()
     token_response = {
         'access_token': 'kc-at',
@@ -982,7 +976,6 @@ def test_callback_login_legacy_keycloak_no_git_provider_row_is_graceful(
         provider_id=1,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='github',
         legacy_keycloak_git_provider_id=42,
     )
     user_id = uuid4()
@@ -1035,7 +1028,7 @@ def test_callback_login_legacy_keycloak_no_git_provider_row_is_graceful(
 
 
 def test_callback_login_non_legacy_keycloak_skips_broker_fetch(client, jwt_svc):
-    """A login IDP with no ``legacy_keycloak_type`` is unaffected -- no
+    """A login IDP with no ``legacy_keycloak_git_provider_id`` is unaffected -- no
     broker call, no git-provider row lookup."""
     provider = _fake_provider(provider_id=1, category='enterprise_sso', is_idp=True)
     user_id = uuid4()
@@ -2012,11 +2005,9 @@ def test_callback_legacy_keycloak_gitlab_login_syncs_after_storing_real_token(
         provider_id=1,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='gitlab',
         legacy_keycloak_git_provider_id=42,
     )
-    git_provider = MagicMock()
-    git_provider.id = 42
+    git_provider = _fake_provider(provider_id=42, category='gitlab')
     fake_user = MagicMock()
     fake_user.id = uuid4()
     fake_user.accepted_tos = datetime.now(timezone.utc)
@@ -2244,7 +2235,6 @@ def _legacy_login_provider():
         provider_id=7,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='github',
         legacy_keycloak_git_provider_id=42,
         base_url='https://kc.example.com',
     )
@@ -2298,8 +2288,7 @@ def _legacy_link_callback(
     Returns ``(response, link mock, token store class)``.
     """
     _FakeTokenStore.reset()
-    git_provider = MagicMock()
-    git_provider.id = 42
+    git_provider = _fake_provider(provider_id=42, category='github')
     with (
         patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
         _get_by_id_from({7: _legacy_login_provider(), 42: git_provider}),

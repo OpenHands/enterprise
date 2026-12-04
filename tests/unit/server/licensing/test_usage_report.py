@@ -350,7 +350,7 @@ async def test_sso_is_on_with_an_enabled_sso_login_provider(
         (_oidc(), True, False),
         (PasswordProviderDetails(), True, True),
         (_oidc(provider_type=ProviderType.GITHUB), True, True),
-        (_oidc(legacy_keycloak_type=ProviderType.GITHUB), True, True),
+        (_oidc(legacy_keycloak_git_provider_id=1), True, True),
         (_oidc(client_id='keycloak-client'), True, True),
     ],
     ids=['disabled', 'not-login', 'password', 'git', 'keycloak-brand', 'keycloak'],

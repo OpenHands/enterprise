@@ -1,10 +1,17 @@
-"""Point each legacy Keycloak login IDP at the git provider it federates.
+"""Replace ``legacy_keycloak_type`` with ``legacy_keycloak_git_provider_id``.
 
-A row with ``details.legacy_keycloak_type`` set was matched to its git-provider
-row by brand alone, which picks the wrong row once two git providers share a
-``provider_type`` (GitHub Cloud and GitHub Enterprise Server). This sets
-``details.legacy_keycloak_git_provider_id`` to the lowest-``id`` git-provider
-row of that brand, the row the brand-only lookup returned until now.
+A legacy Keycloak login IDP row was matched to its git-provider row by brand
+(``details.legacy_keycloak_type``) alone, which picks the wrong row once two
+git providers share a ``provider_type`` (GitHub Cloud and GitHub Enterprise
+Server). This points each such row at a git provider by id instead, and drops
+the brand. The id is the lowest-``id`` git-provider row of the brand, the row
+the brand-only lookup returned until now.
+
+A row whose brand has no git-provider row (an admin deleted it) gets no id and
+so stops being a legacy Keycloak login row.
+
+Downgrade restores ``legacy_keycloak_type`` from the referenced row's
+``provider_type``.
 
 Revision ID: 231
 Revises: 230
@@ -54,6 +61,17 @@ def upgrade() -> None:
             """
         )
     )
+    bind.execute(
+        sa.text(
+            """
+            UPDATE auth_providers
+            SET details = (details::jsonb - 'legacy_keycloak_type')::json,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE kind = 'OAuthProviderDetails'
+              AND jsonb_exists(details::jsonb, 'legacy_keycloak_type')
+            """
+        )
+    )
 
 
 def downgrade() -> None:
@@ -64,13 +82,28 @@ def downgrade() -> None:
     bind.execute(
         sa.text(
             """
-            UPDATE auth_providers
+            UPDATE auth_providers AS idp
             SET details = (
-                    details::jsonb - 'legacy_keycloak_git_provider_id'
+                    idp.details::jsonb
+                    || jsonb_build_object(
+                        'legacy_keycloak_type', git.details ->> 'provider_type'
+                    )
                 )::json,
                 updated_at = CURRENT_TIMESTAMP
+            FROM auth_providers AS git
+            WHERE idp.kind = 'OAuthProviderDetails'
+              AND git.id = (idp.details ->> 'legacy_keycloak_git_provider_id')::integer
+            """
+        )
+    )
+    bind.execute(
+        sa.text(
+            """
+            UPDATE auth_providers
+            SET details = (details::jsonb - 'legacy_keycloak_git_provider_id')::json,
+                updated_at = CURRENT_TIMESTAMP
             WHERE kind = 'OAuthProviderDetails'
-              AND details ->> 'legacy_keycloak_git_provider_id' IS NOT NULL
+              AND jsonb_exists(details::jsonb, 'legacy_keycloak_git_provider_id')
             """
         )
     )

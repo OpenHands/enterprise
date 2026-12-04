@@ -1,8 +1,8 @@
-"""Real-DB tests for migration 231 (backfill ``legacy_keycloak_git_provider_id``).
+"""Real-DB tests for migration 231 (``legacy_keycloak_type`` -> git provider id).
 
 Each Keycloak-federated login row is pointed at the lowest-``id`` git-provider
 row of its brand, so a later git provider of the same brand is not mistaken
-for it.
+for it, and its ``legacy_keycloak_type`` is dropped.
 """
 
 from __future__ import annotations
@@ -46,12 +46,22 @@ def _details(engine: Engine, row_id: int) -> dict:
         ).scalar_one()
 
 
-def test_upgrade_points_keycloak_rows_at_the_first_git_provider_of_their_brand(
-    engine: Engine, test_database: postgres_testdb.TestDatabase
-):
+def _upgrade(test_database: postgres_testdb.TestDatabase) -> None:
+    postgres_testdb.run_alembic(
+        test_database.server, test_database.name, 'upgrade', '231'
+    )
+
+
+def _downgrade(test_database: postgres_testdb.TestDatabase) -> None:
     postgres_testdb.run_alembic(
         test_database.server, test_database.name, 'downgrade', '230'
     )
+
+
+def test_upgrade_points_keycloak_rows_at_the_first_git_provider_of_their_brand(
+    engine: Engine, test_database: postgres_testdb.TestDatabase
+):
+    _downgrade(test_database)
     github_cloud = _insert_oauth_row(
         engine, 'GitHub', False, {'provider_type': 'github'}
     )
@@ -70,25 +80,20 @@ def test_upgrade_points_keycloak_rows_at_the_first_git_provider_of_their_brand(
         {'provider_type': 'enterprise_sso', 'legacy_keycloak_type': 'gitlab'},
     )
 
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '231'
-    )
+    _upgrade(test_database)
 
-    assert (
-        _details(engine, keycloak_github)['legacy_keycloak_git_provider_id']
-        == github_cloud
-    )
-    assert (
-        _details(engine, keycloak_gitlab)['legacy_keycloak_git_provider_id'] == gitlab
-    )
+    github_details = _details(engine, keycloak_github)
+    assert github_details['legacy_keycloak_git_provider_id'] == github_cloud
+    assert 'legacy_keycloak_type' not in github_details
+    gitlab_details = _details(engine, keycloak_gitlab)
+    assert gitlab_details['legacy_keycloak_git_provider_id'] == gitlab
+    assert 'legacy_keycloak_type' not in gitlab_details
 
 
 def test_upgrade_leaves_other_rows_alone(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '230'
-    )
+    _downgrade(test_database)
     git_provider = _insert_oauth_row(
         engine, 'GitHub', False, {'provider_type': 'github'}
     )
@@ -105,6 +110,20 @@ def test_upgrade_leaves_other_rows_alone(
             'legacy_keycloak_git_provider_id': 999,
         },
     )
+
+    _upgrade(test_database)
+
+    assert 'legacy_keycloak_git_provider_id' not in _details(engine, git_provider)
+    assert 'legacy_keycloak_git_provider_id' not in _details(engine, plain_login)
+    already_set_details = _details(engine, already_set)
+    assert already_set_details['legacy_keycloak_git_provider_id'] == 999
+    assert 'legacy_keycloak_type' not in already_set_details
+
+
+def test_upgrade_drops_the_type_of_a_row_whose_git_provider_is_gone(
+    engine: Engine, test_database: postgres_testdb.TestDatabase
+):
+    _downgrade(test_database)
     no_git_row = _insert_oauth_row(
         engine,
         'Log in with Bitbucket',
@@ -112,22 +131,17 @@ def test_upgrade_leaves_other_rows_alone(
         {'provider_type': 'enterprise_sso', 'legacy_keycloak_type': 'bitbucket'},
     )
 
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '231'
-    )
+    _upgrade(test_database)
 
-    assert 'legacy_keycloak_git_provider_id' not in _details(engine, git_provider)
-    assert 'legacy_keycloak_git_provider_id' not in _details(engine, plain_login)
-    assert _details(engine, already_set)['legacy_keycloak_git_provider_id'] == 999
-    assert 'legacy_keycloak_git_provider_id' not in _details(engine, no_git_row)
+    details = _details(engine, no_git_row)
+    assert 'legacy_keycloak_git_provider_id' not in details
+    assert 'legacy_keycloak_type' not in details
 
 
-def test_downgrade_removes_the_field(
+def test_downgrade_restores_the_type_from_the_referenced_git_provider(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '230'
-    )
+    _downgrade(test_database)
     _insert_oauth_row(engine, 'GitHub', False, {'provider_type': 'github'})
     keycloak = _insert_oauth_row(
         engine,
@@ -135,14 +149,10 @@ def test_downgrade_removes_the_field(
         True,
         {'provider_type': 'enterprise_sso', 'legacy_keycloak_type': 'github'},
     )
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '231'
-    )
+    _upgrade(test_database)
     assert 'legacy_keycloak_git_provider_id' in _details(engine, keycloak)
 
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '230'
-    )
+    _downgrade(test_database)
 
     details = _details(engine, keycloak)
     assert 'legacy_keycloak_git_provider_id' not in details

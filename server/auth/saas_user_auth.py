@@ -1016,7 +1016,11 @@ class SaasUserAuth(UserAuth):
             if details.provider_type in GIT_PROVIDER_TYPES:
                 result.linked_provider_types.add(details.provider_type)
             name = details.named_secret
-            if not name or details.legacy_keycloak_type or name in seen_names:
+            if (
+                not name
+                or details.legacy_keycloak_git_provider_id is not None
+                or name in seen_names
+            ):
                 continue
             seen_names.add(name)
             result.secrets.append(
@@ -1050,7 +1054,7 @@ class SaasUserAuth(UserAuth):
         if (
             not isinstance(details, OAuthProviderDetails)
             or not details.named_secret
-            or details.legacy_keycloak_type
+            or details.legacy_keycloak_git_provider_id is not None
         ):
             return None
         try:
