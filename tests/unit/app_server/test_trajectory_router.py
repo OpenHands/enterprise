@@ -4,20 +4,22 @@ import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
 from botocore.exceptions import ClientError
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import Forbidden, ServiceUnavailable
+from google.auth.exceptions import RefreshError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
 )
+from openhands.app_server.errors import AuthError
 from openhands.app_server.event.aws_event_service import AwsEventServiceInjector
 from openhands.app_server.event_callback import (
     trajectory_ingress_outbox,
@@ -77,6 +79,7 @@ async def test_rotated_sandbox_key_is_denied_by_receiver(monkeypatch):
         )
     assert response.status_code == 401
     assert response.json()['detail'] == 'Invalid session API key'
+    assert trajectory_router.TRAJECTORY_ERROR_HEADER not in response.headers
 
 
 @pytest.mark.asyncio
@@ -112,9 +115,13 @@ async def test_trajectory_writes_require_a_sandbox_session_key(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('failure', 'denied'),
+    ('failure', 'detail', 'warning'),
     [
-        (Forbidden('private backend detail'), True),
+        (
+            Forbidden('private backend detail'),
+            'Trajectory archive storage access denied',
+            'Check backend credentials and permissions.',
+        ),
         (
             ClientError(
                 {
@@ -126,13 +133,23 @@ async def test_trajectory_writes_require_a_sandbox_session_key(
                 },
                 'HeadObject',
             ),
-            True,
+            'Trajectory archive storage access denied',
+            'Check backend credentials and permissions.',
         ),
-        (ServiceUnavailable('private backend detail'), False),
+        (
+            RefreshError('private backend detail'),
+            'Trajectory archive storage credentials unavailable',
+            'Trajectory archive storage credential refresh failed.',
+        ),
+        (
+            ServiceUnavailable('private backend detail'),
+            'Trajectory archive is unavailable',
+            None,
+        ),
     ],
 )
 async def test_watermark_reports_storage_access_denial_safely(
-    failure, denied, monkeypatch, caplog
+    failure, detail, warning, monkeypatch, caplog
 ):
     pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
     conversation = uuid4()
@@ -155,13 +172,98 @@ async def test_watermark_reports_storage_access_denial_safely(
 
     assert response.status_code == 503
     assert response.headers['Retry-After'] == '2'
-    assert response.json()['detail'] == (
-        'Trajectory archive storage access denied'
-        if denied
-        else 'Trajectory archive is unavailable'
-    )
-    assert ('Check backend credentials and permissions.' in caplog.text) is denied
+    assert response.json()['detail'] == detail
+    diagnostics = [
+        record.message
+        for record in caplog.records
+        if record.name == trajectory_router.__name__
+    ]
+    assert bool(diagnostics) is bool(warning)
+    if warning:
+        assert warning in diagnostics[0]
     assert 'private backend detail' not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('lookup', 'status', 'marker'),
+    [
+        ('owned', 404, 'capture-disabled'),
+        ('missing_owner', 404, None),
+        ('missing_conversation', 503, None),
+        ('wrong_sandbox', 401, None),
+    ],
+)
+async def test_cloud_disabled_marker_requires_a_registered_owned_conversation(
+    lookup, status, marker, monkeypatch
+):
+    monkeypatch.delenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', raising=False)
+    conversation = uuid4()
+    sandbox = SimpleNamespace(id='sandbox', created_by_user_id='owner')
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.valid_sandbox] = lambda: sandbox
+
+    async def lookup_conversation(conversation_id, current_sandbox, *, allow_missing):
+        assert conversation_id == conversation and current_sandbox is sandbox
+        assert not allow_missing
+        if lookup == 'missing_conversation':
+            raise HTTPException(404)
+        if lookup == 'wrong_sandbox':
+            raise AuthError()
+        return AppConversationInfo(
+            id=conversation_id,
+            sandbox_id=sandbox.id,
+            created_by_user_id='owner' if lookup == 'owned' else None,
+        )
+
+    monkeypatch.setattr(trajectory_router, 'sandbox_conversation', lookup_conversation)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.put(
+            f'/webhooks/trajectories/{conversation}/{uuid4()}/ingress/{uuid4()}',
+            json={'phase': 'accepted', 'kind': 'run'},
+        )
+
+    assert response.status_code == status
+    assert response.headers.get(trajectory_router.TRAJECTORY_ERROR_HEADER) == marker
+    if marker:
+        assert response.json()['detail'] == 'Trajectory capture is disabled in Cloud'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('marker', 'detail'),
+    [
+        ('capture-disabled', 'Trajectory capture is disabled in Agent Server'),
+        (None, 'Sandbox trajectory ingress precondition failed'),
+    ],
+)
+async def test_forward_trajectory_ingress_distinguishes_sandbox_disabled(
+    marker, detail
+):
+    headers = {'X-OpenHands-Trajectory-Error': marker} if marker else {}
+    ingress = AsyncMock(spec=trajectory_router.TrajectoryIngress)
+    ingress.reference = uuid4()
+    transport = httpx.MockTransport(lambda _: httpx.Response(412, headers=headers))
+    message = {'role': 'user', 'content': [], 'run': True}
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(HTTPException) as failure:
+            await trajectory_router.forward_ingress_message(
+                client,
+                'http://sandbox/api/conversations/example',
+                message,
+                {},
+                ingress,
+                'api',
+            )
+
+    assert failure.value.status_code == 412 and failure.value.detail == detail
+    ingress.write.assert_awaited_once_with(
+        'cancelled', trajectory_router.ingress_message_evidence(message, 'api')
+    )
+    ingress.ambiguous.assert_not_awaited()
 
 
 @pytest.mark.asyncio

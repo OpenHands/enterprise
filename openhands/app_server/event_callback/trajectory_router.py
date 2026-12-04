@@ -16,7 +16,11 @@ from botocore.exceptions import (
 )
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from google.api_core.exceptions import Forbidden, GoogleAPIError, Unauthorized
-from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
+from google.auth.exceptions import (
+    DefaultCredentialsError,
+    GoogleAuthError,
+    RefreshError,
+)
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -52,6 +56,8 @@ from openhands.app_server.user_auth.user_auth import AuthType
 
 INGRESS_HEADER = 'X-OpenHands-Trajectory-Ingress'
 EVENT_ID_HEADER = 'X-OpenHands-Trajectory-Event-ID'
+TRAJECTORY_ERROR_HEADER = 'X-OpenHands-Trajectory-Error'
+CAPTURE_DISABLED = 'capture-disabled'
 
 router = APIRouter(prefix='/webhooks/trajectories')
 logger = logging.getLogger(__name__)
@@ -60,7 +66,10 @@ _STORE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OS
 
 
 def _retryable(detail: str, cause: Exception | None = None) -> HTTPException:
-    if isinstance(
+    if isinstance(cause, RefreshError):
+        logger.warning('Trajectory archive storage credential refresh failed.')
+        detail = 'Trajectory archive storage credentials unavailable'
+    elif isinstance(
         cause,
         (
             Forbidden,
@@ -94,8 +103,6 @@ async def enrolled_conversation(
     conversation_id: UUID,
     sandbox: Annotated[SandboxRecord, Depends(valid_sandbox)],
 ) -> AppConversationInfo:
-    if not enrolled(conversation_id):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, 'Trajectory capture is disabled')
     try:
         info = await sandbox_conversation(conversation_id, sandbox, allow_missing=False)
     except HTTPException as exc:
@@ -104,6 +111,12 @@ async def enrolled_conversation(
         raise
     if not info.created_by_user_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, 'Trajectory owner is missing')
+    if not enrolled(conversation_id):
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            'Trajectory capture is disabled in Cloud',
+            headers={TRAJECTORY_ERROR_HEADER: CAPTURE_DISABLED},
+        )
     return info
 
 
@@ -350,6 +363,12 @@ async def require_ingress_support(
         )
 
 
+def sandbox_ingress_precondition_detail(response: httpx.Response) -> str:
+    if response.headers.get(TRAJECTORY_ERROR_HEADER) == CAPTURE_DISABLED:
+        return 'Trajectory capture is disabled in Agent Server'
+    return 'Sandbox trajectory ingress precondition failed'
+
+
 def ingress_message_evidence(message: dict[str, Any], channel: str) -> dict[str, Any]:
     return {
         'kind': 'input',
@@ -391,7 +410,7 @@ async def forward_ingress_message(
             await ingress.write('cancelled', evidence)
             raise HTTPException(
                 status.HTTP_412_PRECONDITION_FAILED,
-                'Sandbox trajectory capture is disabled for this conversation',
+                sandbox_ingress_precondition_detail(exc.response),
             ) from exc
         await ingress.ambiguous()
         raise

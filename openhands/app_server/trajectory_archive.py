@@ -3,6 +3,8 @@ from collections.abc import Iterable
 from functools import lru_cache
 from itertools import batched
 from pathlib import PurePosixPath
+from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from botocore.exceptions import ClientError
@@ -285,8 +287,37 @@ class S3Archive(_ArchivePrefix):
                 raise OSError('Trajectory head changed during publish') from exc
 
 
+_S3_FAILED_PROBE_TTL = 60
+_s3_probe_cache_lock = Lock()
+
+
+class _S3ProbeState:
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.supported = False
+        self.retry_at: float | None = None
+
+
 @lru_cache(maxsize=32)
+def _s3_probe_state(_client: Any, _bucket: str) -> _S3ProbeState:
+    return _S3ProbeState()
+
+
 def require_s3_conditional_writes(client: Any, bucket: str) -> None:
+    with _s3_probe_cache_lock:
+        state = _s3_probe_state(client, bucket)
+    with state.lock:
+        if state.supported:
+            return
+        if state.retry_at is None or monotonic() >= state.retry_at:
+            state.supported = _probe_s3_conditional_writes(client, bucket)
+            if state.supported:
+                return
+            state.retry_at = monotonic() + _S3_FAILED_PROBE_TTL
+        raise OSError('Trajectory storage requires conditional S3 writes')
+
+
+def _probe_s3_conditional_writes(client: Any, bucket: str) -> bool:
     probe = dict(
         Bucket=bucket, Key='trajectory-pilot/conditional-write-probe', Body=b'1'
     )
@@ -306,4 +337,5 @@ def require_s3_conditional_writes(client: Any, bucket: str) -> None:
             if exc.response['ResponseMetadata']['HTTPStatusCode'] != 412:
                 raise
         else:
-            raise OSError('Trajectory storage requires conditional S3 writes')
+            return False
+    return True

@@ -1231,6 +1231,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 ingress_channel,
                 input_checksum,
                 require_ingress_support,
+                sandbox_ingress_precondition_detail,
             )
 
             ingress = None
@@ -1287,7 +1288,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     if exc.response.status_code == 412:
                         await ingress.write('cancelled', evidence)
                         raise SandboxError(
-                            'Sandbox trajectory capture is disabled for this conversation'
+                            sandbox_ingress_precondition_detail(exc.response)
                         ) from exc
                     await ingress.ambiguous()
                 # A custom image that 500s on create is usually an openhands-sdk
