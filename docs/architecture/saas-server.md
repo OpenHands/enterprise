@@ -61,6 +61,34 @@ copyable invite links instead).
 | `SMTP_USE_TLS` | StartTLS upgrade (ignored if SSL) | `true` |
 
 
+### Trajectory ingress outbox
+
+The Cloud trajectory publisher records unresolved publication gaps in PostgreSQL.
+Monitor the `trajectory_ingress_gap_backlog` JSON log and its `unresolved_gap_count`
+field. Each value is a database-wide snapshot, so use the latest or maximum value
+across replicas. The `trajectory_ingress_gap_parked` and
+`trajectory_ingress_gap_recovered` logs identify individual gaps by outbox sequence.
+
+The publisher parks a receipt on a terminal error or after 24 failures. If it
+exhausts the retry budget on a transient error, it makes one more attempt an
+hour later. Later receipts for the same reference wait for the missing phase.
+Previously parked receipts appear with `reason=unknown` and use manual recovery.
+After fixing the underlying issue, use the app server's database configuration
+to inspect gaps or requeue a parked sequence.
+
+```bash
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --after-sequence 123
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox 123
+```
+
+After seven days, published receipts are eligible for compaction into one
+PostgreSQL row per reference. Replay checks and forwarded receipt validation
+need the phase evidence, such as input digests and event identifiers, even
+when object storage is unavailable. Cleanup purges published receipts for
+deleted conversations. It preserves unpublished receipts through deletion
+so a storage outage cannot erase recorded evidence before publication.
+
 # Areas that are BRITTLE!
 
 ## User ID vs User Token

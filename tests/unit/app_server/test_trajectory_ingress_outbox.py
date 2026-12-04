@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -17,7 +18,10 @@ pytestmark = pytest.mark.usefixtures('app_db_session')
 
 async def test_four_drainers_preserve_reference_order_with_a_parked_predecessor(
     async_session_maker,
+    caplog,
+    capsys,
 ):
+    caplog.set_level(logging.INFO, logger=outbox.__name__)
     conversation = uuid4()
     references = [uuid4() for _ in range(5)]
     blocked = references[0]
@@ -60,8 +64,17 @@ async def test_four_drainers_preserve_reference_order_with_a_parked_predecessor(
         )
         assert parked is not None
         assert not parked.published and parked.failures == 1
+        assert parked.parked_reason == 'HTTP 409' and not parked.retry_scheduled
+    await outbox.print_ingress_gaps()
+    assert capsys.readouterr().out == (
+        f'sequence={parked.sequence} phase=requested attempts=1 reason=HTTP 409 '
+        'retry_at=manual\n'
+    )
+    await outbox.print_ingress_gaps(after_sequence=parked.sequence)
+    assert capsys.readouterr().out == ''
     assert await outbox.retry_parked_ingress(parked.sequence)
     assert not await outbox.retry_parked_ingress(parked.sequence)
+    await outbox.maintain_ingress_outbox(now=now)
 
     recovered = []
 
@@ -73,6 +86,21 @@ async def test_four_drainers_preserve_reference_order_with_a_parked_predecessor(
     assert recovered == [
         (blocked, phase)
         for phase in ('requested', 'dispatched', 'accepted', 'completed')
+    ]
+    await outbox.maintain_ingress_outbox(now=now)
+    assert [
+        record.unresolved_gap_count
+        for record in caplog.records
+        if record.message == 'trajectory_ingress_gap_backlog'
+    ] == [1, 0]
+    assert [
+        (record.message, record.sequence, record.phase)
+        for record in caplog.records
+        if record.message
+        in {'trajectory_ingress_gap_parked', 'trajectory_ingress_gap_recovered'}
+    ] == [
+        ('trajectory_ingress_gap_parked', parked.sequence, 'requested'),
+        ('trajectory_ingress_gap_recovered', parked.sequence, 'requested'),
     ]
 
 
@@ -103,8 +131,16 @@ async def test_retry_budget_and_unexpected_failure_do_not_block_other_refs(
         assert await outbox.publish_next_ingress(
             publish, now=now + timedelta(minutes=retry)
         )
-    assert not await outbox.publish_next_ingress(publish, now=now + timedelta(days=1))
+    recovery_at = (
+        now + timedelta(minutes=outbox._MAX_FAILURES - 1) + outbox._PARKED_RETRY_DELAY
+    )
+    assert not await outbox.publish_next_ingress(
+        publish, now=recovery_at - timedelta(seconds=1)
+    )
     assert attempts.count(broken) == outbox._MAX_FAILURES
+    assert await outbox.publish_next_ingress(publish, now=recovery_at)
+    assert not await outbox.publish_next_ingress(publish, now=now + timedelta(days=1))
+    assert attempts.count(broken) == outbox._MAX_FAILURES + 1
     assert await outbox.read_ingress('owner', conversation, broken, 'requested') == {
         'proof': 'preserve'
     }
@@ -115,7 +151,58 @@ async def test_retry_budget_and_unexpected_failure_do_not_block_other_refs(
             )
         )
         assert broken_row is not None and broken_row.parked and not broken_row.published
+        assert not broken_row.retry_scheduled
     assert 'private provider response' not in caplog.text
+
+
+async def test_delayed_recovery_preserves_deleted_conversation_evidence(
+    async_session_maker, monkeypatch
+):
+    monkeypatch.setattr(outbox, '_MAX_FAILURES', 1)
+    conversation, reference = uuid4(), uuid4()
+    evidence = {'proof': 'preserve'}
+    now = datetime.now(UTC) + timedelta(seconds=2)
+    async with async_session_maker.begin() as session:
+        session.add(StoredConversationMetadata(conversation_id=str(conversation)))
+    assert await outbox.enqueue_ingress(
+        'owner', conversation, reference, 'requested', evidence
+    )
+
+    async def unavailable(_entry):
+        raise HTTPException(503)
+
+    assert await outbox.publish_next_ingress(unavailable, now=now)
+    async with async_session_maker.begin() as session:
+        await session.execute(update(StoredConversationMetadata).values(deleted_at=now))
+    assert await outbox.enqueue_ingress(
+        'owner', conversation, reference, 'accepted', evidence
+    )
+    await outbox.maintain_ingress_outbox(now=now)
+    assert (
+        await outbox.read_ingress('owner', conversation, reference, 'requested')
+        == evidence
+    )
+    assert (
+        await outbox.read_ingress('owner', conversation, reference, 'accepted')
+        == evidence
+    )
+
+    recovered = []
+
+    async def available(entry):
+        recovered.append(entry.phase)
+
+    recovery_at = now + outbox._PARKED_RETRY_DELAY
+    assert not await outbox.publish_next_ingress(
+        available, now=recovery_at - timedelta(seconds=1)
+    )
+    assert await outbox.publish_next_ingress(available, now=recovery_at)
+    assert await outbox.publish_next_ingress(available, now=recovery_at)
+    assert recovered == ['requested', 'accepted']
+    await outbox.maintain_ingress_outbox(now=recovery_at)
+    for model in (outbox.StoredTrajectoryIngress, outbox.StoredPublishedIngress):
+        async with async_session_maker() as session:
+            assert await session.scalar(select(func.count()).select_from(model)) == 0
 
 
 async def test_compaction_replays_idempotently_and_removes_deleted_conversations(
@@ -136,7 +223,7 @@ async def test_compaction_replays_idempotently_and_removes_deleted_conversations
 
     for _ in phases:
         assert await outbox.publish_next_ingress(publish, now=now)
-    await outbox.prune_published_ingress(now=now + timedelta(days=8))
+    await outbox.maintain_ingress_outbox(now=now + timedelta(days=8))
     async with async_session_maker() as session:
         history = await session.scalar(select(outbox.StoredPublishedIngress))
         assert history is not None and history.receipts == phases
@@ -170,7 +257,7 @@ async def test_compaction_replays_idempotently_and_removes_deleted_conversations
     async with async_session_maker.begin() as session:
         await session.execute(update(StoredConversationMetadata).values(deleted_at=now))
 
-    await outbox.prune_published_ingress(now=now)
+    await outbox.maintain_ingress_outbox(now=now)
     assert (
         await outbox.read_ingress('owner', conversation, reference, 'requested') is None
     )
@@ -236,6 +323,47 @@ async def test_enqueue_waiting_on_compaction_cannot_admit_duplicate(
     assert not await outbox.publish_next_ingress(publish)
 
 
+async def test_migration_adopts_a_preexisting_parked_gap(
+    async_session_maker, test_database, capsys
+):
+    async def migrate(command, revision):
+        await asyncio.to_thread(
+            postgres_testdb.run_alembic,
+            test_database.server,
+            test_database.name,
+            command,
+            revision,
+        )
+
+    conversation, reference = uuid4(), uuid4()
+    evidence = {'proof': 'preserve'}
+    assert await outbox.enqueue_ingress(
+        'owner', conversation, reference, 'requested', evidence
+    )
+
+    async def conflict(_entry):
+        raise HTTPException(409)
+
+    assert await outbox.publish_next_ingress(conflict)
+    await migrate('downgrade', '234')
+    async with async_session_maker() as session:
+        sequence = await session.scalar(
+            text('SELECT sequence FROM trajectory_ingress_outbox WHERE parked')
+        )
+    await migrate('upgrade', 'head')
+    await outbox.print_ingress_gaps()
+    assert capsys.readouterr().out == (
+        f'sequence={sequence} phase=requested attempts=1 reason=unknown retry_at=manual\n'
+    )
+    assert await outbox.retry_parked_ingress(sequence)
+
+    async def publish(entry):
+        assert entry.evidence == evidence
+
+    assert await outbox.publish_next_ingress(publish)
+    assert not await outbox.publish_next_ingress(publish)
+
+
 async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_loss(
     async_session_maker,
     test_database,
@@ -249,7 +377,7 @@ async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_los
         pass
 
     assert await outbox.publish_next_ingress(publish)
-    await outbox.prune_published_ingress(now=datetime.now(UTC) + timedelta(days=8))
+    await outbox.maintain_ingress_outbox(now=datetime.now(UTC) + timedelta(days=8))
     assert await outbox.enqueue_ingress(
         'owner', conversation, reference, 'accepted', {'proof': 'unpublished'}
     )

@@ -32,11 +32,13 @@ from openhands.app_server.utils.sql_utils import Base, UtcDateTime
 logger = logging.getLogger(__name__)
 _MAX_FAILURES = 24
 _RETRYABLE_CLIENT_ERRORS = {408, 425, 429}
+_PARKED_RETRY_DELAY = timedelta(hours=1)
 _PUBLISH_TIMEOUT = 30
 _PUBLISHED_RETENTION = timedelta(days=7)
 _CLEANUP_INTERVAL = 60
 _CLEANUP_BATCH_SIZE = 1000
 _CLEANUP_LOCK = 0x4F4854494E475245
+_GAP_LIST_PAGE_SIZE = 100
 
 
 class StoredTrajectoryIngress(Base):
@@ -55,6 +57,8 @@ class StoredTrajectoryIngress(Base):
     failures: Mapped[int] = mapped_column(default=0)
     ready_at: Mapped[datetime] = mapped_column(UtcDateTime, server_default=func.now())
     parked: Mapped[bool] = mapped_column(default=False)
+    parked_reason: Mapped[str | None]
+    retry_scheduled: Mapped[bool] = mapped_column(default=False)
     published_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
 
 
@@ -166,6 +170,7 @@ async def publish_next_ingress(
 ) -> bool:
     due = now or datetime.now(UTC)
     sessions = await ingress_sessions()
+    gap_log: tuple[int, str, dict[str, Any]] | None = None
     async with sessions.begin() as session:
         row = StoredTrajectoryIngress
         earlier = aliased(row)
@@ -173,7 +178,7 @@ async def publish_next_ingress(
             select(row)
             .where(
                 ~row.published,
-                ~row.parked,
+                ~row.parked | row.retry_scheduled,
                 row.ready_at <= due,
                 ~exists().where(
                     ~earlier.published,
@@ -190,6 +195,8 @@ async def publish_next_ingress(
         entry = await session.scalar(statement)
         if entry is None:
             return False
+        was_gap = entry.parked or entry.parked_reason is not None
+        entry.retry_scheduled = False
         try:
             async with asyncio.timeout(_PUBLISH_TIMEOUT):
                 await publish(entry)
@@ -199,22 +206,50 @@ async def publish_next_ingress(
             terminal = (
                 code is not None and code < 500 and code not in _RETRYABLE_CLIENT_ERRORS
             )
+            reason = f'HTTP {code}' if code is not None else type(exc).__name__
             entry.parked = terminal or entry.failures >= _MAX_FAILURES
-            entry.ready_at = (now or datetime.now(UTC)) + timedelta(
-                seconds=min(60, 2 ** min(entry.failures, 6)),
+            entry.retry_scheduled = not terminal and entry.failures == _MAX_FAILURES
+            delay = (
+                _PARKED_RETRY_DELAY
+                if entry.retry_scheduled
+                else timedelta(seconds=min(60, 2 ** min(entry.failures, 6)))
             )
-            if entry.parked or entry.failures in (1, 4, 16):
+            entry.ready_at = (now or datetime.now(UTC)) + delay
+            if entry.parked:
+                entry.parked_reason = reason
+                gap_log = (
+                    logging.WARNING,
+                    'trajectory_ingress_gap_parked',
+                    {
+                        'sequence': entry.sequence,
+                        'phase': entry.phase,
+                        'reason': reason,
+                        'attempts': entry.failures,
+                        'retry_scheduled': entry.retry_scheduled,
+                    },
+                )
+            elif entry.failures in (1, 4, 16):
                 logger.warning(
-                    'Trajectory receipt upload failed (sequence=%d, reason=%s, attempts=%d, parked=%s)',
+                    'Trajectory receipt upload failed (sequence=%d, reason=%s, attempts=%d)',
                     entry.sequence,
-                    f'HTTP {code}' if code is not None else type(exc).__name__,
+                    reason,
                     entry.failures,
-                    entry.parked,
                 )
         else:
             entry.published = True
             entry.published_at = now or datetime.now(UTC)
-        return True
+            entry.parked = False
+            entry.parked_reason = None
+            if was_gap:
+                gap_log = (
+                    logging.INFO,
+                    'trajectory_ingress_gap_recovered',
+                    {'sequence': entry.sequence, 'phase': entry.phase},
+                )
+    if gap_log is not None:
+        level, message, fields = gap_log
+        logger.log(level, message, extra=fields)
+    return True
 
 
 async def retry_parked_ingress(sequence: int) -> bool:
@@ -225,11 +260,48 @@ async def retry_parked_ingress(sequence: int) -> bool:
             await session.scalar(
                 update(row)
                 .where(row.sequence == sequence, row.parked, ~row.published)
-                .values(parked=False, failures=0, ready_at=func.now())
+                .values(
+                    parked=False,
+                    parked_reason=func.coalesce(row.parked_reason, 'unknown'),
+                    retry_scheduled=False,
+                    failures=0,
+                    ready_at=func.now(),
+                )
                 .returning(row.sequence)
             )
             is not None
         )
+
+
+def _unresolved_gap():
+    row = StoredTrajectoryIngress
+    return ~row.published & (row.parked | row.parked_reason.is_not(None))
+
+
+async def print_ingress_gaps(after_sequence: int = 0) -> None:
+    sessions = await ingress_sessions()
+    row = StoredTrajectoryIngress
+    async with sessions() as session:
+        gaps = await session.execute(
+            select(
+                row.sequence,
+                row.phase,
+                row.failures,
+                row.parked_reason,
+                row.parked,
+                row.retry_scheduled,
+                row.ready_at,
+            )
+            .where(_unresolved_gap(), row.sequence > after_sequence)
+            .order_by(row.sequence)
+            .limit(_GAP_LIST_PAGE_SIZE)
+        )
+        for sequence, phase, failures, reason, parked, scheduled, ready_at in gaps:
+            retry_at = ready_at.isoformat() if not parked or scheduled else 'manual'
+            print(
+                f'sequence={sequence} phase={phase} attempts={failures} '
+                f'reason={reason or "unknown"} retry_at={retry_at}'
+            )
 
 
 def _deleted_conversation(row):
@@ -239,7 +311,7 @@ def _deleted_conversation(row):
     )
 
 
-async def prune_published_ingress(*, now: datetime | None = None) -> None:
+async def maintain_ingress_outbox(*, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     sessions = await ingress_sessions()
     row = StoredTrajectoryIngress
@@ -296,11 +368,21 @@ async def prune_published_ingress(*, now: datetime | None = None) -> None:
         history_key = tuple_(history.owner, history.conversation_id, history.reference)
         removed = (
             select(history.owner, history.conversation_id, history.reference)
-            .where(_deleted_conversation(history))
-            .order_by(history.owner, history.conversation_id, history.reference)
+            .join(
+                StoredConversationMetadata,
+                StoredConversationMetadata.conversation_id
+                == cast(history.conversation_id, String),
+            )
+            .where(StoredConversationMetadata.deleted_at.is_not(None))
             .limit(_CLEANUP_BATCH_SIZE)
         )
         await session.execute(delete(history).where(history_key.in_(removed)))
+        gap_count = await session.scalar(
+            select(func.count()).select_from(row).where(_unresolved_gap())
+        )
+    logger.info(
+        'trajectory_ingress_gap_backlog', extra={'unresolved_gap_count': gap_count}
+    )
 
 
 async def publish_ingress_outbox(
@@ -313,7 +395,7 @@ async def publish_ingress_outbox(
         if loop.time() >= cleanup_at:
             cleanup_at = loop.time() + _CLEANUP_INTERVAL
             try:
-                await prune_published_ingress()
+                await maintain_ingress_outbox()
             except Exception as exc:
                 logger.warning(
                     'Trajectory outbox cleanup failed (%s)', type(exc).__name__
@@ -332,12 +414,15 @@ async def publish_ingress_outbox(
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(
-        description='Retry publication of a parked ingress receipt.'
-    )
+    parser = argparse.ArgumentParser(description='Inspect or retry ingress gaps.')
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--list', action='store_true', help='List unresolved gaps')
+    action.add_argument('sequence', type=int, nargs='?', help='Retry a parked sequence')
     parser.add_argument(
-        'sequence', type=int, help='Outbox sequence reported when publication parked'
+        '--after-sequence', type=int, default=0, help='Page through gaps'
     )
     args = parser.parse_args()
-    if not asyncio.run(retry_parked_ingress(args.sequence)):
+    if args.list:
+        asyncio.run(print_ingress_gaps(args.after_sequence))
+    elif not asyncio.run(retry_parked_ingress(args.sequence)):
         parser.exit(1, 'No parked ingress receipt with that sequence.\n')
