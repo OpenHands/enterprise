@@ -28,7 +28,7 @@ async def select_launch_default_llm(
     gw = await CustomerGatewayStore.get_enabled_org_gateway(credential_org_id)
     if gw is None or trigger not in INTERACTIVE_TRIGGERS:
         return None
-    alias = parse_profile(gw.profile, allow_http=settings.allow_http).default_alias
+    alias = parse_profile(gw.config, allow_http=settings.allow_http).default_alias
     if alias is None:
         return None
     try:

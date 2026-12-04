@@ -73,7 +73,7 @@ async def main(argv: list[str]) -> int:
         if gw is None:
             raise SystemExit(f'no gateway config found for org {a.org}')
         profile = parse_profile(
-            gw.profile, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
+            gw.config, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
         )
         unknown = [m for m in models if m not in profile.models]
         if unknown:

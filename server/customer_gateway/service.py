@@ -65,7 +65,7 @@ def _jwt():
 
 
 def _profile(gw: OrgGateway, settings: CustomerGatewaySettings) -> GatewayProfile:
-    return parse_profile(gw.profile, allow_http=settings.allow_http)
+    return parse_profile(gw.config, allow_http=settings.allow_http)
 
 
 async def get_sandbox(sandbox_id: str) -> SandboxInfo | None:
