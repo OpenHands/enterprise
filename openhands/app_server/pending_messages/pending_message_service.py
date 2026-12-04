@@ -1,6 +1,7 @@
 """Service for managing pending messages in SQL database."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, AsyncGenerator
@@ -10,13 +11,16 @@ from fastapi import Request
 from pydantic import TypeAdapter
 from sqlalchemy import (
     JSON,
+    Boolean,
     ColumnElement,
     String,
     and_,
     delete,
+    false,
     func,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert
@@ -38,6 +42,13 @@ _content_type_adapter: TypeAdapter[list[TextContent | ImageContent]] = TypeAdapt
     list[TextContent | ImageContent]
 )
 
+PENDING_MESSAGE_LIMIT = 10
+_QUEUE_LOCK_NAMESPACE = 0x4F485051
+
+
+class PendingMessageQueueFull(Exception):
+    pass
+
 
 class StoredPendingMessage(Base):
     """SQLAlchemy model for pending messages."""
@@ -52,6 +63,7 @@ class StoredPendingMessage(Base):
         UtcDateTime, server_default=func.now(), index=True
     )
     delivery_status: Mapped[str | None] = mapped_column(String(20))
+    owner_retry_only: Mapped[bool] = mapped_column(Boolean, server_default=false())
 
 
 class PendingMessageService(ABC):
@@ -65,23 +77,26 @@ class PendingMessageService(ABC):
         role: str = 'user',
         *,
         message_id: UUID | None = None,
+        record_request: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> PendingMessageResponse:
         """Queue a message for delivery when conversation becomes ready."""
 
     @abstractmethod
-    async def get_pending_messages(self, conversation_id: str) -> list[PendingMessage]:
-        """Get all pending messages for a conversation, ordered by created_at."""
+    async def get_pending_messages(
+        self, conversation_id: str, *, active_only: bool = False
+    ) -> list[PendingMessage]:
+        """Get pending messages in delivery order."""
 
     @abstractmethod
     async def count_pending_messages(self, conversation_id: str) -> int:
-        """Count pending messages for a conversation."""
+        """Count messages awaiting automatic delivery."""
 
     @abstractmethod
     async def delete_message(self, conversation_id: str, message_id: str) -> None: ...
 
     @abstractmethod
     async def claim_message_delivery(
-        self, conversation_id: str, message_id: str
+        self, conversation_id: str, message_id: str, *, owner_retry: bool = False
     ) -> bool: ...
 
     @abstractmethod
@@ -113,12 +128,21 @@ class SQLPendingMessageService(PendingMessageService):
     db_session: AsyncSession
 
     @staticmethod
-    def _active_queue(conversation_id: str) -> ColumnElement[bool]:
-        return and_(
-            StoredPendingMessage.conversation_id == conversation_id,
-            StoredPendingMessage.delivery_status.is_distinct_from(
-                PendingMessageDeliveryStatus.RESOLVED
-            ),
+    def _claimable_delivery(owner_retry: bool = False) -> ColumnElement[bool]:
+        retryable: ColumnElement[bool] = (
+            StoredPendingMessage.delivery_status
+            == PendingMessageDeliveryStatus.RETRYABLE
+        )
+        if not owner_retry:
+            retryable = and_(
+                retryable, StoredPendingMessage.owner_retry_only.is_(False)
+            )
+        return or_(StoredPendingMessage.delivery_status.is_(None), retryable)
+
+    async def _lock_queue(self, conversation_id: str) -> None:
+        await self.db_session.execute(
+            text('SELECT pg_advisory_xact_lock(:namespace, hashtext(:queue_id))'),
+            {'namespace': _QUEUE_LOCK_NAMESPACE, 'queue_id': conversation_id},
         )
 
     async def add_message(
@@ -128,6 +152,7 @@ class SQLPendingMessageService(PendingMessageService):
         role: str = 'user',
         *,
         message_id: UUID | None = None,
+        record_request: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> PendingMessageResponse:
         """Queue a message for delivery when conversation becomes ready."""
         # Create the pending message
@@ -138,10 +163,24 @@ class SQLPendingMessageService(PendingMessageService):
             content=content,
         )
 
-        # Count existing pending messages for position
-        count_stmt = select(func.count()).where(self._active_queue(conversation_id))
-        result = await self.db_session.execute(count_stmt)
-        position = result.scalar() or 0
+        await self._lock_queue(conversation_id)
+        position = await self._count_active_messages(conversation_id)
+        existing = (
+            await self.db_session.get(StoredPendingMessage, pending_message.id)
+            if message_id is not None
+            else None
+        )
+        if position >= PENDING_MESSAGE_LIMIT:
+            if existing is None or existing.conversation_id != conversation_id:
+                await self.db_session.rollback()
+                raise PendingMessageQueueFull
+
+        if record_request is not None:
+            try:
+                await record_request(self.db_session)
+            except Exception:
+                await self.db_session.rollback()
+                raise
 
         # Serialize content to JSON-compatible format for storage
         content_json = [item.model_dump() for item in content]
@@ -154,7 +193,7 @@ class SQLPendingMessageService(PendingMessageService):
             content=content_json,
             created_at=pending_message.created_at,
         )
-        if message_id is not None:
+        if message_id is not None and existing is None:
             inserted = await self.db_session.scalar(
                 insert(StoredPendingMessage)
                 .values(
@@ -171,15 +210,20 @@ class SQLPendingMessageService(PendingMessageService):
                 existing = await self.db_session.get(
                     StoredPendingMessage, stored_message.id
                 )
-                if existing is None or (
-                    existing.conversation_id != conversation_id
-                    or existing.role != role
-                    or existing.content != content_json
-                ):
+                if existing is None:
+                    await self.db_session.rollback()
                     raise ValueError('Pending message identity conflicts')
-                position = max(0, position - 1)
-        else:
+        elif message_id is None:
             self.db_session.add(stored_message)
+        if existing is not None:
+            if (
+                existing.conversation_id != conversation_id
+                or existing.role != role
+                or existing.content != content_json
+            ):
+                await self.db_session.rollback()
+                raise ValueError('Pending message identity conflicts')
+            position = max(0, position - 1)
         await self.db_session.commit()
 
         return PendingMessageResponse(
@@ -188,11 +232,20 @@ class SQLPendingMessageService(PendingMessageService):
             position=position + 1,
         )
 
-    async def get_pending_messages(self, conversation_id: str) -> list[PendingMessage]:
-        """Get all pending messages for a conversation, ordered by created_at."""
+    async def get_pending_messages(
+        self, conversation_id: str, *, active_only: bool = False
+    ) -> list[PendingMessage]:
+        """Get pending messages in delivery order."""
+        delivery = (
+            self._claimable_delivery()
+            if active_only
+            else StoredPendingMessage.delivery_status.is_distinct_from(
+                PendingMessageDeliveryStatus.RESOLVED
+            )
+        )
         stmt = (
             select(StoredPendingMessage)
-            .where(self._active_queue(conversation_id))
+            .where(StoredPendingMessage.conversation_id == conversation_id, delivery)
             .order_by(StoredPendingMessage.created_at.asc())
         )
         result = await self.db_session.execute(stmt)
@@ -215,10 +268,15 @@ class SQLPendingMessageService(PendingMessageService):
         ]
 
     async def count_pending_messages(self, conversation_id: str) -> int:
-        """Count pending messages for a conversation."""
-        count_stmt = select(func.count()).where(self._active_queue(conversation_id))
-        result = await self.db_session.execute(count_stmt)
-        return result.scalar() or 0
+        """Count messages awaiting automatic delivery."""
+        return await self._count_active_messages(conversation_id)
+
+    async def _count_active_messages(self, conversation_id: str) -> int:
+        stmt = select(func.count()).where(
+            StoredPendingMessage.conversation_id == conversation_id,
+            self._claimable_delivery(),
+        )
+        return await self.db_session.scalar(stmt) or 0
 
     async def delete_message(self, conversation_id: str, message_id: str) -> None:
         await self.db_session.execute(
@@ -250,26 +308,27 @@ class SQLPendingMessageService(PendingMessageService):
         return resolved is not None
 
     async def claim_message_delivery(
-        self, conversation_id: str, message_id: str
+        self, conversation_id: str, message_id: str, *, owner_retry: bool = False
     ) -> bool:
         claimed = await self.db_session.scalar(
             update(StoredPendingMessage)
             .where(
                 StoredPendingMessage.conversation_id == conversation_id,
                 StoredPendingMessage.id == message_id,
-                or_(
-                    StoredPendingMessage.delivery_status.is_(None),
-                    StoredPendingMessage.delivery_status
-                    == PendingMessageDeliveryStatus.RETRYABLE,
-                ),
+                self._claimable_delivery(owner_retry=owner_retry),
             )
-            .values(delivery_status=PendingMessageDeliveryStatus.UNCONFIRMED)
+            .values(
+                delivery_status=PendingMessageDeliveryStatus.UNCONFIRMED,
+                owner_retry_only=False,
+            )
             .returning(StoredPendingMessage.id)
         )
         await self.db_session.commit()
         return claimed is not None
 
     async def allow_message_retry(self, conversation_id: str, message_id: str) -> None:
+        await self._lock_queue(conversation_id)
+        active = await self._count_active_messages(conversation_id)
         await self.db_session.execute(
             update(StoredPendingMessage)
             .where(
@@ -278,7 +337,10 @@ class SQLPendingMessageService(PendingMessageService):
                 StoredPendingMessage.delivery_status
                 == PendingMessageDeliveryStatus.UNCONFIRMED,
             )
-            .values(delivery_status=PendingMessageDeliveryStatus.RETRYABLE)
+            .values(
+                delivery_status=PendingMessageDeliveryStatus.RETRYABLE,
+                owner_retry_only=active >= PENDING_MESSAGE_LIMIT,
+            )
         )
         await self.db_session.commit()
 

@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.agent_server.models import ImageContent, TextContent
 from openhands.app_server.app_conversation.app_conversation_info_service import (
@@ -40,6 +41,8 @@ from openhands.app_server.pending_messages.pending_message_models import (
     PendingMessageResponse,
 )
 from openhands.app_server.pending_messages.pending_message_service import (
+    PENDING_MESSAGE_LIMIT,
+    PendingMessageQueueFull,
     PendingMessageService,
 )
 from openhands.app_server.sandbox.sandbox_models import AGENT_SERVER, SandboxStatus
@@ -207,25 +210,32 @@ async def queue_pending_message(
                         id=row.id, queued=True, position=position
                     )
 
-    pending_count = await pending_service.count_pending_messages(conversation_id)
-    if pending_count >= 10:
+    try:
+        if ingress is not None:
+            write_ingress = ingress.write
+
+            async def record_request(session: AsyncSession) -> None:
+                await write_ingress('requested', evidence, session=session)
+
+            response = await pending_service.add_message(
+                conversation_id=conversation_id,
+                content=content,
+                role=role,
+                message_id=ingress.reference,
+                record_request=record_request,
+            )
+        else:
+            response = await pending_service.add_message(
+                conversation_id=conversation_id, content=content, role=role
+            )
+    except PendingMessageQueueFull as exc:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail='Too many pending messages. Maximum 10 messages per conversation.',
-        )
-
-    if ingress is not None:
-        await ingress.write('requested', evidence)
-        response = await pending_service.add_message(
-            conversation_id=conversation_id,
-            content=content,
-            role=role,
-            message_id=ingress.reference,
-        )
-    else:
-        response = await pending_service.add_message(
-            conversation_id=conversation_id, content=content, role=role
-        )
+            detail=(
+                f'Too many pending messages. Maximum {PENDING_MESSAGE_LIMIT} '
+                'messages per conversation.'
+            ),
+        ) from exc
 
     logger.info(
         f'Queued pending message {response.id} for conversation {conversation_id} '
@@ -274,7 +284,7 @@ async def resolve_pending_message(
     conversations: AppConversationInfoService = conversation_info_service_dependency,
     user_context: UserContext = user_context_dependency,
 ) -> Response:
-    """Release the queue slot for a message reviewed by the owner."""
+    """Resolve a queued message reviewed by the owner."""
     await _owned_conversation(conversation_id, conversations, user_context)
     if not await pending_service.resolve_message(str(conversation_id), str(message_id)):
         raise HTTPException(
@@ -326,7 +336,9 @@ async def retry_pending_message(
         if sandbox.session_api_key
         else {}
     )
-    await deliver_pending_message(pending_service, client, url, headers, message)
+    await deliver_pending_message(
+        pending_service, client, url, headers, message, owner_retry=True
+    )
     remaining = await pending_service.get_pending_messages(queue_id)
     unresolved = next((row for row in remaining if row.id == message.id), None)
     if (

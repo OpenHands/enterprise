@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from google.api_core.exceptions import ServiceUnavailable
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.agent_server.models import TextContent
@@ -43,6 +44,7 @@ from openhands.app_server.pending_messages.pending_message_service import (
     StoredPendingMessage,
 )
 from openhands.app_server.sandbox.sandbox_models import AGENT_SERVER, SandboxStatus
+from tests import postgres_testdb
 
 
 @pytest.fixture
@@ -444,18 +446,158 @@ async def test_only_one_worker_can_claim_a_pending_message(service, async_engine
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('enrolled', [False, True])
+async def test_concurrent_queue_admission_cannot_exceed_capacity(
+    service, async_session_maker, monkeypatch, ingress_outbox, enrolled
+):
+    conversation_id = uuid4()
+    queue_id = str(conversation_id)
+    if enrolled:
+        monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', queue_id)
+    else:
+        monkeypatch.delenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', raising=False)
+
+    async def request_service():
+        async with async_session_maker() as session:
+            yield SQLPendingMessageService(db_session=session)
+
+    async def get_conversation(lookup_id):
+        assert lookup_id == conversation_id
+        return SimpleNamespace(created_by_user_id='owner')
+
+    async def get_user():
+        return 'owner'
+
+    app = FastAPI()
+    app.include_router(pending_message_router.router)
+    app.dependency_overrides[
+        pending_message_router.pending_message_service_dependency.dependency
+    ] = request_service
+    app.dependency_overrides[
+        pending_message_router.start_task_service_dependency.dependency
+    ] = lambda: None
+    app.dependency_overrides[
+        pending_message_router.conversation_info_service_dependency.dependency
+    ] = lambda: SimpleNamespace(get_app_conversation_info=get_conversation)
+    app.dependency_overrides[
+        pending_message_router.user_context_dependency.dependency
+    ] = lambda: SimpleNamespace(get_user_id=get_user)
+
+    url = f'/conversations/{queue_id}/pending-messages'
+    references = [uuid4() for _ in range(17)]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://enterprise'
+    ) as client:
+
+        async def submit(reference):
+            return await client.post(
+                url,
+                headers={'Idempotency-Key': str(reference)},
+                json={'content': [{'type': 'text', 'text': str(reference)}]},
+            )
+
+        initial = [await submit(reference) for reference in references[:9]]
+        contenders = await asyncio.gather(
+            *(submit(reference) for reference in references[9:])
+        )
+        assert sorted(response.status_code for response in contenders) == [
+            201,
+            *([429] * 7),
+        ]
+        if enrolled:
+            winner = next(
+                response for response in contenders if response.status_code == 201
+            )
+            assert (await submit(UUID(winner.json()['id']))).json() == winner.json()
+
+    responses = initial + contenders
+    accepted = [
+        response.json() for response in responses if response.status_code == 201
+    ]
+    assert sorted(row['position'] for row in accepted) == list(range(1, 11))
+    assert await service.count_pending_messages(queue_id) == 10
+    assert {row.id for row in await service.get_pending_messages(queue_id)} == {
+        row['id'] for row in accepted
+    }
+    if enrolled:
+        for reference, response in zip(references, responses, strict=True):
+            requested = await trajectory_router.TrajectoryIngress(
+                conversation_id, 'owner', reference
+            ).read('requested')
+            assert (requested is not None) == (response.status_code == 201)
+
+
+@pytest.mark.asyncio
+async def test_pre_send_failure_remains_owner_retryable_when_queue_refills(
+    service, async_session_maker, sample_content
+):
+    queue_id = str(uuid4())
+    sending = await service.add_message(queue_id, sample_content)
+    assert await service.claim_message_delivery(queue_id, sending.id)
+    async with async_session_maker() as session:
+        intake = SQLPendingMessageService(db_session=session)
+        for _ in range(10):
+            await intake.add_message(queue_id, sample_content)
+    await service.allow_message_retry(queue_id, sending.id)
+
+    assert await service.count_pending_messages(queue_id) == 10
+    pending = await service.get_pending_messages(queue_id)
+    assert pending[0].id == sending.id
+    assert pending[0].delivery_status == PendingMessageDeliveryStatus.RETRYABLE
+    assert not await service.claim_message_delivery(queue_id, sending.id)
+    assert await service.claim_message_delivery(queue_id, sending.id, owner_retry=True)
+    assert not await service.claim_message_delivery(
+        queue_id, sending.id, owner_retry=True
+    )
+
+
+def test_owner_retry_migration_preserves_delivery_evidence(engine, test_database):
+    database = test_database.name
+    server = test_database.server
+    postgres_testdb.run_alembic(server, database, 'downgrade', '235')
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                'INSERT INTO pending_messages '
+                '(id, conversation_id, role, content, created_at, delivery_status) '
+                "VALUES ('retained', 'conversation', 'user', '[]', now(), 'unconfirmed'), "
+                "('unsent', 'conversation', 'user', '[]', now(), 'retryable')"
+            )
+        )
+
+    postgres_testdb.run_alembic(server, database, 'upgrade', '236')
+    with engine.begin() as connection:
+        assert connection.execute(
+            text(
+                'SELECT delivery_status, owner_retry_only FROM pending_messages ORDER BY id'
+            )
+        ).all() == [('unconfirmed', False), ('retryable', False)]
+        connection.execute(
+            text(
+                "UPDATE pending_messages SET owner_retry_only = true WHERE id = 'unsent'"
+            )
+        )
+
+    postgres_testdb.run_alembic(server, database, 'downgrade', '235')
+    with engine.begin() as connection:
+        assert connection.execute(
+            text('SELECT delivery_status FROM pending_messages ORDER BY id')
+        ).scalars().all() == ['unconfirmed', 'retryable']
+
+
+@pytest.mark.asyncio
 async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
     service, monkeypatch
 ):
     monkeypatch.delenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', raising=False)
     conversation_id = uuid4()
     queue_id = str(conversation_id)
-    unresolved = await service.add_message(queue_id, [TextContent(text='uncertain')])
-    retryable = await service.add_message(queue_id, [TextContent(text='unsent')])
-    for row in (unresolved, retryable):
-        assert await service.claim_message_delivery(queue_id, row.id)
-        assert not await service.claim_message_delivery(queue_id, row.id)
-    await service.allow_message_retry(queue_id, retryable.id)
+    failed_texts = [f'uncertain {index}' for index in range(10)]
+    failed = [
+        await service.add_message(queue_id, [TextContent(text=text)])
+        for text in failed_texts
+    ]
+    unresolved = failed[0]
 
     user_id = 'another-user'
     app = FastAPI()
@@ -495,7 +637,10 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
 
     def agent(request):
         assert request.url.path == f'/api/conversations/{conversation_id}/events'
-        posts.append(json.loads(request.content)['content'][0]['text'])
+        text = json.loads(request.content)['content'][0]['text']
+        posts.append(text)
+        if text in failed_texts:
+            raise httpx.ReadTimeout('response lost', request=request)
         return httpx.Response(200, json={'success': True})
 
     url = f'/conversations/{conversation_id}/pending-messages'
@@ -508,6 +653,16 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
         app.dependency_overrides[
             pending_message_router.httpx_client_dependency.dependency
         ] = lambda: sandbox_client
+        worker = SimpleNamespace(
+            pending_message_service=service, httpx_client=sandbox_client
+        )
+        drain = (worker, uuid4(), conversation_id, 'http://sandbox', 'key')
+        await LiveStatusAppConversationService._process_pending_messages(*drain)
+        assert posts == failed_texts
+
+        retryable = await service.add_message(queue_id, [TextContent(text='unsent')])
+        assert await service.claim_message_delivery(queue_id, retryable.id)
+        await service.allow_message_retry(queue_id, retryable.id)
         assert (await client.get(url)).status_code == 404
         assert (await client.post(f'{url}/{retryable.id}/retry')).status_code == 404
         assert (await client.post(f'{url}/{unresolved.id}/resolve')).status_code == 404
@@ -516,20 +671,20 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
         response = await client.get(url)
         assert response.status_code == 200
         assert [(row['id'], row['delivery_status']) for row in response.json()] == [
-            (unresolved.id, 'unconfirmed'),
+            *((row.id, 'unconfirmed') for row in failed),
             (retryable.id, 'retryable'),
         ]
+        assert await service.count_pending_messages(queue_id) == 1
         assert (await client.post(f'{url}/{unresolved.id}/retry')).status_code == 409
         assert (await client.post(f'{url}/{retryable.id}/retry')).status_code == 204
-        assert [row['id'] for row in (await client.get(url)).json()] == [unresolved.id]
-        for index in range(9):
-            entry = await service.add_message(
-                queue_id, [TextContent(text=f'other unconfirmed {index}')]
-            )
-            assert await service.claim_message_delivery(queue_id, entry.id)
-        assert len((await client.get(url)).json()) == 10
-        body = {'content': [{'type': 'text', 'text': 'new message'}]}
-        assert (await client.post(url, json=body)).status_code == 429
+        body = {'content': [{'type': 'text', 'text': 'healthy message'}]}
+        accepted = await client.post(url, json=body)
+        assert accepted.status_code == 201
+        assert accepted.json()['position'] == 1
+        await LiveStatusAppConversationService._process_pending_messages(*drain)
+        assert [row['id'] for row in (await client.get(url)).json()] == [
+            row.id for row in failed
+        ]
 
         assert (await client.post(f'{url}/{unresolved.id}/resolve')).status_code == 204
         assert (await client.post(f'{url}/{unresolved.id}/resolve')).status_code == 204
@@ -538,11 +693,8 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
         assert len((await client.get(url)).json()) == 9
         resolved = await service.db_session.get(StoredPendingMessage, unresolved.id)
         assert resolved.delivery_status == PendingMessageDeliveryStatus.RESOLVED
-        assert resolved.content[0]['text'] == 'uncertain'
-        accepted = await client.post(url, json=body)
-        assert accepted.status_code == 201
-        assert accepted.json()['position'] == 10
-    assert posts == ['unsent']
+        assert resolved.content[0]['text'] == failed_texts[0]
+    assert posts == [*failed_texts, 'unsent', 'healthy message']
 
 
 @pytest.mark.asyncio

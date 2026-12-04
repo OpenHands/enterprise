@@ -23,6 +23,7 @@ from google.auth.exceptions import (
 )
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
@@ -40,6 +41,7 @@ from openhands.app_server.event_callback.trajectory_ingress_outbox import (
     StoredTrajectoryIngress,
     enqueue_ingress,
     read_ingress,
+    stage_ingress,
 )
 from openhands.app_server.event_callback.webhook_router import (
     sandbox_conversation,
@@ -225,12 +227,21 @@ class TrajectoryIngress:
         except SQLAlchemyError as exc:
             raise _retryable('Unable to read trajectory ingress outbox') from exc
 
-    async def write(self, phase: str, evidence: dict[str, Any]) -> None:
+    async def write(
+        self,
+        phase: str,
+        evidence: dict[str, Any],
+        *,
+        session: AsyncSession | None = None,
+    ) -> None:
         if self.owner is None:
             raise _retryable('Trajectory ingress owner is unavailable')
         try:
-            stored = await enqueue_ingress(
-                self.owner, self.conversation_id, self.reference, phase, evidence
+            args = (self.owner, self.conversation_id, self.reference, phase, evidence)
+            stored = (
+                await enqueue_ingress(*args)
+                if session is None
+                else await stage_ingress(session, *args)
             )
         except SQLAlchemyError as exc:
             raise _retryable('Unable to store trajectory ingress outbox') from exc

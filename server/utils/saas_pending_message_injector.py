@@ -1,10 +1,12 @@
 """Enterprise injector for PendingMessageService with SAAS filtering."""
 
+from collections.abc import Awaitable, Callable
 from typing import AsyncGenerator
 from uuid import UUID
 
 from fastapi import Request
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.agent_server.models import ImageContent, TextContent
 from openhands.app_server.errors import AuthError
@@ -121,6 +123,7 @@ class SaasSQLPendingMessageService(SQLPendingMessageService):
         role: str = 'user',
         *,
         message_id: UUID | None = None,
+        record_request: Callable[[AsyncSession], Awaitable[None]] | None = None,
     ) -> PendingMessageResponse:
         """Queue a message with ownership validation.
 
@@ -137,10 +140,16 @@ class SaasSQLPendingMessageService(SQLPendingMessageService):
         """
         await self._validate_conversation_ownership(conversation_id)
         return await super().add_message(
-            conversation_id, content, role, message_id=message_id
+            conversation_id,
+            content,
+            role,
+            message_id=message_id,
+            record_request=record_request,
         )
 
-    async def get_pending_messages(self, conversation_id: str):
+    async def get_pending_messages(
+        self, conversation_id: str, *, active_only: bool = False
+    ):
         """Get pending messages with ownership validation.
 
         Args:
@@ -153,7 +162,9 @@ class SaasSQLPendingMessageService(SQLPendingMessageService):
             AuthError: If user doesn't own the conversation
         """
         await self._validate_conversation_ownership(conversation_id)
-        return await super().get_pending_messages(conversation_id)
+        return await super().get_pending_messages(
+            conversation_id, active_only=active_only
+        )
 
     async def count_pending_messages(self, conversation_id: str) -> int:
         """Count pending messages with ownership validation.

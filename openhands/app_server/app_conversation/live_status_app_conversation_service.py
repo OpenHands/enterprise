@@ -4398,7 +4398,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         await self.pending_message_service.update_conversation_id(
             old_conversation_id=f'task-{task_id.hex}', new_conversation_id=conversation
         )
-        pending = await self.pending_message_service.get_pending_messages(conversation)
+        pending = await self.pending_message_service.get_pending_messages(
+            conversation, active_only=True
+        )
         url = f'{agent_server_url}/api/conversations/{conversation}/events'
         headers = {'X-Session-API-Key': session_api_key}
         if not enrolled(conversation_id):

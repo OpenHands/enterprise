@@ -117,50 +117,56 @@ async def enqueue_ingress(
 ) -> bool:
     sessions = await ingress_sessions()
     async with sessions.begin() as session:
-        if phase in {'requested', 'dispatched'}:
-            deleted_at = await session.scalar(
-                select(StoredConversationMetadata.deleted_at)
-                .where(
-                    StoredConversationMetadata.conversation_id == str(conversation_id)
-                )
-                .with_for_update(read=True)
-            )
-            if deleted_at is not None:
-                return False
-        row = StoredTrajectoryIngress
-        statement = (
-            insert(row)
-            .values(
-                owner=owner,
-                conversation_id=conversation_id,
-                reference=reference,
-                phase=phase,
-                evidence=evidence,
-            )
-            .on_conflict_do_nothing(
-                index_elements=[
-                    row.owner,
-                    row.conversation_id,
-                    row.reference,
-                    row.phase,
-                ]
-            )
-            .returning(row.sequence)
+        return await stage_ingress(
+            session, owner, conversation_id, reference, phase, evidence
         )
-        sequence = await session.scalar(statement)
-        if sequence is None:
-            previous = await session.scalar(
-                _receipt_query(owner, conversation_id, reference, phase)
-            )
-            return previous == evidence
-        # A conflicting receipt may have moved to the dedupe table during INSERT.
+
+
+async def stage_ingress(
+    session: AsyncSession,
+    owner: str,
+    conversation_id: UUID,
+    reference: UUID,
+    phase: str,
+    evidence: dict[str, Any],
+) -> bool:
+    if phase in {'requested', 'dispatched'}:
+        deleted_at = await session.scalar(
+            select(StoredConversationMetadata.deleted_at)
+            .where(StoredConversationMetadata.conversation_id == str(conversation_id))
+            .with_for_update(read=True)
+        )
+        if deleted_at is not None:
+            return False
+    row = StoredTrajectoryIngress
+    statement = (
+        insert(row)
+        .values(
+            owner=owner,
+            conversation_id=conversation_id,
+            reference=reference,
+            phase=phase,
+            evidence=evidence,
+        )
+        .on_conflict_do_nothing(
+            index_elements=[row.owner, row.conversation_id, row.reference, row.phase]
+        )
+        .returning(row.sequence)
+    )
+    sequence = await session.scalar(statement)
+    if sequence is None:
         previous = await session.scalar(
-            _published_receipt(owner, conversation_id, reference, phase)
+            _receipt_query(owner, conversation_id, reference, phase)
         )
-        if previous is None:
-            return True
-        await session.execute(delete(row).where(row.sequence == sequence))
         return previous == evidence
+    # A conflicting receipt may have moved to the dedupe table during INSERT.
+    previous = await session.scalar(
+        _published_receipt(owner, conversation_id, reference, phase)
+    )
+    if previous is None:
+        return True
+    await session.execute(delete(row).where(row.sequence == sequence))
+    return previous == evidence
 
 
 async def publish_next_ingress(

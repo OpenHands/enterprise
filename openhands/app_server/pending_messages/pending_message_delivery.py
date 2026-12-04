@@ -18,9 +18,13 @@ async def deliver_pending_message(
     url: str,
     headers: dict[str, str],
     message: PendingMessage,
+    *,
+    owner_retry: bool = False,
 ) -> None:
     conversation_id = message.conversation_id
-    if not await pending.claim_message_delivery(conversation_id, message.id):
+    if not await pending.claim_message_delivery(
+        conversation_id, message.id, owner_retry=owner_retry
+    ):
         return
 
     body = {
