@@ -1,21 +1,82 @@
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import pytest_asyncio
 from botocore.exceptions import ClientError
 from fastapi import FastAPI
 from google.api_core.exceptions import Forbidden, ServiceUnavailable
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
 )
 from openhands.app_server.event.aws_event_service import AwsEventServiceInjector
-from openhands.app_server.event_callback import trajectory_router
+from openhands.app_server.event_callback import (
+    trajectory_ingress_outbox,
+    trajectory_router,
+    webhook_router,
+)
+
+
+@pytest_asyncio.fixture
+async def ingress_outbox(tmp_path, monkeypatch):
+    database = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "outbox.sqlite3"}')
+    table = trajectory_ingress_outbox.StoredTrajectoryIngress.__table__
+    async with database.begin() as connection:
+        await connection.run_sync(table.create)
+    sessions = async_sessionmaker(database, expire_on_commit=False)
+
+    async def get_sessions():
+        return sessions
+
+    monkeypatch.setattr(trajectory_ingress_outbox, 'ingress_sessions', get_sessions)
+    yield
+    await database.dispose()
+
+
+@pytest.mark.parametrize('representation', ['upper', 'compact', 'padded'])
+def test_enrollment_matches_uuid_value(monkeypatch, representation):
+    conversation = uuid4()
+    value = {
+        'upper': str(conversation).upper(),
+        'compact': conversation.hex,
+        'padded': f'  {conversation}  ',
+    }[representation]
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', f'invalid, ,{value}')
+    assert trajectory_router.enrolled(conversation)
+    assert not trajectory_router.enrolled(uuid4())
+
+
+@pytest.mark.asyncio
+async def test_rotated_sandbox_key_is_denied_by_receiver(monkeypatch):
+    @asynccontextmanager
+    async def sandbox_service(_state):
+        async def lookup(key):
+            assert key == 'retired-key'
+            return None
+
+        yield SimpleNamespace(get_sandbox_record_by_session_api_key=lookup)
+
+    monkeypatch.setattr(webhook_router, 'get_sandbox_service', sandbox_service)
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.get(
+            f'/webhooks/trajectories/{uuid4()}/{uuid4()}/journal',
+            headers={'X-Session-API-Key': 'retired-key'},
+        )
+    assert response.status_code == 401
+    assert response.json()['detail'] == 'Invalid session API key'
 
 
 @pytest.mark.asyncio
@@ -104,7 +165,9 @@ async def test_watermark_reports_storage_access_denial_safely(
 
 
 @pytest.mark.asyncio
-async def test_forwarded_receipt_reconciles_using_cloud_request(monkeypatch, tmp_path):
+async def test_forwarded_receipt_reconciles_using_cloud_request(
+    monkeypatch, tmp_path, ingress_outbox
+):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
     )
@@ -154,6 +217,67 @@ async def test_forwarded_receipt_reconciles_using_cloud_request(monkeypatch, tmp
     assert accepted['channel'] == 'queued'
     assert accepted['event_id'] == reference.hex
     assert await ingress.read('completed') is None
+
+
+@pytest.mark.asyncio
+async def test_cloud_forwards_during_archive_outage_and_publishes_receipts_afterward(
+    monkeypatch, tmp_path, ingress_outbox
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    conversation = uuid4()
+    ingress = trajectory_router.TrajectoryIngress(conversation, 'owner', uuid4())
+    store = archive.DirectoryStore(tmp_path / 'archive')
+    requested = []
+
+    def unavailable(_prefix):
+        raise ServiceUnavailable('simulated GCS outage')
+
+    def sandbox(request):
+        if request.method == 'GET':
+            return httpx.Response(
+                200, json={'capabilities': ['trajectory_ingress_idempotency_v1']}
+            )
+        requested.append(request)
+        return httpx.Response(
+            200, headers={trajectory_router.EVENT_ID_HEADER: ingress.reference.hex}
+        )
+
+    monkeypatch.setattr(trajectory_router, '_configured_store', unavailable)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(sandbox)) as client:
+        for _ in range(2):
+            await trajectory_router.forward_ingress_message(
+                client,
+                f'http://sandbox/api/conversations/{conversation}/events',
+                {
+                    'role': 'user',
+                    'content': [{'type': 'text', 'text': 'queued'}],
+                    'run': True,
+                },
+                {'X-Session-API-Key': 'current'},
+                ingress,
+                'api',
+            )
+    assert len(requested) == 1
+    assert await ingress.read('completed') == {}
+    outage = datetime.now(UTC)
+    assert await trajectory_ingress_outbox.publish_next_ingress(
+        trajectory_router.publish_ingress, now=outage
+    )
+    assert not await trajectory_ingress_outbox.publish_next_ingress(
+        trajectory_router.publish_ingress, now=outage
+    )
+
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    for phase in ('requested', 'dispatched', 'accepted', 'completed'):
+        assert await trajectory_ingress_outbox.publish_next_ingress(
+            trajectory_router.publish_ingress, now=outage + timedelta(seconds=2)
+        )
+        assert (await ingress.read_archive(phase))['phase'] == phase
+    assert not await trajectory_ingress_outbox.publish_next_ingress(
+        trajectory_router.publish_ingress
+    )
 
 
 @pytest.mark.asyncio
@@ -326,6 +450,104 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
 
 
 @pytest.mark.asyncio
+async def test_receiver_keeps_capture_lineage_across_replacement_and_replay(
+    tmp_path, monkeypatch
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    publisher = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_webhook'
+    )
+    batches = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_batches'
+    )
+    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='owner'
+    )
+    conversation = str(info.id)
+    original = journal_type.Journal(tmp_path / 'original', conversation)
+    original.append('test_record', {'value': 1})
+    original.append('test_record', {'value': 2})
+    replacement = journal_type.Journal(tmp_path / 'replacement', conversation)
+    replacement.append('test_record', {'value': 'unrelated previous record'})
+    replacement.append('test_record', {'value': 'unrelated last record'})
+    replacement.append('test_record', {'value': 'would be spliced'})
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    monkeypatch.setattr(
+        trajectory_router,
+        '_configured_store',
+        lambda prefix: archive.DirectoryStore(tmp_path / 'archive' / prefix),
+    )
+    root = f'/webhooks/trajectories/{info.id}'
+    original_url = f'{root}/{original.instance_id}/journal'
+    replacement_url = f'{root}/{replacement.instance_id}/journal'
+
+    class LoseSecondAck(httpx.ASGITransport):
+        lost = False
+
+        async def handle_async_request(self, request):
+            response = await super().handle_async_request(request)
+            if request.url.params.get('first') == '2' and not self.lost:
+                self.lost = True
+                assert response.status_code == 200
+                raise httpx.ReadError('acknowledgment was lost')
+            return response
+
+    async with httpx.AsyncClient(
+        transport=LoseSecondAck(app=app), base_url='http://test'
+    ) as client:
+        store = trajectory_router._store(info, UUID(original.instance_id), 'journal')
+        initial, _ = publisher.batch_after(original, 0)
+        first_record = initial.splitlines(keepends=True)[0]
+        assert batches.commit_batch(store, conversation, 1, first_record) == 1
+        assert (await client.get(replacement_url)).status_code == 409
+        with monkeypatch.context() as boundaries:
+            boundaries.setattr(batches, 'MAX_BATCH_RECORDS', 1)
+            with pytest.raises(httpx.ReadError, match='acknowledgment was lost'):
+                await publisher._drain(client, original_url, original)
+        head_key = f'shadow/v1/{conversation}/head.json'
+        head = store.head(head_key)
+        assert head is not None
+        assert (await client.get(replacement_url)).status_code == 409
+        new_data, _ = publisher.batch_after(replacement, 0)
+        rejected = await client.post(
+            replacement_url, params={'first': 1}, content=new_data
+        )
+        assert rejected.status_code == 409
+        with pytest.raises(ValueError, match='prefix conflicts'):
+            await publisher._drain(client, original_url, replacement)
+        splice, _ = publisher.batch_after(replacement, 2)
+        assert (
+            await client.post(original_url, params={'first': 3}, content=splice)
+        ).status_code == 409
+        assert store.head(head_key) == head
+
+        resumed = journal_type.Journal(tmp_path / 'original', conversation)
+        resumed.append('test_record', {'value': 3})
+        assert await publisher._drain(client, original_url, resumed, after=0) == (
+            3,
+            True,
+        )
+        assert await publisher._drain(client, original_url, resumed) == (3, True)
+        final_head = store.head(head_key)
+        assert final_head is not None
+        seal = archive.read_seal(
+            store, archive.ObjectRef.model_validate_json(final_head.data)
+        )
+        assert [
+            item.record.data['value'] for item in archive.read_segments(store, seal)
+        ] == [
+            1,
+            2,
+            3,
+        ]
+
+
+@pytest.mark.asyncio
 async def test_s3_watermark_distinguishes_a_missing_bucket_from_an_empty_archive(
     monkeypatch,
 ):
@@ -354,6 +576,7 @@ async def test_s3_watermark_distinguishes_a_missing_bucket_from_an_empty_archive
 
     conditional_write.seeded = False
     s3.put_object.side_effect = conditional_write
+    s3.get_paginator.return_value.paginate.return_value = [{}]
     s3_client = Mock(return_value=s3)
     monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', s3_client)
     gcs_client = Mock(side_effect=AssertionError('S3 configuration used GCS'))

@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from google.api_core.exceptions import Forbidden, GoogleAPIError, Unauthorized
 from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
@@ -30,6 +31,11 @@ from openhands.app_server.event.aws_event_service import (
 from openhands.app_server.event.google_cloud_event_service import (
     GoogleCloudEventServiceInjector,
     _get_shared_storage_client,
+)
+from openhands.app_server.event_callback.trajectory_ingress_outbox import (
+    StoredTrajectoryIngress,
+    enqueue_ingress,
+    read_ingress,
 )
 from openhands.app_server.event_callback.webhook_router import (
     sandbox_conversation,
@@ -107,10 +113,11 @@ Stream = Literal['journal', 'witness']
 
 
 def _store(
-    info: AppConversationInfo, capture_id: UUID, stream: str
+    info: AppConversationInfo, capture_id: UUID | None, stream: str
 ) -> GoogleCloudArchive | S3Archive:
-    prefix = f'users/{info.created_by_user_id}/trajectory-pilot/{info.id.hex}/{capture_id.hex}/{stream}'
-    return _configured_store(prefix)
+    prefix = f'users/{info.created_by_user_id}/trajectory-pilot/{info.id.hex}'
+    scoped = f'{capture_id.hex}/{stream}' if capture_id else stream
+    return _configured_store(f'{prefix}/{scoped}' if scoped else prefix)
 
 
 def _configured_store(prefix: str) -> GoogleCloudArchive | S3Archive:
@@ -131,9 +138,42 @@ def _configured_store(prefix: str) -> GoogleCloudArchive | S3Archive:
 
 
 def enrolled(conversation_id: UUID) -> bool:
-    return str(conversation_id) in os.environ.get(
-        'OPENHANDS_TRAJECTORY_CLOUD_IDS', ''
-    ).split(',')
+    for candidate in os.environ.get('OPENHANDS_TRAJECTORY_CLOUD_IDS', '').split(','):
+        try:
+            if UUID(candidate.strip()) == conversation_id:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _check_capture(info: AppConversationInfo, capture_id: UUID, *, claim: bool) -> None:
+    key = 'capture.json'
+    expected = json.dumps(
+        {'capture_id': capture_id.hex}, separators=(',', ':')
+    ).encode()
+    try:
+        store = _store(info, None, 'lineage')
+        current = store.head(key)
+        if current is None:
+            legacy = _store(info, None, '').child_prefixes()
+            if any(
+                len(child) == 32
+                and all(char in '0123456789abcdef' for char in child)
+                and child != capture_id.hex
+                for child in legacy
+            ):
+                raise ValueError('Trajectory capture lineage differs')
+            if claim:
+                store.put(key, expected)
+        elif current.data != expected:
+            raise ValueError('Trajectory capture lineage differs')
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, 'Trajectory capture lineage differs'
+        ) from exc
+    except _STORE_ERRORS as exc:
+        raise _retryable('Trajectory archive is unavailable', exc) from exc
 
 
 def ingress_channel(user_context: UserContext) -> str:
@@ -163,6 +203,30 @@ class TrajectoryIngress:
         return f'{self.reference.hex}/{phase}.json'
 
     async def read(self, phase: str) -> dict[str, Any] | None:
+        if self.owner is None:
+            raise _retryable('Trajectory ingress owner is unavailable')
+        try:
+            return await read_ingress(
+                self.owner, self.conversation_id, self.reference, phase
+            )
+        except SQLAlchemyError as exc:
+            raise _retryable('Unable to read trajectory ingress outbox') from exc
+
+    async def write(self, phase: str, evidence: dict[str, Any]) -> None:
+        if self.owner is None:
+            raise _retryable('Trajectory ingress owner is unavailable')
+        try:
+            stored = await enqueue_ingress(
+                self.owner, self.conversation_id, self.reference, phase, evidence
+            )
+        except SQLAlchemyError as exc:
+            raise _retryable('Unable to store trajectory ingress outbox') from exc
+        if not stored:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, 'Trajectory ingress reference conflicts'
+            )
+
+    async def read_archive(self, phase: str) -> dict[str, Any] | None:
         def read() -> dict[str, Any] | None:
             head = self._store().head(self._key(phase))
             return json.loads(head.data) if head is not None else None
@@ -172,7 +236,7 @@ class TrajectoryIngress:
         except (*_STORE_ERRORS, ValueError, HTTPException) as exc:
             raise _retryable('Unable to read trajectory ingress', exc) from exc
 
-    async def write(self, phase: str, evidence: dict[str, Any]) -> None:
+    async def write_archive(self, phase: str, evidence: dict[str, Any]) -> None:
         from openhands.agent_server.persistence.trajectory_archive import _persist
         from openhands.sdk.observability.trajectory_journal import encode
 
@@ -256,6 +320,13 @@ class TrajectoryIngress:
             accepted['event_id'] = event_id
         await self.write('accepted', accepted)
         return True
+
+
+async def publish_ingress(entry: StoredTrajectoryIngress) -> None:
+    ingress = TrajectoryIngress(entry.conversation_id, entry.owner, entry.reference)
+    if entry.phase == 'dispatched' and await ingress.read_archive('dispatched'):
+        return
+    await ingress.write_archive(entry.phase, entry.evidence)
 
 
 async def require_ingress_support(
@@ -371,6 +442,7 @@ async def store_ingress_receipt(
     info: Enrolled,
     _slot: ArchiveSlot,
 ) -> Response:
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
     if receipt.event_id and receipt.event_id != reference:
         raise HTTPException(status.HTTP_409_CONFLICT, 'Input event identity conflicts')
     if receipt.kind == 'run' and receipt.run_id != reference:
@@ -387,9 +459,10 @@ async def store_ingress_receipt(
     if receipt.run_id:
         requested['run_id'] = receipt.run_id.hex
     if receipt.phase == 'requested':
-        await ingress.write('requested', requested)
+        await ingress.write_archive('requested', requested)
     else:
-        original = await ingress.read('requested')
+        outbox_original = await ingress.read('requested') if receipt.forwarded else None
+        original = outbox_original or await ingress.read_archive('requested')
         if original is None or any(
             requested[field] != original.get(field)
             for field in ('kind', 'input_sha256', 'run_requested')
@@ -398,7 +471,12 @@ async def store_ingress_receipt(
                 status.HTTP_409_CONFLICT, 'Missing matching ingress request'
             )
         if receipt.forwarded:
-            if original.get('capture_id') or await ingress.read('dispatched') is None:
+            dispatched = (
+                await ingress.read('dispatched')
+                if outbox_original is not None
+                else await ingress.read_archive('dispatched')
+            )
+            if original.get('capture_id') or dispatched is None:
                 raise HTTPException(
                     status.HTTP_409_CONFLICT, 'Missing forwarded ingress'
                 )
@@ -408,9 +486,15 @@ async def store_ingress_receipt(
             )
         if receipt.event_id:
             original['event_id'] = receipt.event_id.hex
-        if receipt.phase == 'completed' and await ingress.read('accepted') is None:
+        if (
+            receipt.phase == 'completed'
+            and await ingress.read_archive('accepted') is None
+        ):
             raise HTTPException(status.HTTP_409_CONFLICT, 'Missing accepted ingress')
-        await ingress.write(receipt.phase, original)
+        if outbox_original is not None:
+            await ingress.write(receipt.phase, original)
+        else:
+            await ingress.write_archive(receipt.phase, original)
     return Response(status_code=204)
 
 
@@ -422,12 +506,25 @@ def input_checksum(message: dict[str, Any]) -> str:
 
 @router.get('/{conversation_id}/{capture_id}/{stream}')
 async def get_watermark(
-    capture_id: UUID, stream: Stream, info: Enrolled, _slot: ArchiveSlot
-) -> dict[str, int]:
-    from openhands.agent_server.persistence.trajectory_batches import archive_through
+    capture_id: UUID,
+    stream: Stream,
+    info: Enrolled,
+    _slot: ArchiveSlot,
+    prefix: bool = False,
+) -> dict[str, int | str]:
+    from openhands.agent_server.persistence.trajectory_batches import (
+        archive_checkpoint,
+        archive_through,
+    )
 
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=False)
     try:
         store = await asyncio.to_thread(_store, info, capture_id, stream)
+        if prefix:
+            through, checksum = await asyncio.to_thread(
+                archive_checkpoint, store, str(info.id)
+            )
+            return {'acked_through': through, 'prefix_sha256': checksum}
         through = await asyncio.to_thread(archive_through, store, str(info.id))
     except (*_STORE_ERRORS, ValueError) as exc:
         raise _retryable('Trajectory archive is unavailable', exc) from exc
@@ -443,6 +540,7 @@ async def post_batch(
     _slot: ArchiveSlot,
     first: Annotated[int, Query(ge=1)],
     fragmented: bool = False,
+    prefix_sha256: Annotated[str | None, Query(pattern=r'^[0-9a-f]{64}$')] = None,
 ) -> dict[str, int]:
     from openhands.agent_server.persistence.trajectory_archive import ArchiveGap
     from openhands.agent_server.persistence.trajectory_batches import (
@@ -451,6 +549,7 @@ async def post_batch(
     )
 
     body = await _bounded_body(request)
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
     try:
         store = await asyncio.to_thread(_store, info, capture_id, stream)
         through = await asyncio.to_thread(
@@ -459,6 +558,8 @@ async def post_batch(
             str(info.id),
             first,
             body,
+            expected_prefix=prefix_sha256,
+            require_prefix=True,
         )
     except ArchiveGap as exc:
         raise HTTPException(
@@ -499,6 +600,7 @@ async def put_fragment(
     from openhands.agent_server.persistence.trajectory_batches import store_fragment
 
     body = await _bounded_body(request)
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
     try:
         store = await asyncio.to_thread(_store, info, capture_id, stream)
         ref = await asyncio.to_thread(
@@ -527,6 +629,7 @@ async def register_run(
 ) -> Response:
     from openhands.agent_server.persistence.trajectory_archive import _persist
 
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
     data = json.dumps(
         {'conversation_id': str(info.id), 'run_id': run_id.hex, 'origin': body.origin},
         sort_keys=True,

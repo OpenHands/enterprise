@@ -52,6 +52,13 @@ class GoogleCloudArchive(_ArchivePrefix):
     def _blob(self, key: str, generation: int | None = None) -> storage.Blob:
         return self._bucket.blob(self._key(key), generation=generation)
 
+    def child_prefixes(self) -> Iterable[str]:
+        prefix = f'{self._prefix}/'
+        listing = self._bucket.list_blobs(prefix=prefix, delimiter='/', timeout=30)
+        for page in listing.pages:
+            for child in page.prefixes:
+                yield child.removeprefix(prefix).rstrip('/')
+
     def put(self, key: str, data: bytes) -> 'ObjectRef':
         from openhands.agent_server.persistence.trajectory_archive import ObjectRef
 
@@ -155,6 +162,13 @@ class S3Archive(_ArchivePrefix):
         super().__init__(prefix)
         self._client = client
         self._bucket = bucket
+
+    def child_prefixes(self) -> Iterable[str]:
+        prefix = f'{self._prefix}/'
+        listing = self._client.get_paginator('list_objects_v2')
+        for page in listing.paginate(Bucket=self._bucket, Prefix=prefix, Delimiter='/'):
+            for child in page.get('CommonPrefixes', ()):
+                yield child['Prefix'].removeprefix(prefix).rstrip('/')
 
     def _read(self, key: str, **condition: str) -> tuple[dict, bytes]:
         result = self._client.get_object(
