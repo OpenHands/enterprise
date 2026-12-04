@@ -59,6 +59,12 @@ class OrgMember(Base):
     agent_profiles: Mapped[dict[str, Any] | None] = mapped_column(
         EncryptedJSON, nullable=True
     )
+    # Personal LLM profiles (migration 231): the same ``LLMProfiles`` envelope
+    # as ``org.llm_profiles``, scoped to this member of this org. Only this
+    # member's personal Agent Profiles launch with them. NULL reads as empty.
+    llm_profiles: Mapped[dict[str, Any] | None] = mapped_column(
+        EncryptedJSON, nullable=True
+    )
     # Per-member pointer to the active AgentProfile id — the sole launch
     # authority for Agent Profiles (mirrors the per-member _llm_api_key
     # precedent). NULL falls back to the org default (org.agent_profiles.active)

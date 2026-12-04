@@ -104,6 +104,7 @@ from server.verified_models.default_profile import (
 )
 from storage.agent_profile_resolution import (
     AgentProfileScope,
+    agent_profile_llm_profiles,
     launch_mcp_config,
     load_agent_profiles,
     load_llm_profiles,
@@ -1154,7 +1155,7 @@ async def materialize_agent_profile(
     redacted. Delegates entirely to ``resolve_agent_profile_dry_run``.
     """
     org, member = await _get_org_and_member(effective_org_id, user_id)
-    profile, _found_scope = _load_named_profile(scope, org, member, name)
+    profile, found_scope = _load_named_profile(scope, org, member, name)
 
     mcp_config = launch_mcp_config(org, member)
     async with a_session_maker() as session:
@@ -1162,8 +1163,10 @@ async def materialize_agent_profile(
     stores = org_launch_stores(
         org,
         mcp_config,
-        llm_profiles=materialize_default_llm_profile(
-            load_llm_profiles(org), model_name
+        llm_profiles=agent_profile_llm_profiles(
+            materialize_default_llm_profile(load_llm_profiles(org), model_name),
+            member,
+            found_scope,
         ),
         fallback_api_key=member.llm_api_key if member is not None else None,
     )

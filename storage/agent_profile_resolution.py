@@ -110,6 +110,52 @@ def load_llm_profiles(org: Org) -> LLMProfiles:
         return LLMProfiles()
 
 
+def load_member_llm_profiles(member: OrgMember) -> LLMProfiles:
+    """Load the member's personal ``LLMProfiles``, defaulting to empty if unset.
+
+    Same degrade-on-drift contract as :func:`load_llm_profiles`.
+    """
+    if member.llm_profiles is None:
+        return LLMProfiles()
+    try:
+        return LLMProfiles.model_validate(member.llm_profiles)
+    except ValidationError as exc:
+        logger.warning(
+            'Failed to load personal LLM profiles for member %s in org %s: %s',
+            member.user_id,
+            member.org_id,
+            type(exc).__name__,
+        )
+        return LLMProfiles()
+
+
+def agent_profile_llm_profiles(
+    org_profiles: LLMProfiles,
+    member: OrgMember | None,
+    scope: AgentProfileScope | None,
+) -> LLMProfiles:
+    """The LLM profiles an Agent Profile of ``scope`` may reference at launch.
+
+    An org profile launches for every member, so it sees only the org's. A
+    personal profile also sees the acting member's own profiles in this org;
+    the org's win on a name collision, so a personal profile can never shadow
+    one the org manages.
+    """
+    if scope != 'personal' or member is None:
+        return org_profiles
+    personal = load_member_llm_profiles(member)
+    extra = {
+        name: llm
+        for name, llm in personal.profiles.items()
+        if name not in org_profiles.profiles
+    }
+    if not extra:
+        return org_profiles
+    merged = org_profiles.model_copy(deep=True)
+    merged.profiles.update(extra)
+    return merged
+
+
 def load_provider_connections(org: Org) -> ProviderConnections:
     """Load ``ProviderConnections`` from the org row, defaulting to empty if unset.
 
