@@ -47,13 +47,21 @@ export const OAUTH_BRAND_OPTIONS: { key: OAuthProviderBrand; label: string }[] =
   ];
 
 /** Mirrors ``storage.auth_provider_details.GIT_PROVIDER_TYPES``: only these
- * can be a ``legacy_keycloak_type``. */
-const NON_GIT_BRANDS = ["enterprise_sso", "jira", "jira_dc"] as const;
+ * can be the git provider of a ``legacy_keycloak_git_provider_id``. */
+const NON_GIT_BRANDS: readonly OAuthProviderBrand[] = [
+  "enterprise_sso",
+  "jira",
+  "jira_dc",
+];
 
-export type LegacyKeycloakType = Exclude<
-  OAuthProviderBrand,
-  (typeof NON_GIT_BRANDS)[number]
->;
+/** Whether ``provider`` is a git provider row, i.e. one a Keycloak-federated
+ * login row can point at with ``legacy_keycloak_git_provider_id``. */
+export function isGitProvider(provider: AuthProvider): boolean {
+  return (
+    provider.details.kind === KIND_OAUTH &&
+    !NON_GIT_BRANDS.includes(provider.details.provider_type)
+  );
+}
 
 /** The ``named_secret`` a new provider of ``brand`` starts with -- the
  * ``<PROVIDER_TYPE>_TOKEN`` name git provider tokens have always used
@@ -61,11 +69,6 @@ export type LegacyKeycloakType = Exclude<
 export function defaultNamedSecret(brand: OAuthProviderBrand): string | null {
   return brand === "enterprise_sso" ? null : `${brand.toUpperCase()}_TOKEN`;
 }
-
-export const LEGACY_KEYCLOAK_TYPE_OPTIONS = OAUTH_BRAND_OPTIONS.filter(
-  (option): option is { key: LegacyKeycloakType; label: string } =>
-    !(NON_GIT_BRANDS as readonly OAuthProviderBrand[]).includes(option.key),
-);
 
 function parseScopes(value: string): string[] | null {
   const scopes = value
@@ -169,8 +172,9 @@ export interface AuthProviderFormState {
   userinfoUrl: string;
   scopes: string;
   permittedDriftSeconds: string;
-  /** ``""`` when unset -- see ``OAuthProviderDetails.legacy_keycloak_type``. */
-  legacyKeycloakType: LegacyKeycloakType | "";
+  /** The git provider's ``id`` as a string (the dropdown's key), ``""`` when
+   * unset -- see ``OAuthProviderDetails.legacy_keycloak_git_provider_id``. */
+  legacyKeycloakGitProviderId: string;
   /** ``""`` when unset -- see ``OAuthProviderDetails.named_secret``. */
   namedSecret: string;
   metadataUrl: string;
@@ -217,7 +221,7 @@ const EMPTY_FORM: AuthProviderFormState = {
   userinfoUrl: "",
   scopes: "",
   permittedDriftSeconds: DEFAULT_PERMITTED_DRIFT_SECONDS,
-  legacyKeycloakType: "",
+  legacyKeycloakGitProviderId: "",
   namedSecret: "",
   metadataUrl: "",
   idpEntityId: "",
@@ -252,7 +256,8 @@ export function toFormState(provider: AuthProvider): AuthProviderFormState {
       userinfoUrl: details.userinfo_url ?? "",
       scopes: details.scopes?.join(" ") ?? "",
       permittedDriftSeconds: String(details.permitted_drift_seconds),
-      legacyKeycloakType: details.legacy_keycloak_type ?? "",
+      legacyKeycloakGitProviderId:
+        details.legacy_keycloak_git_provider_id?.toString() ?? "",
       namedSecret: details.named_secret ?? "",
       attributeMapping: formatAttributeMapping(details.attribute_mapping),
       groupOrgMappings: details.group_org_mappings ?? [],
@@ -324,7 +329,7 @@ function oauthDetailsUnchanged(
     form.scopes.trim() === initial.scopes.trim() &&
     form.permittedDriftSeconds.trim() ===
       initial.permittedDriftSeconds.trim() &&
-    form.legacyKeycloakType === initial.legacyKeycloakType &&
+    form.legacyKeycloakGitProviderId === initial.legacyKeycloakGitProviderId &&
     form.namedSecret.trim() === initial.namedSecret.trim() &&
     form.attributeMapping.trim() === initial.attributeMapping.trim() &&
     groupOrgMappingsUnchanged(form, initial)
@@ -407,7 +412,9 @@ function buildDetails(
     permitted_drift_seconds: form.permittedDriftSeconds
       ? Number(form.permittedDriftSeconds)
       : Number(DEFAULT_PERMITTED_DRIFT_SECONDS),
-    legacy_keycloak_type: form.legacyKeycloakType || null,
+    legacy_keycloak_git_provider_id: form.legacyKeycloakGitProviderId
+      ? Number(form.legacyKeycloakGitProviderId)
+      : null,
     named_secret: form.namedSecret.trim() || null,
     attribute_mapping: parseAttributeMapping(form.attributeMapping),
     ...groupOrgMappingsField,

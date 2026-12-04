@@ -37960,7 +37960,7 @@
     "uk": "Clock drift tolerance (seconds)",
     "ca": "Clock drift tolerance (seconds)"
   },
-  "SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_TYPE": {
+  "SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_GIT_PROVIDER": {
     "en": "Keycloak-federated git provider",
     "ja": "Keycloak-federated git provider",
     "zh-CN": "Keycloak-federated git provider",
@@ -37977,7 +37977,7 @@
     "uk": "Keycloak-federated git provider",
     "ca": "Keycloak-federated git provider"
   },
-  "SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_TYPE_HINT": {
+  "SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_GIT_PROVIDER_HINT": {
     "en": "Only for login providers that go through Keycloak with a kc_idp_hint. After login, also fetch this git provider's real token from Keycloak so repository access works.",
     "ja": "Only for login providers that go through Keycloak with a kc_idp_hint. After login, also fetch this git provider's real token from Keycloak so repository access works.",
     "zh-CN": "Only for login providers that go through Keycloak with a kc_idp_hint. After login, also fetch this git provider's real token from Keycloak so repository access works.",

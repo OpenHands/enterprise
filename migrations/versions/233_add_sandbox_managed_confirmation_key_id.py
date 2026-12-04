@@ -6,8 +6,8 @@ for every existing row, so sandboxes launched before the opt-in keep their
 legacy confirmation policy. See
 openhands/app_server/sandbox/managed_confirmation.py.
 
-Revision ID: 232
-Revises: 231
+Revision ID: 233
+Revises: 232
 Create Date: 2026-12-03
 """
 
@@ -16,8 +16,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '232'
-down_revision: str | None = '231'
+revision: str = '233'
+down_revision: str | None = '232'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

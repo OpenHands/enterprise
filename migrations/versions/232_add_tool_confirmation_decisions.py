@@ -4,8 +4,8 @@ One row per Enterprise submission of an explicit-confirmation decision. A row
 is attributed to its submitter only when the agent server's decision record
 echoes the row's id. See storage/tool_confirmation_decision.py.
 
-Revision ID: 231
-Revises: 230
+Revision ID: 232
+Revises: 231
 Create Date: 2026-12-03
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '231'
-down_revision: str | None = '230'
+revision: str = '232'
+down_revision: str | None = '231'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
