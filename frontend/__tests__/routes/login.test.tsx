@@ -6,6 +6,7 @@ import { createRoutesStub, useSearchParams } from "react-router";
 import LoginPage from "#/routes/login";
 import OptionService from "#/api/option-service/option-service.api";
 import AuthService from "#/api/auth-service/auth-service.api";
+import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { authProvidersService } from "#/api/auth-providers-service/auth-providers-service.api";
 
 const { useEmailVerificationMock, resendEmailVerificationMock } = vi.hoisted(
@@ -724,12 +725,16 @@ describe("LoginPage", () => {
         buildOAuthStateData: (baseState: Record<string, string>) => baseState,
         clearInvitation: vi.fn(),
       });
-      // @ts-expect-error - partial mock for testing
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue({
-        app_mode: "saas",
-        providers_configured: [],
-        feature_flags: { enable_oauth_v2_login: true },
-      });
+      const defaults = createMockWebClientConfig();
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig({
+          app_mode: "saas",
+          feature_flags: {
+            ...defaults.feature_flags,
+            enable_oauth_v2_login: true,
+          },
+        }),
+      );
       vi.spyOn(
         authProvidersService,
         "listPublicIdpProviders",
