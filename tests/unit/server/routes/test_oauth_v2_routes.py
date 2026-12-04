@@ -90,6 +90,13 @@ def no_email_match():
             yield
 
 
+@pytest.fixture(autouse=True)
+def record_login():
+    """Login callbacks record the sign-in without touching the database."""
+    with patch.object(oauth_v2.UserStore, 'record_login', new=AsyncMock()) as mock:
+        yield mock
+
+
 def _override_user_context(app, user_id):
     """Override ``get_user_id`` so the route sees ``user_id`` (or ``None``)."""
     app.dependency_overrides[get_user_id] = lambda: str(user_id) if user_id else None
@@ -756,7 +763,7 @@ def _patch_httpx(token_response: dict, userinfo: dict):
     return patch('server.routes.oauth_v2.httpx.AsyncClient', side_effect=_ctor)
 
 
-def test_callback_login_persists_tokens_and_sets_cookie(client, jwt_svc):
+def test_callback_login_persists_tokens_and_sets_cookie(client, jwt_svc, record_login):
     provider = _fake_provider()
     user_id = uuid4()
     token_response = {
@@ -835,6 +842,7 @@ def test_callback_login_persists_tokens_and_sets_cookie(client, jwt_svc):
     assert kwargs['access_token'] == 'at-123'
     assert kwargs['refresh_token'] == 'rt-123'
     assert kwargs['access_token_expires_at'] is not None
+    record_login.assert_awaited_once_with(str(user_id))
 
 
 class _FakeTokenStore:
@@ -1092,7 +1100,9 @@ def test_callback_login_non_legacy_keycloak_skips_broker_fetch(client, jwt_svc):
     get_idp_tokens_from_keycloak.assert_not_awaited()
 
 
-def test_callback_login_redirects_to_tos_when_not_accepted(client, jwt_svc):
+def test_callback_login_redirects_to_tos_when_not_accepted(
+    client, jwt_svc, record_login
+):
     """A login for a user who has not accepted the TOS redirects to /accept-tos."""
     provider = _fake_provider()
     user_id = uuid4()
@@ -1161,9 +1171,10 @@ def test_callback_login_redirects_to_tos_when_not_accepted(client, jwt_svc):
     assert 'redirect_url=%2Fdone' in location
     # Cookie is still set (with accepted_tos=False) so the TOS page can accept.
     assert 'openhands_auth' in response.cookies
+    record_login.assert_awaited_once()
 
 
-def test_callback_login_refuses_a_disabled_user(client, jwt_svc):
+def test_callback_login_refuses_a_disabled_user(client, jwt_svc, record_login):
     """A disabled user is sent to the login page: no tokens stored, no cookie."""
     # Arrange
     provider = _fake_provider()
@@ -1226,6 +1237,26 @@ def test_callback_login_refuses_a_disabled_user(client, jwt_svc):
     assert response.headers['location'].endswith('/login?account_disabled=true')
     assert 'openhands_auth' not in response.cookies
     store_tokens.assert_not_awaited()
+    record_login.assert_not_awaited()
+
+
+def test_callback_login_fails_when_the_login_cannot_be_recorded(
+    client, jwt_svc, record_login
+):
+    """A failed login write is not swallowed, as in the legacy callback."""
+    record_login.side_effect = RuntimeError('database unavailable')
+    fake_user = MagicMock()
+    fake_user.id = uuid4()
+    fake_user.accepted_tos = datetime.now(timezone.utc)
+
+    with pytest.raises(RuntimeError, match='database unavailable'):
+        _login_callback(
+            client,
+            jwt_svc,
+            _fake_provider(),
+            {'sub': 'ext-sub-1', 'email': 'a@b.com'},
+            fake_user,
+        )
 
 
 def test_callback_login_refuses_a_new_user_past_the_license_limit(client, jwt_svc):
@@ -1469,7 +1500,7 @@ def _nonce_cookie(nonce: str = 'nonce-1') -> dict[str, str]:
     return {'Cookie': f'{oauth_v2.LINK_NONCE_COOKIE}={nonce}'}
 
 
-def test_callback_link_flow_with_matching_nonce_cookie(client, jwt_svc):
+def test_callback_link_flow_with_matching_nonce_cookie(client, jwt_svc, record_login):
     provider = _fake_provider()
     user_id = uuid4()
     token_response = {'access_token': 'at', 'refresh_token': 'rt'}
@@ -1516,6 +1547,8 @@ def test_callback_link_flow_with_matching_nonce_cookie(client, jwt_svc):
     )
     invalidate_cache.assert_awaited_once_with(ProviderType.GITHUB, 'ext-2')
     store_tokens.assert_awaited_once()
+    # Linking a provider is not a sign-in.
+    record_login.assert_not_awaited()
 
 
 JIRA_DC_MAPPING = {'sub': 'key', 'email': 'emailAddress'}
