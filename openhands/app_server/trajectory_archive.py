@@ -1,13 +1,14 @@
 import hashlib
 from collections.abc import Iterable
+from copy import copy, deepcopy
 from functools import lru_cache
 from itertools import batched
 from pathlib import PurePosixPath
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from google.api_core.exceptions import (
     GoogleAPICallError,
     GoogleAPIError,
@@ -288,19 +289,28 @@ class S3Archive(_ArchivePrefix):
 
 
 _S3_FAILED_PROBE_TTL = 60
+_S3_PROBE_ERROR_TTL = 2
 _s3_probe_cache_lock = Lock()
+_S3ProbeError: TypeAlias = ClientError | BotoCoreError | OSError
 
 
 class _S3ProbeState:
     def __init__(self) -> None:
         self.lock = Lock()
         self.supported = False
-        self.retry_at: float | None = None
+        self.failure: tuple[float, _S3ProbeError] | None = None
 
 
 @lru_cache(maxsize=32)
 def _s3_probe_state(_client: Any, _bucket: str) -> _S3ProbeState:
     return _S3ProbeState()
+
+
+def _copy_probe_error(error: _S3ProbeError) -> _S3ProbeError:
+    if isinstance(error, ClientError):
+        # Botocore's copy protocol loses generated ClientError subclasses.
+        return type(error)(deepcopy(error.response), error.operation_name)
+    return copy(error)
 
 
 def require_s3_conditional_writes(client: Any, bucket: str) -> None:
@@ -309,12 +319,20 @@ def require_s3_conditional_writes(client: Any, bucket: str) -> None:
     with state.lock:
         if state.supported:
             return
-        if state.retry_at is None or monotonic() >= state.retry_at:
+        if state.failure is not None:
+            retry_at, error = state.failure
+            if monotonic() < retry_at:
+                raise _copy_probe_error(error)
+            state.failure = None
+        try:
             state.supported = _probe_s3_conditional_writes(client, bucket)
-            if state.supported:
-                return
-            state.retry_at = monotonic() + _S3_FAILED_PROBE_TTL
-        raise OSError('Trajectory storage requires conditional S3 writes')
+        except (BotoCoreError, ClientError, OSError) as exc:
+            state.failure = (monotonic() + _S3_PROBE_ERROR_TTL, _copy_probe_error(exc))
+            raise
+        if not state.supported:
+            error = OSError('Trajectory storage requires conditional S3 writes')
+            state.failure = (monotonic() + _S3_FAILED_PROBE_TTL, error)
+            raise _copy_probe_error(error)
 
 
 def _probe_s3_conditional_writes(client: Any, bucket: str) -> bool:

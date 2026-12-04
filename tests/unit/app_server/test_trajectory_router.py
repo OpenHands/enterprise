@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import Forbidden, ServiceUnavailable
 from google.auth.exceptions import RefreshError
 
+from openhands.app_server import trajectory_archive
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
 )
@@ -164,6 +165,49 @@ async def test_watermark_reports_storage_access_denial_safely(
     if warning:
         assert warning in diagnostics[0]
     assert 'private backend detail' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cached_s3_probe_denial_preserves_the_receiver_response(
+    monkeypatch, caplog
+):
+    pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
+    )
+    event = AwsEventServiceInjector(bucket_name='private-bucket')
+    monkeypatch.setattr(
+        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
+    )
+    monkeypatch.setattr(trajectory_archive, 'monotonic', lambda: 100)
+    s3 = Mock()
+    s3.put_object.side_effect = ClientError(
+        {
+            'Error': {'Code': 'AccessDenied', 'Message': 'private backend detail'},
+            'ResponseMetadata': {'HTTPStatusCode': 403},
+        },
+        'PutObject',
+    )
+    monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', lambda _: s3)
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        for _ in range(2):
+            response = await client.get(
+                f'/webhooks/trajectories/{info.id}/{uuid4()}/journal'
+            )
+            assert response.status_code == 503
+            assert response.headers['Retry-After'] == '2'
+            assert (
+                response.json()['detail'] == 'Trajectory archive storage access denied'
+            )
+    assert s3.put_object.call_count == 1
+    assert caplog.text.count('Check backend credentials and permissions.') == 2
+    assert 'private backend detail' not in caplog.text
+    assert 'private-bucket' not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -719,6 +763,8 @@ async def test_sdk_upload_and_verified_read_through_minio(
         id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
     )
     bucket = f'trajectory-test-{uuid4().hex}'
+    now = Mock(return_value=100)
+    monkeypatch.setattr(trajectory_archive, 'monotonic', now)
     event = AwsEventServiceInjector(bucket_name=bucket, endpoint_url=endpoint)
     monkeypatch.setattr(
         trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
@@ -746,6 +792,8 @@ async def test_sdk_upload_and_verified_read_through_minio(
             s3.put_bucket_versioning(
                 Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'}
             )
+        assert (await client.get(stream)).status_code == 503
+        now.return_value += trajectory_archive._S3_PROBE_ERROR_TTL
         assert (await client.get(stream)).json() == {'acked_through': 0}
         admission = await client.post(
             f'/webhooks/trajectories/{info.id}/{capture}/admissions/{run}',

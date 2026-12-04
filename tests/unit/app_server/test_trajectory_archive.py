@@ -4,7 +4,7 @@ from threading import Event
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from google.api_core.exceptions import NotFound, PreconditionFailed, from_http_status
 from google.cloud import storage
 
@@ -42,17 +42,61 @@ def test_s3_conditional_write_failure_is_cached_until_rechecked(monkeypatch, che
     assert client.put_object.call_count == checks + 3
 
 
-@pytest.mark.parametrize('status', [403, 429, 503])
-def test_s3_conditional_write_probe_retries_backend_errors(status):
+class _S3BackendError(ClientError):
+    pass
+
+
+@pytest.mark.parametrize(
+    'failure',
+    [
+        _S3BackendError(
+            {
+                'Error': {'Code': 'AccessDenied'},
+                'ResponseMetadata': {'HTTPStatusCode': 403},
+            },
+            'PutObject',
+        ),
+        _s3_error(429),
+        _s3_error(500),
+        EndpointConnectionError(endpoint_url='http://archive'),
+    ],
+)
+def test_s3_conditional_write_probe_retries_after_backend_cooldown(
+    monkeypatch, failure
+):
+    now = Mock(return_value=100)
+    monkeypatch.setattr(trajectory_archive, 'monotonic', now)
     client = Mock()
-    client.put_object.side_effect = [None, _s3_error(status)] + [_s3_error(412)] * 3
-    with pytest.raises(ClientError):
+    client.put_object.side_effect = [None, failure] + [_s3_error(412)] * 3
+    with pytest.raises(type(failure)):
         require_s3_conditional_writes(client, 'archive')
+
+    now.return_value += trajectory_archive._S3_PROBE_ERROR_TTL - 1
+    for _ in range(10):
+        with pytest.raises(type(failure)) as caught:
+            require_s3_conditional_writes(client, 'archive')
+        assert type(caught.value) is type(failure)
+        assert str(caught.value) == str(failure)
+        assert caught.value is not failure
+        if isinstance(failure, ClientError):
+            assert caught.value.response == failure.response
+            assert caught.value.operation_name == failure.operation_name
+    assert client.put_object.call_count == 2
+
+    other_client = Mock()
+    other_client.put_object.side_effect = _s3_error(412)
+    require_s3_conditional_writes(other_client, 'archive')
+    assert other_client.put_object.call_count == 3
+
+    now.return_value += 1
+    require_s3_conditional_writes(client, 'archive')
     require_s3_conditional_writes(client, 'archive')
     assert client.put_object.call_count == 5
 
 
-def test_s3_conditional_write_probes_only_serialize_the_same_bucket():
+@pytest.mark.parametrize('fails', [False, True])
+def test_s3_conditional_write_probes_only_serialize_the_same_bucket(monkeypatch, fails):
+    monkeypatch.setattr(trajectory_archive, 'monotonic', lambda: 100)
     started = Event()
     release = Event()
 
@@ -60,6 +104,8 @@ def test_s3_conditional_write_probes_only_serialize_the_same_bucket():
         if Bucket == 'stalled':
             started.set()
             assert release.wait(5)
+            if fails:
+                raise _s3_error(500)
             return
         raise _s3_error(412)
 
@@ -74,10 +120,13 @@ def test_s3_conditional_write_probes_only_serialize_the_same_bucket():
             other.result(timeout=5)
         finally:
             release.set()
+        errors = []
         for result in (first, repeat):
-            with pytest.raises(OSError, match='requires conditional S3 writes'):
+            with pytest.raises(ClientError if fails else OSError) as caught:
                 result.result(timeout=5)
-    assert client.put_object.call_count == 5
+            errors.append(caught.value)
+    assert errors[0] is not errors[1]
+    assert client.put_object.call_count == (4 if fails else 5)
 
 
 def test_archive_keys_stay_in_configured_prefix():
