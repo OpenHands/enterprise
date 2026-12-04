@@ -623,7 +623,9 @@ describe("Super Admin Auth Provider edit page", () => {
     await waitFor(() =>
       expect(updateAuthProvider).toHaveBeenCalledWith(
         expect.objectContaining({
-          details: expect.objectContaining({ legacy_keycloak_git_provider_id: null }),
+          details: expect.objectContaining({
+            legacy_keycloak_git_provider_id: null,
+          }),
         }),
       ),
     );
