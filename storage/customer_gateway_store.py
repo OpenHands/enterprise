@@ -10,15 +10,13 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from storage.customer_gateway import (
-    CustomerGatewayMemberCredential,
-    CustomerGatewayOrgConfig,
-)
+from storage.customer_gateway import CustomerGatewayMemberCredential
 from storage.database import a_session_maker
 from storage.encrypt_utils import decrypt_value, encrypt_value
+from storage.gateway_config import StoredGatewayConfig
 from storage.org_member import OrgMember
 from storage.user import ACCOUNT_TYPE_HUMAN, User
 
@@ -33,10 +31,14 @@ class CustomerGatewayDenied(Exception):
 
 @dataclass(frozen=True)
 class OrgGateway:
+    """The ``gateway_config`` row that applies to ``org_id``; for the deployment
+    default row, ``org_id`` is the org it was resolved for."""
+
     org_id: UUID
     gateway_id: str
-    profile: dict[str, Any]
+    config: dict[str, Any]
     enabled_since: datetime | None = None
+    kind: str = 'openai_compatible'
 
 
 @dataclass(frozen=True)
@@ -70,46 +72,64 @@ def _require_active_user(is_disabled: bool, deletion_pending: bool) -> None:
         raise CustomerGatewayDenied('user_inactive')
 
 
+def _org_gateway(org_id: UUID, row: StoredGatewayConfig) -> OrgGateway:
+    return OrgGateway(
+        org_id, row.gateway_id, dict(row.config), row.enabled_since, row.kind
+    )
+
+
 class CustomerGatewayStore:
     @staticmethod
     async def get_org_gateway(org_id: UUID) -> OrgGateway | None:
-        """The org's stored config regardless of ``enabled``, for operator tooling
+        """The org's own stored config regardless of ``enabled``, for operator tooling
         (e.g. validating ``set-key --models`` against the catalog) that must work
         whether or not the gateway is currently on."""
+        table = StoredGatewayConfig
         async with a_session_maker() as session:
-            row = await session.get(CustomerGatewayOrgConfig, org_id)
-        if row is None:
-            return None
-        return OrgGateway(
-            row.org_id, row.gateway_id, dict(row.profile), row.enabled_since
-        )
+            row = (
+                await session.execute(select(table).where(table.org_id == org_id))
+            ).scalar_one_or_none()
+        return None if row is None else _org_gateway(org_id, row)
 
     @staticmethod
     async def get_enabled_org_gateway(org_id: UUID) -> OrgGateway | None:
+        """The org's enabled row, else the enabled deployment default row (D9)."""
+        table = StoredGatewayConfig
         async with a_session_maker() as session:
-            row = await session.get(CustomerGatewayOrgConfig, org_id)
-        if row is None or not row.enabled:
-            return None
-        return OrgGateway(
-            row.org_id, row.gateway_id, dict(row.profile), row.enabled_since
-        )
+            rows = (
+                (
+                    await session.execute(
+                        select(table).where(
+                            table.enabled,
+                            or_(table.org_id == org_id, table.org_id.is_(None)),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        # The org's own row sorts before the default row (False < True).
+        row = min(rows, key=lambda r: r.org_id is None, default=None)
+        return None if row is None else _org_gateway(org_id, row)
 
     @staticmethod
     async def set_org_gateway(
         org_id: UUID,
         gateway_id: str,
-        profile: dict[str, Any],
+        config: dict[str, Any],
         enabled: bool,
         actor: str,
+        kind: str = 'openai_compatible',
     ) -> None:
         values = dict(
             org_id=org_id,
+            kind=kind,
             gateway_id=gateway_id,
-            profile=profile,
+            config=config,
             enabled=enabled,
             updated_by=actor,
         )
-        table = CustomerGatewayOrgConfig
+        table = StoredGatewayConfig
         stmt = insert(table).values(
             **values, enabled_since=func.now() if enabled else None
         )
@@ -132,6 +152,7 @@ class CustomerGatewayStore:
             'org_gateway_set',
             actor,
             org_id=org_id,
+            kind=kind,
             gateway_id=gateway_id,
             enabled=enabled,
         )

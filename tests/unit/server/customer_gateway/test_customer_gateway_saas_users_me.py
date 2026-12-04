@@ -34,6 +34,7 @@ SCRIPT = textwrap.dedent(
     from openhands.app_server.user.user_models import UserInfo
     from openhands.sdk import LLM
     from server.customer_gateway import service
+    from storage.customer_gateway_store import OrgGateway
     from server.routes import users_v1
 
     CANARY, ORG, MODE = sys.argv[1], UUID(sys.argv[2]), sys.argv[3]
@@ -54,7 +55,7 @@ SCRIPT = textwrap.dedent(
     sb_org = ORG if MODE != 'cross_org' else UUID(int=7)
     sb = SimpleNamespace(id='sb1', created_by_user_id='u1', credential_org_id=sb_org,
                          status=service.SandboxStatus.RUNNING)
-    gw = service.OrgGateway(ORG, 'gw', {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}})
+    gw = OrgGateway(ORG, 'gw', {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}})
     saas_server.app.dependency_overrides[users_v1.user_dependency.dependency] = lambda: ctx
 
     async def main():

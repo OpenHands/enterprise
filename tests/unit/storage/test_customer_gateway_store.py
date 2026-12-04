@@ -349,9 +349,7 @@ async def test_enabled_since_moves_only_on_off_to_on(store, session_maker):
     await store.set_org_gateway(ORG_ID, 'gw', edited, False, 'op')
     with session_maker() as s:
         assert (
-            s.execute(
-                text('select enabled_since from customer_gateway_org_config')
-            ).scalar_one()
+            s.execute(text('select enabled_since from gateway_config')).scalar_one()
             is None
         )
     await store.set_org_gateway(ORG_ID, 'gw', edited, True, 'op')

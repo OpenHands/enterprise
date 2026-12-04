@@ -21,7 +21,7 @@ import sys
 from uuid import UUID
 
 from server.customer_gateway.config import env_flag
-from server.customer_gateway.profile import parse_profile
+from server.llm_gateway.openai_compatible import parse_config
 from storage.customer_gateway_store import CustomerGatewayStore
 
 
@@ -53,7 +53,7 @@ async def main(argv: list[str]) -> int:
     if a.cmd == 'set-org':
         with open(a.profile_file) as f:
             raw = json.load(f)
-        parse_profile(
+        parse_config(
             raw,
             allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY'),
         )
@@ -72,14 +72,14 @@ async def main(argv: list[str]) -> int:
         gw = await CustomerGatewayStore.get_org_gateway(a.org)
         if gw is None:
             raise SystemExit(f'no gateway config found for org {a.org}')
-        profile = parse_profile(
-            gw.profile, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
+        catalog = parse_config(
+            gw.config, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
         )
-        unknown = [m for m in models if m not in profile.models]
+        unknown = [m for m in models if m not in catalog.models]
         if unknown:
             raise SystemExit(
                 f'--models has aliases not in the org catalog: {unknown}; '
-                f'known aliases: {sorted(profile.models)}'
+                f'known aliases: {sorted(catalog.models)}'
             )
         v = await CustomerGatewayStore.set_member_credential(
             a.org, a.user, key, models, _actor()
