@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from github import GithubException
 from pydantic import SecretStr
 from sqlalchemy import text
 
@@ -12,6 +13,7 @@ from server.routes.org_models import (
     GitHubAppServiceAccountGitConnection,
 )
 from server.services.service_account_git_connection_service import (
+    ServiceAccountGitConnectionError,
     ServiceAccountGitConnectionService,
 )
 from storage.org_member import OrgMember
@@ -249,4 +251,75 @@ async def test_delete_revokes_connection(connection_service, service_account):
     assert await connection_service.get(org_id, service_account_id) is None
     assert (
         await connection_service.get_provider_token(org_id, service_account_id) is None
+    )
+
+
+class _GithubIntegrationFailing:
+    """GitHub's installation-token endpoint answering with ``error``."""
+
+    error: Exception
+
+    def __init__(self, auth):
+        pass
+
+    def get_access_token(self, installation_id):
+        raise self.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('error', 'reason'),
+    [
+        (
+            GithubException(401, {'message': 'A JSON web token could not be decoded'}),
+            'GitHub rejected the App ID or private key',
+        ),
+        (
+            GithubException(403, {'message': 'This installation has been suspended'}),
+            'GitHub refused the installation, which may be suspended',
+        ),
+        (
+            GithubException(404, {'message': 'Not Found'}),
+            'GitHub found no such installation of the app; it may have been '
+            'uninstalled, or the installation ID is wrong',
+        ),
+        (
+            GithubException(500, {'message': 'Server Error'}),
+            'GitHub returned HTTP 500',
+        ),
+        (ConnectionError('Name or service not known'), 'GitHub could not be reached'),
+    ],
+)
+async def test_github_app_mint_failure_tells_the_admin_what_to_fix(
+    connection_service, service_account, error, reason
+):
+    org_id, service_account_id = service_account
+    await connection_service.store.upsert(
+        org_id,
+        service_account_id,
+        provider='github',
+        host=None,
+        credentials={'app_id': 123, 'installation_id': 456, 'private_key': 'pem'},
+    )
+    _GithubIntegrationFailing.error = error
+
+    with patch(
+        'server.services.service_account_git_connection_service.GithubIntegration',
+        _GithubIntegrationFailing,
+    ):
+        with pytest.raises(ServiceAccountGitConnectionError) as at_runtime:
+            await connection_service.get_provider_token(org_id, service_account_id)
+        with pytest.raises(ValueError) as at_save:
+            await ServiceAccountGitConnectionService()._validate_github_credentials(
+                123, 456, 'pem'
+            )
+
+    assert str(at_runtime.value) == (
+        "The service account's GitHub App connection could not get an "
+        f'installation token: {reason}. An organization admin can fix this '
+        'under Settings > Service Accounts.'
+    )
+    assert str(at_save.value) == (
+        f'Could not authenticate the GitHub App installation: {reason}. '
+        'Verify the App ID, installation ID, and private key.'
     )

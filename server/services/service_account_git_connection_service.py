@@ -4,7 +4,7 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
-from github import Auth, GithubIntegration
+from github import Auth, GithubException, GithubIntegration
 from pydantic import SecretStr
 
 from openhands.app_server.integrations.bitbucket_data_center.bitbucket_dc_service import (
@@ -22,6 +22,32 @@ from storage.service_account_git_connection import ServiceAccountGitConnection
 from storage.service_account_git_connection_store import (
     ServiceAccountGitConnectionStore,
 )
+
+_ADMIN_FIX = 'An organization admin can fix this under Settings > Service Accounts.'
+_PROVIDER_LABELS = {
+    ProviderType.GITHUB: 'GitHub',
+    ProviderType.BITBUCKET_DATA_CENTER: 'Bitbucket Data Center',
+}
+
+
+class ServiceAccountGitConnectionError(Exception):
+    """A stored connection that cannot produce a token right now."""
+
+
+def _github_app_failure_reason(exc: Exception) -> str:
+    status = exc.status if isinstance(exc, GithubException) else None
+    if status == 401:
+        return 'GitHub rejected the App ID or private key'
+    if status == 403:
+        return 'GitHub refused the installation, which may be suspended'
+    if status == 404:
+        return (
+            'GitHub found no such installation of the app; it may have been '
+            'uninstalled, or the installation ID is wrong'
+        )
+    if status is not None:
+        return f'GitHub returned HTTP {status}'
+    return 'GitHub could not be reached'
 
 
 class ServiceAccountGitConnectionService:
@@ -95,11 +121,17 @@ class ServiceAccountGitConnectionService:
         provider = ProviderType(connection.provider)
         if provider == ProviderType.GITHUB:
             credentials = connection.credentials
-            token = await self._mint_github_app_token(
-                int(credentials['app_id']),
-                int(credentials['installation_id']),
-                str(credentials['private_key']),
-            )
+            try:
+                token = await self._mint_github_app_token(
+                    int(credentials['app_id']),
+                    int(credentials['installation_id']),
+                    str(credentials['private_key']),
+                )
+            except ServiceAccountGitConnectionError as exc:
+                raise ServiceAccountGitConnectionError(
+                    "The service account's GitHub App connection could not get an "
+                    f'installation token: {exc}. {_ADMIN_FIX}'
+                ) from exc
         elif provider == ProviderType.BITBUCKET_DATA_CENTER:
             token = str(connection.credentials['token'])
         else:
@@ -118,10 +150,10 @@ class ServiceAccountGitConnectionService:
     ) -> None:
         try:
             await self._mint_github_app_token(app_id, installation_id, private_key)
-        except Exception as exc:
+        except ServiceAccountGitConnectionError as exc:
             raise ValueError(
-                'Could not authenticate the GitHub App installation. Verify the '
-                'App ID, installation ID, and private key.'
+                f'Could not authenticate the GitHub App installation: {exc}. '
+                'Verify the App ID, installation ID, and private key.'
             ) from exc
 
     @staticmethod
@@ -169,7 +201,28 @@ class ServiceAccountGitConnectionService:
         try:
             return await asyncio.to_thread(mint)
         except Exception as exc:
-            raise RuntimeError(
-                'Could not mint a GitHub App installation token. Verify the app ID, '
-                'installation ID, private key, and installation access.'
+            raise ServiceAccountGitConnectionError(
+                _github_app_failure_reason(exc)
             ) from exc
+
+    @staticmethod
+    def access_error(
+        repository: str,
+        requested: ProviderType | None,
+        connected: ProviderType | None,
+    ) -> str:
+        """Why a service account cannot reach ``repository``, and who fixes it."""
+        if requested is not None and requested != connected:
+            label = _PROVIDER_LABELS.get(requested, requested.value)
+            return f'This service account has no {label} Git connection. {_ADMIN_FIX}'
+        if connected is None:
+            return f'This service account has no Git connection. {_ADMIN_FIX}'
+        if connected == ProviderType.GITHUB:
+            check = 'that the GitHub App installation includes the repository'
+        else:
+            check = 'that the access token is still valid and can read the repository'
+        return (
+            f"This service account's {_PROVIDER_LABELS[connected]} connection cannot "
+            f'access {repository}. Check the repository name and {check}. '
+            f'{_ADMIN_FIX}'
+        )

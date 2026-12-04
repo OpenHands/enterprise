@@ -198,12 +198,19 @@ class AuthUserContext(UserContext):
         git_provider_id: int | None = None,
     ) -> str:
         provider_handler = await self.get_provider_handler(git_provider_id)
-        url = await provider_handler.get_authenticated_git_url(
-            repository,
-            is_optional=is_optional,
-            specified_provider=specified_provider,
-        )
-        return url
+        try:
+            return await provider_handler.get_authenticated_git_url(
+                repository,
+                is_optional=is_optional,
+                specified_provider=specified_provider,
+            )
+        except Exception as exc:
+            message = await self.user_auth.get_git_access_error(
+                repository, specified_provider
+            )
+            if message is None:
+                raise
+            raise Exception(message) from exc
 
     async def get_latest_token(
         self, provider_type: ProviderType, git_provider_id: int | None = None
