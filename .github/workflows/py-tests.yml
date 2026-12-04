@@ -115,19 +115,87 @@ jobs:
           path: ".coverage.${{ matrix.python-version }}.${{ matrix.group }}"
           include-hidden-files: true
 
-  # Gate job: passes only when every shard passes and the combined coverage
-  # meets the minimum. Branch protection on main requires the check
+  trajectory-receiver:
+    name: Trajectory Receiver with SDK
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check out compatible SDK sender
+        uses: actions/checkout@v7
+        with:
+          repository: OpenHands/software-agent-sdk
+          ref: e6fa5c71655270e83f69fcbb09d3070314b0fbf9
+          path: .ci-trajectory-sdk
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.13.5"
+          enable-cache: true
+      - name: Install Python dependencies
+        run: uv sync --locked --all-groups --python 3.12
+      - name: Install pinned SDK packages
+        run: |
+          # The SDK pin requires libtmux 0.68.0, ahead of the Enterprise lock.
+          uv pip install --python .venv/bin/python --no-deps --no-build-isolation \
+            libtmux==0.68.0 \
+            ./.ci-trajectory-sdk/openhands-sdk \
+            ./.ci-trajectory-sdk/openhands-tools \
+            ./.ci-trajectory-sdk/openhands-agent-server
+          uv pip check --python .venv/bin/python
+          .venv/bin/python - <<'PY'
+          from openhands.agent_server.persistence import (
+              trajectory_archive,
+              trajectory_batches,
+              trajectory_webhook,
+          )
+          from openhands.sdk.observability import trajectory_journal
+          PY
+      - name: Run receiver tests
+        env:
+          AWS_ACCESS_KEY_ID: trajectory-ci
+          AWS_SECRET_ACCESS_KEY: trajectory-ci-fixture
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          minio=$(docker run --rm -d -p 127.0.0.1::9000 \
+            -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+            cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1 server /data)
+          trap 'docker rm -f "$minio" >/dev/null' EXIT
+          TEST_TRAJECTORY_S3_ENDPOINT="http://$(docker port "$minio" 9000/tcp)"
+          export TEST_TRAJECTORY_S3_ENDPOINT
+          curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 \
+            "$TEST_TRAJECTORY_S3_ENDPOINT/minio/health/live"
+          uv run --locked --no-sync pytest -q -rs \
+            tests/unit/app_server/test_trajectory*.py \
+            tests/unit/app_server/test_webhook_router_auth.py \
+            tests/unit/app_server/test_send_message_endpoint.py \
+            tests/unit/app_server/test_pending_message_router.py \
+            tests/unit/app_server/test_pending_message_service.py \
+            tests/unit/test_snapshot_trajectory_queue.py
+
+  # Gate job: requires the locked suite, receiver lane and combined coverage.
+  # Branch protection on main requires the check
   # "Python Tests on Linux (3.12)", so keep this name.
   test-on-linux:
     name: Python Tests on Linux (3.12)
     if: always()
-    needs: [test-shard]
+    needs: [test-shard, trajectory-receiver]
     runs-on: ubuntu-24.04
     steps:
-      - name: Check shard results
-        if: needs.test-shard.result != 'success'
+      - name: Check test results
+        if: needs.test-shard.result != 'success' || needs.trajectory-receiver.result != 'success'
         run: |
           echo "Test shards result: ${{ needs.test-shard.result }}"
+          echo "Trajectory receiver result: ${{ needs.trajectory-receiver.result }}"
           exit 1
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

@@ -9,7 +9,7 @@ This module tests the send-message endpoint, focusing on:
 
 from json import loads
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -28,7 +28,10 @@ from openhands.app_server.app_conversation.app_conversation_router import (
     send_message_to_conversation,
     user_context_dependency,
 )
-from openhands.app_server.event_callback import trajectory_router
+from openhands.app_server.event_callback import (
+    trajectory_ingress_outbox,
+    trajectory_router,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     ExposedUrl,
@@ -109,6 +112,7 @@ def _make_mock_httpx_client(status_code=200, raise_error=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('app_db_session')
 async def test_enrolled_input_receipts_are_written_before_and_after_forwarding(
     monkeypatch, tmp_path
 ):
@@ -132,8 +136,13 @@ async def test_enrolled_input_receipts_are_written_before_and_after_forwarding(
     async def forward(url, *, json, headers, timeout):
         assert timeout == 30.0
         ref = headers['X-OpenHands-Trajectory-Ingress']
-        assert store.head(f'{ref}/requested.json') is not None
-        assert store.head(f'{ref}/accepted.json') is None
+        ingress = trajectory_router.TrajectoryIngress(
+            conversation.id, conversation.created_by_user_id, UUID(ref)
+        )
+        assert await ingress.read('requested') is not None
+        assert await ingress.read('dispatched') is not None
+        assert await ingress.read('accepted') is None
+        assert await ingress.read_archive('requested') is None
         return httpx.Response(
             200,
             request=httpx.Request('POST', url),
@@ -152,29 +161,35 @@ async def test_enrolled_input_receipts_are_written_before_and_after_forwarding(
     assert result.success
     call = client.post.call_args.kwargs
     ref = call['headers']['X-OpenHands-Trajectory-Ingress']
-    accepted = store.head(f'{ref}/accepted.json')
-    assert accepted is not None
-    receipt = loads(accepted.data)
+    ingress = trajectory_router.TrajectoryIngress(
+        conversation.id, conversation.created_by_user_id, UUID(ref)
+    )
+    receipt = await ingress.read('accepted')
+    assert receipt is not None
     assert receipt['author'] == 'unknown'
     assert receipt['channel'] == 'api'
     assert receipt['input_sha256'] == trajectory_router.input_checksum(call['json'])
+    assert await ingress.read_archive('accepted') is None
+    for phase in ('requested', 'dispatched', 'accepted'):
+        assert await trajectory_ingress_outbox.publish_next_ingress(
+            trajectory_router.publish_ingress
+        )
+        assert await ingress.read_archive(phase) is not None
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('app_db_session')
 @pytest.mark.parametrize(
     'first_response', ['pre_append_503', 'lost_reply', 'legacy', 'capture_disabled']
 )
-async def test_proxy_retry_requires_idempotent_sdk(
-    monkeypatch, tmp_path, first_response
-):
-    archive = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_archive'
-    )
+async def test_proxy_retry_requires_idempotent_sdk(monkeypatch, first_response):
+    pytest.importorskip('openhands.sdk.observability.trajectory_journal')
     conversation = _make_mock_conversation()
     reference = uuid4()
-    store = archive.DirectoryStore(tmp_path)
+    ingress = trajectory_router.TrajectoryIngress(
+        conversation.id, conversation.created_by_user_id, reference
+    )
     monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation.id))
-    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
     messages = {}
     forwarded = []
 
@@ -224,23 +239,23 @@ async def test_proxy_retry_requires_idempotent_sdk(
             if first_response == 'legacy':
                 assert first.status_code == 412
                 assert forwarded == []
-                assert store.head(f'{reference.hex}/dispatched.json') is None
+                assert await ingress.read('dispatched') is None
                 return
             if first_response == 'capture_disabled':
                 assert first.status_code == 412
                 assert messages == {}
-                assert store.head(f'{reference.hex}/cancelled.json') is not None
-                assert store.head(f'{reference.hex}/accepted.json') is None
+                assert await ingress.read('cancelled') is not None
+                assert await ingress.read('accepted') is None
                 return
             assert first.status_code == 502
-            assert store.head(f'{reference.hex}/ambiguous.json') is not None
-            assert store.head(f'{reference.hex}/accepted.json') is None
+            assert await ingress.read('ambiguous') is not None
+            assert await ingress.read('accepted') is None
             retry = await client.post(path, headers=headers, json=body)
             assert retry.status_code == 200
             assert retry.json()['success']
             assert forwarded == [body, body]
             assert len(messages) == 1
-            assert store.head(f'{reference.hex}/completed.json') is not None
+            assert await ingress.read('completed') is not None
             assert (
                 await client.post(path, headers=headers, json=body)
             ).status_code == 200
