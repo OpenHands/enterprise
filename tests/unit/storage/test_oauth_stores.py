@@ -93,6 +93,7 @@ def make_provider(async_session_maker, jwt_svc):
         token_url: str | None = 'https://example.com/token',
         title: str | None = None,
         legacy_keycloak_type: ProviderType | None = None,
+        legacy_keycloak_git_provider_id: int | None = None,
     ) -> AuthProvider:
         if category == INTEGRATED_IDP_KIND:
             details = PasswordProviderDetails()
@@ -111,6 +112,7 @@ def make_provider(async_session_maker, jwt_svc):
                 scopes=['repo'],
                 permitted_drift_seconds=60,
                 legacy_keycloak_type=legacy_keycloak_type,
+                legacy_keycloak_git_provider_id=legacy_keycloak_git_provider_id,
             )
             default_title = category_value.title()
         provider = AuthProvider(
@@ -379,50 +381,76 @@ class TestAuthProviderStore:
     async def test_get_enabled_legacy_keycloak_idp(
         self, patched_session, make_provider
     ):
-        await make_provider(category=ProviderType.GITHUB, is_idp=False)
+        github = await make_provider(category=ProviderType.GITHUB, is_idp=False)
+        gitlab = await make_provider(category=ProviderType.GITLAB, is_idp=False)
         await make_provider(category=ProviderType.ENTERPRISE_SSO, is_idp=True)
         await make_provider(
             category=ProviderType.ENTERPRISE_SSO,
             is_idp=True,
             enabled=False,
             legacy_keycloak_type=ProviderType.GITHUB,
+            legacy_keycloak_git_provider_id=github.id,
         )
         await make_provider(
             category=ProviderType.ENTERPRISE_SSO,
             is_idp=True,
             legacy_keycloak_type=ProviderType.GITLAB,
+            legacy_keycloak_git_provider_id=gitlab.id,
         )
         first = await make_provider(
             category=ProviderType.ENTERPRISE_SSO,
             is_idp=True,
             legacy_keycloak_type=ProviderType.GITHUB,
+            legacy_keycloak_git_provider_id=github.id,
         )
         await make_provider(
             category=ProviderType.ENTERPRISE_SSO,
             is_idp=True,
             legacy_keycloak_type=ProviderType.GITHUB,
+            legacy_keycloak_git_provider_id=github.id,
+        )
+
+        found = await AuthProviderStore().get_enabled_legacy_keycloak_idp(github.id)
+        assert found is not None
+        assert found.id == first.id
+
+    @pytest.mark.asyncio
+    async def test_get_enabled_legacy_keycloak_idp_ignores_same_type_git_provider(
+        self, patched_session, make_provider
+    ):
+        """GitHub Cloud has a Keycloak login row; a second ``github`` row
+        (GitHub Enterprise Server) must not resolve to it."""
+        cloud = await make_provider(category=ProviderType.GITHUB, is_idp=False)
+        enterprise = await make_provider(category=ProviderType.GITHUB, is_idp=False)
+        keycloak_row = await make_provider(
+            category=ProviderType.ENTERPRISE_SSO,
+            is_idp=True,
+            legacy_keycloak_type=ProviderType.GITHUB,
+            legacy_keycloak_git_provider_id=cloud.id,
         )
 
         store = AuthProviderStore()
 
-        github = await store.get_enabled_legacy_keycloak_idp('github')
-        assert github is not None
-        assert github.id == first.id
-        assert await store.get_enabled_legacy_keycloak_idp('bitbucket') is None
+        found = await store.get_enabled_legacy_keycloak_idp(cloud.id)
+        assert found is not None
+        assert found.id == keycloak_row.id
+        assert await store.get_enabled_legacy_keycloak_idp(enterprise.id) is None
 
     @pytest.mark.asyncio
     async def test_get_enabled_legacy_keycloak_idp_ignores_disabled_row(
         self, patched_session, make_provider
     ):
+        github = await make_provider(category=ProviderType.GITHUB, is_idp=False)
         await make_provider(
             category=ProviderType.ENTERPRISE_SSO,
             is_idp=True,
             enabled=False,
             legacy_keycloak_type=ProviderType.GITHUB,
+            legacy_keycloak_git_provider_id=github.id,
         )
 
         assert (
-            await AuthProviderStore().get_enabled_legacy_keycloak_idp('github') is None
+            await AuthProviderStore().get_enabled_legacy_keycloak_idp(github.id) is None
         )
 
     @pytest.mark.asyncio

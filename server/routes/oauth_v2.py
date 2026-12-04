@@ -462,6 +462,7 @@ def _epoch_to_datetime(expires_at: int | str | None) -> datetime | None:
 
 async def _store_legacy_keycloak_git_token(
     provider_type: ProviderType,
+    git_provider_id: int | None,
     user_id: uuid.UUID,
     keycloak_access_token: str,
 ) -> bool:
@@ -486,16 +487,22 @@ async def _store_legacy_keycloak_git_token(
     access unavailable until the next login (or a manual link in
     Settings > Integrations).
     """
-    git_provider = await AuthProviderStore().get_provider_by_type(provider_type.value)
+    git_provider = (
+        await AuthProviderStore().get_by_id(git_provider_id)
+        if git_provider_id is not None
+        else None
+    )
     if git_provider is None:
-        # Should not happen in practice -- migration 189 only seeds a
-        # legacy-Keycloak login row when the matching git-provider row
-        # (migration 168) already exists, gated on the same env var -- but an
-        # admin could have deleted that row since, or hand-created a login
-        # row via the admin API without one.
+        # Should not happen in practice -- migration 231 points every seeded
+        # legacy-Keycloak login row at its git-provider row -- but an admin
+        # could have deleted that row since, or hand-created a login row via
+        # the admin API without one.
         logger.warning(
             'oauth_v2_legacy_keycloak_no_git_provider_row',
-            extra={'provider_type': provider_type.value},
+            extra={
+                'provider_type': provider_type.value,
+                'git_provider_id': git_provider_id,
+            },
         )
         return False
 
@@ -780,6 +787,7 @@ async def oauth_v2_callback(
     ):
         token_stored = await _store_legacy_keycloak_git_token(
             provider_type=details.legacy_keycloak_type,
+            git_provider_id=details.legacy_keycloak_git_provider_id,
             user_id=uuid.UUID(user_id),
             keycloak_access_token=access_token,
         )
@@ -930,7 +938,7 @@ async def oauth_v2_link(
     extra_params = None
     if isinstance(provider.details, OAuthProviderDetails):
         legacy_idp = await AuthProviderStore().get_enabled_legacy_keycloak_idp(
-            provider.details.provider_type.value
+            provider.id
         )
         if legacy_idp is not None:
             authorizing_provider = legacy_idp

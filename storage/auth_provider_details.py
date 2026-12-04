@@ -225,6 +225,11 @@ class OAuthProviderDetails(AuthProviderDetails):
     # (``TokenManager.get_idp_tokens_from_keycloak``) and stored under the
     # git-provider row of that ``provider_type``.
     legacy_keycloak_type: ProviderType | None = None
+    # ``AuthProvider.id`` of the git-provider row that ``legacy_keycloak_type``
+    # federates. Several git providers can share a ``provider_type`` (e.g.
+    # GitHub Cloud and GitHub Enterprise Server), so the brand alone cannot
+    # say which one Keycloak's broker token belongs to.
+    legacy_keycloak_git_provider_id: int | None = None
     # Name of the conversation secret that exposes a linked user's access
     # token for this provider to the sandbox (with OAuth v2 login enabled).
     # ``None`` keeps the token out of the sandbox. Several rows may share a
