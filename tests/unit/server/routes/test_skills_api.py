@@ -419,9 +419,18 @@ class TestMarketplaceSkillsCloneFailures:
     @pytest.mark.asyncio
     async def test_clone_bbdc_personal_url_uses_pinned_authenticated_url(self):
         """A BBDC personal-repo URL clones via the host-matched, pinned token URL."""
-        handler = AsyncMock()
         dc_url = 'https://user:pat@bitbucket.dc.example.com/scm/~jane/marketplace.git'
-        handler.get_authenticated_git_url.return_value = dc_url
+        repository = Repository(
+            id='1',
+            full_name='~jane/marketplace',
+            git_provider=ProviderType.BITBUCKET_DATA_CENTER,
+            is_public=False,
+        )
+        service = AsyncMock()
+        service.get_repository_details_from_repo_name.return_value = repository
+        handler = AsyncMock()
+        handler.get_service = MagicMock(return_value=service)
+        handler.get_authenticated_git_url_for_repository.return_value = dc_url
 
         mock_user_context = MagicMock()
         mock_user_context.get_provider_tokens = AsyncMock(
@@ -443,9 +452,12 @@ class TestMarketplaceSkillsCloneFailures:
             with patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')):
                 await _clone_marketplace_repo(marketplace, mock_user_context)
 
-        handler.get_authenticated_git_url.assert_awaited_once_with(
-            '~jane/marketplace',
-            specified_provider=ProviderType.BITBUCKET_DATA_CENTER,
+        handler.get_service.assert_called_once_with(ProviderType.BITBUCKET_DATA_CENTER)
+        service.get_repository_details_from_repo_name.assert_awaited_once_with(
+            '~jane/marketplace'
+        )
+        handler.get_authenticated_git_url_for_repository.assert_awaited_once_with(
+            repository
         )
         assert _clone_url(mock_fetch) == dc_url
 
@@ -634,7 +646,7 @@ class TestMarketplaceSkillsCloneFailures:
         marketplace = MarketplaceRegistration(name='dotnet', source=source)
 
         with (
-            patch.object(ProviderHandler, 'get_authenticated_git_url') as mock_resolve,
+            patch.object(ProviderHandler, 'get_service') as mock_resolve,
             patch(_FETCH, AsyncMock()) as mock_fetch,
             patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')),
         ):
@@ -662,18 +674,34 @@ class TestMarketplaceSkillsCloneFailures:
             name='private', source='github:acme/private-skills'
         )
 
+        repository = Repository(
+            id='1',
+            full_name='acme/private-skills',
+            git_provider=ProviderType.GITHUB,
+            is_public=False,
+        )
+        service = AsyncMock()
+        service.get_repository_details_from_repo_name.return_value = repository
+
         with (
             patch.object(
-                ProviderHandler, 'get_authenticated_git_url', return_value=github_url
-            ) as mock_resolve,
+                ProviderHandler, 'get_service', return_value=service
+            ) as mock_get_service,
+            patch.object(
+                ProviderHandler,
+                'get_authenticated_git_url_for_repository',
+                return_value=github_url,
+            ) as mock_build,
             patch(_FETCH, AsyncMock()) as mock_fetch,
             patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')),
         ):
             await _clone_marketplace_repo(marketplace, mock_user_context)
 
-        mock_resolve.assert_awaited_once_with(
-            'acme/private-skills', specified_provider=ProviderType.GITHUB
+        mock_get_service.assert_called_once_with(ProviderType.GITHUB)
+        service.get_repository_details_from_repo_name.assert_awaited_once_with(
+            'acme/private-skills'
         )
+        mock_build.assert_awaited_once_with(repository)
         assert _clone_url(mock_fetch) == github_url
 
     @pytest.mark.asyncio
