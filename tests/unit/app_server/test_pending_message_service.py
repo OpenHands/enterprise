@@ -7,6 +7,7 @@ conversation_id updates against the test database.
 
 import asyncio
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import AsyncGenerator
@@ -446,12 +447,19 @@ async def test_only_one_worker_can_claim_a_pending_message(service, async_engine
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('enrolled', [False, True])
+@pytest.mark.parametrize('enrollment', ['disabled', 'enabled', 'sdk_unavailable'])
 async def test_concurrent_queue_admission_cannot_exceed_capacity(
-    service, async_session_maker, monkeypatch, ingress_outbox, enrolled
+    service, async_session_maker, monkeypatch, ingress_outbox, enrollment
 ):
+    journal_module = 'openhands.sdk.observability.trajectory_journal'
+    if enrollment == 'enabled':
+        pytest.importorskip(journal_module, exc_type=ModuleNotFoundError)
+    elif enrollment == 'sdk_unavailable':
+        monkeypatch.setitem(sys.modules, journal_module, None)
+
     conversation_id = uuid4()
     queue_id = str(conversation_id)
+    enrolled = enrollment != 'disabled'
     if enrolled:
         monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', queue_id)
     else:
@@ -495,6 +503,24 @@ async def test_concurrent_queue_admission_cannot_exceed_capacity(
                 headers={'Idempotency-Key': str(reference)},
                 json={'content': [{'type': 'text', 'text': str(reference)}]},
             )
+
+        if enrollment == 'sdk_unavailable':
+            reference = references[0]
+            response = await submit(reference)
+            assert response.status_code == 503
+            assert response.headers['Retry-After'] == '2'
+            assert (
+                response.json()['detail']
+                == 'Trajectory capture requires a compatible SDK'
+            )
+            assert await service.get_pending_messages(queue_id) == []
+            assert (
+                await trajectory_router.TrajectoryIngress(
+                    conversation_id, 'owner', reference
+                ).read('requested')
+                is None
+            )
+            return
 
         initial = [await submit(reference) for reference in references[:9]]
         contenders = await asyncio.gather(

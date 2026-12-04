@@ -529,7 +529,12 @@ async def store_ingress_receipt(
 
 
 def input_checksum(message: dict[str, Any]) -> str:
-    from openhands.sdk.observability.trajectory_journal import digest, encode
+    try:
+        from openhands.sdk.observability.trajectory_journal import digest, encode
+    except ModuleNotFoundError as exc:
+        if exc.name != 'openhands.sdk.observability.trajectory_journal':
+            raise
+        raise _retryable('Trajectory capture requires a compatible SDK') from exc
 
     return digest(encode({'role': message['role'], 'content': message['content']}))
 
