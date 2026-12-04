@@ -128,7 +128,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: OpenHands/software-agent-sdk
-          ref: e51064d791eedb8d34032fe54adb6b6ae34e09d6
+          ref: 5d26d84ef4b02f4baaa1edc6f24a2e06ab637c76
           path: .ci-trajectory-sdk
           persist-credentials: false
       - name: Set up Python
