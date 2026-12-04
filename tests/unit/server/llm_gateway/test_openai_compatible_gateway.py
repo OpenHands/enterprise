@@ -159,6 +159,80 @@ async def test_probe_reports_unreachable_without_raising():
     assert not result.ok and result.detail == 'unreachable: ConnectError'
 
 
+def _listing(*models: str, status_code: int = 200, seen=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        return httpx.Response(status_code, json={'data': [{'id': m} for m in models]})
+
+    return httpx.MockTransport(handler)
+
+
+async def test_check_credential_sends_the_key_and_accepts_granted_models():
+    seen: list[httpx.Request] = []
+    result = await _driver().check_credential(
+        KEY,
+        ['sonnet', 'deepseek'],
+        transport=_listing('anthropic/sonnet', 'deepseek/chat', seen=seen),
+    )
+    assert result.ok and result.unavailable_models == ()
+    assert str(seen[0].url) == 'https://gw.customer.example/v1/models'
+    assert seen[0].headers['authorization'] == f'Bearer {KEY}'
+
+
+async def test_check_credential_names_granted_models_the_key_cannot_use():
+    result = await _driver().check_credential(
+        KEY, ['sonnet', 'deepseek'], transport=_listing('deepseek/chat')
+    )
+    assert not result.ok
+    assert result.unavailable_models == ('sonnet',)
+    assert result.detail == 'key cannot use: sonnet'
+
+
+@pytest.mark.parametrize('code', [401, 403])
+async def test_check_credential_reports_a_refused_key(code):
+    result = await _driver().check_credential(
+        KEY, ['deepseek'], transport=_listing(status_code=code)
+    )
+    assert not result.ok
+    assert result.detail == f'key refused by the gateway: HTTP {code}'
+
+
+async def test_check_credential_reports_other_errors_and_unreachable():
+    result = await _driver().check_credential(
+        KEY, ['deepseek'], transport=_listing(status_code=502)
+    )
+    assert not result.ok and result.detail == 'gateway answered HTTP 502'
+
+    def refused(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError('refused', request=request)
+
+    result = await _driver().check_credential(
+        KEY, ['deepseek'], transport=httpx.MockTransport(refused)
+    )
+    assert not result.ok and result.detail == 'unreachable: ConnectError'
+
+
+async def test_check_credential_does_not_hold_an_unreadable_list_against_the_key():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text='ok')
+
+    result = await _driver().check_credential(
+        KEY, ['deepseek'], transport=httpx.MockTransport(handler)
+    )
+    assert result.ok
+
+
+async def test_check_credential_uses_the_custom_credential_header():
+    seen: list[httpx.Request] = []
+    driver = _driver({**RAW, 'credential_header': 'x-api-key'})
+    await driver.check_credential(
+        KEY, ['deepseek'], transport=_listing('deepseek/chat', seen=seen)
+    )
+    assert seen[0].headers['x-api-key'] == KEY
+    assert 'authorization' not in seen[0].headers
+
+
 async def test_get_gateway_with_relay_off_returns_before_any_database_access(
     monkeypatch,
 ):
