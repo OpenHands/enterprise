@@ -9,7 +9,7 @@ import httpx
 import pytest
 from botocore.exceptions import ClientError
 from fastapi import FastAPI
-from google.api_core.exceptions import ServiceUnavailable
+from google.api_core.exceptions import Forbidden, ServiceUnavailable
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
@@ -47,6 +47,60 @@ async def test_trajectory_writes_require_a_sandbox_session_key(
         )
     assert response.status_code == 401
     assert response.json()['detail'] == 'X-Session-API-Key header is required'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('failure', 'denied'),
+    [
+        (Forbidden('private backend detail'), True),
+        (
+            ClientError(
+                {
+                    'Error': {
+                        'Code': 'AccessDenied',
+                        'Message': 'private backend detail',
+                    },
+                    'ResponseMetadata': {'HTTPStatusCode': 403},
+                },
+                'HeadObject',
+            ),
+            True,
+        ),
+        (ServiceUnavailable('private backend detail'), False),
+    ],
+)
+async def test_watermark_reports_storage_access_denial_safely(
+    failure, denied, monkeypatch, caplog
+):
+    pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
+    conversation = uuid4()
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: (
+        SimpleNamespace(id=conversation)
+    )
+
+    def fail_storage(*_args):
+        raise failure
+
+    monkeypatch.setattr(trajectory_router, '_store', fail_storage)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.get(
+            f'/webhooks/trajectories/{conversation}/{uuid4()}/journal'
+        )
+
+    assert response.status_code == 503
+    assert response.headers['Retry-After'] == '2'
+    assert response.json()['detail'] == (
+        'Trajectory archive storage access denied'
+        if denied
+        else 'Trajectory archive is unavailable'
+    )
+    assert ('Check backend credentials and permissions.' in caplog.text) is denied
+    assert 'private backend detail' not in caplog.text
 
 
 @pytest.mark.asyncio

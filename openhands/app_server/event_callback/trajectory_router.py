@@ -8,10 +8,15 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    NoCredentialsError,
+    PartialCredentialsError,
+)
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from google.api_core.exceptions import GoogleAPIError
-from google.auth.exceptions import GoogleAuthError
+from google.api_core.exceptions import Forbidden, GoogleAPIError, Unauthorized
+from google.auth.exceptions import DefaultCredentialsError, GoogleAuthError
 from pydantic import BaseModel, Field, model_validator
 
 from openhands.app_server.app_conversation.app_conversation_models import (
@@ -48,7 +53,25 @@ _archive_slots = asyncio.Semaphore(16)
 _STORE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
 
 
-def _retryable(detail: str) -> HTTPException:
+def _retryable(detail: str, cause: Exception | None = None) -> HTTPException:
+    if isinstance(
+        cause,
+        (
+            Forbidden,
+            Unauthorized,
+            DefaultCredentialsError,
+            NoCredentialsError,
+            PartialCredentialsError,
+        ),
+    ) or (
+        isinstance(cause, ClientError)
+        and cause.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+        in (401, 403)
+    ):
+        logger.warning(
+            'Trajectory archive storage denied access. Check backend credentials and permissions.'
+        )
+        detail = 'Trajectory archive storage access denied'
     return HTTPException(
         status.HTTP_503_SERVICE_UNAVAILABLE, detail, headers={'Retry-After': '2'}
     )
@@ -147,7 +170,7 @@ class TrajectoryIngress:
         try:
             return await asyncio.to_thread(read)
         except (*_STORE_ERRORS, ValueError, HTTPException) as exc:
-            raise _retryable('Unable to read trajectory ingress') from exc
+            raise _retryable('Unable to read trajectory ingress', exc) from exc
 
     async def write(self, phase: str, evidence: dict[str, Any]) -> None:
         from openhands.agent_server.persistence.trajectory_archive import _persist
@@ -170,7 +193,7 @@ class TrajectoryIngress:
                 status.HTTP_409_CONFLICT, 'Trajectory ingress reference conflicts'
             ) from exc
         except (*_STORE_ERRORS, HTTPException) as exc:
-            raise _retryable('Unable to store trajectory ingress') from exc
+            raise _retryable('Unable to store trajectory ingress', exc) from exc
 
     async def dispatch(
         self,
@@ -407,7 +430,7 @@ async def get_watermark(
         store = await asyncio.to_thread(_store, info, capture_id, stream)
         through = await asyncio.to_thread(archive_through, store, str(info.id))
     except (*_STORE_ERRORS, ValueError) as exc:
-        raise _retryable('Trajectory archive is unavailable') from exc
+        raise _retryable('Trajectory archive is unavailable', exc) from exc
     return {'acked_through': through}
 
 
@@ -446,7 +469,7 @@ async def post_batch(
             status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid trajectory batch'
         ) from exc
     except _STORE_ERRORS as exc:
-        raise _retryable('Unable to store trajectory batch') from exc
+        raise _retryable('Unable to store trajectory batch', exc) from exc
     return {'acked_through': through}
 
 
@@ -486,7 +509,7 @@ async def put_fragment(
             status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid trajectory fragment'
         ) from exc
     except _STORE_ERRORS as exc:
-        raise _retryable('Unable to stage trajectory fragment') from exc
+        raise _retryable('Unable to stage trajectory fragment', exc) from exc
     return ref.model_dump()
 
 
@@ -517,5 +540,5 @@ async def register_run(
             status.HTTP_409_CONFLICT, 'Trajectory admission conflicts'
         ) from exc
     except _STORE_ERRORS as exc:
-        raise _retryable('Unable to record trajectory admission') from exc
+        raise _retryable('Unable to record trajectory admission', exc) from exc
     return Response(status_code=204)
