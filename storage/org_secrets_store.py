@@ -20,6 +20,7 @@ from openhands.app_server.secrets.secrets_models import (
     CustomSecret,
     CustomSecretScope,
     CustomSecretWithoutValue,
+    SecretDelivery,
 )
 from openhands.app_server.services.jwt_service import JwtService
 from storage.database import a_session_maker
@@ -67,6 +68,8 @@ class OrgSecretsStore:
                     if row.description
                     else None,
                     scope=CustomSecretScope.ORGANIZATION,
+                    delivery=SecretDelivery(row.delivery),
+                    proxy_hosts=list(row.proxy_hosts or []),
                 )
                 for row in rows
             ]
@@ -88,6 +91,8 @@ class OrgSecretsStore:
         value: str,
         description: str | None,
         created_by_user_id: str,
+        delivery: SecretDelivery = SecretDelivery.DIRECT,
+        proxy_hosts: list[str] | None = None,
     ) -> None:
         """Create a new org-shared secret.
 
@@ -113,6 +118,8 @@ class OrgSecretsStore:
                 secret_value=encrypted_value,
                 description=encrypted_description,
                 is_org_shared=True,
+                delivery=delivery.value,
+                proxy_hosts=proxy_hosts or None,
             )
             session.add(secret)
             try:
@@ -127,11 +134,14 @@ class OrgSecretsStore:
         current_name: str,
         new_name: str | None = None,
         description: str | None = None,
+        delivery: SecretDelivery | None = None,
+        proxy_hosts: list[str] | None = None,
     ) -> None:
         """Change metadata under the same row lock used for value replacement.
 
         Never merge a detached row: its old encrypted value could overwrite a
-        replacement committed after the metadata read.
+        replacement committed after the metadata read. ``delivery=None`` keeps
+        the stored delivery and approved hosts.
         """
         async with a_session_maker() as session:
             async with session.begin():
@@ -174,6 +184,9 @@ class OrgSecretsStore:
                         if description
                         else None
                     )
+                if delivery is not None:
+                    row.delivery = delivery.value
+                    row.proxy_hosts = proxy_hosts or None
 
     async def get_value_version(self, name: str) -> UUID:
         """Return an opaque revision, never a secret value or value-derived hash."""
@@ -263,12 +276,14 @@ class OrgSecretsStore:
 
         Returns a dict of ``{name: CustomSecret}`` with decrypted values.
         This is the runtime path — never expose these values through the
-        API listing endpoints.
+        API listing endpoints. Proxy-delivered secrets are left out: their
+        values never go to a sandbox (see ``load_shared_proxy_rows``).
         """
         async with a_session_maker() as session:
             query = select(StoredCustomSecrets).filter(
                 StoredCustomSecrets.org_id == self.org_id,
                 StoredCustomSecrets.is_org_shared.is_(True),
+                StoredCustomSecrets.delivery != SecretDelivery.PROXY.value,
             )
             result = await session.execute(query)
             rows = result.scalars().all()
@@ -283,6 +298,18 @@ class OrgSecretsStore:
                     else '',
                 )
             return secrets
+
+    async def load_shared_proxy_rows(self) -> dict[str, StoredCustomSecrets]:
+        """The org's proxy-delivered shared secrets, by name."""
+        async with a_session_maker() as session:
+            result = await session.execute(
+                select(StoredCustomSecrets).filter(
+                    StoredCustomSecrets.org_id == self.org_id,
+                    StoredCustomSecrets.is_org_shared.is_(True),
+                    StoredCustomSecrets.delivery == SecretDelivery.PROXY.value,
+                )
+            )
+            return {row.secret_name: row for row in result.scalars().all()}
 
     @classmethod
     async def get_instance(cls, org_id: UUID) -> OrgSecretsStore:

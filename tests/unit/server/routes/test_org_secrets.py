@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from openhands.app_server.secrets.secrets_models import (
     CustomSecretScope,
     CustomSecretWithoutValue,
+    SecretDelivery,
 )
 from openhands.app_server.user_auth import get_user_id
 from server.routes.org_secrets import (
@@ -62,6 +63,13 @@ def mock_member_role():
     role = MagicMock()
     role.name = 'member'
     return role
+
+
+@pytest.fixture
+def secret_proxy_enabled(monkeypatch):
+    """A deployment that runs the secret proxy, so proxy delivery can be saved."""
+    monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+    monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
 
 
 def _mock_store_instance():
@@ -189,6 +197,38 @@ class TestCreateOrgSecret:
 
         assert response.status_code == status.HTTP_409_CONFLICT
 
+    def test_admin_can_create_a_proxy_delivered_secret(
+        self, mock_app, org_id, mock_admin_role, secret_proxy_enabled
+    ):
+        # Arrange
+        store = MagicMock()
+        store.create_shared = AsyncMock(return_value=None)
+
+        # Act
+        with (
+            patch(
+                'server.auth.authorization.get_user_org_role',
+                AsyncMock(return_value=mock_admin_role),
+            ),
+            _patch_org_store_get_instance(store),
+        ):
+            client = TestClient(mock_app)
+            response = client.post(
+                f'/api/organizations/{org_id}/secrets',
+                json={
+                    'name': 'ORG_TOKEN',
+                    'value': 'secret-value',
+                    'delivery': 'proxy',
+                    'proxy_hosts': ['API.Example.com'],
+                },
+            )
+
+        # Assert
+        assert response.status_code == status.HTTP_201_CREATED
+        call_kwargs = store.create_shared.call_args.kwargs
+        assert call_kwargs['delivery'] == SecretDelivery.PROXY
+        assert call_kwargs['proxy_hosts'] == ['api.example.com']
+
 
 # =============================================================================
 # PUT /api/organizations/{org_id}/secrets/{secret_name}  (MANAGE_ORG_SECRETS)
@@ -247,6 +287,105 @@ class TestUpdateOrgSecret:
             )
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+# =============================================================================
+# PUT /api/organizations/{org_id}/secrets/{secret_name}/delivery
+# (MANAGE_ORG_SECRETS)
+# =============================================================================
+
+
+class TestUpdateOrgSecretDelivery:
+    PROXY_BODY = {'delivery': 'proxy', 'proxy_hosts': ['api.example.com']}
+
+    def _put(self, mock_app, org_id, role, store, body):
+        with (
+            patch(
+                'server.auth.authorization.get_user_org_role',
+                AsyncMock(return_value=role),
+            ),
+            _patch_org_store_get_instance(store),
+        ):
+            return TestClient(mock_app).put(
+                f'/api/organizations/{org_id}/secrets/ORG_TOKEN/delivery', json=body
+            )
+
+    def test_member_gets_403(
+        self, mock_app, org_id, mock_member_role, secret_proxy_enabled
+    ):
+        # Arrange
+        store = MagicMock()
+        store.update_shared = AsyncMock(return_value=None)
+
+        # Act: a member must not be able to make a shared secret direct.
+        response = self._put(
+            mock_app, org_id, mock_member_role, store, {'delivery': 'direct'}
+        )
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        store.update_shared.assert_not_called()
+
+    def test_admin_can_change_delivery(
+        self, mock_app, org_id, mock_admin_role, secret_proxy_enabled
+    ):
+        # Arrange
+        store = MagicMock()
+        store.update_shared = AsyncMock(return_value=None)
+
+        # Act
+        response = self._put(mock_app, org_id, mock_admin_role, store, self.PROXY_BODY)
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        store.update_shared.assert_called_once_with(
+            current_name='ORG_TOKEN',
+            delivery=SecretDelivery.PROXY,
+            proxy_hosts=['api.example.com'],
+        )
+
+    def test_not_found_returns_404(
+        self, mock_app, org_id, mock_admin_role, secret_proxy_enabled
+    ):
+        # Arrange
+        store = MagicMock()
+        store.update_shared = AsyncMock(side_effect=OrgSecretNotFoundError('missing'))
+
+        # Act
+        response = self._put(mock_app, org_id, mock_admin_role, store, self.PROXY_BODY)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_proxy_delivery_is_refused_where_no_secret_proxy_runs(
+        self, mock_app, org_id, mock_admin_role
+    ):
+        # Arrange
+        store = MagicMock()
+        store.update_shared = AsyncMock(return_value=None)
+
+        # Act
+        response = self._put(mock_app, org_id, mock_admin_role, store, self.PROXY_BODY)
+
+        # Assert
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        store.update_shared.assert_not_called()
+
+    def test_proxy_delivery_requires_an_approved_host(
+        self, mock_app, org_id, mock_admin_role, secret_proxy_enabled
+    ):
+        # Arrange
+        store = MagicMock()
+        store.update_shared = AsyncMock(return_value=None)
+
+        # Act
+        response = self._put(
+            mock_app, org_id, mock_admin_role, store, {'delivery': 'proxy'}
+        )
+
+        # Assert
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        store.update_shared.assert_not_called()
 
 
 # =============================================================================

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import delete, select
 
-from openhands.app_server.integrations.provider import CustomSecretScope
+from openhands.app_server.integrations.provider import (
+    CustomSecretScope,
+    SecretDelivery,
+)
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_store import SecretsStore
 from openhands.app_server.services.jwt_service import JwtService
@@ -42,6 +46,22 @@ class SaasSecretsStore(SecretsStore):
     effective_org_id: UUID | None = None
 
     async def load(self) -> Secrets | None:
+        merged = await self._load_merged()
+        return merged[0] if merged else None
+
+    async def load_proxy_rows(self) -> dict[str, StoredCustomSecrets]:
+        """The proxy-delivered secrets ``load()`` leaves out, by runtime name.
+
+        Their values never enter the ``Secrets`` that ``load()`` returns, so no
+        reader of it can hand one to a sandbox. Names follow the same suffix
+        deduplication as ``load()``.
+        """
+        merged = await self._load_merged()
+        return merged[1] if merged else {}
+
+    async def _load_merged(
+        self,
+    ) -> tuple[Secrets, dict[str, StoredCustomSecrets]] | None:
         if not self.user_id:
             return None
         user = await UserStore.get_user_by_id(self.user_id)
@@ -75,32 +95,41 @@ class SaasSecretsStore(SecretsStore):
             all_secrets = list(personal_secrets) + list(shared_secrets)
 
             if not all_secrets:
-                return Secrets()
+                return Secrets(), {}
 
             # Merge personal + shared, applying suffix dedup on name
             # collisions. Personal secrets keep the bare name; org-shared
             # secrets that collide get ``_2``, ``_3``, … appended.
             kwargs: dict[str, dict[str, str | None]] = {}
             taken_names: set[str] = set()
+            # Proxy-delivered secrets take their name like any other, but
+            # their values stay out of the returned ``Secrets``.
+            proxy_rows: dict[str, StoredCustomSecrets] = {}
 
             # Personal first — they win the bare name.
             for secret in personal_secrets:
                 effective_name = _resolve_unique_name(secret.secret_name, taken_names)
+                taken_names.add(effective_name)
+                if secret.delivery == SecretDelivery.PROXY:
+                    proxy_rows[effective_name] = secret
+                    continue
                 kwargs[effective_name] = {
                     'secret': secret.secret_value,
                     'description': secret.description,
                 }
-                taken_names.add(effective_name)
 
             # Shared next — suffixed on collision.
             shared_effective_names: list[str] = []
             for secret in shared_secrets:
                 effective_name = _resolve_unique_name(secret.secret_name, taken_names)
+                taken_names.add(effective_name)
+                if secret.delivery == SecretDelivery.PROXY:
+                    proxy_rows[effective_name] = secret
+                    continue
                 kwargs[effective_name] = {
                     'secret': secret.secret_value,
                     'description': secret.description,
                 }
-                taken_names.add(effective_name)
                 shared_effective_names.append(effective_name)
 
             self._decrypt_kwargs(kwargs)
@@ -113,7 +142,7 @@ class SaasSecretsStore(SecretsStore):
             for effective_name in shared_effective_names:
                 kwargs[effective_name]['scope'] = CustomSecretScope.ORGANIZATION.value
 
-            return Secrets(custom_secrets=kwargs)  # type: ignore[arg-type]
+            return Secrets(custom_secrets=kwargs), proxy_rows  # type: ignore[arg-type]
 
     async def load_personal(self) -> Secrets | None:
         """Load only the user's personal secrets (``is_org_shared=False``).
@@ -142,7 +171,7 @@ class SaasSecretsStore(SecretsStore):
             if not rows:
                 return Secrets()
 
-            kwargs: dict[str, dict[str, str | None]] = {}
+            kwargs: dict[str, dict[str, Any]] = {}
             for secret in rows:
                 kwargs[secret.secret_name] = {
                     'secret': secret.secret_value,
@@ -150,6 +179,10 @@ class SaasSecretsStore(SecretsStore):
                 }
 
             self._decrypt_kwargs(kwargs)
+            # Set after ``_decrypt_kwargs``, which decrypts every leaf value.
+            for secret in rows:
+                kwargs[secret.secret_name]['delivery'] = secret.delivery
+                kwargs[secret.secret_name]['proxy_hosts'] = secret.proxy_hosts
             return Secrets(custom_secrets=kwargs)  # type: ignore[arg-type]
 
     async def list_personal(
@@ -184,6 +217,27 @@ class SaasSecretsStore(SecretsStore):
                 )
                 for row in rows
             ]
+
+    async def list_personal_proxy_hosts(self) -> dict[str, list[str]]:
+        """Approved hosts of the user's proxy-delivered personal secrets, by name."""
+        if not self.user_id:
+            return {}
+        user = await UserStore.get_user_by_id(self.user_id)
+        org_id = self.effective_org_id or (user.current_org_id if user else None)
+
+        async with a_session_maker() as session:
+            query = select(StoredCustomSecrets).filter(
+                StoredCustomSecrets.keycloak_user_id == self.user_id,
+                StoredCustomSecrets.is_org_shared.is_(False),
+                StoredCustomSecrets.delivery == SecretDelivery.PROXY.value,
+            )
+            if org_id is not None:
+                query = query.filter(StoredCustomSecrets.org_id == org_id)
+            result = await session.execute(query)
+            return {
+                row.secret_name: list(row.proxy_hosts or [])
+                for row in result.scalars().all()
+            }
 
     async def store(self, item: Secrets):
         user = await UserStore.get_user_by_id(self.user_id)
@@ -224,12 +278,15 @@ class SaasSecretsStore(SecretsStore):
 
             # Add the new secrets
             for secret_name, secret_value, description in secret_tuples:
+                custom_secret = item.custom_secrets[secret_name]
                 new_secret = StoredCustomSecrets(
                     keycloak_user_id=self.user_id,
                     org_id=org_id,
                     secret_name=secret_name,
                     secret_value=secret_value,
                     description=description,
+                    delivery=custom_secret.delivery.value,
+                    proxy_hosts=list(custom_secret.proxy_hosts) or None,
                 )
                 session.add(new_secret)
 

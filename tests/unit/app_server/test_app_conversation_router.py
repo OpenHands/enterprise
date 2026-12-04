@@ -1790,6 +1790,58 @@ class TestConversationScopedConfigurationEndpoints:
 
         assert isinstance(request.secrets['STATIC_SECRET'], StaticSecret)
 
+    async def test_add_secrets_attaches_a_proxy_delivered_secret_as_a_placeholder(
+        self, monkeypatch
+    ):
+        # Arrange: the saved secret is proxy-delivered, so the user's secrets
+        # hold no value for it and the secret proxy service supplies a placeholder.
+        monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+        monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
+        conv_id = uuid4()
+        org_id = uuid4()
+        ctx = _make_agent_server_context(conv_id)
+        user_context = _make_user_context()
+        user_context.get_user_id = AsyncMock(return_value='user-1')
+        user_context.get_effective_org_id = AsyncMock(return_value=org_id)
+        launch_secrets = AsyncMock(
+            return_value={
+                'PROXIED_SECRET': StaticSecret(value=SecretStr('ohsp_placeholder'))
+            }
+        )
+        client = _make_httpx_client()
+
+        # Act
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            patch('server.secret_proxy.service.launch_secrets', launch_secrets),
+        ):
+            await add_conversation_secrets(
+                conversation_id=conv_id,
+                request=AddConversationSecretsRequest(secret_names=['PROXIED_SECRET']),
+                user_secrets=Secrets(custom_secrets={}),
+                user_context=user_context,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        # Assert
+        payload = client.post.await_args.kwargs['json']['secrets']
+        assert payload['PROXIED_SECRET']['value'] == 'ohsp_placeholder'
+        launch_secrets.assert_awaited_once_with(
+            user_id='user-1',
+            org_id=org_id,
+            org_only=False,
+            names=['PROXIED_SECRET'],
+            taken=(),
+            sandbox_id=ctx.sandbox.id,
+            conversation_id=conv_id,
+        )
+
     async def test_add_secrets_returns_404_for_unknown_saved_secret(self):
         client = _make_httpx_client()
 

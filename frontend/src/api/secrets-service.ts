@@ -6,6 +6,7 @@ import {
   OAuthTokenSecretList,
   POSTProviderTokens,
   SearchSecretsParams,
+  SecretDeliverySettings,
 } from "./secrets-service.types";
 import { Provider, ProviderToken } from "#/types/settings";
 
@@ -69,21 +70,35 @@ export class SecretsService {
     return allSecrets;
   }
 
-  static async createSecret(name: string, value: string, description?: string) {
-    const secret: CustomSecret = {
+  /** Omitting `delivery` keeps the delivery of a secret that already exists. */
+  static async createSecret(
+    name: string,
+    value: string,
+    description?: string,
+    delivery?: SecretDeliverySettings,
+  ) {
+    const secret: CustomSecret & Partial<SecretDeliverySettings> = {
       name,
       value,
       description,
+      ...delivery,
     };
 
     const { status } = await openHands.post("/api/v1/secrets", secret);
     return status === 201;
   }
 
-  static async updateSecret(id: string, name: string, description?: string) {
+  /** Omitting `delivery` keeps the stored delivery. */
+  static async updateSecret(
+    id: string,
+    name: string,
+    description?: string,
+    delivery?: SecretDeliverySettings,
+  ) {
     const secret: CustomSecretWithoutValue = {
       name,
       description,
+      ...delivery,
     };
 
     const { status } = await openHands.put(`/api/v1/secrets/${id}`, secret);

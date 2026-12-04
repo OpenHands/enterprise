@@ -118,7 +118,7 @@ from openhands.app_server.user_auth import (
     get_secrets_store,
     get_user_settings,
 )
-from openhands.app_server.utils import customer_gateway_hooks
+from openhands.app_server.utils import customer_gateway_hooks, secret_proxy_hooks
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
@@ -1130,6 +1130,7 @@ async def add_conversation_secrets(
     conversation_id: UUID,
     request: AddConversationSecretsRequest,
     user_secrets: Secrets | None = Depends(get_secrets),
+    user_context: UserContext = user_context_dependency,
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
@@ -1141,7 +1142,8 @@ async def add_conversation_secrets(
 
     Existing secret names are resolved server-side from the user's personal and
     organization-accessible secret store. Inline values are forwarded to the
-    agent server without being persisted in Enterprise settings.
+    agent server without being persisted in Enterprise settings. A saved secret
+    with proxy delivery is attached as a placeholder, never as its value.
     """
     ctx = await _get_running_agent_server_context(
         conversation_id,
@@ -1150,9 +1152,27 @@ async def add_conversation_secrets(
         sandbox_service=sandbox_service,
         sandbox_spec_service=sandbox_spec_service,
     )
+    proxy_secrets: dict[str, StaticSecret] = {}
+    if secret_proxy_hooks.enabled():
+        get_effective_org_id = getattr(user_context, 'get_effective_org_id', None)
+        proxy_secrets = await secret_proxy_hooks.launch_secrets(
+            user_id=await user_context.get_user_id(),
+            org_id=await get_effective_org_id() if get_effective_org_id else None,
+            org_only=False,
+            names=request.secret_names,
+            taken=(),
+            sandbox_id=ctx.sandbox.id,
+            conversation_id=conversation_id,
+        )
     payload_secrets = _select_existing_conversation_secrets(
         user_secrets,
-        request.secret_names,
+        [name for name in request.secret_names if name not in proxy_secrets],
+    )
+    payload_secrets.update(
+        {
+            name: _serialize_static_secret(secret)
+            for name, secret in proxy_secrets.items()
+        }
     )
     payload_secrets.update(
         {
