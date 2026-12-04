@@ -106,6 +106,10 @@ export interface WebClientFeatureFlags {
    *  and both Agent Profile editors list them. Mirrors the
    *  ENABLE_ORG_MCP_SERVERS env var; off by default (OHE-3091). */
   enable_org_mcp_servers?: boolean;
+  /** When true, a secret can be saved with proxy delivery and approved
+   *  hosts. Mirrors the SECRET_PROXY_ENABLED env var; off by default
+   *  (OHE-4274). */
+  enable_secret_proxy?: boolean;
   /** When true, Agent Canvas shows the Factories sidebar entry and pages.
    *  Resolved from the ENABLE_FACTORIES database flag only (no env var);
    *  off by default. */

@@ -142,6 +142,12 @@ class WebClientFeatureFlags(BaseModel):
     # flag a Super Admin sets, never from the environment. Default False, so
     # only Super Admins manage sandbox specs until one turns it on.
     enable_org_sandbox_specs: bool = False
+    # Proxy secret delivery (OHE-4274): when true, the secrets settings page
+    # lets a secret be saved with proxy delivery and approved hosts. Set from
+    # SECRET_PROXY_ENABLED, the same switch the secrets API checks. Default
+    # False, so every secret stays direct until a deployment runs the secret
+    # proxy.
+    enable_secret_proxy: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

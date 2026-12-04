@@ -11,7 +11,10 @@ import {
 } from "#/types/org";
 import { Settings, MarketplaceRegistration, Provider } from "#/types/settings";
 import { openHands } from "../open-hands-axios";
-import { CustomSecretPage } from "#/api/secrets-service.types";
+import {
+  CustomSecretPage,
+  SecretDeliverySettings,
+} from "#/api/secrets-service.types";
 import {
   OrgMcpServerCreate,
   OrgMcpServerPage,
@@ -586,7 +589,11 @@ export const organizationService = {
 
   createOrgSecret: async (
     orgId: string,
-    payload: { name: string; value: string; description?: string },
+    payload: {
+      name: string;
+      value: string;
+      description?: string;
+    } & Partial<SecretDeliverySettings>,
   ) => {
     const { status } = await openHands.post(
       `/api/organizations/${orgId}/secrets`,
@@ -605,6 +612,18 @@ export const organizationService = {
       payload,
     );
     return status === 200;
+  },
+
+  // updateOrgSecret never changes how the secret reaches sandboxes.
+  updateOrgSecretDelivery: async (
+    orgId: string,
+    secretName: string,
+    delivery: SecretDeliverySettings,
+  ) => {
+    await openHands.put(
+      `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}/delivery`,
+      delivery,
+    );
   },
 
   // updateOrgSecret never changes the value. A replacement is conditional on

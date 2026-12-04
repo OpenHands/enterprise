@@ -33,6 +33,7 @@ from openhands.app_server.secrets.secrets_models import (
     CustomSecretWithoutValue,
     OAuthTokenSecretList,
     OAuthTokenSecretWithoutValue,
+    SecretDelivery,
     Secrets,
 )
 from openhands.app_server.secrets.secrets_store import SecretsStore
@@ -45,6 +46,7 @@ from openhands.app_server.user_auth import (
     get_user_id,
     reject_service_account,
 )
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.models import EditResponse
 from openhands.app_server.utils.redis import get_redis_client_async, redis_exceptions
@@ -68,6 +70,33 @@ def _validate_codex_auth_secret(name: str, value: str) -> None:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=_INVALID_CODEX_AUTH_DETAIL,
         )
+
+
+def _resolve_delivery(
+    incoming: CustomSecretWithoutValue, existing: CustomSecret | None
+) -> tuple[SecretDelivery, tuple[str, ...]]:
+    """The delivery and approved hosts to store for a personal secret.
+
+    A request that does not name a delivery keeps the stored one, so a client
+    that predates the field cannot turn a proxy secret into a direct one.
+    """
+    if 'delivery' not in incoming.model_fields_set:
+        delivery, proxy_hosts = (
+            (existing.delivery, existing.proxy_hosts)
+            if existing
+            else (SecretDelivery.DIRECT, ())
+        )
+    else:
+        delivery, proxy_hosts = incoming.delivery, tuple(incoming.proxy_hosts)
+        if delivery == SecretDelivery.PROXY:
+            secret_proxy_hooks.require_enabled()
+    if delivery == SecretDelivery.PROXY and incoming.name == CODEX_AUTH_SECRET_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'{CODEX_AUTH_SECRET_NAME} is a credential file and cannot use '
+            'proxy delivery',
+        )
+    return delivery, proxy_hosts
 
 
 user_context_dependency = depends_user_context()
@@ -392,6 +421,7 @@ async def search_custom_secrets(
         personal_items: list[
             tuple[str, str | None]
         ] = await secrets_store.list_personal()
+        personal_proxy_hosts = await secrets_store.list_personal_proxy_hosts()
 
         # Fetch org-shared secrets (names + descriptions only)
         effective_org_id = getattr(secrets_store, 'effective_org_id', None)
@@ -428,12 +458,17 @@ async def search_custom_secrets(
             if name__contains and name__contains.lower() not in name.lower():
                 continue
             effective_name = _resolve_unique_name(name, taken_names)
+            is_proxy = name in personal_proxy_hosts
             all_secrets.append(
                 CustomSecretWithoutValue.model_construct(
                     name=effective_name,
                     description=desc,
                     scope=CustomSecretScope.PERSONAL,
                     system_managed=name in system_managed_names,
+                    delivery=SecretDelivery.PROXY
+                    if is_proxy
+                    else SecretDelivery.DIRECT,
+                    proxy_hosts=personal_proxy_hosts[name] if is_proxy else [],
                 )
             )
             taken_names.add(effective_name)
@@ -447,6 +482,8 @@ async def search_custom_secrets(
                     name=effective_name,
                     description=shared.description,
                     scope=CustomSecretScope.ORGANIZATION,
+                    delivery=shared.delivery,
+                    proxy_hosts=shared.proxy_hosts,
                 )
             )
             taken_names.add(effective_name)
@@ -548,11 +585,16 @@ async def create_custom_secret(
             if secret_name in custom_secrets
             else ''
         )
+        delivery, proxy_hosts = _resolve_delivery(
+            incoming_secret, custom_secrets.get(secret_name)
+        )
         custom_secrets[secret_name] = CustomSecret(
             secret=secret_value,
             description=secret_description
             if secret_description is not None
             else existing_description,
+            delivery=delivery,
+            proxy_hosts=proxy_hosts,
         )
 
         # Create a new Secrets that preserves provider tokens
@@ -617,9 +659,12 @@ async def update_custom_secret(
                 detail=f'Secret {secret_name} already exists',
             )
 
+        delivery, proxy_hosts = _resolve_delivery(incoming_secret, existing_secret)
         custom_secrets[secret_name] = CustomSecret(
             secret=existing_secret.secret,
             description=secret_description or '',
+            delivery=delivery,
+            proxy_hosts=proxy_hosts,
         )
 
         updated_secrets = Secrets(

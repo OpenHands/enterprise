@@ -26,6 +26,7 @@ from openhands.app_server.integrations.provider import (
     CustomSecret,
     ProviderHandler,
     ProviderToken,
+    SecretDelivery,
 )
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import (
@@ -1024,13 +1025,19 @@ def _version(value: str) -> str:
 class _FakeSecretsStore:
     """The sandbox owner's personal secrets, with every write recorded."""
 
-    def __init__(self, codex_auth: str | None) -> None:
+    def __init__(
+        self,
+        codex_auth: str | None,
+        delivery: SecretDelivery = SecretDelivery.DIRECT,
+    ) -> None:
         custom = {
             'OTHER': CustomSecret(secret=SecretStr('keep-me'), description='other')
         }
         if codex_auth is not None:
             custom['CODEX_AUTH_JSON'] = CustomSecret(
-                secret=SecretStr(codex_auth), description='codex login'
+                secret=SecretStr(codex_auth),
+                description='codex login',
+                delivery=delivery,
             )
         self.secrets = Secrets(custom_secrets=custom)
         self.stored: list[Secrets] = []
@@ -1139,6 +1146,36 @@ class TestCodexCredentialBinding:
                     replacement, sandbox_info=_make_sandbox_info()
                 )
 
+        assert exc_info.value.status_code == 404
+        assert store.stored == []
+
+    async def test_get_404_for_a_proxy_delivered_credential(self):
+        # Arrange: a proxy-delivered value must never go to a sandbox.
+        store = _FakeSecretsStore(CODEX_AUTH, delivery=SecretDelivery.PROXY)
+
+        # Act
+        with _patch_owner_secrets_store(store):
+            with pytest.raises(HTTPException) as exc_info:
+                await load_codex_credential(sandbox_info=_make_sandbox_info())
+
+        # Assert
+        assert exc_info.value.status_code == 404
+
+    async def test_put_404_for_a_proxy_delivered_credential_without_writing(self):
+        # Arrange
+        store = _FakeSecretsStore(CODEX_AUTH, delivery=SecretDelivery.PROXY)
+        replacement = CredentialBindingReplacement(
+            expected_version=_version(CODEX_AUTH), value=ROTATED_CODEX_AUTH
+        )
+
+        # Act
+        with _patch_owner_secrets_store(store):
+            with pytest.raises(HTTPException) as exc_info:
+                await replace_codex_credential(
+                    replacement, sandbox_info=_make_sandbox_info()
+                )
+
+        # Assert
         assert exc_info.value.status_code == 404
         assert store.stored == []
 

@@ -1868,6 +1868,55 @@ class TestInstanceFeatureSwitches:
         assert result is env_value
 
 
+class TestSecretProxyFlag:
+    """``enable_secret_proxy`` follows SECRET_PROXY_ENABLED, the switch the
+    secrets API itself checks before it saves a proxy-delivered secret."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('env', 'expected'),
+        [
+            ({}, False),
+            (
+                {
+                    'SECRET_PROXY_ENABLED': 'true',
+                    'SECRET_PROXY_CONTROL_TOKEN': 'test-control-token',
+                },
+                True,
+            ),
+        ],
+        ids=['off', 'on'],
+    )
+    async def test_follows_the_deployment_switch(
+        self, flag_db, monkeypatch, env, expected
+    ):
+        # Arrange
+        from openhands.app_server.types import AppMode
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        class _FakeGlobalConfig:
+            app_mode = AppMode.SAAS
+
+        monkeypatch.delenv('SECRET_PROXY_ENABLED', raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        # Act
+        with (
+            patch(
+                'openhands.app_server.config.get_global_config',
+                return_value=_FakeGlobalConfig(),
+            ),
+            patch.object(mod, '_resolve_enable_integrated_idp', return_value=False),
+        ):
+            config = await mod.DefaultWebClientConfigInjector().get_web_client_config()
+
+        # Assert
+        assert config.feature_flags.enable_secret_proxy is expected
+
+
 class TestResolveEnableIntegratedIdp:
     """Tests for _resolve_enable_integrated_idp and its wiring into feature_flags.
 

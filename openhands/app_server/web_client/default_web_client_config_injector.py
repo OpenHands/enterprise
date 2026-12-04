@@ -10,6 +10,7 @@ from openhands.app_server.integrations.jira_dc.config import (
 )
 from openhands.app_server.integrations.provider import ProviderHandler
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.slack_config import is_slack_configured
 from openhands.app_server.web_client.email_change_config import (
     is_email_change_enabled,
@@ -467,6 +468,8 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                     'ENABLE_ORG_SANDBOX_SPECS', False
                 ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
+                # The switch the secrets API itself checks.
+                'enable_secret_proxy': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
                 # LiteLLM off means BYOK is the only LLM source; force it on
                 # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.
