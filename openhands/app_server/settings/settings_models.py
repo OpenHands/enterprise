@@ -797,6 +797,7 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_scope',
         'active_agent_profile_secret_refs',
         'active_agent_profile_sandbox_spec_id',
+        'active_agent_profile_sandbox_grouping_strategy',
         'org_user_managed_mcp_server_names',
     ]
 )
@@ -844,10 +845,10 @@ class Settings(BaseModel):
     conversation_settings: ConversationSettings = Field(
         default_factory=ConversationSettings
     )
-    # None means no org/user override is set — the effective strategy falls
-    # back to the deployment-configured default (see
-    # ``LiveStatusAppConversationServiceInjector.sandbox_grouping_strategy``),
-    # and ultimately to ``SandboxGroupingStrategy.NO_GROUPING``.
+    # The strategy a user saved in Application settings before it moved to
+    # Agent Profiles (OHE-4262). A new conversation no longer reads it (see
+    # ``active_agent_profile_sandbox_grouping_strategy``); it only rebuilds the
+    # archive path of a conversation that predates path pinning.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
     # The sandbox spec a user saved in Application settings before the setting
     # was removed (OHE-4264). Nothing reads it: a new sandbox takes its spec
@@ -880,6 +881,15 @@ class Settings(BaseModel):
     # sandbox's spec matches the recorded provenance. Same non-persisted
     # contract.
     active_agent_profile_sandbox_spec_id: str | None = None
+    # The launched profile's grouping strategy
+    # (``AgentProfile.sandbox_grouping_strategy``), from the same snapshot.
+    # None falls back to the deployment-configured default (see
+    # ``LiveStatusAppConversationServiceInjector.sandbox_grouping_strategy``),
+    # and ultimately to ``SandboxGroupingStrategy.NO_GROUPING``. Same
+    # non-persisted contract.
+    active_agent_profile_sandbox_grouping_strategy: SandboxGroupingStrategy | None = (
+        None
+    )
     # Organization MCP server listings (OHE-3091) merged into the launch view's
     # ``mcp_config`` that each member connects to with a personal secret
     # (``managed_by='user'``). Conversation-start drops the ones whose

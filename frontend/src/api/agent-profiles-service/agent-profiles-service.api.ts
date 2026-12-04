@@ -1,3 +1,4 @@
+import type { SandboxGroupingStrategy } from "#/types/settings";
 import { openHands } from "../open-hands-axios";
 
 /**
@@ -42,6 +43,8 @@ interface AgentProfileBase {
   secret_refs?: string[] | null;
   /** Image for new sandboxes; ``null``/absent = the deployment default. */
   sandbox?: AgentProfileSandbox | null;
+  /** How new conversations share running sandboxes; ``null``/absent = the deployment default. */
+  sandbox_grouping_strategy?: SandboxGroupingStrategy | null;
 }
 
 /** SDK ``ProfileSandboxSettings``: a sandbox spec the deployment advertises. */
