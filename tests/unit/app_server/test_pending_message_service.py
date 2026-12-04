@@ -40,6 +40,7 @@ from openhands.app_server.pending_messages.pending_message_models import (
 )
 from openhands.app_server.pending_messages.pending_message_service import (
     SQLPendingMessageService,
+    StoredPendingMessage,
 )
 from openhands.app_server.sandbox.sandbox_models import AGENT_SERVER, SandboxStatus
 
@@ -463,6 +464,9 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
         pending_message_router.pending_message_service_dependency.dependency
     ] = lambda: service
     app.dependency_overrides[
+        pending_message_router.start_task_service_dependency.dependency
+    ] = lambda: None
+    app.dependency_overrides[
         pending_message_router.conversation_info_service_dependency.dependency
     ] = lambda: SimpleNamespace(get_app_conversation_info=get_conversation)
     app.dependency_overrides[
@@ -506,6 +510,7 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
         ] = lambda: sandbox_client
         assert (await client.get(url)).status_code == 404
         assert (await client.post(f'{url}/{retryable.id}/retry')).status_code == 404
+        assert (await client.post(f'{url}/{unresolved.id}/resolve')).status_code == 404
 
         user_id = 'owner'
         response = await client.get(url)
@@ -517,6 +522,26 @@ async def test_owner_can_review_uncertain_messages_and_retry_unsent_messages(
         assert (await client.post(f'{url}/{unresolved.id}/retry')).status_code == 409
         assert (await client.post(f'{url}/{retryable.id}/retry')).status_code == 204
         assert [row['id'] for row in (await client.get(url)).json()] == [unresolved.id]
+        for index in range(9):
+            entry = await service.add_message(
+                queue_id, [TextContent(text=f'other unconfirmed {index}')]
+            )
+            assert await service.claim_message_delivery(queue_id, entry.id)
+        assert len((await client.get(url)).json()) == 10
+        body = {'content': [{'type': 'text', 'text': 'new message'}]}
+        assert (await client.post(url, json=body)).status_code == 429
+
+        assert (await client.post(f'{url}/{unresolved.id}/resolve')).status_code == 204
+        assert (await client.post(f'{url}/{unresolved.id}/resolve')).status_code == 204
+        assert (await client.post(f'{url}/{unresolved.id}/retry')).status_code == 404
+        assert not await service.claim_message_delivery(queue_id, unresolved.id)
+        assert len((await client.get(url)).json()) == 9
+        resolved = await service.db_session.get(StoredPendingMessage, unresolved.id)
+        assert resolved.delivery_status == PendingMessageDeliveryStatus.RESOLVED
+        assert resolved.content[0]['text'] == 'uncertain'
+        accepted = await client.post(url, json=body)
+        assert accepted.status_code == 201
+        assert accepted.json()['position'] == 10
     assert posts == ['unsent']
 
 

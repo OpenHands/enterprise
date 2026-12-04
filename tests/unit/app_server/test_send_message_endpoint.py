@@ -255,6 +255,48 @@ async def test_proxy_retry_requires_idempotent_sdk(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('enrolled', [False, True])
+async def test_arbitrary_idempotency_header_is_only_validated_for_enrolled_conversations(
+    monkeypatch, enrolled
+):
+    conversation = _make_mock_conversation()
+    monkeypatch.setenv(
+        'OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation.id) if enrolled else ''
+    )
+    upstream = _make_mock_httpx_client()
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[user_context_dependency.dependency] = lambda: MagicMock()
+    app.dependency_overrides[app_conversation_service_dependency.dependency] = lambda: (
+        _make_mock_conversation_service(conversation)
+    )
+    app.dependency_overrides[sandbox_service_dependency.dependency] = lambda: (
+        _make_mock_sandbox_service(_make_mock_sandbox())
+    )
+    app.dependency_overrides[httpx_client_dependency.dependency] = lambda: upstream
+
+    body = _make_mock_request().model_dump(mode='json')
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://enterprise'
+    ) as client:
+        response = await client.post(
+            f'/app-conversations/{conversation.id}/send-message',
+            json=body,
+            headers={'Idempotency-Key': 'client-request-123'},
+        )
+
+    if enrolled:
+        assert response.status_code == 422
+        assert response.json()['detail'] == 'Invalid Idempotency-Key'
+        upstream.post.assert_not_awaited()
+    else:
+        assert response.status_code == 200
+        assert response.json()['success']
+        assert upstream.post.call_args.kwargs['json'] == body
+        assert 'Idempotency-Key' not in upstream.post.call_args.kwargs['headers']
+
+
+@pytest.mark.asyncio
 class TestSendMessageToConversation:
     """Test suite for send_message_to_conversation endpoint."""
 

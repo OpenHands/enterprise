@@ -8,7 +8,17 @@ from uuid import UUID, uuid4
 
 from fastapi import Request
 from pydantic import TypeAdapter
-from sqlalchemy import JSON, String, delete, func, or_, select, update
+from sqlalchemy import (
+    JSON,
+    ColumnElement,
+    String,
+    and_,
+    delete,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
@@ -80,6 +90,9 @@ class PendingMessageService(ABC):
     ) -> None: ...
 
     @abstractmethod
+    async def resolve_message(self, conversation_id: str, message_id: str) -> bool: ...
+
+    @abstractmethod
     async def delete_messages_for_conversation(self, conversation_id: str) -> int:
         """Delete all pending messages for a conversation, returning count deleted."""
 
@@ -99,6 +112,15 @@ class SQLPendingMessageService(PendingMessageService):
 
     db_session: AsyncSession
 
+    @staticmethod
+    def _active_queue(conversation_id: str) -> ColumnElement[bool]:
+        return and_(
+            StoredPendingMessage.conversation_id == conversation_id,
+            StoredPendingMessage.delivery_status.is_distinct_from(
+                PendingMessageDeliveryStatus.RESOLVED
+            ),
+        )
+
     async def add_message(
         self,
         conversation_id: str,
@@ -117,9 +139,7 @@ class SQLPendingMessageService(PendingMessageService):
         )
 
         # Count existing pending messages for position
-        count_stmt = select(func.count()).where(
-            StoredPendingMessage.conversation_id == conversation_id
-        )
+        count_stmt = select(func.count()).where(self._active_queue(conversation_id))
         result = await self.db_session.execute(count_stmt)
         position = result.scalar() or 0
 
@@ -172,7 +192,7 @@ class SQLPendingMessageService(PendingMessageService):
         """Get all pending messages for a conversation, ordered by created_at."""
         stmt = (
             select(StoredPendingMessage)
-            .where(StoredPendingMessage.conversation_id == conversation_id)
+            .where(self._active_queue(conversation_id))
             .order_by(StoredPendingMessage.created_at.asc())
         )
         result = await self.db_session.execute(stmt)
@@ -196,9 +216,7 @@ class SQLPendingMessageService(PendingMessageService):
 
     async def count_pending_messages(self, conversation_id: str) -> int:
         """Count pending messages for a conversation."""
-        count_stmt = select(func.count()).where(
-            StoredPendingMessage.conversation_id == conversation_id
-        )
+        count_stmt = select(func.count()).where(self._active_queue(conversation_id))
         result = await self.db_session.execute(count_stmt)
         return result.scalar() or 0
 
@@ -210,6 +228,26 @@ class SQLPendingMessageService(PendingMessageService):
             )
         )
         await self.db_session.commit()
+
+    async def resolve_message(self, conversation_id: str, message_id: str) -> bool:
+        resolved = await self.db_session.scalar(
+            update(StoredPendingMessage)
+            .where(
+                StoredPendingMessage.conversation_id == conversation_id,
+                StoredPendingMessage.id == message_id,
+                StoredPendingMessage.delivery_status.in_(
+                    (
+                        PendingMessageDeliveryStatus.UNCONFIRMED,
+                        PendingMessageDeliveryStatus.RETRYABLE,
+                        PendingMessageDeliveryStatus.RESOLVED,
+                    )
+                ),
+            )
+            .values(delivery_status=PendingMessageDeliveryStatus.RESOLVED)
+            .returning(StoredPendingMessage.id)
+        )
+        await self.db_session.commit()
+        return resolved is not None
 
     async def claim_message_delivery(
         self, conversation_id: str, message_id: str

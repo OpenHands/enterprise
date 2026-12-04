@@ -626,7 +626,7 @@ async def send_message_to_conversation(
     ),
     sandbox_service: SandboxService = sandbox_service_dependency,
     httpx_client: httpx.AsyncClient = httpx_client_dependency,
-    idempotency_key: Annotated[UUID | None, Header(alias='Idempotency-Key')] = None,
+    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
 ) -> AppSendMessageResponse:
     """Send a follow-up message to an existing conversation.
 
@@ -751,10 +751,18 @@ async def send_message_to_conversation(
     url = f'{agent_server_url}/api/conversations/{conversation_id}/events'
     try:
         if enrolled(conversation_id):
+            try:
+                reference = (
+                    UUID(idempotency_key) if idempotency_key is not None else uuid4()
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid Idempotency-Key'
+                ) from exc
             ingress = TrajectoryIngress(
                 conversation_id,
                 conversation.created_by_user_id,
-                idempotency_key or uuid4(),
+                reference,
             )
             await forward_ingress_message(
                 httpx_client,

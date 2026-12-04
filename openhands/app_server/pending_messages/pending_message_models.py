@@ -13,6 +13,7 @@ from openhands.agent_server.utils import utc_now
 class PendingMessageDeliveryStatus(StrEnum):
     UNCONFIRMED = 'unconfirmed'
     RETRYABLE = 'retryable'
+    RESOLVED = 'resolved'
 
 
 class PendingMessage(BaseModel):

@@ -12,15 +12,25 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from openhands.agent_server.models import TextContent
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
     AppConversationSortOrder,
+    AppConversationStartRequest,
+    AppConversationStartTask,
     ConversationTrigger,
 )
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
     SQLAppConversationInfoService,
 )
+from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+    SQLAppConversationStartTaskService,
+)
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.pending_messages.pending_message_service import (
+    SQLPendingMessageService,
+    StoredPendingMessage,
+)
 from openhands.app_server.user.specifiy_user_context import SpecifyUserContext
 from openhands.app_server.user.user_models import LOCAL_USER_ID
 from openhands.sdk import ConversationStats
@@ -1468,6 +1478,38 @@ class TestSoftDelete:
     ):
         """Deleting a conversation that never existed returns False."""
         assert await service.delete_app_conversation_info(uuid4()) is False
+
+    @pytest.mark.asyncio
+    async def test_delete_clears_conversation_and_start_task_queues(
+        self, service, sample_conversation_info, async_session
+    ):
+        conversation = await service.save_app_conversation_info(
+            sample_conversation_info
+        )
+        tasks = SQLAppConversationStartTaskService(
+            async_session, user_id=sample_conversation_info.created_by_user_id
+        )
+        task = await tasks.save_app_conversation_start_task(
+            AppConversationStartTask(
+                app_conversation_id=conversation.id,
+                created_by_user_id=sample_conversation_info.created_by_user_id,
+                request=AppConversationStartRequest(),
+            )
+        )
+        pending = SQLPendingMessageService(async_session)
+        content = [TextContent(text='queued')]
+        queue_id = str(conversation.id)
+        resolved = await pending.add_message(queue_id, content)
+        assert await pending.claim_message_delivery(queue_id, resolved.id)
+        assert await pending.resolve_message(queue_id, resolved.id)
+        active = await pending.add_message(conversation.id.hex, content)
+        alias = await pending.add_message(f'task-{task.id.hex}', content)
+        unrelated = await pending.add_message(str(uuid4()), content)
+
+        assert await service.delete_app_conversation_info(conversation.id)
+        for message in (resolved, active, alias):
+            assert await async_session.get(StoredPendingMessage, message.id) is None
+        assert await async_session.get(StoredPendingMessage, unrelated.id) is not None
 
     @pytest.mark.asyncio
     async def test_resave_does_not_resurrect_soft_deleted(

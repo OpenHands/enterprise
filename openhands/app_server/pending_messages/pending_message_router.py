@@ -266,6 +266,23 @@ async def list_unresolved_messages(
     return [message for message in pending if message.delivery_status is not None]
 
 
+@router.post('/{message_id}/resolve', status_code=status.HTTP_204_NO_CONTENT)
+async def resolve_pending_message(
+    conversation_id: UUID,
+    message_id: UUID,
+    pending_service: PendingMessageService = pending_message_service_dependency,
+    conversations: AppConversationInfoService = conversation_info_service_dependency,
+    user_context: UserContext = user_context_dependency,
+) -> Response:
+    """Release the queue slot for a message reviewed by the owner."""
+    await _owned_conversation(conversation_id, conversations, user_context)
+    if not await pending_service.resolve_message(str(conversation_id), str(message_id)):
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, 'Unresolved message was not found'
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post('/{message_id}/retry', status_code=status.HTTP_204_NO_CONTENT)
 async def retry_pending_message(
     conversation_id: UUID,

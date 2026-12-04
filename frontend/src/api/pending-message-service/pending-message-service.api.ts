@@ -10,6 +10,7 @@ import { openHands } from "../open-hands-axios";
 import type {
   PendingMessageResponse,
   QueuePendingMessageRequest,
+  UnresolvedPendingMessage,
 } from "./pending-message-service.types";
 
 class PendingMessageService {
@@ -38,6 +39,25 @@ class PendingMessageService {
         : undefined,
     );
     return data;
+  }
+
+  static async listUnresolved(conversationId: string) {
+    const { data } = await openHands.get<UnresolvedPendingMessage[]>(
+      `/api/v1/conversations/${conversationId}/pending-messages`,
+    );
+    return data;
+  }
+
+  static async retry(conversationId: string, messageId: string) {
+    await openHands.post(
+      `/api/v1/conversations/${conversationId}/pending-messages/${messageId}/retry`,
+    );
+  }
+
+  static async resolve(conversationId: string, messageId: string) {
+    await openHands.post(
+      `/api/v1/conversations/${conversationId}/pending-messages/${messageId}/resolve`,
+    );
   }
 }
 
