@@ -217,6 +217,11 @@ source = [
 ]
 omit = [ "tests/*", "**/test_*" ]
 
+[tool.uv.sources]
+openhands-sdk = { git = "https://github.com/OpenHands/software-agent-sdk", rev = "79bc8c1eefd5c772b96abcdf01071b161fdfb807", subdirectory = "openhands-sdk" }
+openhands-tools = { git = "https://github.com/OpenHands/software-agent-sdk", rev = "79bc8c1eefd5c772b96abcdf01071b161fdfb807", subdirectory = "openhands-tools" }
+openhands-agent-server = { git = "https://github.com/OpenHands/software-agent-sdk", rev = "79bc8c1eefd5c772b96abcdf01071b161fdfb807", subdirectory = "openhands-agent-server" }
+
 [tool.uv]
 package = false
 exclude-newer = "7 days"
