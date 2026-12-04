@@ -223,8 +223,10 @@ async def test_cloud_disabled_marker_requires_a_registered_owned_conversation(
     ],
 )
 async def test_forward_trajectory_ingress_distinguishes_sandbox_disabled(
-    marker, detail
+    marker, detail, monkeypatch
 ):
+    checksum = Mock(return_value='a' * 64)
+    monkeypatch.setattr(trajectory_router, 'input_checksum', checksum)
     headers = {'X-OpenHands-Trajectory-Error': marker} if marker else {}
     ingress = AsyncMock(spec=trajectory_router.TrajectoryIngress)
     ingress.reference = uuid4()
@@ -242,8 +244,16 @@ async def test_forward_trajectory_ingress_distinguishes_sandbox_disabled(
             )
 
     assert failure.value.status_code == 412 and failure.value.detail == detail
+    checksum.assert_called_once_with(message)
     ingress.write.assert_awaited_once_with(
-        'cancelled', trajectory_router.ingress_message_evidence(message, 'api')
+        'cancelled',
+        {
+            'kind': 'input',
+            'channel': 'api',
+            'author': 'unknown',
+            'input_sha256': checksum.return_value,
+            'run_requested': True,
+        },
     )
     ingress.ambiguous.assert_not_awaited()
 
