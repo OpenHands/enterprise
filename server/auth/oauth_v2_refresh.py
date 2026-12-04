@@ -22,9 +22,17 @@ from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.utils.http_session import httpx_verify_option
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.auth.provider_refresh import (
+    RefreshTokenRejectedError as RefreshTokenRejectedError,
+)
+from server.auth.provider_refresh import (
+    post_git_token_refresh,
+    refresh_error_code,
+)
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import (
     DEFAULT_PERMITTED_DRIFT_SECONDS,
+    GIT_PROVIDER_TYPES,
     OAuthProviderDetails,
 )
 from storage.auth_provider_store import AuthProviderStore
@@ -37,10 +45,6 @@ REFRESH_HTTP_TIMEOUT = 15.0
 # ``invalid_grant`` is RFC 6749 section 5.2; GitHub sends ``bad_refresh_token``
 # with a 200 status.
 REJECTED_REFRESH_ERRORS = frozenset({'invalid_grant', 'bad_refresh_token'})
-
-
-class RefreshTokenRejectedError(ValueError):
-    """The provider refused the refresh token: only re-linking can recover."""
 
 
 def _oauth_details(provider: AuthProvider) -> OAuthProviderDetails:
@@ -106,14 +110,6 @@ def _parse_token_body(response: httpx.Response) -> dict:
     }
 
 
-def _refresh_error_code(response: httpx.Response) -> str | None:
-    try:
-        error = _parse_token_body(response).get('error')
-    except ValueError:
-        return None
-    return error if isinstance(error, str) else None
-
-
 def _parse_token_response(
     token_data: dict,
 ) -> tuple[str, str | None, datetime | None, datetime | None]:
@@ -145,7 +141,7 @@ def _parse_token_response(
 
 
 async def refresh_oauth_token(
-    provider: AuthProvider, refresh_token: str
+    provider: AuthProvider, refresh_token: str, *, git_refresh: bool = False
 ) -> dict[str, object]:
     """Exchange a refresh token for a new token pair at the provider's ``token_url``.
 
@@ -171,12 +167,14 @@ async def refresh_oauth_token(
     async with httpx.AsyncClient(
         verify=httpx_verify_option(), timeout=REFRESH_HTTP_TIMEOUT
     ) as client:
-        response = await client.post(
-            token_url,
-            data=payload,
-            headers={'Accept': 'application/json'},
-        )
-        error_code = _refresh_error_code(response)
+        headers = {'Accept': 'application/json'}
+        if git_refresh:
+            response = await post_git_token_refresh(
+                client, token_url, data=payload, headers=headers
+            )
+        else:
+            response = await client.post(token_url, data=payload, headers=headers)
+        error_code = refresh_error_code(response)
         if error_code in REJECTED_REFRESH_ERRORS:
             logger.warning(
                 'oauth_v2 refresh token rejected provider=%s status=%s error=%s',
@@ -225,7 +223,11 @@ def make_refresh_callback(
         _access_expires_at: datetime | None,
         _refresh_expires_at: datetime | None,
     ) -> RefreshResult | None:
-        return await refresh_oauth_token(provider, refresh_token)
+        return await refresh_oauth_token(
+            provider,
+            refresh_token,
+            git_refresh=_oauth_details(provider).provider_type in GIT_PROVIDER_TYPES,
+        )
 
     return _callback
 

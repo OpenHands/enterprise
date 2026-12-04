@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
@@ -27,6 +28,7 @@ from integrations.types import UserData
 from openhands.app_server.integrations.provider import ProviderHandler, ProviderToken
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.types import AppMode
+from server.auth.auth_error import TokenRefreshError
 from server.auth.gitlab_sync import (
     _linked_gitlab_providers,
     _user_has_keycloak_gitlab_token,
@@ -335,6 +337,66 @@ async def test_background_provider_tokens_include_an_oauth_v2_git_token(
 
     assert tokens is not None
     assert tokens[ProviderType.GITLAB].token == SecretStr('glpat-linked')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('failure', 'attempts'), [('503', 2), ('read_timeout', 1)])
+async def test_transient_bitbucket_refresh_failure_keeps_legacy_credentials(
+    no_keycloak, oauth_v2_stores, create_user, failure, attempts
+):
+    user_id = str(create_user().id)
+    provider = ProviderType.BITBUCKET
+    manager = TokenManager()
+    store = await AuthTokenStore.get_instance(keycloak_user_id=user_id, idp=provider)
+    await store.store_tokens(
+        access_token=manager.encrypt_text('expired-access-token'),
+        refresh_token=manager.encrypt_text('valid-refresh-token'),
+        access_token_expires_at=1,
+        refresh_token_expires_at=0,
+    )
+
+    requests: list[httpx.Request] = []
+
+    def token_endpoint(request: httpx.Request) -> httpx.Response:
+        assert request.url == 'https://bitbucket.org/site/oauth2/access_token'
+        requests.append(request)
+        if len(requests) <= attempts:
+            if failure == 'read_timeout':
+                raise httpx.ReadTimeout('temporary timeout', request=request)
+            return httpx.Response(503, json={'error': 'temporarily_unavailable'})
+        return httpx.Response(
+            200,
+            json={'access_token': 'fresh-token', 'refresh_token': 'rotated-token'},
+        )
+
+    async_client = httpx.AsyncClient
+    with (
+        patch('server.auth.saas_user_auth.token_manager', manager),
+        patch(
+            'server.auth.token_manager.httpx.AsyncClient',
+            side_effect=lambda **kwargs: async_client(
+                transport=httpx.MockTransport(token_endpoint), **kwargs
+            ),
+        ),
+        patch('server.auth.saas_user_auth.SaasUserAuth.get_secrets', return_value=None),
+    ):
+        auth = await get_user_auth_from_keycloak_id(user_id)
+        tokens = await auth.get_provider_tokens()
+        assert tokens is not None and provider not in tokens
+        with pytest.raises(TokenRefreshError):
+            auth.check_provider_token(provider)
+        assert len(requests) == attempts
+        saved = await store.load_tokens()
+
+        # A fresh lookup must recover without the user reconnecting Bitbucket.
+        auth = await get_user_auth_from_keycloak_id(user_id)
+        tokens = await auth.get_provider_tokens()
+
+    assert saved is not None, (
+        'A transient Bitbucket refresh failure deleted the legacy auth_tokens row'
+    )
+    assert len(requests) == attempts + 1
+    assert tokens is not None and tokens[provider].token == SecretStr('fresh-token')
 
 
 async def _store_auth_tokens(user_id: str) -> None:

@@ -22,7 +22,7 @@ from tenacity import RetryCallState, retry, retry_if_exception_type, stop_after_
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.types import SessionExpiredError
 from openhands.app_server.utils.http_session import httpx_verify_option
-from server.auth.auth_error import ExpiredError
+from server.auth.auth_error import TokenRefreshError
 from server.auth.constants import (
     AZURE_DEVOPS_CLIENT_ID,
     AZURE_DEVOPS_CLIENT_SECRET,
@@ -53,6 +53,11 @@ from server.auth.email_validation import (
 )
 from server.auth.keycloak_manager import get_keycloak_admin, get_keycloak_openid
 from server.auth.oauth_v2_refresh import get_oauth_v2_git_token
+from server.auth.provider_refresh import (
+    RECONNECT_MESSAGE,
+    RefreshTokenRejectedError,
+    post_git_token_refresh,
+)
 from server.logger import logger
 from storage.auth_provider_details import GIT_PROVIDER_TYPES
 from storage.auth_provider_user_store import AuthProviderUserStore
@@ -393,7 +398,7 @@ class TokenManager:
             return None
         if access_expired and refresh_expired:
             logger.error('Both Access and Refresh Tokens expired.')
-            raise ValueError('Both Access and Refresh Tokens expired.')
+            raise RefreshTokenRejectedError(RECONNECT_MESSAGE)
 
         logger.info(
             'Access token expired. Refreshing token.',
@@ -443,7 +448,7 @@ class TokenManager:
         async with httpx.AsyncClient(
             verify=httpx_verify_option(), timeout=IDP_HTTP_TIMEOUT
         ) as client:
-            response = await client.post(url, data=payload)
+            response = await post_git_token_refresh(client, url, data=payload)
             response.raise_for_status()
             logger.info('Successfully refreshed GitHub token')
             parsed = parse_qs(response.text)
@@ -471,7 +476,7 @@ class TokenManager:
         async with httpx.AsyncClient(
             verify=httpx_verify_option(), timeout=IDP_HTTP_TIMEOUT
         ) as client:
-            response = await client.post(url, data=payload)
+            response = await post_git_token_refresh(client, url, data=payload)
             response.raise_for_status()
             logger.info('Successfully refreshed GitLab token')
 
@@ -501,7 +506,9 @@ class TokenManager:
         async with httpx.AsyncClient(
             verify=httpx_verify_option(), timeout=IDP_HTTP_TIMEOUT
         ) as client:
-            response = await client.post(url, data=data, headers=headers)
+            response = await post_git_token_refresh(
+                client, url, data=data, headers=headers
+            )
             response.raise_for_status()
             logger.info('Successfully refreshed Bitbucket token')
 
@@ -528,7 +535,7 @@ class TokenManager:
         async with httpx.AsyncClient(
             verify=httpx_verify_option(), timeout=IDP_HTTP_TIMEOUT
         ) as client:
-            response = await client.post(url, data=payload)
+            response = await post_git_token_refresh(client, url, data=payload)
             response.raise_for_status()
             logger.info('Successfully refreshed Bitbucket Data Center token')
 
@@ -561,7 +568,9 @@ class TokenManager:
         async with httpx.AsyncClient(
             verify=httpx_verify_option(), timeout=IDP_HTTP_TIMEOUT
         ) as client:
-            response = await client.post(AZURE_DEVOPS_TOKEN_URL, data=payload)
+            response = await post_git_token_refresh(
+                client, AZURE_DEVOPS_TOKEN_URL, data=payload
+            )
             response.raise_for_status()
             logger.info('Successfully refreshed Azure DevOps token')
 
@@ -573,8 +582,8 @@ class TokenManager:
         access_token = data.get('access_token')
         refresh_token = data.get('refresh_token')
         if not access_token or not refresh_token:
-            if data.get('error') == 'bad_refresh_token':
-                raise ExpiredError()
+            if data.get('error') in {'invalid_grant', 'bad_refresh_token'}:
+                raise RefreshTokenRejectedError(RECONNECT_MESSAGE)
             raise ValueError(
                 'Failed to refresh token: missing access_token or refresh_token in response.'
             )
@@ -706,9 +715,20 @@ class TokenManager:
         idp: ProviderType,
         rejected: str | None,
         auth_provider_id: int | None = None,
+        *,
+        report_refresh_failure: bool = False,
     ) -> str | None:
         try:
             token = await get_oauth_v2_git_token(user_id, idp, auth_provider_id)
+        except (TokenRefreshError, RefreshTokenRejectedError) as exc:
+            if report_refresh_failure:
+                raise
+            logger.warning(
+                'oauth_v2_git_refresh_failed',
+                extra={'provider': idp.value},
+                exc_info=exc,
+            )
+            return None
         except Exception:
             # Unlike the signed-in path, keep the token row: the failure may be
             # transient and there is no user here to re-link.
