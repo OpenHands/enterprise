@@ -240,6 +240,7 @@ class OrgResponse(BaseModel):
     enable_proactive_conversation_starters: bool = True
     enable_conversation_usage_detail: bool = False
     enable_shared_conversation_discovery: bool = True
+    enable_all_hands_mode: bool = True
     default_sandbox_spec_name: str | None = None
     sandbox_base_container_image: str | None = None
     sandbox_runtime_container_image: str | None = None
@@ -288,6 +289,7 @@ class OrgResponse(BaseModel):
             is True,
             enable_shared_conversation_discovery=org.enable_shared_conversation_discovery
             is not False,
+            enable_all_hands_mode=org.enable_all_hands_mode is not False,
             default_sandbox_spec_name=org.default_sandbox_spec_name,
             sandbox_base_container_image=org.sandbox_base_container_image,
             sandbox_runtime_container_image=org.sandbox_runtime_container_image,
@@ -338,6 +340,7 @@ class OrgUpdate(BaseModel):
     enable_proactive_conversation_starters: bool | None = None
     enable_conversation_usage_detail: StrictBool | None = None
     enable_shared_conversation_discovery: StrictBool | None = None
+    enable_all_hands_mode: StrictBool | None = None
     # An empty string clears the default.
     default_sandbox_spec_name: str | None = None
     sandbox_base_container_image: str | None = None
@@ -461,6 +464,7 @@ class OrgUpdate(BaseModel):
         return self.updated_fields() & {
             'enable_conversation_usage_detail',
             'enable_shared_conversation_discovery',
+            'enable_all_hands_mode',
             'default_sandbox_spec_name',
             'agent_settings_diff',
             'conversation_settings_diff',

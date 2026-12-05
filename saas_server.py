@@ -48,6 +48,7 @@ from server.middleware import (  # noqa: E402
 from server.rate_limit import setup_rate_limit_handler  # noqa: E402
 from server.routes.admin_users import admin_user_router  # noqa: E402
 from server.routes.agent_profiles import router as agent_profiles_router  # noqa: E402
+from server.routes.all_hands import all_hands_router  # noqa: E402
 from server.routes.analytics_events import analytics_events_router  # noqa: E402
 from server.routes.api_keys import api_router as api_keys_router  # noqa: E402
 from server.routes.auth import api_router, oauth_router  # noqa: E402
@@ -247,6 +248,7 @@ base_app.include_router(org_secrets_router)  # Org-shared secrets CRUD
 base_app.include_router(org_mcp_servers_router)  # Org-scoped MCP server listings
 base_app.include_router(org_canvas_apps_router)  # Org-approved Agent Canvas Apps
 base_app.include_router(service_accounts_router)  # Service account admin
+base_app.include_router(all_hands_router)  # Follow-ups on service account conversations
 base_app.include_router(admin_user_router)
 base_app.include_router(
     super_admin_router

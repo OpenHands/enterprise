@@ -444,6 +444,84 @@ describe("Manage Org Route", () => {
       });
     });
 
+    describe("All Hands Mode", () => {
+      const enableServiceAccounts = (enabled: boolean) => {
+        vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+          createMockWebClientConfig({
+            app_mode: "saas",
+            feature_flags: {
+              enable_billing: true,
+              hide_llm_settings: false,
+              enable_jira: false,
+              enable_jira_dc: false,
+              enable_linear: false,
+              hide_users_page: false,
+              hide_billing_page: false,
+              hide_integrations_page: false,
+              enable_service_accounts: enabled,
+            },
+          }),
+        );
+      };
+
+      it("should let an org admin turn off All Hands Mode", async () => {
+        // Arrange
+        enableServiceAccounts(true);
+        setupUserMock(TEST_USERS.ADMIN);
+        const updateOrganizationSpy = vi
+          .spyOn(organizationService, "updateOrganization")
+          .mockResolvedValue({
+            ...INITIAL_MOCK_ORGS[3],
+            enable_all_hands_mode: false,
+          });
+        renderManageOrg();
+        await screen.findByTestId("manage-org-screen");
+        await selectOrganization({ orgIndex: 3 }); // user is admin in org 4 (All Hands AI)
+
+        // Act
+        await userEvent.click(await screen.findByText("ORG$ALL_HANDS_MODE"));
+
+        // Assert
+        expect(updateOrganizationSpy).toHaveBeenCalledWith({
+          orgId: "4",
+          enable_all_hands_mode: false,
+        });
+      });
+
+      it("should not offer All Hands Mode while service accounts are off", async () => {
+        // Arrange
+        enableServiceAccounts(false);
+        setupUserMock(TEST_USERS.ADMIN);
+        renderManageOrg();
+        await screen.findByTestId("manage-org-screen");
+
+        // Act
+        await selectOrganization({ orgIndex: 3 });
+
+        // Assert
+        await screen.findByTestId("discover-shared-conversations-switch");
+        expect(
+          screen.queryByTestId("all-hands-mode-switch"),
+        ).not.toBeInTheDocument();
+      });
+
+      it("should not offer All Hands Mode in a personal workspace", async () => {
+        // Arrange
+        enableServiceAccounts(true);
+        renderManageOrg();
+        await screen.findByTestId("manage-org-screen");
+
+        // Act
+        await selectOrganization({ orgIndex: 0 });
+
+        // Assert
+        await screen.findByTestId("delete-org-bar");
+        expect(
+          screen.queryByTestId("all-hands-mode-switch"),
+        ).not.toBeInTheDocument();
+      });
+    });
+
     it("should not offer shared conversation discovery in a personal workspace", async () => {
       // Arrange
       renderManageOrg();

@@ -84,6 +84,7 @@ export const organizationService = {
     orgId: string;
     name?: string;
     enable_shared_conversation_discovery?: boolean;
+    enable_all_hands_mode?: boolean;
     /** An empty string clears the default. */
     default_sandbox_spec_name?: string;
   }) => {
