@@ -75,6 +75,7 @@ describe("InvitationEmailMismatchModal", () => {
 
     // Assert
     expect(mockLogout).toHaveBeenCalledTimes(1);
+    expect(mockLogout).toHaveBeenCalledWith({ userInitiated: true });
     expect(localStorage.getItem(INVITATION_TOKEN_KEY)).toBe("inv-token");
   });
 

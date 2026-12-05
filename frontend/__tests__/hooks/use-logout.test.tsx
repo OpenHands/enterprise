@@ -12,8 +12,16 @@ import { clearLoginData } from "#/utils/local-storage";
 
 vi.mock("#/api/auth-service/auth-service.api");
 vi.mock("#/utils/local-storage");
+const { mockConfig } = vi.hoisted(() => ({
+  mockConfig: {
+    data: {
+      app_mode: "saas",
+      feature_flags: { enable_oauth_v2_login: false },
+    },
+  },
+}));
 vi.mock("#/hooks/query/use-config", () => ({
-  useConfig: () => ({ data: { app_mode: "saas" } }),
+  useConfig: () => mockConfig,
 }));
 const { reset } = vi.hoisted(() => ({ reset: vi.fn() }));
 vi.mock("posthog-js/react", () => ({ usePostHog: () => ({ reset }) }));
@@ -27,6 +35,7 @@ describe("useLogout", () => {
   );
 
   afterEach(() => {
+    mockConfig.data.feature_flags.enable_oauth_v2_login = false;
     client.clear();
     vi.clearAllMocks();
     vi.unstubAllGlobals();
@@ -55,6 +64,80 @@ describe("useLogout", () => {
     expect(clearLoginData).toHaveBeenCalledOnce();
     expect(reset).toHaveBeenCalledOnce();
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  function stubLocation(pathname: string, search = "") {
+    const location = { pathname, search, reload: vi.fn(), assign: vi.fn() };
+    const testWindow = Object.create(window);
+    Object.defineProperty(testWindow, "location", { value: location });
+    vi.stubGlobal("window", testWindow);
+    return location;
+  }
+
+  it("lands on the signed-out confirmation after a user-initiated OAuth v2 sign-out", async () => {
+    mockConfig.data.feature_flags.enable_oauth_v2_login = true;
+    const location = stubLocation("/settings/user", "?tab=profile");
+    vi.mocked(AuthService.logout).mockResolvedValue(undefined);
+    const { result } = renderHook(() => useLogout(), { wrapper });
+
+    await act(() => result.current.mutateAsync({ userInitiated: true }));
+
+    expect(clearLoginData).toHaveBeenCalledOnce();
+    expect(reset).toHaveBeenCalledOnce();
+    expect(location.assign).toHaveBeenCalledWith(
+      `/login?signed_out=1&returnTo=${encodeURIComponent("/settings/user?tab=profile")}`,
+    );
+    expect(location.reload).not.toHaveBeenCalled();
+  });
+
+  it("omits returnTo when signing out from the home page", async () => {
+    mockConfig.data.feature_flags.enable_oauth_v2_login = true;
+    const location = stubLocation("/");
+    vi.mocked(AuthService.logout).mockResolvedValue(undefined);
+    const { result } = renderHook(() => useLogout(), { wrapper });
+
+    await act(() => result.current.mutateAsync({ userInitiated: true }));
+
+    expect(location.assign).toHaveBeenCalledWith("/login?signed_out=1");
+  });
+
+  it.each([
+    {
+      name: "automatic OAuth v2 recovery",
+      v2: true,
+      userInitiated: false,
+    },
+    {
+      name: "a user-initiated legacy sign-out",
+      v2: false,
+      userInitiated: true,
+    },
+  ])("reloads for $name", async ({ v2, userInitiated }) => {
+    mockConfig.data.feature_flags.enable_oauth_v2_login = v2;
+    const location = stubLocation("/settings");
+    vi.mocked(AuthService.logout).mockResolvedValue(undefined);
+    const { result } = renderHook(() => useLogout(), { wrapper });
+
+    await act(() => result.current.mutateAsync({ userInitiated }));
+
+    expect(location.reload).toHaveBeenCalledOnce();
+    expect(location.assign).not.toHaveBeenCalled();
+  });
+
+  it("does not navigate when the logout API fails", async () => {
+    mockConfig.data.feature_flags.enable_oauth_v2_login = true;
+    const location = stubLocation("/settings");
+    vi.mocked(AuthService.logout).mockRejectedValue(new Error("boom"));
+    const { result } = renderHook(() => useLogout(), { wrapper });
+
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({ userInitiated: true }),
+      ).rejects.toThrow("boom");
+    });
+
+    expect(location.assign).not.toHaveBeenCalled();
+    expect(location.reload).not.toHaveBeenCalled();
   });
 
   it("keeps login data and allows retry after a logout failure", async () => {

@@ -33,9 +33,12 @@ const BUTTON_LABEL_CLASSES = "text-sm font-medium leading-5 px-1";
 function V2ProviderButton({
   provider,
   returnTo,
+  label,
 }: {
   provider: PublicIdpProvider;
   returnTo: string;
+  /** Overrides the provider's title, e.g. "Sign in" after a sign-out. */
+  label?: string;
 }) {
   const href =
     returnTo && returnTo !== "/"
@@ -57,7 +60,7 @@ function V2ProviderButton({
       ) : (
         <KeyRound size={14} className="shrink-0" />
       )}
-      <span className={BUTTON_LABEL_CLASSES}>{provider.title}</span>
+      <span className={BUTTON_LABEL_CLASSES}>{label ?? provider.title}</span>
     </a>
   );
 }
@@ -69,11 +72,17 @@ function V2ProviderButton({
 function V2LoginProviders({
   providers,
   returnTo,
+  signedOut,
 }: {
   providers: PublicIdpProvider[];
   returnTo: string;
+  /** Labels the single provider's button "Sign in" on the signed-out
+   *  confirmation -- see ``LoginContentProps.signedOut``. */
+  signedOut: boolean;
 }) {
   const { t } = useTranslation();
+  const signInLabel =
+    signedOut && providers.length === 1 ? t(I18nKey.AUTH$SIGN_IN) : undefined;
 
   if (providers.length === 0) {
     return (
@@ -90,6 +99,7 @@ function V2LoginProviders({
           key={provider.id}
           provider={provider}
           returnTo={returnTo}
+          label={signInLabel}
         />
       ))}
     </div>
@@ -120,6 +130,10 @@ export interface LoginContentProps {
   /** Relative path to forward as ``redirect_url`` to ``/oauth/{id}/login``
    *  once a v2 provider button is picked -- see ``v2IdpProviders``. */
   v2ReturnTo?: string;
+  /** The person just signed out and ``/login`` held back its automatic
+   *  redirect to the single OAuth v2 login provider. Shows a signed-out
+   *  confirmation; sign-in starts only from the "Sign in" button. */
+  signedOut?: boolean;
 }
 
 export function LoginContent({
@@ -137,6 +151,7 @@ export function LoginContent({
   buildOAuthStateData,
   v2IdpProviders,
   v2ReturnTo = "",
+  signedOut = false,
 }: LoginContentProps) {
   const { t } = useTranslation();
   const { data: config } = useConfig();
@@ -283,6 +298,7 @@ export function LoginContent({
   const showBitbucketSignupDisabled = showBitbucket && !isV2Login;
 
   const shouldShownHelperText =
+    signedOut ||
     emailVerified ||
     hasDuplicatedEmail ||
     recaptchaBlocked ||
@@ -312,6 +328,15 @@ export function LoginContent({
 
         {shouldShownHelperText && (
           <div className="flex flex-col items-center gap-3">
+            {signedOut && (
+              <p
+                role="status"
+                data-testid="signed-out-message"
+                className="text-sm text-muted-foreground text-center"
+              >
+                {t(I18nKey.AUTH$SIGNED_OUT)}
+              </p>
+            )}
             {emailVerified && (
               <p className="text-sm text-muted-foreground text-center">
                 {t(I18nKey.AUTH$EMAIL_VERIFIED_PLEASE_LOGIN)}
@@ -359,6 +384,7 @@ export function LoginContent({
           <V2LoginProviders
             providers={v2IdpProviders ?? []}
             returnTo={v2ReturnTo}
+            signedOut={signedOut}
           />
         ) : (
           <div className="flex flex-col items-center gap-3">
