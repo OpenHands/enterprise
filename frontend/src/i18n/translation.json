@@ -33251,6 +33251,23 @@
     "uk": "Enable Agent Canvas Apps (beta)",
     "ca": "Enable Agent Canvas Apps (beta)"
   },
+  "SUPER_ADMIN$INSTANCE_ENABLE_MARKETPLACE": {
+    "en": "Enable Marketplace (beta)",
+    "ja": "マーケットプレイスを有効にする（ベータ）",
+    "zh-CN": "启用市场（测试版）",
+    "zh-TW": "啟用市集（測試版）",
+    "ko-KR": "마켓플레이스 활성화 (베타)",
+    "no": "Aktiver markedsplass (beta)",
+    "it": "Abilita il marketplace (beta)",
+    "pt": "Ativar o marketplace (beta)",
+    "es": "Habilitar el marketplace (beta)",
+    "ar": "تمكين السوق (تجريبي)",
+    "fr": "Activer la place de marché (bêta)",
+    "tr": "Pazar yerini etkinleştir (beta)",
+    "de": "Marktplatz aktivieren (Beta)",
+    "uk": "Увімкнути маркетплейс (бета)",
+    "ca": "Activa el mercat (beta)"
+  },
   "SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH": {
     "en": "Limit GitHub repository search to organizations with the App installed",
     "ja": "Limit GitHub repository search to organizations with the App installed",

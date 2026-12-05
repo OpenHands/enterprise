@@ -18,6 +18,7 @@ import {
   useSetCanvasAppsEnabled,
   useSetFactoriesEnabled,
   useSetGithubRepoSearchScopedToInstallations,
+  useSetMarketplaceEnabled,
   useSetOrgMcpServersEnabled,
   useSetOrgSandboxSpecsEnabled,
   useSetServiceAccountsEnabled,
@@ -834,6 +835,8 @@ export function SuperAdminInstance() {
     useSetFactoriesEnabled();
   const { mutate: setCanvasAppsEnabled, isPending: isSettingCanvasApps } =
     useSetCanvasAppsEnabled();
+  const { mutate: setMarketplaceEnabled, isPending: isSettingMarketplace } =
+    useSetMarketplaceEnabled();
   const orgSandboxSpecsEnabled =
     config?.feature_flags?.enable_org_sandbox_specs === true;
   const {
@@ -910,6 +913,14 @@ export function SuperAdminInstance() {
         onToggle={(enabled) => setCanvasAppsEnabled(enabled)}
       >
         {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_CANVAS_APPS)}
+      </SettingsSwitch>
+      <SettingsSwitch
+        testId="super-admin-instance-enable-marketplace"
+        isToggled={config?.feature_flags?.enable_marketplace === true}
+        isDisabled={isSettingMarketplace}
+        onToggle={(enabled) => setMarketplaceEnabled(enabled)}
+      >
+        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_MARKETPLACE)}
       </SettingsSwitch>
       <div className="flex flex-col gap-1">
         <SettingsSwitch

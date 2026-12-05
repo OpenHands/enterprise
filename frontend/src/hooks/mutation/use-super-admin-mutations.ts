@@ -330,6 +330,14 @@ export const useSetCanvasAppsEnabled = () =>
     configFlags: ["enable_canvas_apps"],
   });
 
+/** Writes the ``ENABLE_MARKETPLACE`` database flag. */
+export const useSetMarketplaceEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_MARKETPLACE",
+    description: "Enable Marketplace",
+    configFlags: ["enable_marketplace"],
+  });
+
 /** Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag. */
 export const useSetOrgSandboxSpecsEnabled = () =>
   useSetInstanceFeatureFlag({
