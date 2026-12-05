@@ -8,7 +8,10 @@ import {
   useUpdateSandboxSpec,
 } from "#/hooks/mutation/use-sandbox-spec-mutations";
 import { useSandboxSpecTest } from "#/hooks/query/use-sandbox-spec-test";
-import { useSuperAdminSandboxSpecs } from "#/hooks/query/use-super-admin-sandbox-specs";
+import {
+  useSuperAdminEgressGroups,
+  useSuperAdminSandboxSpecs,
+} from "#/hooks/query/use-super-admin-sandbox-specs";
 import type {
   SandboxSpec,
   SandboxSpecTest,
@@ -79,6 +82,73 @@ function SandboxSpecTestResult({ result }: { result: SandboxSpecTest }) {
   );
 }
 
+/** Picks the spec's egress group from runtime-api's catalog. Hidden when the
+ * deployment has none, unless the spec already names one. */
+function EgressGroupField({
+  value,
+  onChange,
+  error,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  error?: string;
+}) {
+  const { t } = useTranslation();
+  const { data } = useSuperAdminEgressGroups();
+  const groups = data?.supported ? data.groups : [];
+  if (groups.length === 0 && !value) {
+    return null;
+  }
+  const isUnknown = Boolean(value) && !groups.includes(value);
+  const labelKey = data?.label_key ?? "sandbox.openhands.dev/egress-group";
+
+  return (
+    <div className="flex flex-col gap-4">
+      <SectionTitle>{t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_NETWORK)}</SectionTitle>
+      <label className="flex w-full flex-col gap-1.5 text-sm">
+        <span className="text-white">
+          {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP)}
+        </span>
+        <select
+          data-testid="super-admin-sandbox-spec-egress-group"
+          className="rounded-lg border border-[var(--oh-border)] bg-[var(--oh-surface)] px-3 py-2 text-foreground"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          <option value="">
+            {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_NONE)}
+          </option>
+          {groups.map((group) => (
+            <option key={group} value={group}>
+              {group}
+            </option>
+          ))}
+          {isUnknown ? (
+            <option value={value}>
+              {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_UNKNOWN, {
+                group: value,
+              })}
+            </option>
+          ) : null}
+        </select>
+        <span className="text-xs text-tertiary-alt">
+          {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_HINT, {
+            label: value ? `${labelKey}=${value}` : labelKey,
+          })}
+        </span>
+        {error ? (
+          <span
+            data-testid="super-admin-sandbox-spec-egress-group-error"
+            className="text-xs text-red-400"
+          >
+            {error}
+          </span>
+        ) : null}
+      </label>
+    </div>
+  );
+}
+
 function SandboxSpecForm({
   runtime,
   test,
@@ -107,7 +177,12 @@ function SandboxSpecForm({
   // A missing value only disables Save; a malformed one is explained.
   const fieldError = (
     key: Exclude<keyof SandboxSpecFormErrors, "environmentLine">,
-    messages: { invalid?: string; integer?: string },
+    messages: {
+      invalid?: string;
+      integer?: string;
+      warm?: string;
+      fuse?: string;
+    },
   ) => {
     const kind = errors[key];
     return kind && kind !== "required" ? messages[kind] : undefined;
@@ -378,6 +453,15 @@ function SandboxSpecForm({
           {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_FUSE_S3_MOUNT)}
         </SettingsSwitch>
       </div>
+
+      <EgressGroupField
+        value={form.egressGroup}
+        onChange={setField("egressGroup")}
+        error={fieldError("egressGroup", {
+          warm: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_WARM_INVALID),
+          fuse: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_FUSE_INVALID),
+        })}
+      />
 
       <div className="flex flex-col gap-4">
         <SectionTitle>

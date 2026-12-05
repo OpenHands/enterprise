@@ -12,6 +12,15 @@ DEFAULT_RUN_AS_USER = 10001
 DEFAULT_RUN_AS_GROUP = 10001
 DEFAULT_FS_GROUP = 10001
 
+# Named egress groups (PRD-224). A deployment admin defines the catalog on
+# runtime-api (SANDBOX_EGRESS_GROUPS); a Sandbox Spec (warm runtime config) may
+# name one group. runtime-api, not the app server, resolves the group from the
+# selected spec and labels the sandbox's pod template with EGRESS_GROUP_LABEL
+# before its first pod exists. The operator's NetworkPolicies select on it.
+# A name is used verbatim as a Kubernetes label value.
+EGRESS_GROUP_LABEL = 'sandbox.openhands.dev/egress-group'
+EGRESS_GROUP_NAME_PATTERN = r'^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+
 
 class SandboxSpecInfo(BaseModel):
     """A template for creating a Sandbox (e.g: A Docker Image vs Container)."""
@@ -43,6 +52,20 @@ class RemoteSandboxSpecInfo(SandboxSpecInfo):
     run_as_user: int = DEFAULT_RUN_AS_USER
     run_as_group: int = DEFAULT_RUN_AS_GROUP
     fs_group: int = DEFAULT_FS_GROUP
+    egress_group: str | None = Field(
+        default=None,
+        description=(
+            'Named egress group runtime-api labels sandboxes of this spec with. '
+            'Only RemoteSandboxService can honor it; a grouped sandbox is always '
+            'started on a fresh pod.'
+        ),
+    )
+
+
+def spec_egress_group(spec: SandboxSpecInfo | None) -> str | None:
+    """The egress group a spec names, or None. Only remote specs carry one."""
+    group = getattr(spec, 'egress_group', None)
+    return group if isinstance(group, str) and group else None
 
 
 class SandboxSpecInfoPage(BaseModel):

@@ -220,6 +220,16 @@ class SandboxService(ABC):
     async def get_sandbox(self, sandbox_id: str) -> SandboxInfo | None:
         """Get a single sandbox. Return None if the sandbox was not found."""
 
+    async def get_verified_egress_group(self, sandbox_id: str) -> str | None:
+        """The egress group the sandbox was created in (PRD-224).
+
+        Read from the backend's own records, never from a caller. Only the
+        runtime-api backend can create a sandbox in a group; every other
+        backend's sandboxes have none. A backend that cannot verify the group
+        raises ``SandboxError`` (409) rather than guess.
+        """
+        return None
+
     @abstractmethod
     async def get_sandbox_by_session_api_key(
         self, session_api_key: str

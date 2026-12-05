@@ -147,11 +147,15 @@ from openhands.app_server.sandbox.sandbox_service import (
 from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     SandboxSpecInfo,
+    spec_egress_group,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
+    agent_profile_spec_lookup,
+    agent_profile_spec_unavailable,
     is_custom_sandbox_spec,
     looks_like_image_reference,
+    resolve_sandbox_spec,
     sandbox_selector_enabled,
 )
 from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
@@ -1656,8 +1660,146 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 result[stored_conversation.sandbox_id].append(stored_conversation.id)
         return result
 
-    async def _find_running_sandbox_for_user(self) -> SandboxInfo | None:
+    async def _selected_egress_group(
+        self, profile_sandbox: AgentProfileSandboxSpec | None
+    ) -> str | None:
+        """The egress group of the spec a new sandbox would start on (PRD-224).
+
+        The same resolution ``start_sandbox`` uses (Agent Profile spec, then the
+        default). Skipped on deployments whose specs name no group. Raises if
+        the spec cannot be resolved; the caller then does not reuse.
+        """
+        service = self.sandbox_spec_service
+        if not isinstance(service, SandboxSpecService):
+            return None
+        if not await service.has_egress_groups():
+            return None
+        spec = await resolve_sandbox_spec(
+            None,
+            service,
+            _logger,
+            agent_profile_spec_lookup(self.user_context, profile_sandbox),
+            supports_egress_groups=True,
+        )
+        return spec_egress_group(spec)
+
+    async def _require_profile_spec_available(
+        self,
+        request: AppConversationStartRequest,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+        sandbox_id: str | None = None,
+    ) -> None:
+        """Refuse a launch whose Agent Profile assigns a spec that no longer
+        resolves for the caller (PRD-224).
+
+        ``resolve_sandbox_spec`` refuses it when a sandbox is started. This
+        check runs earlier, before a running sandbox is reused or an explicit
+        ``sandbox_id`` attached: neither path starts a sandbox, and the reuse
+        lookup turns any error into "start a new one". The assigned spec may
+        have named an egress group, so its loss is never read as "use the
+        default". A child conversation on its parent's sandbox is exempt: that
+        sandbox's spec was chosen by the parent's start.
+        """
+        service = self.sandbox_spec_service
+        if not isinstance(service, SandboxSpecService):
+            return
+        spec_id = await agent_profile_spec_lookup(self.user_context, profile_sandbox)()
+        if not isinstance(spec_id, str):
+            return
+        if await service.get_sandbox_spec(spec_id) is not None:
+            return
+        if sandbox_id is not None and await self._inherits_parent_sandbox(
+            request, sandbox_id
+        ):
+            return
+        raise agent_profile_spec_unavailable(spec_id)
+
+    async def _require_attached_sandbox_egress_group(
+        self,
+        request: AppConversationStartRequest,
+        sandbox: SandboxInfo,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+    ) -> None:
+        """Refuse an explicit ``sandbox_id`` outside the request's egress group.
+
+        The request's effective sandbox spec resolves as for a new sandbox,
+        with the same organization scoping: the Agent Profile's spec, then the
+        default (``sandbox_id`` cannot be combined with ``sandbox_spec_id``).
+        A child conversation on its parent's sandbox uses the spec that
+        sandbox was started from, which its parent's start selected. The
+        sandbox's own group comes from the backend's records, never from the
+        request, and must equal the spec's group (both may be none). A group
+        that cannot be verified is refused. This runs before the sandbox is
+        resumed or any agent work starts (PRD-224).
+
+        Deployments whose specs name no group are unchanged when the sandbox
+        claims none either.
+        """
+        service = self.sandbox_spec_service
+        claimed = getattr(sandbox, 'egress_group', None)
+        claimed = claimed if isinstance(claimed, str) and claimed else None
+        groups_in_use = (
+            isinstance(service, SandboxSpecService)
+            and await service.has_egress_groups()
+        )
+        if not groups_in_use and claimed is None:
+            return
+        if not isinstance(service, SandboxSpecService):
+            raise SandboxError(
+                f'Cannot check the egress group of sandbox {sandbox.id!r}',
+                status_code=409,
+            )
+        spec: SandboxSpecInfo | None
+        if await self._inherits_parent_sandbox(request, sandbox.id):
+            spec = (
+                await service.get_sandbox_spec(sandbox.sandbox_spec_id)
+                if sandbox.sandbox_spec_id
+                else None
+            )
+        else:
+            spec = await resolve_sandbox_spec(
+                None,
+                service,
+                _logger,
+                agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                supports_egress_groups=True,
+            )
+        selected = spec_egress_group(spec) if spec is not None else None
+        actual = await self.sandbox_service.get_verified_egress_group(sandbox.id)
+        if actual != selected:
+            raise SandboxError(
+                f'Sandbox {sandbox.id!r} is '
+                + (f'in egress group {actual!r}' if actual else 'in no egress group')
+                + ', but the sandbox spec of this conversation '
+                + (
+                    f'requires egress group {selected!r}'
+                    if selected
+                    else 'names no egress group'
+                )
+                + '. Start without sandbox_id to get a new sandbox.',
+                status_code=409,
+            )
+
+    async def _inherits_parent_sandbox(
+        self, request: AppConversationStartRequest, sandbox_id: str
+    ) -> bool:
+        if request.parent_conversation_id is None:
+            return False
+        parent_info = (
+            await self.app_conversation_info_service.get_app_conversation_info(
+                request.parent_conversation_id
+            )
+        )
+        return parent_info is not None and parent_info.sandbox_id == sandbox_id
+
+    async def _find_running_sandbox_for_user(
+        self, profile_sandbox: AgentProfileSandboxSpec | None = None
+    ) -> SandboxInfo | None:
         """Find a running sandbox for the current user based on the grouping strategy.
+
+        A start whose spec names an egress group never reuses a sandbox: it
+        always gets a fresh one (PRD-224). Other starts never reuse a sandbox
+        that has a group.
 
         Returns:
             SandboxInfo if a running sandbox is found, None otherwise.
@@ -1700,7 +1842,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     break
                 page_id = page.next_page_id
 
+            # Sandboxes with an egress group are only ever used by the start
+            # that created them.
+            running_sandboxes = [
+                sandbox
+                for sandbox in running_sandboxes
+                if not isinstance(getattr(sandbox, 'egress_group', None), str)
+                or not sandbox.egress_group
+            ]
             if not running_sandboxes:
+                return None
+            if await self._selected_egress_group(profile_sandbox):
                 return None
 
             # Apply the grouping strategy
@@ -1894,9 +2046,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             requested_spec_id = task.request.sandbox_spec_id
             if requested_spec_id is not None:
                 await self._require_selectable_sandbox_spec(requested_spec_id)
+            else:
+                # Before reuse, whose errors only skip reuse.
+                await self._require_profile_spec_available(
+                    task.request, profile_sandbox
+                )
             # An explicit spec never reuses a grouped sandbox.
             sandbox = (
-                await self._find_running_sandbox_for_user()
+                await self._find_running_sandbox_for_user(profile_sandbox)
                 if requested_spec_id is None
                 else None
             )
@@ -1931,6 +2088,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 raise SandboxError(
                     'Sandbox is not available in the requested organization'
                 )
+            await self._require_profile_spec_available(
+                task.request, profile_sandbox, sandbox_info.id
+            )
+            await self._require_attached_sandbox_egress_group(
+                task.request, sandbox_info, profile_sandbox
+            )
             sandbox = sandbox_info
 
         # Update the listener with sandbox info
