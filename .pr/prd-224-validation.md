@@ -11,7 +11,8 @@ cluster, account or host details; use the ones you are given.
   - `egress_group` on warm runtime configs, plus migration `ce5371a00001`.
   - Pod-template label `sandbox.openhands.dev/egress-group` (a reserved key).
   - Grouped starts are always fresh, with no warm pool.
-  - The migration downgrade refuses while a config is grouped.
+  - The migration downgrade refuses while a `warm_runtime_configs` row
+    (DB-backed config) names a group. It does not check ConfigMap entries.
 - **Enterprise** (`OpenHands/enterprise`, branch `claude/sharp-turing-2f2rkb`):
   - Spec field, catalog proxy and super-admin form select.
   - Pre-allocation checks and a post-start verification.
@@ -87,11 +88,19 @@ Also run the repo linters: `pre-commit run --config ./dev_config/python/.pre-com
   spec. A runtime-api rollback is different. The old version neither reads nor
   reports `egress_group`, so Enterprise lists its specs as ungrouped and the old
   runtime-api starts them unlabelled.
-  - The migration downgrade now refuses while any config names a group.
-  - A `helm rollback` of the image alone runs no migration, and Enterprise
-    cannot tell a lost group from no group. Operators must remove the groups
-    from specs before rolling runtime-api back (documented in the runtime-api
-    README).
+  - The migration downgrade refuses only while a `warm_runtime_configs` row
+    (DB-backed config) names a group. ConfigMap entries are not checked.
+  - A plain image rollback, including `helm rollback`, runs no migration, and
+    Enterprise cannot tell a lost group from no group.
+  - An older Enterprise build lacks the group-aware spec, start and attachment
+    checks.
+  - Before rolling back either component, keep the original policies, proxy
+    and firewall rules enforced throughout. Then (documented in the runtime-api
+    README):
+    1. pause or disable starts that select grouped specs;
+    2. clear the group explicitly from DB-backed and ConfigMap-backed specs;
+    3. stop the existing grouped sandboxes and confirm none remain;
+    4. roll back.
 - Sandbox API starts that name a spec directly (`POST /api/v1/sandboxes?sandbox_spec_id=...`)
   and then start a conversation in that sandbox are checked against the
   conversation's Agent Profile spec or the default. A grouped sandbox started
