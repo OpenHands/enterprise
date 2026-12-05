@@ -280,6 +280,8 @@ def conversation_service(context, sandbox, strategy):
     service.sandbox_spec_service = SimpleNamespace(
         get_sandbox_spec=AsyncMock(return_value=SimpleNamespace()),
         is_sandbox_spec_accessible=AsyncMock(return_value=True),
+        # A deployment whose specs name no egress group (PRD-224).
+        has_egress_groups=AsyncMock(return_value=False),
     )
     service._get_sandbox_grouping_strategy = AsyncMock(return_value=strategy)
     service._get_conversation_counts_by_sandbox = AsyncMock(return_value={})

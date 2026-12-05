@@ -1670,8 +1670,6 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         the spec cannot be resolved; the caller then does not reuse.
         """
         service = self.sandbox_spec_service
-        if not isinstance(service, SandboxSpecService):
-            return None
         if not await service.has_egress_groups():
             return None
         spec = await resolve_sandbox_spec(
@@ -1701,8 +1699,6 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         sandbox's spec was chosen by the parent's start.
         """
         service = self.sandbox_spec_service
-        if not isinstance(service, SandboxSpecService):
-            return
         spec_id = await agent_profile_spec_lookup(self.user_context, profile_sandbox)()
         if not isinstance(spec_id, str):
             return
