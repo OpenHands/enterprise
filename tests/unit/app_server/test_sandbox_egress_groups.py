@@ -6,17 +6,25 @@ runtime-api owns the catalog and labels the pod; the app server must
 - check runtime-api can honor the group before starting, and refuse any
   answer that is not a fresh pod in that group,
 - never reuse a running sandbox for a grouped start, nor a grouped sandbox
-  for any other start.
+  for any other start,
+- attach an explicit sandbox_id only when runtime-api's record of its group
+  matches the group of the request's effective spec.
 """
 
 import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openhands.app_server.app_conversation.app_conversation_models import (
+    AppConversationStartRequest,
+    AppConversationStartTask,
+    AppConversationStartTaskStatus,
+)
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.dynamic_remote_sandbox_spec_service import (
     DynamicRemoteSandboxSpecService,
@@ -194,9 +202,12 @@ def _response(status_code: int, body: Any = None) -> MagicMock:
 class _RuntimeApi:
     """Routes the service's runtime-api calls and records them."""
 
-    def __init__(self, catalog: MagicMock, start: MagicMock):
+    def __init__(
+        self, catalog: MagicMock, start: MagicMock, session: MagicMock | None = None
+    ):
         self.catalog = catalog
         self.start = start
+        self.session = session
         self.calls: list[tuple[str, str, dict | None]] = []
 
     async def request(self, method, url, headers=None, json=None, **kwargs):
@@ -208,6 +219,8 @@ class _RuntimeApi:
             return self.start
         if path == '/stop':
             return _response(200, {})
+        if path.startswith('/sessions/') and self.session is not None:
+            return self.session
         raise AssertionError(f'unexpected runtime-api call {method} {path}')
 
     def paths(self) -> list[str]:
@@ -466,3 +479,284 @@ async def test_unresolvable_spec_does_not_reuse():
     specs.get_default_sandbox_spec = AsyncMock(side_effect=SandboxError('down'))
     service = _conversation_service(specs, [_running('ungrouped')])
     assert await service._find_running_sandbox_for_user() is None
+
+
+# ---------------------------------------------------------------------------
+# Trusted egress group of an existing sandbox (runtime-api backend)
+# ---------------------------------------------------------------------------
+
+
+def _verifying_service(session: MagicMock) -> RemoteSandboxService:
+    service = _service(_Specs([OPEN, LOCKED]), _RuntimeApi(CATALOG, None, session))
+    service._get_stored_sandbox = AsyncMock(return_value=MagicMock(id='sb-1'))
+    return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'reported, expected',
+    [('restricted', 'restricted'), ('partner-apis', 'partner-apis'), (None, None)],
+)
+async def test_verified_group_comes_from_the_runtime_record(reported, expected):
+    service = _verifying_service(_response(200, _runtime(egress_group=reported)))
+    assert await service.get_verified_egress_group('sb-1') == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'session',
+    [
+        _response(200, _runtime()),  # runtime-api that does not report groups
+        _response(200, _runtime(egress_group=['restricted'])),  # malformed
+        _response(500, {'error': 'boom'}),  # lookup failed
+    ],
+)
+async def test_unverifiable_group_is_refused(session):
+    with pytest.raises(SandboxError) as exc:
+        await _verifying_service(session).get_verified_egress_group('sb-1')
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_unknown_sandbox_cannot_be_verified():
+    service = _verifying_service(_response(200, _runtime(egress_group=None)))
+    service._get_stored_sandbox = AsyncMock(return_value=None)
+    with pytest.raises(SandboxError):
+        await service.get_verified_egress_group('sb-1')
+
+
+# ---------------------------------------------------------------------------
+# Explicit sandbox_id on a conversation start (app, automation, child callers)
+# ---------------------------------------------------------------------------
+
+AUTOMATION = SandboxStartedBy.SANDBOX_API
+
+
+def _existing(
+    group: str | None,
+    *,
+    spec_id: str | None = None,
+    started_by: SandboxStartedBy = SandboxStartedBy.APP_CONVERSATION,
+    claimed: str | None = ...,  # type: ignore[assignment]
+) -> SandboxInfo:
+    """A sandbox the caller names; ``claimed`` is what its SandboxInfo shows."""
+    return SandboxInfo(
+        id='sb-1',
+        created_by_user_id='user-1',
+        started_by=started_by,
+        sandbox_spec_id=spec_id or ('open' if group is None else 'locked'),
+        status=SandboxStatus.RUNNING,
+        session_api_key='k',
+        egress_group=group if claimed is ... else claimed,
+    )
+
+
+def _attaching_service(
+    specs: SandboxSpecService,
+    sandbox: SandboxInfo,
+    verified: str | None | Exception,
+    parent_sandbox_id: str | None = None,
+):
+    service = _conversation_service(specs, [])
+    service.sandbox_service.get_sandbox = AsyncMock(return_value=sandbox)
+    service.sandbox_service.resume_sandbox = AsyncMock()
+    if isinstance(verified, Exception):
+        service.sandbox_service.get_verified_egress_group = AsyncMock(
+            side_effect=verified
+        )
+    else:
+        service.sandbox_service.get_verified_egress_group = AsyncMock(
+            return_value=verified
+        )
+    parent = (
+        MagicMock(sandbox_id=parent_sandbox_id)
+        if parent_sandbox_id is not None
+        else None
+    )
+    service.app_conversation_info_service = MagicMock()
+    service.app_conversation_info_service.get_app_conversation_info = AsyncMock(
+        return_value=parent
+    )
+    return service
+
+
+async def _attach(service, profile=None, sandbox_id='sb-1', parent=False):
+    request = AppConversationStartRequest(
+        sandbox_id=sandbox_id,
+        parent_conversation_id=uuid4() if parent else None,
+    )
+    task = AppConversationStartTask(created_by_user_id='user-1', request=request)
+    return await service._wait_for_sandbox_start(
+        task, profile_sandbox=profile
+    ).__anext__()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@pytest.mark.parametrize('started_by', [SandboxStartedBy.APP_CONVERSATION, AUTOMATION])
+async def test_ungrouped_sandbox_attaches_to_ungrouped_selection(started_by):
+    service = _attaching_service(
+        _Specs([OPEN, LOCKED]), _existing(None, started_by=started_by), None
+    )
+
+    task = await _attach(service, AgentProfileSandboxSpec(spec_id=None))
+
+    assert task.status == AppConversationStartTaskStatus.WAITING_FOR_SANDBOX
+    assert task.sandbox_id == 'sb-1'
+    service.sandbox_service.get_verified_egress_group.assert_awaited_once_with('sb-1')
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_attach_is_unchanged_on_deployments_without_groups():
+    service = _attaching_service(_Specs([OPEN]), _existing(None), None)
+
+    task = await _attach(service)
+
+    assert task.sandbox_id == 'sb-1'
+    # No spec names a group and the sandbox claims none: nothing is looked up.
+    service.sandbox_service.get_verified_egress_group.assert_not_called()
+    service.user_context.get_agent_profile_sandbox_spec_id.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@pytest.mark.parametrize(
+    'specs, profile',
+    [
+        ([LOCKED, OPEN], AgentProfileSandboxSpec(spec_id=None)),  # grouped default
+        ([OPEN, LOCKED], AgentProfileSandboxSpec(spec_id='locked')),  # profile
+        ([OPEN, LOCKED], None),  # the user's own profile, looked up
+    ],
+)
+@pytest.mark.parametrize('sandbox_group', [None, 'partner-apis'])
+@pytest.mark.parametrize('started_by', [SandboxStartedBy.APP_CONVERSATION, AUTOMATION])
+async def test_grouped_selection_refuses_ungrouped_or_other_group_sandbox(
+    specs, profile, sandbox_group, started_by
+):
+    service = _attaching_service(
+        _Specs([*specs, PARTNER]),
+        _existing(sandbox_group, started_by=started_by),
+        sandbox_group,
+    )
+    service.user_context.get_agent_profile_sandbox_spec_id.return_value = 'locked'
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service, profile)
+
+    assert exc.value.status_code == 409
+    assert "requires egress group 'restricted'" in exc.value.detail
+    service.sandbox_service.resume_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@pytest.mark.parametrize('specs', [[OPEN, LOCKED], [OPEN]])
+@pytest.mark.parametrize('started_by', [SandboxStartedBy.APP_CONVERSATION, AUTOMATION])
+async def test_grouped_sandbox_refused_for_ungrouped_selection(specs, started_by):
+    # [OPEN] alone: the spec list no longer shows a group, but the sandbox's
+    # runtime still has one.
+    service = _attaching_service(
+        _Specs(specs), _existing('restricted', started_by=started_by), 'restricted'
+    )
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service, AgentProfileSandboxSpec(spec_id=None))
+
+    assert exc.value.status_code == 409
+    assert "in egress group 'restricted'" in exc.value.detail
+    service.sandbox_service.resume_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_trusted_group_wins_over_what_the_sandbox_info_shows():
+    service = _attaching_service(
+        _Specs([OPEN, LOCKED]), _existing(None, claimed=None), 'restricted'
+    )
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service, AgentProfileSandboxSpec(spec_id=None))
+
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@pytest.mark.parametrize('profile_spec', ['locked', None])
+async def test_unverifiable_sandbox_group_is_refused(profile_spec):
+    service = _attaching_service(
+        _Specs([OPEN, LOCKED]),
+        _existing('restricted' if profile_spec else None),
+        SandboxError('runtime-api does not report it', status_code=409),
+    )
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service, AgentProfileSandboxSpec(spec_id=profile_spec))
+
+    assert exc.value.status_code == 409
+    service.sandbox_service.resume_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_automation_attaches_to_its_profile_grouped_sandbox():
+    # An automation run starts its sandbox with the Agent Profile's spec
+    # (/sandboxes/start-with-agent-profile), then its conversation in it.
+    service = _attaching_service(
+        _Specs([OPEN, LOCKED]),
+        _existing('restricted', started_by=AUTOMATION),
+        'restricted',
+    )
+
+    task = await _attach(service, AgentProfileSandboxSpec(spec_id='locked'))
+
+    assert task.sandbox_id == 'sb-1'
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_child_conversation_uses_its_parent_sandbox_spec():
+    # The parent selected 'locked' explicitly; the default is ungrouped.
+    service = _attaching_service(
+        _Specs([OPEN, LOCKED]),
+        _existing('restricted'),
+        'restricted',
+        parent_sandbox_id='sb-1',
+    )
+
+    task = await _attach(service, AgentProfileSandboxSpec(spec_id=None), parent=True)
+
+    assert task.sandbox_id == 'sb-1'
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_child_naming_another_sandbox_uses_the_effective_spec():
+    # A caller cannot borrow the parent route to attach a different sandbox.
+    service = _attaching_service(
+        _Specs([LOCKED, OPEN]),
+        _existing(None),
+        None,
+        parent_sandbox_id='parent-sandbox',
+    )
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service, AgentProfileSandboxSpec(spec_id=None), parent=True)
+
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_org_check_still_runs_before_the_group_check():
+    service = _attaching_service(_Specs([OPEN, LOCKED]), _existing(None), None)
+    service.sandbox_service.get_sandbox.return_value = _existing(None).model_copy(
+        update={'credential_org_id': uuid4()}
+    )
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service)
+
+    assert 'organization' in exc.value.detail
+    service.sandbox_service.get_verified_egress_group.assert_not_called()

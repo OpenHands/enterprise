@@ -133,8 +133,21 @@ no network policy: they only label the pod.
   group, or from the warm pool, Enterprise stops that runtime and fails (502).
 - **Reuse.** A conversation whose effective spec (agent profile or default) is
   grouped never reuses a running sandbox, and an ungrouped one never reuses a
-  grouped sandbox. A caller that passes an explicit `sandbox_id` chose that
-  sandbox and is not group-checked.
+  grouped sandbox.
+- **Explicit `sandbox_id`.** After the usual ownership and organization checks,
+  the request's effective spec is resolved as for a new sandbox (Agent Profile
+  spec, then the default; `sandbox_id` cannot be combined with
+  `sandbox_spec_id`). A child conversation on its parent's sandbox uses the spec
+  that sandbox was started from. The sandbox's group is read from runtime-api's
+  runtime record (`get_verified_egress_group`), never from the request, and must
+  equal the spec's group; otherwise, or when runtime-api cannot report it, the
+  start fails with 409 before the sandbox is resumed or any agent work begins.
+  On deployments whose specs name no group, attaching a sandbox that shows no
+  group is unchanged and makes no extra call.
+- **Rollback.** A runtime-api older than egress groups reports specs without
+  their group. Its migration downgrade refuses while a config names a group;
+  a `helm rollback` of the image alone does not run it, so remove groups from
+  specs before rolling runtime-api back.
 - Specs without a group behave as before, with or without a catalog.
 
 ## E2B backend

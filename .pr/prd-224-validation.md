@@ -11,10 +11,13 @@ cluster, account or host details; use the ones you are given.
   - `egress_group` on warm runtime configs, plus migration `ce5371a00001`.
   - Pod-template label `sandbox.openhands.dev/egress-group` (a reserved key).
   - Grouped starts are always fresh, with no warm pool.
+  - The migration downgrade refuses while a config is grouped.
 - **Enterprise** (`OpenHands/enterprise`, branch `claude/sharp-turing-2f2rkb`):
   - Spec field, catalog proxy and super-admin form select.
   - Pre-allocation checks and a post-start verification.
   - Reuse rules.
+  - An explicit `sandbox_id` is checked against runtime-api's record of the
+    sandbox's group.
 
 Deploy runtime-api first. An Enterprise build against an older runtime-api
 refuses grouped specs (409); ungrouped specs keep working.
@@ -49,6 +52,13 @@ refuses grouped specs (409); ungrouped specs keep working.
 | 12 | Pause and resume a `spec-a` sandbox | Same Deployment scaled back; label still present. |
 | 13 | Point Enterprise at a runtime-api without this change and start `spec-a` | 409 "does not support egress groups"; nothing allocated. |
 | 14 | Set the Enterprise sandbox backend to Docker/process/E2B and pick a grouped spec | 409 before allocation. |
+| 15 | Start a conversation with an explicit `sandbox_id` of a running `spec-open` sandbox while your Agent Profile's spec is `spec-a` | 409 "requires egress group 'group-a'". Nothing is resumed, and no agent work starts. |
+| 16 | Explicit `sandbox_id` of a `spec-b` sandbox with the profile on `spec-a` | 409. |
+| 17 | Explicit `sandbox_id` of a `spec-a` sandbox with an ungrouped profile and default | 409 "is in egress group 'group-a'". |
+| 18 | Explicit `sandbox_id` of a `spec-open` sandbox with an ungrouped profile and default | Attaches as before. |
+| 19 | Automation run on a profile using `spec-a` (sandbox from `/sandboxes/start-with-agent-profile`, then the conversation in it) | Attaches; the pod has label `group-a`. |
+| 20 | Sub-conversation of a conversation started with an explicit `spec-a` selection | Attaches to the parent's sandbox. |
+| 21 | Try `alembic downgrade ce4259a00001` on a test runtime-api database while `spec-a` exists | Refused, naming the grouped configs; nothing is dropped. |
 
 Record a screenshot of the form, the `kubectl get pod --show-labels` output (redact
 names and hosts), and the HTTP status of each refusal. Do not attach raw logs.
@@ -72,8 +82,19 @@ Also run the repo linters: `pre-commit run --config ./dev_config/python/.pre-com
 
 - The Helm chart does not yet pass `SANDBOX_EGRESS_GROUPS` to runtime-api. The
   operator sets the variable through the existing env overrides.
-- An explicit `sandbox_id` on conversation start is not checked against the
-  group: the caller picked that sandbox.
-- Downgrading runtime-api after grouped specs exist hides their groups.
-  Enterprise's post-start check still refuses a grouped start whose answer lacks
-  the group, but the specs list as ungrouped until runtime-api is upgraded again.
+- **Rollback limitation.** A forward rollout has no silent fallback: until
+  runtime-api supports groups, Enterprise refuses to save or start a grouped
+  spec. A runtime-api rollback is different. The old version neither reads nor
+  reports `egress_group`, so Enterprise lists its specs as ungrouped and the old
+  runtime-api starts them unlabelled.
+  - The migration downgrade now refuses while any config names a group.
+  - A `helm rollback` of the image alone runs no migration, and Enterprise
+    cannot tell a lost group from no group. Operators must remove the groups
+    from specs before rolling runtime-api back (documented in the runtime-api
+    README).
+- Sandbox API starts that name a spec directly (`POST /api/v1/sandboxes?sandbox_spec_id=...`)
+  and then start a conversation in that sandbox are checked against the
+  conversation's Agent Profile spec or the default. A grouped sandbox started
+  that way attaches only when that effective spec names the same group.
+- On deployments that use groups, an explicit-sandbox start whose runtime
+  lookup fails is refused (409) instead of continuing.

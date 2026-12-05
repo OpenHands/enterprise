@@ -432,6 +432,43 @@ class RemoteSandboxService(SandboxService):
 
         return self._to_sandbox_info(stored_sandbox, runtime)
 
+    async def get_verified_egress_group(self, sandbox_id: str) -> str | None:
+        """The egress group runtime-api records for the sandbox's runtime.
+
+        runtime-api sets the group from the runtime's config when it creates
+        the runtime, and reports it (``null`` when ungrouped) on every
+        ``/sessions`` answer. An answer without the field comes from a
+        runtime-api that does not know groups, and a failed lookup proves
+        nothing: both are refused instead of read as "no group".
+        """
+        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        if stored_sandbox is None:
+            raise SandboxError(f'Sandbox not found: {sandbox_id}')
+        try:
+            runtime = await self._get_runtime(stored_sandbox.id)
+        except Exception as exc:
+            _logger.warning(
+                f'Could not verify the egress group of sandbox {sandbox_id}: '
+                f'{exc.__class__.__name__}'
+            )
+            raise SandboxError(
+                f'Could not verify the egress group of sandbox {sandbox_id!r} '
+                'with the runtime API',
+                status_code=409,
+            ) from exc
+        group = runtime.get('egress_group') if isinstance(runtime, dict) else None
+        if (
+            not isinstance(runtime, dict)
+            or 'egress_group' not in runtime
+            or not (group is None or isinstance(group, str))
+        ):
+            raise SandboxError(
+                f'The runtime API does not report the egress group of sandbox '
+                f'{sandbox_id!r}, so it cannot be verified',
+                status_code=409,
+            )
+        return group or None
+
     async def get_sandbox_or_raise(self, sandbox_id: str) -> SandboxInfo | None:
         """Like ``get_sandbox``, but raises ``SandboxRuntimeLookupError`` instead of
         folding a failed runtime-API call into a ``MISSING`` status.

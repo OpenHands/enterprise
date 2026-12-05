@@ -1682,6 +1682,84 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
         return spec_egress_group(spec)
 
+    async def _require_attached_sandbox_egress_group(
+        self,
+        request: AppConversationStartRequest,
+        sandbox: SandboxInfo,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+    ) -> None:
+        """Refuse an explicit ``sandbox_id`` outside the request's egress group.
+
+        The request's effective sandbox spec resolves as for a new sandbox,
+        with the same organization scoping: the Agent Profile's spec, then the
+        default (``sandbox_id`` cannot be combined with ``sandbox_spec_id``).
+        A child conversation on its parent's sandbox uses the spec that
+        sandbox was started from, which its parent's start selected. The
+        sandbox's own group comes from the backend's records, never from the
+        request, and must equal the spec's group (both may be none). A group
+        that cannot be verified is refused. This runs before the sandbox is
+        resumed or any agent work starts (PRD-224).
+
+        Deployments whose specs name no group are unchanged when the sandbox
+        claims none either.
+        """
+        service = self.sandbox_spec_service
+        claimed = getattr(sandbox, 'egress_group', None)
+        claimed = claimed if isinstance(claimed, str) and claimed else None
+        groups_in_use = (
+            isinstance(service, SandboxSpecService)
+            and await service.has_egress_groups()
+        )
+        if not groups_in_use and claimed is None:
+            return
+        if not isinstance(service, SandboxSpecService):
+            raise SandboxError(
+                f'Cannot check the egress group of sandbox {sandbox.id!r}',
+                status_code=409,
+            )
+        spec: SandboxSpecInfo | None
+        if await self._inherits_parent_sandbox(request, sandbox.id):
+            spec = (
+                await service.get_sandbox_spec(sandbox.sandbox_spec_id)
+                if sandbox.sandbox_spec_id
+                else None
+            )
+        else:
+            spec = await resolve_sandbox_spec(
+                None,
+                service,
+                _logger,
+                agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                supports_egress_groups=True,
+            )
+        selected = spec_egress_group(spec) if spec is not None else None
+        actual = await self.sandbox_service.get_verified_egress_group(sandbox.id)
+        if actual != selected:
+            raise SandboxError(
+                f'Sandbox {sandbox.id!r} is '
+                + (f'in egress group {actual!r}' if actual else 'in no egress group')
+                + ', but the sandbox spec of this conversation '
+                + (
+                    f'requires egress group {selected!r}'
+                    if selected
+                    else 'names no egress group'
+                )
+                + '. Start without sandbox_id to get a new sandbox.',
+                status_code=409,
+            )
+
+    async def _inherits_parent_sandbox(
+        self, request: AppConversationStartRequest, sandbox_id: str
+    ) -> bool:
+        if request.parent_conversation_id is None:
+            return False
+        parent_info = (
+            await self.app_conversation_info_service.get_app_conversation_info(
+                request.parent_conversation_id
+            )
+        )
+        return parent_info is not None and parent_info.sandbox_id == sandbox_id
+
     async def _find_running_sandbox_for_user(
         self, profile_sandbox: AgentProfileSandboxSpec | None = None
     ) -> SandboxInfo | None:
@@ -1973,6 +2051,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 raise SandboxError(
                     'Sandbox is not available in the requested organization'
                 )
+            await self._require_attached_sandbox_egress_group(
+                task.request, sandbox_info, profile_sandbox
+            )
             sandbox = sandbox_info
 
         # Update the listener with sandbox info
