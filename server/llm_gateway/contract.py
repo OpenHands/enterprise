@@ -1,12 +1,13 @@
 """Contract every LLM gateway driver implements (architecture ADR "LLM gateway interface").
 
-Core: ``GatewayClient`` (``probe`` and ``resolve_call_target``). Optional capabilities are
-separate Protocols a driver opts into by implementing them; callers check with
-``isinstance``.
+Core: ``GatewayClient`` (``probe``, ``check_credential`` and ``resolve_call_target``).
+Optional capabilities are separate Protocols a driver opts into by implementing them;
+callers check with ``isinstance``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal, Protocol, runtime_checkable
@@ -56,6 +57,13 @@ class ProbeResult(BaseModel):
     detail: str | None = None
 
 
+class CredentialCheck(ProbeResult):
+    """``ok`` is False when the gateway refuses the key or the key cannot use every
+    granted model; ``unavailable_models`` names the granted aliases it cannot use."""
+
+    unavailable_models: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class ResolvedCallTarget:
     """Everything the relay needs to send one request upstream."""
@@ -103,6 +111,13 @@ class GatewayClient(Protocol):
 
     async def probe(self) -> ProbeResult:
         """Reachability check for the admin "save and verify" flow. Never raises."""
+        ...
+
+    async def check_credential(
+        self, key: str, models: Iterable[str]
+    ) -> CredentialCheck:
+        """Checks a member key with a harmless call before it is saved. ``models`` are
+        the catalog aliases the member is granted. Never raises."""
         ...
 
     async def resolve_call_target(

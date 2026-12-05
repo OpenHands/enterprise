@@ -6,6 +6,7 @@ Bifrost) is described by configuration values, not code.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
 from functools import cached_property
 from typing import Any, Literal
@@ -17,6 +18,7 @@ from pydantic import ValidationError, ValidationInfo, field_validator, model_val
 
 from server.llm_gateway.contract import (
     CallContext,
+    CredentialCheck,
     Delivery,
     GatewayConfig,
     GatewayConfigError,
@@ -141,22 +143,72 @@ class OpenAICompatibleGatewayClient:
             return {'Authorization': f'Bearer {key}'}
         return {self.config.credential_header: key}
 
+    @staticmethod
+    def _http(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=PROBE_TIMEOUT_S,
+            trust_env=False,
+            transport=transport,
+        )
+
     async def probe(
         self, *, transport: httpx.AsyncBaseTransport | None = None
     ) -> ProbeResult:
         """Any HTTP answer from ``GET /models`` proves the gateway is reachable. There is
-        no deployment-wide credential: member keys are validated when they are set."""
+        no deployment-wide credential: member keys are checked when they are set."""
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=False,
-                timeout=PROBE_TIMEOUT_S,
-                trust_env=False,
-                transport=transport,
-            ) as client:
+            async with self._http(transport) as client:
                 resp = await client.get(self._url('/models'))
         except httpx.HTTPError as exc:
             return ProbeResult(ok=False, detail=f'unreachable: {type(exc).__name__}')
         return ProbeResult(ok=True, detail=f'HTTP {resp.status_code}')
+
+    async def check_credential(
+        self,
+        key: str,
+        models: Iterable[str],
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> CredentialCheck:
+        """``GET /models`` with the key. LiteLLM and Bifrost list only the models a key
+        may use (ADR step 0e), so a granted model missing from the list is one the
+        member could not call. A list that cannot be read is not held against the key."""
+        try:
+            async with self._http(transport) as client:
+                resp = await client.get(
+                    self._url('/models'), headers=self._credential_headers(key)
+                )
+        except httpx.HTTPError as exc:
+            return CredentialCheck(
+                ok=False, detail=f'unreachable: {type(exc).__name__}'
+            )
+        if resp.status_code in (401, 403):
+            return CredentialCheck(
+                ok=False, detail=f'key refused by the gateway: HTTP {resp.status_code}'
+            )
+        if not resp.is_success:
+            return CredentialCheck(
+                ok=False, detail=f'gateway answered HTTP {resp.status_code}'
+            )
+        try:
+            listed = {entry['id'] for entry in resp.json()['data']}
+        except (ValueError, KeyError, TypeError):
+            return CredentialCheck(
+                ok=True, detail='key accepted; the model list was not readable'
+            )
+        unavailable = tuple(
+            alias
+            for alias in sorted(set(models))
+            if self.config.models.get(alias) not in listed
+        )
+        if unavailable:
+            return CredentialCheck(
+                ok=False,
+                detail='key cannot use: ' + ', '.join(unavailable),
+                unavailable_models=unavailable,
+            )
+        return CredentialCheck(ok=True, detail=f'HTTP {resp.status_code}')
 
     async def resolve_call_target(
         self, *, member_id: UUID, org_id: UUID, model: str, ctx: CallContext

@@ -129,6 +129,36 @@ async def test_disable_revokes_outstanding_tokens(store):
         await store.resolve(ORG_ID, SUSAN, pv)
 
 
+async def test_delete_revokes_outstanding_tokens_and_leaves_other_members(store):
+    await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
+    await store.set_member_credential(ORG_ID, DAVID, KEY_D, ['deepseek'], 'op')
+    pv = await store.current_policy_version(ORG_ID, SUSAN)
+    await store.delete_member_credential(ORG_ID, SUSAN, 'op')
+    with pytest.raises(CustomerGatewayDenied, match='no_credential'):
+        await store.resolve(ORG_ID, SUSAN, pv)
+    with pytest.raises(CustomerGatewayDenied, match='no_credential'):
+        await store.delete_member_credential(ORG_ID, SUSAN, 'op')
+    assert (await store.resolve(ORG_ID, DAVID, 1)).upstream_key == KEY_D
+
+
+async def test_member_keys_decrypts_for_checks_and_hides_keys_from_repr(store):
+    await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
+    await store.set_member_credential(ORG_ID, DAVID, KEY_D, ['deepseek'], 'op')
+    await store.set_member_enabled(ORG_ID, DAVID, False, 'op')
+    keys = {k.user_id: k for k in await store.member_keys(ORG_ID)}
+    assert keys[SUSAN].upstream_key == KEY_1 and keys[SUSAN].enabled
+    assert keys[DAVID].upstream_key == KEY_D and not keys[DAVID].enabled
+    assert keys[SUSAN].allowed_models == {'deepseek'}
+    assert KEY_1 not in repr(keys) and KEY_D not in repr(keys)
+
+
+async def test_org_gateway_reports_whether_it_is_on(store):
+    await store.set_org_gateway(ORG_ID, 'litellm', PROFILE, False, 'op')
+    assert (await store.get_org_gateway(ORG_ID)).enabled is False
+    await store.set_org_gateway(ORG_ID, 'litellm', PROFILE, True, 'op')
+    assert (await store.get_org_gateway(ORG_ID)).enabled is True
+
+
 async def test_inactive_member_denied_and_unknown_member(store, session_maker):
     await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
     with session_maker() as s:

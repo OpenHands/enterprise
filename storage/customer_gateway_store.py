@@ -1,5 +1,5 @@
-"""Store for the opt-in customer gateway. The only reads are masked metadata and
-the relay's per-request resolution; no API or CLI path returns a customer key."""
+"""Store for the opt-in customer gateway. Reads are masked metadata, the relay's
+per-request resolution and the admin key check; no API or CLI path returns a customer key."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from storage.customer_gateway import CustomerGatewayMemberCredential
@@ -39,6 +39,19 @@ class OrgGateway:
     config: dict[str, Any]
     enabled_since: datetime | None = None
     kind: str = 'openai_compatible'
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class StoredMemberKey:
+    """A member's decrypted key, for checking it against the gateway. Never returned
+    by the API or CLI."""
+
+    user_id: UUID
+    upstream_key: str = field(repr=False)
+    fingerprint: str
+    allowed_models: frozenset[str]
+    enabled: bool
 
 
 @dataclass(frozen=True)
@@ -74,7 +87,12 @@ def _require_active_user(is_disabled: bool, deletion_pending: bool) -> None:
 
 def _org_gateway(org_id: UUID, row: StoredGatewayConfig) -> OrgGateway:
     return OrgGateway(
-        org_id, row.gateway_id, dict(row.config), row.enabled_since, row.kind
+        org_id,
+        row.gateway_id,
+        dict(row.config),
+        row.enabled_since,
+        row.kind,
+        row.enabled,
     )
 
 
@@ -252,6 +270,55 @@ class CustomerGatewayStore:
             policy_version=version,
         )
         return version
+
+    @staticmethod
+    async def delete_member_credential(org_id: UUID, user_id: UUID, actor: str) -> None:
+        """Outstanding inference tokens die with the row: the relay resolves the
+        credential on every request. The key is not revoked at the gateway."""
+        table = CustomerGatewayMemberCredential
+        stmt = (
+            delete(table)
+            .where(table.org_id == org_id, table.user_id == user_id)
+            .returning(table.fingerprint)
+        )
+        async with a_session_maker() as session:
+            fp = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+        if fp is None:
+            raise CustomerGatewayDenied('no_credential')
+        _audit(
+            'member_credential_deleted',
+            actor,
+            org_id=org_id,
+            user_id=user_id,
+            fingerprint=fp,
+        )
+
+    @staticmethod
+    async def member_keys(org_id: UUID) -> list[StoredMemberKey]:
+        table = CustomerGatewayMemberCredential
+        async with a_session_maker() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(table)
+                        .where(table.org_id == org_id)
+                        .order_by(table.user_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return [
+            StoredMemberKey(
+                user_id=row.user_id,
+                upstream_key=decrypt_value(row.ciphertext),
+                fingerprint=row.fingerprint,
+                allowed_models=frozenset(row.allowed_models),
+                enabled=row.enabled,
+            )
+            for row in rows
+        ]
 
     @staticmethod
     async def masked_status(org_id: UUID) -> list[dict[str, Any]]:

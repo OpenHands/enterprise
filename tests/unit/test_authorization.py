@@ -1536,6 +1536,8 @@ class TestSuperRolePermissions:
                 Permission.MANAGE_WARM_RUNTIMES,
                 Permission.MANAGE_ORG_QUOTA,
                 Permission.CREATE_SIGNUP_LINK,
+                Permission.MANAGE_LLM_GATEWAY,
+                Permission.MANAGE_ORG_LLM_GATEWAY_CREDENTIALS,
             ]
         )
         assert SUPER_ROLE_PERMISSIONS[RoleName.MEMBER] == frozenset()
