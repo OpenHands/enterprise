@@ -35,6 +35,9 @@ from pydantic import (
 from openhands.app_server.integrations.provider import ProviderToken
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.settings.llm_profiles import LLMProfiles
+from openhands.app_server.settings.verification_requirement import (
+    OrgVerificationRequirement,
+)
 from openhands.app_server.utils.jsonpatch_compat import deep_merge
 from openhands.sdk.llm import LLM
 from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
@@ -798,6 +801,7 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_secret_refs',
         'active_agent_profile_sandbox_spec_id',
         'org_user_managed_mcp_server_names',
+        'org_verification_requirement',
     ]
 )
 
@@ -886,6 +890,15 @@ class Settings(BaseModel):
     # ``${NAME}`` references this member's secrets cannot satisfy. Same
     # non-persisted, launch-only contract as the profile fields above.
     org_user_managed_mcp_server_names: list[str] | None = None
+    # The floor an organization's *Require confirmation* (Organization Defaults
+    # > Verification) puts on ``conversation_settings.confirmation_mode`` /
+    # ``security_analyzer``; None when the org sets none. Filled by the SaaS
+    # settings store, which has already clamped ``conversation_settings`` to
+    # it. Clients read it to show the fields as required by the organization;
+    # conversation start re-checks the built request against it. Never
+    # persisted from here (the switch is an ``Org`` column) and ignored by
+    # ``update()``.
+    org_verification_requirement: OrgVerificationRequirement | None = None
 
     # True when this instance came from a resolve-requested load: its
     # agent_settings are the *effective* launch view (possibly an Agent

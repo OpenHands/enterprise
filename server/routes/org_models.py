@@ -349,6 +349,9 @@ class OrgUpdate(BaseModel):
     llm_api_key: str | None = None
     agent_settings_diff: dict[str, Any] | None = None
     conversation_settings_diff: dict[str, Any] | None = None
+    # Organization Defaults > Verification > "Require confirmation". Org-only:
+    # never fanned out to member rows (see ``get_member_updates``).
+    require_verification_confirmation: StrictBool | None = None
 
     @model_validator(mode='after')
     def _normalize_settings_diffs(self) -> 'OrgUpdate':
@@ -461,6 +464,7 @@ class OrgUpdate(BaseModel):
         return self.updated_fields() & {
             'enable_conversation_usage_detail',
             'enable_shared_conversation_discovery',
+            'require_verification_confirmation',
             'default_sandbox_spec_name',
             'agent_settings_diff',
             'conversation_settings_diff',
@@ -513,6 +517,7 @@ class OrgDefaultsSettingsResponse(BaseModel):
     )
     llm_api_key_set: bool = False
     search_api_key: str | None = None  # Masked in response
+    require_verification_confirmation: bool = False
 
     @staticmethod
     def _mask_key(secret: SecretStr | None) -> str | None:
@@ -544,6 +549,8 @@ class OrgDefaultsSettingsResponse(BaseModel):
             ),
             llm_api_key_set=org.llm_api_key is not None,
             search_api_key=cls._mask_key(org.search_api_key),
+            require_verification_confirmation=org.require_verification_confirmation
+            is True,
         )
 
     @staticmethod
