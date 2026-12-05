@@ -235,7 +235,8 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     enable_org_mcp_servers are re-resolved as well: the value here applies
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
     enable_factories has no env input: only its ENABLE_FACTORIES database
-    flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
+    flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS,
+    and so is enable_marketplace, with ENABLE_MARKETPLACE.
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -425,9 +426,10 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
         # rather than at injector init time. The Agent Profiles and
         # Organization MCP Servers flags follow their Super Admin switch
         # (ENABLE_AGENT_PROFILES, ENABLE_ORG_MCP_SERVERS) once it has a
-        # database row; until then each keeps its own env value. Factories and
-        # Agent Canvas Apps are database-only: off until a Super Admin sets
-        # ENABLE_FACTORIES or ENABLE_CANVAS_APPS.
+        # database row; until then each keeps its own env value. Factories,
+        # Agent Canvas Apps and the Marketplace are database-only: off until a
+        # Super Admin sets ENABLE_FACTORIES, ENABLE_CANVAS_APPS or
+        # ENABLE_MARKETPLACE.
         feature_flags = self.feature_flags.model_copy(
             update={
                 'enable_billing': await _resolve_flag(
@@ -462,6 +464,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 ),
                 'enable_canvas_apps': await _resolve_flag_or_env(
                     'ENABLE_CANVAS_APPS', False
+                ),
+                'enable_marketplace': await _resolve_flag_or_env(
+                    'ENABLE_MARKETPLACE', False
                 ),
                 'enable_org_sandbox_specs': await _resolve_flag_or_env(
                     'ENABLE_ORG_SANDBOX_SPECS', False

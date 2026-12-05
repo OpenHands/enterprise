@@ -578,6 +578,14 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_canvas_apps",
     },
     {
+      label: "Enable Marketplace (beta)",
+      description: "Enable Marketplace",
+      testId: "super-admin-instance-enable-marketplace",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_MARKETPLACE",
+      flagKey: "ENABLE_MARKETPLACE",
+      configFlag: "enable_marketplace",
+    },
+    {
       label: "Enable Sandbox Specs for Org Admins (beta)",
       description: "Let Org Admins manage Sandbox Specs",
       testId: "super-admin-instance-enable-org-sandbox-specs",
