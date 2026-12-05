@@ -12,6 +12,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     SandboxSpecInfo,
     SandboxSpecInfoPage,
+    spec_egress_group,
 )
 from openhands.app_server.services.injector import Injector
 from openhands.sdk.utils.models import DiscriminatedUnionMixin
@@ -74,6 +75,14 @@ class SandboxSpecService(ABC):
             raise SandboxError('No sandbox specs available!')
         return page.items[0]
 
+    async def has_egress_groups(self) -> bool:
+        """Whether any spec this service offers names an egress group (PRD-224).
+
+        Lets callers skip resolving a spec's group on deployments without any.
+        Only the runtime-api backed spec service can return True.
+        """
+        return False
+
     async def is_sandbox_spec_accessible(self, sandbox_spec_id: str) -> bool:
         """Whether a new sandbox may use, or an existing one be reused on, this spec.
 
@@ -133,6 +142,7 @@ async def resolve_sandbox_spec(
     sandbox_spec_service: SandboxSpecService,
     logger: logging.Logger,
     profile_spec_lookup: ProfileSpecLookup | None = None,
+    supports_egress_groups: bool = False,
 ) -> SandboxSpecInfo:
     """Return the SandboxSpecInfo to use for a new sandbox.
 
@@ -142,7 +152,32 @@ async def resolve_sandbox_spec(
        only when no explicit spec was given — if missing, log a warning and
        fall through.
     3. System default (first spec returned by the service).
+
+    A spec that names an egress group (PRD-224) is refused unless the caller's
+    backend can honor it (``supports_egress_groups``; only the runtime-api
+    backend can). The refusal comes before anything is allocated, and there is
+    no fallback to another, less restricted spec.
     """
+    spec = await _resolve_sandbox_spec(
+        sandbox_spec_id, sandbox_spec_service, logger, profile_spec_lookup
+    )
+    group = spec_egress_group(spec)
+    if group and not supports_egress_groups:
+        raise SandboxError(
+            f'Sandbox spec {spec.id!r} names egress group {group!r}, but this '
+            'sandbox backend cannot apply egress groups. Egress groups need the '
+            'Kubernetes runtime-api backend.',
+            status_code=409,
+        )
+    return spec
+
+
+async def _resolve_sandbox_spec(
+    sandbox_spec_id: str | None,
+    sandbox_spec_service: SandboxSpecService,
+    logger: logging.Logger,
+    profile_spec_lookup: ProfileSpecLookup | None,
+) -> SandboxSpecInfo:
     if sandbox_spec_id is not None:
         spec = await sandbox_spec_service.get_sandbox_spec(sandbox_spec_id)
         if spec is None:

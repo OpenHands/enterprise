@@ -108,4 +108,57 @@ describe("sandbox spec form", () => {
     ).toBe("1 · 4Gi");
     expect(summarizeResources(CONFIGMAP_RUNTIME)).toBe("");
   });
+  describe("egress groups (PRD-224)", () => {
+    it("round-trips a grouped spec", () => {
+      const grouped = { ...LARGE_RUNTIME, count: 0, egress_group: "restricted" };
+      const form = toFormState(grouped);
+
+      expect(form.egressGroup).toBe("restricted");
+      expect(buildSandboxSpecPayload(form).egress_group).toBe("restricted");
+    });
+
+    it("sends no egress group for an ungrouped spec", () => {
+      expect(toFormState(LARGE_RUNTIME).egressGroup).toBe("");
+      expect(buildSandboxSpecPayload(valid).egress_group).toBeUndefined();
+    });
+
+    it("accepts a grouped spec with no warm instances", () => {
+      expect(
+        validateSandboxSpecForm(
+          { ...valid, egressGroup: "restricted", count: "0" },
+          { isNew: true },
+        ),
+      ).toEqual({});
+      expect(
+        validateSandboxSpecForm(
+          { ...valid, egressGroup: "restricted" },
+          { isNew: true },
+        ),
+      ).toEqual({});
+    });
+
+    it("refuses warm instances for a grouped spec", () => {
+      expect(
+        validateSandboxSpecForm(
+          { ...valid, egressGroup: "restricted", count: "2" },
+          { isNew: true },
+        ),
+      ).toEqual({ egressGroup: "warm" });
+    });
+
+    it("refuses a fuse mount for a grouped spec", () => {
+      expect(
+        validateSandboxSpecForm(
+          { ...valid, egressGroup: "restricted", fuseS3Mount: true },
+          { isNew: true },
+        ),
+      ).toEqual({ egressGroup: "fuse" });
+    });
+
+    it("leaves ungrouped specs with warm instances alone", () => {
+      expect(
+        validateSandboxSpecForm({ ...valid, count: "2" }, { isNew: true }),
+      ).toEqual({});
+    });
+  });
 });

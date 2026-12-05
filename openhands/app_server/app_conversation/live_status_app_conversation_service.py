@@ -147,11 +147,14 @@ from openhands.app_server.sandbox.sandbox_service import (
 from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     SandboxSpecInfo,
+    spec_egress_group,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
+    agent_profile_spec_lookup,
     is_custom_sandbox_spec,
     looks_like_image_reference,
+    resolve_sandbox_spec,
     sandbox_selector_enabled,
 )
 from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
@@ -1656,8 +1659,37 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 result[stored_conversation.sandbox_id].append(stored_conversation.id)
         return result
 
-    async def _find_running_sandbox_for_user(self) -> SandboxInfo | None:
+    async def _selected_egress_group(
+        self, profile_sandbox: AgentProfileSandboxSpec | None
+    ) -> str | None:
+        """The egress group of the spec a new sandbox would start on (PRD-224).
+
+        The same resolution ``start_sandbox`` uses (Agent Profile spec, then the
+        default). Skipped on deployments whose specs name no group. Raises if
+        the spec cannot be resolved; the caller then does not reuse.
+        """
+        service = self.sandbox_spec_service
+        if not isinstance(service, SandboxSpecService):
+            return None
+        if not await service.has_egress_groups():
+            return None
+        spec = await resolve_sandbox_spec(
+            None,
+            service,
+            _logger,
+            agent_profile_spec_lookup(self.user_context, profile_sandbox),
+            supports_egress_groups=True,
+        )
+        return spec_egress_group(spec)
+
+    async def _find_running_sandbox_for_user(
+        self, profile_sandbox: AgentProfileSandboxSpec | None = None
+    ) -> SandboxInfo | None:
         """Find a running sandbox for the current user based on the grouping strategy.
+
+        A start whose spec names an egress group never reuses a sandbox: it
+        always gets a fresh one (PRD-224). Other starts never reuse a sandbox
+        that has a group.
 
         Returns:
             SandboxInfo if a running sandbox is found, None otherwise.
@@ -1700,7 +1732,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     break
                 page_id = page.next_page_id
 
+            # Sandboxes with an egress group are only ever used by the start
+            # that created them.
+            running_sandboxes = [
+                sandbox
+                for sandbox in running_sandboxes
+                if not isinstance(getattr(sandbox, 'egress_group', None), str)
+                or not sandbox.egress_group
+            ]
             if not running_sandboxes:
+                return None
+            if await self._selected_egress_group(profile_sandbox):
                 return None
 
             # Apply the grouping strategy
@@ -1896,7 +1938,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 await self._require_selectable_sandbox_spec(requested_spec_id)
             # An explicit spec never reuses a grouped sandbox.
             sandbox = (
-                await self._find_running_sandbox_for_user()
+                await self._find_running_sandbox_for_user(profile_sandbox)
                 if requested_spec_id is None
                 else None
             )

@@ -105,6 +105,38 @@ later sweep checks it again. `OH_WORKER_CONCURRENCY` (default 10) sets how many
 jobs run at once. The procrastinate schema is created by the Alembic
 migrations.
 
+## Named egress groups (remote runtime-api)
+
+A Sandbox Spec served by runtime-api (a warm runtime config) may name an
+egress group, so that the operator's own NetworkPolicies, proxy or firewall can
+restrict what its sandboxes reach. Enterprise and runtime-api create and change
+no network policy: they only label the pod.
+
+- **Catalog.** The groups a deployment offers are runtime-api configuration,
+  `SANDBOX_EGRESS_GROUPS` (comma-separated DNS-label names). runtime-api is the
+  authority because it applies the label; Enterprise reads the catalog from
+  `GET /api/egress-groups` and the super-admin spec form offers it
+  (`GET /api/admin/warm-runtimes/egress-groups`). Org admins cannot set a group.
+- **Label.** `sandbox.openhands.dev/egress-group=<group>`, set by runtime-api on
+  the Deployment's pod template when the Deployment is created, before the first
+  pod exists. It is a reserved key: `RUNTIME_POD_LABELS` and `/start` bodies
+  cannot set it, and Enterprise never sends a group in `/start`; runtime-api
+  takes it from the named config only.
+- **Always fresh.** A grouped start never claims a warm pod, and the reconciler
+  keeps no warm pool for a grouped config. Saving a grouped spec with warm
+  instances or `fuse_s3_mount` is refused. Pause/resume scales the same
+  Deployment, so the label is kept.
+- **Refusals happen before allocation.** A grouped spec is refused (409) on any
+  backend other than `RemoteSandboxService`, on a runtime-api without the egress
+  group endpoint, and when the group is not in the catalog. There is no fallback
+  to an unlabelled sandbox. If runtime-api answers a grouped start without the
+  group, or from the warm pool, Enterprise stops that runtime and fails (502).
+- **Reuse.** A conversation whose effective spec (agent profile or default) is
+  grouped never reuses a running sandbox, and an ungrouped one never reuses a
+  grouped sandbox. A caller that passes an explicit `sandbox_id` chose that
+  sandbox and is not group-checked.
+- Specs without a group behave as before, with or without a catalog.
+
 ## E2B backend
 
 `E2BSandboxService` runs each sandbox as an E2B Firecracker microVM. Select it
