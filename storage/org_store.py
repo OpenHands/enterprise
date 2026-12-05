@@ -17,6 +17,7 @@ from openhands.app_server.settings.settings_models import (
     agent_llm,
 )
 from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
     VerificationRequirementError,
 )
 from openhands.app_server.utils.jsonpatch_compat import deep_merge
@@ -624,10 +625,7 @@ class OrgStore:
             dict(org.conversation_settings or {})
         )
         if conversation.confirmation_mode is not True:
-            raise VerificationRequirementError(
-                'Require confirmation needs the organization default '
-                'confirmation mode to be on.'
-            )
+            raise VerificationRequirementError(ADMIN_VERIFICATION_REQUIRED_MESSAGE)
 
     @staticmethod
     async def update_org(

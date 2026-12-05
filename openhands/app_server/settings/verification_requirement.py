@@ -59,9 +59,24 @@ class OrgVerificationRequirement(BaseModel):
 
 
 class VerificationRequirementError(ValueError):
-    """A write or launch would fall below the organization's floor."""
+    """A write or launch would fall below the organization's floor.
+
+    Routes return the static public messages below, never ``str(exc)``.
+    """
 
     code = 'org_verification_required'
+
+
+#: Public copy for a member whose settings save is below the org's floor.
+MEMBER_VERIFICATION_REQUIRED_MESSAGE = (
+    'Your organization requires confirmation; these verification '
+    'settings cannot be weaker than the organization default.'
+)
+
+#: Public copy for an org admin update that the requirement refuses.
+ADMIN_VERIFICATION_REQUIRED_MESSAGE = (
+    'Require confirmation needs the organization default confirmation mode to be on.'
+)
 
 
 def confirmation_strength(confirmation_mode: Any, security_analyzer: Any) -> int:
@@ -143,10 +158,7 @@ def guard_member_conversation_write(
     if requirement is None:
         return dict(incoming)
     if _strength_of(incoming) < requirement.strength:
-        raise VerificationRequirementError(
-            'Your organization requires confirmation; these verification '
-            'settings cannot be weaker than the organization default.'
-        )
+        raise VerificationRequirementError(MEMBER_VERIFICATION_REQUIRED_MESSAGE)
     stored_view = clamp_conversation_settings(
         {**org_conversation_settings, **stored_member_diff}, requirement
     )

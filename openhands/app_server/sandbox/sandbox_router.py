@@ -50,11 +50,11 @@ from openhands.app_server.sandbox.sandbox_service import (
 )
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.sandbox.session_auth import validate_session_key
-from openhands.app_server.secrets.secrets_models import Secrets
-from openhands.app_server.secrets.secrets_router import _secrets_write_lock
 from openhands.app_server.sandbox.verification_resume import (
     reapply_verification_requirement,
 )
+from openhands.app_server.secrets.secrets_models import Secrets
+from openhands.app_server.secrets.secrets_router import _secrets_write_lock
 from openhands.app_server.services.db_session import depends_db_session
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.auth_user_context import AuthUserContext

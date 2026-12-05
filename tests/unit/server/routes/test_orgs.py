@@ -13,6 +13,10 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
 
+from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.user_auth import get_user_id
 from openhands.sdk.settings import ConversationSettings, OpenHandsAgentSettings
 from server.licensing.limits import OrgLimitReachedError
@@ -47,6 +51,7 @@ from server.routes.orgs import (
     org_conversation_service_dependency,
     org_router,
     remove_org_member,
+    update_org,
     update_org_defaults_settings,
     update_org_member,
 )
@@ -2002,6 +2007,50 @@ async def test_update_org_defaults_settings_forwards_through_org_service():
         user_id=TEST_USER_ID,
     )
     assert response.agent_settings.llm.model == 'openhands/claude-3.5-sonnet'
+
+
+_SYNTHETIC_INTERNAL_DETAIL = 'internal: org 7f3c row conversation_settings={...}'
+
+
+@pytest.mark.asyncio
+async def test_update_org_defaults_settings_verification_refusal_uses_static_detail():
+    """A Require-confirmation refusal returns 422 with fixed admin copy, never
+    the exception's own text."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_defaults_settings(
+                org_id=uuid.uuid4(),
+                settings=OrgUpdate(require_verification_confirmation=True),
+                user_id=TEST_USER_ID,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_update_org_verification_refusal_uses_static_detail():
+    """Same boundary on PATCH /api/organizations/{org_id}: 422, fixed copy, not
+    the 404 not-found mapping the ValueError base class would get."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org(
+                org_id=uuid.uuid4(),
+                update_data=OrgUpdate(
+                    conversation_settings_diff={'confirmation_mode': False}
+                ),
+                user_id=TEST_USER_ID,
+                settings_store=None,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ from openhands.analytics import get_analytics_service
 from openhands.app_server.settings.settings_models import agent_llm
 from openhands.app_server.settings.settings_store import SettingsStore
 from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
     VerificationRequirementError,
 )
 from openhands.app_server.user_auth import get_user_id, get_user_settings_store
@@ -459,7 +460,7 @@ async def update_org_defaults_settings(
     except VerificationRequirementError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(e),
+            detail=ADMIN_VERIFICATION_REQUIRED_MESSAGE,
         ) from e
     except OrgDatabaseError:
         logger.exception(
@@ -959,7 +960,7 @@ async def update_org(
         # A ValueError subclass: handled before the not-found mapping below.
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=str(e),
+            detail=ADMIN_VERIFICATION_REQUIRED_MESSAGE,
         ) from e
     except ValueError as e:
         # Organization not found
