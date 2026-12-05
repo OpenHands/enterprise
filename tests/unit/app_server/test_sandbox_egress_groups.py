@@ -760,3 +760,108 @@ async def test_org_check_still_runs_before_the_group_check():
 
     assert 'organization' in exc.value.detail
     service.sandbox_service.get_verified_egress_group.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# An Agent Profile's assigned spec that no longer resolves
+# ---------------------------------------------------------------------------
+
+RETIRED = AgentProfileSandboxSpec(spec_id='retired')
+
+
+async def _start(service, profile=None):
+    task = AppConversationStartTask(
+        created_by_user_id='user-1', request=AppConversationStartRequest()
+    )
+    return await service._wait_for_sandbox_start(
+        task, profile_sandbox=profile
+    ).__anext__()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@pytest.mark.parametrize('specs', [[OPEN, LOCKED], [OPEN]])
+@pytest.mark.parametrize('profile', [RETIRED, None], ids=['snapshot', 'looked-up'])
+async def test_missing_profile_spec_neither_reuses_nor_starts(specs, profile):
+    # The assigned spec may have named a group: an ungrouped running sandbox,
+    # or a fresh one on the default, would launch outside it.
+    service = _conversation_service(
+        _Specs(specs), [_running('ungrouped')], profile_spec='retired'
+    )
+    service.sandbox_service.start_sandbox = AsyncMock()
+
+    with pytest.raises(SandboxError) as exc:
+        await _start(service, profile)
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
+    assert "'retired'" in exc.value.detail['message']
+    service.sandbox_service.search_sandboxes.assert_not_called()
+    service.sandbox_service.start_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_profile_without_a_spec_still_reuses_on_the_default():
+    service = _conversation_service(_Specs([OPEN, LOCKED]), [_running('ungrouped')])
+    service.sandbox_service.start_sandbox = AsyncMock()
+
+    task = await _start(service, AgentProfileSandboxSpec(spec_id=None))
+
+    assert task.sandbox_id == 'ungrouped'
+    service.sandbox_service.start_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_explicit_spec_wins_over_a_missing_profile_spec(monkeypatch):
+    monkeypatch.setenv('ENABLE_SANDBOX_SELECTOR', 'true')
+    service = _conversation_service(_Specs([OPEN, LOCKED]), [_running('ungrouped')])
+    service.sandbox_service.start_sandbox = AsyncMock(
+        return_value=_running('fresh', 'restricted')
+    )
+    task = AppConversationStartTask(
+        created_by_user_id='user-1',
+        request=AppConversationStartRequest(sandbox_spec_id='locked'),
+    )
+
+    started = await service._wait_for_sandbox_start(
+        task, profile_sandbox=RETIRED
+    ).__anext__()
+
+    assert started.sandbox_id == 'fresh'
+    service.sandbox_service.search_sandboxes.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@pytest.mark.parametrize('profile', [RETIRED, None], ids=['snapshot', 'looked-up'])
+async def test_missing_profile_spec_refuses_an_explicit_attach(profile):
+    service = _attaching_service(_Specs([OPEN, LOCKED]), _existing(None), None)
+    service.user_context.get_agent_profile_sandbox_spec_id.return_value = 'retired'
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service, profile)
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
+    service.sandbox_service.get_verified_egress_group.assert_not_called()
+    service.sandbox_service.resume_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_child_on_its_parent_sandbox_ignores_a_missing_profile_spec():
+    # The parent's start chose that sandbox's spec; the attach group check
+    # still runs against it.
+    service = _attaching_service(
+        _Specs([OPEN, LOCKED]),
+        _existing('restricted'),
+        'restricted',
+        parent_sandbox_id='sb-1',
+    )
+
+    task = await _attach(service, RETIRED, parent=True)
+
+    assert task.sandbox_id == 'sb-1'
+    service.sandbox_service.get_verified_egress_group.assert_awaited_once_with('sb-1')

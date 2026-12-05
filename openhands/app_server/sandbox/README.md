@@ -144,10 +144,29 @@ no network policy: they only label the pod.
   start fails with 409 before the sandbox is resumed or any agent work begins.
   On deployments whose specs name no group, attaching a sandbox that shows no
   group is unchanged and makes no extra call.
+- **Missing Agent Profile spec.** When an Agent Profile assigns a sandbox spec
+  that no longer resolves for the caller (deleted, renamed, or out of the
+  organization's reach), the launch is refused with 422
+  `agent_profile_sandbox_spec_unavailable` before any running sandbox is
+  reused, an explicit `sandbox_id` attached or a sandbox started; the assigned
+  spec may have named a group, so it never falls back to the default. A
+  profile without an assigned spec still uses the default, an explicit
+  `sandbox_spec_id` still wins over the profile, and a child conversation on
+  its parent's sandbox is not affected. `POST
+  /api/v1/sandboxes/start-with-agent-profile` answers the same 422.
+- **Deleting a grouped spec.** Only a Super Admin assigns or removes a group.
+  An Org Admin deleting an org-owned spec that names a group gets 409 until a
+  Super Admin removes the group, because the freed name could otherwise be
+  recreated without it and still be picked up by the org's Agent Profiles.
+  The group is read from runtime-api's live config on each request.
+  Ungrouped org specs delete as before, and a Super Admin may delete a grouped
+  spec directly.
 - **Rollback.** A runtime-api older than egress groups reports specs without
-  their group. Its migration downgrade refuses while a config names a group;
-  a `helm rollback` of the image alone does not run it, so remove groups from
-  specs before rolling runtime-api back.
+  their group. Its migration downgrade refuses while a DB-backed
+  `warm_runtime_configs` row names a group; it does not inspect ConfigMap
+  configs, and a `helm rollback` of the image alone does not run it. Before
+  rolling runtime-api back, remove groups from DB-backed specs and clear the
+  `egress_group` entries from ConfigMap configs.
 - Specs without a group behave as before, with or without a catalog.
 
 ## E2B backend

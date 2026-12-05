@@ -149,9 +149,11 @@ async def resolve_sandbox_spec(
     Resolution order:
     1. ``sandbox_spec_id`` (caller-explicit) — not found is a hard error.
     2. ``profile_spec_lookup()`` (the Agent Profile's sandbox spec), awaited
-       only when no explicit spec was given — if missing, log a warning and
-       fall through.
-    3. System default (first spec returned by the service).
+       only when no explicit spec was given — a spec the profile assigns that
+       no longer resolves is refused (422, ``agent_profile_spec_unavailable``),
+       never replaced by the default.
+    3. System default (first spec returned by the service), when the profile
+       assigns none.
 
     A spec that names an egress group (PRD-224) is refused unless the caller's
     backend can honor it (``supports_egress_groups``; only the runtime-api
@@ -189,11 +191,30 @@ async def _resolve_sandbox_spec(
         spec = await sandbox_spec_service.get_sandbox_spec(profile_spec_id)
         if spec is not None:
             return spec
-        logger.warning(
-            'Agent profile sandbox spec %r not found; falling back.',
-            profile_spec_id,
-        )
+        # The assigned spec may have named an egress group (PRD-224): never
+        # put the launch on the default instead.
+        logger.warning('Agent profile sandbox spec %r not found.', profile_spec_id)
+        raise agent_profile_spec_unavailable(profile_spec_id)
     return await sandbox_spec_service.get_default_sandbox_spec()
+
+
+def agent_profile_spec_unavailable(spec_id: str) -> SandboxError:
+    """The refusal for an Agent Profile whose assigned sandbox spec no longer
+    resolves for the caller: deleted, renamed, or not shared with the org.
+
+    422 with the same ``detail`` the profile sandbox start route has always
+    returned, so every launch path reports it alike.
+    """
+    return SandboxError(
+        {
+            'code': 'agent_profile_sandbox_spec_unavailable',
+            'message': (
+                f'Sandbox spec {spec_id!r} of the selected Agent Profile is not '
+                'available. Choose another sandbox spec for the profile.'
+            ),
+        },
+        status_code=422,
+    )
 
 
 def agent_profile_spec_lookup(

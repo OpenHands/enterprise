@@ -152,6 +152,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
     agent_profile_spec_lookup,
+    agent_profile_spec_unavailable,
     is_custom_sandbox_spec,
     looks_like_image_reference,
     resolve_sandbox_spec,
@@ -1682,6 +1683,37 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
         return spec_egress_group(spec)
 
+    async def _require_profile_spec_available(
+        self,
+        request: AppConversationStartRequest,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+        sandbox_id: str | None = None,
+    ) -> None:
+        """Refuse a launch whose Agent Profile assigns a spec that no longer
+        resolves for the caller (PRD-224).
+
+        ``resolve_sandbox_spec`` refuses it when a sandbox is started. This
+        check runs earlier, before a running sandbox is reused or an explicit
+        ``sandbox_id`` attached: neither path starts a sandbox, and the reuse
+        lookup turns any error into "start a new one". The assigned spec may
+        have named an egress group, so its loss is never read as "use the
+        default". A child conversation on its parent's sandbox is exempt: that
+        sandbox's spec was chosen by the parent's start.
+        """
+        service = self.sandbox_spec_service
+        if not isinstance(service, SandboxSpecService):
+            return
+        spec_id = await agent_profile_spec_lookup(self.user_context, profile_sandbox)()
+        if not isinstance(spec_id, str):
+            return
+        if await service.get_sandbox_spec(spec_id) is not None:
+            return
+        if sandbox_id is not None and await self._inherits_parent_sandbox(
+            request, sandbox_id
+        ):
+            return
+        raise agent_profile_spec_unavailable(spec_id)
+
     async def _require_attached_sandbox_egress_group(
         self,
         request: AppConversationStartRequest,
@@ -2014,6 +2046,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             requested_spec_id = task.request.sandbox_spec_id
             if requested_spec_id is not None:
                 await self._require_selectable_sandbox_spec(requested_spec_id)
+            else:
+                # Before reuse, whose errors only skip reuse.
+                await self._require_profile_spec_available(
+                    task.request, profile_sandbox
+                )
             # An explicit spec never reuses a grouped sandbox.
             sandbox = (
                 await self._find_running_sandbox_for_user(profile_sandbox)
@@ -2051,6 +2088,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 raise SandboxError(
                     'Sandbox is not available in the requested organization'
                 )
+            await self._require_profile_spec_available(
+                task.request, profile_sandbox, sandbox_info.id
+            )
             await self._require_attached_sandbox_egress_group(
                 task.request, sandbox_info, profile_sandbox
             )
