@@ -172,10 +172,23 @@ async def test_keycloak_callback_connection_failure_is_retryable(
 
 
 @pytest.mark.asyncio
-async def test_keycloak_callback_litellm_timeout_is_retryable(
-    mock_request, mock_background_tasks, create_keycloak_user_info
+@pytest.mark.parametrize(
+    'lookup_error',
+    [
+        pytest.param(httpx.ReadTimeout('LiteLLM lookup timed out'), id='read-timeout'),
+        pytest.param(
+            httpx.HTTPStatusError(
+                'LiteLLM gateway unavailable',
+                request=httpx.Request('GET', 'https://litellm.example.test/user/info'),
+                response=httpx.Response(502),
+            ),
+            id='bad-gateway',
+        ),
+    ],
+)
+async def test_keycloak_callback_litellm_lookup_failure_is_retryable(
+    mock_request, mock_background_tasks, create_keycloak_user_info, lookup_error
 ):
-    """A slow/unreachable LiteLLM during migrate_entries must not 500 the login."""
     with (
         patch('server.routes.auth.token_manager') as mock_token_manager,
         patch('server.routes.auth.UserStore') as mock_user_store,
@@ -191,9 +204,7 @@ async def test_keycloak_callback_litellm_timeout_is_retryable(
                 email_verified=True,
             )
         )
-        mock_user_store.get_user_by_id = AsyncMock(
-            side_effect=httpx.ReadTimeout('litellm did not respond in time')
-        )
+        mock_user_store.get_user_by_id = AsyncMock(side_effect=lookup_error)
 
         with pytest.raises(HTTPException) as exc_info:
             await keycloak_callback(

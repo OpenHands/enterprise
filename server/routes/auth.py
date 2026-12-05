@@ -368,9 +368,7 @@ async def keycloak_callback(
     try:
         user = await UserStore.get_user_by_id(user_id)
     except httpx.HTTPError as exc:
-        # A not-yet-migrated user's first login runs LiteLlmManager.migrate_entries,
-        # which calls the LiteLLM management API. A slow/unreachable LiteLLM must not
-        # 500 the login; nothing is committed yet, so the user can simply retry.
+        # Legacy user lookup can time out before the LiteLLM budget migration commits.
         logger.warning(
             'keycloak_callback:user_lookup_unavailable',
             extra={'user_id': user_id, 'error': str(exc)},
