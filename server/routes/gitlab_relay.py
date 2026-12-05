@@ -32,8 +32,10 @@ request is decided again. Logs carry ids and decisions only.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import json
 import logging
 import ssl
 from dataclasses import dataclass
@@ -282,6 +284,83 @@ async def aclose_upstream_client() -> None:
         await client.aclose()
 
 
+# The project lookup is small and must not hold a git request open: a short
+# per-phase timeout, an overall deadline, and a cap on the body read.
+_PROJECT_LOOKUP_TIMEOUT = httpx.Timeout(5.0)
+_PROJECT_LOOKUP_DEADLINE_SECONDS = 10.0
+_PROJECT_LOOKUP_MAX_BYTES = 256 * 1024
+
+
+async def _fetch_project(lease: GitLabRelayLease, token: str) -> bytes:
+    url = f'https://{lease.gitlab_host}/api/v4/projects/{lease.project_id}'
+    client = _get_upstream_client()
+    lookup = client.build_request(
+        'GET',
+        url,
+        headers={
+            'authorization': f'Bearer {token}',
+            'accept': 'application/json',
+            'user-agent': 'openhands-gitlab-relay',
+        },
+        timeout=_PROJECT_LOOKUP_TIMEOUT,
+    )
+    try:
+        response = await client.send(lookup, stream=True)
+    except httpx.HTTPError as exc:
+        raise RelayDenied(503, 'project_lookup_unavailable') from exc
+    try:
+        if response.is_redirect or response.status_code != 200:
+            raise RelayDenied(403, 'project_lookup_status')
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body.extend(chunk)
+            if len(body) > _PROJECT_LOOKUP_MAX_BYTES:
+                raise RelayDenied(403, 'project_lookup_malformed')
+        return bytes(body)
+    except httpx.HTTPError as exc:
+        raise RelayDenied(503, 'project_lookup_unavailable') from exc
+    finally:
+        await response.aclose()
+
+
+async def _revalidate_project(lease: GitLabRelayLease, token: str) -> None:
+    """Re-read the leased project by its immutable numeric id, on the lease's
+    host (mounted path prefix included) with the owner's current token, just
+    before forwarding. Its id, ``path_with_namespace`` and private visibility
+    must all still match the lease.
+
+    GitLab routes Git Smart HTTP by project path, not id, so this is a
+    point-in-time check: it narrows, but cannot close, the window in which a
+    concurrent rename or transfer puts a different project at the leased path.
+    Any non-200 answer, redirect, oversized or malformed body, timeout or
+    failed lookup denies. Runs before the git request body is read.
+    """
+    try:
+        raw = await asyncio.wait_for(
+            _fetch_project(lease, token), _PROJECT_LOOKUP_DEADLINE_SECONDS
+        )
+    except TimeoutError as exc:
+        raise RelayDenied(503, 'project_lookup_unavailable') from exc
+    try:
+        project = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise RelayDenied(403, 'project_lookup_malformed') from exc
+    if not isinstance(project, dict):
+        raise RelayDenied(403, 'project_lookup_malformed')
+    project_id = project.get('id')
+    project_path = project.get('path_with_namespace')
+    if (
+        isinstance(project_id, bool)
+        or not isinstance(project_id, int)
+        or not isinstance(project_path, str)
+    ):
+        raise RelayDenied(403, 'project_lookup_malformed')
+    if project_id != lease.project_id or project_path != lease.project_path:
+        raise RelayDenied(403, 'project_changed')
+    if project.get('visibility') != 'private':
+        raise RelayDenied(403, 'project_not_private')
+
+
 def _deny(exc: RelayDenied, lease: GitLabRelayLease | None, op: str | None):
     _logger.info(
         'gitlab_relay:denied',
@@ -334,6 +413,9 @@ async def relay(relay_path: str, request: Request) -> Response:
         if not await gitlab_relay_allowed_for_org(lease.org_id):
             raise RelayDenied(403, 'org_not_enabled')
         token = await _resolve_gitlab_token(lease)
+        # Last check, same host and token as the forward; nothing of the git
+        # body has been read yet. Point-in-time only (see _revalidate_project).
+        await _revalidate_project(lease, token)
     except RelayDenied as exc:
         return _deny(exc, lease, operation.service if operation else None)
     except Exception:

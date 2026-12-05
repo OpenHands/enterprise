@@ -145,6 +145,8 @@ def seams(relay_env, monkeypatch):
         return_value=PodIdentity(sandbox_id='sb-1', pod_uid='pod-uid-1', pod_ip=POD_IP)
     )
     token = AsyncMock(return_value=TOKEN)
+    revalidate = AsyncMock(return_value=None)
+    monkeypatch.setattr(gitlab_relay, '_revalidate_project', revalidate)
     upstream = Upstream()
     monkeypatch.setattr(gitlab_relay, 'GitLabRelayLeaseStore', store)
     monkeypatch.setattr(gitlab_relay, 'lookup_pod_identity', pod)
@@ -154,7 +156,9 @@ def seams(relay_env, monkeypatch):
         '_upstream_client',
         httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
     )
-    return SimpleNamespace(store=store, pod=pod, token=token, upstream=upstream)
+    return SimpleNamespace(
+        store=store, pod=pod, token=token, upstream=upstream, revalidate=revalidate
+    )
 
 
 def _client(peer=POD_IP, app=None, base_url='https://relay.internal'):
@@ -714,3 +718,207 @@ async def test_the_org_gate_is_not_read_for_an_unverified_sender(seams, org_gate
 
     assert response.status_code == 403
     org_gate.assert_not_awaited()
+
+
+# --- OHE-4328 project revalidation by immutable id ---------------------------
+
+import asyncio as _asyncio  # noqa: E402
+
+# Captured at import, before the seams fixture replaces it.
+_REAL_REVALIDATE = gitlab_relay._revalidate_project
+_PROJECT_JSON = {'id': 42, 'path_with_namespace': PROJECT_PATH, 'visibility': 'private'}
+
+
+def _metadata_client(handler):
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def _answer(payload, status=200, seen=None, headers=None):
+    async def handler(request):
+        if seen is not None:
+            seen.append(request)
+        if isinstance(payload, bytes):
+            return httpx.Response(status, headers=headers, content=payload)
+        return httpx.Response(status, headers=headers, json=payload)
+
+    return handler
+
+
+async def _revalidate_with(monkeypatch, handler, lease=None):
+    monkeypatch.setattr(gitlab_relay, '_upstream_client', _metadata_client(handler))
+    await _REAL_REVALIDATE(lease or _lease(), TOKEN)
+
+
+async def test_revalidation_reads_the_project_by_id_with_the_owner_token(monkeypatch):
+    seen = []
+    await _revalidate_with(monkeypatch, _answer(_PROJECT_JSON, seen=seen))
+
+    [request] = seen
+    assert request.method == 'GET'
+    assert str(request.url) == 'https://gitlab.example.com/api/v4/projects/42'
+    assert request.headers['authorization'] == f'Bearer {TOKEN}'
+    assert LEASE not in str(request.headers)
+
+
+async def test_revalidation_keeps_a_mounted_path_prefix(monkeypatch):
+    seen = []
+    await _revalidate_with(
+        monkeypatch,
+        _answer(_PROJECT_JSON, seen=seen),
+        _lease(gitlab_host='gitlab.example.com:8443/gitlab'),
+    )
+
+    assert str(seen[0].url) == 'https://gitlab.example.com:8443/gitlab/api/v4/projects/42'
+
+
+@pytest.mark.parametrize(
+    ('payload', 'reason'),
+    [
+        ({**_PROJECT_JSON, 'id': 43}, 'project_changed'),
+        ({**_PROJECT_JSON, 'path_with_namespace': 'group/sub/renamed'}, 'project_changed'),
+        ({**_PROJECT_JSON, 'path_with_namespace': 'other/sub/project'}, 'project_changed'),
+        ({**_PROJECT_JSON, 'visibility': 'internal'}, 'project_not_private'),
+        ({**_PROJECT_JSON, 'visibility': 'public'}, 'project_not_private'),
+        ({'id': 42, 'path_with_namespace': PROJECT_PATH}, 'project_not_private'),
+        ({**_PROJECT_JSON, 'id': '42'}, 'project_lookup_malformed'),
+        ({**_PROJECT_JSON, 'id': True}, 'project_lookup_malformed'),
+        ({**_PROJECT_JSON, 'path_with_namespace': None}, 'project_lookup_malformed'),
+        ([_PROJECT_JSON], 'project_lookup_malformed'),
+        (b'not json', 'project_lookup_malformed'),
+        (b'', 'project_lookup_malformed'),
+        (b' ' * (300 * 1024) + b'{}', 'project_lookup_malformed'),
+    ],
+)
+async def test_revalidation_refuses_a_changed_or_malformed_project(
+    monkeypatch, payload, reason
+):
+    with pytest.raises(RelayDenied) as denied:
+        await _revalidate_with(monkeypatch, _answer(payload))
+
+    assert (denied.value.status_code, denied.value.reason) == (403, reason)
+
+
+@pytest.mark.parametrize('status', [401, 403, 404, 410, 500, 503])
+async def test_revalidation_refuses_a_negative_status(monkeypatch, status):
+    with pytest.raises(RelayDenied) as denied:
+        await _revalidate_with(monkeypatch, _answer(_PROJECT_JSON, status=status))
+
+    assert denied.value.reason == 'project_lookup_status'
+
+
+@pytest.mark.parametrize('status', [301, 302, 307, 308])
+async def test_revalidation_never_follows_a_redirect(monkeypatch, status):
+    seen = []
+    handler = _answer(
+        _PROJECT_JSON,
+        status=status,
+        seen=seen,
+        headers={'location': 'https://elsewhere.example/api/v4/projects/42'},
+    )
+    with pytest.raises(RelayDenied) as denied:
+        await _revalidate_with(monkeypatch, handler)
+
+    assert denied.value.reason == 'project_lookup_status'
+    assert len(seen) == 1
+
+
+async def test_an_unavailable_lookup_fails_closed(monkeypatch):
+    async def fail(request):
+        raise httpx.ConnectError('refused')
+
+    with pytest.raises(RelayDenied) as denied:
+        await _revalidate_with(monkeypatch, fail)
+
+    assert (denied.value.status_code, denied.value.reason) == (
+        503,
+        'project_lookup_unavailable',
+    )
+
+
+async def test_a_slow_lookup_hits_the_deadline(monkeypatch):
+    monkeypatch.setattr(gitlab_relay, '_PROJECT_LOOKUP_DEADLINE_SECONDS', 0.05)
+
+    async def stall(request):
+        await _asyncio.sleep(5)
+        return httpx.Response(200, json=_PROJECT_JSON)
+
+    with pytest.raises(RelayDenied) as denied:
+        await _revalidate_with(monkeypatch, stall)
+
+    assert denied.value.reason == 'project_lookup_unavailable'
+
+
+async def test_the_relay_revalidates_after_the_token_and_before_forwarding(
+    seams, monkeypatch
+):
+    monkeypatch.setattr(gitlab_relay, '_revalidate_project', _REAL_REVALIDATE)
+    order = []
+
+    async def route(request):
+        if request.url.path == '/api/v4/projects/42':
+            order.append('project')
+            return httpx.Response(200, json=_PROJECT_JSON)
+        order.append('git')
+        return await seams.upstream(request)
+
+    monkeypatch.setattr(gitlab_relay, '_upstream_client', _metadata_client(route))
+    async with _client() as client:
+        response = await _discover(client)
+
+    assert response.status_code == 200
+    assert response.content == b'001e# service=git-upload-pack\n0000'
+    assert order == ['project', 'git']
+    seams.token.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    'project',
+    [
+        {**_PROJECT_JSON, 'path_with_namespace': 'group/sub/renamed'},
+        {**_PROJECT_JSON, 'visibility': 'public'},
+    ],
+)
+async def test_a_changed_project_forwards_no_push(seams, monkeypatch, project):
+    monkeypatch.setattr(gitlab_relay, '_revalidate_project', _REAL_REVALIDATE)
+    order = []
+
+    async def route(request):
+        if request.url.path == '/api/v4/projects/42':
+            order.append('project')
+            return httpx.Response(200, json=project)
+        order.append('git')
+        return await seams.upstream(request)
+
+    monkeypatch.setattr(gitlab_relay, '_upstream_client', _metadata_client(route))
+    async with _client() as client:
+        response = await client.post(
+            f'{PREFIX}/git-receive-pack',
+            content=b'0000',
+            headers={
+                **_basic(),
+                'content-type': 'application/x-git-receive-pack-request',
+            },
+        )
+
+    assert response.status_code == 403
+    assert order == ['project']
+    assert seams.upstream.requests == []
+
+
+@pytest.mark.parametrize(
+    ('failure', 'status'),
+    [
+        (RelayDenied(403, 'project_changed'), 403),
+        (RelayDenied(503, 'project_lookup_unavailable'), 503),
+        (RuntimeError('unexpected'), 503),
+    ],
+)
+async def test_a_failed_revalidation_forwards_nothing(seams, failure, status):
+    seams.revalidate.side_effect = failure
+    async with _client() as client:
+        response = await _discover(client)
+
+    assert response.status_code == status
+    assert seams.upstream.requests == []
+    lease_arg, token_arg = seams.revalidate.await_args.args
+    assert (lease_arg.project_id, token_arg) == (42, TOKEN)

@@ -469,6 +469,69 @@ async def test_an_incomplete_relay_setup_is_refused():
     service._upload_secret_file.assert_not_awaited()
 
 
+# --- OHE-4328 relay CA scoped to the relay URL --------------------------------
+
+_SANDBOX_CA = '/etc/openhands/ca-bundle/ca-bundle.crt'
+
+
+def _recording_workspace():
+    ok = SimpleNamespace(exit_code=0, stdout='', stderr='')
+    return SimpleNamespace(execute_command=AsyncMock(return_value=ok))
+
+
+async def _configure_relay(workspace):
+    service = SimpleNamespace(_upload_secret_file=AsyncMock(return_value=True))
+    await AppConversationServiceBase._configure_gitlab_relay(
+        service, workspace, RELAY_URL, CLONE_URL, LEASE
+    )
+    return service
+
+
+async def test_the_relay_ca_applies_to_the_relay_url_only(monkeypatch):
+    import shlex
+
+    monkeypatch.setenv('GITLAB_RELAY_SANDBOX_CA_FILE', _SANDBOX_CA)
+    workspace = _recording_workspace()
+
+    await _configure_relay(workspace)
+
+    configure = workspace.execute_command.await_args_list[-1].args[0]
+    key = shlex.quote(f'http.{RELAY_URL}.sslCAInfo')
+    assert f'test -r {shlex.quote(_SANDBOX_CA)}' in configure
+    assert f'--replace-all {key} {shlex.quote(_SANDBOX_CA)}' in configure
+    # Never the unscoped key or a sandbox-wide env var.
+    assert 'http.sslCAInfo' not in configure
+    assert 'GIT_SSL_CAINFO' not in configure
+    # Same chain as the insteadOf rewrite, so it precedes clone/fetch/push.
+    assert 'insteadOf' in configure
+
+
+async def test_without_the_env_git_trust_is_unchanged(monkeypatch):
+    monkeypatch.delenv('GITLAB_RELAY_SANDBOX_CA_FILE', raising=False)
+    workspace = _recording_workspace()
+
+    await _configure_relay(workspace)
+
+    for call in workspace.execute_command.await_args_list:
+        assert 'sslCAInfo' not in call.args[0]
+
+
+@pytest.mark.parametrize(
+    'value', ['ca-bundle.crt', '/etc/ca.crt\n--global', '/etc/my ca.crt']
+)
+async def test_an_unusable_relay_ca_path_fails_before_any_command(monkeypatch, value):
+    monkeypatch.setenv('GITLAB_RELAY_SANDBOX_CA_FILE', value)
+    workspace = _recording_workspace()
+    service = SimpleNamespace(_upload_secret_file=AsyncMock(return_value=True))
+
+    with pytest.raises(ValueError):
+        await AppConversationServiceBase._configure_gitlab_relay(
+            service, workspace, RELAY_URL, CLONE_URL, LEASE
+        )
+    service._upload_secret_file.assert_not_awaited()
+    workspace.execute_command.assert_not_awaited()
+
+
 async def test_the_initial_clone_takes_the_plain_url_through_the_relay():
     task = AppConversationStartTask(
         created_by_user_id='user-1',

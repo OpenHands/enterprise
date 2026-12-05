@@ -1251,6 +1251,15 @@ class AppConversationServiceBase(AppConversationService, ABC):
         """
         if not relay_url or not clone_url or not lease:
             raise ValueError('Brokered GitLab setup is incomplete')
+        import os
+
+        # OHE-4328: CA file for the relay URL only. Unset keeps git's trust.
+        ca_file = os.environ.get('GITLAB_RELAY_SANDBOX_CA_FILE', '').strip()
+        if ca_file and (
+            not ca_file.startswith('/')
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in ca_file)
+        ):
+            raise ValueError('GITLAB_RELAY_SANDBOX_CA_FILE must be an absolute path')
         parsed = urlsplit(relay_url)
         relay_origin = urlunsplit((parsed.scheme, parsed.netloc, '', '', ''))
         setup = [
@@ -1285,6 +1294,16 @@ class AppConversationServiceBase(AppConversationService, ABC):
             'git config --global --replace-all '
             f'{shlex.quote(f"url.{relay_url}.insteadOf")} {shlex.quote(clone_url)}',
         ]
+        if ca_file:
+            # Trust the relay CA for the relay repository URL only, before any
+            # clone, fetch or push. A missing mounted file fails the setup.
+            # (A sandbox-wide GIT_SSL_CAINFO would override this; the chart
+            # rejects one that differs.)
+            commands += [
+                f'test -r {shlex.quote(ca_file)}',
+                'git config --global --replace-all '
+                f'{shlex.quote(f"http.{relay_url}.sslCAInfo")} {shlex.quote(ca_file)}',
+            ]
         result = await workspace.execute_command(' && '.join(commands), '/')
         if result.exit_code:
             raise ValueError('Brokered GitLab git configuration failed')
