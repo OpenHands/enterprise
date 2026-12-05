@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1211,6 +1212,74 @@ async def test_keycloak_callback_redirects_to_keycloak_when_offline_token_invali
 
         # Invitation service should NOT be called (early return before invitation processing)
         mock_invitation_service.accept_invitation.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('invitation_token', ['fake-short', 'fake-invitation-token'])
+async def test_keycloak_callback_keeps_invitation_tokens_out_of_logs(
+    mock_request,
+    mock_background_tasks,
+    create_keycloak_user_info,
+    caplog,
+    invitation_token,
+):
+    user_id = uuid.uuid4()
+    user = MagicMock(
+        id=user_id, current_org_id=user_id, accepted_tos=None, org_members=[]
+    )
+    oauth_state = base64.urlsafe_b64encode(
+        json.dumps(
+            {
+                'redirect_url': 'https://example.com/',
+                'invitation_token': invitation_token,
+            }
+        ).encode()
+    ).decode()
+    with (
+        caplog.at_level(logging.INFO),
+        patch('server.routes.auth.token_manager', autospec=True) as token_manager,
+        patch('server.routes.auth.UserStore', autospec=True) as user_store,
+        patch('server.routes.auth.RECAPTCHA_SITE_KEY', None),
+        patch('server.routes.auth.set_response_cookie'),
+        patch('server.routes.auth.schedule_gitlab_repo_sync'),
+        patch(
+            'server.routes.auth.DefaultOrgBootstrapService.apply_for_user',
+            return_value=user,
+        ),
+        patch(
+            'server.routes.auth.OrgInvitationService.accept_pending_invitations_for_user',
+            return_value=[],
+        ),
+        patch(
+            'server.services.org_invitation_service.OrgInvitationStore.get_invitation_by_token',
+            return_value=None,
+        ) as lookup_invitation,
+    ):
+        token_manager.get_keycloak_tokens.return_value = (
+            'access-token',
+            'refresh-token',
+        )
+        token_manager.get_user_info.return_value = create_keycloak_user_info(
+            sub=str(user_id), email_verified=True
+        )
+        user_store.get_user_by_id.return_value = user
+
+        response = await keycloak_callback(
+            code='test_code',
+            state=oauth_state,
+            request=mock_request,
+            background_tasks=mock_background_tasks,
+            user_authorizer=create_mock_user_authorizer(),
+        )
+
+    lookup_invitation.assert_awaited_once_with(invitation_token)
+    assert response.status_code == status.HTTP_302_FOUND
+    assert 'invitation_invalid' in response.headers['location']
+    assert 'Processing invitation token during auth callback' in caplog.messages
+    assert 'Accepting organization invitation' in caplog.messages
+    assert invitation_token[:10] not in repr(
+        [vars(record) for record in caplog.records]
+    )
 
 
 @pytest.mark.asyncio

@@ -677,10 +677,7 @@ async def keycloak_callback(
         try:
             logger.info(
                 'Processing invitation token during auth callback',
-                extra={
-                    'user_id': user_id,
-                    'invitation_token_prefix': invitation_token[:10] + '...',
-                },
+                extra={'user_id': user_id},
             )
 
             await OrgInvitationService.accept_invitation(
