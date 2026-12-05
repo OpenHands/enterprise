@@ -157,6 +157,22 @@ def test_gcs_retry_reuses_identical_generation():
         store.put('shadow/v1/archive', b'different')
 
 
+def test_gcs_retries_when_a_conditional_conflict_has_no_readable_object():
+    pytest.importorskip('openhands.agent_server.persistence.trajectory_archive')
+    bucket = Mock(spec=storage.Bucket)
+    blob = bucket.blob.return_value
+    blob.upload_from_string.side_effect = PreconditionFailed('create already committed')
+    blob.reload.side_effect = NotFound('object disappeared')
+    bucket.list_blobs.return_value = []
+    store = GoogleCloudArchive(bucket, 'private/canary')
+
+    with pytest.raises(OSError, match='disappeared'):
+        store.put('requested.json', b'archive')
+    blob.upload_from_string.assert_called_once_with(
+        b'archive', if_generation_match=0, timeout=30
+    )
+
+
 def test_missing_gcs_bucket_does_not_look_like_an_empty_archive():
     pytest.importorskip('openhands.agent_server.persistence.trajectory_archive')
     bucket = Mock(spec=storage.Bucket)

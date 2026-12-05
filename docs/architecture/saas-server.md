@@ -84,8 +84,15 @@ parked sequence after fixing the underlying issue.
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --after-sequence 123
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --deleted
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --retry-deleted
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox 123
 ```
+
+After fixing a storage outage, `--retry-deleted` requeues up to 100 deleted
+gaps with a recorded transient HTTP error or timeout. It prints each requeued
+sequence. Pass the last sequence with `--after-sequence` to continue. A gap
+with an immutable conflict or an unknown cause requires individual review and
+a retry by sequence.
 
 After seven days, published receipts are eligible for compaction into one
 PostgreSQL row per reference. Replay checks and forwarded receipt validation

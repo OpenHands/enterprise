@@ -172,6 +172,17 @@ async def stage_ingress(
     return previous == evidence
 
 
+def _unpublished_predecessor(row):
+    earlier = aliased(row)
+    return exists().where(
+        ~earlier.published,
+        earlier.sequence < row.sequence,
+        earlier.owner == row.owner,
+        earlier.conversation_id == row.conversation_id,
+        earlier.reference == row.reference,
+    )
+
+
 async def publish_next_ingress(
     publish: Callable[[StoredTrajectoryIngress], Awaitable[None]],
     *,
@@ -182,7 +193,6 @@ async def publish_next_ingress(
     gap_log: tuple[int, str, dict[str, Any]] | None = None
     async with sessions.begin() as session:
         row = StoredTrajectoryIngress
-        earlier = aliased(row)
         deleted = _deleted_conversation(row)
         statement = (
             select(row, deleted.label('conversation_deleted'))
@@ -190,13 +200,7 @@ async def publish_next_ingress(
                 ~row.published,
                 ~row.parked | (row.retry_scheduled & ~deleted),
                 row.ready_at <= due,
-                ~exists().where(
-                    ~earlier.published,
-                    earlier.sequence < row.sequence,
-                    earlier.owner == row.owner,
-                    earlier.conversation_id == row.conversation_id,
-                    earlier.reference == row.reference,
-                ),
+                ~_unpublished_predecessor(row),
             )
             .order_by(row.ready_at, row.sequence)
             .limit(1)
@@ -267,25 +271,59 @@ async def publish_next_ingress(
     return True
 
 
+def _requeue_ingress(*conditions):
+    row = StoredTrajectoryIngress
+    return (
+        update(row)
+        .where(row.parked, ~row.published, *conditions)
+        .values(
+            parked=False,
+            parked_reason=func.coalesce(row.parked_reason, 'unknown'),
+            retry_scheduled=False,
+            failures=0,
+            ready_at=func.now(),
+        )
+        .returning(row.sequence)
+    )
+
+
 async def retry_parked_ingress(sequence: int) -> bool:
     sessions = await ingress_sessions()
     async with sessions.begin() as session:
-        row = StoredTrajectoryIngress
         return (
             await session.scalar(
-                update(row)
-                .where(row.sequence == sequence, row.parked, ~row.published)
-                .values(
-                    parked=False,
-                    parked_reason=func.coalesce(row.parked_reason, 'unknown'),
-                    retry_scheduled=False,
-                    failures=0,
-                    ready_at=func.now(),
-                )
-                .returning(row.sequence)
+                _requeue_ingress(StoredTrajectoryIngress.sequence == sequence)
             )
             is not None
         )
+
+
+def _retryable_http_failure(reason):
+    code = cast(func.substring(reason, r'^HTTP ([0-9]{3})$'), Integer)
+    return (code >= 500) | code.in_(_RETRYABLE_CLIENT_ERRORS)
+
+
+async def retry_deleted_ingress_gaps(after_sequence: int = 0) -> list[int]:
+    row = StoredTrajectoryIngress
+    candidates = (
+        select(row.sequence)
+        .where(
+            row.parked,
+            ~row.published,
+            row.sequence > after_sequence,
+            _deleted_conversation(row),
+            ~_unpublished_predecessor(row),
+            _retryable_http_failure(row.parked_reason)
+            | (row.parked_reason == 'TimeoutError'),
+        )
+        .order_by(row.sequence)
+        .limit(_GAP_LIST_PAGE_SIZE)
+        .with_for_update(skip_locked=True)
+    )
+    sessions = await ingress_sessions()
+    async with sessions.begin() as session:
+        requeued = await session.scalars(_requeue_ingress(row.sequence.in_(candidates)))
+        return sorted(requeued)
 
 
 def _unresolved_gap():
@@ -363,7 +401,6 @@ async def _hold_deleted_parked_gaps(session: AsyncSession) -> None:
 
 async def _resume_exhausted_transient_gaps(session: AsyncSession) -> None:
     row = StoredTrajectoryIngress
-    code = cast(func.substring(row.parked_reason, r'^HTTP ([0-9]{3})$'), Integer)
     resumable = (
         select(row.sequence)
         .where(
@@ -374,8 +411,7 @@ async def _resume_exhausted_transient_gaps(session: AsyncSession) -> None:
             row.failures > _MAX_FAILURES,
             row.parked_reason != 'unknown',
             ~row.parked_reason.startswith('HTTP ')
-            | (code >= 500)
-            | code.in_(_RETRYABLE_CLIENT_ERRORS),
+            | _retryable_http_failure(row.parked_reason),
         )
         .order_by(row.sequence)
         .limit(_CLEANUP_BATCH_SIZE)
@@ -504,6 +540,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Inspect or retry ingress gaps.')
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--list', action='store_true', help='List unresolved gaps')
+    action.add_argument(
+        '--retry-deleted',
+        action='store_true',
+        help='Retry a page of transient deleted gaps',
+    )
     action.add_argument('sequence', type=int, nargs='?', help='Retry a parked sequence')
     parser.add_argument(
         '--after-sequence', type=int, default=0, help='Page through gaps'
@@ -514,5 +555,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.list:
         asyncio.run(print_ingress_gaps(args.after_sequence, deleted=args.deleted))
+    elif args.retry_deleted:
+        for sequence in asyncio.run(retry_deleted_ingress_gaps(args.after_sequence)):
+            print(sequence)
     elif not asyncio.run(retry_parked_ingress(args.sequence)):
         parser.exit(1, 'No parked ingress receipt with that sequence.\n')

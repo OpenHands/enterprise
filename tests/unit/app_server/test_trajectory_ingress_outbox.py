@@ -408,6 +408,80 @@ async def test_compaction_replays_idempotently_and_removes_deleted_conversations
     )
 
 
+async def test_batch_retry_deleted_ingress_skips_conflicts_and_preserves_phase_order(
+    async_session_maker, monkeypatch
+):
+    monkeypatch.setattr(outbox, '_GAP_LIST_PAGE_SIZE', 2)
+    deleted, live = uuid4(), uuid4()
+    blocked_reference, ordered_reference = uuid4(), uuid4()
+    row = outbox.StoredTrajectoryIngress
+    ready_at = datetime.now(UTC) - timedelta(days=400)
+    rows = [
+        (deleted, blocked_reference, 'requested', 'HTTP 409'),
+        (deleted, blocked_reference, 'accepted', 'HTTP 503'),
+        (deleted, uuid4(), 'requested', 'HTTP 404'),
+        (deleted, uuid4(), 'requested', 'unknown'),
+        (deleted, ordered_reference, 'requested', 'HTTP 503'),
+        (deleted, ordered_reference, 'accepted', None),
+        (deleted, uuid4(), 'requested', 'TimeoutError'),
+        (deleted, uuid4(), 'requested', 'HTTP 429'),
+        (live, uuid4(), 'requested', 'HTTP 503'),
+    ]
+    entries = [
+        row(
+            owner='owner',
+            conversation_id=conversation,
+            reference=reference,
+            phase=phase,
+            evidence={'phase': phase},
+            parked=reason is not None,
+            parked_reason=reason,
+            failures=int(reason is not None),
+            ready_at=ready_at,
+        )
+        for conversation, reference, phase, reason in rows
+    ]
+    async with async_session_maker.begin() as session:
+        session.add(
+            StoredConversationMetadata(
+                conversation_id=str(deleted), deleted_at=ready_at
+            )
+        )
+        session.add_all(entries)
+        await session.flush()
+        sequences = [entry.sequence for entry in entries]
+
+    first = await outbox.retry_deleted_ingress_gaps()
+    assert first == [sequences[4], sequences[6]]
+    second = await asyncio.gather(
+        outbox.retry_deleted_ingress_gaps(first[-1]),
+        outbox.retry_deleted_ingress_gaps(first[-1]),
+    )
+    assert sorted(second) == [[], [sequences[7]]]
+    assert not await outbox.retry_deleted_ingress_gaps()
+
+    observed = []
+
+    async def publish(entry):
+        observed.append((entry.sequence, entry.reference, entry.phase))
+
+    while await outbox.publish_next_ingress(publish):
+        pass
+    assert {sequence for sequence, _, _ in observed} == {
+        sequences[index] for index in (4, 5, 6, 7)
+    }
+    assert [
+        phase for _, reference, phase in observed if reference == ordered_reference
+    ] == [
+        'requested',
+        'accepted',
+    ]
+    await outbox.maintain_ingress_outbox()
+    async with async_session_maker() as session:
+        held = await session.scalars(select(row.sequence).order_by(row.sequence))
+        assert list(held) == [sequences[index] for index in (0, 1, 2, 3, 8)]
+
+
 async def test_enqueue_waiting_on_compaction_cannot_admit_duplicate(
     async_session_maker,
 ):

@@ -849,20 +849,29 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
     outbox = trajectory_ingress_outbox
     monkeypatch.setattr(outbox, '_MAX_FAILURES', 1)
     ingress = trajectory_router.TrajectoryIngress(uuid4(), 'owner', uuid4())
+    already_archived = trajectory_router.TrajectoryIngress(
+        ingress.conversation_id, 'owner', uuid4()
+    )
     async with async_session_maker.begin() as session:
         session.add(
             StoredConversationMetadata(conversation_id=str(ingress.conversation_id))
         )
     await ingress.write('requested', {'proof': 'expected'})
     await ingress.write('accepted', {})
+    await already_archived.write('requested', {'proof': 'matching'})
     outage = datetime.now(UTC)
     publish = trajectory_router.publish_ingress
     assert await outbox.publish_next_ingress(publish, now=outage)
+    assert await outbox.publish_next_ingress(publish, now=outage)
     row = outbox.StoredTrajectoryIngress
     async with async_session_maker.begin() as session:
-        gap = await session.scalar(select(row).where(row.parked))
-        assert gap.parked_reason == 'HTTP 503' and gap.retry_scheduled
-        sequence = gap.sequence
+        gaps = (
+            await session.scalars(select(row).where(row.parked).order_by(row.sequence))
+        ).all()
+        assert all(
+            gap.parked_reason == 'HTTP 503' and gap.retry_scheduled for gap in gaps
+        )
+        sequence, matching_sequence = [gap.sequence for gap in gaps]
         conversation = await session.get(
             StoredConversationMetadata, str(ingress.conversation_id)
         )
@@ -870,13 +879,26 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
 
     client = trajectory_router._get_shared_s3_client(endpoint)
     client.create_bucket(Bucket=bucket)
+    client.put_bucket_versioning(
+        Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'}
+    )
     probe_clock.return_value += trajectory_archive._S3_PROBE_ERROR_TTL
-    key = f'users/owner/trajectory-pilot/{ingress.conversation_id.hex}/ingress/{ingress.reference.hex}/requested.json'
+    prefix = f'users/owner/trajectory-pilot/{ingress.conversation_id.hex}/ingress'
+    key = f'{prefix}/{ingress.reference.hex}/requested.json'
+    matching_key = f'{prefix}/{already_archived.reference.hex}/requested.json'
     conflicting = b'{"proof":"different"}'
-    client.put_object(Bucket=bucket, Key=key, Body=conflicting)
-    retry_at = outage + outbox._PARKED_RETRY_DELAY
+    conflicting_version = client.put_object(Bucket=bucket, Key=key, Body=conflicting)[
+        'VersionId'
+    ]
+    await already_archived.write_archive('requested', {'proof': 'matching'})
+    matching_version = client.head_object(Bucket=bucket, Key=matching_key)['VersionId']
+    retry_at = outage + timedelta(days=400)
+    await outbox.maintain_ingress_outbox(now=retry_at)
     assert not await outbox.publish_next_ingress(publish, now=retry_at)
-    assert await outbox.retry_parked_ingress(sequence)
+    assert await ingress.read('requested') == {'proof': 'expected'}
+    assert await already_archived.read('requested') == {'proof': 'matching'}
+    assert await outbox.retry_deleted_ingress_gaps() == [sequence, matching_sequence]
+    assert await outbox.publish_next_ingress(publish, now=retry_at)
     assert await outbox.publish_next_ingress(publish, now=retry_at)
     async with async_session_maker() as session:
         gap = await session.get(row, sequence)
@@ -885,10 +907,21 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
         )
     with client.get_object(Bucket=bucket, Key=key)['Body'] as body:
         assert body.read() == conflicting
+    assert (
+        client.head_object(Bucket=bucket, Key=key)['VersionId'] == conflicting_version
+    )
+    assert (
+        client.head_object(Bucket=bucket, Key=matching_key)['VersionId']
+        == matching_version
+    )
     assert await ingress.read('requested') == {'proof': 'expected'}
+    assert not await outbox.retry_deleted_ingress_gaps()
     assert not await outbox.publish_next_ingress(
         publish, now=retry_at + timedelta(days=1)
     )
+    await outbox.maintain_ingress_outbox(now=retry_at)
+    assert await already_archived.read('requested') is None
+    assert (await already_archived.read_archive('requested'))['proof'] == 'matching'
 
     client.delete_object(Bucket=bucket, Key=key)
     assert await outbox.retry_parked_ingress(sequence)

@@ -70,7 +70,9 @@ class GoogleCloudArchive(_ArchivePrefix):
             blob.upload_from_string(data, if_generation_match=0, timeout=30)
         except PreconditionFailed:
             existing = self.head(key)
-            if existing is None or existing.data != data:
+            if existing is None:
+                raise OSError('Trajectory object disappeared during publish') from None
+            if existing.data != data:
                 raise ValueError('Immutable trajectory object conflicts') from None
             generation = existing.revision
         else:
