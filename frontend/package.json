@@ -7,7 +7,7 @@
     "node": ">=22.12.0"
   },
   "dependencies": {
-    "@heroui/react": "2.8.8",
+    "@heroui/react": "3.2.7",
     "@microlink/react-json-view": "1.31.51",
     "@monaco-editor/react": "4.7.0",
     "@openhands/extensions": "0.43.0",
