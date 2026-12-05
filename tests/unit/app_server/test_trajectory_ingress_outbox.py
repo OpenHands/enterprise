@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import socket
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from ddtrace.internal.settings._agent import config as datadog_agent_config
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select, text, update
 
@@ -138,9 +140,23 @@ async def test_retry_budget_and_unexpected_failure_do_not_block_other_refs(
         publish, now=recovery_at - timedelta(seconds=1)
     )
     assert attempts.count(broken) == outbox._MAX_FAILURES
-    assert await outbox.publish_next_ingress(publish, now=recovery_at)
-    assert not await outbox.publish_next_ingress(publish, now=now + timedelta(days=1))
-    assert attempts.count(broken) == outbox._MAX_FAILURES + 1
+    for _ in range(3):
+        assert (
+            sum(
+                await asyncio.gather(
+                    *(
+                        outbox.publish_next_ingress(publish, now=recovery_at)
+                        for _ in range(4)
+                    )
+                )
+            )
+            == 1
+        )
+        recovery_at += outbox._PARKED_RETRY_DELAY
+        assert not await outbox.publish_next_ingress(
+            publish, now=recovery_at - timedelta(seconds=1)
+        )
+    assert attempts.count(broken) == outbox._MAX_FAILURES + 3
     assert await outbox.read_ingress('owner', conversation, broken, 'requested') == {
         'proof': 'preserve'
     }
@@ -151,13 +167,78 @@ async def test_retry_budget_and_unexpected_failure_do_not_block_other_refs(
             )
         )
         assert broken_row is not None and broken_row.parked and not broken_row.published
-        assert not broken_row.retry_scheduled
+        assert broken_row.retry_scheduled and broken_row.ready_at == recovery_at
+
+    async def recovered(entry):
+        assert entry.reference == broken
+
+    assert await outbox.publish_next_ingress(recovered, now=recovery_at)
+    assert not await outbox.publish_next_ingress(recovered, now=recovery_at)
     assert 'private provider response' not in caplog.text
 
 
-async def test_delayed_recovery_preserves_deleted_conversation_evidence(
-    async_session_maker, monkeypatch
+async def test_stalled_maintenance_does_not_block_publisher(
+    monkeypatch, async_session_maker
 ):
+    maintenance_started = asyncio.Event()
+    maintenance_stopped = asyncio.Event()
+    conversation, reference = uuid4(), uuid4()
+    assert await outbox.enqueue_ingress(
+        'owner', conversation, reference, 'requested', {}
+    )
+
+    async def hold_maintenance():
+        maintenance_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            maintenance_stopped.set()
+
+    async def publish(entry):
+        assert entry.reference == reference
+        await maintenance_started.wait()
+
+    monkeypatch.setattr(outbox, 'maintain_ingress_outbox', hold_maintenance)
+    task = asyncio.create_task(outbox.publish_ingress_outbox(publish))
+    try:
+        row = outbox.StoredTrajectoryIngress
+        async with asyncio.timeout(5):
+            while True:
+                async with async_session_maker() as session:
+                    published = await session.scalar(
+                        select(row.published).where(row.reference == reference)
+                    )
+                if published:
+                    break
+                await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert maintenance_stopped.is_set()
+
+
+@pytest.fixture
+def dogstatsd_receiver(monkeypatch):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(('127.0.0.1', 0))
+        receiver.setblocking(False)
+        port = receiver.getsockname()[1]
+        monkeypatch.setattr(
+            datadog_agent_config, 'dogstatsd_url', f'udp://127.0.0.1:{port}'
+        )
+        outbox._gap_metrics.cache_clear()
+        try:
+            yield receiver
+        finally:
+            outbox._gap_metrics.cache_clear()
+
+
+@pytest.mark.parametrize('error_code', [503, 409])
+async def test_deleted_gaps_keep_evidence_and_have_separate_backlog(
+    error_code, async_session_maker, monkeypatch, capsys, caplog, dogstatsd_receiver
+):
+    caplog.set_level(logging.INFO, logger=outbox.__name__)
     monkeypatch.setattr(outbox, '_MAX_FAILURES', 1)
     conversation, reference = uuid4(), uuid4()
     evidence = {'proof': 'preserve'}
@@ -169,15 +250,53 @@ async def test_delayed_recovery_preserves_deleted_conversation_evidence(
     )
 
     async def unavailable(_entry):
-        raise HTTPException(503)
+        raise HTTPException(error_code)
+
+    async def assert_backlog(live, deleted):
+        await outbox.maintain_ingress_outbox(now=now)
+        records = [
+            record
+            for record in caplog.records
+            if record.message == 'trajectory_ingress_gap_backlog'
+        ]
+        assert records[-1].unresolved_gap_count == live
+        assert records[-1].deleted_gap_count == deleted
+        packets = {}
+        loop = asyncio.get_running_loop()
+        async with asyncio.timeout(3):
+            while len(packets) < 2:
+                data, _ = await loop.sock_recvfrom(dogstatsd_receiver, 4096)
+                for line in data.decode().splitlines():
+                    if not line.startswith(
+                        'openhands.trajectory_ingress.unresolved_gaps:'
+                    ):
+                        continue
+                    metric, metric_type, tags, *_ = line.split('|')
+                    assert metric_type == 'g'
+                    state = next(
+                        tag
+                        for tag in tags.removeprefix('#').split(',')
+                        if tag.startswith('conversation_state:')
+                    )
+                    packets[state] = int(metric.split(':')[1])
+        assert packets == {
+            'conversation_state:live': live,
+            'conversation_state:deleted': deleted,
+        }
 
     assert await outbox.publish_next_ingress(unavailable, now=now)
+    await assert_backlog(live=1, deleted=0)
     async with async_session_maker.begin() as session:
         await session.execute(update(StoredConversationMetadata).values(deleted_at=now))
     assert await outbox.enqueue_ingress(
         'owner', conversation, reference, 'accepted', evidence
     )
-    await outbox.maintain_ingress_outbox(now=now)
+    await assert_backlog(live=0, deleted=1)
+    await outbox.print_ingress_gaps()
+    assert capsys.readouterr().out == ''
+    await outbox.print_ingress_gaps(deleted=True)
+    deleted_gap = capsys.readouterr().out
+    assert f'phase=requested attempts=1 reason=HTTP {error_code}' in deleted_gap
     assert (
         await outbox.read_ingress('owner', conversation, reference, 'requested')
         == evidence
@@ -196,10 +315,14 @@ async def test_delayed_recovery_preserves_deleted_conversation_evidence(
     assert not await outbox.publish_next_ingress(
         available, now=recovery_at - timedelta(seconds=1)
     )
+    if error_code == 409:
+        assert not await outbox.publish_next_ingress(available, now=recovery_at)
+        sequence = int(deleted_gap.split()[0].split('=')[1])
+        assert await outbox.retry_parked_ingress(sequence)
     assert await outbox.publish_next_ingress(available, now=recovery_at)
     assert await outbox.publish_next_ingress(available, now=recovery_at)
     assert recovered == ['requested', 'accepted']
-    await outbox.maintain_ingress_outbox(now=recovery_at)
+    await assert_backlog(live=0, deleted=0)
     for model in (outbox.StoredTrajectoryIngress, outbox.StoredPublishedIngress):
         async with async_session_maker() as session:
             assert await session.scalar(select(func.count()).select_from(model)) == 0
@@ -224,6 +347,7 @@ async def test_compaction_replays_idempotently_and_removes_deleted_conversations
     for _ in phases:
         assert await outbox.publish_next_ingress(publish, now=now)
     await outbox.maintain_ingress_outbox(now=now + timedelta(days=8))
+    await outbox.maintain_ingress_outbox(now=now + timedelta(days=365 * 5))
     async with async_session_maker() as session:
         history = await session.scalar(select(outbox.StoredPublishedIngress))
         assert history is not None and history.receipts == phases
@@ -362,6 +486,43 @@ async def test_migration_adopts_a_preexisting_parked_gap(
 
     assert await outbox.publish_next_ingress(publish)
     assert not await outbox.publish_next_ingress(publish)
+
+
+async def test_maintenance_resumes_only_known_exhausted_transient_gaps(
+    async_session_maker,
+):
+    row = outbox.StoredTrajectoryIngress
+    transient = {'HTTP 408', 'HTTP 425', 'HTTP 429', 'HTTP 503', 'TimeoutError'}
+    terminal = {'HTTP 404', 'HTTP 409', 'unknown', None}
+    now = datetime.now(UTC)
+    async with async_session_maker.begin() as session:
+        session.add_all(
+            row(
+                owner='owner',
+                conversation_id=uuid4(),
+                reference=uuid4(),
+                phase='requested',
+                evidence={'proof': reason},
+                parked=True,
+                parked_reason=reason,
+                failures=25,
+                ready_at=now,
+            )
+            for reason in transient | terminal
+        )
+    published = set()
+
+    async def publish(entry):
+        published.add(entry.evidence['proof'])
+
+    assert not await outbox.publish_next_ingress(publish, now=now)
+    await outbox.maintain_ingress_outbox(now=now)
+    while await outbox.publish_next_ingress(publish, now=now):
+        pass
+    assert published == transient
+    async with async_session_maker() as session:
+        remaining = await session.scalars(select(row.parked_reason).where(row.parked))
+        assert set(remaining) == terminal
 
 
 async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_loss(

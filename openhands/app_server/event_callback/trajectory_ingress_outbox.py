@@ -3,12 +3,15 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from typing import Any
 from uuid import UUID
 
+from ddtrace.internal.metrics import DogStatsdClient
 from fastapi import HTTPException
 from sqlalchemy import (
     JSON,
+    Integer,
     String,
     UniqueConstraint,
     Uuid,
@@ -214,7 +217,7 @@ async def publish_next_ingress(
             )
             reason = f'HTTP {code}' if code is not None else type(exc).__name__
             entry.parked = terminal or entry.failures >= _MAX_FAILURES
-            entry.retry_scheduled = not terminal and entry.failures == _MAX_FAILURES
+            entry.retry_scheduled = entry.parked and not terminal
             delay = (
                 _PARKED_RETRY_DELAY
                 if entry.retry_scheduled
@@ -284,9 +287,10 @@ def _unresolved_gap():
     return ~row.published & (row.parked | row.parked_reason.is_not(None))
 
 
-async def print_ingress_gaps(after_sequence: int = 0) -> None:
+async def print_ingress_gaps(after_sequence: int = 0, *, deleted: bool = False) -> None:
     sessions = await ingress_sessions()
     row = StoredTrajectoryIngress
+    deleted_conversation = _deleted_conversation(row)
     async with sessions() as session:
         gaps = await session.execute(
             select(
@@ -298,7 +302,11 @@ async def print_ingress_gaps(after_sequence: int = 0) -> None:
                 row.retry_scheduled,
                 row.ready_at,
             )
-            .where(_unresolved_gap(), row.sequence > after_sequence)
+            .where(
+                _unresolved_gap(),
+                row.sequence > after_sequence,
+                deleted_conversation if deleted else ~deleted_conversation,
+            )
             .order_by(row.sequence)
             .limit(_GAP_LIST_PAGE_SIZE)
         )
@@ -317,6 +325,43 @@ def _deleted_conversation(row):
     )
 
 
+@cache
+def _gap_metrics() -> DogStatsdClient:
+    return DogStatsdClient(namespace='openhands.trajectory_ingress')
+
+
+def _report_gap_metrics(live_count: int, deleted_count: int) -> None:
+    client = _gap_metrics()
+    client.gauge('unresolved_gaps', live_count, tags={'conversation_state': 'live'})
+    client.gauge(
+        'unresolved_gaps', deleted_count, tags={'conversation_state': 'deleted'}
+    )
+
+
+async def _resume_exhausted_transient_gaps(session: AsyncSession) -> None:
+    row = StoredTrajectoryIngress
+    code = cast(func.substring(row.parked_reason, r'^HTTP ([0-9]{3})$'), Integer)
+    resumable = (
+        select(row.sequence)
+        .where(
+            _unresolved_gap(),
+            row.parked,
+            ~row.retry_scheduled,
+            row.failures > _MAX_FAILURES,
+            row.parked_reason != 'unknown',
+            ~row.parked_reason.startswith('HTTP ')
+            | (code >= 500)
+            | code.in_(_RETRYABLE_CLIENT_ERRORS),
+        )
+        .order_by(row.sequence)
+        .limit(_CLEANUP_BATCH_SIZE)
+        .with_for_update(skip_locked=True)
+    )
+    await session.execute(
+        update(row).where(row.sequence.in_(resumable)).values(retry_scheduled=True)
+    )
+
+
 async def maintain_ingress_outbox(*, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
     sessions = await ingress_sessions()
@@ -327,6 +372,7 @@ async def maintain_ingress_outbox(*, now: datetime | None = None) -> None:
             select(func.pg_try_advisory_xact_lock(_CLEANUP_LOCK))
         ):
             return
+        await _resume_exhausted_transient_gaps(session)
         published_at = func.coalesce(row.published_at, row.ready_at)
         rows = await session.scalars(
             select(row)
@@ -383,40 +429,50 @@ async def maintain_ingress_outbox(*, now: datetime | None = None) -> None:
             .limit(_CLEANUP_BATCH_SIZE)
         )
         await session.execute(delete(history).where(history_key.in_(removed)))
-        gap_count = await session.scalar(
-            select(func.count()).select_from(row).where(_unresolved_gap())
+        gap_counts = await session.execute(
+            select(func.count(), func.count().filter(_deleted_conversation(row)))
+            .select_from(row)
+            .where(_unresolved_gap())
         )
+        total_gap_count, deleted_gap_count = gap_counts.one()
+        live_gap_count = total_gap_count - deleted_gap_count
     logger.info(
-        'trajectory_ingress_gap_backlog', extra={'unresolved_gap_count': gap_count}
+        'trajectory_ingress_gap_backlog',
+        extra={
+            'unresolved_gap_count': live_gap_count,
+            'deleted_gap_count': deleted_gap_count,
+        },
     )
+    await asyncio.to_thread(_report_gap_metrics, live_gap_count, deleted_gap_count)
+
+
+async def _maintain_ingress_periodically() -> None:
+    while True:
+        try:
+            await maintain_ingress_outbox()
+        except Exception as exc:
+            logger.warning('Trajectory outbox cleanup failed (%s)', type(exc).__name__)
+        await asyncio.sleep(_CLEANUP_INTERVAL)
 
 
 async def publish_ingress_outbox(
     publish: Callable[[StoredTrajectoryIngress], Awaitable[None]],
 ) -> None:
     delay = 1
-    loop = asyncio.get_running_loop()
-    cleanup_at = loop.time()
-    while True:
-        if loop.time() >= cleanup_at:
-            cleanup_at = loop.time() + _CLEANUP_INTERVAL
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(_maintain_ingress_periodically())
+        while True:
             try:
-                await maintain_ingress_outbox()
+                if not await publish_next_ingress(publish):
+                    await asyncio.sleep(2)
+                delay = 1
             except Exception as exc:
-                logger.warning(
-                    'Trajectory outbox cleanup failed (%s)', type(exc).__name__
-                )
-        try:
-            if not await publish_next_ingress(publish):
-                await asyncio.sleep(2)
-            delay = 1
-        except Exception as exc:
-            if delay <= 2:
-                logger.warning(
-                    'Trajectory ingress outbox unavailable (%s)', type(exc).__name__
-                )
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60)
+                if delay <= 2:
+                    logger.warning(
+                        'Trajectory ingress outbox unavailable (%s)', type(exc).__name__
+                    )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
 
 
 if __name__ == '__main__':
@@ -427,8 +483,11 @@ if __name__ == '__main__':
     parser.add_argument(
         '--after-sequence', type=int, default=0, help='Page through gaps'
     )
+    parser.add_argument(
+        '--deleted', action='store_true', help='List deleted conversations'
+    )
     args = parser.parse_args()
     if args.list:
-        asyncio.run(print_ingress_gaps(args.after_sequence))
+        asyncio.run(print_ingress_gaps(args.after_sequence, deleted=args.deleted))
     elif not asyncio.run(retry_parked_ingress(args.sequence)):
         parser.exit(1, 'No parked ingress receipt with that sequence.\n')
