@@ -60,6 +60,7 @@ from openhands.app_server.user.specifiy_user_context import (
     USER_CONTEXT_ATTR,
 )
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.user_auth import allows_sandbox_credentials
 from openhands.app_server.user_auth.user_auth import (
     get_for_sandbox as get_user_auth_for_sandbox,
 )
@@ -83,6 +84,18 @@ sandbox_spec_service_dependency = depends_sandbox_spec_service()
 user_context_dependency = depends_user_context()
 db_session_dependency = depends_db_session()
 
+
+def _for_caller(info: SandboxInfo, credentials_allowed: bool) -> SandboxInfo:
+    """``info`` as the caller may see it.
+
+    A caller without sandbox access gets neither the session key nor the
+    exposed URLs, one of which embeds that key.
+    """
+    if credentials_allowed:
+        return info
+    return info.model_copy(update={'session_api_key': None, 'exposed_urls': None})
+
+
 # Read methods
 
 
@@ -97,15 +110,19 @@ async def search_sandboxes(
         Query(title='The max number of results in the page', gt=0, le=100),
     ] = 100,
     sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> SandboxPage:
     """Search / list sandboxes owned by the current user."""
-    return await sandbox_service.search_sandboxes(page_id=page_id, limit=limit)
+    page = await sandbox_service.search_sandboxes(page_id=page_id, limit=limit)
+    page.items = [_for_caller(item, sandbox_credentials_allowed) for item in page.items]
+    return page
 
 
 @router.get('')
 async def batch_get_sandboxes(
     id: Annotated[list[str], Query()],
     sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> list[SandboxInfo | None]:
     """Get a batch of sandboxes given their ids, returning null for any missing."""
     if len(id) > 100:
@@ -114,7 +131,10 @@ async def batch_get_sandboxes(
             detail=f'Cannot request more than 100 sandboxes at once, got {len(id)}',
         )
     sandboxes = await sandbox_service.batch_get_sandboxes(id)
-    return sandboxes
+    return [
+        sandbox and _for_caller(sandbox, sandbox_credentials_allowed)
+        for sandbox in sandboxes
+    ]
 
 
 # Write Methods
@@ -125,6 +145,7 @@ async def start_sandbox(
     sandbox_spec_id: str | None = None,
     user_context: UserContext = user_context_dependency,
     sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> SandboxInfo:
     # A client that starts a sandbox here starts its conversations on the
     # sandbox itself, which the check in the conversation start never sees.
@@ -132,7 +153,7 @@ async def start_sandbox(
 
     await require_can_start_conversation(await user_context.get_user_id())
     info = await sandbox_service.start_sandbox(sandbox_spec_id)
-    return info
+    return _for_caller(info, sandbox_credentials_allowed)
 
 
 # A separate route rather than a parameter on ``POST ''``: an app server that
@@ -156,6 +177,7 @@ async def start_sandbox_with_agent_profile(
     user_context: UserContext = user_context_dependency,
     sandbox_service: SandboxService = sandbox_service_dependency,
     sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> StartedSandboxInfo:
     """Start a sandbox on an Agent Profile's sandbox spec.
 
@@ -174,7 +196,9 @@ async def start_sandbox_with_agent_profile(
     )
     launched = user.active_agent_profile_id
     if launched is None:
-        info = await sandbox_service.start_sandbox()
+        info = _for_caller(
+            await sandbox_service.start_sandbox(), sandbox_credentials_allowed
+        )
         return StartedSandboxInfo(**info.model_dump(), agent_profile_id=None)
     spec_id = user.active_agent_profile_sandbox_spec_id
     if spec_id is None:
@@ -190,7 +214,9 @@ async def start_sandbox_with_agent_profile(
                 ),
             },
         )
-    info = await sandbox_service.start_sandbox(spec_id)
+    info = _for_caller(
+        await sandbox_service.start_sandbox(spec_id), sandbox_credentials_allowed
+    )
     return StartedSandboxInfo(**info.model_dump(), agent_profile_id=launched)
 
 

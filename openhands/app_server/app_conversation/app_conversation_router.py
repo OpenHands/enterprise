@@ -114,6 +114,7 @@ from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user_auth import (
+    allows_sandbox_credentials,
     get_secrets,
     get_secrets_store,
     get_user_settings,
@@ -384,6 +385,16 @@ def _parse_tag_filters(items: list[str] | None) -> dict[str, str] | None:
     return tags
 
 
+def _for_caller(
+    conversation: AppConversation, credentials_allowed: bool
+) -> AppConversation:
+    """``conversation`` as the caller may see it: without the session key of
+    its sandbox when the caller has no sandbox access."""
+    if credentials_allowed:
+        return conversation
+    return conversation.model_copy(update={'session_api_key': None})
+
+
 @router.get('/search')
 async def search_app_conversations(
     title__contains: Annotated[
@@ -435,9 +446,10 @@ async def search_app_conversations(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> AppConversationPage:
     """Search / List sandboxed conversations."""
-    return await app_conversation_service.search_app_conversations(
+    page = await app_conversation_service.search_app_conversations(
         title__contains=title__contains,
         created_at__gte=created_at__gte,
         created_at__lt=created_at__lt,
@@ -449,6 +461,8 @@ async def search_app_conversations(
         limit=limit,
         include_sub_conversations=include_sub_conversations,
     )
+    page.items = [_for_caller(item, sandbox_credentials_allowed) for item in page.items]
+    return page
 
 
 @router.get('/count')
@@ -503,6 +517,7 @@ async def batch_get_app_conversations(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> list[AppConversation | None]:
     """Get a batch of sandboxed conversations given their ids. Return None for any missing.
 
@@ -532,7 +547,10 @@ async def batch_get_app_conversations(
     app_conversations = await app_conversation_service.batch_get_app_conversations(
         uuids
     )
-    return app_conversations
+    return [
+        conversation and _for_caller(conversation, sandbox_credentials_allowed)
+        for conversation in app_conversations
+    ]
 
 
 @router.post('')
@@ -592,6 +610,7 @@ async def update_app_conversation(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> AppConversation:
     try:
         info = await app_conversation_service.update_app_conversation(
@@ -603,7 +622,7 @@ async def update_app_conversation(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     if info is None:
         raise HTTPException(404, 'unknown_app_conversation')
-    return info
+    return _for_caller(info, sandbox_credentials_allowed)
 
 
 @router.post(

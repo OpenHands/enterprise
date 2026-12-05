@@ -161,6 +161,37 @@ class TestGetOrgInfoWithRealDB:
         assert isinstance(org_info['permissions'], list)
 
     @pytest.mark.asyncio
+    async def test_get_org_info_hides_automation_permissions_from_read_only_key(
+        self, async_session_maker, user_id, org_id
+    ):
+        """A read-only key must not look like it may author automations."""
+        # Arrange
+        owner_role = await create_role(async_session_maker, 'owner', 1)
+        await create_org(async_session_maker, org_id, 'Test Organization')
+        await create_user(async_session_maker, user_id, org_id)
+        await create_org_member(async_session_maker, org_id, user_id, owner_role.id)
+        user_auth = SaasUserAuth(
+            user_id=user_id,
+            refresh_token=SecretStr(''),
+            api_key_token_role='read_only',
+        )
+
+        # Act
+        with (
+            patch('storage.user_store.a_session_maker', async_session_maker),
+            patch('storage.org_store.a_session_maker', async_session_maker),
+            patch('storage.org_member_store.a_session_maker', async_session_maker),
+            patch('storage.role_store.a_session_maker', async_session_maker),
+        ):
+            org_info = await user_auth.get_org_info()
+
+        # Assert
+        assert org_info is not None
+        assert 'view_org_settings' in org_info['permissions']
+        assert 'view_automations' not in org_info['permissions']
+        assert 'manage_automations' not in org_info['permissions']
+
+    @pytest.mark.asyncio
     async def test_get_org_info_returns_correct_data_for_admin(
         self, async_session_maker, user_id, org_id
     ):
