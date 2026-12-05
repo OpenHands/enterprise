@@ -180,7 +180,15 @@ async def test_enrolled_input_receipts_are_written_before_and_after_forwarding(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('app_db_session')
 @pytest.mark.parametrize(
-    'first_response', ['pre_append_503', 'lost_reply', 'legacy', 'capture_disabled']
+    'first_response',
+    [
+        'pre_append_503',
+        'lost_reply',
+        'legacy',
+        'capture_disabled',
+        'unresolved',
+        'other_409',
+    ],
 )
 async def test_proxy_retry_requires_idempotent_sdk(monkeypatch, first_response):
     pytest.importorskip('openhands.sdk.observability.trajectory_journal')
@@ -210,6 +218,10 @@ async def test_proxy_retry_requires_idempotent_sdk(monkeypatch, first_response):
         if len(forwarded) == 1 and first_response == 'pre_append_503':
             return httpx.Response(503)
         messages.setdefault(reference, payload)
+        if len(forwarded) == 1 and first_response in ('unresolved', 'other_409'):
+            return httpx.Response(
+                409, json={'trajectory_run_unresolved': first_response == 'unresolved'}
+            )
         if len(forwarded) == 1 and first_response != 'pre_append_503':
             raise httpx.ReadError('reply lost', request=request)
         return httpx.Response(
@@ -247,7 +259,15 @@ async def test_proxy_retry_requires_idempotent_sdk(monkeypatch, first_response):
                 assert await ingress.read('cancelled') is not None
                 assert await ingress.read('accepted') is None
                 return
-            assert first.status_code == 502
+            if first_response == 'unresolved':
+                assert first.status_code == 409
+                assert first.headers['Idempotency-Key'] == str(reference)
+                assert (
+                    f'POST /api/conversations/{conversation.id}/run'
+                    in first.json()['detail']
+                )
+            else:
+                assert first.status_code == 502
             assert await ingress.read('ambiguous') is not None
             assert await ingress.read('accepted') is None
             retry = await client.post(path, headers=headers, json=body)

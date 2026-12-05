@@ -303,8 +303,9 @@ async def test_forward_trajectory_ingress_distinguishes_sandbox_disabled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('backing', ['outbox', 'archive', 'mixed'])
 async def test_forwarded_receipt_reconciles_using_cloud_request(
-    monkeypatch, tmp_path, app_db_session
+    monkeypatch, tmp_path, app_db_session, backing
 ):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
@@ -331,30 +332,68 @@ async def test_forwarded_receipt_reconciles_using_cloud_request(
         'event_id': str(reference),
         'forwarded': True,
     }
-    address = f'/webhooks/trajectories/{info.id}/{uuid4()}/ingress/{reference}'
+    requested = {
+        'kind': 'input',
+        'channel': 'queued',
+        'author': 'unknown',
+        'input_sha256': digest,
+        'run_requested': True,
+    }
+    capture = uuid4()
+    address = f'/webhooks/trajectories/{info.id}/{capture}/ingress/{reference}'
+    completed = {**receipt, 'phase': 'completed'}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url='http://test'
     ) as client:
         assert (await client.put(address, json=receipt)).status_code == 409
-        await ingress.dispatch(
-            {
-                'kind': 'input',
-                'channel': 'queued',
-                'author': 'unknown',
-                'input_sha256': digest,
-                'run_requested': True,
-            }
-        )
+        if backing == 'outbox':
+            await ingress.write('requested', requested)
+            assert (await client.put(address, json=receipt)).status_code == 409
+            await ingress.dispatch(requested)
+        else:
+            await ingress.write_archive('requested', requested)
+            await ingress.write_archive('dispatched', {'claim': uuid4().hex})
         await ingress.ambiguous()
+        assert (await client.put(address, json=completed)).status_code == 409
         assert (
             await client.put(address, json={**receipt, 'input_sha256': 'b' * 64})
         ).status_code == 409
         assert (await client.put(address, json=receipt)).status_code == 204
         assert (await client.put(address, json=receipt)).status_code == 204
-    accepted = await ingress.read('accepted')
+        if backing == 'mixed':
+            await ingress.write('requested', requested)
+        if backing == 'outbox':
+            accepted = await ingress.read('accepted')
+            assert await ingress.read_archive('accepted') is None
+        else:
+            accepted = await ingress.read_archive('accepted')
+        assert await ingress.read('completed') is None
+        assert await ingress.read_archive('completed') is None
+        wrong_scope = address.replace(str(capture), str(uuid4()))
+        assert (await client.put(wrong_scope, json=completed)).status_code == 409
+        assert (
+            await client.put(address, json={**completed, 'event_id': str(uuid4())})
+        ).status_code == 409
+        assert (
+            await client.put(address, json={**completed, 'input_sha256': 'b' * 64})
+        ).status_code == 409
+        assert (await client.put(address, json=completed)).status_code == 204
+        assert (await client.put(address, json=completed)).status_code == 204
+
     assert accepted['channel'] == 'queued'
     assert accepted['event_id'] == reference.hex
-    assert await ingress.read('completed') is None
+    if backing != 'archive':
+        assert await ingress.read('completed') == {}
+        await ingress.write('completed', {})
+        while await trajectory_ingress_outbox.publish_next_ingress(
+            trajectory_router.publish_ingress
+        ):
+            pass
+    assert await ingress.read_archive('completed') == {
+        'conversation_id': str(info.id),
+        'ingress_ref': reference.hex,
+        'phase': 'completed',
+    }
 
 
 @pytest.mark.asyncio

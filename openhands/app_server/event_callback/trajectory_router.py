@@ -380,6 +380,16 @@ def sandbox_ingress_precondition_detail(response: httpx.Response) -> str:
     return 'Sandbox trajectory ingress precondition failed'
 
 
+def _sandbox_run_unresolved(response: httpx.Response) -> bool:
+    if response.status_code != status.HTTP_409_CONFLICT:
+        return False
+    try:
+        error = response.json()
+    except ValueError:
+        return False
+    return isinstance(error, dict) and error.get('trajectory_run_unresolved') is True
+
+
 def ingress_message_evidence(message: dict[str, Any], channel: str) -> dict[str, Any]:
     return {
         'kind': 'input',
@@ -424,6 +434,13 @@ async def forward_ingress_message(
                 sandbox_ingress_precondition_detail(exc.response),
             ) from exc
         await ingress.ambiguous()
+        if _sandbox_run_unresolved(exc.response):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                'The saved message has an unresolved run. Review the conversation '
+                f'and resume it with POST /api/conversations/{ingress.conversation_id}/run.',
+                headers={'Idempotency-Key': str(ingress.reference)},
+            ) from exc
         raise
     except (httpx.RequestError, asyncio.CancelledError):
         await ingress.ambiguous()
@@ -459,8 +476,10 @@ class IngressReceipt(BaseModel):
             raise ValueError('Completion requires a requested run')
         if self.kind == 'run' and not self.run_id:
             raise ValueError('Run ingress requires a run identity')
-        if self.forwarded and (self.phase != 'accepted' or self.kind != 'input'):
-            raise ValueError('Forwarded inputs only support acceptance receipts')
+        if self.forwarded and (
+            self.kind != 'input' or self.phase not in ('accepted', 'completed')
+        ):
+            raise ValueError('Forwarded inputs require acceptance or completion')
         return self
 
 
@@ -504,8 +523,10 @@ async def store_ingress_receipt(
             dispatched = (
                 await ingress.read('dispatched')
                 if outbox_original is not None
-                else await ingress.read_archive('dispatched')
+                else None
             )
+            if dispatched is None:
+                dispatched = await ingress.read_archive('dispatched')
             if original.get('capture_id') or dispatched is None:
                 raise HTTPException(
                     status.HTTP_409_CONFLICT, 'Missing forwarded ingress'
@@ -516,11 +537,28 @@ async def store_ingress_receipt(
             )
         if receipt.event_id:
             original['event_id'] = receipt.event_id.hex
-        if (
-            receipt.phase == 'completed'
-            and await ingress.read_archive('accepted') is None
-        ):
-            raise HTTPException(status.HTTP_409_CONFLICT, 'Missing accepted ingress')
+        if receipt.phase == 'completed':
+            accepted = await ingress.read('accepted') if receipt.forwarded else None
+            if accepted is None:
+                accepted = await ingress.read_archive('accepted')
+            if accepted is None or (
+                receipt.forwarded
+                and any(
+                    accepted.get(field) != original.get(field)
+                    for field in (
+                        'kind',
+                        'channel',
+                        'input_sha256',
+                        'run_requested',
+                        'event_id',
+                    )
+                )
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, 'Missing accepted ingress'
+                )
+            if receipt.forwarded:
+                original = {}
         if outbox_original is not None:
             await ingress.write(receipt.phase, original)
         else:
