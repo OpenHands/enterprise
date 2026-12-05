@@ -172,6 +172,74 @@ async def test_keycloak_callback_connection_failure_is_retryable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'lookup_error',
+    [
+        pytest.param(httpx.ReadTimeout('LiteLLM lookup timed out'), id='read-timeout'),
+        pytest.param(
+            httpx.HTTPStatusError(
+                'LiteLLM gateway unavailable',
+                request=httpx.Request('GET', 'https://litellm.example.test/user/info'),
+                response=httpx.Response(502),
+            ),
+            id='bad-gateway',
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ('link_provider', 'instruction'),
+    [
+        pytest.param(None, 'Start sign-in again.', id='sign-in'),
+        pytest.param('github', 'Connect your provider again.', id='provider-link'),
+    ],
+)
+async def test_keycloak_callback_litellm_lookup_failure_requires_a_fresh_flow(
+    mock_request,
+    mock_background_tasks,
+    create_keycloak_user_info,
+    lookup_error,
+    link_provider,
+    instruction,
+):
+    oauth_state = (
+        _create_link_state('https://app.example.test', link_provider)
+        if link_provider
+        else 'test_state'
+    )
+    with (
+        patch('server.routes.auth.token_manager') as mock_token_manager,
+        patch('server.routes.auth.UserStore') as mock_user_store,
+    ):
+        mock_token_manager.get_keycloak_tokens = AsyncMock(
+            return_value=('test_access_token', 'test_refresh_token')
+        )
+        mock_token_manager.get_user_info = AsyncMock(
+            return_value=create_keycloak_user_info(
+                sub='test_user_id',
+                preferred_username='test_user',
+                identity_provider='github',
+                email_verified=True,
+            )
+        )
+        mock_user_store.get_user_by_id = AsyncMock(side_effect=lookup_error)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await keycloak_callback(
+                code='test_code',
+                state=oauth_state,
+                request=mock_request,
+                background_tasks=mock_background_tasks,
+                user_authorizer=create_mock_user_authorizer(),
+            )
+
+    assert exc_info.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert 'Retry-After' not in (exc_info.value.headers or {})
+    assert exc_info.value.detail == (
+        f'Authentication service temporarily unavailable. {instruction}'
+    )
+
+
+@pytest.mark.asyncio
 async def test_keycloak_callback_user_not_authorized(
     mock_request, mock_background_tasks, create_keycloak_user_info
 ):

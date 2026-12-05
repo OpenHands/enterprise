@@ -5,6 +5,7 @@ Unit tests for LiteLlmManager class.
 import importlib
 import os
 import sys
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1495,6 +1496,32 @@ class TestLiteLlmManager:
                             )
 
                             assert result is None
+
+    @pytest.mark.asyncio
+    async def test_migrate_entries_uses_management_timeout(self, mock_user_settings):
+        def lookup(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == '/user/info'
+            assert request.extensions['timeout']['read'] == 30.0
+            return httpx.Response(200, json={'user_info': {'max_budget': None}})
+
+        client_factory = partial(
+            httpx.AsyncClient, transport=httpx.MockTransport(lookup)
+        )
+        with (
+            patch.dict(os.environ, {'LOCAL_DEPLOYMENT': ''}),
+            patch('storage.lite_llm_manager.LITE_LLM_API_KEY', 'test-key'),
+            patch(
+                'storage.lite_llm_manager.LITE_LLM_API_URL',
+                'https://litellm.example.test',
+            ),
+            patch('storage.lite_llm_manager.LITELLM_MANAGEMENT_TIMEOUT', 30.0),
+            patch('httpx.AsyncClient', client_factory),
+        ):
+            result = await LiteLlmManager.migrate_entries(
+                'test-org-id', 'test-user-id', mock_user_settings
+            )
+
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_migrate_entries_already_migrated(
