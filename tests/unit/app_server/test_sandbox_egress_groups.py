@@ -244,6 +244,8 @@ CATALOG = _response(200, {'groups': ['restricted', 'partner-apis']})
 def _service(specs: SandboxSpecService, api: _RuntimeApi) -> RemoteSandboxService:
     user_context = AsyncMock(spec=UserContext)
     user_context.get_user_id.return_value = 'user-1'
+    # An ordinary launch: no Agent Profile assigns a sandbox spec.
+    user_context.get_agent_profile_sandbox_spec_id.return_value = None
     db_session = AsyncMock(spec=AsyncSession)
     db_session.add = MagicMock()
     db_session.expunge = MagicMock()
@@ -614,9 +616,11 @@ async def test_attach_is_unchanged_on_deployments_without_groups():
     task = await _attach(service)
 
     assert task.sandbox_id == 'sb-1'
-    # No spec names a group and the sandbox claims none: nothing is looked up.
+    # No spec names a group and the sandbox claims none: runtime-api is not
+    # asked for the sandbox's group. The profile is looked up once, to check
+    # that a spec it assigns still resolves.
     service.sandbox_service.get_verified_egress_group.assert_not_called()
-    service.user_context.get_agent_profile_sandbox_spec_id.assert_not_called()
+    service.user_context.get_agent_profile_sandbox_spec_id.assert_awaited_once()
 
 
 @pytest.mark.asyncio

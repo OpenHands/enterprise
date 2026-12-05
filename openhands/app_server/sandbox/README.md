@@ -153,7 +153,10 @@ no network policy: they only label the pod.
   profile without an assigned spec still uses the default, an explicit
   `sandbox_spec_id` still wins over the profile, and a child conversation on
   its parent's sandbox is not affected. `POST
-  /api/v1/sandboxes/start-with-agent-profile` answers the same 422.
+  /api/v1/sandboxes/start-with-agent-profile` answers the same 422. This is
+  distinct from an organization's default sandbox spec setting: when that
+  stops resolving, the existing fallback to the system default still applies,
+  since no Agent Profile assigned a spec.
 - **Deleting a grouped spec.** Only a Super Admin assigns or removes a group.
   An Org Admin deleting an org-owned spec that names a group gets 409 until a
   Super Admin removes the group, because the freed name could otherwise be
