@@ -156,6 +156,14 @@ class UserAuth(ABC):
         """
         return False
 
+    def allows_sandbox_credentials(self) -> bool:
+        """Whether responses may carry a sandbox's session key to the caller.
+
+        The session key is shell access to the sandbox. Enterprise withholds it
+        from API keys whose access level does not include that.
+        """
+        return True
+
     @abstractmethod
     async def get_mcp_api_key(self) -> str | None:
         """Get an mcp api key for the user"""
