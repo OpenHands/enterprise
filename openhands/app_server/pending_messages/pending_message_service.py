@@ -14,11 +14,9 @@ from sqlalchemy import (
     Boolean,
     ColumnElement,
     String,
-    and_,
     delete,
     false,
     func,
-    or_,
     select,
     text,
     update,
@@ -129,15 +127,12 @@ class SQLPendingMessageService(PendingMessageService):
 
     @staticmethod
     def _claimable_delivery(owner_retry: bool = False) -> ColumnElement[bool]:
-        retryable: ColumnElement[bool] = (
-            StoredPendingMessage.delivery_status
-            == PendingMessageDeliveryStatus.RETRYABLE
-        )
-        if not owner_retry:
-            retryable = and_(
-                retryable, StoredPendingMessage.owner_retry_only.is_(False)
+        if owner_retry:
+            return (
+                StoredPendingMessage.delivery_status
+                == PendingMessageDeliveryStatus.RETRYABLE
             )
-        return or_(StoredPendingMessage.delivery_status.is_(None), retryable)
+        return StoredPendingMessage.delivery_status.is_(None)
 
     async def _lock_queue(self, conversation_id: str) -> None:
         await self.db_session.execute(
@@ -327,8 +322,6 @@ class SQLPendingMessageService(PendingMessageService):
         return claimed is not None
 
     async def allow_message_retry(self, conversation_id: str, message_id: str) -> None:
-        await self._lock_queue(conversation_id)
-        active = await self._count_active_messages(conversation_id)
         await self.db_session.execute(
             update(StoredPendingMessage)
             .where(
@@ -339,7 +332,7 @@ class SQLPendingMessageService(PendingMessageService):
             )
             .values(
                 delivery_status=PendingMessageDeliveryStatus.RETRYABLE,
-                owner_retry_only=active >= PENDING_MESSAGE_LIMIT,
+                owner_retry_only=True,
             )
         )
         await self.db_session.commit()
