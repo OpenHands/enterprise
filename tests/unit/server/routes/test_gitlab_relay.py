@@ -667,3 +667,50 @@ async def test_a_member_who_left_the_org_gets_no_token(relay_env):
             await gitlab_relay._resolve_gitlab_token(_lease())
 
     assert denied.value.reason == 'membership'
+
+
+# --- OHE-4328 organization gate (ENABLE_GITLAB_RELAY) -------------------------
+
+
+@pytest.fixture(autouse=True)
+def org_gate(monkeypatch):
+    """Enabled for the tests above; the ones below set it."""
+    gate = AsyncMock(return_value=True)
+    monkeypatch.setattr(gitlab_relay, 'gitlab_relay_allowed_for_org', gate)
+    return gate
+
+
+async def test_an_org_not_enabled_is_denied_after_the_sender_and_before_oauth(
+    seams, org_gate
+):
+    org_gate.return_value = False
+
+    async with _client() as client:
+        response = await _discover(client)
+
+    assert response.status_code == 403
+    org_gate.assert_awaited_once_with(ORG)
+    seams.pod.assert_awaited()
+    seams.token.assert_not_awaited()
+    assert seams.upstream.requests == []
+
+
+async def test_the_org_gate_is_decided_again_for_every_request(seams, org_gate):
+    async with _client() as client:
+        first = await _discover(client)
+        org_gate.return_value = False
+        second = await _discover(client)
+
+    assert first.status_code == 200
+    assert second.status_code == 403
+    assert org_gate.await_count == 2
+    assert seams.token.await_count == 1
+    assert len(seams.upstream.requests) == 1
+
+
+async def test_the_org_gate_is_not_read_for_an_unverified_sender(seams, org_gate):
+    async with _client(peer='10.0.0.99') as client:
+        response = await _discover(client)
+
+    assert response.status_code == 403
+    org_gate.assert_not_awaited()

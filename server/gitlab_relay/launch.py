@@ -25,6 +25,7 @@ from server.gitlab_relay.config import (
     is_gitlab_relay_enabled,
     relay_direct_listener_declared,
 )
+from server.gitlab_relay.org_gate import gitlab_relay_allowed_for_org
 from server.gitlab_relay.runtime_identity import (
     PodIdentityUnavailable,
     lookup_pod_identity,
@@ -273,6 +274,14 @@ async def plan_brokered_launch(
         raise GitLabBrokerError(
             403, 'gitlab_relay_no_org', 'Brokered GitLab needs an organization.'
         )
+    # Before anything reads the user's GitLab authorization. Never falls back
+    # to a direct start: the caller gets the refusal.
+    if not await gitlab_relay_allowed_for_org(org_id):
+        raise GitLabBrokerError(
+            403,
+            'gitlab_relay_org_not_enabled',
+            'Brokered GitLab is not enabled for this organization.',
+        )
     user_id = await user_context.get_user_id()
     if not user_id:
         raise GitLabBrokerError(401, 'gitlab_relay_no_user', 'Sign in first.')
@@ -376,6 +385,13 @@ async def reconfirm_after_owner_resume(
     from server.services.secret_lookup_service import is_active_org_member
 
     if not await is_active_org_member(str(latest.user_id), latest.org_id):
+        return None
+    # The sandbox stays brokered, so it gets no direct GitLab credential
+    # either; it resumes without GitLab access.
+    if not await gitlab_relay_allowed_for_org(latest.org_id):
+        _logger.info(
+            'gitlab_relay:resume_org_not_enabled', extra={'sandbox_id': sandbox_id}
+        )
         return None
     await require_brokered_launch_available()
     scope = await confirm_scope(

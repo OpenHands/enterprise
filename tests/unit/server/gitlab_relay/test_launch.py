@@ -439,3 +439,103 @@ async def test_owner_resume_stops_when_project_role_or_host_changed(
 
     assert refused.value.code == code
     resume_store.revoke_for_sandbox.assert_awaited_once()
+
+
+# --- OHE-4328 organization gate (ENABLE_GITLAB_RELAY) -------------------------
+
+
+@pytest.fixture(autouse=True)
+def org_gate():
+    """Enabled for the tests above; the ones below set it."""
+    with patch.object(
+        launch, 'gitlab_relay_allowed_for_org', new=AsyncMock(return_value=True)
+    ) as gate:
+        yield gate
+
+
+def _resume_store():
+    return SimpleNamespace(
+        get_sandbox_record=AsyncMock(
+            return_value=SimpleNamespace(
+                gitlab_access='brokered',
+                created_by_user_id=str(USER),
+                credential_org_id=ORG,
+            )
+        ),
+        revoke_for_sandbox=AsyncMock(),
+        get_latest_for_sandbox=AsyncMock(
+            return_value=SimpleNamespace(
+                user_id=USER,
+                org_id=ORG,
+                git_provider_id=9,
+                gitlab_host='gitlab.example.com',
+                project_id=42,
+                project_path=PROJECT,
+                access='read',
+                conversation_id=uuid.uuid4(),
+            )
+        ),
+    )
+
+
+async def _resume(context, store):
+    with (
+        patch('storage.gitlab_relay_lease_store.GitLabRelayLeaseStore', store),
+        patch(
+            'server.services.secret_lookup_service.is_active_org_member',
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        return await reconfirm_after_owner_resume(context, 'sb-1', str(USER))
+
+
+async def test_a_fresh_start_is_refused_before_oauth_for_an_org_not_enabled(
+    available, org_gate
+):
+    org_gate.return_value = False
+    context, service = _context()
+
+    with pytest.raises(GitLabBrokerError) as err:
+        await plan_brokered_launch(_request(), context, ORG)
+
+    assert err.value.status_code == 403
+    assert err.value.code == 'gitlab_relay_org_not_enabled'
+    org_gate.assert_awaited_once_with(ORG)
+    context.get_provider_handler.assert_not_awaited()
+    service._make_request.assert_not_awaited()
+
+
+async def test_a_fresh_start_of_a_targeted_org_checks_the_gate(available, org_gate):
+    context, _ = _context()
+
+    scope = await plan_brokered_launch(_request(), context, ORG)
+
+    assert scope.org_id == ORG
+    org_gate.assert_awaited_once_with(ORG)
+
+
+async def test_an_owner_resume_mints_nothing_once_the_org_is_disabled(
+    available, org_gate
+):
+    org_gate.return_value = False
+    context, service = _context()
+    store = _resume_store()
+
+    assert await _resume(context, store) is None
+
+    store.revoke_for_sandbox.assert_awaited_once_with('sb-1')
+    org_gate.assert_awaited_once_with(ORG)
+    service._make_request.assert_not_awaited()
+
+
+async def test_an_owner_resume_of_a_targeted_org_is_reconfirmed(available, org_gate):
+    context, _ = _context()
+    store = _resume_store()
+
+    result = await _resume(context, store)
+
+    assert result is not None
+    scope, _conversation_id = result
+    assert scope.project_id == 42
+    store.revoke_for_sandbox.assert_awaited_once_with('sb-1')
+    org_gate.assert_awaited_once_with(ORG)

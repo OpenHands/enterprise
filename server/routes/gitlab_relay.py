@@ -18,7 +18,9 @@ is decided afresh:
    deployment declares unrewritten through ``GITLAB_RELAY_DIRECT_LISTENER``).
    The route answers only on the dedicated TLS listener
    (``server.gitlab_relay.asgi:app``); the web/API listener never serves it.
-6. The owner must still be an active member of the org, and the GitLab token
+6. A Super Admin must still have brokered GitLab enabled for the lease's org
+   (``ENABLE_GITLAB_RELAY``, read uncached on every request).
+7. The owner must still be an active member of the org, and the GitLab token
    comes from the owner's existing authorization, refreshed server-side.
 
 Request and response bodies are streamed, never buffered or replayed;
@@ -52,6 +54,7 @@ from server.gitlab_relay.launch import (
     normalize_gitlab_host,
     valid_project_path,
 )
+from server.gitlab_relay.org_gate import gitlab_relay_allowed_for_org
 from server.gitlab_relay.runtime_identity import (
     PodIdentityUnavailable,
     lookup_pod_identity,
@@ -328,6 +331,8 @@ async def relay(relay_path: str, request: Request) -> Response:
         if operation.writes and lease.access != LEASE_ACCESS_READ_WRITE:
             raise RelayDenied(403, 'read_only')
         await _verify_sender(lease, _socket_peer(request))
+        if not await gitlab_relay_allowed_for_org(lease.org_id):
+            raise RelayDenied(403, 'org_not_enabled')
         token = await _resolve_gitlab_token(lease)
     except RelayDenied as exc:
         return _deny(exc, lease, operation.service if operation else None)
