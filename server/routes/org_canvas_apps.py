@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import ValidationError
 
 from openhands.agent_server.canvas_extensions.installed import (
@@ -47,7 +47,11 @@ from openhands.app_server.user.skills_router import (
     _clone_marketplace_repo,
 )
 from openhands.app_server.user.user_context import UserContext
-from openhands.app_server.user_auth import reject_service_account
+from openhands.app_server.user_auth import (
+    get_user_auth,
+    get_user_id,
+    reject_service_account,
+)
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
@@ -67,12 +71,22 @@ MAX_BUNDLE_BYTES = 5 * 1024 * 1024
 user_context_dependency = depends_user_context()
 
 
-async def validate_canvas_apps_enabled() -> None:
-    """Reject every route unless a Super Admin turned Agent Canvas Apps on."""
-    if not await feature_flag_service.resolve('ENABLE_CANVAS_APPS'):
+async def validate_canvas_apps_enabled(
+    request: Request, org_id: UUID, user_id: str | None = Depends(get_user_id)
+) -> None:
+    """Reject every route unless a Super Admin turned Agent Canvas Apps on.
+
+    The ENABLE_CANVAS_APPS flag is evaluated for the path's organization and
+    the caller (id and email), so its include and exclude rules can turn Apps
+    on for some organizations (or users) only.
+    """
+    email = await (await get_user_auth(request)).get_user_email()
+    if not await feature_flag_service.resolve(
+        'ENABLE_CANVAS_APPS', user_id=user_id, org_id=str(org_id), email=email
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail='Agent Canvas Apps are turned off on this instance.',
+            detail='Agent Canvas Apps are not turned on for this organization.',
         )
 
 
