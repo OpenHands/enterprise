@@ -1,10 +1,10 @@
 """API routes for the Agent Canvas Apps approved for an organization (OHE-3773).
 
 An instance Super Admin approves an app for an organization from a Git source.
-The server fetches it once and stores the manifest and entrypoint of that exact
-commit, so members only ever load the approved code. Every member can list the
-organization's apps and switch each one on or off for themselves. Removing an
-app also switches it off for every member.
+The server fetches it once and stores the manifest, entrypoint and icon of that
+exact commit, so members only ever load the approved code. Every member can
+list the organization's apps and switch each one on or off for themselves.
+Removing an app also switches it off for every member.
 
 The paths and payloads mirror the agent-server's ``/api/canvas-extensions`` so
 Agent Canvas uses one contract for both backends. An app that declares a
@@ -14,13 +14,14 @@ managed backend is refused: there is no agent-server here to run it.
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import ValidationError
 
 from openhands.agent_server.canvas_extensions.installed import (
@@ -30,6 +31,7 @@ from openhands.agent_server.canvas_extensions.manifest import (
     MANIFEST_FILENAME,
     CanvasExtensionManifest,
     resolve_entrypoint,
+    resolve_icon,
 )
 from openhands.agent_server.canvas_extensions_router import (
     InstallCanvasExtensionRequest,
@@ -62,7 +64,23 @@ from storage.org_store import OrgStore
 
 # The largest entrypoint an app may ship. Agent Canvas imports the whole file
 # into the page, and it is stored in the database.
-MAX_BUNDLE_BYTES = 5 * 1024 * 1024
+MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+
+# The largest icon stored. Agent Canvas draws it at a few pixels; a larger one
+# is dropped like any other unusable icon.
+MAX_ICON_BYTES = 1024 * 1024
+
+# Served with every icon, as the agent-server does: an SVG opened directly must
+# not run scripts on this origin.
+_ICON_SECURITY_HEADERS = {
+    'Content-Security-Policy': (
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    ),
+    'X-Content-Type-Options': 'nosniff',
+}
+
+# The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
+_ENTITY_TAG_CHARACTERS = re.compile(r'[\x21\x23-\x7e\x80-\xff]*')
 
 user_context_dependency = depends_user_context()
 
@@ -90,6 +108,7 @@ org_canvas_apps_router = APIRouter(
 class _FetchedApp:
     manifest: CanvasExtensionManifest
     bundle: bytes
+    icon: bytes | None
     resolved_ref: str
 
 
@@ -173,8 +192,32 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
         timeout=30,
     ).stdout.strip()
     return _FetchedApp(
-        manifest=manifest, bundle=entrypoint.read_bytes(), resolved_ref=resolved_ref
+        manifest=manifest,
+        bundle=entrypoint.read_bytes(),
+        icon=_read_icon(manifest, package_dir),
+        resolved_ref=resolved_ref,
     )
+
+
+def _read_icon(manifest: CanvasExtensionManifest, package_dir: Path) -> bytes | None:
+    """The icon the manifest declares, or None when there is none to serve.
+
+    As on the agent-server, an icon that is missing, resolves outside the
+    package or is not an SVG never blocks the app: it gets the default icon.
+    """
+    try:
+        icon = resolve_icon(manifest, package_dir)
+        if icon is None:
+            return None
+        if icon.stat().st_size > MAX_ICON_BYTES:
+            raise ValueError(f'larger than {MAX_ICON_BYTES} bytes')
+        return icon.read_bytes()
+    except (ValueError, OSError) as exc:
+        logger.warning(
+            'org_canvas_apps:icon_dropped',
+            extra={'app_name': manifest.name, 'reason': str(exc)},
+        )
+        return None
 
 
 def _to_response(
@@ -314,11 +357,10 @@ async def install_org_canvas_app(
         resolved_ref=fetched.resolved_ref,
         repo_path=registration.repo_path,
         manifest=fetched.manifest.model_dump(mode='json'),
-        bundle=fetched.bundle,
         installed_at=utc_now(),
     )
     try:
-        await OrgCanvasAppStore(org_id).create(app)
+        await OrgCanvasAppStore(org_id).create(app, fetched.bundle, icon=fetched.icon)
     except OrgCanvasAppAlreadyExistsError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -388,17 +430,117 @@ async def uninstall_org_canvas_app(
     )
 
 
+def _none_match(if_none_match: str, etag: str) -> bool:
+    """Whether an If-None-Match value names the entity tag ``"<etag>"``.
+
+    Follows RFC 9110 section 13.1.2: ``*`` names any current representation,
+    and tags compare weakly, so ``W/"x"`` names ``"x"`` too. A malformed
+    value names nothing.
+    """
+    if if_none_match.strip(' \t') == '*':
+        return True
+    # One pass over the list, which may hold empty elements (RFC 9110 section
+    # 5.6.1). A regular expression here backtracks badly on long whitespace.
+    end = len(if_none_match)
+    named = False
+    position = _skip_whitespace(if_none_match, 0)
+    while position < end:
+        if if_none_match.startswith('W/', position):
+            position += 2
+            if not if_none_match.startswith('"', position):
+                return False
+        if if_none_match.startswith('"', position):
+            close = if_none_match.find('"', position + 1)
+            if close < 0 or not _ENTITY_TAG_CHARACTERS.fullmatch(
+                if_none_match, position + 1, close
+            ):
+                return False
+            named = named or if_none_match[position + 1 : close] == etag
+            position = _skip_whitespace(if_none_match, close + 1)
+        if position < end:
+            if if_none_match[position] != ',':
+                return False
+            position = _skip_whitespace(if_none_match, position + 1)
+    return named
+
+
+def _skip_whitespace(value: str, position: int) -> int:
+    while position < len(value) and value[position] in ' \t':
+        position += 1
+    return position
+
+
+def _cache_headers(sha256: str) -> dict[str, str]:
+    return {'ETag': f'"{sha256}"', 'Cache-Control': 'private, no-cache'}
+
+
 @org_canvas_apps_router.get('/{org_id}/canvas-extensions/installed/{name}/bundle')
 async def get_org_canvas_app_bundle(
     org_id: UUID,
     name: str,
     user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    if_none_match: str | None = Header(default=None),
 ) -> Response:
-    """Serve an approved app's stored entrypoint. Available to all org members."""
-    bundle = await OrgCanvasAppStore(org_id).get_bundle(name)
+    """Serve an approved app's stored entrypoint. Available to all org members.
+
+    The ETag is the entrypoint's SHA-256. Browsers revalidate on every load
+    and get 304 Not Modified while the app is unchanged. The URL names no
+    revision, so the response is never ``immutable``.
+    """
+    store = OrgCanvasAppStore(org_id)
+    sha256 = await store.get_bundle_sha256(name)
+    bundle = None
+    if sha256 is not None:
+        if if_none_match is not None and _none_match(if_none_match, sha256):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers=_cache_headers(sha256),
+            )
+        bundle = await store.get_bundle(name)
     if bundle is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Canvas extension '{name}' bundle not found",
         )
-    return Response(content=bundle, media_type='text/javascript')
+    # The ETag comes from the same read as the content, so they always agree.
+    sha256, content = bundle
+    return Response(
+        content=content,
+        media_type='text/javascript',
+        headers=_cache_headers(sha256),
+    )
+
+
+@org_canvas_apps_router.get('/{org_id}/canvas-extensions/installed/{name}/icon')
+async def get_org_canvas_app_icon(
+    org_id: UUID,
+    name: str,
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    if_none_match: str | None = Header(default=None),
+) -> Response:
+    """Serve an approved app's stored SVG icon. Available to all org members.
+
+    404 when the app declares no icon or its icon could not be stored. Cached
+    like the entrypoint: the ETag is the icon's SHA-256.
+    """
+    store = OrgCanvasAppStore(org_id)
+    sha256 = await store.get_icon_sha256(name)
+    icon = None
+    if sha256 is not None:
+        if if_none_match is not None and _none_match(if_none_match, sha256):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers={**_cache_headers(sha256), **_ICON_SECURITY_HEADERS},
+            )
+        icon = await store.get_icon(name)
+    if icon is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Canvas extension '{name}' icon not found",
+        )
+    sha256, content = icon
+    return Response(
+        content=content,
+        media_type='image/svg+xml',
+        headers={**_cache_headers(sha256), **_ICON_SECURITY_HEADERS},
+    )

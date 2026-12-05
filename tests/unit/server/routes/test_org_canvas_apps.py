@@ -7,8 +7,11 @@ that gates every route, and the store error mapping. The store itself is
 covered by ``tests/unit/storage/test_org_canvas_app_store.py``.
 """
 
+import hashlib
 import json
+import os
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,6 +25,8 @@ from httpx import ASGITransport, AsyncClient
 
 from openhands.app_server.user_auth import get_user_id
 from server.routes.org_canvas_apps import (
+    MAX_BUNDLE_BYTES,
+    MAX_ICON_BYTES,
     org_canvas_apps_router,
     user_context_dependency,
     validate_canvas_apps_enabled,
@@ -32,11 +37,18 @@ from storage.org_canvas_app import StoredOrgCanvasApp
 from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
+    OrgCanvasAppStore,
 )
 
 TEST_USER_ID = str(uuid.uuid4())
 FLAG = 'ENABLE_CANVAS_APPS'
 BUNDLE = 'export function activate() {}\n'
+BUNDLE_SHA256 = hashlib.sha256(BUNDLE.encode()).hexdigest()
+ETAG = f'"{BUNDLE_SHA256}"'
+ICON = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>\n'
+ICON_SHA256 = hashlib.sha256(ICON.encode()).hexdigest()
+ICON_ETAG = f'"{ICON_SHA256}"'
+ICON_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 MANIFEST = {
     'schema_version': 1,
     'name': 'board',
@@ -175,14 +187,18 @@ class ClonedRepo:
         return _git(self.path, 'rev-parse', 'HEAD')
 
 
-@pytest.fixture
-def clone(tmp_path) -> ClonedRepo:
-    repo = ClonedRepo(tmp_path / 'clone')
+def _new_clone(path: Path) -> ClonedRepo:
+    repo = ClonedRepo(path)
     repo.package.mkdir(parents=True)
     (repo.package / 'canvas-extension.json').write_text(json.dumps(MANIFEST))
     (repo.package / 'extension.js').write_text(BUNDLE)
     _git(repo.path, 'init', '--quiet')
     return repo
+
+
+@pytest.fixture
+def clone(tmp_path) -> ClonedRepo:
+    return _new_clone(tmp_path / 'clone')
 
 
 def _install(mock_app, org_id, body: dict | None = None):
@@ -270,11 +286,145 @@ class TestInstallOrgCanvasApp:
         assert body['resolved_ref'] == commit
         # Approving an app switches it on for nobody.
         assert body['enabled'] is False
-        (stored,) = store.create.call_args.args
+        stored, bundle = store.create.call_args.args
         assert stored.org_id == org_id
-        assert stored.bundle == BUNDLE.encode()
+        assert bundle == BUNDLE.encode()
         assert stored.resolved_ref == commit
         assert not clone.path.exists()
+
+    @pytest.mark.parametrize(
+        ('size', 'expected'),
+        [
+            (MAX_BUNDLE_BYTES, status.HTTP_200_OK),
+            (MAX_BUNDLE_BYTES + 1, status.HTTP_422_UNPROCESSABLE_ENTITY),
+        ],
+    )
+    def test_entrypoint_size_limit_is_16_mb(
+        self, mock_app, org_id, clone, size, expected
+    ):
+        # Arrange
+        clone.commit()
+        os.truncate(clone.package / 'extension.js', size)
+        store = _store(create=AsyncMock(return_value=None))
+
+        # Act
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_store(store),
+            _patch_clone(clone.path),
+        ):
+            response = _install(mock_app, org_id)
+
+        # Assert
+        assert response.status_code == expected
+        if expected == status.HTTP_200_OK:
+            assert len(store.create.call_args.args[1]) == MAX_BUNDLE_BYTES
+        else:
+            assert '16 MB' in response.json()['detail']
+            store.create.assert_not_called()
+
+    def _install_with_icon(self, mock_app, org_id, clone, icon: str | None):
+        """Install the clone with ``icon`` in its manifest; returns what is stored."""
+        manifest = MANIFEST if icon is None else {**MANIFEST, 'icon': icon}
+        (clone.package / 'canvas-extension.json').write_text(json.dumps(manifest))
+        clone.commit()
+        store = _store(create=AsyncMock(return_value=None))
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_store(store),
+            _patch_clone(clone.path),
+        ):
+            response = _install(mock_app, org_id)
+        assert response.status_code == status.HTTP_200_OK
+        return store.create.call_args
+
+    def test_icon_the_manifest_declares_is_stored_with_the_app(
+        self, mock_app, org_id, clone
+    ):
+        # Arrange
+        (clone.package / 'assets').mkdir()
+        (clone.package / 'assets' / 'board.svg').write_text(ICON)
+
+        # Act
+        stored = self._install_with_icon(mock_app, org_id, clone, 'assets/board.svg')
+
+        # Assert
+        assert stored.kwargs['icon'] == ICON.encode()
+
+    def test_app_without_an_icon_stores_none(self, mock_app, org_id, clone):
+        stored = self._install_with_icon(mock_app, org_id, clone, None)
+
+        assert stored.kwargs['icon'] is None
+
+    @pytest.mark.parametrize('size', [MAX_ICON_BYTES, MAX_ICON_BYTES + 1])
+    def test_icon_over_1_mb_is_dropped_and_the_app_still_installs(
+        self, mock_app, org_id, clone, size
+    ):
+        # Arrange
+        (clone.package / 'icon.svg').write_text(ICON)
+        os.truncate(clone.package / 'icon.svg', size)
+
+        # Act
+        icon = self._install_with_icon(mock_app, org_id, clone, 'icon.svg').kwargs[
+            'icon'
+        ]
+
+        # Assert
+        if size <= MAX_ICON_BYTES:
+            assert icon is not None and len(icon) == size
+        else:
+            assert icon is None
+
+    @pytest.mark.parametrize(
+        'icon',
+        [
+            # Declared but not in the package.
+            'missing.svg',
+            # Inside the repository but outside the app's own folder.
+            '../outside.svg',
+            # A folder, not a file.
+            'folder.svg',
+            # A symlink out of the clone.
+            'link.svg',
+        ],
+    )
+    def test_unusable_icon_is_dropped_and_the_app_still_installs(
+        self, mock_app, org_id, clone, tmp_path, icon
+    ):
+        """The agent-server installs such an app too and answers 404 for its icon."""
+        # Arrange
+        (clone.path / 'outside.svg').write_text(ICON)
+        (clone.package / 'folder.svg').mkdir()
+        (clone.package / 'folder.svg' / 'keep').write_text('')
+        secret = tmp_path / 'server-secret.svg'
+        secret.write_text('do-not-serve')
+        (clone.package / 'link.svg').symlink_to(secret)
+
+        # Act
+        stored = self._install_with_icon(mock_app, org_id, clone, icon)
+
+        # Assert
+        assert stored.kwargs['icon'] is None
+        # The manifest keeps the declaration, as on the agent-server.
+        assert stored.args[0].manifest['icon'] == icon
+
+    def test_icon_that_is_not_an_svg_is_dropped_from_the_manifest(
+        self, mock_app, org_id, clone
+    ):
+        """The SDK manifest drops a non-SVG icon, as the agent-server does."""
+        # Arrange
+        (clone.package / 'icon.png').write_bytes(b'\x89PNG\r\n\x1a\n')
+
+        # Act
+        stored = self._install_with_icon(mock_app, org_id, clone, 'icon.png')
+
+        # Assert
+        assert 'icon' not in stored.args[0].manifest
+        assert stored.kwargs['icon'] is None
 
     def test_app_with_a_managed_backend_is_refused(self, mock_app, org_id, clone):
         # Arrange
@@ -494,14 +644,22 @@ class TestUninstallOrgCanvasApp:
 
 
 class TestOrgCanvasAppBundle:
-    def _get(self, mock_app, org_id):
+    def _get(self, mock_app, org_id, if_none_match: str | None = None):
+        headers = {} if if_none_match is None else {'If-None-Match': if_none_match}
         return TestClient(mock_app).get(
-            f'/api/organizations/{org_id}/canvas-extensions/installed/board/bundle'
+            f'/api/organizations/{org_id}/canvas-extensions/installed/board/bundle',
+            headers=headers,
+        )
+
+    def _store(self) -> MagicMock:
+        return _store(
+            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
+            get_bundle=AsyncMock(return_value=(BUNDLE_SHA256, BUNDLE.encode())),
         )
 
     def test_member_loads_the_stored_entrypoint_as_javascript(self, mock_app, org_id):
         # Arrange
-        store = _store(get_bundle=AsyncMock(return_value=BUNDLE.encode()))
+        store = self._store()
 
         # Act
         with _patch_role('member'), _patch_store(store):
@@ -511,10 +669,110 @@ class TestOrgCanvasAppBundle:
         assert response.status_code == status.HTTP_200_OK
         assert response.text == BUNDLE
         assert response.headers['content-type'].startswith('text/javascript')
+        assert response.headers['etag'] == ETAG
+        assert response.headers['cache-control'] == 'private, no-cache'
+        assert 'immutable' not in response.headers['cache-control']
 
-    def test_app_the_org_does_not_have_returns_404(self, mock_app, org_id):
+    @pytest.mark.parametrize(
+        'if_none_match',
+        [
+            ETAG,
+            f'W/{ETAG}',
+            f'"older", {ETAG}',
+            f' "older" ,, W/{ETAG} , ',
+            f'"a,b", {ETAG}',
+            '\t' * 1000 + ETAG,
+            '*',
+        ],
+    )
+    def test_unchanged_entrypoint_is_not_sent_again(
+        self, mock_app, org_id, if_none_match
+    ):
         # Arrange
-        store = _store(get_bundle=AsyncMock(return_value=None))
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_304_NOT_MODIFIED
+        assert response.content == b''
+        assert response.headers['etag'] == ETAG
+        assert response.headers['cache-control'] == 'private, no-cache'
+        store.get_bundle.assert_not_called()
+
+    @pytest.mark.parametrize(
+        'if_none_match',
+        [
+            '"older"',
+            BUNDLE_SHA256,
+            f'{ETAG} "older"',
+            '"older", *',
+            f'"{BUNDLE_SHA256[:-1]}"',
+            f'W/ {ETAG}',
+            f'"older {ETAG}',
+            '\t' * 1000 + 'x',
+        ],
+    )
+    def test_entrypoint_is_sent_when_the_tag_does_not_match(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert response.text == BUNDLE
+        assert response.headers['etag'] == ETAG
+
+    def test_long_whitespace_in_the_tag_list_is_answered_quickly(
+        self, mock_app, org_id
+    ):
+        # Arrange: a pattern that backtracks takes minutes on this header.
+        store = self._store()
+        if_none_match = '\t' * 200_000 + 'x'
+
+        # Act
+        started = time.perf_counter()
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+        elapsed = time.perf_counter() - started
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert elapsed < 5
+
+    @pytest.mark.parametrize('if_none_match', [None, '*', ETAG])
+    def test_app_the_org_does_not_have_returns_404(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange
+        store = _store(
+            get_bundle_sha256=AsyncMock(return_value=None),
+            get_bundle=AsyncMock(return_value=None),
+        )
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert 'etag' not in response.headers
+
+    def test_app_removed_while_its_entrypoint_is_read_returns_404(
+        self, mock_app, org_id
+    ):
+        # Arrange
+        store = _store(
+            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
+            get_bundle=AsyncMock(return_value=None),
+        )
 
         # Act
         with _patch_role('member'), _patch_store(store):
@@ -522,6 +780,231 @@ class TestOrgCanvasAppBundle:
 
         # Assert
         assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+class TestOrgCanvasAppIcon:
+    def _get(self, mock_app, org_id, if_none_match: str | None = None):
+        headers = {} if if_none_match is None else {'If-None-Match': if_none_match}
+        return TestClient(mock_app).get(
+            f'/api/organizations/{org_id}/canvas-extensions/installed/board/icon',
+            headers=headers,
+        )
+
+    def _store(self) -> MagicMock:
+        return _store(
+            get_icon_sha256=AsyncMock(return_value=ICON_SHA256),
+            get_icon=AsyncMock(return_value=(ICON_SHA256, ICON.encode())),
+        )
+
+    @staticmethod
+    def _assert_icon_headers(response) -> None:
+        assert response.headers['etag'] == ICON_ETAG
+        assert response.headers['cache-control'] == 'private, no-cache'
+        assert response.headers['content-security-policy'] == ICON_CSP
+        assert response.headers['x-content-type-options'] == 'nosniff'
+
+    def test_member_loads_the_stored_icon_as_a_sandboxed_svg(self, mock_app, org_id):
+        # Arrange
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id)
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert response.text == ICON
+        assert response.headers['content-type'] == 'image/svg+xml'
+        self._assert_icon_headers(response)
+
+    @pytest.mark.parametrize('if_none_match', [ICON_ETAG, f'W/{ICON_ETAG}', '*'])
+    def test_unchanged_icon_is_not_sent_again(self, mock_app, org_id, if_none_match):
+        # Arrange
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_304_NOT_MODIFIED
+        assert response.content == b''
+        self._assert_icon_headers(response)
+        store.get_icon.assert_not_called()
+
+    @pytest.mark.parametrize('if_none_match', ['"older"', ETAG, ICON_SHA256])
+    def test_icon_is_sent_when_the_tag_does_not_match(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert response.text == ICON
+        self._assert_icon_headers(response)
+
+    @pytest.mark.parametrize('if_none_match', [None, '*', ICON_ETAG])
+    def test_app_without_an_icon_returns_404(self, mock_app, org_id, if_none_match):
+        """Also an app the org does not have: the store has no icon for it."""
+        # Arrange
+        store = _store(
+            get_icon_sha256=AsyncMock(return_value=None),
+            get_icon=AsyncMock(return_value=None),
+        )
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert 'etag' not in response.headers
+        assert 'icon not found' in response.json()['detail']
+
+    def test_app_removed_while_its_icon_is_read_returns_404(self, mock_app, org_id):
+        # Arrange
+        store = _store(
+            get_icon_sha256=AsyncMock(return_value=ICON_SHA256),
+            get_icon=AsyncMock(return_value=None),
+        )
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_user_outside_the_org_cannot_load_the_icon(self, mock_app, org_id):
+        # Arrange
+        store = self._store()
+
+        # Act
+        with _patch_role(None), _patch_store(store):
+            response = self._get(mock_app, org_id)
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        store.get_icon_sha256.assert_not_called()
+        store.get_icon.assert_not_called()
+
+
+class TestOrgCanvasAppIconEndToEnd:
+    """Install through the route into the real store, then load the icon."""
+
+    @pytest.fixture
+    def client(self, mock_app, async_session_maker):
+        with patch('storage.org_canvas_app_store.a_session_maker', async_session_maker):
+            yield AsyncClient(
+                transport=ASGITransport(app=mock_app), base_url='http://test'
+            )
+
+    @staticmethod
+    def _commit_icon(clone: ClonedRepo, icon: str) -> None:
+        (clone.package / 'canvas-extension.json').write_text(
+            json.dumps({**MANIFEST, 'icon': 'icon.svg'})
+        )
+        (clone.package / 'icon.svg').write_text(icon)
+        clone.commit()
+
+    @staticmethod
+    async def _install(client: AsyncClient, org_id, clone: ClonedRepo) -> None:
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(clone.path),
+        ):
+            response = await client.post(
+                f'/api/organizations/{org_id}/canvas-extensions/install',
+                json=INSTALL_BODY,
+            )
+        assert response.status_code == status.HTTP_200_OK
+
+    @staticmethod
+    async def _icon(client: AsyncClient, org_id, if_none_match: str | None = None):
+        headers = {} if if_none_match is None else {'If-None-Match': if_none_match}
+        with _patch_role('member'):
+            return await client.get(
+                f'/api/organizations/{org_id}/canvas-extensions/installed/board/icon',
+                headers=headers,
+            )
+
+    async def test_installed_icon_is_served_and_revalidates(
+        self, client, create_org, clone
+    ):
+        # Arrange
+        org_id = create_org().id
+        self._commit_icon(clone, ICON)
+
+        # Act
+        async with client:
+            await self._install(client, org_id, clone)
+            first = await self._icon(client, org_id)
+            again = await self._icon(client, org_id, first.headers['etag'])
+
+        # Assert
+        assert first.status_code == status.HTTP_200_OK
+        assert first.text == ICON
+        assert first.headers['etag'] == ICON_ETAG
+        assert again.status_code == status.HTTP_304_NOT_MODIFIED
+
+    async def test_another_org_does_not_get_the_icon(self, client, create_org, clone):
+        # Arrange
+        org_id, other_org_id = create_org().id, create_org().id
+        self._commit_icon(clone, ICON)
+
+        # Act
+        async with client:
+            await self._install(client, org_id, clone)
+            response = await self._icon(client, other_org_id)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    async def test_app_installed_without_an_icon_returns_404(
+        self, client, create_org, clone
+    ):
+        # Arrange
+        org_id = create_org().id
+        clone.commit()
+
+        # Act
+        async with client:
+            await self._install(client, org_id, clone)
+            response = await self._icon(client, org_id)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    async def test_reinstall_with_a_changed_icon_serves_the_new_one(
+        self, client, create_org, clone, tmp_path
+    ):
+        # Arrange: each install removes its clone, so the new revision has its own.
+        org_id = create_org().id
+        new_icon = ICON.replace('r="4"', 'r="6"')
+        self._commit_icon(clone, ICON)
+        new_clone = _new_clone(tmp_path / 'new-clone')
+        self._commit_icon(new_clone, new_icon)
+
+        # Act
+        async with client:
+            await self._install(client, org_id, clone)
+            await OrgCanvasAppStore(org_id).delete('board')
+            await self._install(client, org_id, new_clone)
+            response = await self._icon(client, org_id, ICON_ETAG)
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert response.text == new_icon
+        assert response.headers['etag'] == (
+            f'"{hashlib.sha256(new_icon.encode()).hexdigest()}"'
+        )
 
 
 # --- Instance switch ---
@@ -533,6 +1016,7 @@ GATED_ROUTES = [
     ('PATCH', '/installed/{name}', {'enabled': True}),
     ('DELETE', '/installed/{name}', None),
     ('GET', '/installed/{name}/bundle', None),
+    ('GET', '/installed/{name}/icon', None),
 ]
 
 

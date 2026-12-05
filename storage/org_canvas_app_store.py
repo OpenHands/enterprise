@@ -6,15 +6,27 @@ for themselves. Callers authorize who may add or remove an app.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, exists, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from storage.database import a_session_maker
-from storage.org_canvas_app import StoredOrgCanvasApp, StoredOrgMemberCanvasApp
+from storage.org_canvas_app import (
+    StoredCanvasAppBundle,
+    StoredCanvasAppIcon,
+    StoredOrgCanvasApp,
+    StoredOrgMemberCanvasApp,
+)
+
+_StoredFile = type[StoredCanvasAppBundle] | type[StoredCanvasAppIcon]
+# The ``org_canvas_app`` column that references a stored file.
+_FileReference = InstrumentedAttribute[str] | InstrumentedAttribute[str | None]
 
 
 class OrgCanvasAppAlreadyExistsError(Exception):
@@ -55,8 +67,21 @@ class OrgCanvasAppStore:
             )
             return [(app, app.name in enabled) for app in apps]
 
-    async def create(self, app: StoredOrgCanvasApp) -> None:
+    async def create(
+        self, app: StoredOrgCanvasApp, bundle: bytes, icon: bytes | None = None
+    ) -> None:
+        """Add the app with ``bundle`` as its entrypoint and ``icon`` as its icon.
+
+        Each file is stored once for every organization that approves the
+        same bytes.
+        """
         async with a_session_maker() as session:
+            # Entrypoint first, then icon: ``delete`` locks them in this order.
+            app.bundle_sha256 = await _store_file(
+                session, StoredCanvasAppBundle, bundle
+            )
+            if icon is not None:
+                app.icon_sha256 = await _store_file(session, StoredCanvasAppIcon, icon)
             session.add(app)
             try:
                 await session.commit()
@@ -66,17 +91,65 @@ class OrgCanvasAppStore:
     async def delete(self, name: str) -> bool:
         """Remove the app, and with it every member's enablement of it.
 
-        Returns whether the organization had an app of that name.
+        Its entrypoint and icon go too, unless another organization's app
+        uses them. Returns whether the organization had an app of that name.
         """
         async with a_session_maker() as session:
+            # Lock the stored files first, in the order ``create`` takes its
+            # locks in. While they are held no app can start or finish
+            # referencing them, so the checks below see every app that does.
+            sha256 = await self._lock_file(
+                session, StoredCanvasAppBundle, StoredOrgCanvasApp.bundle_sha256, name
+            )
+            if sha256 is None:
+                return False
+            icon_sha256 = await self._lock_file(
+                session, StoredCanvasAppIcon, StoredOrgCanvasApp.icon_sha256, name
+            )
             result = await session.execute(
                 delete(StoredOrgCanvasApp).where(
                     StoredOrgCanvasApp.org_id == self.org_id,
                     StoredOrgCanvasApp.name == name,
+                    StoredOrgCanvasApp.bundle_sha256 == sha256,
                 )
             )
+            if result.rowcount == 0:
+                return False
+            await session.execute(
+                delete(StoredCanvasAppBundle).where(
+                    StoredCanvasAppBundle.sha256 == sha256,
+                    ~exists().where(StoredOrgCanvasApp.bundle_sha256 == sha256),
+                )
+            )
+            if icon_sha256 is not None:
+                await session.execute(
+                    delete(StoredCanvasAppIcon).where(
+                        StoredCanvasAppIcon.sha256 == icon_sha256,
+                        ~exists().where(StoredOrgCanvasApp.icon_sha256 == icon_sha256),
+                    )
+                )
             await session.commit()
-        return result.rowcount > 0
+        return True
+
+    async def _lock_file(
+        self,
+        session: AsyncSession,
+        model: _StoredFile,
+        reference: _FileReference,
+        name: str,
+    ) -> str | None:
+        """Lock the stored file the app references through ``reference``."""
+        return (
+            await session.execute(
+                select(model.sha256)
+                .join(StoredOrgCanvasApp, reference == model.sha256)
+                .where(
+                    StoredOrgCanvasApp.org_id == self.org_id,
+                    StoredOrgCanvasApp.name == name,
+                )
+                .with_for_update(of=model)
+            )
+        ).scalar_one_or_none()
 
     async def set_enabled(self, user_id: UUID, name: str, enabled: bool) -> None:
         """Switch the app on or off for ``user_id`` only."""
@@ -101,13 +174,65 @@ class OrgCanvasAppStore:
                 )
             await session.commit()
 
-    async def get_bundle(self, name: str) -> bytes | None:
+    async def get_bundle_sha256(self, name: str) -> str | None:
+        """The SHA-256 of the app's entrypoint, without loading the entrypoint."""
+        return await self._get_sha256(StoredOrgCanvasApp.bundle_sha256, name)
+
+    async def get_bundle(self, name: str) -> tuple[str, bytes] | None:
+        """The app's entrypoint and its SHA-256."""
+        return await self._get_file(
+            StoredCanvasAppBundle, StoredOrgCanvasApp.bundle_sha256, name
+        )
+
+    async def get_icon_sha256(self, name: str) -> str | None:
+        """The SHA-256 of the app's icon, without loading the icon."""
+        return await self._get_sha256(StoredOrgCanvasApp.icon_sha256, name)
+
+    async def get_icon(self, name: str) -> tuple[str, bytes] | None:
+        """The app's icon and its SHA-256; None when it has no icon."""
+        return await self._get_file(
+            StoredCanvasAppIcon, StoredOrgCanvasApp.icon_sha256, name
+        )
+
+    async def _get_sha256(self, reference: _FileReference, name: str) -> str | None:
         async with a_session_maker() as session:
             return (
                 await session.execute(
-                    select(StoredOrgCanvasApp.bundle).where(
+                    select(reference).where(
                         StoredOrgCanvasApp.org_id == self.org_id,
                         StoredOrgCanvasApp.name == name,
                     )
                 )
             ).scalar_one_or_none()
+
+    async def _get_file(
+        self, model: _StoredFile, reference: _FileReference, name: str
+    ) -> tuple[str, bytes] | None:
+        async with a_session_maker() as session:
+            row = (
+                await session.execute(
+                    select(model.sha256, model.content)
+                    .join(StoredOrgCanvasApp, reference == model.sha256)
+                    .where(
+                        StoredOrgCanvasApp.org_id == self.org_id,
+                        StoredOrgCanvasApp.name == name,
+                    )
+                )
+            ).one_or_none()
+            return None if row is None else (row.sha256, row.content)
+
+
+async def _store_file(session: AsyncSession, model: _StoredFile, content: bytes) -> str:
+    """Store ``content`` once under its SHA-256, which is returned.
+
+    DO UPDATE rather than DO NOTHING: it locks the row until the transaction
+    ends, so ``delete`` cannot remove it before the app references it. If
+    ``delete`` removes it first, the insert is retried and stores it again.
+    """
+    sha256 = hashlib.sha256(content).hexdigest()
+    await session.execute(
+        pg_insert(model)
+        .values(sha256=sha256, content=content)
+        .on_conflict_do_update(index_elements=[model.sha256], set_={'sha256': sha256})
+    )
+    return sha256
