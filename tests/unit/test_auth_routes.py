@@ -172,6 +172,44 @@ async def test_keycloak_callback_connection_failure_is_retryable(
 
 
 @pytest.mark.asyncio
+async def test_keycloak_callback_litellm_timeout_is_retryable(
+    mock_request, mock_background_tasks, create_keycloak_user_info
+):
+    """A slow/unreachable LiteLLM during migrate_entries must not 500 the login."""
+    with (
+        patch('server.routes.auth.token_manager') as mock_token_manager,
+        patch('server.routes.auth.UserStore') as mock_user_store,
+    ):
+        mock_token_manager.get_keycloak_tokens = AsyncMock(
+            return_value=('test_access_token', 'test_refresh_token')
+        )
+        mock_token_manager.get_user_info = AsyncMock(
+            return_value=create_keycloak_user_info(
+                sub='test_user_id',
+                preferred_username='test_user',
+                identity_provider='github',
+                email_verified=True,
+            )
+        )
+        mock_user_store.get_user_by_id = AsyncMock(
+            side_effect=httpx.ReadTimeout('litellm did not respond in time')
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await keycloak_callback(
+                code='test_code',
+                state='test_state',
+                request=mock_request,
+                background_tasks=mock_background_tasks,
+                user_authorizer=create_mock_user_authorizer(),
+            )
+
+    assert exc_info.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert exc_info.value.headers == {'Retry-After': '1'}
+    assert 'temporarily unavailable' in exc_info.value.detail
+
+
+@pytest.mark.asyncio
 async def test_keycloak_callback_user_not_authorized(
     mock_request, mock_background_tasks, create_keycloak_user_info
 ):

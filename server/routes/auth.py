@@ -365,7 +365,21 @@ async def keycloak_callback(
     email = user_info.email
     user_id = user_info.sub
     user_info_dict = user_info.model_dump(exclude_none=True)
-    user = await UserStore.get_user_by_id(user_id)
+    try:
+        user = await UserStore.get_user_by_id(user_id)
+    except httpx.HTTPError as exc:
+        # A not-yet-migrated user's first login runs LiteLlmManager.migrate_entries,
+        # which calls the LiteLLM management API. A slow/unreachable LiteLLM must not
+        # 500 the login; nothing is committed yet, so the user can simply retry.
+        logger.warning(
+            'keycloak_callback:user_lookup_unavailable',
+            extra={'user_id': user_id, 'error': str(exc)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Authentication service temporarily unavailable',
+            headers={'Retry-After': '1'},
+        ) from exc
     is_new_user: bool = False
     if not user:
         try:
