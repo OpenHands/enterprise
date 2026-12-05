@@ -110,7 +110,11 @@ describe("sandbox spec form", () => {
   });
   describe("egress groups (PRD-224)", () => {
     it("round-trips a grouped spec", () => {
-      const grouped = { ...LARGE_RUNTIME, count: 0, egress_group: "restricted" };
+      const grouped = {
+        ...LARGE_RUNTIME,
+        count: 0,
+        egress_group: "restricted",
+      };
       const form = toFormState(grouped);
 
       expect(form.egressGroup).toBe("restricted");

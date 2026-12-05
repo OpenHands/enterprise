@@ -177,7 +177,12 @@ function SandboxSpecForm({
   // A missing value only disables Save; a malformed one is explained.
   const fieldError = (
     key: Exclude<keyof SandboxSpecFormErrors, "environmentLine">,
-    messages: { invalid?: string; integer?: string; warm?: string; fuse?: string },
+    messages: {
+      invalid?: string;
+      integer?: string;
+      warm?: string;
+      fuse?: string;
+    },
   ) => {
     const kind = errors[key];
     return kind && kind !== "required" ? messages[kind] : undefined;
