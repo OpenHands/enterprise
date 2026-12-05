@@ -71,13 +71,14 @@ reports the same counts as `unresolved_gap_count` and `deleted_gap_count`.
 The `trajectory_ingress_gap_parked` and `trajectory_ingress_gap_recovered` logs
 identify individual gaps by outbox sequence.
 
-The publisher parks a receipt on a terminal error or after 24 failures. Parked
-receipts with transient errors retry hourly. Maintenance also reschedules
-known transient failures that exhausted their retries on earlier publishers.
-A terminal or unknown error requires manual recovery. Later receipts for the
-same reference wait for the missing phase. Use the app server's database
-configuration to inspect gaps or requeue a parked sequence after fixing the
-underlying issue.
+The publisher parks a live receipt after a terminal error or 24 failures.
+Parked transient failures retry hourly for live conversations. This includes
+temporarily unavailable archive reads during verification. Maintenance also
+reschedules known transient failures that exhausted retries on earlier
+publishers. Immutable archive conflicts and unknown errors require manual
+recovery. Later receipts for the same reference wait for the missing phase.
+Use the app server's database configuration to inspect gaps or requeue a
+parked sequence after fixing the underlying issue.
 
 ```bash
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list
@@ -90,9 +91,10 @@ After seven days, published receipts are eligible for compaction into one
 PostgreSQL row per reference. Replay checks and forwarded receipt validation
 need the phase evidence, such as input digests and event identifiers, even
 when object storage is unavailable. The database retains that compacted evidence
-for the life of the conversation. Cleanup purges published receipts for deleted
-conversations. It preserves unpublished receipts through deletion so the
-publisher can deliver the recorded evidence in phase order when storage recovers.
+for the life of the conversation. Queued receipts can still publish after
+deletion. A deleted conversation's parked gaps wait for an explicit retry, and
+each failed attempt parks the receipt again. The database retains unpublished
+evidence in phase order and purges the database copies once they are published.
 
 # Areas that are BRITTLE!
 

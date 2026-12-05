@@ -13,10 +13,14 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import Forbidden, ServiceUnavailable
 from google.auth.exceptions import RefreshError
+from sqlalchemy import select
 
 from openhands.app_server import trajectory_archive
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
+)
+from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
+    StoredConversationMetadata,
 )
 from openhands.app_server.errors import AuthError
 from openhands.app_server.event.aws_event_service import AwsEventServiceInjector
@@ -458,6 +462,50 @@ async def test_cloud_forwards_during_archive_outage_and_publishes_receipts_after
 
 
 @pytest.mark.asyncio
+async def test_ingress_retries_an_unavailable_published_object(
+    monkeypatch, tmp_path, app_db_session, async_session_maker
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+
+    class UnavailableAfterWrite(archive.DirectoryStore):
+        available = False
+
+        def get(self, ref):
+            if not self.available:
+                raise FileNotFoundError('Temporary verification outage')
+            return super().get(ref)
+
+    store = UnavailableAfterWrite(tmp_path)
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    monkeypatch.setattr(trajectory_ingress_outbox, '_MAX_FAILURES', 1)
+    ingress = trajectory_router.TrajectoryIngress(uuid4(), 'owner', uuid4())
+    await ingress.write('requested', {})
+    outage = datetime.now(UTC)
+    assert await trajectory_ingress_outbox.publish_next_ingress(
+        trajectory_router.publish_ingress, now=outage
+    )
+    assert await ingress.read_archive('requested') is not None
+    async with async_session_maker() as session:
+        row = await session.scalar(
+            select(trajectory_ingress_outbox.StoredTrajectoryIngress)
+        )
+        assert row.parked and row.retry_scheduled and row.parked_reason == 'HTTP 503'
+
+    store.available = True
+    assert await trajectory_ingress_outbox.publish_next_ingress(
+        trajectory_router.publish_ingress,
+        now=outage + trajectory_ingress_outbox._PARKED_RETRY_DELAY,
+    )
+    async with async_session_maker() as session:
+        row = await session.scalar(
+            select(trajectory_ingress_outbox.StoredTrajectoryIngress)
+        )
+        assert row.published and not row.parked
+
+
+@pytest.mark.asyncio
 async def test_direct_completion_requires_prior_acceptance(monkeypatch, tmp_path):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
@@ -781,6 +829,76 @@ async def test_s3_watermark_distinguishes_a_missing_bucket_from_an_empty_archive
         assert s3.get_object.call_args.kwargs['Bucket'] == 'tenant-minio'
     s3_client.assert_called_with('http://configured-minio:9000')
     gcs_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
+    monkeypatch, app_db_session, async_session_maker
+):
+    endpoint = os.environ.get('TEST_TRAJECTORY_S3_ENDPOINT')
+    if not endpoint:
+        pytest.skip('Set TEST_TRAJECTORY_S3_ENDPOINT to use a disposable MinIO server')
+    pytest.importorskip('openhands.agent_server.persistence.trajectory_archive')
+    bucket = f'trajectory-test-{uuid4().hex}'
+    probe_clock = Mock(return_value=100)
+    monkeypatch.setattr(trajectory_archive, 'monotonic', probe_clock)
+    event = AwsEventServiceInjector(bucket_name=bucket, endpoint_url=endpoint)
+    monkeypatch.setattr(
+        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
+    )
+    outbox = trajectory_ingress_outbox
+    monkeypatch.setattr(outbox, '_MAX_FAILURES', 1)
+    ingress = trajectory_router.TrajectoryIngress(uuid4(), 'owner', uuid4())
+    async with async_session_maker.begin() as session:
+        session.add(
+            StoredConversationMetadata(conversation_id=str(ingress.conversation_id))
+        )
+    await ingress.write('requested', {'proof': 'expected'})
+    await ingress.write('accepted', {})
+    outage = datetime.now(UTC)
+    publish = trajectory_router.publish_ingress
+    assert await outbox.publish_next_ingress(publish, now=outage)
+    row = outbox.StoredTrajectoryIngress
+    async with async_session_maker.begin() as session:
+        gap = await session.scalar(select(row).where(row.parked))
+        assert gap.parked_reason == 'HTTP 503' and gap.retry_scheduled
+        sequence = gap.sequence
+        conversation = await session.get(
+            StoredConversationMetadata, str(ingress.conversation_id)
+        )
+        conversation.deleted_at = outage
+
+    client = trajectory_router._get_shared_s3_client(endpoint)
+    client.create_bucket(Bucket=bucket)
+    probe_clock.return_value += trajectory_archive._S3_PROBE_ERROR_TTL
+    key = f'users/owner/trajectory-pilot/{ingress.conversation_id.hex}/ingress/{ingress.reference.hex}/requested.json'
+    conflicting = b'{"proof":"different"}'
+    client.put_object(Bucket=bucket, Key=key, Body=conflicting)
+    retry_at = outage + outbox._PARKED_RETRY_DELAY
+    assert not await outbox.publish_next_ingress(publish, now=retry_at)
+    assert await outbox.retry_parked_ingress(sequence)
+    assert await outbox.publish_next_ingress(publish, now=retry_at)
+    async with async_session_maker() as session:
+        gap = await session.get(row, sequence)
+        assert (
+            gap.parked and not gap.retry_scheduled and gap.parked_reason == 'HTTP 409'
+        )
+    with client.get_object(Bucket=bucket, Key=key)['Body'] as body:
+        assert body.read() == conflicting
+    assert await ingress.read('requested') == {'proof': 'expected'}
+    assert not await outbox.publish_next_ingress(
+        publish, now=retry_at + timedelta(days=1)
+    )
+
+    client.delete_object(Bucket=bucket, Key=key)
+    assert await outbox.retry_parked_ingress(sequence)
+    for phase in ('requested', 'accepted'):
+        assert await outbox.publish_next_ingress(publish, now=retry_at)
+        assert (await ingress.read_archive(phase))['phase'] == phase
+    await outbox.maintain_ingress_outbox(now=retry_at)
+    assert await ingress.read('requested') is None
+    assert await ingress.read('accepted') is None
+    assert (await ingress.read_archive('requested'))['proof'] == 'expected'
 
 
 @pytest.mark.asyncio

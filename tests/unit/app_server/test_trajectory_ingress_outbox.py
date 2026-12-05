@@ -252,8 +252,8 @@ async def test_deleted_gaps_keep_evidence_and_have_separate_backlog(
     async def unavailable(_entry):
         raise HTTPException(error_code)
 
-    async def assert_backlog(live, deleted):
-        await outbox.maintain_ingress_outbox(now=now)
+    async def assert_backlog(live, deleted, at=now):
+        await outbox.maintain_ingress_outbox(now=at)
         records = [
             record
             for record in caplog.records
@@ -291,12 +291,18 @@ async def test_deleted_gaps_keep_evidence_and_have_separate_backlog(
     assert await outbox.enqueue_ingress(
         'owner', conversation, reference, 'accepted', evidence
     )
+    recovery_at = now + outbox._PARKED_RETRY_DELAY
+    assert not await outbox.publish_next_ingress(unavailable, now=recovery_at)
     await assert_backlog(live=0, deleted=1)
     await outbox.print_ingress_gaps()
     assert capsys.readouterr().out == ''
     await outbox.print_ingress_gaps(deleted=True)
     deleted_gap = capsys.readouterr().out
-    assert f'phase=requested attempts=1 reason=HTTP {error_code}' in deleted_gap
+    assert (
+        f'phase=requested attempts=1 reason=HTTP {error_code} retry_at=manual'
+        in deleted_gap
+    )
+    sequence = int(deleted_gap.split()[0].split('=')[1])
     assert (
         await outbox.read_ingress('owner', conversation, reference, 'requested')
         == evidence
@@ -305,20 +311,26 @@ async def test_deleted_gaps_keep_evidence_and_have_separate_backlog(
         await outbox.read_ingress('owner', conversation, reference, 'accepted')
         == evidence
     )
+    async with async_session_maker() as session:
+        gap = await session.get(outbox.StoredTrajectoryIngress, sequence)
+        assert gap.parked and not gap.retry_scheduled
 
     recovered = []
 
     async def available(entry):
         recovered.append(entry.phase)
 
-    recovery_at = now + outbox._PARKED_RETRY_DELAY
-    assert not await outbox.publish_next_ingress(
-        available, now=recovery_at - timedelta(seconds=1)
-    )
-    if error_code == 409:
-        assert not await outbox.publish_next_ingress(available, now=recovery_at)
-        sequence = int(deleted_gap.split()[0].split('=')[1])
-        assert await outbox.retry_parked_ingress(sequence)
+    monkeypatch.setattr(outbox, '_MAX_FAILURES', 24)
+    assert await outbox.retry_parked_ingress(sequence)
+    assert await outbox.publish_next_ingress(unavailable, now=recovery_at)
+    async with async_session_maker() as session:
+        gap = await session.get(outbox.StoredTrajectoryIngress, sequence)
+        assert gap.parked and not gap.retry_scheduled
+    for day in (1, 2, 30):
+        later = recovery_at + timedelta(days=day)
+        await assert_backlog(live=0, deleted=1, at=later)
+        assert not await outbox.publish_next_ingress(available, now=later)
+    assert await outbox.retry_parked_ingress(sequence)
     assert await outbox.publish_next_ingress(available, now=recovery_at)
     assert await outbox.publish_next_ingress(available, now=recovery_at)
     assert recovered == ['requested', 'accepted']
@@ -488,14 +500,36 @@ async def test_migration_adopts_a_preexisting_parked_gap(
     assert not await outbox.publish_next_ingress(publish)
 
 
-async def test_maintenance_resumes_only_known_exhausted_transient_gaps(
-    async_session_maker,
+async def test_maintenance_resumes_only_known_live_exhausted_transient_gaps(
+    async_session_maker, monkeypatch
 ):
     row = outbox.StoredTrajectoryIngress
     transient = {'HTTP 408', 'HTTP 425', 'HTTP 429', 'HTTP 503', 'TimeoutError'}
     terminal = {'HTTP 404', 'HTTP 409', 'unknown', None}
     now = datetime.now(UTC)
+    deleted_conversation = uuid4()
+    monkeypatch.setattr(outbox, '_CLEANUP_BATCH_SIZE', len(transient))
     async with async_session_maker.begin() as session:
+        session.add(
+            StoredConversationMetadata(
+                conversation_id=str(deleted_conversation), deleted_at=now
+            )
+        )
+        session.add_all(
+            row(
+                owner='owner',
+                conversation_id=deleted_conversation,
+                reference=uuid4(),
+                phase='requested',
+                evidence={'proof': 'deleted'},
+                parked=True,
+                parked_reason='HTTP 503',
+                failures=25,
+                ready_at=now,
+            )
+            for _ in transient
+        )
+        await session.flush()
         session.add_all(
             row(
                 owner='owner',
@@ -520,8 +554,14 @@ async def test_maintenance_resumes_only_known_exhausted_transient_gaps(
     while await outbox.publish_next_ingress(publish, now=now):
         pass
     assert published == transient
+    await outbox.maintain_ingress_outbox(now=now + timedelta(hours=2))
+    assert not await outbox.publish_next_ingress(publish, now=now + timedelta(hours=2))
     async with async_session_maker() as session:
-        remaining = await session.scalars(select(row.parked_reason).where(row.parked))
+        remaining = await session.scalars(
+            select(row.parked_reason).where(
+                row.parked, row.conversation_id != deleted_conversation
+            )
+        )
         assert set(remaining) == terminal
 
 

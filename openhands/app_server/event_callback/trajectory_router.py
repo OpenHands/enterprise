@@ -261,7 +261,10 @@ class TrajectoryIngress:
             raise _retryable('Unable to read trajectory ingress', exc) from exc
 
     async def write_archive(self, phase: str, evidence: dict[str, Any]) -> None:
-        from openhands.agent_server.persistence.trajectory_archive import _persist
+        from openhands.agent_server.persistence.trajectory_archive import (
+            ObjectUnavailable,
+            _persist,
+        )
         from openhands.sdk.observability.trajectory_journal import encode
 
         data = encode(
@@ -276,6 +279,8 @@ class TrajectoryIngress:
             await asyncio.to_thread(
                 lambda: _persist(self._store(), self._key(phase), data)
             )
+        except ObjectUnavailable as exc:
+            raise _retryable('Unable to verify trajectory ingress', exc) from exc
         except ValueError as exc:
             raise HTTPException(
                 status.HTTP_409_CONFLICT, 'Trajectory ingress reference conflicts'

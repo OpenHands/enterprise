@@ -183,11 +183,12 @@ async def publish_next_ingress(
     async with sessions.begin() as session:
         row = StoredTrajectoryIngress
         earlier = aliased(row)
+        deleted = _deleted_conversation(row)
         statement = (
-            select(row)
+            select(row, deleted.label('conversation_deleted'))
             .where(
                 ~row.published,
-                ~row.parked | row.retry_scheduled,
+                ~row.parked | (row.retry_scheduled & ~deleted),
                 row.ready_at <= due,
                 ~exists().where(
                     ~earlier.published,
@@ -201,9 +202,10 @@ async def publish_next_ingress(
             .limit(1)
             .with_for_update(skip_locked=True)
         )
-        entry = await session.scalar(statement)
-        if entry is None:
+        selected = (await session.execute(statement)).one_or_none()
+        if selected is None:
             return False
+        entry, conversation_deleted = selected
         was_gap = entry.parked or entry.parked_reason is not None
         entry.retry_scheduled = False
         try:
@@ -216,8 +218,12 @@ async def publish_next_ingress(
                 code is not None and code < 500 and code not in _RETRYABLE_CLIENT_ERRORS
             )
             reason = f'HTTP {code}' if code is not None else type(exc).__name__
-            entry.parked = terminal or entry.failures >= _MAX_FAILURES
-            entry.retry_scheduled = entry.parked and not terminal
+            entry.parked = (
+                terminal or conversation_deleted or entry.failures >= _MAX_FAILURES
+            )
+            entry.retry_scheduled = (
+                entry.parked and not terminal and not conversation_deleted
+            )
             delay = (
                 _PARKED_RETRY_DELAY
                 if entry.retry_scheduled
@@ -311,7 +317,8 @@ async def print_ingress_gaps(after_sequence: int = 0, *, deleted: bool = False) 
             .limit(_GAP_LIST_PAGE_SIZE)
         )
         for sequence, phase, failures, reason, parked, scheduled, ready_at in gaps:
-            retry_at = ready_at.isoformat() if not parked or scheduled else 'manual'
+            automatic = not parked or (scheduled and not deleted)
+            retry_at = ready_at.isoformat() if automatic else 'manual'
             print(
                 f'sequence={sequence} phase={phase} attempts={failures} '
                 f'reason={reason or "unknown"} retry_at={retry_at}'
@@ -338,6 +345,22 @@ def _report_gap_metrics(live_count: int, deleted_count: int) -> None:
     )
 
 
+async def _hold_deleted_parked_gaps(session: AsyncSession) -> None:
+    row = StoredTrajectoryIngress
+    scheduled = (
+        select(row.sequence)
+        .where(
+            ~row.published, row.parked, row.retry_scheduled, _deleted_conversation(row)
+        )
+        .order_by(row.ready_at, row.sequence)
+        .limit(_CLEANUP_BATCH_SIZE)
+        .with_for_update(skip_locked=True)
+    )
+    await session.execute(
+        update(row).where(row.sequence.in_(scheduled)).values(retry_scheduled=False)
+    )
+
+
 async def _resume_exhausted_transient_gaps(session: AsyncSession) -> None:
     row = StoredTrajectoryIngress
     code = cast(func.substring(row.parked_reason, r'^HTTP ([0-9]{3})$'), Integer)
@@ -347,6 +370,7 @@ async def _resume_exhausted_transient_gaps(session: AsyncSession) -> None:
             _unresolved_gap(),
             row.parked,
             ~row.retry_scheduled,
+            ~_deleted_conversation(row),
             row.failures > _MAX_FAILURES,
             row.parked_reason != 'unknown',
             ~row.parked_reason.startswith('HTTP ')
@@ -372,6 +396,7 @@ async def maintain_ingress_outbox(*, now: datetime | None = None) -> None:
             select(func.pg_try_advisory_xact_lock(_CLEANUP_LOCK))
         ):
             return
+        await _hold_deleted_parked_gaps(session)
         await _resume_exhausted_transient_gaps(session)
         published_at = func.coalesce(row.published_at, row.ready_at)
         rows = await session.scalars(
