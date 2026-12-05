@@ -5984,7 +5984,7 @@
     "ca": "Requereix confirmació"
   },
   "SETTINGS$VERIFICATION_REQUIRE_CONFIRMATION_HINT": {
-    "en": "Locks these settings for members: they can't turn off confirmation mode or choose a weaker security analyzer. New conversations start with at least this policy. Conversations already running are updated on a best-effort basis when their sandbox next resumes; a running conversation's policy is not locked.",
+    "en": "Lock these verification settings for all new conversations in this organization.",
     "ja": "メンバーに対してこれらの設定をロックします。メンバーは確認モードをオフにしたり、より弱いセキュリティアナライザーを選択したりできません。新しい会話は少なくともこのポリシーで開始されます。実行中の会話は、サンドボックスが次に再開されたときにベストエフォートで更新されます。実行中の会話のポリシーはロックされません。",
     "zh-CN": "为成员锁定这些设置：他们无法关闭确认模式，也无法选择更弱的安全分析器。新对话至少以此策略开始。正在运行的对话会在其沙盒下次恢复时尽力更新；正在运行的对话的策略不会被锁定。",
     "zh-TW": "為成員鎖定這些設定：他們無法關閉確認模式，也無法選擇更弱的安全分析器。新對話至少以此原則開始。正在執行的對話會在其沙盒下次恢復時盡力更新；正在執行的對話的原則不會被鎖定。",
