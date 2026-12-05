@@ -186,9 +186,26 @@ async def test_keycloak_callback_connection_failure_is_retryable(
         ),
     ],
 )
-async def test_keycloak_callback_litellm_lookup_failure_is_retryable(
-    mock_request, mock_background_tasks, create_keycloak_user_info, lookup_error
+@pytest.mark.parametrize(
+    ('link_provider', 'instruction'),
+    [
+        pytest.param(None, 'Start sign-in again.', id='sign-in'),
+        pytest.param('github', 'Connect your provider again.', id='provider-link'),
+    ],
+)
+async def test_keycloak_callback_litellm_lookup_failure_requires_a_fresh_flow(
+    mock_request,
+    mock_background_tasks,
+    create_keycloak_user_info,
+    lookup_error,
+    link_provider,
+    instruction,
 ):
+    oauth_state = (
+        _create_link_state('https://app.example.test', link_provider)
+        if link_provider
+        else 'test_state'
+    )
     with (
         patch('server.routes.auth.token_manager') as mock_token_manager,
         patch('server.routes.auth.UserStore') as mock_user_store,
@@ -209,15 +226,17 @@ async def test_keycloak_callback_litellm_lookup_failure_is_retryable(
         with pytest.raises(HTTPException) as exc_info:
             await keycloak_callback(
                 code='test_code',
-                state='test_state',
+                state=oauth_state,
                 request=mock_request,
                 background_tasks=mock_background_tasks,
                 user_authorizer=create_mock_user_authorizer(),
             )
 
     assert exc_info.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
-    assert exc_info.value.headers == {'Retry-After': '1'}
-    assert 'temporarily unavailable' in exc_info.value.detail
+    assert 'Retry-After' not in (exc_info.value.headers or {})
+    assert exc_info.value.detail == (
+        f'Authentication service temporarily unavailable. {instruction}'
+    )
 
 
 @pytest.mark.asyncio

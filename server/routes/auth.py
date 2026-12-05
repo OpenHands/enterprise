@@ -373,10 +373,12 @@ async def keycloak_callback(
             'keycloak_callback:user_lookup_unavailable',
             extra={'user_id': user_id, 'error': str(exc)},
         )
+        restart_instruction = (
+            'Connect your provider again.' if link_provider else 'Start sign-in again.'
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail='Authentication service temporarily unavailable',
-            headers={'Retry-After': '1'},
+            detail=f'Authentication service temporarily unavailable. {restart_instruction}',
         ) from exc
     is_new_user: bool = False
     if not user:
