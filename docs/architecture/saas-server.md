@@ -61,6 +61,41 @@ copyable invite links instead).
 | `SMTP_USE_TLS` | StartTLS upgrade (ignored if SSL) | `true` |
 
 
+### Trajectory ingress outbox
+
+The Cloud trajectory publisher reports PostgreSQL publication gaps to DogStatsD
+as `openhands.trajectory_ingress.unresolved_gaps`, with `conversation_state`
+set to `live` or `deleted`. Each value is a database-wide snapshot. Use the latest
+or maximum value across replicas. The `trajectory_ingress_gap_backlog` JSON log
+reports the same counts as `unresolved_gap_count` and `deleted_gap_count`.
+The `trajectory_ingress_gap_parked` and `trajectory_ingress_gap_recovered` logs
+identify individual gaps by outbox sequence.
+
+The publisher parks a live receipt after a terminal error or 24 failures.
+Parked transient failures retry hourly for live conversations. This includes
+temporarily unavailable archive reads during verification. Maintenance also
+reschedules known transient failures that exhausted retries on earlier
+publishers. Immutable archive conflicts and unknown errors require manual
+recovery. Later receipts for the same reference wait for the missing phase.
+Use the app server's database configuration to inspect gaps or requeue a
+parked sequence after fixing the underlying issue.
+
+```bash
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --after-sequence 123
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --deleted
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox 123
+```
+
+After seven days, published receipts are eligible for compaction into one
+PostgreSQL row per reference. Replay checks and forwarded receipt validation
+need the phase evidence, such as input digests and event identifiers, even
+when object storage is unavailable. The database retains that compacted evidence
+for the life of the conversation. Queued receipts can still publish after
+deletion. A deleted conversation's parked gaps wait for an explicit retry, and
+each failed attempt parks the receipt again. The database retains unpublished
+evidence in phase order and purges the database copies once they are published.
+
 # Areas that are BRITTLE!
 
 ## User ID vs User Token

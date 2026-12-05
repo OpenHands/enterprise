@@ -24,6 +24,7 @@ class AppConversationStartTaskService(ABC):
         sort_order: AppConversationStartTaskSortOrder = AppConversationStartTaskSortOrder.CREATED_AT_DESC,
         page_id: str | None = None,
         limit: int = 100,
+        requested_conversation_id__eq: UUID | None = None,
     ) -> AppConversationStartTaskPage:
         """Search for conversation start tasks."""
 

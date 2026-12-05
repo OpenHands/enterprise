@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import os
 import warnings
@@ -46,7 +47,32 @@ def combine_lifespans(*lifespans):
     return combined_lifespan
 
 
-lifespans = [mcp_app.lifespan, get_app_lifespan_service().lifespan]
+@contextlib.asynccontextmanager
+async def trajectory_ingress_lifespan(app: FastAPI):
+    task = None
+    if os.environ.get('OPENHANDS_TRAJECTORY_CLOUD_IDS', '').strip():
+        from openhands.app_server.event_callback.trajectory_ingress_outbox import (
+            publish_ingress_outbox,
+        )
+        from openhands.app_server.event_callback.trajectory_router import (
+            publish_ingress,
+        )
+
+        task = asyncio.create_task(publish_ingress_outbox(publish_ingress))
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+lifespans = [
+    mcp_app.lifespan,
+    get_app_lifespan_service().lifespan,
+    trajectory_ingress_lifespan,
+]
 
 
 app = FastAPI(

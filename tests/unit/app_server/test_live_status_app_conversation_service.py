@@ -5578,6 +5578,60 @@ class TestLiveStatusAppConversationService:
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
 
+    @pytest.mark.parametrize(
+        ('marker', 'detail'),
+        [
+            ('capture-disabled', 'Trajectory capture is disabled in Agent Server'),
+            (None, 'Sandbox trajectory ingress precondition failed'),
+        ],
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_app_conversation_distinguishes_sandbox_capture_disabled(
+        self,
+        mock_conversation_info_class,
+        mock_remote_workspace_class,
+        marker,
+        detail,
+        monkeypatch,
+    ):
+        from openhands.app_server.event_callback import trajectory_router
+
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        ingress = AsyncMock(spec=trajectory_router.TrajectoryIngress)
+        ingress.reference = uuid4()
+        ingress.dispatch.return_value = True
+        monkeypatch.setattr(trajectory_router, 'enrolled', lambda _: True)
+        monkeypatch.setattr(trajectory_router, 'TrajectoryIngress', lambda *_: ingress)
+        headers = {'X-OpenHands-Trajectory-Error': marker} if marker else {}
+        self.mock_httpx_client.post = AsyncMock(
+            return_value=httpx.Response(
+                412,
+                headers=headers,
+                request=httpx.Request(
+                    'POST', 'http://agent-server:8000/api/conversations'
+                ),
+            )
+        )
+
+        tasks = [
+            task
+            async for task in self.service._start_app_conversation(
+                AppConversationStartRequest(title='Trajectory start')
+            )
+        ]
+
+        assert tasks[-1].status == AppConversationStartTaskStatus.ERROR
+        assert tasks[-1].detail == detail
+        assert ingress.write.await_args.args[0] == 'cancelled'
+        ingress.ambiguous.assert_not_awaited()
+
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
     )

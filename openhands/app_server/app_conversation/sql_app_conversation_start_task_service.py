@@ -34,6 +34,7 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
@@ -114,6 +115,7 @@ class SQLAppConversationStartTaskService(AppConversationStartTaskService):
         sort_order: AppConversationStartTaskSortOrder = AppConversationStartTaskSortOrder.CREATED_AT_DESC,
         page_id: str | None = None,
         limit: int = 100,
+        requested_conversation_id__eq: UUID | None = None,
     ) -> AppConversationStartTaskPage:
         """Search for conversation start tasks."""
         query = select(StoredAppConversationStartTask).where(
@@ -131,6 +133,19 @@ class SQLAppConversationStartTaskService(AppConversationStartTaskService):
             query = query.where(
                 StoredAppConversationStartTask.app_conversation_id
                 == conversation_id__eq
+            )
+
+        if requested_conversation_id__eq is not None:
+            request_id = sql_cast(StoredAppConversationStartTask.request, JSON)[
+                'conversation_id'
+            ].as_string()
+            query = query.where(
+                request_id.in_(
+                    (
+                        str(requested_conversation_id__eq),
+                        requested_conversation_id__eq.hex,
+                    )
+                )
             )
 
         # Apply created_at__gte filter
