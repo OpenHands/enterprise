@@ -37,6 +37,9 @@ from openhands.app_server.settings.settings_models import (
     Settings,
 )
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    VerificationRequirementError,
+)
 from openhands.app_server.shared import server_config
 from openhands.app_server.user_auth import (
     get_provider_tokens,
@@ -497,6 +500,13 @@ async def store_settings(
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={'message': 'Settings stored'},
+        )
+    except VerificationRequirementError as e:
+        # The org's *Require confirmation* floor: a member may not save weaker
+        # verification settings than the organization default.
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={'error': str(e), 'code': e.code},
         )
     except ValueError as e:
         # Validation errors (e.g., invalid marketplace data) return 400

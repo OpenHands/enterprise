@@ -25,6 +25,7 @@ type OrganizationSettingsResponse = Pick<
   | "conversation_settings"
   | "search_api_key"
   | "llm_api_key_set"
+  | "require_verification_confirmation"
 >;
 
 export type OrganizationAppSettingsResponse = {

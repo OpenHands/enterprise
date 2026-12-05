@@ -230,4 +230,15 @@ export type Settings = {
   inherited_marketplaces?: MarketplaceRegistration[];
   updated_at?: string;
   default_sandbox_spec_id?: string | null;
+  // Personal settings (SaaS): the floor an org's "Require confirmation" puts
+  // on confirmation_mode / security_analyzer. The server has already applied
+  // it to conversation_settings; null/absent when the org sets none.
+  org_verification_requirement?: OrgVerificationRequirement | null;
+  // Organization default settings (SaaS): the org's "Require confirmation".
+  require_verification_confirmation?: boolean;
+};
+
+export type OrgVerificationRequirement = {
+  confirmation_mode: boolean;
+  security_analyzer: string | null;
 };

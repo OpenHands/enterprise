@@ -11,6 +11,9 @@ from sqlalchemy.exc import IntegrityError
 from openhands.analytics import get_analytics_service
 from openhands.app_server.settings.settings_models import agent_llm
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    VerificationRequirementError,
+)
 from openhands.app_server.user_auth import get_user_id, get_user_settings_store
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import (
@@ -421,6 +424,7 @@ async def update_org_defaults_settings(
             'conversation_settings_diff',
             'search_api_key',
             'llm_api_key',
+            'require_verification_confirmation',
         }
         invalid_fields = settings.updated_fields() - allowed_fields
         if invalid_fields:
@@ -450,6 +454,11 @@ async def update_org_defaults_settings(
     except OrgNotFoundError as e:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e),
+        ) from e
+    except VerificationRequirementError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(e),
         ) from e
     except OrgDatabaseError:
@@ -946,6 +955,12 @@ async def update_org(
 
         return OrgResponse.from_org(updated_org, credits=credits, user_id=user_id)
 
+    except VerificationRequirementError as e:
+        # A ValueError subclass: handled before the not-found mapping below.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(e),
+        ) from e
     except ValueError as e:
         # Organization not found
         raise HTTPException(
