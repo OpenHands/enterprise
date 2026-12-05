@@ -10,6 +10,7 @@ advertised).
 """
 
 import importlib.metadata
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,8 +24,10 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     SandboxSpecInfo,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
+    APP_SERVER_ONLY_ENV_VARS,
     _bundled_agent_server_version,
     agent_profile_spec_lookup,
+    get_agent_server_env,
     get_agent_server_image,
     is_custom_sandbox_spec,
     resolve_sandbox_spec,
@@ -351,3 +354,39 @@ async def test_unresolvable_profile_does_not_block_a_direct_sandbox_start():
     context.get_user_info = AsyncMock(side_effect=HTTPException(404))
 
     assert await effective_agent_profile_sandbox_spec_id(context) is None
+
+
+# --- App Server-only secrets never reach an agent server ---
+
+
+@pytest.mark.parametrize('name', sorted(APP_SERVER_ONLY_ENV_VARS))
+def test_agent_server_env_never_carries_app_server_only_settings(monkeypatch, name):
+    """Even when named explicitly through OH_AGENT_SERVER_ENV."""
+    monkeypatch.setenv(name, 'app-server-secret')
+    monkeypatch.setenv('LLM_TIMEOUT', '30')
+    monkeypatch.setenv(
+        'OH_AGENT_SERVER_ENV',
+        json.dumps({name: 'forwarded-secret', 'OTHER_SETTING': 'kept'}),
+    )
+
+    env = get_agent_server_env()
+
+    assert name not in env
+    assert env['LLM_TIMEOUT'] == '30'
+    assert env['OTHER_SETTING'] == 'kept'
+
+
+@pytest.mark.parametrize(
+    'name', ['OH_MANAGED_CONFIRMATION', 'OH_CONFIRMATION_ATTESTATION_JWKS']
+)
+def test_agent_server_env_never_carries_managed_launch_settings(monkeypatch, name):
+    """Only the trusted launch path sets them, never OH_AGENT_SERVER_ENV."""
+    monkeypatch.setenv('OH_AGENT_SERVER_ENV', json.dumps({name: '1'}))
+
+    assert name not in get_agent_server_env()
+
+
+def test_app_server_only_settings_are_the_attestation_signer_settings():
+    from server.auth.confirmation_attestation import KEY_ID_ENV, PRIVATE_KEY_ENV
+
+    assert APP_SERVER_ONLY_ENV_VARS == {PRIVATE_KEY_ENV, KEY_ID_ENV}

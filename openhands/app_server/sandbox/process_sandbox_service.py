@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.agent_server.utils import utc_now
 from openhands.app_server.errors import SandboxError
+from openhands.app_server.sandbox.managed_confirmation import strip_reserved_env
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     ExposedUrl,
@@ -132,6 +133,10 @@ class ProcessSandboxService(SandboxService):
         env.update(sandbox_spec.initial_env)
         if extra_env:
             env.update(extra_env)
+        # The process inherits the App Server's environment: drop its secrets
+        # and the managed-confirmation settings. A process sandbox shares the
+        # App Server's OS account, so it is never launched managed.
+        strip_reserved_env(env)
         env['SESSION_API_KEY'] = session_api_key
 
         # Prepare command arguments

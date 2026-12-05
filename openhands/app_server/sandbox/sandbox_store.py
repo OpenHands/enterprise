@@ -95,6 +95,13 @@ class StoredSandbox(Base):
     session_api_key: Mapped[SecretStr | None] = mapped_column(
         StoredSecretStr, nullable=True
     )
+    # The attestation key id the agent server was last initialized to trust in
+    # managed tool-confirmation mode; NULL when it was launched unmanaged, or
+    # before the column. Set only by the trusted launch path
+    # (managed_confirmation.py).
+    managed_confirmation_key_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         UtcDateTime, server_default=func.now(), index=True
     )

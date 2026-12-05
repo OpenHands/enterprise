@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 
 from openhands.agent_server import env_parser
 from openhands.app_server.errors import SandboxError
+from openhands.app_server.sandbox.managed_confirmation import (
+    APP_SERVER_ONLY_ENV_VARS,  # noqa: F401 - re-exported
+    strip_reserved_env,
+)
 from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     SandboxSpecInfo,
@@ -285,4 +289,7 @@ def get_agent_server_env() -> dict[str, str]:
     explicit_env = env_parser.from_env(dict[str, str], 'OH_AGENT_SERVER_ENV')
     result.update(explicit_env)
 
-    return result
+    # Neither the App Server's signer settings nor the managed-confirmation
+    # launch settings may come from here; only the trusted launch path sets
+    # the latter (managed_confirmation.py).
+    return strip_reserved_env(result)

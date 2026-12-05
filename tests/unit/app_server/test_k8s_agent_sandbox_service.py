@@ -13,6 +13,7 @@ Kubernetes calls mocked. Focus areas:
 """
 
 import copy
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1122,3 +1123,280 @@ async def test_start_persists_credential_organization(k8s, db_session):
     stored = await db_session.get(StoredSandbox, sandbox.id)
     assert stored.credential_org_id == org_id
     assert sandbox.credential_org_id == org_id
+
+
+# ---------------------------------------------------------------------------
+# Managed tool confirmation at launch (opt-in)
+# ---------------------------------------------------------------------------
+
+MANAGED_KID = 'attest-kid-1'
+PUBLIC_JWKS = {
+    'keys': [
+        {
+            'kty': 'EC',
+            'crv': 'P-256',
+            'x': 'synthetic-x',
+            'y': 'synthetic-y',
+            'kid': MANAGED_KID,
+            'alg': 'ES256',
+            'use': 'sig',
+        }
+    ]
+}
+
+
+def _managed_launch(key_id: str = MANAGED_KID):
+    from openhands.app_server.sandbox.managed_confirmation import (
+        ManagedConfirmationLaunch,
+    )
+
+    jwks = copy.deepcopy(PUBLIC_JWKS)
+    jwks['keys'][0]['kid'] = key_id
+    return ManagedConfirmationLaunch(key_id=key_id, jwks=jwks)
+
+
+def _launch_patch(launch):
+    from openhands.app_server.sandbox import managed_confirmation
+
+    return patch.object(
+        managed_confirmation,
+        'get_managed_confirmation_launch',
+        return_value=launch,
+    )
+
+
+def _selected(key_id: str | None = MANAGED_KID):
+    from openhands.app_server.sandbox.managed_confirmation import (
+        managed_launch_selected,
+    )
+
+    return managed_launch_selected(key_id)
+
+
+class TestManagedConfirmationLaunch:
+    @pytest.mark.asyncio
+    async def test_managed_launch_sends_only_the_flag_and_public_jwks(
+        self, k8s, db_session
+    ):
+        agent_server = FakeAgentServer()
+        with _launch_patch(_managed_launch()), _selected():
+            sandbox = await _service(
+                db_session, k8s, httpx_client=agent_server
+            ).start_sandbox()
+
+        body = agent_server.init_post_bodies[0]
+        InitRequest.model_validate(body)
+        env = body['env']
+        assert env['OH_MANAGED_CONFIRMATION'] == '1'
+        jwks = json.loads(env['OH_CONFIRMATION_ATTESTATION_JWKS'])
+        assert jwks == PUBLIC_JWKS
+        assert 'd' not in jwks['keys'][0]
+        assert 'CONFIRMATION_ATTESTATION_PRIVATE_KEY' not in env
+        assert 'CONFIRMATION_ATTESTATION_KEY_ID' not in env
+        # The row and the (internal) sandbox info record the trusted key.
+        assert sandbox.managed_confirmation_key_id == MANAGED_KID
+        assert 'managed_confirmation_key_id' not in sandbox.model_dump()
+        row = (
+            await db_session.execute(
+                select(StoredSandbox).where(StoredSandbox.id == sandbox.id)
+            )
+        ).scalar_one()
+        assert row.managed_confirmation_key_id == MANAGED_KID
+
+    @pytest.mark.asyncio
+    async def test_callers_and_specs_cannot_replace_the_managed_settings(
+        self, k8s, db_session, monkeypatch
+    ):
+        attacker = json.dumps({'keys': [{'kty': 'EC', 'kid': 'evil'}]})
+        monkeypatch.setenv(
+            'OH_AGENT_SERVER_ENV',
+            json.dumps(
+                {
+                    'OH_MANAGED_CONFIRMATION': '0',
+                    'OH_CONFIRMATION_ATTESTATION_JWKS': attacker,
+                }
+            ),
+        )
+        agent_server = FakeAgentServer()
+        service = _service(db_session, k8s, httpx_client=agent_server)
+        # An operator-edited spec that tries to switch managed mode off.
+        service.sandbox_spec_service.specs[0].initial_env.update(
+            {'OH_MANAGED_CONFIRMATION': '0'}
+        )
+        with _launch_patch(_managed_launch()), _selected():
+            await service.start_sandbox(
+                extra_env={
+                    'OH_MANAGED_CONFIRMATION': 'false',
+                    'OH_CONFIRMATION_ATTESTATION_JWKS': attacker,
+                    'CONFIRMATION_ATTESTATION_PRIVATE_KEY': 'leak',
+                }
+            )
+
+        env = agent_server.init_post_bodies[0]['env']
+        assert env['OH_MANAGED_CONFIRMATION'] == '1'
+        assert json.loads(env['OH_CONFIRMATION_ATTESTATION_JWKS']) == PUBLIC_JWKS
+        assert 'CONFIRMATION_ATTESTATION_PRIVATE_KEY' not in env
+
+    @pytest.mark.asyncio
+    async def test_unmanaged_launch_carries_no_managed_settings_from_any_source(
+        self, k8s, db_session
+    ):
+        agent_server = FakeAgentServer()
+        # Unmanaged start (no key selected): unchanged.
+        with _launch_patch(None):
+            sandbox = await _service(
+                db_session, k8s, httpx_client=agent_server
+            ).start_sandbox(
+                extra_env={
+                    'OH_MANAGED_CONFIRMATION': '1',
+                    'OH_CONFIRMATION_ATTESTATION_JWKS': json.dumps(PUBLIC_JWKS),
+                }
+            )
+
+        env = agent_server.init_post_bodies[0]['env']
+        assert 'OH_MANAGED_CONFIRMATION' not in env
+        assert 'OH_CONFIRMATION_ATTESTATION_JWKS' not in env
+        assert sandbox.managed_confirmation_key_id is None
+
+    @pytest.mark.asyncio
+    async def test_default_is_unmanaged_without_a_registered_provider(
+        self, k8s, db_session
+    ):
+        agent_server = FakeAgentServer()
+
+        sandbox = await _service(
+            db_session, k8s, httpx_client=agent_server
+        ).start_sandbox()
+
+        assert 'OH_MANAGED_CONFIRMATION' not in agent_server.init_post_bodies[0]['env']
+        assert sandbox.managed_confirmation_key_id is None
+
+    @pytest.mark.asyncio
+    async def test_rollout_on_does_not_manage_an_unrequested_sandbox(
+        self, k8s, db_session
+    ):
+        """Old callers (the sandbox API, the SDK) keep an unmanaged runtime:
+        a managed agent server would reject their conversations."""
+        agent_server = FakeAgentServer()
+        service = _service(db_session, k8s, httpx_client=agent_server)
+        with _launch_patch(_managed_launch()):
+            sandbox = await service.start_sandbox()
+            with _selected(None):
+                second = await service.start_sandbox()
+
+        for body in agent_server.init_post_bodies:
+            assert 'OH_MANAGED_CONFIRMATION' not in body['env']
+            assert 'OH_CONFIRMATION_ATTESTATION_JWKS' not in body['env']
+        assert sandbox.managed_confirmation_key_id is None
+        assert second.managed_confirmation_key_id is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'launch',
+        [None, _managed_launch('rotated-kid')],
+        ids=['launch-gone', 'key-changed'],
+    )
+    async def test_selected_managed_start_fails_closed_before_the_claim(
+        self, k8s, db_session, launch
+    ):
+        """Configuration changed after the conversation selected its key: no
+        warm pod is claimed, and nothing starts unmanaged."""
+        agent_server = FakeAgentServer()
+        service = _service(db_session, k8s, httpx_client=agent_server)
+
+        with _launch_patch(launch), _selected():
+            with pytest.raises(SandboxError, match='Cannot start a managed sandbox'):
+                await service.start_sandbox()
+
+        assert k8s.claimed == []
+        assert agent_server.init_post_bodies == []
+        rows = (await db_session.execute(select(StoredSandbox))).scalars().all()
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_resume_keeps_an_unmanaged_sandbox_unmanaged(
+        self, k8s, db_session, store
+    ):
+        """Turning the rollout on does not convert a running workload."""
+        stored = _stored()
+        stored.managed_confirmation_key_id = None
+        await store(stored)
+        k8s.add_claim(ready=SUSPENDED)
+        agent_server = FakeAgentServer()
+        service = _service(db_session, k8s, httpx_client=agent_server)
+
+        with _launch_patch(_managed_launch()), _selected():
+            assert await service.resume_sandbox(CLAIM_NAME) is True
+
+        env = agent_server.init_post_bodies[0]['env']
+        assert 'OH_MANAGED_CONFIRMATION' not in env
+        assert 'OH_CONFIRMATION_ATTESTATION_JWKS' not in env
+        assert stored.managed_confirmation_key_id is None
+
+    @pytest.mark.asyncio
+    async def test_resume_of_a_managed_sandbox_stays_managed_under_its_key(
+        self, k8s, db_session, store
+    ):
+        stored = _stored()
+        stored.managed_confirmation_key_id = MANAGED_KID
+        await store(stored)
+        k8s.add_claim(ready=SUSPENDED)
+        agent_server = FakeAgentServer()
+        service = _service(db_session, k8s, httpx_client=agent_server)
+
+        # Not requested here: resume follows the row, not the caller.
+        with _launch_patch(_managed_launch()):
+            assert await service.resume_sandbox(CLAIM_NAME) is True
+
+        env = agent_server.init_post_bodies[0]['env']
+        assert env['OH_MANAGED_CONFIRMATION'] == '1'
+        assert json.loads(env['OH_CONFIRMATION_ATTESTATION_JWKS']) == PUBLIC_JWKS
+        assert stored.managed_confirmation_key_id == MANAGED_KID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'launch',
+        [None, _managed_launch('rotated-kid')],
+        ids=['signer-missing', 'key-rotated'],
+    )
+    async def test_resume_of_a_managed_sandbox_fails_closed_without_its_key(
+        self, k8s, db_session, store, launch
+    ):
+        """A managed sandbox never comes back unmanaged or under another key,
+        and its pod is not even started."""
+        stored = _stored()
+        stored.managed_confirmation_key_id = MANAGED_KID
+        await store(stored)
+        k8s.add_claim(ready=SUSPENDED)
+        agent_server = FakeAgentServer()
+        service = _service(db_session, k8s, httpx_client=agent_server)
+
+        with _launch_patch(launch), _selected():
+            with pytest.raises(SandboxError, match='Cannot resume managed sandbox'):
+                await service.resume_sandbox(CLAIM_NAME)
+
+        assert k8s.modes == []
+        assert agent_server.init_post_bodies == []
+        assert stored.managed_confirmation_key_id == MANAGED_KID
+
+    @pytest.mark.asyncio
+    async def test_resume_of_an_initialized_server_keeps_its_recorded_config(
+        self, k8s, db_session, store
+    ):
+        """Nothing was sent, so the row still says what the pod was given."""
+        stored = _stored()
+        stored.managed_confirmation_key_id = None
+        await store(stored)
+        k8s.add_claim(ready=SUSPENDED)
+        agent_server = FakeAgentServer(init_state='ready')
+
+        with _launch_patch(_managed_launch()):
+            assert (
+                await _service(
+                    db_session, k8s, httpx_client=agent_server
+                ).resume_sandbox(CLAIM_NAME)
+                is True
+            )
+
+        assert agent_server.init_post_bodies == []
+        assert stored.managed_confirmation_key_id is None

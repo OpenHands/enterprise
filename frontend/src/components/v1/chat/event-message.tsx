@@ -12,6 +12,7 @@ import {
   isHookExecutionEvent,
   isACPToolCallEvent,
   isStreamingDeltaEvent,
+  isConfirmationDecisionEvent,
 } from "#/types/v1/type-guards";
 import { useConfig } from "#/hooks/query/use-config";
 import { useConversationStore } from "#/stores/conversation-store";
@@ -27,6 +28,7 @@ import {
   GenericEventMessageWrapper,
   ThoughtEventMessage,
   HookExecutionEventMessage,
+  ConfirmationDecisionEventMessage,
 } from "./event-message-components";
 import { createSkillReadyEvent } from "./event-content-helpers/create-skill-ready-event";
 import { shouldShowPlanPreview } from "./hooks/use-plan-preview-events";
@@ -152,6 +154,10 @@ export function EventMessage({
 
   if (isHookExecutionEvent(event)) {
     return <HookExecutionEventMessage event={event} />;
+  }
+
+  if (isConfirmationDecisionEvent(event)) {
+    return <ConfirmationDecisionEventMessage event={event} />;
   }
 
   // ACP sub-agent tool call events (Claude Code, Codex, Gemini CLI, …)

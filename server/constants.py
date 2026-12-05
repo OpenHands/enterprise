@@ -188,6 +188,26 @@ USER_PROVISIONING_ENABLED = os.getenv('USER_PROVISIONING_ENABLED', 'false').lowe
     '1',
 )
 
+# Opt-in: registers GET .../confirmation-state and POST
+# .../confirmation-decisions under /api/v1/app-conversations/{id}, the App
+# Server path that records which verified principal submitted an explicit
+# tool-confirmation decision (env: EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED).
+# Off by default. Decisions are forwarded only to agent servers that meet the
+# managed contract in server/routes/tool_confirmation_decisions.py.
+EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED = os.getenv(
+    'EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED', 'false'
+).lower() in ('true', '1')
+
+# Also launch K8s agent sandboxes in managed tool-confirmation mode, with the
+# public JWKS of the App Server's attestation signer, and start explicit
+# confirmation conversations on them (env:
+# EXPLICIT_CONFIRMATION_MANAGED_LAUNCH_ENABLED). Off by default; needs
+# EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED, a valid signer and the K8s agent
+# sandbox service. See openhands/app_server/sandbox/managed_confirmation.py.
+EXPLICIT_CONFIRMATION_MANAGED_LAUNCH_ENABLED = os.getenv(
+    'EXPLICIT_CONFIRMATION_MANAGED_LAUNCH_ENABLED', 'false'
+).lower() in ('true', '1')
+
 # Controls whether any authenticated user is allowed to create an organization
 # via POST /api/organizations (env: OPEN_ORG_CREATION_ENABLED). When disabled
 # (the default), org creation remains restricted to @openhands.dev admin users.
