@@ -37,6 +37,7 @@ from sqlalchemy import (
     Integer,
     Select,
     String,
+    delete,
     func,
     select,
 )
@@ -61,7 +62,13 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ConversationTitleGeneration,
     ConversationTrigger,
 )
+from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+    StoredAppConversationStartTask,
+)
 from openhands.app_server.integrations.provider import ProviderType
+from openhands.app_server.pending_messages.pending_message_service import (
+    StoredPendingMessage,
+)
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import LOCAL_USER_ID
@@ -1038,6 +1045,23 @@ class SQLAppConversationInfoService(AppConversationInfoService):
 
         # Execute the secure soft-delete query
         result = cast(CursorResult, await self.db_session.execute(update_query))
+        if result.rowcount:
+            task_ids = await self.db_session.scalars(
+                select(StoredAppConversationStartTask.id).where(
+                    StoredAppConversationStartTask.app_conversation_id
+                    == conversation_id
+                )
+            )
+            queue_ids = [
+                str(conversation_id),
+                conversation_id.hex,
+                *(f'task-{task_id.hex}' for task_id in task_ids),
+            ]
+            await self.db_session.execute(
+                delete(StoredPendingMessage).where(
+                    StoredPendingMessage.conversation_id.in_(queue_ids)
+                )
+            )
         await self.db_session.commit()
 
         return result.rowcount > 0

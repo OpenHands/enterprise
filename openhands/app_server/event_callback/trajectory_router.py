@@ -1,0 +1,725 @@
+import asyncio
+import json
+import logging
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from typing import Annotated, Any, Literal
+from uuid import UUID, uuid4
+
+import httpx
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    NoCredentialsError,
+    PartialCredentialsError,
+)
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from google.api_core.exceptions import Forbidden, GoogleAPIError, Unauthorized
+from google.auth.exceptions import (
+    DefaultCredentialsError,
+    GoogleAuthError,
+    RefreshError,
+)
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from openhands.app_server.app_conversation.app_conversation_models import (
+    AppConversationInfo,
+)
+from openhands.app_server.config import get_global_config
+from openhands.app_server.event.aws_event_service import (
+    AwsEventServiceInjector,
+    _get_shared_s3_client,
+)
+from openhands.app_server.event.google_cloud_event_service import (
+    GoogleCloudEventServiceInjector,
+    _get_shared_storage_client,
+)
+from openhands.app_server.event_callback.trajectory_ingress_outbox import (
+    StoredTrajectoryIngress,
+    enqueue_ingress,
+    read_ingress,
+    stage_ingress,
+)
+from openhands.app_server.event_callback.webhook_router import (
+    sandbox_conversation,
+    valid_sandbox,
+)
+from openhands.app_server.sandbox.sandbox_models import SandboxRecord
+from openhands.app_server.trajectory_archive import (
+    GoogleCloudArchive,
+    S3Archive,
+    require_s3_conditional_writes,
+)
+from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.user_auth.user_auth import AuthType
+
+INGRESS_HEADER = 'X-OpenHands-Trajectory-Ingress'
+EVENT_ID_HEADER = 'X-OpenHands-Trajectory-Event-ID'
+TRAJECTORY_ERROR_HEADER = 'X-OpenHands-Trajectory-Error'
+CAPTURE_DISABLED = 'capture-disabled'
+
+router = APIRouter(prefix='/webhooks/trajectories')
+logger = logging.getLogger(__name__)
+_archive_slots = asyncio.Semaphore(16)
+_STORE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
+
+
+def _retryable(detail: str, cause: Exception | None = None) -> HTTPException:
+    if isinstance(cause, RefreshError):
+        logger.warning('Trajectory archive storage credential refresh failed.')
+        detail = 'Trajectory archive storage credentials unavailable'
+    elif isinstance(
+        cause,
+        (
+            Forbidden,
+            Unauthorized,
+            DefaultCredentialsError,
+            NoCredentialsError,
+            PartialCredentialsError,
+        ),
+    ) or (
+        isinstance(cause, ClientError)
+        and cause.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+        in (401, 403)
+    ):
+        logger.warning(
+            'Trajectory archive storage denied access. Check backend credentials and permissions.'
+        )
+        detail = 'Trajectory archive storage access denied'
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE, detail, headers={'Retry-After': '2'}
+    )
+
+
+async def reserve_archive_slot() -> AsyncIterator[None]:
+    if _archive_slots.locked():
+        raise _retryable('Trajectory archive is busy')
+    async with _archive_slots:
+        yield
+
+
+async def enrolled_conversation(
+    conversation_id: UUID,
+    sandbox: Annotated[SandboxRecord, Depends(valid_sandbox)],
+) -> AppConversationInfo:
+    try:
+        info = await sandbox_conversation(conversation_id, sandbox, allow_missing=False)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_404_NOT_FOUND:
+            raise _retryable('Trajectory conversation is not registered yet') from exc
+        raise
+    if not info.created_by_user_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, 'Trajectory owner is missing')
+    if not enrolled(conversation_id):
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            'Trajectory capture is disabled in Cloud',
+            headers={TRAJECTORY_ERROR_HEADER: CAPTURE_DISABLED},
+        )
+    return info
+
+
+Enrolled = Annotated[AppConversationInfo, Depends(enrolled_conversation)]
+ArchiveSlot = Annotated[None, Depends(reserve_archive_slot)]
+Stream = Literal['journal', 'witness']
+
+
+def _store(
+    info: AppConversationInfo, capture_id: UUID | None, stream: str
+) -> GoogleCloudArchive | S3Archive:
+    prefix = f'users/{info.created_by_user_id}/trajectory-pilot/{info.id.hex}'
+    scoped = f'{capture_id.hex}/{stream}' if capture_id else stream
+    return _configured_store(f'{prefix}/{scoped}' if scoped else prefix)
+
+
+def _configured_store(prefix: str) -> GoogleCloudArchive | S3Archive:
+    event_store = get_global_config().event
+    if isinstance(event_store, AwsEventServiceInjector):
+        client = _get_shared_s3_client(event_store.endpoint_url)
+        require_s3_conditional_writes(client, event_store.bucket_name)
+        return S3Archive(
+            client,
+            event_store.bucket_name,
+            prefix,
+        )
+    if isinstance(event_store, GoogleCloudEventServiceInjector):
+        return GoogleCloudArchive(
+            _get_shared_storage_client().bucket(event_store.bucket_name), prefix
+        )
+    raise HTTPException(status.HTTP_404_NOT_FOUND, 'Trajectory storage is disabled')
+
+
+def enrolled(conversation_id: UUID) -> bool:
+    for candidate in os.environ.get('OPENHANDS_TRAJECTORY_CLOUD_IDS', '').split(','):
+        try:
+            if UUID(candidate.strip()) == conversation_id:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _check_capture(info: AppConversationInfo, capture_id: UUID, *, claim: bool) -> None:
+    key = 'capture.json'
+    expected = json.dumps(
+        {'capture_id': capture_id.hex}, separators=(',', ':')
+    ).encode()
+    try:
+        store = _store(info, None, 'lineage')
+        current = store.head(key)
+        if current is None:
+            legacy = _store(info, None, '').child_prefixes()
+            if any(
+                len(child) == 32
+                and all(char in '0123456789abcdef' for char in child)
+                and child != capture_id.hex
+                for child in legacy
+            ):
+                raise ValueError('Trajectory capture lineage differs')
+            if claim:
+                store.put(key, expected)
+        elif current.data != expected:
+            raise ValueError('Trajectory capture lineage differs')
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, 'Trajectory capture lineage differs'
+        ) from exc
+    except _STORE_ERRORS as exc:
+        raise _retryable('Trajectory archive is unavailable', exc) from exc
+
+
+def ingress_channel(user_context: UserContext) -> str:
+    auth = getattr(user_context, 'user_auth', None)
+    auth_type = auth.get_auth_type() if auth is not None else None
+    if auth_type is AuthType.COOKIE:
+        return 'web'
+    if auth_type is AuthType.BEARER:
+        return 'api'
+    return 'unknown'
+
+
+@dataclass(frozen=True)
+class TrajectoryIngress:
+    conversation_id: UUID
+    owner: str | None
+    reference: UUID
+
+    def _store(self) -> GoogleCloudArchive | S3Archive:
+        if not self.owner:
+            raise _retryable('Trajectory ingress owner is unavailable')
+        return _configured_store(
+            f'users/{self.owner}/trajectory-pilot/{self.conversation_id.hex}/ingress'
+        )
+
+    def _key(self, phase: str) -> str:
+        return f'{self.reference.hex}/{phase}.json'
+
+    async def read(self, phase: str) -> dict[str, Any] | None:
+        if self.owner is None:
+            raise _retryable('Trajectory ingress owner is unavailable')
+        try:
+            return await read_ingress(
+                self.owner, self.conversation_id, self.reference, phase
+            )
+        except SQLAlchemyError as exc:
+            raise _retryable('Unable to read trajectory ingress outbox') from exc
+
+    async def write(
+        self,
+        phase: str,
+        evidence: dict[str, Any],
+        *,
+        session: AsyncSession | None = None,
+    ) -> None:
+        if self.owner is None:
+            raise _retryable('Trajectory ingress owner is unavailable')
+        try:
+            args = (self.owner, self.conversation_id, self.reference, phase, evidence)
+            stored = (
+                await enqueue_ingress(*args)
+                if session is None
+                else await stage_ingress(session, *args)
+            )
+        except SQLAlchemyError as exc:
+            raise _retryable('Unable to store trajectory ingress outbox') from exc
+        if not stored:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, 'Trajectory ingress reference conflicts'
+            )
+
+    async def read_archive(self, phase: str) -> dict[str, Any] | None:
+        def read() -> dict[str, Any] | None:
+            head = self._store().head(self._key(phase))
+            return json.loads(head.data) if head is not None else None
+
+        try:
+            return await asyncio.to_thread(read)
+        except (*_STORE_ERRORS, ValueError, HTTPException) as exc:
+            raise _retryable('Unable to read trajectory ingress', exc) from exc
+
+    async def write_archive(self, phase: str, evidence: dict[str, Any]) -> None:
+        from openhands.agent_server.persistence.trajectory_archive import (
+            ObjectUnavailable,
+            _persist,
+        )
+        from openhands.sdk.observability.trajectory_journal import encode
+
+        data = encode(
+            {
+                **evidence,
+                'conversation_id': str(self.conversation_id),
+                'ingress_ref': self.reference.hex,
+                'phase': phase,
+            }
+        )
+        try:
+            await asyncio.to_thread(
+                lambda: _persist(self._store(), self._key(phase), data)
+            )
+        except ObjectUnavailable as exc:
+            raise _retryable('Unable to verify trajectory ingress', exc) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, 'Trajectory ingress reference conflicts'
+            ) from exc
+        except (*_STORE_ERRORS, HTTPException) as exc:
+            raise _retryable('Unable to store trajectory ingress', exc) from exc
+
+    async def dispatch(
+        self,
+        evidence: dict[str, Any],
+        *,
+        ensure_supported: Callable[[], Awaitable[None]] | None = None,
+        idempotent: bool = False,
+    ) -> bool:
+        async def settled() -> bool:
+            if idempotent and evidence['run_requested']:
+                return await self.read('completed') is not None
+            return await self.read('accepted') is not None
+
+        await self.write('requested', evidence)
+        if await settled():
+            return False
+        if ensure_supported is not None:
+            await ensure_supported()
+        try:
+            await self.write('dispatched', {'claim': uuid4().hex})
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_409_CONFLICT:
+                raise
+            if await settled():
+                return False
+            if idempotent:
+                return True
+            raise self.unconfirmed() from exc
+        return True
+
+    async def ambiguous(self) -> None:
+        try:
+            await self.write('ambiguous', {})
+        except HTTPException:
+            logger.warning('Trajectory dispatch has no receipt for %s', self.reference)
+
+    def unconfirmed(self) -> HTTPException:
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            f'Message acceptance is unconfirmed. Request ID: {self.reference}',
+            headers={'Idempotency-Key': str(self.reference)},
+        )
+
+    async def acknowledge(
+        self, evidence: dict[str, Any], response: httpx.Response
+    ) -> bool:
+        event_id = response.headers.get(EVENT_ID_HEADER)
+        if event_id is not None:
+            try:
+                event_id = UUID(event_id).hex
+            except ValueError:
+                event_id = None
+        if evidence.get('input_sha256') and event_id != self.reference.hex:
+            if evidence['kind'] != 'launch' and await self.read('accepted') is not None:
+                return True
+            await self.ambiguous()
+            return False
+        accepted = {**evidence}
+        if event_id:
+            accepted['event_id'] = event_id
+        await self.write('accepted', accepted)
+        return True
+
+
+async def publish_ingress(entry: StoredTrajectoryIngress) -> None:
+    ingress = TrajectoryIngress(entry.conversation_id, entry.owner, entry.reference)
+    if entry.phase == 'dispatched' and await ingress.read_archive('dispatched'):
+        return
+    await ingress.write_archive(entry.phase, entry.evidence)
+
+
+async def require_ingress_support(
+    client: httpx.AsyncClient, server_url: str, headers: dict[str, str]
+) -> None:
+    try:
+        response = await client.get(
+            f'{server_url}/server_info', headers=headers, timeout=5.0
+        )
+        response.raise_for_status()
+        capabilities = response.json().get('capabilities', [])
+    except (httpx.HTTPError, AttributeError, ValueError) as exc:
+        raise _retryable('Unable to verify sandbox trajectory ingress support') from exc
+    if (
+        not isinstance(capabilities, list)
+        or 'trajectory_ingress_idempotency_v1' not in capabilities
+    ):
+        raise HTTPException(
+            status.HTTP_412_PRECONDITION_FAILED,
+            'Sandbox does not support trajectory ingress',
+        )
+
+
+def sandbox_ingress_precondition_detail(response: httpx.Response) -> str:
+    if response.headers.get(TRAJECTORY_ERROR_HEADER) == CAPTURE_DISABLED:
+        return 'Trajectory capture is disabled in Agent Server'
+    return 'Sandbox trajectory ingress precondition failed'
+
+
+def _sandbox_run_unresolved(response: httpx.Response) -> bool:
+    if response.status_code != status.HTTP_409_CONFLICT:
+        return False
+    try:
+        error = response.json()
+    except ValueError:
+        return False
+    return isinstance(error, dict) and error.get('trajectory_run_unresolved') is True
+
+
+def ingress_message_evidence(message: dict[str, Any], channel: str) -> dict[str, Any]:
+    return {
+        'kind': 'input',
+        'channel': channel,
+        'author': 'unknown',
+        'input_sha256': input_checksum(message),
+        'run_requested': message['run'],
+    }
+
+
+async def forward_ingress_message(
+    client: httpx.AsyncClient,
+    url: str,
+    message: dict[str, Any],
+    headers: dict[str, str],
+    ingress: TrajectoryIngress,
+    channel: str,
+) -> None:
+    evidence = ingress_message_evidence(message, channel)
+
+    async def ensure_supported() -> None:
+        server_url, _, _ = url.rpartition('/api/conversations/')
+        await require_ingress_support(client, server_url, headers)
+
+    if not await ingress.dispatch(
+        evidence, ensure_supported=ensure_supported, idempotent=True
+    ):
+        return
+    try:
+        response = await client.post(
+            url,
+            json=message,
+            headers={**headers, INGRESS_HEADER: ingress.reference.hex},
+            timeout=30.0,
+        )
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == status.HTTP_412_PRECONDITION_FAILED:
+            await ingress.write('cancelled', evidence)
+            raise HTTPException(
+                status.HTTP_412_PRECONDITION_FAILED,
+                sandbox_ingress_precondition_detail(exc.response),
+            ) from exc
+        await ingress.ambiguous()
+        if _sandbox_run_unresolved(exc.response):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                'The saved message has an unresolved run. Review the conversation '
+                f'and resume it with POST /api/conversations/{ingress.conversation_id}/run.',
+                headers={'Idempotency-Key': str(ingress.reference)},
+            ) from exc
+        raise
+    except (httpx.RequestError, asyncio.CancelledError):
+        await ingress.ambiguous()
+        raise
+    if not await ingress.acknowledge(evidence, response):
+        raise ingress.unconfirmed()
+    if evidence['run_requested']:
+        await ingress.write('completed', {})
+
+
+class IngressReceipt(BaseModel):
+    phase: Literal['requested', 'accepted', 'completed', 'cancelled']
+    kind: Literal['input', 'run']
+    channel: Literal['websocket', 'agent_server_api']
+    input_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    run_requested: bool
+    event_id: UUID | None = None
+    run_id: UUID | None = None
+    forwarded: bool = False
+
+    @model_validator(mode='after')
+    def validate_evidence(self) -> 'IngressReceipt':
+        if self.kind == 'input':
+            if not self.input_sha256 or (
+                self.phase in ('accepted', 'completed') and not self.event_id
+            ):
+                raise ValueError(
+                    'Input acceptance requires an event identity and digest'
+                )
+        elif self.input_sha256 or self.event_id or not self.run_requested:
+            raise ValueError('Invalid run ingress evidence')
+        if self.phase == 'completed' and not self.run_requested:
+            raise ValueError('Completion requires a requested run')
+        if self.kind == 'run' and not self.run_id:
+            raise ValueError('Run ingress requires a run identity')
+        if self.forwarded and (
+            self.kind != 'input' or self.phase not in ('accepted', 'completed')
+        ):
+            raise ValueError('Forwarded inputs require acceptance or completion')
+        return self
+
+
+@router.put('/{conversation_id}/{capture_id}/ingress/{reference}', status_code=204)
+async def store_ingress_receipt(
+    capture_id: UUID,
+    reference: UUID,
+    receipt: IngressReceipt,
+    info: Enrolled,
+    _slot: ArchiveSlot,
+) -> Response:
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    if receipt.event_id and receipt.event_id != reference:
+        raise HTTPException(status.HTTP_409_CONFLICT, 'Input event identity conflicts')
+    if receipt.kind == 'run' and receipt.run_id != reference:
+        raise HTTPException(status.HTTP_409_CONFLICT, 'Run identity conflicts')
+    ingress = TrajectoryIngress(info.id, info.created_by_user_id, reference)
+    requested = {
+        'kind': receipt.kind,
+        'channel': receipt.channel,
+        'author': 'unknown',
+        'input_sha256': receipt.input_sha256,
+        'run_requested': receipt.run_requested,
+        'capture_id': capture_id.hex,
+    }
+    if receipt.run_id:
+        requested['run_id'] = receipt.run_id.hex
+    if receipt.phase == 'requested':
+        await ingress.write_archive('requested', requested)
+    else:
+        outbox_original = await ingress.read('requested') if receipt.forwarded else None
+        original = outbox_original or await ingress.read_archive('requested')
+        if original is None or any(
+            requested[field] != original.get(field)
+            for field in ('kind', 'input_sha256', 'run_requested')
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, 'Missing matching ingress request'
+            )
+        if receipt.forwarded:
+            dispatched = (
+                await ingress.read('dispatched')
+                if outbox_original is not None
+                else None
+            )
+            if dispatched is None:
+                dispatched = await ingress.read_archive('dispatched')
+            if original.get('capture_id') or dispatched is None:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, 'Missing forwarded ingress'
+                )
+        elif any(value != original.get(key) for key, value in requested.items()):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, 'Trajectory ingress scope conflicts'
+            )
+        if receipt.event_id:
+            original['event_id'] = receipt.event_id.hex
+        if receipt.phase == 'completed':
+            accepted = await ingress.read('accepted') if receipt.forwarded else None
+            if accepted is None:
+                accepted = await ingress.read_archive('accepted')
+            if accepted is None or (
+                receipt.forwarded
+                and any(
+                    accepted.get(field) != original.get(field)
+                    for field in (
+                        'kind',
+                        'channel',
+                        'input_sha256',
+                        'run_requested',
+                        'event_id',
+                    )
+                )
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT, 'Missing accepted ingress'
+                )
+            if receipt.forwarded:
+                original = {}
+        if outbox_original is not None:
+            await ingress.write(receipt.phase, original)
+        else:
+            await ingress.write_archive(receipt.phase, original)
+    return Response(status_code=204)
+
+
+def input_checksum(message: dict[str, Any]) -> str:
+    try:
+        from openhands.sdk.observability.trajectory_journal import digest, encode
+    except ModuleNotFoundError as exc:
+        if exc.name != 'openhands.sdk.observability.trajectory_journal':
+            raise
+        raise _retryable('Trajectory capture requires a compatible SDK') from exc
+
+    return digest(encode({'role': message['role'], 'content': message['content']}))
+
+
+@router.get('/{conversation_id}/{capture_id}/{stream}')
+async def get_watermark(
+    capture_id: UUID,
+    stream: Stream,
+    info: Enrolled,
+    _slot: ArchiveSlot,
+    prefix: bool = False,
+) -> dict[str, int | str]:
+    from openhands.agent_server.persistence.trajectory_batches import (
+        archive_checkpoint,
+        archive_through,
+    )
+
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=False)
+    try:
+        store = await asyncio.to_thread(_store, info, capture_id, stream)
+        if prefix:
+            through, checksum = await asyncio.to_thread(
+                archive_checkpoint, store, str(info.id)
+            )
+            return {'acked_through': through, 'prefix_sha256': checksum}
+        through = await asyncio.to_thread(archive_through, store, str(info.id))
+    except (*_STORE_ERRORS, ValueError) as exc:
+        raise _retryable('Trajectory archive is unavailable', exc) from exc
+    return {'acked_through': through}
+
+
+@router.post('/{conversation_id}/{capture_id}/{stream}')
+async def post_batch(
+    request: Request,
+    capture_id: UUID,
+    stream: Stream,
+    info: Enrolled,
+    _slot: ArchiveSlot,
+    first: Annotated[int, Query(ge=1)],
+    fragmented: bool = False,
+    prefix_sha256: Annotated[str | None, Query(pattern=r'^[0-9a-f]{64}$')] = None,
+) -> dict[str, int]:
+    from openhands.agent_server.persistence.trajectory_archive import ArchiveGap
+    from openhands.agent_server.persistence.trajectory_batches import (
+        commit_batch,
+        commit_fragmented,
+    )
+
+    body = await _bounded_body(request)
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    try:
+        store = await asyncio.to_thread(_store, info, capture_id, stream)
+        through = await asyncio.to_thread(
+            commit_fragmented if fragmented else commit_batch,
+            store,
+            str(info.id),
+            first,
+            body,
+            expected_prefix=prefix_sha256,
+            require_prefix=True,
+        )
+    except ArchiveGap as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, 'Trajectory range conflicts'
+        ) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid trajectory batch'
+        ) from exc
+    except _STORE_ERRORS as exc:
+        raise _retryable('Unable to store trajectory batch', exc) from exc
+    return {'acked_through': through}
+
+
+async def _bounded_body(request: Request) -> bytes:
+    from openhands.agent_server.persistence.trajectory_batches import MAX_BATCH_BYTES
+
+    body = bytearray()
+    async for part in request.stream():
+        if len(body) + len(part) > MAX_BATCH_BYTES:
+            raise HTTPException(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                'Trajectory upload is too large',
+            )
+        body.extend(part)
+    return bytes(body)
+
+
+@router.put('/{conversation_id}/{capture_id}/{stream}/fragments/{checksum}')
+async def put_fragment(
+    request: Request,
+    capture_id: UUID,
+    stream: Stream,
+    checksum: str,
+    info: Enrolled,
+    _slot: ArchiveSlot,
+) -> dict:
+    from openhands.agent_server.persistence.trajectory_batches import store_fragment
+
+    body = await _bounded_body(request)
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    try:
+        store = await asyncio.to_thread(_store, info, capture_id, stream)
+        ref = await asyncio.to_thread(
+            store_fragment, store, str(info.id), checksum, body
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid trajectory fragment'
+        ) from exc
+    except _STORE_ERRORS as exc:
+        raise _retryable('Unable to stage trajectory fragment', exc) from exc
+    return ref.model_dump()
+
+
+class RunAdmission(BaseModel):
+    origin: Literal['interactive', 'automation', 'evaluation', 'unknown']
+
+
+@router.post('/{conversation_id}/{capture_id}/admissions/{run_id}', status_code=204)
+async def register_run(
+    capture_id: UUID,
+    run_id: UUID,
+    info: Enrolled,
+    _slot: ArchiveSlot,
+    body: RunAdmission,
+) -> Response:
+    from openhands.agent_server.persistence.trajectory_archive import _persist
+
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    data = json.dumps(
+        {'conversation_id': str(info.id), 'run_id': run_id.hex, 'origin': body.origin},
+        sort_keys=True,
+        separators=(',', ':'),
+    ).encode()
+    try:
+        store = await asyncio.to_thread(_store, info, capture_id, 'admissions')
+        await asyncio.to_thread(_persist, store, f'{run_id.hex}.json', data)
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, 'Trajectory admission conflicts'
+        ) from exc
+    except _STORE_ERRORS as exc:
+        raise _retryable('Unable to record trajectory admission', exc) from exc
+    return Response(status_code=204)

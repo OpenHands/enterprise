@@ -339,6 +339,13 @@ class AppConversation(AppConversationInfo):  # type: ignore
         description='Whether the ACP session accepts a model switch mid-conversation.',
     )
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def trajectory_ingress(self) -> bool:
+        from openhands.app_server.event_callback.trajectory_router import enrolled
+
+        return enrolled(self.id)
+
     # JSON fields for complex data types
     pr_number: list[int] = Field(default_factory=list)
     metrics: MetricsSnapshot | None = Field(default=None)
