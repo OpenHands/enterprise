@@ -75,7 +75,9 @@ def test_enforcement_lists_org_ids(monkeypatch):
     assert not config.is_broker_enforced_for_org(None)
 
 
-@pytest.mark.parametrize('value', ['*', f'{uuid.uuid4()},not-a-uuid'])
+@pytest.mark.parametrize(
+    'value', ['*', '00000000-0000-0000-0000-000000000001,not-a-uuid']
+)
 def test_star_or_malformed_enforcement_covers_every_org(monkeypatch, value):
     monkeypatch.setenv('GITLAB_RELAY_ENABLED', '1')
     monkeypatch.setenv('GITLAB_RELAY_ENFORCED_ORG_IDS', value)
