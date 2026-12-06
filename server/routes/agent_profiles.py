@@ -631,8 +631,9 @@ async def _reject_unknown_sandbox_spec(
 ) -> None:
     """422 unless the profile's sandbox spec is one this deployment offers.
 
-    A spec retired after the save is tolerated at launch (it falls through to
-    the next spec source); only a new save must name a current one.
+    Only a save is checked here. A spec that stops resolving after the save
+    is refused at launch (422 ``agent_profile_sandbox_spec_unavailable``),
+    never replaced by the default; see ``resolve_sandbox_spec``.
     """
     if profile.sandbox is None:
         return
