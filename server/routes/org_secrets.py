@@ -7,15 +7,25 @@ atomically through the dedicated value endpoint. The metadata PUT never
 changes values. There is no management read operation for raw values.
 """
 
-from typing import Annotated
+from typing import Annotated, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import AfterValidator, BaseModel, ConfigDict, SecretStr
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    model_validator,
+)
 
 from openhands.app_server.secrets.secrets_models import (
     CustomSecretPage,
+    SecretDelivery,
+    normalize_proxy_hosts,
 )
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.env_var_validation import is_valid_env_var_name
 from openhands.app_server.utils.models import EditResponse
 from server.auth.authorization import Permission, require_permission
@@ -55,6 +65,13 @@ class OrgSecretCreate(BaseModel):
     name: OrgSecretName
     value: SecretStr
     description: str | None = None
+    delivery: SecretDelivery = SecretDelivery.DIRECT
+    proxy_hosts: list[str] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def validate_proxy_hosts(self) -> Self:
+        self.proxy_hosts = normalize_proxy_hosts(self.delivery, self.proxy_hosts)
+        return self
 
 
 class OrgSecretUpdate(BaseModel):
@@ -68,6 +85,20 @@ class OrgSecretUpdate(BaseModel):
 
     name: OrgSecretName | None = None
     description: str | None = None
+
+
+class OrgSecretDelivery(BaseModel):
+    """Request body for changing how an org-shared secret reaches sandboxes."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    delivery: SecretDelivery
+    proxy_hosts: list[str] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def validate_proxy_hosts(self) -> Self:
+        self.proxy_hosts = normalize_proxy_hosts(self.delivery, self.proxy_hosts)
+        return self
 
 
 @org_secrets_router.get(
@@ -103,6 +134,8 @@ async def create_org_secret(
     Admin/Owner only. The value is encrypted at rest and cannot be read
     back by anyone — including the creator.
     """
+    if body.delivery == SecretDelivery.PROXY:
+        await secret_proxy_hooks.require_available(org_id)
     store = await OrgSecretsStore.get_instance(org_id)
     try:
         await store.create_shared(
@@ -110,6 +143,8 @@ async def create_org_secret(
             value=body.value.get_secret_value(),
             description=body.description,
             created_by_user_id=user_id,
+            delivery=body.delivery,
+            proxy_hosts=body.proxy_hosts,
         )
     except OrgSecretAlreadyExistsError as exc:
         raise HTTPException(
@@ -153,6 +188,52 @@ async def update_org_secret(
     except OrgSecretConflictError:
         raise HTTPException(409, detail='Shared secret name is ambiguous') from None
     return EditResponse(message='Org-shared secret updated successfully')
+
+
+@org_secrets_router.put(
+    '/{org_id}/secrets/{secret_name}/delivery',
+    response_model=EditResponse,
+)
+async def update_org_secret_delivery(
+    org_id: UUID,
+    secret_name: str,
+    body: OrgSecretDelivery,
+    user_id: str = Depends(require_permission(Permission.MANAGE_ORG_SECRETS)),
+) -> EditResponse:
+    """Change an org-shared secret's delivery and approved hosts.
+
+    The value is never modified. Admin/Owner only. A proxy secret is never
+    turned into a direct one (409). Setting up proxy delivery or changing the
+    approved hosts needs this organization to be eligible for the beta;
+    re-sending the stored hosts does not.
+    """
+    store = await OrgSecretsStore.get_instance(org_id)
+    current = await store.get_shared(secret_name)
+    if current is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Shared secret {secret_name!r} not found',
+        )
+    stored_proxy = current.delivery == SecretDelivery.PROXY.value
+    if stored_proxy and body.delivery != SecretDelivery.PROXY:
+        secret_proxy_hooks.refuse_downgrade()
+    unchanged = stored_proxy and set(current.proxy_hosts or []) == set(body.proxy_hosts)
+    if body.delivery == SecretDelivery.PROXY and not unchanged:
+        await secret_proxy_hooks.require_available(org_id)
+    try:
+        await store.update_shared(
+            current_name=secret_name,
+            delivery=body.delivery,
+            proxy_hosts=body.proxy_hosts,
+        )
+    except OrgSecretNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except OrgSecretConflictError:
+        raise HTTPException(409, detail='Shared secret name is ambiguous') from None
+    return EditResponse(message='Org-shared secret delivery updated successfully')
 
 
 @org_secrets_router.delete(

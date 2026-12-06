@@ -122,6 +122,7 @@ from openhands.app_server.integrations.provider import (
     CustomSecretScope,
     ProviderHandler,
     ProviderType,
+    SecretDelivery,
     secret_scope_fields,
 )
 from openhands.app_server.integrations.service_types import SuggestedTask
@@ -179,7 +180,7 @@ from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth.user_auth import AuthType
-from openhands.app_server.utils import customer_gateway_hooks
+from openhands.app_server.utils import customer_gateway_hooks, secret_proxy_hooks
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
 )
@@ -2304,8 +2305,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             secret = (
                 secrets.custom_secrets.get(CODEX_AUTH_SECRET_NAME) if secrets else None
             )
-            if secret is None or not is_valid_codex_auth(
-                secret.secret.get_secret_value()
+            # A proxy-delivered value never reaches a sandbox, whether or not
+            # the organization is still eligible for the beta.
+            if (
+                secret is None
+                or secret.delivery == SecretDelivery.PROXY
+                or not is_valid_codex_auth(secret.secret.get_secret_value())
             ):
                 return
             await activate_codex_credential_binding(
@@ -2578,6 +2583,43 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if 'OPENHANDS_API_KEY' in secrets:
             scoped['OPENHANDS_API_KEY'] = secrets['OPENHANDS_API_KEY']
         return scoped
+
+    async def _add_proxy_delivered_secrets(
+        self,
+        secrets: dict,
+        user: UserInfo,
+        sandbox: SandboxInfo,
+        conversation_id: UUID,
+    ) -> None:
+        """Add a placeholder for each proxy-delivered secret the launch may use.
+
+        A proxy-delivered secret's value never reaches the sandbox:
+        ``get_secrets()`` and ``load_shared_values()`` leave it out, and the
+        secret proxy swaps the placeholder for it on requests to the secret's
+        approved hosts. The launched profile's scope applies as it does to
+        delivered secrets, and so does a custom secret's precedence: a name
+        already in ``secrets`` keeps its source. An org-scoped profile gets the
+        org's shared secrets only, as in ``_launch_custom_secrets``.
+        """
+        if not secret_proxy_hooks.enabled():
+            return
+        get_effective_org_id = getattr(self.user_context, 'get_effective_org_id', None)
+        org_id = await get_effective_org_id() if get_effective_org_id else None
+        secrets.update(
+            await secret_proxy_hooks.launch_secrets(
+                user_id=user.id,
+                org_id=org_id,
+                org_only=(
+                    getattr(user, 'active_agent_profile_scope', None) == 'org'
+                    and str(org_id) != user.id
+                ),
+                names=getattr(user, 'active_agent_profile_secret_refs', None),
+                taken=set(secrets),
+                sandbox_id=sandbox.id,
+                conversation_id=conversation_id,
+                sandbox_service=self.sandbox_service,
+            )
+        )
 
     async def _setup_secrets_for_git_providers(
         self, user: UserInfo, git_provider_id: int | None = None
@@ -3737,6 +3779,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
         secrets = _apply_profile_secret_scope(secrets, user)
+        await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
         self._register_azure_devops_access_token_secret(
@@ -4156,6 +4199,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
         secrets = _apply_profile_secret_scope(secrets, user)
+        await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
         self._register_azure_devops_access_token_secret(

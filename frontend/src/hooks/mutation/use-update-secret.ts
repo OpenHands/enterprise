@@ -1,6 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { SecretsService } from "#/api/secrets-service";
 import { organizationService } from "#/api/organization-service/organization-service.api";
+import { SecretDeliverySettings } from "#/api/secrets-service.types";
 
 export const useUpdateSecret = () =>
   useMutation({
@@ -9,6 +10,7 @@ export const useUpdateSecret = () =>
       name,
       value,
       description,
+      delivery,
       isShared,
       organizationId,
     }: {
@@ -17,6 +19,8 @@ export const useUpdateSecret = () =>
       /** New value. Omit to keep the stored one. */
       value?: string;
       description?: string;
+      /** Omit to keep the stored delivery. */
+      delivery?: SecretDeliverySettings;
       /** When true (and organizationId is set), update the org-shared
        * secret via the org-secrets endpoint. */
       isShared?: boolean;
@@ -31,6 +35,13 @@ export const useUpdateSecret = () =>
           secretToEdit,
           { name, description },
         );
+        if (delivery) {
+          await organizationService.updateOrgSecretDelivery(
+            organizationId,
+            name,
+            delivery,
+          );
+        }
         if (value) {
           await organizationService.replaceOrgSecretValue(
             organizationId,
@@ -40,11 +51,9 @@ export const useUpdateSecret = () =>
         }
         return updated;
       }
-      const updated = await SecretsService.updateSecret(
-        secretToEdit,
-        name,
-        description,
-      );
+      const updated = await (delivery
+        ? SecretsService.updateSecret(secretToEdit, name, description, delivery)
+        : SecretsService.updateSecret(secretToEdit, name, description));
       if (value) {
         // Creating a secret under an existing name overwrites its value.
         await SecretsService.createSecret(name, value, description);

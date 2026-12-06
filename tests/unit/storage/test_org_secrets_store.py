@@ -5,7 +5,10 @@ from uuid import UUID
 import pytest
 from pydantic import SecretStr
 
-from openhands.app_server.secrets.secrets_models import CustomSecretScope
+from openhands.app_server.secrets.secrets_models import (
+    CustomSecretScope,
+    SecretDelivery,
+)
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.encryption_key import EncryptionKey
 from storage.org_secrets_store import (
@@ -216,3 +219,61 @@ class TestOrgSecretsStoreCRUD:
         items = await org_secrets_store.list_shared()
         names = [item.name for item in items]
         assert 'PERSONAL_ONLY' not in names
+
+
+class TestOrgSecretsStoreProxyDelivery:
+    """A proxy-delivered shared secret is listed, but its value stays out of
+    the secrets a sandbox is given."""
+
+    @pytest.fixture
+    async def proxied_store(self, org_secrets_store):
+        await org_secrets_store.create_shared(
+            name='PROXIED',
+            value='proxied-value',
+            description='via proxy',
+            created_by_user_id='admin-id',
+            delivery=SecretDelivery.PROXY,
+            proxy_hosts=['api.example.com'],
+        )
+        return org_secrets_store
+
+    @pytest.mark.asyncio
+    async def test_load_shared_values_leaves_out_a_proxy_delivered_secret(
+        self, proxied_store
+    ):
+        # Arrange
+        await proxied_store.create_shared(
+            name='DIRECT',
+            value='direct-value',
+            description=None,
+            created_by_user_id='admin-id',
+        )
+
+        # Act
+        values = await proxied_store.load_shared_values()
+        proxy_rows = await proxied_store.load_shared_proxy_rows()
+
+        # Assert
+        assert set(values) == {'DIRECT'}
+        assert set(proxy_rows) == {'PROXIED'}
+        assert proxy_rows['PROXIED'].proxy_hosts == ['api.example.com']
+
+    @pytest.mark.asyncio
+    async def test_metadata_update_keeps_proxy_delivery(self, proxied_store):
+        # Act
+        await proxied_store.update_shared('PROXIED', description='renamed')
+
+        # Assert
+        (item,) = await proxied_store.list_shared()
+        assert item.delivery == SecretDelivery.PROXY
+        assert item.proxy_hosts == ['api.example.com']
+
+    @pytest.mark.asyncio
+    async def test_switching_to_direct_delivers_the_value_again(self, proxied_store):
+        # Act
+        await proxied_store.update_shared('PROXIED', delivery=SecretDelivery.DIRECT)
+
+        # Assert
+        values = await proxied_store.load_shared_values()
+        assert values['PROXIED'].secret.get_secret_value() == 'proxied-value'
+        assert await proxied_store.load_shared_proxy_rows() == {}
