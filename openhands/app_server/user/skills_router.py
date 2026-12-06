@@ -6,6 +6,8 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Literal, cast
@@ -33,6 +35,7 @@ from openhands.app_server.integrations.provider import (
     ProviderHandler,
     ProviderType,
 )
+from openhands.app_server.integrations.service_types import Repository
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils.bounded_git import (
@@ -173,6 +176,12 @@ class MarketplaceCheckResponse(BaseModel):
     skill_count: int = 0
     # How a repository that passed will be read, so the client can explain it.
     layout: MarketplaceLayout | None = None
+    # With ``ok``: the repository's visibility as the git provider reports it
+    # for the checking user; ``private`` means not public (private or
+    # internal). ``None`` when the provider could not confirm it, so a client
+    # never calls a repository private on a guess. A private
+    # marketplace loads only for members whose own Git access can read it.
+    visibility: Literal['public', 'private'] | None = None
 
 
 def _parse_skill_frontmatter(file_path: Path) -> dict | None:
@@ -481,6 +490,61 @@ def _bearer_auth_git_env(
     }
 
 
+@dataclass(frozen=True)
+class _CloneResolution:
+    """The repository an authenticated marketplace clone actually fetched."""
+
+    provider: ProviderType
+    host: str
+    full_name: str
+    is_public: bool
+
+
+# Set by ``check_marketplace`` around its preview, so the check can report the
+# visibility of the repository that was cloned (and of nothing else). Keyed by
+# marketplace name; only clones that resolved through a provider and succeeded
+# are recorded.
+_clone_resolutions: ContextVar[dict[str, _CloneResolution] | None] = ContextVar(
+    '_clone_resolutions', default=None
+)
+
+
+async def _resolve_repository(
+    handler: ProviderHandler, repo: str, provider: ProviderType | None
+) -> Repository:
+    """Resolve ``repo`` on ``provider``, or on the first provider that has it.
+
+    Like ``ProviderHandler.verify_repo_provider``, but it never logs: provider
+    exception text can echo request URLs, headers or response bodies.
+    """
+    if provider is not None:
+        return await handler.get_service(
+            provider
+        ).get_repository_details_from_repo_name(repo)
+    for candidate in handler.provider_tokens:
+        try:
+            return await handler.get_service(
+                candidate
+            ).get_repository_details_from_repo_name(repo)
+        except Exception:  # noqa: BLE001 - try the next provider
+            continue
+    raise LookupError('no connected provider resolved the repository')
+
+
+async def _authenticated_clone_target(
+    handler: ProviderHandler, repo: str, provider: ProviderType | None
+) -> tuple[str, Repository]:
+    """The authenticated clone URL and the repository it points at.
+
+    The URL is built for the resolved repository's own provider and canonical
+    name, so the reported repository is the one git fetches.
+    """
+    repository = await _resolve_repository(handler, repo, provider)
+    return await handler.get_authenticated_git_url_for_repository(
+        repository
+    ), repository
+
+
 async def _clone_marketplace_repo(
     marketplace: MarketplaceRegistration,
     user_context: UserContext,
@@ -514,13 +578,16 @@ async def _clone_marketplace_repo(
     # credentials. Non-URL owner/repo sources fall through to the public path.
     authenticated_url = None
     bearer_token = None
+    resolved_repository: Repository | None = None
+    resolving_provider: ProviderType | None = None
     try:
         matched = await _match_url_source_to_provider(marketplace.source, user_context)
         if matched is not None:
             matched_provider, matched_repo = matched
+            resolving_provider = matched_provider
             handler = await user_context.get_provider_handler()
-            authenticated_url = await handler.get_authenticated_git_url(
-                matched_repo, specified_provider=matched_provider
+            authenticated_url, resolved_repository = await _authenticated_clone_target(
+                handler, matched_repo, matched_provider
             )
             # Entra tokens are not embedded in the URL; send them as a header.
             if matched_provider == ProviderType.AZURE_DEVOPS:
@@ -530,12 +597,16 @@ async def _clone_marketplace_repo(
         ) is not None:
             # github:owner/repo or a public provider URL: resolve only against
             # that provider; without its token, clone the public source.
+            resolving_provider = named_provider
             named_handler = await provider_handler_with_token(
                 user_context, named_provider
             )
             if named_handler is not None:
-                authenticated_url = await named_handler.get_authenticated_git_url(
-                    repo_path, specified_provider=named_provider
+                (
+                    authenticated_url,
+                    resolved_repository,
+                ) = await _authenticated_clone_target(
+                    named_handler, repo_path, named_provider
                 )
                 if named_provider == ProviderType.AZURE_DEVOPS:
                     bearer_token = await get_azure_devops_bearer_token(user_context)
@@ -548,11 +619,20 @@ async def _clone_marketplace_repo(
                     provider_tokens=MappingProxyType(typed_provider_tokens),
                     external_auth_id=await user_context.get_user_id(),
                 )
-                authenticated_url = await client.get_authenticated_git_url(repo_path)
+                (
+                    authenticated_url,
+                    resolved_repository,
+                ) = await _authenticated_clone_target(client, repo_path, None)
     except Exception as e:
+        # Only the provider and the exception class: provider client errors
+        # can echo request URLs, headers or response bodies.
+        authenticated_url = None
+        resolved_repository = None
+        bearer_token = None
         logger.warning(
-            f'Failed to get authenticated URL for {repo_path}: {e}, '
-            'will try unauthenticated clone'
+            'Failed to get an authenticated marketplace URL '
+            f'(provider={resolving_provider.value if resolving_provider else "any"}, '
+            f'error={type(e).__name__}), will try unauthenticated clone'
         )
 
     if authenticated_url:
@@ -623,6 +703,7 @@ async def _clone_marketplace_repo(
             return None, f'Clone failed: {str(e)}'
         raise
 
+    _record_clone_resolution(marketplace.name, clone_url, resolved_repository)
     if marketplace.repo_path:
         return clone_dir / marketplace.repo_path, ''
     return clone_dir, ''
@@ -686,6 +767,24 @@ async def _fetch_marketplace_files(
     await write([p for p in in_scope if select(p)])
     if expand is not None:
         await write(expand(dest / prefix))
+
+
+def _record_clone_resolution(
+    name: str, clone_url: str, repository: Repository | None
+) -> None:
+    """Note which repository a successful authenticated clone fetched."""
+    resolutions = _clone_resolutions.get()
+    if resolutions is None or repository is None:
+        return
+    host = (urlparse(clone_url).hostname or '').lower()
+    if not host:
+        return
+    resolutions[name] = _CloneResolution(
+        provider=repository.git_provider,
+        host=host,
+        full_name=repository.full_name,
+        is_public=repository.is_public,
+    )
 
 
 def _cleanup_clone_dir(clone_dir: Path) -> None:
@@ -913,6 +1012,44 @@ async def _unconnected_named_provider(
     return provider
 
 
+# Providers whose repository details carry the visibility the provider itself
+# reports. Azure DevOps details always say not public (the service does not
+# read the project's visibility), so they establish nothing.
+_VISIBILITY_REPORTING_PROVIDERS = frozenset(
+    {
+        ProviderType.GITHUB,
+        ProviderType.GITLAB,
+        ProviderType.BITBUCKET,
+        ProviderType.BITBUCKET_DATA_CENTER,
+        ProviderType.FORGEJO,
+    }
+)
+
+
+def _clone_visibility(
+    source: str, resolution: _CloneResolution | None
+) -> Literal['public', 'private'] | None:
+    """The visibility of the repository the check's clone fetched, if known.
+
+    ``'private'`` means the provider reports the repository as not public
+    (private, or GitHub/GitLab internal), so it loads only for members whose
+    own Git access can read it. It is taken only from the repository the
+    authenticated clone resolved and fetched, and for a URL source only when
+    the clone went to the URL's own host. Anything else (a public or
+    anonymous clone, a lookup that failed, a provider that does not report
+    visibility, a clone on a different host) is ``None``: unknown, never
+    "private".
+    """
+    if resolution is None:
+        return None
+    if resolution.provider not in _VISIBILITY_REPORTING_PROVIDERS:
+        return None
+    split = _split_git_url_source(source)
+    if split is not None and split[0].lower() != resolution.host:
+        return None
+    return 'public' if resolution.is_public else 'private'
+
+
 @router.post('/marketplace-check', response_model=MarketplaceCheckResponse)
 async def check_marketplace(
     marketplace: MarketplaceRegistration,
@@ -944,10 +1081,14 @@ async def check_marketplace(
     ):
         return MarketplaceCheckResponse(status='unchecked', reason='unknown_host')
 
+    resolutions: dict[str, _CloneResolution] = {}
+    resolutions_scope = _clone_resolutions.set(resolutions)
     try:
         preview = await get_marketplace_skills([marketplace], user_context=user_context)
     except HTTPException:
         return MarketplaceCheckResponse(status='unchecked', reason='failed')
+    finally:
+        _clone_resolutions.reset(resolutions_scope)
     if preview.errors:
         error = preview.errors[0]
         failure = _check_failure(error)
@@ -967,4 +1108,7 @@ async def check_marketplace(
         plugin_count=len(preview.plugins),
         skill_count=len(preview.skills),
         layout=preview.marketplace_layouts.get(marketplace.name),
+        visibility=_clone_visibility(
+            marketplace.source, resolutions.get(marketplace.name)
+        ),
     )
