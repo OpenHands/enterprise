@@ -73,6 +73,12 @@ export interface WebClientFeatureFlags {
    *  page can distinguish "export disabled on this deployment" from "buy credits
    *  to enable" when billing is off. */
   enable_byor_export?: boolean;
+  /** When true, confirmation decisions follow the App Server's confirmation
+   *  state: managed conversations decide through the App Server (which records
+   *  the verified principal), positively legacy runtimes go direct, anything
+   *  else is blocked. Mirrors EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED. Off by
+   *  default: decisions go straight to the agent server. */
+  enable_explicit_confirmation_attribution?: boolean;
   /** When true, show Super Admin entry points and allow /super-admin/*
    *  for instance Super Admins. Defaults to false until ENABLE_SUPER_ADMIN
    *  is set. */

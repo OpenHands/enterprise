@@ -31,6 +31,13 @@ from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.k8s_agent_sandbox_spec_service import (
     K8sAgentSandboxSpecInfo,
 )
+from openhands.app_server.sandbox.managed_confirmation import (
+    ManagedConfirmationError,
+    ManagedConfirmationLaunch,
+    managed_launch_for_new_sandbox,
+    managed_launch_for_resume,
+    strip_reserved_env,
+)
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
     ManagedSandboxServiceInjector,
@@ -407,6 +414,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
             session_api_key=session_api_key,
             exposed_urls=exposed_urls,
             created_at=stored_sandbox.created_at,
+            managed_confirmation_key_id=stored_sandbox.managed_confirmation_key_id,
             status_detail=(
                 _describe(_condition(claim))
                 if claim and status == SandboxStatus.ERROR
@@ -539,6 +547,15 @@ class K8sAgentSandboxService(ManagedSandboxService):
             raise SandboxError(
                 f'Sandbox spec {sandbox_spec.id!r} {MISSING_INIT_API_KEY}'
             )
+        # Resolved once, before the claim, so the row records exactly what the
+        # pod was sent. Managed only when the caller selected a key (a
+        # conversation that confirms every action): a managed agent server
+        # accepts nothing else. A selected key that is no longer available
+        # fails the start instead of launching unmanaged.
+        try:
+            managed = managed_launch_for_new_sandbox()
+        except ManagedConfirmationError as exc:
+            raise SandboxError(f'Cannot start a managed sandbox: {exc}') from exc
 
         claim_name, sandbox_name = await self.k8s.claim(
             sandbox_spec.id,
@@ -555,12 +572,17 @@ class K8sAgentSandboxService(ManagedSandboxService):
             sandbox_spec_id=sandbox_spec.id,
             session_api_key_hash=hash_session_api_key(session_api_key),
             session_api_key=SecretStr(session_api_key),
+            managed_confirmation_key_id=managed.key_id if managed else None,
         )
         try:
             self.db_session.add(stored_sandbox)
             await self.db_session.flush()
             await self._initialize_agent_server(
-                sandbox_name, sandbox_spec, session_api_key, extra_env=extra_env
+                sandbox_name,
+                sandbox_spec,
+                session_api_key,
+                extra_env=extra_env,
+                managed=managed,
             )
         except BaseException:
             # Init is never retried: a pod that took a half-finished init is
@@ -580,6 +602,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
                 sandbox_name, sandbox_spec, session_api_key
             ),
             created_at=stored_sandbox.created_at,
+            managed_confirmation_key_id=stored_sandbox.managed_confirmation_key_id,
         )
 
     async def _delete_claim_quietly(self, claim_name: str) -> None:
@@ -598,22 +621,26 @@ class K8sAgentSandboxService(ManagedSandboxService):
         session_api_key: str,
         allow_initialized: bool = False,
         extra_env: dict[str, str] | None = None,
-    ) -> None:
+        managed: ManagedConfirmationLaunch | None = None,
+    ) -> bool:
         """Wait for the dormant agent server and hand it its runtime config.
 
         With ``allow_initialized``, an agent server that is already
-        initialized is left alone.
+        initialized is left alone, and this returns False: it keeps the config
+        it was initialized with.
         """
         agent_server_url = self._port_url(sandbox_name, sandbox_spec.agent_server_port)
         if not await self._wait_for_dormant(agent_server_url, allow_initialized):
-            return
+            return False
 
         init_api_key = _init_api_key(sandbox_spec)
         headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
         try:
             response = await self.httpx_client.post(
                 f'{agent_server_url}/api/init',
-                json=self._build_init_request(sandbox_spec, session_api_key, extra_env),
+                json=self._build_init_request(
+                    sandbox_spec, session_api_key, extra_env, managed
+                ),
                 headers=headers,
             )
         except httpx.HTTPError as exc:
@@ -632,6 +659,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
                     f'behind warm pool {sandbox_spec.id!r}.'
                 )
             raise SandboxError(f'Failed to initialize sandbox {sandbox_name}')
+        return True
 
     async def _wait_for_dormant(
         self, agent_server_url: str, allow_initialized: bool
@@ -670,11 +698,17 @@ class K8sAgentSandboxService(ManagedSandboxService):
         sandbox_spec: K8sAgentSandboxSpecInfo,
         session_api_key: str,
         extra_env: dict[str, str] | None = None,
+        managed: ManagedConfirmationLaunch | None = None,
     ) -> dict[str, Any]:
         """Build the ``POST /api/init`` body.
 
         The agent server forbids extra fields, so this carries only what it
         accepts.
+
+        The managed-confirmation settings come only from ``managed``, applied
+        last: the same names from the spec, ``OH_AGENT_SERVER_ENV`` or
+        ``extra_env`` are dropped, so no caller can enable managed mode with
+        another key or disable it for a managed run.
         """
         # The spec's working dir is the project checkout; its parent is the
         # workspace root, which is the template's volume. The agent server's
@@ -709,6 +743,9 @@ class K8sAgentSandboxService(ManagedSandboxService):
         body['env'].update(self._lifecycle_env())
         if extra_env:
             body['env'].update(extra_env)
+        strip_reserved_env(body['env'])
+        if managed is not None:
+            body['env'].update(managed.env())
         cors_origins = []
         if self.web_url:
             cors_origins.append(self.web_url)
@@ -755,16 +792,31 @@ class K8sAgentSandboxService(ManagedSandboxService):
         session_api_key = self._raw_key(stored_sandbox)
         if sandbox_name is None or session_api_key is None:
             return ProviderOutcome.FAILED
+        # The sandbox keeps the managed state it was launched with: an
+        # unmanaged one stays unmanaged after the rollout, and a managed one
+        # resumes only under the same key. Checked before the pod starts, so
+        # a managed sandbox never runs again without its configuration.
+        try:
+            managed = managed_launch_for_resume(
+                stored_sandbox.managed_confirmation_key_id
+            )
+        except ManagedConfirmationError as exc:
+            raise SandboxError(
+                f'Cannot resume managed sandbox {stored_sandbox.id}: {exc}'
+            ) from exc
         if not await self.k8s.set_operating_mode(sandbox_name, 'Running'):
             return ProviderOutcome.FAILED
         # The claim reports the suspension only once the Sandbox is not ready,
         # so this wait cannot pass on the pod from before the pause.
         await self.k8s.wait_for_sandbox(sandbox_name, self.claim_timeout_seconds)
+        # The new pod gets the same managed-confirmation config as before, so
+        # the row's key stays what was sent.
         await self._initialize_agent_server(
             sandbox_name,
             await self._get_spec(stored_sandbox.sandbox_spec_id),
             session_api_key,
             allow_initialized=True,
+            managed=managed,
         )
         return ProviderOutcome.CHANGED
 

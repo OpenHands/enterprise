@@ -216,7 +216,8 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     Reads ENABLE_BILLING, HIDE_LLM_SETTINGS, ENABLE_JIRA, ENABLE_JIRA_DC,
     ENABLE_LINEAR, HIDE_USERS_PAGE, HIDE_BILLING_PAGE, HIDE_INTEGRATIONS_PAGE,
     HIDE_PERSONAL_WORKSPACES, ENABLE_AGENT_CANVAS_BANNER,
-    ENABLE_BYOR_EXPORT, ENABLE_SUPER_ADMIN, ENABLE_OAUTH_V2_LOGIN,
+    ENABLE_BYOR_EXPORT, EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED,
+    ENABLE_SUPER_ADMIN, ENABLE_OAUTH_V2_LOGIN,
     ENABLE_AGENT_CONTEXT_PAGE, ENABLE_AGENT_PROFILES_PAGE,
     ENABLE_ORG_AGENT_PROFILES, ENABLE_MODEL_ROUTER, and ENABLE_SERVICE_ACCOUNTS
     from environment.
@@ -261,6 +262,9 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         enable_sandbox_selector=_env_flag_enabled('ENABLE_SANDBOX_SELECTOR'),
         enable_agent_canvas_banner=_env_flag_enabled('ENABLE_AGENT_CANVAS_BANNER'),
         enable_byor_export=_env_flag_enabled('ENABLE_BYOR_EXPORT'),
+        enable_explicit_confirmation_attribution=_env_flag_enabled(
+            'EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED'
+        ),
         enable_super_admin=_env_flag_enabled('ENABLE_SUPER_ADMIN'),
         enable_oauth_v2_login=_env_flag_enabled('ENABLE_OAUTH_V2_LOGIN'),
         enable_litellm=_env_flag_enabled('ENABLE_LEGACY_LITELLM', 'true'),

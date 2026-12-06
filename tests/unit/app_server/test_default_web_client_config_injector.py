@@ -191,6 +191,37 @@ class TestGetFeatureFlags:
         with patch.dict(os.environ, {'ENABLE_LEGACY_LITELLM': value}):
             assert _get_feature_flags().enable_litellm is expected
 
+    @pytest.mark.parametrize(
+        'value,expected',
+        [('true', True), ('1', True), ('TRUE', True), ('false', False), ('', False)],
+    )
+    def test_enable_explicit_confirmation_attribution_env_values(self, value, expected):
+        """Opt-in; accepts 'true' and '1' (older Helm charts use '1')."""
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        env = {'EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED': value}
+        with patch.dict(os.environ, env):
+            assert _get_feature_flags().enable_explicit_confirmation_attribution is (
+                expected
+            )
+
+    def test_enable_explicit_confirmation_attribution_defaults_false(self):
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k != 'EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED'
+        }
+        with patch.dict(os.environ, env, clear=True):
+            assert (
+                _get_feature_flags().enable_explicit_confirmation_attribution is False
+            )
+
     def test_enable_litellm_defaults_true(self):
         from openhands.app_server.web_client.default_web_client_config_injector import (
             _get_feature_flags,

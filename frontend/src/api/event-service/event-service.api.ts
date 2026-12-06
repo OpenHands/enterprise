@@ -4,6 +4,9 @@ import { buildSessionHeaders } from "#/utils/utils";
 import type {
   ConfirmationResponseRequest,
   ConfirmationResponseResponse,
+  ConfirmationStateResponse,
+  ExplicitConfirmationDecisionRequest,
+  ExplicitConfirmationDecisionResponse,
 } from "./event-service.types";
 import { openHands } from "../open-hands-axios";
 import { OpenHandsEvent } from "#/types/v1/core";
@@ -33,6 +36,35 @@ class EventService {
       { headers },
     );
 
+    return data;
+  }
+
+  /**
+   * Submit an explicit confirmation decision through the App Server, which
+   * authenticates the caller and forwards it to the conversation's runtime.
+   * No runtime URL or session key is sent from the browser on this path.
+   */
+  static async submitExplicitConfirmationDecision(
+    conversationId: string,
+    request: ExplicitConfirmationDecisionRequest,
+  ): Promise<ExplicitConfirmationDecisionResponse> {
+    const { data } = await openHands.post<ExplicitConfirmationDecisionResponse>(
+      `/api/v1/app-conversations/${conversationId}/confirmation-decisions`,
+      request,
+    );
+    return data;
+  }
+
+  /**
+   * The conversation's confirmation mode and pending explicit request, read
+   * from its runtime by the App Server.
+   */
+  static async getConfirmationState(
+    conversationId: string,
+  ): Promise<ConfirmationStateResponse> {
+    const { data } = await openHands.get<ConfirmationStateResponse>(
+      `/api/v1/app-conversations/${conversationId}/confirmation-state`,
+    );
     return data;
   }
 

@@ -24,6 +24,7 @@ import {
 } from "./core/events/conversation-state-event";
 import { HookExecutionEvent } from "./core/events/hook-execution-event";
 import { ACPToolCallEvent } from "./core/events/acp-tool-call-event";
+import { ConfirmationDecisionEvent } from "./core/events/confirmation-decision-event";
 import { StreamingDeltaEvent } from "./core/events/streaming-delta-event";
 import { SystemPromptEvent } from "./core/events/system-event";
 import type { OpenHandsParsedEvent } from "../core/index";
@@ -229,6 +230,17 @@ export const isHookExecutionEvent = (
   event: OpenHandsEvent,
 ): event is HookExecutionEvent =>
   "kind" in event && event.kind === "HookExecutionEvent";
+
+/**
+ * Type guard for the SDK's explicit tool-confirmation decision event. Only
+ * "user" and "environment" sources are part of its contract.
+ */
+export const isConfirmationDecisionEvent = (
+  event: OpenHandsEvent,
+): event is ConfirmationDecisionEvent =>
+  "kind" in event &&
+  event.kind === "ConfirmationDecisionEvent" &&
+  (event.source === "user" || event.source === "environment");
 
 /**
  * Type guard function to check if an event is an ACP tool call event
