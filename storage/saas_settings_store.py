@@ -26,6 +26,11 @@ from openhands.app_server.settings.settings_models import (
     normalize_member_agent_settings_diff,
 )
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    clamp_conversation_settings,
+    guard_member_conversation_write,
+    requirement_from_org_settings,
+)
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.jsonpatch_compat import deep_merge
 from openhands.app_server.utils.llm import is_openhands_model
@@ -601,11 +606,21 @@ class SaasSettingsStore(SettingsStore):
 
         kwargs['agent_settings'] = merged_agent_settings
         org_conversation = OrgStore.get_conversation_settings_from_org(org)
+        org_conversation_dump = org_conversation.model_dump(mode='json')
         member_conversation_diff = dict(org_member.conversation_settings_diff)
-        kwargs['conversation_settings'] = deep_merge(
-            org_conversation.model_dump(mode='json'),
-            member_conversation_diff,
+        # The single place member and org conversation settings meet, so the
+        # org's *Require confirmation* floor is applied here, after the merge:
+        # every reader (settings GET, conversation start, resume) sees the
+        # clamped view. The member's stored diff is left as it is, so their
+        # own values apply again once the org turns the requirement off.
+        verification_requirement = requirement_from_org_settings(
+            org.require_verification_confirmation, org_conversation_dump
         )
+        kwargs['conversation_settings'] = clamp_conversation_settings(
+            deep_merge(org_conversation_dump, member_conversation_diff),
+            verification_requirement,
+        )
+        kwargs['org_verification_requirement'] = verification_requirement
         if org.v1_enabled is None:
             kwargs['v1_enabled'] = True
         # Apply defaults if nullable database columns are None in pre-existing rows
@@ -980,6 +995,22 @@ class SaasSettingsStore(SettingsStore):
                 )
                 return None
 
+            # Under the org's *Require confirmation* floor a member cannot save
+            # weaker verification settings, and echoing back the clamped values
+            # they were shown keeps their own stored override intact. Checked
+            # before anything is provisioned, so a refused save has no effects.
+            org_conversation_dump = OrgStore.get_conversation_settings_from_org(
+                org
+            ).model_dump(mode='json')
+            effective_conversation_diff = guard_member_conversation_write(
+                incoming=item.conversation_settings.model_dump(mode='json'),
+                stored_member_diff=dict(org_member.conversation_settings_diff),
+                org_conversation_settings=org_conversation_dump,
+                requirement=requirement_from_org_settings(
+                    org.require_verification_confirmation, org_conversation_dump
+                ),
+            )
+
             # ACP agents make their own model calls: no managed key to provision.
             item_llm = agent_llm(item.agent_settings)
             llm_model = item_llm.model if item_llm else None
@@ -1030,14 +1061,14 @@ class SaasSettingsStore(SettingsStore):
                 for key, value in effective_agent_settings_diff.items()
                 if key not in MEMBER_PRIVATE_AGENT_KEYS
             }
-            effective_conversation_diff = item.conversation_settings.model_dump(
-                mode='json'
-            )
 
             kwargs = item.model_dump(context={'expose_secrets': True})
             kwargs.pop('agent_settings', None)
             kwargs.pop('conversation_settings', None)
             kwargs.pop('user_consents_to_analytics', None)
+            # Display/launch only. The switch itself is an ``Org`` column,
+            # written through the permission-gated org settings PATCH.
+            kwargs.pop('org_verification_requirement', None)
             # ``memory_context`` is written exclusively by the
             # MemoryChangeCallbackProcessor; a normal settings save must not
             # clobber it with the (possibly stale) value on the Settings object.
