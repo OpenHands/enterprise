@@ -1,6 +1,7 @@
 """The dedicated GitLab relay listener (OHE-4328): ``server.gitlab_relay.asgi:app``
 and its launcher ``python -m server.gitlab_relay``."""
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -8,9 +9,13 @@ import httpx
 import pytest
 from fastapi.routing import APIRoute
 
-from server.gitlab_relay import __main__ as launcher
-from server.gitlab_relay import asgi
 from server.routes import gitlab_relay
+
+# Importing the standalone listener selects its server config. Keep that
+# selection out of the pytest worker and subprocesses started by other tests.
+with patch.dict(os.environ):
+    from server.gitlab_relay import __main__ as launcher
+    from server.gitlab_relay import asgi
 
 
 def _client(app=None, base_url='https://relay.internal'):
