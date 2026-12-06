@@ -60,7 +60,7 @@ export function SettingsNavUserMenu() {
     t(I18nKey.ORG$ACCOUNT);
 
   const handleLogout = () => {
-    logout();
+    logout({ userInitiated: true });
     setIsOpen(false);
   };
 

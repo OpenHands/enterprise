@@ -6,6 +6,8 @@ import { createRoutesStub, useSearchParams } from "react-router";
 import LoginPage from "#/routes/login";
 import OptionService from "#/api/option-service/option-service.api";
 import AuthService from "#/api/auth-service/auth-service.api";
+import { createMockWebClientConfig } from "#/mocks/settings-handlers";
+import { authProvidersService } from "#/api/auth-providers-service/auth-providers-service.api";
 
 const { useEmailVerificationMock, resendEmailVerificationMock } = vi.hoisted(
   () => ({
@@ -704,6 +706,131 @@ describe("LoginPage", () => {
       await waitFor(() => {
         expect(screen.getByText("AUTH$INVITATION_PENDING")).toBeInTheDocument();
       });
+    });
+  });
+
+  describe("OAuth v2 single login provider", () => {
+    const provider = {
+      id: 7,
+      title: "Company SSO",
+      icon: null,
+      color: "#123456",
+      provider_type: null,
+    };
+
+    beforeEach(() => {
+      useInvitationMock.mockReturnValue({
+        invitationToken: null,
+        hasInvitation: false,
+        buildOAuthStateData: (baseState: Record<string, string>) => baseState,
+        clearInvitation: vi.fn(),
+      });
+      const defaults = createMockWebClientConfig();
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig({
+          app_mode: "saas",
+          feature_flags: {
+            ...defaults.feature_flags,
+            enable_oauth_v2_login: true,
+          },
+        }),
+      );
+      vi.spyOn(
+        authProvidersService,
+        "listPublicIdpProviders",
+      ).mockResolvedValue([provider]);
+    });
+
+    it("redirects straight to the provider on an ordinary sign-in", async () => {
+      render(<RouterStub initialEntries={["/login"]} />, {
+        wrapper: createWrapper(),
+      });
+
+      await waitFor(() => {
+        expect(window.location.href).toBe("/oauth/7/login");
+      });
+      expect(screen.queryByTestId("login-page")).not.toBeInTheDocument();
+    });
+
+    it("forwards a safe return destination on an ordinary sign-in", async () => {
+      const entry = `/login?returnTo=${encodeURIComponent("/settings?tab=git")}`;
+      render(<RouterStub initialEntries={[entry]} />, {
+        wrapper: createWrapper(),
+      });
+
+      await waitFor(() => {
+        expect(window.location.href).toBe(
+          `/oauth/7/login?redirect_url=${encodeURIComponent("/settings?tab=git")}`,
+        );
+      });
+    });
+
+    it("drops an unsafe return destination on an ordinary sign-in", async () => {
+      const entry = "/login?returnTo=//evil.example";
+      render(<RouterStub initialEntries={[entry]} />, {
+        wrapper: createWrapper(),
+      });
+
+      await waitFor(() => {
+        expect(window.location.href).toBe("/oauth/7/login");
+      });
+    });
+
+    it("shows a signed-out confirmation instead of redirecting after an explicit sign-out", async () => {
+      const entry = "/login?signed_out=1&returnTo=%2Fsettings";
+      render(<RouterStub initialEntries={[entry]} />, {
+        wrapper: createWrapper(),
+      });
+
+      const message = await screen.findByTestId("signed-out-message");
+      expect(message).toHaveTextContent("AUTH$SIGNED_OUT");
+      expect(authProvidersService.listPublicIdpProviders).toHaveBeenCalled();
+      expect(window.location.href).toBe("");
+
+      // The Sign in control is what starts SSO, keeping the destination.
+      const signIn = screen.getByRole("link", { name: "AUTH$SIGN_IN" });
+      expect(signIn).toHaveAttribute(
+        "href",
+        `/oauth/7/login?redirect_url=${encodeURIComponent("/settings")}`,
+      );
+      expect(window.location.href).toBe("");
+    });
+
+    it("keeps a pending invitation on the signed-out confirmation", async () => {
+      useInvitationMock.mockReturnValue({
+        invitationToken: "inv-token",
+        hasInvitation: true,
+        buildOAuthStateData: (baseState: Record<string, string>) => baseState,
+        clearInvitation: vi.fn(),
+      });
+
+      render(<RouterStub initialEntries={["/login?signed_out=1"]} />, {
+        wrapper: createWrapper(),
+      });
+
+      expect(await screen.findByTestId("signed-out-message")).toBeVisible();
+      expect(screen.getByText("AUTH$INVITATION_PENDING")).toBeInTheDocument();
+      const signIn = screen.getByRole("link", { name: "AUTH$SIGN_IN" });
+      expect(signIn).toHaveAttribute("href", "/oauth/7/login");
+      expect(window.location.href).toBe("");
+    });
+
+    it("keeps the provider chooser unchanged after sign-out with several providers", async () => {
+      const otherProvider = { ...provider, id: 8, title: "Other SSO" };
+      vi.spyOn(
+        authProvidersService,
+        "listPublicIdpProviders",
+      ).mockResolvedValue([provider, otherProvider]);
+
+      render(<RouterStub initialEntries={["/login?signed_out=1"]} />, {
+        wrapper: createWrapper(),
+      });
+
+      await screen.findByRole("link", { name: "Company SSO" });
+      screen.getByRole("link", { name: "Other SSO" });
+      const message = screen.queryByTestId("signed-out-message");
+      expect(message).not.toBeInTheDocument();
+      expect(window.location.href).toBe("");
     });
   });
 });
