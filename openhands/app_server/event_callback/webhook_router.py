@@ -709,6 +709,53 @@ async def _resolve_org_user_context(user_id: str, org_id: UUID) -> AuthUserConte
 _SECRET_LOOKUP_TARGETS = ('provider_type', 'oauth_provider_id', 'secret_name')
 
 
+async def _gitlab_grant_allowed(
+    payload: dict[str, Any], user_id: str, org_id: UUID | None = None
+) -> bool:
+    """Whether a grant may be exchanged under the brokered-GitLab policy.
+
+    Applies only to grants for a GitLab token: a GitLab provider type, or a
+    named OAuth secret of a GitLab provider. Every other grant is allowed.
+    Credential-helper and ``LookupSecret`` grants alike, minted by any
+    runtime version: one without a ``sandbox_id`` claim is judged by its
+    user (OHE-4328).
+    """
+    from server.gitlab_relay.config import is_gitlab_relay_enabled
+    from server.gitlab_relay.policy import (
+        SANDBOX_CLAIM,
+        gitlab_grant_allowed,
+        is_gitlab_oauth_provider,
+    )
+
+    if not is_gitlab_relay_enabled():
+        return True
+    if 'provider_type' in payload:
+        is_gitlab = payload['provider_type'] == ProviderType.GITLAB.value
+    elif 'oauth_provider_id' in payload:
+        try:
+            is_gitlab = await is_gitlab_oauth_provider(
+                int(payload['oauth_provider_id'])
+            )
+        except (TypeError, ValueError):
+            return False
+    else:
+        return True
+    if not is_gitlab:
+        return True
+    sandbox_id = payload.get(SANDBOX_CLAIM)
+    if sandbox_id is not None and not isinstance(sandbox_id, str):
+        return False
+    allowed = await gitlab_grant_allowed(
+        str(user_id), sandbox_id=sandbox_id, org_id=org_id
+    )
+    if not allowed:
+        _logger.info(
+            'webhooks:gitlab_grant_refused',
+            extra={'user_id': user_id, 'has_sandbox_claim': sandbox_id is not None},
+        )
+    return allowed
+
+
 async def _get_org_secret(payload: dict[str, Any], user_id: str) -> Response:
     """Resolve a reference signed for one org by the secret-lookups service route.
 
@@ -723,6 +770,8 @@ async def _get_org_secret(payload: dict[str, Any], user_id: str) -> Response:
     except ValueError as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
     user_context = await _resolve_org_user_context(user_id, org_id)
+    if not await _gitlab_grant_allowed(payload, user_id, org_id=org_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN)
 
     secret: str | SecretStr | None
     if targets == ['secret_name']:
@@ -806,6 +855,8 @@ async def get_secret(
         if 'secret_name' in payload:
             # Only org-bound references name a custom secret.
             raise HTTPException(status.HTTP_401_UNAUTHORIZED)
+        if not await _gitlab_grant_allowed(payload, user_id):
+            raise HTTPException(status.HTTP_403_FORBIDDEN)
         user_context = await _resolve_user_context(user_id)
 
         secret: str | SecretStr | None

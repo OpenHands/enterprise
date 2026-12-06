@@ -36,6 +36,19 @@ USER_AUTH_ATTR = 'user_auth'
 _logger = logging.getLogger(__name__)
 
 
+def is_gitlab_token_secret_name(name: str) -> bool:
+    """Whether a custom secret's name is the GitLab provider token's name.
+
+    ``GITLAB_TOKEN`` in any case: the env var GitLab tooling reads, and the
+    name the sandbox's secret lookup (including the legacy lower-case form)
+    resolves to the GitLab token. A saved secret under it is indistinguishable
+    from a GitLab credential, so a context whose GitLab credentials are
+    suppressed (OHE-4328) withholds it too. Other names are untouched.
+    """
+    gitlab_key = ProviderHandler.get_provider_env_key(ProviderType.GITLAB)
+    return name.strip().upper() == gitlab_key
+
+
 @dataclass
 class AuthUserContext(UserContext):
     """Interface to old user settings service. Eventually we want to migrate
@@ -46,6 +59,31 @@ class AuthUserContext(UserContext):
     _resolved_user_info: UserInfo | None = None
     _override_user_infos: dict[str, UserInfo] = field(default_factory=dict)
     _provider_handlers: dict[int | None, ProviderHandler] = field(default_factory=dict)
+    # OHE-4328: the sandbox this context launches into or restores, once
+    # known, and whether that sandbox must receive no GitLab credential
+    # (brokered, or in a broker-only org). Set by ``scope_gitlab_credentials``.
+    _gitlab_sandbox_id: str | None = None
+    _gitlab_suppressed: bool = False
+
+    def scope_gitlab_credentials(self, sandbox_id: str, suppressed: bool) -> None:
+        """Bind this context's GitLab credential handling to a sandbox.
+
+        Once suppressed, it stays suppressed for the context's lifetime: no
+        authenticated GitLab URL, no GitLab token.
+        """
+        self._gitlab_sandbox_id = sandbox_id
+        if suppressed and not self._gitlab_suppressed:
+            self._gitlab_suppressed = True
+            # Handlers built before now still hold the GitLab token.
+            self._provider_handlers.clear()
+
+    @property
+    def gitlab_sandbox_id(self) -> str | None:
+        return self._gitlab_sandbox_id
+
+    @property
+    def gitlab_credentials_suppressed(self) -> bool:
+        return self._gitlab_suppressed
 
     async def get_user_id(self) -> str | None:
         # If you have an auth object here you are logged in. If user_id is None
@@ -114,8 +152,21 @@ class AuthUserContext(UserContext):
         self, git_provider_id: int | None
     ) -> PROVIDER_TOKEN_TYPE | None:
         if git_provider_id is None:
-            return await self.user_auth.get_provider_tokens()
-        return await self.user_auth.get_provider_tokens(git_provider_id)
+            provider_tokens = await self.user_auth.get_provider_tokens()
+        else:
+            provider_tokens = await self.user_auth.get_provider_tokens(git_provider_id)
+        if self._gitlab_suppressed and provider_tokens:
+            # Every token, handler, env var and authenticated URL this context
+            # produces comes from here: without the GitLab token none can
+            # carry it, and a GitLab repository fails as an inaccessible one.
+            provider_tokens = MappingProxyType(
+                {
+                    provider: token
+                    for provider, token in provider_tokens.items()
+                    if provider != ProviderType.GITLAB
+                }
+            )
+        return provider_tokens
 
     async def select_git_provider(
         self, git_provider: ProviderType | None, git_provider_id: int | None
@@ -177,7 +228,14 @@ class AuthUserContext(UserContext):
             auth_provider_ids: dict[ProviderType, int] = {}
             if git_provider_id is not None:
                 selection = await self.select_git_provider(None, git_provider_id)
-                if selection.git_provider and selection.git_provider_id is not None:
+                if (
+                    selection.git_provider
+                    and selection.git_provider_id is not None
+                    and not (
+                        self._gitlab_suppressed
+                        and selection.git_provider == ProviderType.GITLAB
+                    )
+                ):
                     auth_provider_ids[selection.git_provider] = (
                         selection.git_provider_id
                     )
@@ -208,6 +266,8 @@ class AuthUserContext(UserContext):
     async def get_latest_token(
         self, provider_type: ProviderType, git_provider_id: int | None = None
     ) -> str | None:
+        if self._gitlab_suppressed and provider_type == ProviderType.GITLAB:
+            return None
         provider_handler = await self.get_provider_handler(git_provider_id)
         service = provider_handler.get_service(provider_type)
         token = await service.get_latest_token()
@@ -224,6 +284,11 @@ class AuthUserContext(UserContext):
         secrets = await self.user_auth.get_secrets()
         if secrets:
             for name, custom_secret in secrets.custom_secrets.items():
+                if self._gitlab_suppressed and is_gitlab_token_secret_name(name):
+                    # A saved GITLAB_TOKEN would hand a brokered sandbox the
+                    # direct GitLab credential the relay replaces (OHE-4328).
+                    _logger.info('gitlab_relay:saved_gitlab_token_withheld')
+                    continue
                 results[name] = custom_secret_to_static(custom_secret)
 
         return results
@@ -247,14 +312,31 @@ class AuthUserContext(UserContext):
         if get_named_oauth_secrets is None:
             return None
         if git_provider_id is None:
-            return await cast(
+            named = await cast(
                 Callable[[], Awaitable[NamedOAuthSecrets | None]],
                 get_named_oauth_secrets,
             )()
-        return await cast(
-            Callable[[int], Awaitable[NamedOAuthSecrets | None]],
-            get_named_oauth_secrets,
-        )(git_provider_id)
+        else:
+            named = await cast(
+                Callable[[int], Awaitable[NamedOAuthSecrets | None]],
+                get_named_oauth_secrets,
+            )(git_provider_id)
+        if named is not None and self._gitlab_suppressed:
+            named = await self._without_gitlab_named_secrets(named)
+        return named
+
+    async def _without_gitlab_named_secrets(
+        self, named: NamedOAuthSecrets
+    ) -> NamedOAuthSecrets:
+        """``named`` without the secrets of GitLab OAuth providers (OHE-4328)."""
+        from server.gitlab_relay.policy import is_gitlab_oauth_provider
+
+        kept = [
+            secret
+            for secret in named.secrets
+            if not await is_gitlab_oauth_provider(secret.oauth_provider_id)
+        ]
+        return named.model_copy(update={'secrets': kept})
 
     async def get_named_oauth_secret_value(self, oauth_provider_id: int) -> str | None:
         get_named_oauth_secret_value = getattr(
@@ -262,6 +344,11 @@ class AuthUserContext(UserContext):
         )
         if get_named_oauth_secret_value is None:
             return None
+        if self._gitlab_suppressed:
+            from server.gitlab_relay.policy import is_gitlab_oauth_provider
+
+            if await is_gitlab_oauth_provider(oauth_provider_id):
+                return None
         return await cast(
             Callable[[int], Awaitable[str | None]], get_named_oauth_secret_value
         )(oauth_provider_id)

@@ -250,15 +250,24 @@ async def resume_sandbox_for_user(
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
     await db_session.commit()
+    # A resumed sandbox runs on a new pod: its relay lease must not outlive
+    # the old one, whoever resumed it (OHE-4328).
+    await _revoke_gitlab_relay_lease(sandbox_id)
 
     try:
         user_info = await user_context.get_user_info()
+        # Who resumed matters only to a brokered GitLab sandbox (OHE-4328);
+        # with the beta off the restore is called exactly as before.
+        resume_options: dict[str, str | None] = {}
+        if _gitlab_relay_enabled():
+            resume_options['resumer_user_id'] = await user_context.get_user_id()
         # Restore even without a saved identity: the default one is applied.
         return asyncio.create_task(
             _restore_git_user_settings_after_resume(
                 sandbox_id,
                 user_info.git_user_name,
                 user_info.git_user_email,
+                **resume_options,
             )
         )
     except Exception:
@@ -271,10 +280,42 @@ async def resume_sandbox_for_user(
     return None
 
 
+def _gitlab_relay_enabled() -> bool:
+    from server.gitlab_relay.config import is_gitlab_relay_enabled
+
+    return is_gitlab_relay_enabled()
+
+
+def _resumer_options(resumer_user_id: str | None) -> dict[str, str]:
+    """``resumer_user_id`` as a keyword argument, only when there is one."""
+    return {} if resumer_user_id is None else {'resumer_user_id': resumer_user_id}
+
+
+async def _revoke_gitlab_relay_lease(sandbox_id: str) -> None:
+    """Revoke a brokered sandbox's relay lease. No-op with the beta off.
+
+    A failure is logged: the relay also refuses the old lease, since its pod
+    UID no longer matches the sandbox's pod.
+    """
+    if not _gitlab_relay_enabled():
+        return
+    try:
+        from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+        await GitLabRelayLeaseStore.revoke_for_sandbox(sandbox_id)
+    except Exception:
+        _logger.warning(
+            'gitlab_relay:revoke_on_resume_failed',
+            extra={'sandbox_id': sandbox_id},
+            exc_info=True,
+        )
+
+
 async def _restore_git_user_settings_after_resume(
     sandbox_id: str,
     git_user_name: str | None,
     git_user_email: str | None,
+    resumer_user_id: str | None = None,
 ) -> None:
     """Restore Git identity and credentials after the sandbox's ephemeral home
     is recreated.
@@ -314,7 +355,9 @@ async def _restore_git_user_settings_after_resume(
                 git_user_name,
                 git_user_email,
             )
-            await _restore_git_credentials(sandbox, workspace)
+            await _restore_git_credentials(
+                sandbox, workspace, **_resumer_options(resumer_user_id)
+            )
     except Exception:
         _logger.warning(
             'Failed to restore Git identity after resuming sandbox %s',
@@ -324,7 +367,9 @@ async def _restore_git_user_settings_after_resume(
 
 
 async def _restore_git_credentials(
-    sandbox: SandboxInfo, workspace: AsyncRemoteWorkspace
+    sandbox: SandboxInfo,
+    workspace: AsyncRemoteWorkspace,
+    resumer_user_id: str | None = None,
 ) -> None:
     """Re-deliver the owner's git credential helpers to a resumed sandbox.
 
@@ -347,7 +392,9 @@ async def _restore_git_credentials(
         setattr(state, USER_CONTEXT_ATTR, await _get_user_context(sandbox))
         async with get_app_conversation_service(state) as service:
             if isinstance(service, LiveStatusAppConversationService):
-                await service.restore_git_credentials_after_resume(sandbox, workspace)
+                await service.restore_git_credentials_after_resume(
+                    sandbox, workspace, **_resumer_options(resumer_user_id)
+                )
     except Exception:
         _logger.warning(
             'Failed to restore git credentials after resuming sandbox %s',
@@ -428,6 +475,20 @@ async def _get_user_context(sandbox_info: SandboxInfo) -> AuthUserContext:
     return AuthUserContext(user_auth=user_auth)
 
 
+async def _get_sandbox_secrets_context(sandbox_info: SandboxInfo) -> AuthUserContext:
+    """The credential context the sandbox's own secret lookups resolve through.
+
+    Scoped to the sandbox (OHE-4328): a brokered sandbox, or one in a
+    broker-only org, finds no GitLab provider token (``GITLAB_TOKEN``) here,
+    whichever runtime version asks. Custom secrets are unaffected.
+    """
+    from server.gitlab_relay.policy import scope_user_context_to_sandbox
+
+    user_context = await _get_user_context(sandbox_info)
+    await scope_user_context_to_sandbox(user_context, sandbox_info.id)
+    return user_context
+
+
 @router.get('/{sandbox_id}/settings/secrets')
 async def list_secret_names(
     sandbox_info: SandboxInfo = Depends(_valid_sandbox_from_session_key),
@@ -436,7 +497,7 @@ async def list_secret_names(
 
     Includes both custom secrets and provider tokens (e.g. GITHUB_TOKEN).
     """
-    user_context = await _get_user_context(sandbox_info)
+    user_context = await _get_sandbox_secrets_context(sandbox_info)
 
     items: list[SecretNameItem] = []
 
@@ -473,7 +534,7 @@ async def get_secret_value(
     first, then falls back to provider tokens — always resolving the
     latest token at call time.
     """
-    user_context = await _get_user_context(sandbox_info)
+    user_context = await _get_sandbox_secrets_context(sandbox_info)
 
     # Check custom secrets first
     secret_sources = await user_context.get_secrets()

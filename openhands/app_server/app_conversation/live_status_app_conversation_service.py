@@ -53,6 +53,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationUpdateRequest,
     ConversationTitleGeneration,
     ConversationTrigger,
+    GitLabBrokerRequest,
     PluginSpec,
     SandboxGroupingStrategy,
 )
@@ -154,7 +155,10 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     looks_like_image_reference,
     sandbox_selector_enabled,
 )
-from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
+from openhands.app_server.sandbox.sandbox_store import (
+    SandboxGitLabAccess,
+    get_credential_org_id,
+)
 from openhands.app_server.secrets.provider_token_secrets import (
     get_provider_token_secret_specs,
 )
@@ -175,7 +179,10 @@ from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     grouped_workspace_dir,
 )
-from openhands.app_server.user.auth_user_context import AuthUserContext
+from openhands.app_server.user.auth_user_context import (
+    AuthUserContext,
+    is_gitlab_token_secret_name,
+)
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth.user_auth import AuthType
@@ -313,6 +320,115 @@ async def _mint_azure_devops_access_token_for_user(
         return None
 
 
+def _gitlab_relay_enabled() -> bool:
+    from server.gitlab_relay.config import is_gitlab_relay_enabled
+
+    return is_gitlab_relay_enabled()
+
+
+def _requests_brokered_gitlab(request: Any) -> bool:
+    """Whether a start explicitly asks for brokered GitLab (OHE-4328)."""
+    return isinstance(getattr(request, 'gitlab_broker', None), GitLabBrokerRequest)
+
+
+def _gitlab_access_planning_needed(request: Any) -> bool:
+    """Whether a start's GitLab access mode needs deciding (OHE-4328).
+
+    Not with the beta off and no brokered choice: such a start makes exactly
+    the calls it made before the beta. A brokered choice is still decided
+    (and refused) with the beta off, never silently started direct.
+    """
+    return _gitlab_relay_enabled() or _requests_brokered_gitlab(request)
+
+
+def _gitlab_grant_claims(user_context: UserContext) -> dict[str, str]:
+    """Claims a GitLab grant carries for the brokered-GitLab policy (OHE-4328).
+
+    With the beta on and the sandbox known, the sandbox it was minted for, so
+    the exchange can honor it only for a direct sandbox. Empty otherwise, which
+    keeps grants unchanged with the beta off.
+    """
+    from server.gitlab_relay.config import is_gitlab_relay_enabled
+    from server.gitlab_relay.policy import SANDBOX_CLAIM
+
+    sandbox_id = getattr(user_context, 'gitlab_sandbox_id', None)
+    if not is_gitlab_relay_enabled() or not isinstance(sandbox_id, str):
+        return {}
+    return {SANDBOX_CLAIM: sandbox_id}
+
+
+async def _is_brokered_sandbox(sandbox_id: str) -> bool:
+    """Whether a sandbox was created brokered (OHE-4328).
+
+    False with the beta off, without a lookup. True when the row cannot be
+    read, so an unknown sandbox is never reused or joined.
+    """
+    from server.gitlab_relay.config import is_gitlab_relay_enabled
+
+    if not is_gitlab_relay_enabled():
+        return False
+    try:
+        from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+        record = await GitLabRelayLeaseStore.get_sandbox_record(sandbox_id)
+    except Exception:
+        _logger.warning('gitlab_relay:sandbox_mode_lookup_failed', exc_info=True)
+        return True
+    return record is None or record.gitlab_access != SandboxGitLabAccess.DIRECT.value
+
+
+GITLAB_RELAY_LEASE_MASK_KEY = 'gitlab-relay'
+
+
+def _with_gitlab_relay_lease(
+    tokens: Mapping[str, str], lease: str | None
+) -> Mapping[str, str]:
+    """``tokens`` plus the relay lease, for output masking only (OHE-4328).
+
+    Masked under ``OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITLAB_RELAY``; no
+    credential helper is configured from this mapping.
+    """
+    if not lease:
+        return tokens
+    return {**tokens, GITLAB_RELAY_LEASE_MASK_KEY: lease}
+
+
+def _without_saved_gitlab_token(secrets: dict, user_context: UserContext) -> dict:
+    """``secrets`` without any secret named ``GITLAB_TOKEN`` (any case) when
+    ``user_context`` withholds GitLab credentials (OHE-4328).
+
+    Applied to the launch's merged secrets: personal and org-shared saved
+    secrets, integration secrets and API-supplied ones alike. A brokered run
+    reaches GitLab only through the relay; every other secret, and every run
+    whose GitLab credentials are not withheld, is unchanged.
+    """
+    if getattr(user_context, 'gitlab_credentials_suppressed', False) is not True:
+        return secrets
+    withheld = [name for name in secrets if is_gitlab_token_secret_name(name)]
+    if not withheld:
+        return secrets
+    _logger.info('gitlab_relay:saved_gitlab_token_withheld')
+    return {name: source for name, source in secrets.items() if name not in withheld}
+
+
+async def _scope_gitlab_credentials(user_context: UserContext, sandbox_id: str) -> None:
+    """Bind ``user_context``'s GitLab handling to ``sandbox_id`` (OHE-4328).
+
+    A brokered sandbox, or any sandbox of a broker-only org, then receives no
+    GitLab credential through this context. Fails closed: a context that
+    cannot withhold them must not serve such a sandbox. No-op with the beta off.
+    """
+    from server.gitlab_relay.policy import (
+        GitLabCredentialScopeError,
+        scope_user_context_to_sandbox,
+    )
+
+    try:
+        await scope_user_context_to_sandbox(user_context, sandbox_id)
+    except GitLabCredentialScopeError as exc:
+        raise SandboxError(str(exc)) from exc
+
+
 async def _mint_git_credential_access_tokens_for_user(
     user_context: UserContext,
     jwt_service: JwtService,
@@ -338,6 +454,7 @@ async def _mint_git_credential_access_tokens_for_user(
         user_id = await user_context.get_user_id()
         if not user_id:
             return {}
+        gitlab_claims = _gitlab_grant_claims(user_context)
         tokens: dict[str, str] = {}
         for git_provider_id in (None, *dict.fromkeys(git_provider_ids)):
             provider_handler = await user_context.get_provider_handler(git_provider_id)
@@ -348,6 +465,8 @@ async def _mint_git_credential_access_tokens_for_user(
                     'user_id': user_id,
                     'provider_type': provider.value,
                 }
+                if provider == ProviderType.GITLAB:
+                    payload.update(gitlab_claims)
                 scoped_id = provider_handler.auth_provider_ids.get(provider)
                 if scoped_id is not None:
                     payload['git_provider_id'] = scoped_id
@@ -875,6 +994,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
         await self._select_git_providers(request)
+        # Refused before anything is allocated: a brokered GitLab choice that
+        # cannot be honored, or direct GitLab where only brokered is allowed.
+        gitlab_broker_scope = (
+            await self._plan_gitlab_access(request)
+            if _gitlab_access_planning_needed(request)
+            else None
+        )
 
         # Resolved once: validation, the build and provenance must see one revision.
         user = await self.user_context.get_user_info(
@@ -1058,8 +1184,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_sandbox = AgentProfileSandboxSpec(
                 spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
             )
+            wait_options: dict[str, Any] = {'profile_sandbox': profile_sandbox}
+            if gitlab_broker_scope is not None:
+                wait_options['gitlab_brokered'] = True
             async for updated_task in self._wait_for_sandbox_start(
-                task, profile_sandbox=profile_sandbox
+                task, **wait_options
             ):
                 yield updated_task
 
@@ -1068,6 +1197,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             assert sandbox_id is not None
             sandbox = await self.sandbox_service.get_sandbox(sandbox_id)
             assert sandbox is not None
+            # From here on this context hands the sandbox no GitLab credential
+            # when it is brokered or in a broker-only org (OHE-4328).
+            await _scope_gitlab_credentials(self.user_context, sandbox.id)
             agent_server_url = self._get_agent_server_url(sandbox)
             runtime = await self._ensure_profile_runtime(
                 agent_server_url, sandbox.session_api_key, agent_settings
@@ -1091,6 +1223,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 sandbox_grouping_strategy,
                 conversation_id.hex,
             )
+
+            # A brokered sandbox's lease, bound to its pod, before setup clones
+            # the project through the relay (OHE-4328).
+            if gitlab_broker_scope is not None:
+                await self._issue_gitlab_relay_lease(
+                    task, gitlab_broker_scope, sandbox.id, conversation_id
+                )
 
             # Mint this conversation's Azure DevOps credential-helper token
             # before setup runs (the setup flow writes it to the sandbox and the
@@ -1155,7 +1294,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     client_tools=request.client_tools,
                     api_secrets=request.secrets,
                     azure_devops_access_token=task._azure_devops_access_token,
-                    git_credential_access_tokens=task._git_credential_access_tokens,
+                    # The relay lease is masked like the helper JWTs.
+                    git_credential_access_tokens=_with_gitlab_relay_lease(
+                        task._git_credential_access_tokens,
+                        getattr(task, '_gitlab_relay_lease', None),
+                    ),
                     system_prompt=request.system_prompt,
                     disabled_skills=request.disabled_skills,
                     browser_available=browser_available,
@@ -1693,6 +1836,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         and sandbox.created_by_user_id == user_id
                         and sandbox.credential_org_id == credential_org_id
                         and sandbox.started_by != SandboxStartedBy.SANDBOX_API
+                        # A brokered GitLab sandbox is never shared (OHE-4328).
+                        and not await _is_brokered_sandbox(sandbox.id)
                     ):
                         running_sandboxes.append(sandbox)
 
@@ -1887,10 +2032,36 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         self,
         task: AppConversationStartTask,
         profile_sandbox: AgentProfileSandboxSpec | None = None,
+        gitlab_brokered: bool = False,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
-        """Wait for sandbox to start and return info."""
-        # Get or create the sandbox
-        if not task.request.sandbox_id:
+        """Wait for sandbox to start and return info.
+
+        A brokered GitLab start (OHE-4328) always gets a new sandbox, created
+        brokered; no other start ever lands in a brokered sandbox.
+        """
+        # Get or create the sandbox. Declared once: a reused sandbox may be
+        # absent until a new one is started; every branch ends with one.
+        sandbox: SandboxInfo | None
+        if gitlab_brokered:
+            requested_spec_id = task.request.sandbox_spec_id
+            if requested_spec_id is not None:
+                await self._require_selectable_sandbox_spec(requested_spec_id)
+            if not isinstance(self.sandbox_service, RemoteSandboxService):
+                raise SandboxError('Brokered GitLab needs the Runtime API backend')
+            sandbox = await self.sandbox_service.start_sandbox(
+                sandbox_spec_id=requested_spec_id,
+                sandbox_id=(
+                    task.request.conversation_id.hex
+                    if task.request.conversation_id is not None
+                    else None
+                ),
+                started_by=SandboxStartedBy.APP_CONVERSATION,
+                profile_sandbox=profile_sandbox,
+                gitlab_access=SandboxGitLabAccess.BROKERED,
+            )
+            task.sandbox_from_warm_pool = sandbox.from_warm_pool
+            task.sandbox_id = sandbox.id
+        elif not task.request.sandbox_id:
             requested_spec_id = task.request.sandbox_spec_id
             if requested_spec_id is not None:
                 await self._require_selectable_sandbox_spec(requested_spec_id)
@@ -1930,6 +2101,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             ):
                 raise SandboxError(
                     'Sandbox is not available in the requested organization'
+                )
+            if await _is_brokered_sandbox(sandbox_info.id):
+                # Its one conversation owns it; another start (a child
+                # conversation included) would bring its own credentials.
+                raise SandboxError(
+                    'A brokered GitLab sandbox hosts only its own conversation'
                 )
             sandbox = sandbox_info
 
@@ -2029,7 +2206,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
 
     async def restore_git_credentials_after_resume(
-        self, sandbox: SandboxInfo, workspace: AsyncRemoteWorkspace
+        self,
+        sandbox: SandboxInfo,
+        workspace: AsyncRemoteWorkspace,
+        resumer_user_id: str | None = None,
     ) -> None:
         """Re-deliver this user's git credential helpers to a resumed sandbox.
 
@@ -2044,7 +2224,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         ``run_setup_scripts`` does, and register the JWTs for output masking
         in every conversation the sandbox hosts, like the request builders do
         at start. The caller treats a failure as best effort.
+
+        A brokered GitLab sandbox (OHE-4328) gets no GitLab helper. When its
+        owner resumed it, the project and the owner's role are confirmed
+        again and a new lease, bound to the new pod, is delivered.
         """
+        relay_lease = (
+            await self._reissue_gitlab_relay_lease_after_resume(
+                sandbox, workspace, resumer_user_id
+            )
+            if _gitlab_relay_enabled()
+            else None
+        )
+        # After the re-check above, which needs the owner's GitLab connection.
+        await _scope_gitlab_credentials(self.user_context, sandbox.id)
         git_provider_ids = await self._sandbox_git_provider_ids(sandbox)
         tokens = await _mint_git_credential_access_tokens_for_user(
             self.user_context,
@@ -2055,16 +2248,77 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         azure_devops_token = await _mint_azure_devops_access_token_for_user(
             self.user_context, self.jwt_service, self.web_url
         )
-        if not tokens and not azure_devops_token:
+        if not tokens and not azure_devops_token and not relay_lease:
             return
         await self._configure_git_credential_helpers(workspace, tokens)
         await self._configure_azure_devops_git_credentials(
             workspace, azure_devops_token, None
         )
         secrets: dict[str, StaticSecret] = {}
-        self._register_git_credential_access_token_secrets(secrets, tokens)
+        self._register_git_credential_access_token_secrets(
+            secrets, _with_gitlab_relay_lease(tokens, relay_lease)
+        )
         self._register_azure_devops_access_token_secret(secrets, azure_devops_token)
         await self._mask_secrets_in_sandbox_conversations(sandbox, secrets)
+
+    async def _reissue_gitlab_relay_lease_after_resume(
+        self,
+        sandbox: SandboxInfo,
+        workspace: AsyncRemoteWorkspace,
+        resumer_user_id: str | None,
+    ) -> str | None:
+        """A brokered sandbox's new lease after its owner resumed it, or None.
+
+        Revokes the old lease first. Mints only once the project, the owner's
+        role and org membership are confirmed and the Runtime API reports the
+        new pod; the owner's existing GitLab authorization serves, so no new
+        sign-in is needed. Any failure leaves the sandbox without a lease
+        (the relay then refuses it) and is logged, never raised.
+        """
+        from server.gitlab_relay.config import (
+            gitlab_relay_base_url,
+            is_gitlab_relay_enabled,
+        )
+
+        if not is_gitlab_relay_enabled():
+            return None
+        from server.gitlab_relay.launch import (
+            gitlab_project_url,
+            mint_lease_for_current_pod,
+            reconfirm_after_owner_resume,
+            relay_project_url,
+        )
+        from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+        try:
+            confirmed = await reconfirm_after_owner_resume(
+                self.user_context, sandbox.id, resumer_user_id
+            )
+            base_url = gitlab_relay_base_url()
+            if confirmed is None or base_url is None:
+                return None
+            scope, conversation_id = confirmed
+            lease, _ = await mint_lease_for_current_pod(
+                scope, sandbox.id, conversation_id
+            )
+            try:
+                await self._configure_gitlab_relay(
+                    workspace,
+                    relay_project_url(base_url, scope.project_id, scope.project_path),
+                    gitlab_project_url(scope.gitlab_host, scope.project_path),
+                    lease,
+                )
+            except Exception:
+                await GitLabRelayLeaseStore.revoke_for_sandbox(sandbox.id)
+                raise
+            return lease
+        except Exception:
+            _logger.warning(
+                'gitlab_relay:resume_reissue_failed',
+                extra={'sandbox_id': sandbox.id},
+                exc_info=True,
+            )
+            return None
 
     async def _sandbox_git_provider_ids(self, sandbox: SandboxInfo) -> list[int]:
         """The connected git providers the sandbox's stored conversations use.
@@ -2490,6 +2744,79 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
                 item.git_provider_id = item_selection.git_provider_id
 
+    async def _plan_gitlab_access(self, request: AppConversationStartRequest) -> Any:
+        """Validate the start's GitLab access mode (OHE-4328).
+
+        Returns the confirmed ``BrokeredScope`` of a brokered GitLab choice,
+        None for a direct start. Refuses a brokered choice the deployment or
+        the project cannot honor, and a direct start naming GitLab in an org
+        where only brokered GitLab is allowed.
+        """
+        from server.gitlab_relay.config import is_broker_enforced_for_org
+        from server.gitlab_relay.launch import (
+            GitLabBrokerError,
+            plan_brokered_launch,
+            refuse_direct_gitlab_in_enforced_org,
+        )
+
+        if not _gitlab_access_planning_needed(request):
+            return None
+        try:
+            org_id = await get_credential_org_id(self.user_context)
+            if _requests_brokered_gitlab(request):
+                return await plan_brokered_launch(request, self.user_context, org_id)
+            if not is_broker_enforced_for_org(org_id):
+                return None
+            providers: list[ProviderType | None] = [request.git_provider]
+            providers += [
+                item.git_provider for item in request.additional_repositories or []
+            ]
+            if request.selected_repository and request.git_provider is None:
+                providers.append(
+                    await self._resolve_git_provider(
+                        request.selected_repository, request.git_provider_id
+                    )
+                )
+            refuse_direct_gitlab_in_enforced_org(org_id, providers)
+            return None
+        except GitLabBrokerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={'code': exc.code, 'message': exc.message},
+            ) from exc
+
+    async def _issue_gitlab_relay_lease(
+        self,
+        task: AppConversationStartTask,
+        scope: Any,
+        sandbox_id: str,
+        conversation_id: UUID,
+    ) -> None:
+        """Bind the new brokered sandbox's pod and mint its lease (OHE-4328).
+
+        The setup flow writes the lease to the sandbox's memory and clones the
+        project through the relay. Any failure fails the start: a brokered
+        sandbox has no other way to reach GitLab.
+        """
+        from server.gitlab_relay.config import gitlab_relay_base_url
+        from server.gitlab_relay.launch import (
+            gitlab_project_url,
+            mint_lease_for_current_pod,
+            relay_project_url,
+        )
+
+        base_url = gitlab_relay_base_url()
+        if base_url is None:
+            raise SandboxError('Brokered GitLab access is not available')
+        lease, _ = await mint_lease_for_current_pod(scope, sandbox_id, conversation_id)
+        task._gitlab_relay_lease = lease
+        task._gitlab_relay_url = relay_project_url(
+            base_url, scope.project_id, scope.project_path
+        )
+        task._gitlab_relay_clone_url = gitlab_project_url(
+            scope.gitlab_host, scope.project_path
+        )
+
     def _compute_plan_path(
         self,
         working_dir: str,
@@ -2623,6 +2950,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         token and named secret come from that row.
         """
         secrets: dict[str, SecretSource] = {}
+        # A brokered sandbox's context has no GitLab token, so no GitLab spec
+        # comes back below; a direct one's GitLab grants name their sandbox.
+        gitlab_claims = _gitlab_grant_claims(self.user_context)
         for spec in await get_provider_token_secret_specs(
             self.user_context, git_provider_id
         ):
@@ -2632,8 +2962,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     payload['provider_type'] = spec.provider_type.value
                     if spec.git_provider_id is not None:
                         payload['git_provider_id'] = spec.git_provider_id
+                    if spec.provider_type == ProviderType.GITLAB:
+                        payload.update(gitlab_claims)
                 else:
                     payload['oauth_provider_id'] = spec.oauth_provider_id
+                    # Any named OAuth secret may be a GitLab one.
+                    payload.update(gitlab_claims)
                 secrets[spec.name] = self._lookup_secret(
                     lookup_url, payload, spec.description
                 )
@@ -3736,6 +4070,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **secret_scope_fields(CustomSecretScope.PERSONAL),
                 )
 
+        secrets = _without_saved_gitlab_token(secrets, self.user_context)
         secrets = _apply_profile_secret_scope(secrets, user)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
@@ -4155,6 +4490,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **secret_scope_fields(CustomSecretScope.PERSONAL),
                 )
 
+        secrets = _without_saved_gitlab_token(secrets, self.user_context)
         secrets = _apply_profile_secret_scope(secrets, user)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.

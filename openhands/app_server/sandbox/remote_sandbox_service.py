@@ -3,7 +3,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
 import anyio
@@ -61,6 +61,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
 )
 from openhands.app_server.sandbox.sandbox_store import (
     REMOTE_BACKEND,
+    SandboxGitLabAccess,
     StoredSandbox,
     get_credential_org_id,
     get_stored_sandbox,
@@ -307,6 +308,30 @@ class RemoteSandboxService(SandboxService):
         response.raise_for_status()
         runtime_data = response.json()
         return runtime_data
+
+    async def get_runtime_capabilities(self) -> dict[str, Any] | None:
+        """The Runtime API's declared capabilities (OHE-4328), or None when it
+        declares none (404, as every release predating the endpoint answers).
+        """
+        response = await self._send_runtime_api_request('GET', '/capabilities')
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    async def get_pod_identity(self, sandbox_id: str) -> dict[str, Any] | None:
+        """The Runtime API's live pod-identity answer for a sandbox (OHE-4328).
+
+        None when the session has no pod (404). The caller validates the
+        answer (``server.gitlab_relay.runtime_identity.parse_pod_identity``).
+        """
+        response = await self._send_runtime_api_request(
+            'GET', f'/sessions/{quote(sandbox_id, safe="")}/pod-identity'
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
 
     async def _get_runtimes_batch(
         self, sandbox_ids: list[str]
@@ -630,8 +655,12 @@ class RemoteSandboxService(SandboxService):
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
         profile_sandbox: AgentProfileSandboxSpec | None = None,
+        gitlab_access: SandboxGitLabAccess = SandboxGitLabAccess.DIRECT,
     ) -> SandboxInfo:
-        """Start a new sandbox by creating a remote runtime."""
+        """Start a new sandbox by creating a remote runtime.
+
+        ``gitlab_access`` is written once, with the row, and never changes.
+        """
         # get user id (also the quota attribution identity)
         user_id = await self.user_context.get_user_id()
         credential_org_id = await get_credential_org_id(self.user_context)
@@ -664,6 +693,7 @@ class RemoteSandboxService(SandboxService):
                     if isinstance(sandbox_spec, RemoteSandboxSpecInfo)
                     else None
                 ),
+                gitlab_access=gitlab_access.value,
                 created_at=utc_now(),
             )
             self.db_session.add(stored_sandbox)
