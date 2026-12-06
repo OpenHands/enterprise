@@ -1211,14 +1211,22 @@ describe("Proxy delivery", () => {
     scope: "personal",
   };
 
-  // The deployment runs the secret proxy.
-  const enableSecretProxy = (appMode: "oss" | "saas" = "oss") => {
+  // A Super Admin turned the beta on, and the server answers whether the
+  // selected organization is on its allowlist with the secret proxy running.
+  const enableSecretProxy = (
+    appMode: "oss" | "saas" = "oss",
+    orgAvailable = true,
+  ) => {
     const config = {
       app_mode: appMode,
       feature_flags: { enable_secret_proxy: true },
     };
     // @ts-expect-error - only return the config we need
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
+    orgStore.useSelectedOrganizationStore.setState({ organizationId: "org-1" });
+    return vi
+      .spyOn(SecretsService, "getSecretProxyAvailability")
+      .mockResolvedValue({ available: orgAvailable });
   };
 
   const openAddForm = async () => {
@@ -1238,6 +1246,25 @@ describe("Proxy delivery", () => {
     const form = await openAddForm();
     await waitFor(() => expect(getConfigSpy).toHaveBeenCalled());
     await getConfigSpy.mock.results[0].value;
+
+    // Assert
+    expect(
+      within(form).queryByTestId("proxy-delivery-checkbox"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("should not offer proxy delivery to an organization outside the beta allowlist", async () => {
+    // Arrange
+    const availabilitySpy = enableSecretProxy("oss", false);
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    renderSecretsSettings();
+
+    // Act
+    const form = await openAddForm();
+    await waitFor(() => expect(availabilitySpy).toHaveBeenCalled());
+    await availabilitySpy.mock.results[0].value;
 
     // Assert
     expect(
@@ -1322,7 +1349,7 @@ describe("Proxy delivery", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("should switch a proxy-delivered secret back to direct delivery", async () => {
+  it("should keep a proxy-delivered secret on proxy delivery when it is edited", async () => {
     // Arrange
     enableSecretProxy();
     vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
@@ -1341,16 +1368,18 @@ describe("Proxy delivery", () => {
       "api.example.com",
     );
 
-    // Act
+    // Act: the server refuses proxy -> direct, so the form does not offer it.
     await userEvent.click(checkbox);
     await userEvent.click(within(form).getByTestId("submit-button"));
 
     // Assert
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).toBeChecked();
     expect(updateSecretSpy).toHaveBeenCalledWith(
       "Proxied_Secret",
       "Proxied_Secret",
       "internal API",
-      { delivery: "direct", proxy_hosts: [] },
+      { delivery: "proxy", proxy_hosts: ["api.example.com"] },
     );
   });
 

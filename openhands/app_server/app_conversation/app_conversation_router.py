@@ -1163,6 +1163,8 @@ async def add_conversation_secrets(
             taken=(),
             sandbox_id=ctx.sandbox.id,
             conversation_id=conversation_id,
+            sandbox_service=sandbox_service,
+            fail_on_egress=True,
         )
     payload_secrets = _select_existing_conversation_secrets(
         user_secrets,

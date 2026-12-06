@@ -4,6 +4,7 @@ This module tests environment variable handling in DefaultWebClientConfigInjecto
 """
 
 import os
+import uuid
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1869,28 +1870,12 @@ class TestInstanceFeatureSwitches:
 
 
 class TestSecretProxyFlag:
-    """``enable_secret_proxy`` follows SECRET_PROXY_ENABLED, the switch the
-    secrets API itself checks before it saves a proxy-delivered secret."""
+    """``enable_secret_proxy`` is the Super Admin Instance switch of the
+    ENABLE_SECRET_PROXY database flag only, like ``enable_factories``: no env
+    input, and the org allowlist rules do not turn it off.
+    ``secret_proxy_transport_configured`` follows the operator's env."""
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('env', 'expected'),
-        [
-            ({}, False),
-            (
-                {
-                    'SECRET_PROXY_ENABLED': 'true',
-                    'SECRET_PROXY_CONTROL_TOKEN': 'test-control-token',
-                },
-                True,
-            ),
-        ],
-        ids=['off', 'on'],
-    )
-    async def test_follows_the_deployment_switch(
-        self, flag_db, monkeypatch, env, expected
-    ):
-        # Arrange
+    async def _flags(self, monkeypatch, env):
         from openhands.app_server.types import AppMode
         from openhands.app_server.web_client import (
             default_web_client_config_injector as mod,
@@ -1902,8 +1887,6 @@ class TestSecretProxyFlag:
         monkeypatch.delenv('SECRET_PROXY_ENABLED', raising=False)
         for name, value in env.items():
             monkeypatch.setenv(name, value)
-
-        # Act
         with (
             patch(
                 'openhands.app_server.config.get_global_config',
@@ -1912,9 +1895,44 @@ class TestSecretProxyFlag:
             patch.object(mod, '_resolve_enable_integrated_idp', return_value=False),
         ):
             config = await mod.DefaultWebClientConfigInjector().get_web_client_config()
+        return config.feature_flags
+
+    @pytest.mark.asyncio
+    async def test_off_by_default_even_with_the_transport(self, flag_db, monkeypatch):
+        # Act
+        flags = await self._flags(monkeypatch, _SECRET_PROXY_TRANSPORT_ENV)
 
         # Assert
-        assert config.feature_flags.enable_secret_proxy is expected
+        assert flags.enable_secret_proxy is False
+        assert flags.secret_proxy_transport_configured is True
+
+    @pytest.mark.asyncio
+    async def test_instance_switch_with_an_allowlist_rule_reads_on(
+        self, flag_db, monkeypatch
+    ):
+        # Arrange
+        from storage.feature_flag import FeatureFlagRuleEffect
+        from storage.feature_flag_store import FeatureFlagStore
+
+        await FeatureFlagStore.create_flag(key='ENABLE_SECRET_PROXY', enabled=True)
+        await FeatureFlagStore.create_rule(
+            'ENABLE_SECRET_PROXY',
+            FeatureFlagRuleEffect.INCLUDE,
+            org_id=str(uuid.uuid4()),
+        )
+
+        # Act
+        flags = await self._flags(monkeypatch, {})
+
+        # Assert
+        assert flags.enable_secret_proxy is True
+        assert flags.secret_proxy_transport_configured is False
+
+
+_SECRET_PROXY_TRANSPORT_ENV = {
+    'SECRET_PROXY_ENABLED': 'true',
+    'SECRET_PROXY_CONTROL_TOKEN': 'test-control-token',
+}
 
 
 class TestResolveEnableIntegratedIdp:

@@ -135,7 +135,7 @@ async def create_org_secret(
     back by anyone — including the creator.
     """
     if body.delivery == SecretDelivery.PROXY:
-        secret_proxy_hooks.require_enabled()
+        await secret_proxy_hooks.require_available(org_id)
     store = await OrgSecretsStore.get_instance(org_id)
     try:
         await store.create_shared(
@@ -202,11 +202,24 @@ async def update_org_secret_delivery(
 ) -> EditResponse:
     """Change an org-shared secret's delivery and approved hosts.
 
-    The value is never modified. Admin/Owner only.
+    The value is never modified. Admin/Owner only. A proxy secret is never
+    turned into a direct one (409). Setting up proxy delivery or changing the
+    approved hosts needs this organization to be eligible for the beta;
+    re-sending the stored hosts does not.
     """
-    if body.delivery == SecretDelivery.PROXY:
-        secret_proxy_hooks.require_enabled()
     store = await OrgSecretsStore.get_instance(org_id)
+    current = await store.get_shared(secret_name)
+    if current is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Shared secret {secret_name!r} not found',
+        )
+    stored_proxy = current.delivery == SecretDelivery.PROXY.value
+    if stored_proxy and body.delivery != SecretDelivery.PROXY:
+        secret_proxy_hooks.refuse_downgrade()
+    unchanged = stored_proxy and set(current.proxy_hosts or []) == set(body.proxy_hosts)
+    if body.delivery == SecretDelivery.PROXY and not unchanged:
+        await secret_proxy_hooks.require_available(org_id)
     try:
         await store.update_shared(
             current_name=secret_name,

@@ -300,6 +300,10 @@ class SaasSecretsStore(SecretsStore):
             StoredCustomSecrets.secret_name == name,
         )
 
+    async def resolve_org_id(self) -> UUID:
+        """The organization this store's personal secrets belong to."""
+        return await self._resolve_org_id()
+
     async def _resolve_org_id(self) -> UUID:
         if self.effective_org_id:
             return self.effective_org_id

@@ -34,6 +34,7 @@ from openhands.app_server.secrets.secrets_models import (
     OAuthTokenSecretList,
     OAuthTokenSecretWithoutValue,
     SecretDelivery,
+    SecretProxyAvailability,
     Secrets,
 )
 from openhands.app_server.secrets.secrets_store import SecretsStore
@@ -72,13 +73,19 @@ def _validate_codex_auth_secret(name: str, value: str) -> None:
         )
 
 
-def _resolve_delivery(
-    incoming: CustomSecretWithoutValue, existing: CustomSecret | None
+async def _resolve_delivery(
+    incoming: CustomSecretWithoutValue,
+    existing: CustomSecret | None,
+    secrets_store: SecretsStore,
 ) -> tuple[SecretDelivery, tuple[str, ...]]:
     """The delivery and approved hosts to store for a personal secret.
 
     A request that does not name a delivery keeps the stored one, so a client
-    that predates the field cannot turn a proxy secret into a direct one.
+    that predates the field, or a form shown while the beta is unavailable,
+    cannot turn a proxy secret into a direct one. A stored proxy secret is
+    never turned into a direct one (409). Setting up proxy delivery, or
+    changing a proxy secret's approved hosts, needs the store's organization
+    to be eligible for the beta; re-sending the stored hosts does not.
     """
     if 'delivery' not in incoming.model_fields_set:
         delivery, proxy_hosts = (
@@ -88,8 +95,18 @@ def _resolve_delivery(
         )
     else:
         delivery, proxy_hosts = incoming.delivery, tuple(incoming.proxy_hosts)
-        if delivery == SecretDelivery.PROXY:
-            secret_proxy_hooks.require_enabled()
+        stored_hosts = (
+            set(existing.proxy_hosts)
+            if existing is not None and existing.delivery == SecretDelivery.PROXY
+            else None
+        )
+        if stored_hosts is not None and delivery != SecretDelivery.PROXY:
+            secret_proxy_hooks.refuse_downgrade()
+        unchanged = stored_hosts is not None and stored_hosts == set(proxy_hosts)
+        if delivery == SecretDelivery.PROXY and not unchanged:
+            await secret_proxy_hooks.require_available(
+                await secret_proxy_hooks.secrets_store_org_id(secrets_store)
+            )
     if delivery == SecretDelivery.PROXY and incoming.name == CODEX_AUTH_SECRET_NAME:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -523,6 +540,19 @@ async def search_custom_secrets(
     return CustomSecretPage(items=page_items, next_page_id=next_page_id)
 
 
+@router.get('/proxy-delivery')
+async def get_secret_proxy_availability(
+    secrets_store: SecretsStore = Depends(get_secrets_store),
+) -> SecretProxyAvailability:
+    """Whether the caller's current organization may use proxy delivery.
+
+    The settings UI offers proxy delivery only when this is true. Every write
+    and grant path checks the same answer itself.
+    """
+    org_id = await secret_proxy_hooks.secrets_store_org_id(secrets_store)
+    return SecretProxyAvailability(available=await secret_proxy_hooks.available(org_id))
+
+
 @router.get('/oauth-tokens')
 async def list_oauth_token_secrets(
     user_context: UserContext = user_context_dependency,
@@ -585,8 +615,8 @@ async def create_custom_secret(
             if secret_name in custom_secrets
             else ''
         )
-        delivery, proxy_hosts = _resolve_delivery(
-            incoming_secret, custom_secrets.get(secret_name)
+        delivery, proxy_hosts = await _resolve_delivery(
+            incoming_secret, custom_secrets.get(secret_name), secrets_store
         )
         custom_secrets[secret_name] = CustomSecret(
             secret=secret_value,
@@ -659,7 +689,9 @@ async def update_custom_secret(
                 detail=f'Secret {secret_name} already exists',
             )
 
-        delivery, proxy_hosts = _resolve_delivery(incoming_secret, existing_secret)
+        delivery, proxy_hosts = await _resolve_delivery(
+            incoming_secret, existing_secret, secrets_store
+        )
         custom_secrets[secret_name] = CustomSecret(
             secret=existing_secret.secret,
             description=secret_description or '',

@@ -7,6 +7,7 @@ import {
   POSTProviderTokens,
   SearchSecretsParams,
   SecretDeliverySettings,
+  SecretProxyAvailability,
 } from "./secrets-service.types";
 import { Provider, ProviderToken } from "#/types/settings";
 
@@ -68,6 +69,14 @@ export class SecretsService {
     }
 
     return allSecrets;
+  }
+
+  /** Whether the current organization may use proxy delivery. */
+  static async getSecretProxyAvailability(): Promise<SecretProxyAvailability> {
+    const { data } = await openHands.get<SecretProxyAvailability>(
+      "/api/v1/secrets/proxy-delivery",
+    );
+    return data;
   }
 
   /** Omitting `delivery` keeps the delivery of a secret that already exists. */

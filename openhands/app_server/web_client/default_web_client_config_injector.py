@@ -468,8 +468,11 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                     'ENABLE_ORG_SANDBOX_SPECS', False
                 ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
-                # The switch the secrets API itself checks.
-                'enable_secret_proxy': secret_proxy_hooks.enabled(),
+                # The Super Admin Instance switch only. Whether the current
+                # organization may use the beta is per org and per request:
+                # GET /api/v1/secrets/proxy-delivery.
+                'enable_secret_proxy': await secret_proxy_hooks.instance_switch_on(),
+                'secret_proxy_transport_configured': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
                 # LiteLLM off means BYOK is the only LLM source; force it on
                 # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.

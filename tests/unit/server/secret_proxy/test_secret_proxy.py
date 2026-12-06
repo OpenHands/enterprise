@@ -2,11 +2,12 @@
 the secret proxy applies.
 
 The stores and the service run for real against the test database; only the
-proxy's management API is stood in for.
+proxy's management API is stood in for. Every test here runs with the
+organization on the Super Admin beta allowlist (``conftest.secret_proxy``);
+the beta gate itself is covered in ``test_secret_proxy_beta.py``.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -18,73 +19,18 @@ from sqlalchemy import delete, select
 from openhands.app_server.integrations.provider import CustomSecret, SecretDelivery
 from openhands.app_server.sandbox.sandbox_store import StoredSandbox
 from openhands.app_server.secrets.secrets_models import Secrets
-from openhands.app_server.services.jwt_service import JwtService
-from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.secret_proxy import service as proxy_service
 from server.secret_proxy.routes import build_router
 from storage.org_secrets_store import OrgSecretsStore
 from storage.saas_secrets_store import SaasSecretsStore
 from storage.stored_secret_proxy_grant import StoredSecretProxyGrant
 
+# The same values as in conftest.py.
 USER_ID = 'user-id'
 SANDBOX_ID = 'sandbox-1'
-REAL_VALUE = 'real-token-value'
 CONTROL_TOKEN = 'test-control-token'
+REAL_VALUE = 'real-token-value'
 SYNC_URL = '/api/secret-proxy/api/v1/proxy/sync'
-
-
-@pytest.fixture
-def jwt_service():
-    return JwtService(
-        keys=[EncryptionKey(kid='test', key=SecretStr('test-key'), active=True)]
-    )
-
-
-@pytest.fixture
-def org_id(create_org) -> UUID:
-    return create_org().id
-
-
-@pytest.fixture
-def secret_proxy(async_session_maker, jwt_service, monkeypatch):
-    """A deployment that runs the secret proxy, on the test database."""
-    for module in (
-        'storage.saas_secrets_store',
-        'storage.org_secrets_store',
-        'server.secret_proxy.service',
-    ):
-        monkeypatch.setattr(f'{module}.a_session_maker', async_session_maker)
-    monkeypatch.setattr(proxy_service, 'get_jwt_service', lambda: jwt_service)
-    monkeypatch.setattr(
-        SaasSecretsStore,
-        'get_instance',
-        AsyncMock(
-            side_effect=lambda user_id, effective_org_id=None: SaasSecretsStore(
-                user_id, jwt_service, effective_org_id=effective_org_id
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        OrgSecretsStore,
-        'get_instance',
-        AsyncMock(side_effect=lambda org: OrgSecretsStore(org, jwt_service)),
-    )
-    monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
-    monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', CONTROL_TOKEN)
-    monkeypatch.delenv('SECRET_PROXY_MANAGEMENT_URL', raising=False)
-    with patch(
-        'storage.saas_secrets_store.UserStore.get_user_by_id',
-        AsyncMock(return_value=MagicMock()),
-    ):
-        yield
-
-
-@pytest.fixture
-async def sandbox(async_session_maker) -> str:
-    async with async_session_maker() as session:
-        session.add(StoredSandbox(id=SANDBOX_ID, sandbox_spec_id='spec'))
-        await session.commit()
-    return SANDBOX_ID
 
 
 @pytest.fixture

@@ -36,6 +36,13 @@ export type CustomSecretWithoutValue = Omit<CustomSecret, "value"> & {
   proxy_hosts?: string[];
 };
 
+/** GET /api/v1/secrets/proxy-delivery: whether the current organization may
+ * use proxy delivery (the Super Admin beta, its organization allowlist and the
+ * operator's secret proxy). */
+export interface SecretProxyAvailability {
+  available: boolean;
+}
+
 /** Paginated response from GET /api/v1/secrets/search */
 export interface CustomSecretPage {
   items: CustomSecretWithoutValue[];

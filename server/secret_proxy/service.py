@@ -13,12 +13,13 @@ import json
 import logging
 import secrets as token_source
 from collections.abc import Collection
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 import httpx
 from pydantic import SecretStr
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.integrations.provider import (
@@ -28,6 +29,12 @@ from openhands.app_server.integrations.provider import (
 )
 from openhands.sdk.secret import StaticSecret
 from server.secret_proxy.config import get_settings
+from server.secret_proxy.eligibility import (
+    eligible_org_ids,
+    instance_switch_on,
+    org_eligible,
+    transport_configured,
+)
 from storage.database import a_session_maker
 from storage.encrypt_utils import get_jwt_service
 from storage.org_secrets_store import OrgSecretsStore
@@ -43,8 +50,97 @@ _SYNC_REQUEST_TIMEOUT_SECONDS = 5
 _ALLOW_ALL_RULES: list[dict[str, Any]] = [{'host': '*'}]
 
 
+__all__ = [
+    'SecretProxyEgressError',
+    'SecretProxyRevocation',
+    'enabled',
+    'instance_switch_on',
+    'launch_secrets',
+    'org_eligible',
+    'revoke_ineligible_grants',
+    'sync_config',
+]
+
+
 def enabled() -> bool:
-    return get_settings() is not None
+    """Whether the operator transport is configured. Not per-org eligibility:
+    use ``org_eligible`` before saving or granting a proxy-delivered secret."""
+    return transport_configured()
+
+
+class SecretProxyEgressError(Exception):
+    """The sandbox could not be shown to run in the required egress group."""
+
+
+async def verify_sandbox_egress(sandbox_service: Any, sandbox_id: str) -> None:
+    """Fail closed unless the sandbox runs in SECRET_PROXY_REQUIRED_EGRESS_GROUP.
+
+    No-op when no group is required (standalone Docker). Otherwise the group
+    is read through ``SandboxService.get_verified_egress_group`` (runtime-api's
+    own record of the runtime, never the request). No sandbox service, a
+    provider that does not override that method (it cannot create grouped
+    sandboxes), a lookup error, no group, or another group all raise
+    ``SecretProxyEgressError``.
+    """
+    settings = get_settings()
+    required = settings.required_egress_group if settings else None
+    if not required:
+        return
+    # Imported here: the sandbox package imports callers of the hooks module.
+    from openhands.app_server.sandbox.sandbox_service import SandboxService
+
+    verify = (
+        getattr(type(sandbox_service), 'get_verified_egress_group', None)
+        if sandbox_service is not None
+        else None
+    )
+    reason: str | None = None
+    group: str | None = None
+    if verify is None or verify is getattr(
+        SandboxService, 'get_verified_egress_group', None
+    ):
+        reason = 'unsupported_provider'
+    else:
+        try:
+            group = await sandbox_service.get_verified_egress_group(sandbox_id)
+        except Exception as exc:
+            reason = f'verification_error:{type(exc).__name__}'
+        else:
+            if not group:
+                reason = 'no_group'
+            elif group != required:
+                reason = 'group_mismatch'
+    if reason is None:
+        return
+    logger.warning(
+        'secret_proxy:egress_refused',
+        extra={
+            'sandbox_id': sandbox_id,
+            'required_egress_group': required,
+            'egress_group': group,
+            'reason': reason,
+        },
+    )
+    raise SecretProxyEgressError(
+        f'Sandbox {sandbox_id!r} is not verified to run in egress group '
+        f'{required!r} ({reason}); proxy-delivered secrets are withheld'
+    )
+
+
+@dataclass(frozen=True)
+class SecretProxyRevocation:
+    """What revoking the grants of organizations no longer eligible did.
+
+    The proxy keeps applying the config it last pulled until it pulls again.
+    ``revoke_window_open`` is True when grants were revoked here but the proxy
+    was not confirmed to have pulled since: until its next periodic poll it
+    can still swap a revoked placeholder for the value. It is False when
+    nothing was revoked or the management API acknowledged the sync request.
+    """
+
+    revoked_grants: int
+    proxy_sync_requested: bool
+    revoke_window_open: bool
 
 
 def _describe(description: str, hosts: list[str]) -> str:
@@ -108,15 +204,22 @@ async def launch_secrets(
     taken: Collection[str],
     sandbox_id: str,
     conversation_id: UUID,
+    sandbox_service: Any = None,
 ) -> dict[str, StaticSecret]:
     """Placeholders for the proxy-delivered secrets a conversation may use.
+
+    With SECRET_PROXY_REQUIRED_EGRESS_GROUP set, ``sandbox_service`` must
+    verify the sandbox's group before any placeholder is minted (see
+    ``verify_sandbox_egress``); otherwise this raises
+    ``SecretProxyEgressError`` and mints nothing.
 
     ``org_only`` limits the secrets to the org's shared ones (an org-scoped
     Agent Profile). ``names`` is the launched profile's allow-list, ``None``
     for no restriction. A name in ``taken`` is already supplied by something
     that outranks a custom secret, so it gets no placeholder.
     """
-    if get_settings() is None or org_id is None:
+    # Read uncached: a grant must not outlive a disable by the flag cache TTL.
+    if org_id is None or not await org_eligible(org_id, fresh=True):
         return {}
     if org_only:
         org_store = await OrgSecretsStore.get_instance(org_id)
@@ -131,6 +234,7 @@ async def launch_secrets(
     }
     if not rows:
         return {}
+    await verify_sandbox_egress(sandbox_service, sandbox_id)
 
     jwt_service = get_jwt_service()
     placeholders: dict[str, StaticSecret] = {}
@@ -173,15 +277,15 @@ async def launch_secrets(
     return placeholders
 
 
-async def _request_sync() -> None:
+async def _request_sync() -> bool:
     """Ask the proxy to pull config now instead of at its next poll.
 
     Best effort: a proxy that cannot be reached still picks the change up when
-    it next polls.
+    it next polls. True only when the management API acknowledged the request.
     """
     settings = get_settings()
     if settings is None or not settings.management_url:
-        return
+        return False
     headers = (
         {'Authorization': f'Bearer {settings.management_key}'}
         if settings.management_key
@@ -197,18 +301,79 @@ async def _request_sync() -> None:
         logger.warning(
             'secret_proxy:sync_request_failed', extra={'error': type(exc).__name__}
         )
+        return False
+    return True
+
+
+async def _delete_ineligible_grants(session: AsyncSession, eligible: set[UUID]) -> int:
+    """Delete every grant of an organization outside ``eligible``.
+
+    Deleted rather than hidden, so re-enabling an organization does not bring
+    a revoked placeholder back: a running sandbox keeps a placeholder that no
+    longer resolves, and only a new launch or attach mints a new one.
+    """
+    statement = delete(StoredSecretProxyGrant)
+    if eligible:
+        statement = statement.where(StoredSecretProxyGrant.org_id.not_in(eligible))
+    result = await session.execute(statement)
+    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+
+async def revoke_ineligible_grants() -> SecretProxyRevocation:
+    """Revoke the grants of every organization that is no longer eligible.
+
+    Called after a Super Admin changes the ``ENABLE_SECRET_PROXY`` switch or
+    its allowlist. ``sync_config`` applies the same rule on every poll, so a
+    change made any other way is still revoked at the proxy's next poll.
+    Raises if eligibility cannot be read: nothing is revoked on a failed read.
+    """
+    eligible = await eligible_org_ids()
+    async with a_session_maker() as session:
+        revoked = await _delete_ineligible_grants(session, eligible)
+        await session.commit()
+    synced = await _request_sync() if revoked else False
+    revocation = SecretProxyRevocation(
+        revoked_grants=revoked,
+        proxy_sync_requested=synced,
+        revoke_window_open=bool(revoked) and not synced,
+    )
+    # Counts only: never a value or a placeholder.
+    logger.info(
+        'secret_proxy:revoked',
+        extra={
+            'revoked_grants': revocation.revoked_grants,
+            'proxy_sync_requested': revocation.proxy_sync_requested,
+            'revoke_window_open': revocation.revoke_window_open,
+        },
+    )
+    return revocation
 
 
 async def sync_config() -> dict[str, Any]:
     """The config the proxy applies: one secret entry per live grant.
 
-    A grant is live while its sandbox exists and its secret is still
-    proxy-delivered with approved hosts. Every entry carries host rules: an
-    entry without rules would have the proxy send the value to any host.
+    A grant is live while its sandbox exists, its organization is eligible
+    (see ``eligibility``) and its secret is still proxy-delivered with
+    approved hosts. A grant of an organization that is no longer eligible is
+    deleted here, so it cannot come back when the organization is re-enabled.
+    If eligibility cannot be read the config carries no secrets and nothing is
+    deleted. Every entry carries host rules: an entry without rules would have
+    the proxy send the value to any host.
     """
     grant = StoredSecretProxyGrant
     secret = StoredCustomSecrets
+    try:
+        eligible: set[UUID] | None = await eligible_org_ids()
+    except Exception:
+        logger.exception('secret_proxy:sync_eligibility_lookup_failed')
+        eligible = None
+    rows: list[Any] = []
     async with a_session_maker() as session:
+        if eligible is not None:
+            await _delete_ineligible_grants(session, eligible)
+            await session.commit()
+        if not eligible:
+            return _config_from_rows(rows)
         result = await session.execute(
             select(grant.placeholder, secret.secret_value, secret.proxy_hosts)
             .join(
@@ -229,10 +394,14 @@ async def sync_config() -> dict[str, Any]:
                     ),
                 ),
             )
+            .where(grant.org_id.in_(eligible))
             .order_by(grant.id, secret.id)
         )
-        rows = result.all()
+        rows = list(result.all())
+    return _config_from_rows(rows)
 
+
+def _config_from_rows(rows: list[Any]) -> dict[str, Any]:
     jwt_service = get_jwt_service()
     entries: dict[str, dict[str, Any]] = {}
     for placeholder, encrypted_value, hosts in rows:

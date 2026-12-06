@@ -18,7 +18,7 @@ import {
 import { OptionalTag } from "../optional-tag";
 import { useSelectedOrganizationId } from "#/context/use-selected-organization";
 import { usePermission } from "#/hooks/organizations/use-permissions";
-import { useConfig } from "#/hooks/query/use-config";
+import { useSecretProxyAvailability } from "#/hooks/query/use-secret-proxy-availability";
 import { SecretDeliverySettings } from "#/api/secrets-service.types";
 
 const PROXY_HOSTS_EXAMPLE = "api.example.com, *.example.org";
@@ -67,8 +67,12 @@ export function SecretForm({
   const { organizationId } = useSelectedOrganizationId();
   const { hasPermission } = usePermission();
   const canShareWithOrg = hasPermission("manage_org_secrets") && !lockName;
-  const { data: config } = useConfig();
-  const secretProxyEnabled = !!config?.feature_flags?.enable_secret_proxy;
+  // Offered only where the selected organization is eligible for the beta.
+  // Otherwise the form sends no delivery, which keeps a stored one.
+  const secretProxyEnabled = useSecretProxyAvailability();
+  // A proxy secret is never switched back to direct delivery (the server
+  // answers 409): delete it and create a new secret instead.
+  const isStoredProxySecret = mode === "edit" && !!initialProxyHosts?.length;
 
   const { data: secrets } = useSearchSecrets();
   const { mutate: createSecret } = useCreateSecret();
@@ -321,8 +325,9 @@ export function SecretForm({
             data-testid="proxy-delivery-checkbox"
             type="checkbox"
             checked={isProxyDelivery}
+            disabled={isStoredProxySecret}
             onChange={(event) => setIsProxyDelivery(event.target.checked)}
-            className="mt-0.5 size-4 cursor-pointer accent-[var(--oh-brand)]"
+            className="mt-0.5 size-4 cursor-pointer accent-[var(--oh-brand)] disabled:cursor-not-allowed"
           />
           <label
             htmlFor="secret-proxy-delivery"

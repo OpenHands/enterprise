@@ -806,7 +806,13 @@ PROXY_SECRET = {
 
 @pytest.fixture
 def saas_secrets_client(test_client, async_session_maker, create_org, monkeypatch):
-    """The secrets API over a real ``SaasSecretsStore``, with the secret proxy on."""
+    """The secrets API over a real ``SaasSecretsStore``, with the secret proxy on
+    and the store's organization alone on the beta allowlist.
+
+    The allowlist evaluation runs against the database in
+    ``tests/unit/server/secret_proxy/test_secret_proxy_beta.py``; this layer
+    only needs its answer.
+    """
     monkeypatch.setattr(
         'storage.saas_secrets_store.a_session_maker', async_session_maker
     )
@@ -819,7 +825,14 @@ def saas_secrets_client(test_client, async_session_maker, create_org, monkeypatc
     jwt_service = JwtService(
         keys=[EncryptionKey(kid='test', key=SecretStr('test-key'), active=True)]
     )
-    store = SaasSecretsStore('user-id', jwt_service, effective_org_id=create_org().id)
+    org_id = create_org().id
+    store = SaasSecretsStore('user-id', jwt_service, effective_org_id=org_id)
+    from server.services.feature_flag_service import feature_flag_service
+
+    allowlisted = AsyncMock(
+        side_effect=lambda key, org, fresh=False: org == str(org_id)
+    )
+    monkeypatch.setattr(feature_flag_service, 'is_org_allowlisted', allowlisted)
     app = test_client.app
     app.dependency_overrides[get_secrets_store] = lambda: store
     app.dependency_overrides[get_secrets] = store.load
@@ -877,21 +890,91 @@ def test_update_that_names_no_delivery_keeps_proxy_delivery(saas_secrets_client)
     assert listed['proxy_hosts'] == ['api.example.com', '*.example.org']
 
 
-def test_update_to_direct_delivery_drops_the_approved_hosts(saas_secrets_client):
+@pytest.mark.parametrize('method', ['put', 'post'])
+def test_proxy_secret_is_never_made_direct(saas_secrets_client, method):
     # Arrange
     saas_secrets_client.post('/secrets', json=PROXY_SECRET)
+    body = {'name': 'INTERNAL_API_TOKEN', 'delivery': 'direct'}
+    if method == 'post':
+        body['value'] = 'new-value'
 
     # Act
-    response = saas_secrets_client.put(
-        '/secrets/INTERNAL_API_TOKEN',
-        json={'name': 'INTERNAL_API_TOKEN', 'delivery': 'direct'},
+    response = (
+        saas_secrets_client.put('/secrets/INTERNAL_API_TOKEN', json=body)
+        if method == 'put'
+        else saas_secrets_client.post('/secrets', json=body)
     )
 
-    # Assert: a direct secret lists without delivery or approved hosts.
-    assert response.status_code == 200
+    # Assert
+    assert response.status_code == 409
     listed = _listed_secrets(saas_secrets_client)['INTERNAL_API_TOKEN']
-    assert 'delivery' not in listed
-    assert 'proxy_hosts' not in listed
+    assert listed['delivery'] == 'proxy'
+
+
+def test_availability_follows_the_current_org(saas_secrets_client):
+    # Act
+    response = saas_secrets_client.get('/secrets/proxy-delivery')
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json() == {'available': True}
+
+
+def test_proxy_delivery_is_refused_for_an_org_outside_the_allowlist(
+    saas_secrets_client,
+):
+    # Arrange
+    from server.services.feature_flag_service import feature_flag_service
+
+    feature_flag_service.is_org_allowlisted.side_effect = (  # type: ignore[attr-defined]
+        lambda key, org, fresh=False: False
+    )
+
+    # Act
+    response = saas_secrets_client.post('/secrets', json=PROXY_SECRET)
+
+    # Assert
+    assert response.status_code == 400
+    assert 'not available' in response.json()['detail']
+    assert _listed_secrets(saas_secrets_client) == {}
+    assert saas_secrets_client.get('/secrets/proxy-delivery').json() == {
+        'available': False
+    }
+
+
+def test_disabled_org_keeps_proxy_delivery_on_edit(saas_secrets_client):
+    # Arrange
+    from server.services.feature_flag_service import feature_flag_service
+
+    saas_secrets_client.post('/secrets', json=PROXY_SECRET)
+    feature_flag_service.is_org_allowlisted.side_effect = (  # type: ignore[attr-defined]
+        lambda key, org, fresh=False: False
+    )
+
+    # Act: the form sends no delivery while the beta is unavailable.
+    edited = saas_secrets_client.put(
+        '/secrets/INTERNAL_API_TOKEN',
+        json={'name': 'INTERNAL_API_TOKEN', 'description': 'edited'},
+    )
+    rotated = saas_secrets_client.post(
+        '/secrets', json={'name': 'INTERNAL_API_TOKEN', 'value': 'rotated'}
+    )
+    new_hosts = saas_secrets_client.put(
+        '/secrets/INTERNAL_API_TOKEN',
+        json={
+            'name': 'INTERNAL_API_TOKEN',
+            'delivery': 'proxy',
+            'proxy_hosts': ['other.example.com'],
+        },
+    )
+
+    # Assert
+    assert edited.status_code == 200
+    assert rotated.status_code == 201
+    assert new_hosts.status_code == 400
+    listed = _listed_secrets(saas_secrets_client)['INTERNAL_API_TOKEN']
+    assert listed['delivery'] == 'proxy'
+    assert listed['proxy_hosts'] == ['api.example.com', '*.example.org']
 
 
 def test_proxy_delivery_is_refused_where_no_secret_proxy_runs(
@@ -905,7 +988,7 @@ def test_proxy_delivery_is_refused_where_no_secret_proxy_runs(
 
     # Assert
     assert response.status_code == 400
-    assert 'not enabled' in response.json()['detail']
+    assert 'not available' in response.json()['detail']
     assert _listed_secrets(saas_secrets_client) == {}
 
 

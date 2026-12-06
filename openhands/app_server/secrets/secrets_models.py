@@ -264,6 +264,12 @@ class CustomSecretWithoutValue(BaseModel):
         return data
 
 
+class SecretProxyAvailability(BaseModel):
+    """Whether the caller's current organization may use proxy delivery."""
+
+    available: bool = False
+
+
 class CustomSecretCreate(CustomSecretWithoutValue):
     """Custom secret model with value (for creating secrets)."""
 

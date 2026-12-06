@@ -8,7 +8,7 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import httpx
@@ -1840,6 +1840,7 @@ class TestConversationScopedConfigurationEndpoints:
             taken=(),
             sandbox_id=ctx.sandbox.id,
             conversation_id=conv_id,
+            sandbox_service=ANY,
         )
 
     async def test_add_secrets_returns_404_for_unknown_saved_secret(self):

@@ -122,6 +122,7 @@ from openhands.app_server.integrations.provider import (
     CustomSecretScope,
     ProviderHandler,
     ProviderType,
+    SecretDelivery,
     secret_scope_fields,
 )
 from openhands.app_server.integrations.service_types import SuggestedTask
@@ -2304,8 +2305,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             secret = (
                 secrets.custom_secrets.get(CODEX_AUTH_SECRET_NAME) if secrets else None
             )
-            if secret is None or not is_valid_codex_auth(
-                secret.secret.get_secret_value()
+            # A proxy-delivered value never reaches a sandbox, whether or not
+            # the organization is still eligible for the beta.
+            if (
+                secret is None
+                or secret.delivery == SecretDelivery.PROXY
+                or not is_valid_codex_auth(secret.secret.get_secret_value())
             ):
                 return
             await activate_codex_credential_binding(
@@ -2612,6 +2617,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 taken=set(secrets),
                 sandbox_id=sandbox.id,
                 conversation_id=conversation_id,
+                sandbox_service=self.sandbox_service,
             )
         )
 
