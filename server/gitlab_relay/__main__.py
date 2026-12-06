@@ -36,7 +36,9 @@ def uvicorn_options() -> dict[str, Any]:
     try:
         port = int(raw_port)
     except ValueError as exc:
-        raise RelayListenerConfigError('GITLAB_RELAY_LISTEN_PORT is not a port') from exc
+        raise RelayListenerConfigError(
+            'GITLAB_RELAY_LISTEN_PORT is not a port'
+        ) from exc
     if not 0 < port < 65536:
         raise RelayListenerConfigError('GITLAB_RELAY_LISTEN_PORT is not a port')
     return {

@@ -28,7 +28,9 @@ def beta_on(monkeypatch):
 
 @pytest.fixture
 def no_enforced_membership():
-    with patch.object(policy, '_user_in_enforced_org', new=AsyncMock(return_value=False)):
+    with patch.object(
+        policy, '_user_in_enforced_org', new=AsyncMock(return_value=False)
+    ):
         yield
 
 
@@ -169,9 +171,7 @@ async def test_scoping_marks_a_brokered_sandbox_suppressed(beta_on, owner, add_s
     sandbox_id = await add_sandbox(SandboxGitLabAccess.BROKERED)
     calls = []
     context = SimpleNamespace(
-        scope_gitlab_credentials=lambda sid, suppressed: calls.append(
-            (sid, suppressed)
-        )
+        scope_gitlab_credentials=lambda sid, suppressed: calls.append((sid, suppressed))
     )
 
     await policy.scope_user_context_to_sandbox(context, sandbox_id)

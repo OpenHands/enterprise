@@ -768,15 +768,23 @@ async def test_revalidation_keeps_a_mounted_path_prefix(monkeypatch):
         _lease(gitlab_host='gitlab.example.com:8443/gitlab'),
     )
 
-    assert str(seen[0].url) == 'https://gitlab.example.com:8443/gitlab/api/v4/projects/42'
+    assert (
+        str(seen[0].url) == 'https://gitlab.example.com:8443/gitlab/api/v4/projects/42'
+    )
 
 
 @pytest.mark.parametrize(
     ('payload', 'reason'),
     [
         ({**_PROJECT_JSON, 'id': 43}, 'project_changed'),
-        ({**_PROJECT_JSON, 'path_with_namespace': 'group/sub/renamed'}, 'project_changed'),
-        ({**_PROJECT_JSON, 'path_with_namespace': 'other/sub/project'}, 'project_changed'),
+        (
+            {**_PROJECT_JSON, 'path_with_namespace': 'group/sub/renamed'},
+            'project_changed',
+        ),
+        (
+            {**_PROJECT_JSON, 'path_with_namespace': 'other/sub/project'},
+            'project_changed',
+        ),
         ({**_PROJECT_JSON, 'visibility': 'internal'}, 'project_not_private'),
         ({**_PROJECT_JSON, 'visibility': 'public'}, 'project_not_private'),
         ({'id': 42, 'path_with_namespace': PROJECT_PATH}, 'project_not_private'),

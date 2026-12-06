@@ -166,13 +166,17 @@ async def confirm_scope(
         ) from exc
     if not isinstance(project, dict):
         raise GitLabBrokerError(
-            422, 'gitlab_relay_project_unavailable', 'The GitLab project is not available.'
+            422,
+            'gitlab_relay_project_unavailable',
+            'The GitLab project is not available.',
         )
     project_id = project.get('id')
     project_path = project.get('path_with_namespace')
     if not isinstance(project_id, int) or not isinstance(project_path, str):
         raise GitLabBrokerError(
-            422, 'gitlab_relay_project_unavailable', 'The GitLab project is not available.'
+            422,
+            'gitlab_relay_project_unavailable',
+            'The GitLab project is not available.',
         )
     if isinstance(project_ref, str) and project_path != project_ref:
         raise GitLabBrokerError(
@@ -190,7 +194,9 @@ async def confirm_scope(
         )
     if project.get('visibility') != 'private':
         raise GitLabBrokerError(
-            422, 'gitlab_relay_project_not_private', 'Only private projects are brokered.'
+            422,
+            'gitlab_relay_project_not_private',
+            'Only private projects are brokered.',
         )
     if _access_level(project) < _REQUIRED_LEVEL[access]:
         raise GitLabBrokerError(

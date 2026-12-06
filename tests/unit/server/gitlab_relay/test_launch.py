@@ -222,7 +222,9 @@ async def test_project_and_role_are_checked_with_the_users_authorization(
     available, project, access, code
 ):
     context, _ = _context(project=project)
-    request = _request(gitlab_broker=GitLabBrokerRequest(project=PROJECT, access=access))
+    request = _request(
+        gitlab_broker=GitLabBrokerRequest(project=PROJECT, access=access)
+    )
 
     with pytest.raises(GitLabBrokerError) as refused:
         await plan_brokered_launch(request, context, ORG)
@@ -386,7 +388,10 @@ async def test_owner_resume_reconfirms_the_project_by_id(resume_store):
     resume_store.revoke_for_sandbox.assert_awaited_once_with('sb-1')
     assert scope.access == 'read_write'
     assert scope.project_id == 42
-    assert conversation_id == resume_store.get_latest_for_sandbox.return_value.conversation_id
+    assert (
+        conversation_id
+        == resume_store.get_latest_for_sandbox.return_value.conversation_id
+    )
     assert service._make_request.await_args.args[0].endswith('/projects/42')
 
 
@@ -419,7 +424,11 @@ async def test_a_direct_sandbox_is_left_alone(resume_store):
 @pytest.mark.parametrize(
     ('project', 'host', 'code'),
     [
-        (_project(path_with_namespace='group/moved'), None, 'gitlab_relay_project_changed'),
+        (
+            _project(path_with_namespace='group/moved'),
+            None,
+            'gitlab_relay_project_changed',
+        ),
         (_project(visibility='internal'), None, 'gitlab_relay_project_not_private'),
         (
             _project(permissions={'project_access': {'access_level': 20}}),
