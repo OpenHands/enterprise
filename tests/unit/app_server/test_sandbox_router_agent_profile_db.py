@@ -253,6 +253,7 @@ async def _start(
             'storage.user_store.a_session_maker',
             'storage.org_store.a_session_maker',
             'storage.feature_flag_store.a_session_maker',
+            'storage.scim_store.a_session_maker',
         ):
             stack.enter_context(patch(target, async_session_maker))
         stack.enter_context(

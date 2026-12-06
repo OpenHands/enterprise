@@ -19,6 +19,7 @@ import { AUTH_PROVIDERS_HANDLERS } from "./auth-providers-handlers";
 import { SANDBOX_SPECS_HANDLERS } from "./sandbox-specs-handlers";
 import { ORG_SANDBOX_SPECS_HANDLERS } from "./org-sandbox-specs-handlers";
 import { SERVICE_ACCOUNT_HANDLERS } from "./service-account-handlers";
+import { SCIM_HANDLERS } from "./scim-handlers";
 
 export const handlers = [
   ...SUPER_ADMIN_HANDLERS,
@@ -27,6 +28,7 @@ export const handlers = [
   ...ORG_SANDBOX_SPECS_HANDLERS,
   ...ORG_HANDLERS,
   ...SERVICE_ACCOUNT_HANDLERS,
+  ...SCIM_HANDLERS,
   ...API_KEYS_HANDLERS,
   ...BILLING_HANDLERS,
   ...FILE_SERVICE_HANDLERS,
