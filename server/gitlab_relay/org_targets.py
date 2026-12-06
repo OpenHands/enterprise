@@ -52,7 +52,8 @@ async def _targets(session: AsyncSession, flag: FeatureFlag | None) -> OrgTarget
         .distinct()
         .order_by(FeatureFlagRule.org_id)
     )
-    return OrgTargets(enabled=bool(flag.enabled), org_ids=list(result.scalars()))
+    org_ids = [value for value in result.scalars() if value is not None]
+    return OrgTargets(enabled=bool(flag.enabled), org_ids=org_ids)
 
 
 async def get_org_targets() -> OrgTargets:
