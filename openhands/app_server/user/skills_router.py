@@ -494,8 +494,7 @@ def _url_credentials_git_env(
     Git stores that URL as the clone's ``origin`` remote, so a token in it
     would sit in ``.git/config`` for every later reader of the clone. Git gets
     the URL without credentials instead, plus a GIT_CONFIG_*
-    ``url.<clone_url>.insteadOf`` that rewrites it back on each request, which
-    also keeps the token out of argv.
+    ``url.<clone_url>.insteadOf`` that rewrites it back on each request.
     """
     parsed = urlparse(clone_url)
     if '@' not in parsed.netloc:

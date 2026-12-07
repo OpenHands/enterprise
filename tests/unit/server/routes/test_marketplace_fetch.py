@@ -297,9 +297,6 @@ def authenticated_url(remote, monkeypatch) -> Iterator[str]:
     expected = 'Basic ' + base64.b64encode(f'x-access-token:{TOKEN}'.encode()).decode()
 
     class GitHttpBackend(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
         def do_GET(self):
             if self.headers.get('Authorization') != expected:
                 self.send_response(401)
@@ -340,9 +337,10 @@ def authenticated_url(remote, monkeypatch) -> Iterator[str]:
 
     # A credential helper on the test machine (a keychain) must not store or
     # supply the token.
-    monkeypatch.setenv('GIT_CONFIG_COUNT', '2')
-    monkeypatch.setenv('GIT_CONFIG_KEY_1', 'credential.helper')
-    monkeypatch.setenv('GIT_CONFIG_VALUE_1', '')
+    n = int(os.environ.get('GIT_CONFIG_COUNT') or 0)
+    monkeypatch.setenv('GIT_CONFIG_COUNT', str(n + 1))
+    monkeypatch.setenv(f'GIT_CONFIG_KEY_{n}', 'credential.helper')
+    monkeypatch.setenv(f'GIT_CONFIG_VALUE_{n}', '')
     monkeypatch.setenv('GIT_TERMINAL_PROMPT', '0')
     server = ThreadingHTTPServer(('127.0.0.1', 0), GitHttpBackend)
     threading.Thread(target=server.serve_forever, daemon=True).start()
