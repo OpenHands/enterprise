@@ -271,8 +271,6 @@ async def get_slack_callbacks(conversation_id: str) -> list[SlackCallbackRef]:
         if not isinstance(processor, SlackV1CallbackProcessor):
             continue
         data = processor.slack_view_data
-        if not isinstance(data, dict):
-            data = {}
         callbacks.append(
             SlackCallbackRef(
                 channel_id=data.get('channel_id') or None,
