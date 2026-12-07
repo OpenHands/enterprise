@@ -163,7 +163,7 @@ def test_gcs_retry_reuses_identical_generation():
     assert ref.generation == '17'
     assert store.get(ref) == b'archive'
     blob.upload_from_string.assert_called_once_with(
-        b'archive', if_generation_match=0, timeout=30
+        b'archive', if_generation_match=0, timeout=(2.0, 2.0), retry=None
     )
     bucket.blob.assert_called_with('private/canary/shadow/v1/archive', generation=17)
     with pytest.raises(ValueError, match='conflicts'):
@@ -182,7 +182,7 @@ def test_gcs_retries_when_a_conditional_conflict_has_no_readable_object():
     with pytest.raises(OSError, match='disappeared'):
         store.put('requested.json', b'archive')
     blob.upload_from_string.assert_called_once_with(
-        b'archive', if_generation_match=0, timeout=30
+        b'archive', if_generation_match=0, timeout=(2.0, 2.0), retry=None
     )
 
 
@@ -231,7 +231,9 @@ def test_gcs_pin_validation_batches_metadata_reads():
     store.check_pins(iter(refs))
     assert bucket.client.batch.call_count == 3
     assert blob.reload.call_count == len(refs)
-    blob.reload.assert_called_with(if_generation_match=17, timeout=30)
+    blob.reload.assert_called_with(
+        if_generation_match=17, timeout=(2.0, 2.0), retry=None
+    )
     bucket.blob.assert_called_with('private/canary/segment/200', generation=17)
     blob.download_as_bytes.assert_not_called()
     blob.generation = 18

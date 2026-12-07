@@ -866,7 +866,7 @@ async def test_s3_watermark_distinguishes_a_missing_bucket_from_an_empty_archive
     s3_client = Mock(return_value=s3)
     monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', s3_client)
     gcs_client = Mock(side_effect=AssertionError('S3 configuration used GCS'))
-    monkeypatch.setattr(trajectory_router, '_get_shared_storage_client', gcs_client)
+    monkeypatch.setattr(trajectory_router, 'get_gcs_archive_client', gcs_client)
     app = FastAPI()
     app.include_router(trajectory_router.router)
     app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
@@ -1084,7 +1084,7 @@ async def test_sdk_upload_and_verified_read_through_minio(
     )
     monkeypatch.setattr(
         trajectory_router,
-        '_get_shared_storage_client',
+        'get_gcs_archive_client',
         Mock(side_effect=AssertionError('S3 configuration used GCS')),
     )
     app = FastAPI()

@@ -3,6 +3,8 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
@@ -35,7 +37,6 @@ from openhands.app_server.event.aws_event_service import (
 )
 from openhands.app_server.event.google_cloud_event_service import (
     GoogleCloudEventServiceInjector,
-    _get_shared_storage_client,
 )
 from openhands.app_server.event_callback.trajectory_ingress_outbox import (
     StoredTrajectoryIngress,
@@ -49,9 +50,12 @@ from openhands.app_server.event_callback.webhook_router import (
 )
 from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 from openhands.app_server.trajectory_archive import (
+    GCSArchiveDeadline,
     GoogleCloudArchive,
     S3Archive,
     S3ConditionalWritesUnsupported,
+    gcs_archive_deadline,
+    get_gcs_archive_client,
     require_s3_conditional_writes,
 )
 from openhands.app_server.user.user_context import UserContext
@@ -65,6 +69,8 @@ CAPTURE_DISABLED = 'capture-disabled'
 router = APIRouter(prefix='/webhooks/trajectories')
 logger = logging.getLogger(__name__)
 _archive_slots = asyncio.Semaphore(16)
+_GCS_RECEIPT_BUDGET = 4.0
+_GCS_STREAM_BUDGET = 10.0
 _STORE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
 
 
@@ -100,11 +106,95 @@ def _retryable(detail: str, cause: Exception | None = None) -> HTTPException:
     )
 
 
-async def reserve_archive_slot() -> AsyncIterator[None]:
-    if _archive_slots.locked():
+@dataclass
+class _ArchiveWork:
+    deadline: GCSArchiveDeadline | None
+    worker: asyncio.Task[Any] | None = None
+
+    async def run[T, **P](
+        self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        deadline = self.deadline
+        if deadline is None:
+            return await asyncio.to_thread(function, *args, **kwargs)
+
+        def call() -> T:
+            token = gcs_archive_deadline.set(deadline)
+            try:
+                deadline.remaining()
+                return function(*args, **kwargs)
+            finally:
+                gcs_archive_deadline.reset(token)
+
+        try:
+            async with asyncio.timeout(deadline.remaining()):
+                worker = self.worker = asyncio.create_task(asyncio.to_thread(call))
+                await asyncio.wait((worker,))
+            deadline.remaining()
+            return worker.result()
+        except TimeoutError as exc:
+            deadline.cancel()
+            raise _retryable('Trajectory archive request deadline exhausted') from exc
+        except asyncio.CancelledError:
+            deadline.cancel()
+            raise
+
+
+_archive_work: ContextVar[_ArchiveWork | None] = ContextVar(
+    'archive_work', default=None
+)
+
+
+@asynccontextmanager
+async def _reserve_archive_slot(
+    deadline: GCSArchiveDeadline | None,
+) -> AsyncIterator[_ArchiveWork]:
+    slots = _archive_slots
+    if slots.locked():
         raise _retryable('Trajectory archive is busy')
-    async with _archive_slots:
+    await slots.acquire()
+    work = _ArchiveWork(deadline)
+    token = _archive_work.set(work)
+    try:
+        yield work
+    finally:
+        _archive_work.reset(token)
+
+        def release(worker: asyncio.Task[Any] | None) -> None:
+            if worker is not None and not worker.cancelled():
+                worker.exception()
+            slots.release()
+
+        if work.worker is None or work.worker.done():
+            release(work.worker)
+        else:
+            # A cancelled await cannot stop the underlying synchronous transport.
+            work.worker.add_done_callback(release)
+
+
+async def reserve_archive_slot(request: Request) -> AsyncIterator[None]:
+    budget = (
+        _GCS_STREAM_BUDGET if 'stream' in request.path_params else _GCS_RECEIPT_BUDGET
+    )
+    deadline = None
+    if isinstance(get_global_config().event, GoogleCloudEventServiceInjector):
+        deadline = GCSArchiveDeadline(budget)
+    async with _reserve_archive_slot(deadline):
         yield
+
+
+async def _run_archive[T, **P](
+    function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T:
+    work = _archive_work.get()
+    if work is not None:
+        return await work.run(function, *args, **kwargs)
+    if isinstance(get_global_config().event, GoogleCloudEventServiceInjector):
+        async with _reserve_archive_slot(
+            GCSArchiveDeadline(_GCS_RECEIPT_BUDGET)
+        ) as work:
+            return await work.run(function, *args, **kwargs)
+    return await asyncio.to_thread(function, *args, **kwargs)
 
 
 async def enrolled_conversation(
@@ -153,7 +243,7 @@ def _configured_store(prefix: str) -> GoogleCloudArchive | S3Archive:
         )
     if isinstance(event_store, GoogleCloudEventServiceInjector):
         return GoogleCloudArchive(
-            _get_shared_storage_client().bucket(event_store.bucket_name), prefix
+            get_gcs_archive_client().bucket(event_store.bucket_name), prefix
         )
     raise HTTPException(status.HTTP_404_NOT_FOUND, 'Trajectory storage is disabled')
 
@@ -262,7 +352,7 @@ class TrajectoryIngress:
             return json.loads(head.data) if head is not None else None
 
         try:
-            return await asyncio.to_thread(read)
+            return await _run_archive(read)
         except (*_STORE_ERRORS, ValueError, HTTPException) as exc:
             raise _retryable('Unable to read trajectory ingress', exc) from exc
 
@@ -282,9 +372,7 @@ class TrajectoryIngress:
             }
         )
         try:
-            await asyncio.to_thread(
-                lambda: _persist(self._store(), self._key(phase), data)
-            )
+            await _run_archive(lambda: _persist(self._store(), self._key(phase), data))
         except ObjectUnavailable as exc:
             raise _retryable('Unable to verify trajectory ingress', exc) from exc
         except ValueError as exc:
@@ -502,7 +590,7 @@ async def store_ingress_receipt(
     info: Enrolled,
     _slot: ArchiveSlot,
 ) -> Response:
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _run_archive(_check_capture, info, capture_id, claim=True)
     if receipt.event_id and receipt.event_id != reference:
         raise HTTPException(status.HTTP_409_CONFLICT, 'Input event identity conflicts')
     if receipt.kind == 'run' and receipt.run_id != reference:
@@ -601,15 +689,15 @@ async def get_watermark(
         archive_through,
     )
 
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=False)
+    await _run_archive(_check_capture, info, capture_id, claim=False)
     try:
-        store = await asyncio.to_thread(_store, info, capture_id, stream)
+        store = await _run_archive(_store, info, capture_id, stream)
         if prefix:
-            through, checksum = await asyncio.to_thread(
+            through, checksum = await _run_archive(
                 archive_checkpoint, store, str(info.id)
             )
             return {'acked_through': through, 'prefix_sha256': checksum}
-        through = await asyncio.to_thread(archive_through, store, str(info.id))
+        through = await _run_archive(archive_through, store, str(info.id))
     except (*_STORE_ERRORS, ValueError) as exc:
         raise _retryable('Trajectory archive is unavailable', exc) from exc
     return {'acked_through': through}
@@ -633,10 +721,10 @@ async def post_batch(
     )
 
     body = await _bounded_body(request)
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _run_archive(_check_capture, info, capture_id, claim=True)
     try:
-        store = await asyncio.to_thread(_store, info, capture_id, stream)
-        through = await asyncio.to_thread(
+        store = await _run_archive(_store, info, capture_id, stream)
+        through = await _run_archive(
             commit_fragmented if fragmented else commit_batch,
             store,
             str(info.id),
@@ -684,12 +772,10 @@ async def put_fragment(
     from openhands.agent_server.persistence.trajectory_batches import store_fragment
 
     body = await _bounded_body(request)
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _run_archive(_check_capture, info, capture_id, claim=True)
     try:
-        store = await asyncio.to_thread(_store, info, capture_id, stream)
-        ref = await asyncio.to_thread(
-            store_fragment, store, str(info.id), checksum, body
-        )
+        store = await _run_archive(_store, info, capture_id, stream)
+        ref = await _run_archive(store_fragment, store, str(info.id), checksum, body)
     except ValueError as exc:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid trajectory fragment'
@@ -713,15 +799,15 @@ async def register_run(
 ) -> Response:
     from openhands.agent_server.persistence.trajectory_archive import _persist
 
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _run_archive(_check_capture, info, capture_id, claim=True)
     data = json.dumps(
         {'conversation_id': str(info.id), 'run_id': run_id.hex, 'origin': body.origin},
         sort_keys=True,
         separators=(',', ':'),
     ).encode()
     try:
-        store = await asyncio.to_thread(_store, info, capture_id, 'admissions')
-        await asyncio.to_thread(_persist, store, f'{run_id.hex}.json', data)
+        store = await _run_archive(_store, info, capture_id, 'admissions')
+        await _run_archive(_persist, store, f'{run_id.hex}.json', data)
     except ValueError as exc:
         raise HTTPException(
             status.HTTP_409_CONFLICT, 'Trajectory admission conflicts'
