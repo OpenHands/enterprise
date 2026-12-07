@@ -53,8 +53,14 @@ _AZURE_DEVOPS_ICON = (
 )
 
 
+_DISABLED_VALUES = frozenset({'false', '0', 'no', 'off'})
+
+
 def _enterprise_sso_enabled() -> bool:
-    return constants.ENABLE_ENTERPRISE_SSO.lower() in ('true', '1')
+    # The legacy login page showed the button for any non-empty value, so only
+    # an explicit "off" counts as disabled.
+    value = constants.ENABLE_ENTERPRISE_SSO.strip().lower()
+    return bool(value) and value not in _DISABLED_VALUES
 
 
 def _keycloak_realm_base_url() -> str | None:

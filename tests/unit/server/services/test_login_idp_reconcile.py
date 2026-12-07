@@ -86,7 +86,7 @@ async def test_does_nothing_when_no_login_setting_is_on(session_maker):
     assert _login_rows(session_maker) == []
 
 
-@pytest.mark.parametrize('enable_value', ['true', '1', 'TRUE'])
+@pytest.mark.parametrize('enable_value', ['true', '1', 'TRUE', 'yes', 'enabled'])
 async def test_creates_missing_enterprise_sso_row(
     monkeypatch, session_maker, enable_value
 ):
@@ -124,8 +124,8 @@ async def test_enterprise_sso_row_defaults_its_title(monkeypatch, session_maker)
     assert row.title == 'Company SSO'
 
 
-@pytest.mark.parametrize('enable_value', ['false', '0', 'no'])
-async def test_enterprise_sso_needs_a_true_setting(
+@pytest.mark.parametrize('enable_value', ['false', 'FALSE', '0', 'no', 'off', ' '])
+async def test_enterprise_sso_is_not_created_when_disabled(
     monkeypatch, session_maker, enable_value
 ):
     monkeypatch.setattr(constants, 'ENABLE_ENTERPRISE_SSO', enable_value)
