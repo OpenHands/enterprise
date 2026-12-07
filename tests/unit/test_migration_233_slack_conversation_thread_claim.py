@@ -1,8 +1,8 @@
-"""Real-DB test for migration 232: Slack thread claims.
+"""Real-DB test for migration 233: Slack thread claims.
 
 Threads with one row become active; rows of threads that already have several
 are kept exactly as they are. Rows inserted without a status, as code older
-than 232 does during a rolling deployment, default to active and are held to
+than 233 does during a rolling deployment, default to active and are held to
 one per thread.
 """
 
@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 
 from tests import postgres_testdb
 
-# A row as code older than 232 inserts it: no status.
+# A row as code older than 233 inserts it: no status.
 INSERT_ROW = text(
     'INSERT INTO slack_conversation '
     '(conversation_id, channel_id, keycloak_user_id, parent_id, v1_enabled) '
@@ -48,7 +48,7 @@ def test_upgrade_marks_single_rows_active_and_keeps_duplicated_threads(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '232'
     )
     with engine.begin() as conn:
         for conversation_id, parent_id in (
@@ -64,7 +64,7 @@ def test_upgrade_marks_single_rows_active_and_keeps_duplicated_threads(
     assert 'status' not in _columns(engine)
 
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '232'
+        test_database.server, test_database.name, 'upgrade', '233'
     )
 
     assert _rows(engine) == [
@@ -100,7 +100,7 @@ def test_downgrade_drops_the_claim_columns_and_index(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '232'
     )
 
     assert {'status', 'start_task_id'}.isdisjoint(_columns(engine))

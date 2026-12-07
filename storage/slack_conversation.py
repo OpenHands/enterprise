@@ -11,9 +11,9 @@ if TYPE_CHECKING:
     from storage.org import Org
 
 # A row whose conversation is still starting, and one whose conversation has
-# started. Revision 232 marked each existing thread that had one row active and
+# started. Revision 233 marked each existing thread that had one row active and
 # left threads with several rows without a status; the server default makes
-# rows written without a status (by code older than 232) active.
+# rows written without a status (by code older than 233) active.
 SLACK_CONVERSATION_PENDING = 'pending'
 SLACK_CONVERSATION_ACTIVE = 'active'
 
@@ -43,10 +43,10 @@ class SlackConversation(Base):
         String, nullable=True, server_default=SLACK_CONVERSATION_ACTIVE
     )
     start_task_id: Mapped[UUID | None] = mapped_column(nullable=True)
-    # Set by the start holding a pending row (revision 233): when it last showed
+    # Set by the start holding a pending row (revision 234): when it last showed
     # it is alive, and when it was allowed to ask the agent server to create
     # the conversation. A pending row without create_started_at was never
-    # allowed to, so no conversation can exist for it. Rows written before 233
+    # allowed to, so no conversation can exist for it. Rows written before 234
     # have neither and are settled only from their start task.
     heartbeat_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

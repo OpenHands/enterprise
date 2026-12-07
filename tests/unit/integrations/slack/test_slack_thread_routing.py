@@ -527,7 +527,7 @@ async def test_already_duplicated_thread_fails_closed_and_keeps_its_rows(harness
     manager, session_maker = harness['manager'], harness['session_maker']
     # The parent's picker is open when the thread turns out to be duplicated.
     await manager.receive_message(_mention(PARENT_TS, None))
-    # As revision 232 leaves a thread that already had two rows: no status.
+    # As revision 233 leaves a thread that already had two rows: no status.
     async with session_maker() as session:
         for conversation_id in ('conv-old-1', 'conv-old-2'):
             await session.execute(
@@ -1095,7 +1095,7 @@ async def test_already_created_conversation_is_recovered_only_when_complete(
 
 
 async def _insert_pending_before_233(harness) -> SlackConversation:
-    """A pending row as revision 232 code wrote it: no heartbeat."""
+    """A pending row as revision 233 code wrote it: no heartbeat."""
     async with harness['session_maker']() as session:
         await session.execute(
             text(

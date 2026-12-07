@@ -122,7 +122,7 @@ class SlackConversationStore:
         Returns CLAIMED with the new pending row, or else what the thread is
         already linked to. The unique index decides between concurrent claims.
         Rows without a status (threads that already had several rows when
-        revision 232 ran) are outside the index, so they are checked inside the
+        revision 233 ran) are outside the index, so they are checked inside the
         same transaction: a claim never adds a row beside one of them.
         """
         async with a_session_maker() as session:
@@ -262,7 +262,7 @@ class SlackConversationStore:
         """Pending rows whose holder has gone quiet, or never recorded one.
 
         Read-only diagnostics. A quiet holder that already passed
-        ``begin_create`` (or a row from before revision 233) is not fenced by
+        ``begin_create`` (or a row from before revision 234) is not fenced by
         its silence: it may still resume and ask for its conversation, so
         nothing here removes such a row.
         """

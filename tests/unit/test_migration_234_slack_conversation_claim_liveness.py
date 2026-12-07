@@ -1,7 +1,7 @@
-"""Real-DB test for migration 233: liveness columns for Slack thread claims.
+"""Real-DB test for migration 234: liveness columns for Slack thread claims.
 
-Existing rows keep NULL in both columns, so pending rows from before 233 are
-settled only from their start task. Code older than 233 writes neither column.
+Existing rows keep NULL in both columns, so pending rows from before 234 are
+settled only from their start task. Code older than 234 writes neither column.
 """
 
 from sqlalchemy import inspect, text
@@ -20,7 +20,7 @@ def test_upgrade_adds_nullable_columns_and_leaves_rows_unset(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '232'
+        test_database.server, test_database.name, 'downgrade', '233'
     )
     with engine.begin() as conn:
         conn.execute(
@@ -34,7 +34,7 @@ def test_upgrade_adds_nullable_columns_and_leaves_rows_unset(
     assert COLUMNS.isdisjoint(_columns(engine))
 
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '233'
+        test_database.server, test_database.name, 'upgrade', '234'
     )
 
     assert COLUMNS <= _columns(engine)
@@ -68,7 +68,7 @@ def test_downgrade_drops_the_columns(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '232'
+        test_database.server, test_database.name, 'downgrade', '233'
     )
 
     assert COLUMNS.isdisjoint(_columns(engine))

@@ -2,7 +2,7 @@
 
 A thread is ``(channel_id, parent_id)``. Starts claim it with a pending row
 that only its owner can promote or release. Rows of threads that already had
-several rows when revision 232 ran have no status and are never changed.
+several rows when revision 233 ran have no status and are never changed.
 
 The holder keeps a heartbeat and must win ``begin_create`` before its start may
 ask for the conversation; a pending row never allowed to create is released
@@ -63,7 +63,7 @@ async def _rows(async_session_maker) -> list[SlackConversation]:
 
 
 async def _insert_unclaimed_row(async_session_maker, conversation_id: str) -> None:
-    """A row as revision 232 leaves a thread that already had several: no status."""
+    """A row as revision 233 leaves a thread that already had several: no status."""
     async with async_session_maker() as session:
         await session.execute(
             text(
@@ -83,7 +83,7 @@ async def _insert_unclaimed_row(async_session_maker, conversation_id: str) -> No
 
 
 async def _insert_like_older_code(async_session_maker, conversation_id: str) -> None:
-    """A row as code older than revision 232 writes it: no status given."""
+    """A row as code older than revision 233 writes it: no status given."""
     async with async_session_maker() as session:
         await session.execute(
             text(
@@ -312,7 +312,7 @@ async def _age_heartbeat(async_session_maker, row_id: int) -> None:
 
 
 async def _insert_pending_before_233(async_session_maker, conversation_id: str) -> int:
-    """A pending row as revision 232 code writes it: no heartbeat."""
+    """A pending row as revision 233 code writes it: no heartbeat."""
     async with async_session_maker() as session:
         row_id = await session.scalar(
             text(

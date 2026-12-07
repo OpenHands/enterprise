@@ -1,6 +1,6 @@
 """Let a stalled Slack thread start be recovered safely.
 
-Revision 232 claims a Slack thread with a ``pending`` row while its
+Revision 233 claims a Slack thread with a ``pending`` row while its
 conversation starts. A start whose worker was cancelled or killed left that
 row pending for good, so the thread kept answering "still starting".
 
@@ -17,11 +17,11 @@ whose compare-and-set then fails. A row with ``create_started_at`` may have a
 conversation and is never released automatically.
 
 Rows written before this revision have neither column set and keep the
-revision 232 behavior. Code older than this revision does not read or write
+revision 233 behavior. Code older than this revision does not read or write
 the columns, so they are safe during a rolling deployment.
 
-Revision ID: 233
-Revises: 232
+Revision ID: 234
+Revises: 233
 Create Date: 2026-12-07
 """
 
@@ -30,8 +30,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '233'
-down_revision: str | None = '232'
+revision: str = '234'
+down_revision: str | None = '233'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

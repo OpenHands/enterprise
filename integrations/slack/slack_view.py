@@ -180,7 +180,7 @@ def slack_start_outcome(
     ``stopped`` means the start will not continue: it ended in ERROR, or its
     generator raised.
 
-    This is the only evidence for rows written before revision 233. Newer rows
+    This is the only evidence for rows written before revision 234. Newer rows
     record in the database whether their start was allowed to create the
     conversation (``create_started_at``), which is stronger: see
     ``settle_starting_thread``.
@@ -341,7 +341,7 @@ async def settle_starting_thread(lookup: SlackThreadLookup) -> SlackThreadLookup
     - Anything else (a live start, a start task or record that cannot be
       read) leaves the thread starting.
 
-    Rows written before revision 233 have no heartbeat and are settled only
+    Rows written before revision 234 have no heartbeat and are settled only
     from their start task, as before.
     """
     claim = lookup.conversation
@@ -359,7 +359,7 @@ async def settle_starting_thread(lookup: SlackThreadLookup) -> SlackThreadLookup
         return await _reread(claim, outcome.value)
 
     if claim.heartbeat_at is None:
-        # Written before revision 233: its start never asked begin_create.
+        # Written before revision 234: its start never asked begin_create.
         if outcome is SlackStartOutcome.NOT_STARTED:
             await slack_conversation_store.release_claim(
                 claim.id, claim.conversation_id

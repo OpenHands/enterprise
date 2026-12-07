@@ -32,7 +32,7 @@ from storage.slack_conversation_store import SlackConversationStore
 
 def _phase(row) -> str:
     if row.heartbeat_at is None:
-        return 'before-revision-233'
+        return 'before-revision-234'
     if row.create_started_at is None:
         return 'before-create'
     return 'create-allowed'
