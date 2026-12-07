@@ -23,6 +23,7 @@ from integrations.slack.slack_errors import SlackErrorCode
 from integrations.slack.slack_manager import SlackManager
 from integrations.slack.slack_types import SlackTrigger
 from integrations.slack.slack_view import (
+    SlackCallbackRef,
     SlackNewConversationView,
     SlackUpdateExistingConversationView,
 )
@@ -198,12 +199,24 @@ def _stored_task(
 ) -> AppConversationStartTask:
     """The start task of a pending row, as the start-task store returns it."""
     return AppConversationStartTask(
+        id=row.start_task_id or uuid4(),
         created_by_user_id='kc-owner',
         request=AppConversationStartRequest(),
         status=status,
         agent_server_url=AGENT_SERVER_URL if requested or ready else None,
         app_conversation_id=UUID(row.conversation_id) if ready else None,
     )
+
+
+def _callback(
+    channel_id: str | None = CHANNEL,
+    parent_id: str | None = PARENT_TS,
+    *,
+    active: bool = True,
+) -> SlackCallbackRef:
+    """A Slack callback saved for the conversation; by default, one that replies
+    to the thread under test."""
+    return SlackCallbackRef(channel_id, parent_id, active)
 
 
 def _slack_user(slack_user_id: str) -> SlackUser:
@@ -228,8 +241,8 @@ def harness(async_session_maker: async_sessionmaker) -> Iterator[dict]:
     manager = SlackManager(token_manager=MagicMock())
     users = {uid: (_slack_user(uid), _user_auth()) for uid in KEYCLOAK_IDS}
     start_task = AsyncMock(return_value=None)
-    # The app server's record of a conversation, and the Slack threads its
-    # registered Slack callbacks reply to: none unless a test adds them.
+    # The app server's record of a conversation, and the Slack callbacks saved
+    # for it: none unless a test adds them.
     conversation_owner = AsyncMock(return_value=None)
     slack_callbacks = AsyncMock(return_value=[])
     with (
@@ -245,7 +258,7 @@ def harness(async_session_maker: async_sessionmaker) -> Iterator[dict]:
             'integrations.slack.slack_view.get_conversation_owner', conversation_owner
         ),
         patch(
-            'integrations.slack.slack_view.get_slack_callback_threads',
+            'integrations.slack.slack_view.get_slack_callbacks',
             slack_callbacks,
         ),
         patch.object(
@@ -604,42 +617,58 @@ async def test_error_after_ready_keeps_the_mapping_and_continues(harness):
     harness['continue'].assert_awaited_once()
 
 
-async def test_error_after_the_conversation_was_requested_fails_closed(harness):
+async def test_error_after_request_without_slack_callback_allows_one_retry(harness):
+    """The start ended in ERROR after asking for its conversation, and no Slack
+    callback was saved for it: the requester is told to mention again, and the
+    retry starts exactly one new conversation. The first one may exist on the
+    agent server; it is left alone and nothing links it to the thread."""
     manager, starts = harness['manager'], harness['starts']
     await _open_pickers_for_parent_and_reply(harness)
     starts.script = starts.error_after_request
+    # Its app record may exist; that alone does not keep the thread.
+    harness['conversation_owner'].return_value = 'kc-owner'
 
     await manager.receive_form_interaction(_picker_action(PARENT_TS, None, None))
 
-    (row,) = await _rows(harness['session_maker'])
-    assert row.status == SLACK_CONVERSATION_PENDING
     feedback = harness['sent'].call_args.args[0]
-    assert 'may have been created' in feedback
-    assert 'start a new thread' in feedback
-    assert row.conversation_id not in feedback
+    assert 'Mention me again in this thread to try again' in feedback
+    assert 'may have been created' not in feedback
+    assert starts.requests[0].conversation_id.hex not in feedback
+    assert await _rows(harness['session_maker']) == []
+    assert _error_codes(harness) == []
 
-    # Its stored start task shows the same ERROR and the app server has no
-    # record: still no second start, and the requester is told the outcome is
-    # unconfirmed instead of "still starting".
-    harness['start_task'].return_value = _stored_task(row, Status.ERROR, requested=True)
     starts.script = starts.ready
     await manager.receive_form_interaction(_picker_action(REPLY_TS, PARENT_TS, None))
+
+    assert len(starts.requests) == 2
+    (row,) = await _rows(harness['session_maker'])
+    assert row.status == SLACK_CONVERSATION_ACTIVE
+    assert row.conversation_id == starts.requests[1].conversation_id.hex
+    await manager.receive_message(_mention(THIRD_TS, PARENT_TS))
+    harness['continue'].assert_awaited_once()
+
+
+async def test_concurrent_retries_after_a_failed_start_claim_once(harness):
+    manager, starts = harness['manager'], harness['starts']
+    await _open_pickers_for_parent_and_reply(harness)
+    starts.script = starts.error_after_request
+    await manager.receive_form_interaction(_picker_action(PARENT_TS, None, None))
+    assert await _rows(harness['session_maker']) == []
     await manager.receive_message(_mention(THIRD_TS, PARENT_TS))
 
-    assert len(starts.requests) == 1
-    assert starts.created == [starts.requests[0].conversation_id]
-    assert _error_codes(harness) == [
-        SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED,
-        SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED,
-    ]
-    message = harness['errors'].call_args.args[1].get_user_message()
-    assert 'could not confirm' in message
-    assert 'start a new thread' in message
-    assert row.conversation_id not in message
-    harness['continue'].assert_not_awaited()
-    assert [(r.id, r.status) for r in await _rows(harness['session_maker'])] == [
-        (row.id, SLACK_CONVERSATION_PENDING)
-    ]
+    starts.script = starts.ready
+    await asyncio.gather(
+        manager.receive_form_interaction(_picker_action(REPLY_TS, PARENT_TS, None)),
+        manager.receive_form_interaction(_picker_action(THIRD_TS, PARENT_TS, None)),
+    )
+
+    assert len(starts.requests) == 2
+    (row,) = await _rows(harness['session_maker'])
+    assert row.conversation_id == starts.requests[1].conversation_id.hex
+    assert _error_codes(harness) in (
+        [SlackErrorCode.THREAD_HAS_CONVERSATION],
+        [SlackErrorCode.THREAD_CONVERSATION_STARTING],
+    )
 
 
 async def _start_with_unknown_outcome(harness) -> SlackConversation:
@@ -671,26 +700,20 @@ async def _start_with_unknown_outcome(harness) -> SlackConversation:
             True,
             SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED,
         ),
-        (
-            (Status.ERROR, {'requested': True}),
-            False,
-            SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED,
-        ),
     ],
     ids=[
         'not-found',
         'still-running',
         'not-found-holder-gone',
         'running-holder-gone',
-        'error-after-request',
     ],
 )
 async def test_unknown_outcome_never_allows_another_start(
     harness, stored, stale, expected
 ):
-    """Once a start was allowed to create, nothing short of the conversation's
-    record settles it: a live start reads as starting, a stopped or vanished
-    one as unconfirmed."""
+    """Once a start was allowed to create, a start task that has not ended
+    proves nothing: a live start reads as starting, a vanished one (stale, or
+    lost without a stored ERROR) as unconfirmed."""
     manager = harness['manager']
     row = await _start_with_unknown_outcome(harness)
     if stored is not None:
@@ -716,13 +739,20 @@ async def test_unreadable_evidence_never_allows_another_start(harness, failing):
     manager = harness['manager']
     row = await _start_with_unknown_outcome(harness)
     await _age_heartbeat(harness['session_maker'], row.id)
+    harness['start_task'].return_value = _stored_task(row, Status.ERROR, requested=True)
     harness['conversation_owner'].return_value = 'kc-owner'
+    if failing == 'conversation_owner':
+        # The owner is read only for a callback that replies to this thread.
+        harness['slack_callbacks'].return_value = [_callback()]
     harness[failing].side_effect = ConnectionError('synthetic')
 
     await manager.receive_form_interaction(_picker_action(REPLY_TS, PARENT_TS, None))
 
     assert len(harness['starts'].requests) == 1
     assert _error_codes(harness) == [SlackErrorCode.THREAD_CONVERSATION_STARTING]
+    assert [(r.id, r.status) for r in await _rows(harness['session_maker'])] == [
+        (row.id, SLACK_CONVERSATION_PENDING)
+    ]
 
 
 @pytest.mark.parametrize('status', [Status.READY, Status.ERROR])
@@ -899,7 +929,7 @@ async def test_cancelled_after_create_was_requested_keeps_the_thread(harness):
     assert _error_codes(harness)[-1] is SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED
 
     # Its Slack callback for this thread is saved too: the thread continues it.
-    harness['slack_callbacks'].return_value = [(CHANNEL, PARENT_TS)]
+    harness['slack_callbacks'].return_value = [_callback()]
     await manager.receive_message(_mention('1700000000.000500', PARENT_TS))
     harness['continue'].assert_awaited_once()
     assert len(starts.requests) == 1
@@ -1028,7 +1058,7 @@ async def test_live_holder_keeps_its_claim_with_heartbeats(harness):
 
 
 @pytest.mark.parametrize('callback', [True, False], ids=['callback', 'record-only'])
-async def test_error_after_request_maps_only_a_conversation_with_its_callback(
+async def test_error_after_request_maps_a_conversation_with_its_callback(
     harness, callback
 ):
     manager, starts = harness['manager'], harness['starts']
@@ -1036,44 +1066,60 @@ async def test_error_after_request_maps_only_a_conversation_with_its_callback(
     starts.script = starts.error_after_request
     harness['conversation_owner'].return_value = 'kc-owner'
     if callback:
-        harness['slack_callbacks'].return_value = [(CHANNEL, PARENT_TS)]
+        harness['slack_callbacks'].return_value = [_callback()]
 
     await manager.receive_form_interaction(_picker_action(PARENT_TS, None, None))
 
-    (row,) = await _rows(harness['session_maker'])
+    rows = await _rows(harness['session_maker'])
     feedback = harness['sent'].call_args.args[0]
-    harness['start_task'].return_value = _stored_task(row, Status.ERROR, requested=True)
     await manager.receive_message(_mention(REPLY_TS, PARENT_TS))
     if callback:
-        assert row.status == SLACK_CONVERSATION_ACTIVE
+        assert [r.status for r in rows] == [SLACK_CONVERSATION_ACTIVE]
         assert 'later step failed' in feedback
         harness['continue'].assert_awaited_once()
         assert _error_codes(harness) == []
     else:
-        # The callback may never have been registered: not routed to.
-        assert row.status == SLACK_CONVERSATION_PENDING
-        assert 'may have been created' in feedback
+        # No Slack callback was saved: nothing links the app record to the
+        # thread, so it is freed; the mention opens a new picker.
+        assert 'Mention me again in this thread to try again' in feedback
         harness['continue'].assert_not_awaited()
-        assert _error_codes(harness) == [SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED]
+        assert _error_codes(harness) == []
+        assert await _rows(harness['session_maker']) == []
     assert len(starts.requests) == 1
 
 
 @pytest.mark.parametrize(
-    'owner,threads,mapped',
+    'owner,threads,result',
     [
-        ('kc-owner', [(CHANNEL, PARENT_TS)], True),
-        ('kc-owner', [], False),
-        ('kc-owner', [(CHANNEL, REPLY_TS), ('C0OTHER', PARENT_TS)], False),
-        ('kc-other', [(CHANNEL, PARENT_TS)], False),
-        ('', [(CHANNEL, PARENT_TS)], False),
+        ('kc-owner', [_callback()], 'mapped'),
+        ('kc-owner', [], 'released'),
+        (None, [], 'released'),
+        ('kc-owner', [_callback(CHANNEL, REPLY_TS), _callback('C0OTHER')], 'kept'),
+        ('kc-owner', [_callback(active=False)], 'kept'),
+        ('kc-owner', [_callback(None, None)], 'kept'),
+        ('kc-other', [_callback()], 'kept'),
+        ('', [_callback()], 'kept'),
+        (None, [_callback()], 'kept'),
     ],
-    ids=['owner', 'no-callback', 'other-thread', 'other-user', 'no-owner'],
+    ids=[
+        'owner',
+        'no-callback',
+        'no-callback-no-record',
+        'other-thread',
+        'inactive-callback',
+        'malformed-callback',
+        'other-user',
+        'no-owner',
+        'no-record',
+    ],
 )
-async def test_already_created_conversation_is_recovered_only_when_complete(
-    harness, owner, threads, mapped
+async def test_errored_start_is_classified_from_its_stored_evidence(
+    harness, owner, threads, result
 ):
-    """Only the owner's conversation whose Slack callback replies to this
-    thread is routed to."""
+    """The stored start task ended in ERROR after the request. Only the
+    owner's conversation whose active Slack callback replies to this thread is
+    routed to; only a conversation with no Slack callback at all frees the
+    thread; any other Slack callback keeps it linked."""
     manager = harness['manager']
     row = await _start_with_unknown_outcome(harness)
     harness['start_task'].return_value = _stored_task(row, Status.ERROR, requested=True)
@@ -1083,65 +1129,75 @@ async def test_already_created_conversation_is_recovered_only_when_complete(
     await manager.receive_message(_mention(THIRD_TS, PARENT_TS))
 
     assert len(harness['starts'].requests) == 1
-    (after,) = await _rows(harness['session_maker'])
-    if mapped:
+    after = await _rows(harness['session_maker'])
+    if result == 'mapped':
         harness['continue'].assert_awaited_once()
-        assert (after.id, after.status) == (row.id, SLACK_CONVERSATION_ACTIVE)
+        assert [(r.id, r.status) for r in after] == [
+            (row.id, SLACK_CONVERSATION_ACTIVE)
+        ]
         assert _error_codes(harness) == []
+    elif result == 'released':
+        # The mention opened a picker; answering it starts one conversation.
+        assert after == []
+        assert _error_codes(harness) == []
+        await harness['manager'].receive_form_interaction(
+            _picker_action(THIRD_TS, PARENT_TS, None)
+        )
+        assert len(harness['starts'].requests) == 2
+        (new,) = await _rows(harness['session_maker'])
+        assert new.conversation_id == harness['starts'].requests[1].conversation_id.hex
     else:
         harness['continue'].assert_not_awaited()
-        assert (after.id, after.status) == (row.id, SLACK_CONVERSATION_PENDING)
+        assert [(r.id, r.status) for r in after] == [
+            (row.id, SLACK_CONVERSATION_PENDING)
+        ]
         assert _error_codes(harness) == [SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED]
 
 
-async def _insert_pending_before_233(harness) -> SlackConversation:
-    """A pending row as revision 233 code wrote it: no heartbeat."""
-    async with harness['session_maker']() as session:
-        await session.execute(
-            text(
-                'INSERT INTO slack_conversation (conversation_id, channel_id, '
-                'keycloak_user_id, parent_id, v1_enabled, status, start_task_id) '
-                "VALUES (:conversation_id, :channel_id, 'kc-owner', :parent_id, "
-                "true, 'pending', :task_id)"
-            ),
-            {
-                'conversation_id': uuid4().hex,
-                'channel_id': CHANNEL,
-                'parent_id': PARENT_TS,
-                'task_id': uuid4(),
-            },
-        )
-        await session.commit()
-    (row,) = await _rows(harness['session_maker'])
-    return row
-
-
 @pytest.mark.parametrize(
-    'requested,freed', [(False, True), (True, False)], ids=['before', 'after']
+    'stored',
+    [None, Status.STARTING_CONVERSATION, Status.READY],
+    ids=['no-terminal-task', 'still-running', 'other-ready'],
 )
-async def test_pending_row_from_before_233_is_settled_from_its_start_task(
-    harness, requested, freed
+async def test_no_terminal_error_never_frees_a_thread_without_callbacks(
+    harness, stored
 ):
-    manager, starts = harness['manager'], harness['starts']
-    row = await _insert_pending_before_233(harness)
-    harness['start_task'].return_value = _stored_task(
-        row, Status.ERROR, requested=requested
-    )
+    """Without a stored ERROR for the row's own start, no callback proves
+    nothing: a stale or vanished start keeps the thread."""
+    manager = harness['manager']
+    row = await _start_with_unknown_outcome(harness)
+    await _age_heartbeat(harness['session_maker'], row.id)
+    if stored is not None:
+        task = _stored_task(row, stored, requested=True)
+        if stored is Status.READY:
+            # READY for a different conversation is no proof either way.
+            task.app_conversation_id = uuid4()
+        harness['start_task'].return_value = task
 
-    await manager.receive_message(_mention(REPLY_TS, PARENT_TS))
+    await manager.receive_message(_mention(THIRD_TS, PARENT_TS))
 
-    if freed:
-        # The mention opened a picker; answering it starts the conversation.
-        await manager.receive_form_interaction(
-            _picker_action(REPLY_TS, PARENT_TS, None)
-        )
-        assert len(starts.requests) == 1
-        assert _error_codes(harness) == []
-    else:
-        # It may have created a conversation and nothing proves otherwise.
-        assert starts.requests == []
-        assert _error_codes(harness) == [SlackErrorCode.THREAD_CONVERSATION_STARTING]
-        assert [r.id for r in await _rows(harness['session_maker'])] == [row.id]
+    assert len(harness['starts'].requests) == 1
+    assert _error_codes(harness) == [SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED]
+    assert [(r.id, r.status) for r in await _rows(harness['session_maker'])] == [
+        (row.id, SLACK_CONVERSATION_PENDING)
+    ]
+
+
+async def test_errored_task_of_another_start_never_frees_the_thread(harness):
+    """A stored ERROR proves nothing unless it is the row's own start task."""
+    manager = harness['manager']
+    row = await _start_with_unknown_outcome(harness)
+    task = _stored_task(row, Status.ERROR, requested=True)
+    task.id = uuid4()
+    harness['start_task'].return_value = task
+
+    await manager.receive_message(_mention(THIRD_TS, PARENT_TS))
+
+    assert len(harness['starts'].requests) == 1
+    assert [(r.id, r.status) for r in await _rows(harness['session_maker'])] == [
+        (row.id, SLACK_CONVERSATION_PENDING)
+    ]
+    assert _error_codes(harness) == [SlackErrorCode.THREAD_CONVERSATION_STARTING]
 
 
 async def test_record_saved_before_slack_callback_is_not_routed_to(harness):
@@ -1161,7 +1217,7 @@ async def test_record_saved_before_slack_callback_is_not_routed_to(harness):
         harness['conversation_owner'].return_value = 'kc-owner'
         recorded.set()
         await register.wait()
-        harness['slack_callbacks'].return_value = [(CHANNEL, PARENT_TS)]
+        harness['slack_callbacks'].return_value = [_callback()]
         starts._ready(task, request)
         yield task
 

@@ -3,7 +3,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 from uuid import UUID, uuid4
 
 import httpx
@@ -180,9 +180,8 @@ def slack_start_outcome(
     ``stopped`` means the start will not continue: it ended in ERROR, or its
     generator raised.
 
-    This is the only evidence for rows written before revision 234. Newer rows
-    record in the database whether their start was allowed to create the
-    conversation (``create_started_at``), which is stronger: see
+    Whether the start was allowed to create the conversation is recorded in
+    the database (``create_started_at``), which is stronger: see
     ``settle_starting_thread``.
     """
     if task.app_conversation_id is not None:
@@ -226,13 +225,30 @@ async def get_conversation_owner(conversation_id: str) -> str | None:
     return info.created_by_user_id or ''
 
 
-async def get_slack_callback_threads(conversation_id: str) -> list[tuple[str, str]]:
-    """The Slack threads, ``(channel_id, parent_id)``, that active Slack
-    callbacks registered for the conversation ``conversation_id`` reply to.
+# Callbacks are read as one page. A conversation registers a few, so a longer
+# list cannot be read completely and proves nothing.
+SLACK_CALLBACK_PAGE_LIMIT = 100
 
-    The start service saves the conversation's app record first and registers
-    its callbacks after it, so a record without the Slack callback is a
-    conversation whose replies would never reach the thread.
+
+class SlackCallbackRef(NamedTuple):
+    """A Slack callback saved for a conversation, whatever its status."""
+
+    channel_id: str | None
+    parent_id: str | None
+    active: bool
+
+
+async def get_slack_callbacks(conversation_id: str) -> list[SlackCallbackRef]:
+    """Every Slack callback saved for the conversation ``conversation_id``.
+
+    Reads all of the conversation's callbacks, of every event kind and status,
+    and keeps the Slack ones. Raises when they cannot all be read in one page,
+    or one cannot be parsed, so an empty list always comes from a complete read.
+
+    The start service commits each callback before it emits READY, and its
+    ERROR ends the start after every callback was registered. So once the start
+    task ended in ERROR without READY, an empty list proves that no Slack
+    callback can reply to any thread from this conversation.
     """
     from openhands.app_server.config import get_event_callback_service
     from openhands.app_server.event_callback.event_callback_models import (
@@ -245,55 +261,126 @@ async def get_slack_callback_threads(conversation_id: str) -> list[tuple[str, st
     async with get_event_callback_service(state) as service:
         page = await service.search_event_callbacks(
             conversation_id__eq=UUID(conversation_id),
-            event_kind__eq=SlackV1CallbackProcessor.event_kind,
+            limit=SLACK_CALLBACK_PAGE_LIMIT,
         )
-    threads = []
+    if page.next_page_id is not None:
+        raise RuntimeError('Too many callbacks to read completely')
+    callbacks = []
     for callback in page.items:
         processor = callback.processor
-        if callback.status is not EventCallbackStatus.ACTIVE or not isinstance(
-            processor, SlackV1CallbackProcessor
-        ):
+        if not isinstance(processor, SlackV1CallbackProcessor):
             continue
         data = processor.slack_view_data
-        channel_id = data.get('channel_id')
-        parent_id = data.get('thread_ts') or data.get('message_ts')
-        if channel_id and parent_id:
-            threads.append((channel_id, parent_id))
-    return threads
+        if not isinstance(data, dict):
+            data = {}
+        callbacks.append(
+            SlackCallbackRef(
+                channel_id=data.get('channel_id') or None,
+                parent_id=data.get('thread_ts') or data.get('message_ts') or None,
+                active=callback.status is EventCallbackStatus.ACTIVE,
+            )
+        )
+    return callbacks
 
 
-async def conversation_is_routable(claim: SlackConversation) -> bool | None:
-    """Whether a pending row's conversation is complete enough to route to.
+class SlackCreateEvidence(Enum):
+    """What is proven about a start that was allowed to create its conversation."""
 
-    True only when the app server has the conversation's record, the record
-    belongs to the row's owner, and an active Slack callback for this same
-    conversation replies to the row's thread. A record without that callback
-    may be a start still between saving the record and registering its
-    callbacks, or one that failed in between: it is never routed to. False
-    when any part is missing (which does not prove nothing was created);
-    None when it cannot be read.
+    # The owner's app record and an active Slack callback that replies to the
+    # row's thread are both saved: route the thread to the conversation.
+    ROUTABLE = 'routable'
+    # The row's own start task ended in ERROR without READY, and no Slack
+    # callback exists for its conversation. A conversation may exist on the
+    # agent server, but nothing links it to Slack: the thread may start again.
+    RETRYABLE = 'retryable'
+    # Read, but neither: the thread stays linked.
+    UNPROVEN = 'unproven'
+    # Could not be read: the thread stays linked.
+    UNREADABLE = 'unreadable'
+
+
+def start_failed_before_ready(task: AppConversationStartTask | None) -> bool:
+    """The start task ended in ERROR without ever emitting READY."""
+    return (
+        task is not None
+        and task.status is AppConversationStartTaskStatus.ERROR
+        and task.app_conversation_id is None
+    )
+
+
+async def created_start_evidence(
+    claim: SlackConversation, task: AppConversationStartTask | None
+) -> SlackCreateEvidence:
+    """Classify a pending row whose start was allowed to create its conversation.
+
+    ``task`` is the row's own start task (None if unknown). The same rules
+    serve the holder that sees the start end and any later mention:
+
+    - ROUTABLE needs an active Slack callback for this conversation that
+      replies to the row's thread, and the owner's app record. An error after
+      both were saved does not change that.
+    - RETRYABLE needs a complete read showing no Slack callback at all for the
+      conversation, whatever its app record says, and a start task that ended
+      in ERROR without READY. Any Slack callback that cannot be shown to route
+      here (inactive, another thread, incomplete data) keeps the thread.
+    - A failed or incomplete read is UNREADABLE, never RETRYABLE.
     """
     try:
-        owner = await asyncio.wait_for(
-            get_conversation_owner(claim.conversation_id), timeout=GENERAL_TIMEOUT
-        )
-        if owner is None:
-            return False
-        if owner != claim.keycloak_user_id:
-            # Never link a thread to someone else's conversation.
-            logger.warning('slack_thread_conversation_owner_mismatch')
-            return False
-        threads = await asyncio.wait_for(
-            get_slack_callback_threads(claim.conversation_id),
-            timeout=GENERAL_TIMEOUT,
+        callbacks = await asyncio.wait_for(
+            get_slack_callbacks(claim.conversation_id), timeout=GENERAL_TIMEOUT
         )
     except Exception:
-        logger.warning('slack_thread_conversation_unavailable', exc_info=True)
-        return None
-    if (claim.channel_id, claim.parent_id) not in threads:
-        logger.info('slack_thread_conversation_callback_missing')
+        logger.warning('slack_thread_callbacks_unavailable', exc_info=True)
+        return SlackCreateEvidence.UNREADABLE
+    thread = (claim.channel_id, claim.parent_id)
+    if any(c.active and (c.channel_id, c.parent_id) == thread for c in callbacks):
+        try:
+            owner = await asyncio.wait_for(
+                get_conversation_owner(claim.conversation_id),
+                timeout=GENERAL_TIMEOUT,
+            )
+        except Exception:
+            logger.warning('slack_thread_conversation_unavailable', exc_info=True)
+            return SlackCreateEvidence.UNREADABLE
+        if owner == claim.keycloak_user_id:
+            return SlackCreateEvidence.ROUTABLE
+        if owner is not None:
+            # Never link a thread to someone else's conversation.
+            logger.warning('slack_thread_conversation_owner_mismatch')
+        return SlackCreateEvidence.UNPROVEN
+    if callbacks:
+        logger.warning('slack_thread_conversation_callback_unproven')
+        return SlackCreateEvidence.UNPROVEN
+    if start_failed_before_ready(task):
+        return SlackCreateEvidence.RETRYABLE
+    logger.info('slack_thread_conversation_callback_missing')
+    return SlackCreateEvidence.UNPROVEN
+
+
+async def release_failed_start(
+    claim: SlackConversation, task: AppConversationStartTask
+) -> bool:
+    """Release a RETRYABLE row; True once it is gone.
+
+    The delete matches the row's id, conversation and start task, so it never
+    removes another start's row. A row already gone was released by another
+    worker on the same proof.
+    """
+    try:
+        if await slack_conversation_store.release_failed_claim(
+            claim.id, claim.conversation_id, task.id
+        ):
+            return True
+        assert claim.parent_id is not None
+        lookup = await slack_conversation_store.lookup_thread(
+            claim.channel_id, claim.parent_id
+        )
+    except Exception:
+        logger.warning('slack_thread_release_failed', exc_info=True)
         return False
-    return True
+    if lookup.state is SlackThreadState.NONE:
+        return True
+    return lookup.conversation is not None and lookup.conversation.id != claim.id
 
 
 async def _read_start_task(
@@ -332,17 +419,15 @@ async def settle_starting_thread(lookup: SlackThreadLookup) -> SlackThreadLookup
     - A start never allowed to create its conversation (no
       ``create_started_at``) is released once it stopped or its holder went
       quiet: nothing was created, and the release fences a paused holder.
-    - A start that was allowed to create is mapped only if its conversation is
-      routable: the owner's app record and this thread's Slack callback are
-      both persisted (``conversation_is_routable``). Otherwise, once the start
-      stopped or its holder went quiet, the thread is UNCONFIRMED: it stays
-      linked and no second conversation starts, but the requester is told to
-      use OpenHands directly instead of "still starting".
+    - A start that was allowed to create is classified by
+      ``created_start_evidence``: mapped when ROUTABLE, released when its
+      start task ended in ERROR and no Slack callback exists (RETRYABLE).
+      Otherwise, once the start stopped or its holder went quiet, the thread
+      is UNCONFIRMED: it stays linked and no second conversation starts, but
+      the requester is told to use OpenHands directly instead of "still
+      starting".
     - Anything else (a live start, a start task or record that cannot be
       read) leaves the thread starting.
-
-    Rows written before revision 234 have no heartbeat and are settled only
-    from their start task, as before.
     """
     claim = lookup.conversation
     if lookup.state is not SlackThreadState.STARTING or claim is None:
@@ -358,15 +443,6 @@ async def settle_starting_thread(lookup: SlackThreadLookup) -> SlackThreadLookup
         await slack_conversation_store.promote_claim(claim.id, claim.conversation_id)
         return await _reread(claim, outcome.value)
 
-    if claim.heartbeat_at is None:
-        # Written before revision 234: its start never asked begin_create.
-        if outcome is SlackStartOutcome.NOT_STARTED:
-            await slack_conversation_store.release_claim(
-                claim.id, claim.conversation_id
-            )
-            return await _reread(claim, outcome.value)
-        return lookup
-
     if claim.create_started_at is None:
         if stopped or lookup.holder_stale:
             # Re-read either way: if the release lost a race, the row was
@@ -377,11 +453,17 @@ async def settle_starting_thread(lookup: SlackThreadLookup) -> SlackThreadLookup
             return await _reread(claim, 'abandoned_before_create')
         return lookup
 
-    routable = await conversation_is_routable(claim)
-    if routable:
+    evidence = await created_start_evidence(claim, task)
+    if evidence is SlackCreateEvidence.ROUTABLE:
         await slack_conversation_store.promote_claim(claim.id, claim.conversation_id)
-        return await _reread(claim, 'routable')
-    if routable is None or not task_readable:
+        return await _reread(claim, evidence.value)
+    if evidence is SlackCreateEvidence.RETRYABLE:
+        assert task is not None
+        # Re-read either way: another worker may have released the row
+        # already, and the thread may hold its replacement by now.
+        await release_failed_start(claim, task)
+        return await _reread(claim, evidence.value)
+    if evidence is SlackCreateEvidence.UNREADABLE or not task_readable:
         return lookup
     if stopped or lookup.holder_stale:
         logger.warning(
@@ -441,7 +523,9 @@ async def raise_for_stopped_start(
     """Raise the requester's error for a start that ended in ERROR.
 
     ``settle`` is the view's ``_settle_claim``; it maps the thread when the
-    conversation turns out to exist.
+    conversation turns out to exist. The service saved ``task`` before
+    yielding it, so a later mention classifies the same stored task the same
+    way.
     """
     started_message = (
         f'The conversation started, but a later step failed: {task.detail}\n'
@@ -457,12 +541,23 @@ async def raise_for_stopped_start(
             raise task._startup_error
         logger.error(f'Failed to start V1 conversation: {task.detail}')
         raise StartingConvoException(f'Failed to start the conversation: {task.detail}')
-    if await conversation_is_routable(claim):
+    evidence = await created_start_evidence(claim, task)
+    if evidence is SlackCreateEvidence.ROUTABLE:
         # The conversation and this thread's Slack callback were saved before
         # a later step failed: the thread is linked to it.
         await asyncio.shield(settle(claim, started=True))
         logger.error(f'V1 conversation failed after creation: {task.detail}')
         raise StartingConvoException(started_message)
+    if evidence is SlackCreateEvidence.RETRYABLE and await asyncio.shield(
+        release_failed_start(claim, task)
+    ):
+        # Nothing links a conversation to this thread; one the agent server
+        # may have created is left alone.
+        logger.error(f'V1 conversation start failed before Slack: {task.detail}')
+        raise StartingConvoException(
+            f'Failed to start the conversation: {task.detail}\n'
+            'Mention me again in this thread to try again.'
+        )
     # A conversation may exist: keep the thread linked to it.
     logger.error(f'V1 conversation start failed after the request: {task.detail}')
     raise StartingConvoException(

@@ -78,7 +78,9 @@ class SlackConversationStore:
     (``begin_create``) before it lets the start ask the agent server for the
     conversation. A pending row without ``create_started_at`` whose holder is
     gone is released by ``release_abandoned_claim``; deleting the row also
-    fences the holder, whose ``begin_create`` then fails.
+    fences the holder, whose ``begin_create`` then fails. A row that was
+    allowed to create is released only by ``release_failed_claim``, once its
+    own start task is proven to have failed before linking anything to Slack.
     """
 
     async def lookup_thread(
@@ -228,6 +230,26 @@ class SlackConversationStore:
             await session.commit()
         return bool(result.rowcount)
 
+    async def release_failed_claim(
+        self, row_id: int, conversation_id: str, start_task_id: UUID
+    ) -> bool:
+        """Remove the caller's pending row after its start failed for good.
+
+        The caller has proven that the row's start task, ``start_task_id``,
+        ended in ERROR without READY and that no Slack callback exists for the
+        conversation. Matching the start task too means only that start's row
+        is removed: never a row another start claimed after it.
+        """
+        async with a_session_maker() as session:
+            result = await session.execute(
+                delete(SlackConversation).where(
+                    *_pending(row_id, conversation_id),
+                    SlackConversation.start_task_id == start_task_id,
+                )
+            )
+            await session.commit()
+        return bool(result.rowcount)
+
     async def release_abandoned_claim(
         self,
         row_id: int,
@@ -239,15 +261,13 @@ class SlackConversationStore:
         """Remove a pending row whose start never asked for its conversation.
 
         Only a row that was never allowed to create (``create_started_at``
-        unset) and that records a heartbeat (written by a start that asks
-        ``begin_create`` first) qualifies. Its start must have stopped, or its
-        holder must have gone quiet for ``stale_after``, so a live start is
-        not taken over. Deleting the row fences a holder that is only paused.
+        unset) qualifies. Its start must have stopped, or its holder must have
+        gone quiet for ``stale_after``, so a live start is not taken over.
+        Deleting the row fences a holder that is only paused.
         """
         conditions = [
             *_pending(row_id, conversation_id),
             SlackConversation.create_started_at.is_(None),
-            SlackConversation.heartbeat_at.is_not(None),
         ]
         if not start_stopped:
             conditions.append(_stale(stale_after))
@@ -259,19 +279,18 @@ class SlackConversationStore:
     async def list_stalled_claims(
         self, stale_after: timedelta = SLACK_CLAIM_STALE_AFTER
     ) -> list[SlackConversation]:
-        """Pending rows whose holder has gone quiet, or never recorded one.
+        """Pending rows whose holder has gone quiet.
 
         Read-only diagnostics. A quiet holder that already passed
-        ``begin_create`` (or a row from before revision 234) is not fenced by
-        its silence: it may still resume and ask for its conversation, so
-        nothing here removes such a row.
+        ``begin_create`` is not fenced by its silence: it may still resume and
+        ask for its conversation, so nothing here removes such a row.
         """
         async with a_session_maker() as session:
             result = await session.execute(
                 select(SlackConversation)
                 .where(
                     SlackConversation.status == SLACK_CONVERSATION_PENDING,
-                    _stale(stale_after) | SlackConversation.heartbeat_at.is_(None),
+                    _stale(stale_after),
                 )
                 .order_by(SlackConversation.id)
             )

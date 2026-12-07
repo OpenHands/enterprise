@@ -43,11 +43,11 @@ class SlackConversation(Base):
         String, nullable=True, server_default=SLACK_CONVERSATION_ACTIVE
     )
     start_task_id: Mapped[UUID | None] = mapped_column(nullable=True)
-    # Set by the start holding a pending row (revision 234): when it last showed
-    # it is alive, and when it was allowed to ask the agent server to create
-    # the conversation. A pending row without create_started_at was never
-    # allowed to, so no conversation can exist for it. Rows written before 234
-    # have neither and are settled only from their start task.
+    # Set by the start holding a pending row: when it last showed it is alive,
+    # and when it was allowed to ask the agent server to create the
+    # conversation. A pending row without create_started_at was never allowed
+    # to, so no conversation can exist for it. Rows that were never pending
+    # have neither.
     heartbeat_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

@@ -3,10 +3,11 @@
 A Slack thread is claimed by a pending row while its conversation starts.
 Routing recovers a stalled start by itself when that is safe: a start never
 allowed to ask the agent server for its conversation is released (which fences
-its holder), and one whose conversation and Slack callback are both saved is
-mapped. A start that was allowed to ask and then went quiet, without both, is
-left linked: the thread answers SLACK_ERR_014 and its requester is pointed to
-OpenHands or a new thread.
+its holder), one whose conversation and Slack callback are both saved is
+mapped, and one whose start task ended in ERROR before any Slack callback was
+saved is released. A start that was allowed to ask and then went quiet,
+without a terminal start task, is left linked: the thread answers
+SLACK_ERR_014 and its requester is pointed to OpenHands or a new thread.
 
 Such a row is never removed here. The holder's silence does not show that its
 worker, or a create request it already sent, can no longer run, and nothing in
@@ -31,8 +32,6 @@ from storage.slack_conversation_store import SlackConversationStore
 
 
 def _phase(row) -> str:
-    if row.heartbeat_at is None:
-        return 'before-revision-234'
     if row.create_started_at is None:
         return 'before-create'
     return 'create-allowed'

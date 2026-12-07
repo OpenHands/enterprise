@@ -6,6 +6,7 @@ Focuses on V1 conversation scenarios:
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -645,3 +646,99 @@ class TestV1SendMessageFailure:
             'Failed to send your message to the conversation: '
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
+
+
+class _FakeCallbackService:
+    def __init__(self, page):
+        self.page = page
+        self.calls: list[dict] = []
+
+    async def search_event_callbacks(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.page
+
+
+def _callback_service(page):
+    from contextlib import asynccontextmanager
+
+    service = _FakeCallbackService(page)
+
+    @asynccontextmanager
+    async def get_service(state):
+        yield service
+
+    return service, get_service
+
+
+def _stored_callback(processor, status=None):
+    from openhands.app_server.event_callback.event_callback_models import (
+        EventCallback,
+        EventCallbackStatus,
+    )
+
+    return EventCallback(
+        conversation_id=uuid4(),
+        processor=processor,
+        event_kind=processor.get_event_kind(),
+        status=status or EventCallbackStatus.ACTIVE,
+    )
+
+
+async def test_slack_callbacks_are_read_completely_whatever_their_status():
+    """Every Slack callback counts, whatever its status or data; other
+    processors are ignored; and the read covers every event kind."""
+    from integrations.slack.slack_v1_callback_processor import (
+        SlackV1CallbackProcessor,
+    )
+    from integrations.slack.slack_view import SlackCallbackRef, get_slack_callbacks
+    from openhands.app_server.event_callback.event_callback_models import (
+        EventCallbackPage,
+        EventCallbackStatus,
+    )
+    from openhands.app_server.event_callback.set_title_callback_processor import (
+        SetTitleCallbackProcessor,
+    )
+
+    def slack(**data):
+        return SlackV1CallbackProcessor(slack_view_data=data)
+
+    page = EventCallbackPage(
+        items=[
+            _stored_callback(SetTitleCallbackProcessor()),
+            _stored_callback(slack(channel_id='C0SYNTH', message_ts='1.1')),
+            _stored_callback(
+                slack(channel_id='C0SYNTH', message_ts='1.2', thread_ts='1.1'),
+                EventCallbackStatus.DISABLED,
+            ),
+            _stored_callback(slack(team_id='T0SYNTH')),
+        ]
+    )
+    service, get_service = _callback_service(page)
+    conversation_id = uuid4().hex
+
+    with patch('openhands.app_server.config.get_event_callback_service', get_service):
+        callbacks = await get_slack_callbacks(conversation_id)
+
+    assert callbacks == [
+        SlackCallbackRef('C0SYNTH', '1.1', True),
+        SlackCallbackRef('C0SYNTH', '1.1', False),
+        SlackCallbackRef(None, None, True),
+    ]
+    (call,) = service.calls
+    assert call['conversation_id__eq'].hex == conversation_id
+    assert 'event_kind__eq' not in call
+
+
+async def test_slack_callbacks_with_more_pages_are_not_read_as_complete():
+    from integrations.slack.slack_view import get_slack_callbacks
+    from openhands.app_server.event_callback.event_callback_models import (
+        EventCallbackPage,
+    )
+
+    _, get_service = _callback_service(EventCallbackPage(items=[], next_page_id='100'))
+
+    with (
+        patch('openhands.app_server.config.get_event_callback_service', get_service),
+        pytest.raises(RuntimeError),
+    ):
+        await get_slack_callbacks(uuid4().hex)

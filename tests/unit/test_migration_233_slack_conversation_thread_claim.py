@@ -3,7 +3,8 @@
 Threads with one row become active; rows of threads that already have several
 are kept exactly as they are. Rows inserted without a status, as code older
 than 233 does during a rolling deployment, default to active and are held to
-one per thread.
+one per thread. Existing rows get no heartbeat or create permission, and a
+downgrade removes only the Slack claim columns and index.
 """
 
 import pytest
@@ -31,13 +32,17 @@ def _indexes(engine: Engine) -> set[str]:
     return {i['name'] for i in inspect(engine).get_indexes('slack_conversation')}
 
 
+CLAIM_COLUMNS = {'status', 'start_task_id', 'heartbeat_at', 'create_started_at'}
+
+
 def _rows(engine: Engine) -> list[tuple]:
     with engine.connect() as conn:
         return [
             tuple(r)
             for r in conn.execute(
                 text(
-                    'SELECT conversation_id, parent_id, status, start_task_id '
+                    'SELECT conversation_id, parent_id, status, start_task_id, '
+                    'heartbeat_at, create_started_at '
                     'FROM slack_conversation ORDER BY id'
                 )
             )
@@ -61,17 +66,18 @@ def test_upgrade_marks_single_rows_active_and_keeps_duplicated_threads(
                 INSERT_ROW,
                 {'conversation_id': conversation_id, 'parent_id': parent_id},
             )
-    assert 'status' not in _columns(engine)
+    assert CLAIM_COLUMNS.isdisjoint(_columns(engine))
 
     postgres_testdb.run_alembic(
         test_database.server, test_database.name, 'upgrade', '233'
     )
 
+    assert CLAIM_COLUMNS <= _columns(engine)
     assert _rows(engine) == [
-        ('conv-dup-1', DUPLICATED, None, None),
-        ('conv-dup-2', DUPLICATED, None, None),
-        ('conv-single', SINGLE, 'active', None),
-        ('conv-no-thread', None, None, None),
+        ('conv-dup-1', DUPLICATED, None, None, None, None),
+        ('conv-dup-2', DUPLICATED, None, None, None, None),
+        ('conv-single', SINGLE, 'active', None, None, None),
+        ('conv-no-thread', None, None, None, None, None),
     ]
     assert 'uq_slack_conversation_thread' in _indexes(engine)
 
@@ -96,12 +102,17 @@ def test_status_omitted_by_older_code_defaults_to_active_and_is_unique(
         conn.execute(INSERT_ROW, {'conversation_id': 'conv-b', 'parent_id': parent_id})
 
 
-def test_downgrade_drops_the_claim_columns_and_index(
+def test_downgrade_drops_only_the_claim_columns_and_index(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
+    before = _columns(engine)
+
     postgres_testdb.run_alembic(
         test_database.server, test_database.name, 'downgrade', '232'
     )
 
-    assert {'status', 'start_task_id'}.isdisjoint(_columns(engine))
+    assert _columns(engine) == before - CLAIM_COLUMNS
     assert 'uq_slack_conversation_thread' not in _indexes(engine)
+    # The Azure DevOps login revision below stays applied.
+    with engine.connect() as conn:
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '232'
