@@ -1,7 +1,9 @@
 import uuid
 from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from github import GithubException
 from pydantic import SecretStr
@@ -12,13 +14,28 @@ from server.routes.org_models import (
     BitbucketDataCenterServiceAccountGitConnection,
     GitHubAppServiceAccountGitConnection,
 )
+from server.services import service_account_git_connection_service as module
 from server.services.service_account_git_connection_service import (
     ServiceAccountGitConnectionError,
     ServiceAccountGitConnectionService,
+    _InstallationToken,
 )
 from storage.org_member import OrgMember
 from storage.role import Role
 from storage.user import ACCOUNT_TYPE_SERVICE
+
+
+@pytest.fixture(autouse=True)
+def _no_cached_installation_tokens():
+    module._installation_tokens.clear()
+    module._installation_locks.clear()
+    yield
+    module._installation_tokens.clear()
+    module._installation_locks.clear()
+
+
+def _minted(token: str, lifetime: timedelta = timedelta(hours=1)):
+    return _InstallationToken(token, datetime.now(UTC) + lifetime)
 
 
 @pytest.fixture
@@ -148,7 +165,7 @@ async def test_github_app_connection_mints_current_installation_token(
     with patch.object(
         connection_service,
         '_mint_github_app_token',
-        AsyncMock(return_value='ghs-current-installation-token'),
+        AsyncMock(return_value=_minted('ghs-current-installation-token')),
     ) as mint:
         provider, token = await connection_service.get_provider_token(
             org_id, service_account_id
@@ -323,3 +340,138 @@ async def test_github_app_mint_failure_tells_the_admin_what_to_fix(
         f'Could not authenticate the GitHub App installation: {reason}. '
         'Verify the App ID, installation ID, and private key.'
     )
+
+
+async def _store_github_app(connection_service, service_account, private_key='pem'):
+    org_id, service_account_id = service_account
+    await connection_service.store.upsert(
+        org_id,
+        service_account_id,
+        provider='github',
+        host=None,
+        credentials={'app_id': 123, 'installation_id': 456, 'private_key': private_key},
+    )
+
+
+@pytest.mark.asyncio
+async def test_installation_token_is_reused_until_half_its_life_is_left(
+    connection_service, service_account
+):
+    await _store_github_app(connection_service, service_account)
+    mint = AsyncMock(
+        side_effect=[
+            _minted('ghs-first', timedelta(minutes=31)),
+            _minted('ghs-second'),
+        ]
+    )
+
+    with patch.object(
+        ServiceAccountGitConnectionService, '_mint_github_app_token', mint
+    ):
+        tokens = [
+            (await connection_service.get_provider_token(*service_account))[1]
+            for _ in range(3)
+        ]
+        assert [t.token.get_secret_value() for t in tokens] == ['ghs-first'] * 3
+
+        module._installation_tokens[
+            (123, 456, module._private_key_fingerprint('pem'))
+        ] = _minted('ghs-first', timedelta(minutes=29))
+        _, refreshed = await connection_service.get_provider_token(*service_account)
+
+    assert refreshed.token.get_secret_value() == 'ghs-second'
+    assert mint.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_rotated_private_key_never_reuses_the_old_token(
+    connection_service, service_account
+):
+    mint = AsyncMock(side_effect=[_minted('ghs-old-key'), _minted('ghs-new-key')])
+    with patch.object(
+        ServiceAccountGitConnectionService, '_mint_github_app_token', mint
+    ):
+        await _store_github_app(connection_service, service_account, 'old-pem')
+        _, old = await connection_service.get_provider_token(*service_account)
+        await _store_github_app(connection_service, service_account, 'new-pem')
+        _, new = await connection_service.get_provider_token(*service_account)
+
+    assert old.token.get_secret_value() == 'ghs-old-key'
+    assert new.token.get_secret_value() == 'ghs-new-key'
+
+
+@pytest.mark.asyncio
+async def test_saving_credentials_always_asks_github(service_account):
+    mint = AsyncMock(return_value=_minted('ghs-token'))
+    service = ServiceAccountGitConnectionService()
+    with patch.object(
+        ServiceAccountGitConnectionService, '_mint_github_app_token', mint
+    ):
+        await service._github_installation_token(123, 456, 'pem')
+        await service._validate_github_credentials(123, 456, 'pem')
+
+    assert mint.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_disconnect_revokes_the_cached_installation_token(
+    connection_service, service_account
+):
+    await _store_github_app(connection_service, service_account)
+    revoked: list[httpx.Request] = []
+
+    def github(request: httpx.Request) -> httpx.Response:
+        revoked.append(request)
+        return httpx.Response(204)
+
+    real_client = httpx.AsyncClient
+    with (
+        patch.object(
+            ServiceAccountGitConnectionService,
+            '_mint_github_app_token',
+            AsyncMock(return_value=_minted('ghs-live')),
+        ),
+        patch.object(
+            module.httpx,
+            'AsyncClient',
+            lambda **kwargs: real_client(
+                transport=httpx.MockTransport(github), **kwargs
+            ),
+        ),
+    ):
+        await connection_service.get_provider_token(*service_account)
+        assert await connection_service.delete(*service_account) is True
+
+    assert [(r.method, str(r.url)) for r in revoked] == [
+        ('DELETE', 'https://api.github.com/installation/token')
+    ]
+    assert revoked[0].headers['Authorization'] == 'Bearer ghs-live'
+    assert module._installation_tokens == {}
+
+
+@pytest.mark.parametrize(
+    ('host', 'expected'),
+    [
+        ('bitbucket.example.com', 'bitbucket.example.com'),
+        ('https://Bitbucket.Example.com:7990/', 'bitbucket.example.com:7990'),
+        ('https://git.example.com/bitbucket/', 'git.example.com/bitbucket'),
+    ],
+)
+def test_bitbucket_host_keeps_port_and_context_path(host, expected):
+    assert ServiceAccountGitConnectionService._normalize_host(host) == expected
+
+
+@pytest.mark.parametrize(
+    ('host', 'error'),
+    [
+        ('http://bitbucket.example.com', 'must use HTTPS'),
+        ('https://bitbucket.example.com:notaport', 'invalid port'),
+        ('https://bitbucket.example.com/../admin', 'plain context path'),
+        ('https://bitbucket.example.com/a%2Fb', 'plain context path'),
+        ('https://bitbucket.example.com/?next=x', 'valid HTTPS host'),
+        ('https://', 'valid HTTPS host'),
+    ],
+)
+def test_bitbucket_host_rejects_unsafe_values(host, error):
+    with pytest.raises(ValueError, match=error):
+        ServiceAccountGitConnectionService._normalize_host(host)

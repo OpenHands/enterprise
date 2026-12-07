@@ -1,7 +1,12 @@
 import asyncio
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from github import Auth, GithubException, GithubIntegration
@@ -12,6 +17,7 @@ from openhands.app_server.integrations.bitbucket_data_center.bitbucket_dc_servic
 )
 from openhands.app_server.integrations.provider import ProviderToken
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.utils.logger import openhands_logger as logger
 from server.routes.org_models import (
     BitbucketDataCenterServiceAccountGitConnection,
     GitHubAppServiceAccountGitConnection,
@@ -24,10 +30,95 @@ from storage.service_account_git_connection_store import (
 )
 
 _ADMIN_FIX = 'An organization admin can fix this under Settings > Service Accounts.'
+_CONTEXT_PATH_SEGMENT = re.compile(r'[A-Za-z0-9_~-][A-Za-z0-9._~-]*')
 _PROVIDER_LABELS = {
     ProviderType.GITHUB: 'GitHub',
     ProviderType.BITBUCKET_DATA_CENTER: 'Bitbucket Data Center',
 }
+
+# GitHub installation tokens live one hour. Reuse one while at least this much
+# of it remains, so every consumer still gets a token good for that long.
+_INSTALLATION_TOKEN_MIN_REMAINING = timedelta(minutes=30)
+_GITHUB_API_URL = 'https://api.github.com'
+_MAX_CACHED_INSTALLATION_TOKENS = 1024
+
+
+@dataclass(frozen=True)
+class _InstallationToken:
+    token: str
+    expires_at: datetime
+
+
+# Keyed by app, installation and a hash of the private key, so a rotated key
+# never reuses a token minted with the old one.
+_InstallationKey = tuple[int, int, str]
+_installation_tokens: dict[_InstallationKey, _InstallationToken] = {}
+_installation_locks: dict[_InstallationKey, asyncio.Lock] = {}
+
+
+def _private_key_fingerprint(private_key: str) -> str:
+    return hashlib.sha256(private_key.encode()).hexdigest()
+
+
+def _reusable_installation_token(key: _InstallationKey) -> str | None:
+    cached = _installation_tokens.get(key)
+    if cached is None:
+        return None
+    if cached.expires_at - datetime.now(UTC) < _INSTALLATION_TOKEN_MIN_REMAINING:
+        return None
+    return cached.token
+
+
+def _remember_installation_token(
+    key: _InstallationKey, token: _InstallationToken
+) -> None:
+    now = datetime.now(UTC)
+    for stale in [
+        k
+        for k, cached in _installation_tokens.items()
+        if cached.expires_at - now < _INSTALLATION_TOKEN_MIN_REMAINING
+    ]:
+        del _installation_tokens[stale]
+    while len(_installation_tokens) >= _MAX_CACHED_INSTALLATION_TOKENS:
+        del _installation_tokens[next(iter(_installation_tokens))]
+    _installation_tokens[key] = token
+    for idle in [
+        k
+        for k, lock in _installation_locks.items()
+        if k not in _installation_tokens and not lock.locked()
+    ]:
+        del _installation_locks[idle]
+
+
+async def _revoke_installation_token(key: _InstallationKey) -> None:
+    """Revoke the token this process handed out for ``key``, best effort.
+
+    Running sandboxes resolve ``GITHUB_TOKEN`` and the credential helper
+    through the app server, so they mostly hold this one token. Tokens other
+    replicas cached stay valid until GitHub expires them (at most an hour).
+    """
+    cached = _installation_tokens.pop(key, None)
+    if cached is None:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.delete(
+                f'{_GITHUB_API_URL}/installation/token',
+                headers={
+                    'Accept': 'application/vnd.github+json',
+                    'Authorization': f'Bearer {cached.token}',
+                },
+            )
+        if response.status_code not in (204, 401):
+            logger.warning(
+                'service_account_github_app_token_revoke_failed',
+                extra={'app_id': key[0], 'status_code': response.status_code},
+            )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            'service_account_github_app_token_revoke_failed',
+            extra={'app_id': key[0], 'error_type': type(exc).__name__},
+        )
 
 
 class ServiceAccountGitConnectionError(Exception):
@@ -110,7 +201,18 @@ class ServiceAccountGitConnectionService:
         return self._response(connection)
 
     async def delete(self, org_id: UUID, service_account_id: UUID) -> bool:
-        return await self.store.delete(org_id, service_account_id)
+        connection = await self.store.get(org_id, service_account_id)
+        deleted = await self.store.delete(org_id, service_account_id)
+        if deleted and connection is not None and connection.provider == 'github':
+            credentials = connection.credentials
+            await _revoke_installation_token(
+                (
+                    int(credentials['app_id']),
+                    int(credentials['installation_id']),
+                    _private_key_fingerprint(str(credentials['private_key'])),
+                )
+            )
+        return deleted
 
     async def get_provider_token(
         self, org_id: UUID, service_account_id: UUID
@@ -122,7 +224,7 @@ class ServiceAccountGitConnectionService:
         if provider == ProviderType.GITHUB:
             credentials = connection.credentials
             try:
-                token = await self._mint_github_app_token(
+                token = await self._github_installation_token(
                     int(credentials['app_id']),
                     int(credentials['installation_id']),
                     str(credentials['private_key']),
@@ -149,7 +251,9 @@ class ServiceAccountGitConnectionService:
         self, app_id: int, installation_id: int, private_key: str
     ) -> None:
         try:
-            await self._mint_github_app_token(app_id, installation_id, private_key)
+            await self._github_installation_token(
+                app_id, installation_id, private_key, fresh=True
+            )
         except ServiceAccountGitConnectionError as exc:
             raise ValueError(
                 f'Could not authenticate the GitHub App installation: {exc}. '
@@ -169,15 +273,28 @@ class ServiceAccountGitConnectionService:
 
     @staticmethod
     def _normalize_host(value: str) -> str:
+        """``host[:port][/context-path]``, the form ``base_domain`` and
+        ``get_git_host`` take. Bitbucket Data Center is only reached over
+        HTTPS, so the token never travels in clear text."""
         candidate = value.strip()
         parsed = urlsplit(candidate if '://' in candidate else f'https://{candidate}')
-        if parsed.scheme not in ('http', 'https') or not parsed.netloc:
-            raise ValueError('Bitbucket Data Center host must be a valid HTTP(S) host')
+        if parsed.scheme != 'https':
+            raise ValueError('Bitbucket Data Center host must use HTTPS')
         if parsed.username is not None or parsed.password is not None:
             raise ValueError('Bitbucket Data Center host must not include credentials')
-        if parsed.path not in ('', '/') or parsed.query or parsed.fragment:
-            raise ValueError('Bitbucket Data Center host must not include a path')
-        return parsed.netloc
+        try:
+            parsed.port
+        except ValueError as exc:
+            raise ValueError('Bitbucket Data Center host has an invalid port') from exc
+        if not parsed.hostname or parsed.query or parsed.fragment:
+            raise ValueError('Bitbucket Data Center host must be a valid HTTPS host')
+        segments = [segment for segment in parsed.path.split('/') if segment]
+        if any(not _CONTEXT_PATH_SEGMENT.fullmatch(s) for s in segments):
+            raise ValueError(
+                'Bitbucket Data Center host may only add a plain context path, '
+                'such as /bitbucket'
+            )
+        return '/'.join([parsed.netloc.lower(), *segments])
 
     @staticmethod
     def _validate_github_private_key(value: str) -> None:
@@ -190,20 +307,60 @@ class ServiceAccountGitConnectionService:
         if not isinstance(key, RSAPrivateKey):
             raise ValueError('GitHub App private key must be an RSA private key')
 
+    async def _github_installation_token(
+        self,
+        app_id: int,
+        installation_id: int,
+        private_key: str,
+        *,
+        fresh: bool = False,
+    ) -> str:
+        """An installation token, reused across requests until it nears expiry.
+
+        ``fresh`` always asks GitHub, so saving a connection proves the
+        credentials work now rather than when a cached token was minted.
+        """
+        key = (app_id, installation_id, _private_key_fingerprint(private_key))
+        if not fresh and (token := _reusable_installation_token(key)):
+            return token
+        lock = _installation_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if not fresh and (token := _reusable_installation_token(key)):
+                return token
+            minted = await self._mint_github_app_token(
+                app_id, installation_id, private_key
+            )
+            _remember_installation_token(key, minted)
+            return minted.token
+
     @staticmethod
     async def _mint_github_app_token(
         app_id: int, installation_id: int, private_key: str
-    ) -> str:
-        def mint() -> str:
+    ) -> _InstallationToken:
+        def mint() -> _InstallationToken:
             integration = GithubIntegration(auth=Auth.AppAuth(app_id, private_key))
-            return integration.get_access_token(installation_id).token
+            authorization = integration.get_access_token(installation_id)
+            expires_at = authorization.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            return _InstallationToken(authorization.token, expires_at)
 
         try:
             return await asyncio.to_thread(mint)
         except Exception as exc:
-            raise ServiceAccountGitConnectionError(
-                _github_app_failure_reason(exc)
-            ) from exc
+            reason = _github_app_failure_reason(exc)
+            # Only the status: the private key and the JWT signed with it
+            # must never reach a log.
+            logger.warning(
+                'service_account_github_app_token_failed',
+                extra={
+                    'app_id': app_id,
+                    'installation_id': installation_id,
+                    'reason': reason,
+                    'error_type': type(exc).__name__,
+                },
+            )
+            raise ServiceAccountGitConnectionError(reason) from exc
 
     @staticmethod
     def access_error(

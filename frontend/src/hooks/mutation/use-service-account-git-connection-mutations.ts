@@ -39,6 +39,9 @@ const useGitConnectionMutation = <TVariables>(
       );
     },
     meta: { disableToast: true },
+    // The variables hold the private key or token: drop them as soon as no
+    // component observes the mutation, instead of after the default 5 minutes.
+    gcTime: 0,
   });
 };
 

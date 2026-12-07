@@ -56,9 +56,13 @@ from server.routes.service import (
     service_router,
 )
 from server.services import secret_lookup_service
+from server.services import (
+    service_account_git_connection_service as git_connection_module,
+)
 from server.services.secret_lookup_service import sandbox_secret_lookup_url
 from server.services.service_account_git_connection_service import (
     ServiceAccountGitConnectionService,
+    _InstallationToken,
 )
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import OAuthProviderDetails
@@ -931,13 +935,16 @@ async def _connect_service_account(monkeypatch, user, org_id, provider):
     # GitHub's installation-token endpoint is the only external call.
     async def mint(app_id, installation_id, private_key):
         minted.append(f'fake-installation-token-{len(minted)}')
-        return minted[-1]
+        return _InstallationToken(
+            minted[-1], datetime.now(timezone.utc) + timedelta(hours=1)
+        )
 
     monkeypatch.setattr(
         ServiceAccountGitConnectionService,
         '_mint_github_app_token',
         staticmethod(mint),
     )
+    monkeypatch.setattr(git_connection_module, '_installation_tokens', {})
     await store.upsert(
         org_id,
         user.id,

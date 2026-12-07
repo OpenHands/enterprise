@@ -813,6 +813,36 @@ async def test_invalid_git_connection_provider_never_echoes_credentials(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'body',
+    [
+        {
+            'provider': 'github',
+            'app_id': 123,
+            'installation_id': 456,
+            'private_key': 'k' * 16385,
+        },
+        {
+            'provider': 'bitbucket_data_center',
+            'host': 'bitbucket.example.com',
+            'token': 't' * 4097,
+        },
+    ],
+)
+async def test_oversized_git_credentials_are_rejected_without_echo(
+    client, as_admin, svc, git_connection_service, body
+):
+    async with client as c:
+        response = await c.put(_git_connection_url(), json=body)
+
+    assert response.status_code == 422
+    assert [error['type'] for error in response.json()['detail']] == ['too_long']
+    assert 'kkkk' not in response.text
+    assert 'tttt' not in response.text
+    git_connection_service.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_delete_git_connection_revokes_it(
     client, as_admin, svc, git_connection_service
 ):

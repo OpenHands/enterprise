@@ -11,6 +11,7 @@ from pydantic import PrivateAttr, SecretStr
 from openhands.app_server.errors import AuthError
 from openhands.app_server.integrations.provider import (
     PROVIDER_TOKEN_TYPE,
+    GitRepositoryAccessError,
     ProviderHandler,
     ProviderType,
     custom_secret_to_static,
@@ -204,7 +205,7 @@ class AuthUserContext(UserContext):
                 is_optional=is_optional,
                 specified_provider=specified_provider,
             )
-        except Exception as exc:
+        except GitRepositoryAccessError as exc:
             message = await self.user_auth.get_git_access_error(
                 repository, specified_provider
             )

@@ -199,6 +199,9 @@ export function ServiceAccountGitConnection({
                   onChange={(event) => setPrivateKey(event.target.value)}
                   className={inputClassName}
                   autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                 />
               </label>
             </>
@@ -229,6 +232,7 @@ export function ServiceAccountGitConnection({
                   onChange={(event) => setToken(event.target.value)}
                   className={inputClassName}
                   autoComplete="new-password"
+                  spellCheck={false}
                 />
               </label>
             </>

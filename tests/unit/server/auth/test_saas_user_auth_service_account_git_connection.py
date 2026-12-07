@@ -9,6 +9,7 @@ from openhands.app_server.integrations.provider import ProviderHandler, Provider
 from openhands.app_server.integrations.service_types import (
     AuthenticationError,
     ProviderType,
+    Repository,
 )
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from server.auth.saas_user_auth import SaasUserAuth
@@ -139,6 +140,37 @@ async def test_service_account_git_url_failure_says_what_an_admin_must_fix(
 
     assert str(raised.value) == f'{expected} {ADMIN_FIX}'
     assert not isinstance(raised.value, AuthenticationError)
+
+
+@pytest.mark.asyncio
+async def test_service_account_non_access_failure_keeps_its_own_error(monkeypatch):
+    monkeypatch.delenv('ALLOW_INSECURE_GIT_ACCESS', raising=False)
+    managed = (
+        ProviderType.BITBUCKET_DATA_CENTER,
+        ProviderToken(
+            token=SecretStr('managed-token'),
+            host='http://bitbucket.example.com',
+            managed=True,
+        ),
+    )
+    repository = Repository(
+        id='1',
+        full_name='acme/repo',
+        git_provider=ProviderType.BITBUCKET_DATA_CENTER,
+        is_public=False,
+    )
+    context = AuthUserContext(user_auth=_auth())
+
+    with (
+        patch(GET_PROVIDER_TOKEN, AsyncMock(return_value=managed)),
+        patch.object(
+            ProviderHandler,
+            'verify_repo_provider',
+            AsyncMock(return_value=repository),
+        ),
+        pytest.raises(ValueError, match='insecure git repository over HTTP'),
+    ):
+        await context.get_authenticated_git_url('acme/repo')
 
 
 @pytest.mark.asyncio

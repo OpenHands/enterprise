@@ -47,6 +47,10 @@ from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk.secret import StaticSecret
 
 
+class GitRepositoryAccessError(Exception):
+    """The repository could not be resolved with the available provider tokens."""
+
+
 class ProviderToken(BaseModel):
     token: SecretStr | None = Field(default=None)
     user_id: str | None = Field(default=None)
@@ -651,7 +655,7 @@ class ProviderHandler:
                     repo_name
                 )
             except Exception:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
         else:
@@ -660,7 +664,7 @@ class ProviderHandler:
                     repo_name, is_optional=is_optional
                 )
             except AuthenticationError:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
 

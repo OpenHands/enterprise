@@ -656,13 +656,13 @@ class GitHubAppServiceAccountGitConnection(BaseModel):
     provider: Literal['github']
     app_id: int = Field(gt=0)
     installation_id: int = Field(gt=0)
-    private_key: SecretStr
+    private_key: SecretStr = Field(min_length=1, max_length=16384)
 
 
 class BitbucketDataCenterServiceAccountGitConnection(BaseModel):
     provider: Literal['bitbucket_data_center']
     host: str = Field(min_length=1, max_length=2048)
-    token: SecretStr
+    token: SecretStr = Field(min_length=1, max_length=4096)
 
 
 ServiceAccountGitConnectionUpsert = Annotated[
