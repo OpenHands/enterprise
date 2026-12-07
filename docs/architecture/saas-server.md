@@ -86,22 +86,33 @@ python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list -
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --deleted
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --retry-deleted
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox 123
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --purge-deleted 123e4567-e89b-12d3-a456-426614174000
 ```
 
-After fixing a storage outage, `--retry-deleted` requeues up to 100 deleted
-gaps with a recorded transient HTTP error or timeout. It prints each requeued
-sequence. Pass the last sequence with `--after-sequence` to continue. A gap
-with an immutable conflict or an unknown cause requires individual review and
-a retry by sequence.
+When a conversation is deleted, unpublished outbox receipts stay in PostgreSQL
+pending an operator decision. Use `--list --deleted` to see conversation IDs,
+receipt sequences, and retry status. After fixing the underlying issue,
+`--retry-deleted` requeues up to 100 held receipts that have never been attempted
+or have a recorded transient HTTP error or timeout. Review terminal errors
+and unknown failures individually before retrying by sequence. Each requeued
+receipt receives one scheduled attempt. A failed attempt puts it back on hold.
+Later phases stay held until explicitly requeued and the earlier phases have
+published.
+
+`--purge-deleted CONVERSATION_ID` permanently removes up to 100 held,
+unpublished outbox receipts for that deleted conversation. Receipts already
+queued for recovery stay in the outbox. Purging operates on PostgreSQL;
+existing archive objects and exports follow their own retention policies.
+Both batch commands print the affected sequences in order. Pass the last
+sequence with `--after-sequence` to continue, then start a fresh sweep to reach
+rows skipped because they were locked or waiting for an earlier phase.
 
 After seven days, published receipts are eligible for compaction into one
 PostgreSQL row per reference. Replay checks and forwarded receipt validation
 need the phase evidence, such as input digests and event identifiers, even
 when object storage is unavailable. The database retains that compacted evidence
-for the life of the conversation. Queued receipts can still publish after
-deletion. A deleted conversation's parked gaps wait for an explicit retry, and
-each failed attempt parks the receipt again. The database retains unpublished
-evidence in phase order and purges the database copies once they are published.
+for the life of the conversation and removes the database copies of successfully
+published receipts after deletion.
 
 # Areas that are BRITTLE!
 

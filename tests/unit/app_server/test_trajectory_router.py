@@ -986,9 +986,13 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
 
     client.delete_object(Bucket=bucket, Key=key)
     assert await outbox.retry_parked_ingress(sequence)
-    for phase in ('requested', 'accepted'):
-        assert await outbox.publish_next_ingress(publish, now=retry_at)
-        assert (await ingress.read_archive(phase))['phase'] == phase
+    assert await outbox.publish_next_ingress(publish, now=retry_at)
+    assert (await ingress.read_archive('requested'))['phase'] == 'requested'
+    assert not await outbox.publish_next_ingress(publish, now=retry_at)
+    assert await ingress.read_archive('accepted') is None
+    assert len(await outbox.retry_deleted_ingress_gaps()) == 1
+    assert await outbox.publish_next_ingress(publish, now=retry_at)
+    assert (await ingress.read_archive('accepted'))['phase'] == 'accepted'
     await outbox.maintain_ingress_outbox(now=retry_at)
     assert await ingress.read('requested') is None
     assert await ingress.read('accepted') is None

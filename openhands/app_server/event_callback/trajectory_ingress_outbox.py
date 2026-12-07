@@ -133,14 +133,10 @@ async def stage_ingress(
     phase: str,
     evidence: dict[str, Any],
 ) -> bool:
-    if phase in {'requested', 'dispatched'}:
-        deleted_at = await session.scalar(
-            select(StoredConversationMetadata.deleted_at)
-            .where(StoredConversationMetadata.conversation_id == str(conversation_id))
-            .with_for_update(read=True)
-        )
-        if deleted_at is not None:
-            return False
+    if phase in {'requested', 'dispatched'} and await _locked_conversation_deleted(
+        session, conversation_id
+    ):
+        return False
     row = StoredTrajectoryIngress
     statement = (
         insert(row)
@@ -183,6 +179,21 @@ def _unpublished_predecessor(row):
     )
 
 
+async def _locked_conversation_deleted(
+    session: AsyncSession, conversation_id: UUID
+) -> bool:
+    deleted_at = await session.scalar(
+        select(StoredConversationMetadata.deleted_at)
+        .where(StoredConversationMetadata.conversation_id == str(conversation_id))
+        .with_for_update(read=True)
+    )
+    return deleted_at is not None
+
+
+def _operator_retry(row):
+    return ~row.parked & row.retry_scheduled
+
+
 async def publish_next_ingress(
     publish: Callable[[StoredTrajectoryIngress], Awaitable[None]],
     *,
@@ -195,10 +206,11 @@ async def publish_next_ingress(
         row = StoredTrajectoryIngress
         deleted = _deleted_conversation(row)
         statement = (
-            select(row, deleted.label('conversation_deleted'))
+            select(row)
             .where(
                 ~row.published,
-                ~row.parked | (row.retry_scheduled & ~deleted),
+                ~row.parked | row.retry_scheduled,
+                ~deleted | _operator_retry(row),
                 row.ready_at <= due,
                 ~_unpublished_predecessor(row),
             )
@@ -206,10 +218,14 @@ async def publish_next_ingress(
             .limit(1)
             .with_for_update(skip_locked=True)
         )
-        selected = (await session.execute(statement)).one_or_none()
-        if selected is None:
+        entry = await session.scalar(statement)
+        if entry is None:
             return False
-        entry, conversation_deleted = selected
+        conversation_deleted = await _locked_conversation_deleted(
+            session, entry.conversation_id
+        )
+        if conversation_deleted and (entry.parked or not entry.retry_scheduled):
+            return True
         was_gap = entry.parked or entry.parked_reason is not None
         entry.retry_scheduled = False
         try:
@@ -273,13 +289,18 @@ async def publish_next_ingress(
 
 def _requeue_ingress(*conditions):
     row = StoredTrajectoryIngress
+    deleted = _deleted_conversation(row)
     return (
         update(row)
-        .where(row.parked, ~row.published, *conditions)
+        .where(
+            ~row.published,
+            row.parked | (deleted & ~row.retry_scheduled),
+            *conditions,
+        )
         .values(
             parked=False,
             parked_reason=func.coalesce(row.parked_reason, 'unknown'),
-            retry_scheduled=False,
+            retry_scheduled=deleted,
             failures=0,
             ready_at=func.now(),
         )
@@ -289,10 +310,14 @@ def _requeue_ingress(*conditions):
 
 async def retry_parked_ingress(sequence: int) -> bool:
     sessions = await ingress_sessions()
+    row = StoredTrajectoryIngress
     async with sessions.begin() as session:
         return (
             await session.scalar(
-                _requeue_ingress(StoredTrajectoryIngress.sequence == sequence)
+                _requeue_ingress(
+                    row.sequence == sequence,
+                    ~_deleted_conversation(row) | ~_unpublished_predecessor(row),
+                )
             )
             is not None
         )
@@ -308,12 +333,13 @@ async def retry_deleted_ingress_gaps(after_sequence: int = 0) -> list[int]:
     candidates = (
         select(row.sequence)
         .where(
-            row.parked,
             ~row.published,
+            ~_operator_retry(row),
             row.sequence > after_sequence,
             _deleted_conversation(row),
             ~_unpublished_predecessor(row),
-            _retryable_http_failure(row.parked_reason)
+            (~row.parked & row.parked_reason.is_(None) & (row.failures == 0))
+            | _retryable_http_failure(row.parked_reason)
             | (row.parked_reason == 'TimeoutError'),
         )
         .order_by(row.sequence)
@@ -330,9 +356,38 @@ async def retry_deleted_ingress_gaps(after_sequence: int = 0) -> list[int]:
         return sorted(requeued)
 
 
-def _unresolved_gap():
+async def purge_deleted_ingress(
+    conversation_id: UUID, after_sequence: int = 0
+) -> list[int]:
     row = StoredTrajectoryIngress
-    return ~row.published & (row.parked | row.parked_reason.is_not(None))
+    candidates = (
+        select(row.sequence)
+        .where(
+            row.conversation_id == conversation_id,
+            row.sequence > after_sequence,
+            ~row.published,
+            ~_operator_retry(row),
+            _deleted_conversation(row),
+        )
+        .order_by(row.sequence)
+        .limit(_GAP_LIST_PAGE_SIZE)
+        .with_for_update(skip_locked=True)
+        .cte('candidates')
+        .prefix_with('MATERIALIZED')
+    )
+    sessions = await ingress_sessions()
+    async with sessions.begin() as session:
+        purged = await session.scalars(
+            delete(row)
+            .where(row.sequence == candidates.c.sequence)
+            .returning(row.sequence)
+        )
+        return sorted(purged)
+
+
+def _has_gap():
+    row = StoredTrajectoryIngress
+    return row.parked | row.parked_reason.is_not(None)
 
 
 async def print_ingress_gaps(after_sequence: int = 0, *, deleted: bool = False) -> None:
@@ -343,6 +398,7 @@ async def print_ingress_gaps(after_sequence: int = 0, *, deleted: bool = False) 
         gaps = await session.execute(
             select(
                 row.sequence,
+                row.conversation_id,
                 row.phase,
                 row.failures,
                 row.parked_reason,
@@ -351,18 +407,28 @@ async def print_ingress_gaps(after_sequence: int = 0, *, deleted: bool = False) 
                 row.ready_at,
             )
             .where(
-                _unresolved_gap(),
+                ~row.published,
                 row.sequence > after_sequence,
-                deleted_conversation if deleted else ~deleted_conversation,
+                deleted_conversation if deleted else ~deleted_conversation & _has_gap(),
             )
             .order_by(row.sequence)
             .limit(_GAP_LIST_PAGE_SIZE)
         )
-        for sequence, phase, failures, reason, parked, scheduled, ready_at in gaps:
-            automatic = not parked or (scheduled and not deleted)
+        for (
+            sequence,
+            conversation_id,
+            phase,
+            failures,
+            reason,
+            parked,
+            scheduled,
+            ready_at,
+        ) in gaps:
+            automatic = scheduled and not parked if deleted else not parked or scheduled
             retry_at = ready_at.isoformat() if automatic else 'manual'
+            scope = f' conversation_id={conversation_id}' if deleted else ''
             print(
-                f'sequence={sequence} phase={phase} attempts={failures} '
+                f'sequence={sequence}{scope} phase={phase} attempts={failures} '
                 f'reason={reason or "unknown"} retry_at={retry_at}'
             )
 
@@ -412,7 +478,7 @@ async def _resume_exhausted_transient_gaps(session: AsyncSession) -> None:
     resumable = (
         select(row.sequence)
         .where(
-            _unresolved_gap(),
+            ~row.published,
             row.parked,
             ~row.retry_scheduled,
             ~_deleted_conversation(row),
@@ -505,7 +571,7 @@ async def maintain_ingress_outbox(*, now: datetime | None = None) -> None:
         gap_counts = await session.execute(
             select(func.count(), func.count().filter(_deleted_conversation(row)))
             .select_from(row)
-            .where(_unresolved_gap())
+            .where(~row.published, _has_gap() | _deleted_conversation(row))
         )
         total_gap_count, deleted_gap_count = gap_counts.one()
         live_gap_count = total_gap_count - deleted_gap_count
@@ -549,15 +615,25 @@ async def publish_ingress_outbox(
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Inspect or retry ingress gaps.')
+    parser = argparse.ArgumentParser(
+        description='Inspect, retry, or purge ingress receipts.'
+    )
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--list', action='store_true', help='List unresolved gaps')
     action.add_argument(
         '--retry-deleted',
         action='store_true',
-        help='Retry a page of transient deleted gaps',
+        help='Retry a page of eligible held receipts from deleted conversations',
     )
-    action.add_argument('sequence', type=int, nargs='?', help='Retry a parked sequence')
+    action.add_argument(
+        '--purge-deleted',
+        metavar='CONVERSATION_ID',
+        type=UUID,
+        help='Purge a page of held receipts for one deleted conversation',
+    )
+    action.add_argument(
+        'sequence', type=int, nargs='?', help='Retry a parked or held sequence'
+    )
     parser.add_argument(
         '--after-sequence', type=int, default=0, help='Page through gaps'
     )
@@ -570,5 +646,12 @@ if __name__ == '__main__':
     elif args.retry_deleted:
         for sequence in asyncio.run(retry_deleted_ingress_gaps(args.after_sequence)):
             print(sequence)
+    elif args.purge_deleted:
+        for sequence in asyncio.run(
+            purge_deleted_ingress(args.purge_deleted, args.after_sequence)
+        ):
+            print(sequence)
     elif not asyncio.run(retry_parked_ingress(args.sequence)):
-        parser.exit(1, 'No parked ingress receipt with that sequence.\n')
+        parser.exit(
+            1, 'No eligible parked or held ingress receipt with that sequence.\n'
+        )
