@@ -90,6 +90,13 @@ def no_email_match():
             yield
 
 
+@pytest.fixture(autouse=True)
+def record_login():
+    """Login callbacks record the sign-in without touching the database."""
+    with patch.object(oauth_v2.UserStore, 'record_login', new=AsyncMock()) as mock:
+        yield mock
+
+
 def _override_user_context(app, user_id):
     """Override ``get_user_id`` so the route sees ``user_id`` (or ``None``)."""
     app.dependency_overrides[get_user_id] = lambda: str(user_id) if user_id else None
@@ -102,7 +109,7 @@ def _fake_provider(
     is_idp: bool = False,
     client_secret: str | None = 'secret',
     userinfo_url: str | None = 'https://example.com/user',
-    legacy_keycloak_type: str | None = None,
+    legacy_keycloak_git_provider_id: int | None = None,
     enabled: bool = True,
     attribute_mapping: dict[str, str] | None = None,
     base_url: str | None = None,
@@ -126,12 +133,19 @@ def _fake_provider(
         userinfo_url=userinfo_url,
         scopes=['repo'],
         permitted_drift_seconds=60,
-        legacy_keycloak_type=(
-            ProviderType(legacy_keycloak_type) if legacy_keycloak_type else None
-        ),
+        legacy_keycloak_git_provider_id=legacy_keycloak_git_provider_id,
         attribute_mapping=attribute_mapping or {},
     )
     return provider
+
+
+def _get_by_id_from(rows: dict):
+    """Patch ``AuthProviderStore.get_by_id`` to serve ``rows`` by id."""
+    return patch.object(
+        oauth_v2.AuthProviderStore,
+        'get_by_id',
+        new=AsyncMock(side_effect=lambda provider_id: rows.get(provider_id)),
+    )
 
 
 def _fake_saml_provider(*, provider_id: int = 5):
@@ -643,6 +657,35 @@ def test_check_git_provider_tests_the_token_against_its_own_gitlab(
     assert check.await_args.args[3] == 'gitlab.other.example.org'
 
 
+@pytest.mark.parametrize(
+    ('stored_host', 'provider_url', 'expected_host'),
+    [
+        (None, 'https://ghe.example.com', 'ghe.example.com'),
+        # The user's stored host is keyed by type, so it may be the other GitHub's.
+        ('ghe.example.com', 'https://github.com', 'github.com'),
+        ('ghe.example.com', 'https://ghe.other.example.org', 'ghe.other.example.org'),
+    ],
+    ids=['enterprise', 'cloud-ignores-enterprise-host', 'second-enterprise'],
+)
+def test_check_git_provider_tests_the_token_against_its_own_github(
+    client, app, stored_host, provider_url, expected_host
+):
+    """A GitHub Enterprise Server token is not sent to ``api.github.com``."""
+    _override_user_context(app, uuid4())
+    _override_secrets(
+        app,
+        Secrets(provider_tokens={ProviderType.GITHUB: ProviderToken(host=stored_host)}),
+    )
+    provider = _fake_provider(provider_id=2, category='github')
+    provider.details.authorization_url = f'{provider_url}/login/oauth/authorize'
+    provider.details.token_url = f'{provider_url}/login/oauth/access_token'
+    with _patch_check(provider, 'valid') as check:
+        response = client.post('/oauth/git-providers/2/check')
+
+    assert response.status_code == 200
+    assert check.await_args.args[3] == expected_host
+
+
 def test_check_git_provider_not_linked(client, app):
     _override_user_context(app, uuid4())
     _override_secrets(app, None)
@@ -756,7 +799,7 @@ def _patch_httpx(token_response: dict, userinfo: dict):
     return patch('server.routes.oauth_v2.httpx.AsyncClient', side_effect=_ctor)
 
 
-def test_callback_login_persists_tokens_and_sets_cookie(client, jwt_svc):
+def test_callback_login_persists_tokens_and_sets_cookie(client, jwt_svc, record_login):
     provider = _fake_provider()
     user_id = uuid4()
     token_response = {
@@ -835,6 +878,7 @@ def test_callback_login_persists_tokens_and_sets_cookie(client, jwt_svc):
     assert kwargs['access_token'] == 'at-123'
     assert kwargs['refresh_token'] == 'rt-123'
     assert kwargs['access_token_expires_at'] is not None
+    record_login.assert_awaited_once_with(str(user_id))
 
 
 class _FakeTokenStore:
@@ -867,11 +911,11 @@ class _FakeTokenStore:
         ]
 
 
-# ── callback login flow: legacy_keycloak_type git-provider token fetch ───────
+# ── callback login flow: legacy Keycloak git-provider token fetch ────────────
 
 
 def test_callback_login_legacy_keycloak_stores_real_git_token(client, jwt_svc):
-    """A login via a row with ``legacy_keycloak_type`` set also fetches the real
+    """A login via a row with ``legacy_keycloak_git_provider_id`` set also fetches the real
     GitHub token from Keycloak's broker endpoint and stores it under the
     git-provider row for that brand, in addition to the Keycloak
     token pair stored under the login row itself."""
@@ -879,10 +923,9 @@ def test_callback_login_legacy_keycloak_stores_real_git_token(client, jwt_svc):
         provider_id=1,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='github',
+        legacy_keycloak_git_provider_id=42,
     )
-    git_provider = MagicMock()
-    git_provider.id = 42
+    git_provider = _fake_provider(provider_id=42, category='github')
     user_id = uuid4()
     token_response = {
         'access_token': 'kc-at',
@@ -897,16 +940,7 @@ def test_callback_login_legacy_keycloak_stores_real_git_token(client, jwt_svc):
     _FakeTokenStore.reset()
     with (
         patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_by_id',
-            new=AsyncMock(return_value=provider),
-        ),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_provider_by_type',
-            new=AsyncMock(return_value=git_provider),
-        ) as get_provider_by_type,
+        _get_by_id_from({1: provider, 42: git_provider}),
         _patch_httpx(token_response, userinfo),
         patch.object(
             oauth_v2.AuthProviderUserStore, 'get', new=AsyncMock(return_value=None)
@@ -947,7 +981,6 @@ def test_callback_login_legacy_keycloak_stores_real_git_token(client, jwt_svc):
         )
 
     assert response.status_code == 302
-    get_provider_by_type.assert_awaited_once_with('github')
     get_idp_tokens_from_keycloak.assert_awaited_once_with('kc-at', ProviderType.GITHUB)
     # Keycloak token pair persisted under the login row itself.
     login_calls = _FakeTokenStore.calls_for(1)
@@ -972,7 +1005,7 @@ def test_callback_login_legacy_keycloak_no_git_provider_row_is_graceful(
         provider_id=1,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='github',
+        legacy_keycloak_git_provider_id=42,
     )
     user_id = uuid4()
     token_response = {'access_token': 'kc-at', 'refresh_token': 'kc-rt'}
@@ -984,16 +1017,7 @@ def test_callback_login_legacy_keycloak_no_git_provider_row_is_graceful(
     _FakeTokenStore.reset()
     with (
         patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_by_id',
-            new=AsyncMock(return_value=provider),
-        ),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_provider_by_type',
-            new=AsyncMock(return_value=None),
-        ),
+        _get_by_id_from({1: provider}),
         _patch_httpx(token_response, userinfo),
         patch.object(
             oauth_v2.AuthProviderUserStore, 'get', new=AsyncMock(return_value=None)
@@ -1033,7 +1057,7 @@ def test_callback_login_legacy_keycloak_no_git_provider_row_is_graceful(
 
 
 def test_callback_login_non_legacy_keycloak_skips_broker_fetch(client, jwt_svc):
-    """A login IDP with no ``legacy_keycloak_type`` is unaffected -- no
+    """A login IDP with no ``legacy_keycloak_git_provider_id`` is unaffected -- no
     broker call, no git-provider row lookup."""
     provider = _fake_provider(provider_id=1, category='enterprise_sso', is_idp=True)
     user_id = uuid4()
@@ -1049,12 +1073,7 @@ def test_callback_login_non_legacy_keycloak_skips_broker_fetch(client, jwt_svc):
             oauth_v2.AuthProviderStore,
             'get_by_id',
             new=AsyncMock(return_value=provider),
-        ),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_provider_by_type',
-            new=AsyncMock(),
-        ) as get_provider_by_type,
+        ) as get_by_id,
         _patch_httpx(token_response, userinfo),
         patch.object(
             oauth_v2.AuthProviderUserStore, 'get', new=AsyncMock(return_value=None)
@@ -1088,11 +1107,13 @@ def test_callback_login_non_legacy_keycloak_skips_broker_fetch(client, jwt_svc):
         )
 
     assert response.status_code == 302
-    get_provider_by_type.assert_not_awaited()
+    get_by_id.assert_awaited_once_with(1)
     get_idp_tokens_from_keycloak.assert_not_awaited()
 
 
-def test_callback_login_redirects_to_tos_when_not_accepted(client, jwt_svc):
+def test_callback_login_redirects_to_tos_when_not_accepted(
+    client, jwt_svc, record_login
+):
     """A login for a user who has not accepted the TOS redirects to /accept-tos."""
     provider = _fake_provider()
     user_id = uuid4()
@@ -1161,9 +1182,10 @@ def test_callback_login_redirects_to_tos_when_not_accepted(client, jwt_svc):
     assert 'redirect_url=%2Fdone' in location
     # Cookie is still set (with accepted_tos=False) so the TOS page can accept.
     assert 'openhands_auth' in response.cookies
+    record_login.assert_awaited_once()
 
 
-def test_callback_login_refuses_a_disabled_user(client, jwt_svc):
+def test_callback_login_refuses_a_disabled_user(client, jwt_svc, record_login):
     """A disabled user is sent to the login page: no tokens stored, no cookie."""
     # Arrange
     provider = _fake_provider()
@@ -1226,6 +1248,26 @@ def test_callback_login_refuses_a_disabled_user(client, jwt_svc):
     assert response.headers['location'].endswith('/login?account_disabled=true')
     assert 'openhands_auth' not in response.cookies
     store_tokens.assert_not_awaited()
+    record_login.assert_not_awaited()
+
+
+def test_callback_login_fails_when_the_login_cannot_be_recorded(
+    client, jwt_svc, record_login
+):
+    """A failed login write is not swallowed, as in the legacy callback."""
+    record_login.side_effect = RuntimeError('database unavailable')
+    fake_user = MagicMock()
+    fake_user.id = uuid4()
+    fake_user.accepted_tos = datetime.now(timezone.utc)
+
+    with pytest.raises(RuntimeError, match='database unavailable'):
+        _login_callback(
+            client,
+            jwt_svc,
+            _fake_provider(),
+            {'sub': 'ext-sub-1', 'email': 'a@b.com'},
+            fake_user,
+        )
 
 
 def test_callback_login_refuses_a_new_user_past_the_license_limit(client, jwt_svc):
@@ -1469,7 +1511,7 @@ def _nonce_cookie(nonce: str = 'nonce-1') -> dict[str, str]:
     return {'Cookie': f'{oauth_v2.LINK_NONCE_COOKIE}={nonce}'}
 
 
-def test_callback_link_flow_with_matching_nonce_cookie(client, jwt_svc):
+def test_callback_link_flow_with_matching_nonce_cookie(client, jwt_svc, record_login):
     provider = _fake_provider()
     user_id = uuid4()
     token_response = {'access_token': 'at', 'refresh_token': 'rt'}
@@ -1516,6 +1558,8 @@ def test_callback_link_flow_with_matching_nonce_cookie(client, jwt_svc):
     )
     invalidate_cache.assert_awaited_once_with(ProviderType.GITHUB, 'ext-2')
     store_tokens.assert_awaited_once()
+    # Linking a provider is not a sign-in.
+    record_login.assert_not_awaited()
 
 
 JIRA_DC_MAPPING = {'sub': 'key', 'email': 'emailAddress'}
@@ -1990,10 +2034,9 @@ def test_callback_legacy_keycloak_gitlab_login_syncs_after_storing_real_token(
         provider_id=1,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='gitlab',
+        legacy_keycloak_git_provider_id=42,
     )
-    git_provider = MagicMock()
-    git_provider.id = 42
+    git_provider = _fake_provider(provider_id=42, category='gitlab')
     fake_user = MagicMock()
     fake_user.id = uuid4()
     fake_user.accepted_tos = datetime.now(timezone.utc)
@@ -2002,16 +2045,7 @@ def test_callback_legacy_keycloak_gitlab_login_syncs_after_storing_real_token(
     _FakeTokenStore.reset()
     with (
         patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_by_id',
-            new=AsyncMock(return_value=provider),
-        ),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_provider_by_type',
-            new=AsyncMock(return_value=git_provider),
-        ),
+        _get_by_id_from({1: provider, 42: git_provider}),
         _patch_httpx(
             {'access_token': 'kc-at', 'refresh_token': 'kc-rt'},
             {'sub': 'ext-sub-1', 'email': 'a@b.com'},
@@ -2230,7 +2264,7 @@ def _legacy_login_provider():
         provider_id=7,
         category='enterprise_sso',
         is_idp=True,
-        legacy_keycloak_type='github',
+        legacy_keycloak_git_provider_id=42,
         base_url='https://kc.example.com',
     )
 
@@ -2238,7 +2272,7 @@ def _legacy_login_provider():
 def test_link_uses_keycloak_federated_login_row_when_present(app, client, jwt_svc):
     """The git app only has Keycloak's callback URLs registered, so the link
     flow goes through the login row that federates it via Keycloak."""
-    git_provider = _fake_provider()
+    git_provider = _fake_provider(provider_id=42)
     legacy_idp = _legacy_login_provider()
     user_id = uuid4()
     with (
@@ -2251,13 +2285,13 @@ def test_link_uses_keycloak_federated_login_row_when_present(app, client, jwt_sv
         _patch_legacy_idp(legacy_idp) as get_legacy_idp,
     ):
         _override_user_context(app, user_id)
-        response = client.post('/oauth/1/link')
+        response = client.post('/oauth/42/link')
         start_url = urlsplit(response.json()['start_url'])
         query = parse_qs(start_url.query)
         state = oauth_v2._decrypt_state(query['state'][0])
 
     assert response.status_code == 200
-    get_legacy_idp.assert_awaited_once_with('github')
+    get_legacy_idp.assert_awaited_once_with(42)
     assert f'{start_url.scheme}://{start_url.netloc}{start_url.path}' == (
         'https://kc.example.com/oauth/authorize'
     )
@@ -2283,20 +2317,10 @@ def _legacy_link_callback(
     Returns ``(response, link mock, token store class)``.
     """
     _FakeTokenStore.reset()
-    git_provider = MagicMock()
-    git_provider.id = 42
+    git_provider = _fake_provider(provider_id=42, category='github')
     with (
         patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_by_id',
-            new=AsyncMock(return_value=_legacy_login_provider()),
-        ),
-        patch.object(
-            oauth_v2.AuthProviderStore,
-            'get_provider_by_type',
-            new=AsyncMock(return_value=git_provider),
-        ),
+        _get_by_id_from({7: _legacy_login_provider(), 42: git_provider}),
         _patch_httpx(
             {'access_token': 'kc-at', 'refresh_token': 'kc-rt'}, {'sub': 'kc-1'}
         ),

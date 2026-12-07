@@ -3,6 +3,7 @@ import {
   BarChart2,
   Bot,
   Briefcase,
+  Cpu,
   DollarSign,
   LayoutDashboard,
   Route,
@@ -82,6 +83,13 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
     to: "/settings/credits",
     text: "SETTINGS$NAV_CREDITS",
     subtitle: "SETTINGS$PAGE_CREDITS_SUBLINE",
+    section: "org",
+  },
+  {
+    icon: <Cpu className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/sandbox-specs",
+    text: "SETTINGS$NAV_SANDBOX_SPECS",
+    subtitle: "SETTINGS$PAGE_SANDBOX_SPECS_SUBLINE",
     section: "org",
   },
   {

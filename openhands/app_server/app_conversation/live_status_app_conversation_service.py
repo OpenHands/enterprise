@@ -144,7 +144,10 @@ from openhands.app_server.sandbox.sandbox_service import (
     GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX,
     SandboxService,
 )
-from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
+    SandboxSpecInfo,
+)
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
     is_custom_sandbox_spec,
@@ -595,6 +598,33 @@ def _compose_system_message_suffix(
     return '\n\n'.join(parts) if parts else None
 
 
+# The first agent-server whose start request carries ``max_budget_per_run`` and
+# enforces it. An older one silently ignores the field, so a capped launch there
+# would run uncapped.
+MAX_BUDGET_PER_RUN_MIN_SDK = Version('1.59.0')
+
+
+def _require_budget_runtime(
+    max_budget_per_run: float | None, sandbox_sdk_version: str | None
+) -> None:
+    """Refuse a capped launch in a sandbox that would ignore the cap."""
+    if max_budget_per_run is None:
+        return
+    try:
+        supported = isinstance(sandbox_sdk_version, str) and (
+            Version(sandbox_sdk_version) >= MAX_BUDGET_PER_RUN_MIN_SDK
+        )
+    except InvalidVersion:
+        supported = False
+    if not supported:
+        raise SandboxError(
+            f'This sandbox requires openhands-sdk >={MAX_BUDGET_PER_RUN_MIN_SDK} '
+            'to enforce max_budget_per_run (it reports '
+            f'{sandbox_sdk_version or "an unknown version"}). Upgrade its image '
+            'and start a new sandbox, or start without max_budget_per_run.'
+        )
+
+
 class SandboxRuntime(NamedTuple):
     """What ``/server_info`` says about the sandbox before a start."""
 
@@ -885,6 +915,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail='client_tools are not supported for ACP agent launches',
             )
+        if (
+            isinstance(agent_settings, ACPAgentSettings)
+            and request.max_budget_per_run is not None
+        ):
+            # The SDK checks the cap after each agent step, and an ACP step is a
+            # whole prompt turn of the external CLI, whose cost reporting depends
+            # on the ACP server. Refuse rather than promise a cap it may not hold.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='max_budget_per_run is not supported for ACP agent launches',
+            )
         if request.llm_profile:
             if not isinstance(agent_settings, OpenHandsAgentSettings):
                 raise HTTPException(
@@ -958,6 +999,48 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             agent_settings = agent_settings.model_copy(update={'llm': profile_llm})
             user = user.model_copy(update={'agent_settings': agent_settings})
 
+        # Refused before a sandbox is allocated: the stored model is only the
+        # SDK placeholder of a self-hosted install with no default model, unless
+        # the customer-gateway org approved a default alias granted to the member.
+        from server.constants import (
+            NO_DEFAULT_MODEL_DETAIL,
+            is_unconfigured_install_llm,
+        )
+
+        gateway_default_org_id: UUID | None = None
+        if (
+            isinstance(agent_settings, OpenHandsAgentSettings)
+            and not request.llm_model
+            and is_unconfigured_install_llm(
+                agent_settings.llm.model,
+                agent_settings.llm.base_url,
+                agent_settings.llm.api_key,
+                getattr(agent_settings.llm, 'provider_connection_id', None),
+            )
+        ):
+            default_llm = None
+            if (
+                not request.llm_profile
+                and not request.agent_profile_id
+                and user.active_agent_profile_id is None
+                and customer_gateway_hooks.deployment_switch_on()
+            ):
+                credential_org_id = await get_credential_org_id(self.user_context)
+                default_llm = await customer_gateway_hooks.select_launch_default_llm(
+                    agent_settings.llm,
+                    credential_org_id,
+                    user_id,
+                    request.trigger.value if request.trigger else None,
+                )
+            if default_llm is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=NO_DEFAULT_MODEL_DETAIL,
+                )
+            gateway_default_org_id = credential_org_id
+            agent_settings = agent_settings.model_copy(update={'llm': default_llm})
+            user = user.model_copy(update={'agent_settings': agent_settings})
+
         # Org Model Router "Run on first message": the launch carries the
         # router only when the org activated one (SaasSettingsStore inlines
         # it). An explicit per-launch LLM pick is a stronger signal than the
@@ -992,12 +1075,30 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         yield task
 
         title_job = (
-            asyncio.create_task(self._generate_start_title(task, message, user))
+            asyncio.create_task(
+                self._generate_start_title(
+                    task,
+                    message,
+                    user,
+                    gateway_default=gateway_default_org_id is not None,
+                )
+            )
             if generation
             else None
         )
         try:
-            async for updated_task in self._wait_for_sandbox_start(task):
+            # The image comes from the snapshot resolved above, never a fresh
+            # lookup, so it matches the launched profile's recorded revision.
+            # A snapshot without an image still blocks the start's own lookup.
+            profile_spec_id = getattr(
+                user, 'active_agent_profile_sandbox_spec_id', None
+            )
+            profile_sandbox = AgentProfileSandboxSpec(
+                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
+            )
+            async for updated_task in self._wait_for_sandbox_start(
+                task, profile_sandbox=profile_sandbox
+            ):
                 yield updated_task
 
             # Get the sandbox
@@ -1009,6 +1110,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             runtime = await self._ensure_profile_runtime(
                 agent_server_url, sandbox.session_api_key, agent_settings
             )
+            _require_budget_runtime(request.max_budget_per_run, runtime.sdk_version)
             browser_available = runtime.browser_available
 
             # Get the working dir
@@ -1102,6 +1204,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     additional_repositories=task._additional_repositories,
                     sandbox_sdk_version=runtime.sdk_version,
                     git_provider_id=request.git_provider_id,
+                    max_budget_per_run=request.max_budget_per_run,
                 )
             )
 
@@ -1110,6 +1213,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     start_conversation_request,
                     sandbox,
                     request.trigger.value if request.trigger else None,
+                    default_org_id=gateway_default_org_id,
                 )
             )
 
@@ -1128,6 +1232,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             task.agent_server_url = agent_server_url
             yield task
 
+            # Creation telemetry derives automation provenance from these tags.
+            if request.tags:
+                start_conversation_request.tags = {
+                    **request.tags,
+                    **start_conversation_request.tags,
+                }
             # Start conversation...
             body_json = start_conversation_request.model_dump(
                 mode='json', context={'expose_secrets': True}
@@ -1390,14 +1500,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             return None
 
     async def _generate_start_title(
-        self, task: AppConversationStartTask, message: str, user: UserInfo
+        self,
+        task: AppConversationStartTask,
+        message: str,
+        user: UserInfo,
+        gateway_default: bool = False,
     ) -> None:
         assert task.title_generation is not None
         pending = task.title_generation
         try:
             remaining = max(0, (pending.deadline_at - utc_now()).total_seconds())
             async with asyncio.timeout(remaining):
-                llm = await self._start_title_llm(user, task.request)
+                # The alias is only safe once bound, even if the gateway turns off.
+                llm = (
+                    None
+                    if gateway_default
+                    else await self._start_title_llm(user, task.request)
+                )
                 generation = await generate_start_title(pending, message, llm)
         except Exception:
             generation = pending.model_copy(update={'status': 'fallback'})
@@ -1805,7 +1924,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
 
     async def _wait_for_sandbox_start(
-        self, task: AppConversationStartTask
+        self,
+        task: AppConversationStartTask,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
         """Wait for sandbox to start and return info."""
         # Get or create the sandbox
@@ -1833,7 +1954,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     sandbox_spec_id=requested_spec_id,
                     sandbox_id=sandbox_id_str,
                     started_by=SandboxStartedBy.APP_CONVERSATION,
+                    profile_sandbox=profile_sandbox,
                 )
+                task.sandbox_from_warm_pool = sandbox.from_warm_pool
             task.sandbox_id = sandbox.id
         else:
             sandbox_info = await self.sandbox_service.get_sandbox(
@@ -2443,6 +2566,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         ``OPENHANDS_API_KEY`` stays available. Should the effective org be
         unknown (not a cloud/SaaS context), the org profile gets no custom
         secrets rather than the member's.
+
+        The exclusion exists so one member's personal secrets never ride a
+        shared profile into another member's launch. A personal workspace org
+        (``org.id == member.id``) has exactly that one member, so there is no
+        one to shield and its personal secrets are the only secrets it has:
+        the exclusion is vacuous there and would only strip the member's own
+        secrets (OSS-15493). Keep the merged view for that case.
         """
         secrets = await self.user_context.get_secrets()
         if getattr(user, 'active_agent_profile_scope', None) != 'org':
@@ -2450,6 +2580,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         get_effective_org_id = getattr(self.user_context, 'get_effective_org_id', None)
         org_id = await get_effective_org_id() if get_effective_org_id else None
+        if org_id is not None and str(org_id) == user.id:
+            return secrets
         shared: dict[str, Any] = {}
         if org_id is None:
             _logger.warning(
@@ -3517,6 +3649,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         additional_repositories: Sequence[AdditionalRepository] = (),
         sandbox_sdk_version: str | None = None,
         git_provider_id: int | None = None,
+        max_budget_per_run: float | None = None,
     ) -> StartConversationRequest:
         """Build a scoped request for runtime finalization."""
         llm_settings = (
@@ -3566,6 +3699,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             if client_tools:
                 raise ValueError(
                     'client_tools are not supported for ACP agent launches'
+                )
+            if max_budget_per_run is not None:
+                raise ValueError(
+                    'max_budget_per_run is not supported for ACP agent launches'
                 )
             acp_request = await self._build_acp_start_conversation_request(
                 user=user,
@@ -3906,6 +4043,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         }
         if client_tools:
             create_kwargs['client_tools'] = client_tools
+        if max_budget_per_run is not None:
+            create_kwargs['max_budget_per_run'] = max_budget_per_run
         title_llm_profile = _resolve_title_llm_profile(user, llm.model)
         if title_llm_profile:
             create_kwargs['title_llm_profile'] = title_llm_profile

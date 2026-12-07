@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import httpx
@@ -81,6 +81,40 @@ def get_gitlab_host(provider: AuthProvider) -> str | None:
     """``get_gitlab_base_url`` without the scheme, the format of ``GITLAB_HOST``."""
     base_url = get_gitlab_base_url(provider)
     return base_url.split('://', 1)[1] if base_url else None
+
+
+def get_github_host(provider: AuthProvider) -> str | None:
+    """Host of the GitHub instance behind ``provider``.
+
+    ``github.com`` for the hosted service, the server's own host for GitHub
+    Enterprise Server. Taken from the provider's OAuth endpoints, which GitHub
+    serves under ``/login/oauth/``. ``None`` when the provider has no usable
+    endpoint URL.
+    """
+    details = provider.details
+    if not isinstance(details, OAuthProviderDetails):
+        return None
+    for url in (details.token_url, details.authorization_url):
+        if url and '/login/oauth/' in url:
+            host = urlsplit(url).netloc
+            if host:
+                return host
+    return None
+
+
+def get_provider_host(provider: AuthProvider) -> str | None:
+    """The host of the self-hostable git instance behind ``provider``, if any.
+
+    Only GitLab and GitHub can run on a host other than their hosted service.
+    """
+    details = provider.details
+    if not isinstance(details, OAuthProviderDetails):
+        return None
+    if details.provider_type == ProviderType.GITLAB:
+        return get_gitlab_host(provider)
+    if details.provider_type == ProviderType.GITHUB:
+        return get_github_host(provider)
+    return None
 
 
 def get_permitted_drift_seconds(provider: AuthProvider) -> int:

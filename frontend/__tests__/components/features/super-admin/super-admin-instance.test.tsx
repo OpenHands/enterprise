@@ -570,6 +570,22 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_factories",
     },
     {
+      label: "Enable Agent Canvas Apps (beta)",
+      description: "Enable Agent Canvas Apps",
+      testId: "super-admin-instance-enable-canvas-apps",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_CANVAS_APPS",
+      flagKey: "ENABLE_CANVAS_APPS",
+      configFlag: "enable_canvas_apps",
+    },
+    {
+      label: "Enable Sandbox Specs for Org Admins (beta)",
+      description: "Let Org Admins manage Sandbox Specs",
+      testId: "super-admin-instance-enable-org-sandbox-specs",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS",
+      flagKey: "ENABLE_ORG_SANDBOX_SPECS",
+      configFlag: "enable_org_sandbox_specs",
+    },
+    {
       label:
         "Limit GitHub repository search to organizations with the App installed",
       description:
@@ -735,5 +751,107 @@ describe("Super Admin Instance page", () => {
         enable_org_agent_profiles: true,
       }),
     );
+  });
+
+  describe("limits for the sandbox specs Org Admins manage", () => {
+    const LIMITS_URL = "/api/admin/org-sandbox-spec-limits";
+    const SAVED_LIMITS = {
+      max_specs: 3,
+      max_warm_instances: 2,
+      max_cpu: "4",
+      max_memory: "8Gi",
+      max_idle_seconds: 3600,
+    };
+
+    function mockOrgSandboxSpecsSwitch(enabled: boolean) {
+      const config = createMockWebClientConfig();
+      config.feature_flags.enable_org_sandbox_specs = enabled;
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
+      server.use(http.get(LIMITS_URL, () => HttpResponse.json(SAVED_LIMITS)));
+    }
+
+    it("shows the saved limits while the switch is on", async () => {
+      // Arrange
+      mockOrgSandboxSpecsSwitch(true);
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      await screen.findByTestId("org-sandbox-spec-limits");
+      expect(
+        screen.getByTestId("org-sandbox-spec-limit-max-specs"),
+      ).toHaveValue("3");
+      expect(
+        screen.getByTestId("org-sandbox-spec-limit-max-memory"),
+      ).toHaveValue("8Gi");
+    });
+
+    it("hides the limits while the switch is off", async () => {
+      // Arrange
+      mockOrgSandboxSpecsSwitch(false);
+
+      // Act
+      await renderInstancePage();
+
+      // Assert: the form loads its limits first, so give it time to appear.
+      await expect(
+        screen.findByTestId("org-sandbox-spec-limits", {}, { timeout: 500 }),
+      ).rejects.toThrow();
+    });
+
+    it("saves the limits, with an emptied field as no limit", async () => {
+      // Arrange
+      mockOrgSandboxSpecsSwitch(true);
+      const putBodies: unknown[] = [];
+      server.use(
+        http.put(LIMITS_URL, async ({ request }) => {
+          const body = await request.json();
+          putBodies.push(body);
+          return HttpResponse.json(body);
+        }),
+      );
+      const user = userEvent.setup();
+      await renderInstancePage();
+      await screen.findByTestId("org-sandbox-spec-limits");
+
+      // Act
+      await user.clear(screen.getByTestId("org-sandbox-spec-limit-max-specs"));
+      await user.type(
+        screen.getByTestId("org-sandbox-spec-limit-max-specs"),
+        "1",
+      );
+      await user.clear(screen.getByTestId("org-sandbox-spec-limit-max-cpu"));
+      await user.click(screen.getByTestId("org-sandbox-spec-limits-submit"));
+
+      // Assert
+      await waitFor(() =>
+        expect(putBodies).toEqual([
+          { ...SAVED_LIMITS, max_specs: 1, max_cpu: null },
+        ]),
+      );
+    });
+
+    it("does not save a limit that is not a whole number", async () => {
+      // Arrange
+      mockOrgSandboxSpecsSwitch(true);
+      const user = userEvent.setup();
+      await renderInstancePage();
+      await screen.findByTestId("org-sandbox-spec-limits");
+
+      // Act
+      await user.type(
+        screen.getByTestId("org-sandbox-spec-limit-max-warm-instances"),
+        ".5",
+      );
+
+      // Assert
+      expect(
+        screen.getByText("SUPER_ADMIN$SANDBOX_SPEC_INTEGER_INVALID"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("org-sandbox-spec-limits-submit"),
+      ).toBeDisabled();
+    });
   });
 });

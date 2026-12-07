@@ -42,7 +42,7 @@ function oauthDetails(
     | "kind"
     | "client_id"
     | "permitted_drift_seconds"
-    | "legacy_keycloak_type"
+    | "legacy_keycloak_git_provider_id"
     | "named_secret"
     | "attribute_mapping"
   > &
@@ -52,7 +52,7 @@ function oauthDetails(
     kind: "OAuthProviderDetails",
     client_id: PLACEHOLDER_CLIENT_ID,
     permitted_drift_seconds: 60,
-    legacy_keycloak_type: null,
+    legacy_keycloak_git_provider_id: null,
     named_secret: defaultNamedSecret(details.provider_type),
     attribute_mapping: {},
     ...details,

@@ -73,6 +73,7 @@ from server.routes.oauth_providers_admin import (  # noqa: E402
     oauth_provider_admin_router,
 )
 from server.routes.oauth_v2 import oauth_v2_router  # noqa: E402
+from server.routes.org_canvas_apps import org_canvas_apps_router  # noqa: E402
 from server.routes.org_invitations import (  # noqa: E402
     accept_router as invitation_accept_router,
 )
@@ -86,6 +87,10 @@ from server.routes.org_meta_profiles import (  # noqa: E402
 from server.routes.org_profiles import router as org_profiles_router  # noqa: E402
 from server.routes.org_provider_connections import (  # noqa: E402
     router as org_provider_connections_router,
+)
+from server.routes.org_sandbox_specs import (  # noqa: E402
+    org_sandbox_spec_limits_router,
+    org_sandbox_specs_router,
 )
 from server.routes.org_secrets import org_secrets_router  # noqa: E402
 from server.routes.orgs import org_router  # noqa: E402
@@ -240,6 +245,7 @@ base_app.include_router(invitation_router)  # Static member paths precede /{user
 base_app.include_router(org_router)  # Add routes for organization management
 base_app.include_router(org_secrets_router)  # Org-shared secrets CRUD
 base_app.include_router(org_mcp_servers_router)  # Org-scoped MCP server listings
+base_app.include_router(org_canvas_apps_router)  # Org-approved Agent Canvas Apps
 base_app.include_router(service_accounts_router)  # Service account admin
 base_app.include_router(admin_user_router)
 base_app.include_router(
@@ -261,6 +267,12 @@ base_app.include_router(
 base_app.include_router(
     warm_runtime_admin_router
 )  # Add routes for runtime-api warm runtime configs CRUD (super-admin-only)
+base_app.include_router(
+    org_sandbox_spec_limits_router
+)  # Limits for the sandbox specs Org Admins manage (super-admin-only)
+base_app.include_router(
+    org_sandbox_specs_router
+)  # Sandbox specs Org Admins manage for their own org
 if USER_PROVISIONING_ENABLED:
     # Privileged admin route — registered only when the
     # USER_PROVISIONING_ENABLED env var (driven by Helm value

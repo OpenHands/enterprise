@@ -45,6 +45,7 @@ from server.constants import (
     get_default_llm_api_key,
     get_default_llm_base_url,
     get_default_llm_model,
+    has_install_default_llm_model,
     is_in_cluster_url,
 )
 from server.routes.org_models import (
@@ -441,7 +442,12 @@ class OrgStore:
     @staticmethod
     def _upgrade_settings(org: Org, gateway_enabled: bool) -> None:
         org.org_version = ORG_SETTINGS_VERSION
-        if OrgStore._uses_managed_default_llm(org):
+        gateway_off_repair = not gateway_enabled and OrgStore._needs_gateway_off_repair(
+            org
+        )
+        if OrgStore._uses_managed_default_llm(org) and (
+            gateway_off_repair or has_install_default_llm_model()
+        ):
             llm, shared_key = OrgStore._deployment_default_llm(gateway_enabled)
             org.agent_settings = OrgStore._apply_agent_diff(
                 org.agent_settings, {'llm': llm}
