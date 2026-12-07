@@ -862,77 +862,65 @@ async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_los
     async_session_maker,
     test_database,
 ):
-    conversation, reference = uuid4(), uuid4()
-    assert await outbox.enqueue_ingress(
-        'owner', conversation, reference, 'requested', {'proof': 'published'}
-    )
-
-    async def publish(_entry):
-        pass
-
-    assert await outbox.publish_next_ingress(publish)
-    await outbox.maintain_ingress_outbox(now=datetime.now(UTC) + timedelta(days=8))
-    assert await outbox.enqueue_ingress(
-        'owner', conversation, reference, 'accepted', {'proof': 'unpublished'}
-    )
-    select_receipts = text(
-        'SELECT phase, evidence, published FROM trajectory_ingress_outbox ORDER BY phase'
-    )
-    await asyncio.to_thread(
-        postgres_testdb.run_alembic,
-        test_database.server,
-        test_database.name,
-        'downgrade',
-        '233',
-    )
-    async with async_session_maker() as session:
-        rows = (await session.execute(select_receipts)).all()
-        assert rows == [
-            ('accepted', {'proof': 'unpublished'}, False),
-            ('requested', {'proof': 'published'}, True),
-        ]
-
-    with pytest.raises(
-        postgres_testdb.PostgresUnavailableError, match='unpublished receipts'
-    ):
+    async def migrate(command, revision):
         await asyncio.to_thread(
             postgres_testdb.run_alembic,
             test_database.server,
             test_database.name,
-            'downgrade',
-            '231',
+            command,
+            revision,
         )
-    await asyncio.to_thread(
-        postgres_testdb.run_alembic,
-        test_database.server,
-        test_database.name,
-        'upgrade',
-        'head',
+
+    conversation, reference = uuid4(), uuid4()
+    ids = {'conversation': conversation, 'reference': reference}
+    await migrate('downgrade', '234')
+    async with async_session_maker.begin() as session:
+        await session.execute(
+            text("""
+                INSERT INTO trajectory_ingress_published_receipts
+                    (owner, conversation_id, reference, receipts)
+                VALUES ('owner', :conversation, :reference,
+                        '{"requested":{"proof":"published"}}')
+            """),
+            ids,
+        )
+        await session.execute(
+            text("""
+                INSERT INTO trajectory_ingress_outbox
+                    (owner, conversation_id, reference, phase, evidence, published,
+                     failures)
+                VALUES ('owner', :conversation, :reference, 'accepted',
+                        '{"proof":"unpublished"}', false, 0)
+            """),
+            ids,
+        )
+    select_receipts = text(
+        'SELECT phase, evidence, published FROM trajectory_ingress_outbox ORDER BY phase'
     )
-    assert await outbox.read_ingress('owner', conversation, reference, 'accepted') == {
-        'proof': 'unpublished'
-    }
-    assert await outbox.publish_next_ingress(publish)
-    await asyncio.to_thread(
-        postgres_testdb.run_alembic,
-        test_database.server,
-        test_database.name,
-        'downgrade',
-        '231',
-    )
+    expected = [
+        ('accepted', {'proof': 'unpublished'}, False),
+        ('requested', {'proof': 'published'}, True),
+    ]
+    await migrate('downgrade', '233')
     async with async_session_maker() as session:
-        rows = (await session.execute(select_receipts)).all()
-        assert rows == [
-            ('accepted', {'proof': 'unpublished'}, True),
-            ('requested', {'proof': 'published'}, True),
+        assert (await session.execute(select_receipts)).all() == expected
+
+    with pytest.raises(
+        postgres_testdb.PostgresUnavailableError, match='unpublished receipts'
+    ):
+        await migrate('downgrade', '231')
+    async with async_session_maker.begin() as session:
+        assert (await session.execute(select_receipts)).all() == expected
+        await session.execute(
+            text('UPDATE trajectory_ingress_outbox SET published=true')
+        )
+
+    await migrate('downgrade', '231')
+    async with async_session_maker() as session:
+        assert (await session.execute(select_receipts)).all() == [
+            (phase, evidence, True) for phase, evidence, _ in expected
         ]
-    await asyncio.to_thread(
-        postgres_testdb.run_alembic,
-        test_database.server,
-        test_database.name,
-        'upgrade',
-        'head',
-    )
+    await migrate('upgrade', 'head')
     assert await outbox.read_ingress('owner', conversation, reference, 'accepted') == {
         'proof': 'unpublished'
     }
