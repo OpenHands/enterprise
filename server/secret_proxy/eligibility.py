@@ -28,7 +28,11 @@ import logging
 from uuid import UUID
 
 from server.secret_proxy.config import get_settings
-from server.services.feature_flag_service import feature_flag_service
+
+# The module, not its ``feature_flag_service`` object: the service is looked up
+# on each call, so whichever one was current when this module was first
+# imported is not kept.
+from server.services import feature_flag_service as flags
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +47,7 @@ def transport_configured() -> bool:
 async def instance_switch_on() -> bool:
     """The Super Admin Instance boolean, without the org allowlist. Fails closed."""
     try:
-        return await feature_flag_service.is_switched_on(SECRET_PROXY_FLAG)
+        return await flags.feature_flag_service.is_switched_on(SECRET_PROXY_FLAG)
     except Exception:
         logger.exception('secret_proxy:instance_switch_lookup_failed')
         return False
@@ -58,7 +62,7 @@ async def org_eligible(org_id: UUID | str | None, *, fresh: bool = False) -> boo
     if org_id is None or not transport_configured():
         return False
     try:
-        return await feature_flag_service.is_org_allowlisted(
+        return await flags.feature_flag_service.is_org_allowlisted(
             SECRET_PROXY_FLAG, str(org_id), fresh=fresh
         )
     except Exception:
@@ -73,7 +77,7 @@ async def eligible_org_ids() -> set[UUID]:
     if not transport_configured():
         return set()
     eligible: set[UUID] = set()
-    for org in await feature_flag_service.allowlisted_org_ids(SECRET_PROXY_FLAG):
+    for org in await flags.feature_flag_service.allowlisted_org_ids(SECRET_PROXY_FLAG):
         try:
             eligible.add(UUID(org))
         except ValueError:
