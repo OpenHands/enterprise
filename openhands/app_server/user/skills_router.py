@@ -4,16 +4,15 @@ import asyncio
 import os
 import re
 import shutil
-import subprocess
 import tempfile
-from collections.abc import Mapping
-from pathlib import Path
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Literal, cast
 from urllib.parse import urlparse
 
 import yaml
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel
 
 from openhands.app_server.app_conversation.skill_loader import (
@@ -36,6 +35,15 @@ from openhands.app_server.integrations.provider import (
 )
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.utils.bounded_git import (
+    FileTooLargeError,
+    GitError,
+    GitRefError,
+    GitTimeoutError,
+    clone_tree,
+    list_files,
+    write_files,
+)
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.app_server.utils.public_extension_policy import public_skills_enabled
@@ -59,8 +67,28 @@ USER_SKILLS_DIR = Path.home() / '.openhands' / 'microagents'
 # Same rule as the SDK's cached clones: only a full SHA needs full history.
 _FULL_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 
+# A marketplace is read through its metadata files, never cloned in full. The
+# directory listings of a 100k-file repository are about 3 MB; everything else
+# a request may download is bounded by these limits.
+_MAX_TREE_BYTES = 64 * 1024 * 1024
+_MAX_FETCHED_BYTES = 16 * 1024 * 1024
+_MAX_FETCHED_FILES = 2000
+_PREVIEW_MAX_FILE_BYTES = 1024 * 1024
+_GIT_TIMEOUT_SECONDS = 120
+_MAX_MARKETPLACES_PER_REQUEST = 25
+_CLONE_SLOTS = asyncio.Semaphore(4)
+
+_SKILL_METADATA_NAMES = frozenset(
+    {'skill.md', '.mcp.json', 'marketplace.json', 'plugin.json'}
+)
+
 # Preview error for a repository a conversation would load nothing from.
 _NOTHING_TO_LOAD = 'no marketplace manifest or skill folders found'
+
+# Preview errors for a URL the server refuses to clone: the user has no
+# connected account on its host, or their account could not resolve it.
+_NO_ACCOUNT_FOR_HOST = 'No connected account for this host'
+_REPOSITORY_NOT_REACHABLE = 'Could not open this repository with your connected account'
 
 # How conversations read a repository: through its marketplace manifest, as a
 # plain folder of skills, or as a plugin without a marketplace manifest, in
@@ -426,6 +454,14 @@ async def search_skills(
     return SkillPage(items=page, next_page_id=next_page_id)
 
 
+def _is_preview_file(path: str) -> bool:
+    """Whether the preview reads a file: manifests, SKILL.md files and what they load."""
+    p = PurePosixPath(path)
+    if p.name.lower() in _SKILL_METADATA_NAMES:
+        return True
+    return p.suffix.lower() == '.md' and p.parent.name in ('skills', '.skills')
+
+
 def _bearer_auth_git_env(
     clone_url: str, bearer_token: str | None
 ) -> dict[str, str] | None:
@@ -453,12 +489,21 @@ def _bearer_auth_git_env(
 async def _clone_marketplace_repo(
     marketplace: MarketplaceRegistration,
     user_context: UserContext,
+    select: Callable[[str], bool] = _is_preview_file,
+    expand: Callable[[Path], Iterable[str]] | None = None,
+    max_file_bytes: int = _PREVIEW_MAX_FILE_BYTES,
 ) -> tuple[Path | None, str]:
-    """Clone a marketplace repository to a temporary directory.
+    """Fetch a marketplace repository's metadata files into a temporary directory.
+
+    The repository is not cloned: only the files ``select`` picks are
+    downloaded, so the directory holds those files and no history.
 
     Args:
         marketplace: MarketplaceRegistration with source, ref, and repo_path
         user_context: UserContext for accessing provider tokens
+        select: Whether a file, as a path relative to ``repo_path``, is fetched
+        expand: Paths to fetch in a second round, from the files already fetched
+        max_file_bytes: Largest file that may be fetched
 
     Returns:
         Tuple of (cloned_path or None, error_message or '')
@@ -474,6 +519,7 @@ async def _clone_marketplace_repo(
     # credentials. Non-URL owner/repo sources fall through to the public path.
     authenticated_url = None
     bearer_token = None
+    matched = None
     try:
         matched = await _match_url_source_to_provider(marketplace.source, user_context)
         if matched is not None:
@@ -524,7 +570,16 @@ async def _clone_marketplace_repo(
         # attacker-controlled) host (SSRF). Recognized public domains
         # (github.com/gitlab.com/bitbucket.org) reduce to owner/repo above and
         # fall through to the public clone below regardless of login provider.
-        return None, f'Unsupported marketplace host: {marketplace.source}'
+        if matched is not None:
+            return None, (
+                f'{_REPOSITORY_NOT_REACHABLE}: {marketplace.source}. Use the '
+                "repository's clone URL and check that your connected account "
+                'can read it.'
+            )
+        return None, (
+            f'{_NO_ACCOUNT_FOR_HOST}: {marketplace.source}. Connect that git '
+            'provider under Settings > Integrations, then add the marketplace again.'
+        )
     else:
         # Public bare owner/repo, recognized provider prefix, or a recognized
         # public-domain URL: clone from the public domain, no auth needed.
@@ -537,68 +592,115 @@ async def _clone_marketplace_repo(
             f'https://{provider_domain_map.get(provider, "github.com")}/{repo_path}.git'
         )
 
-    # Create unique temporary directory for this clone using tempfile.mkdtemp
+    # Run git without a shell (argv form); reject a leading '-' so a source or
+    # ref can never be parsed as a git option (argument injection).
+    if clone_url.startswith('-'):
+        return None, f'Invalid clone URL: {clone_url}'
+    ref = marketplace.ref
+    if ref and ref.startswith('-'):
+        return None, f'Invalid ref: {ref}'
+    pinned_sha = ref if ref and _FULL_SHA_RE.fullmatch(ref) else None
+
+    clone_dir = Path(
+        tempfile.mkdtemp(prefix=f'openhands_marketplace_{marketplace.name}_')
+    )
     try:
-        clone_dir = Path(
-            tempfile.mkdtemp(prefix=f'openhands_marketplace_{marketplace.name}_')
-        )
-
-        # Run git without a shell (argv form) and use ``--`` so a source/ref
-        # that begins with '-' can never be parsed as a git option (argument
-        # injection). Reject leading-'-' values outright as defense in depth.
-        if clone_url.startswith('-'):
-            _cleanup_clone_dir(clone_dir)
-            return None, f'Invalid clone URL: {clone_url}'
-
-        ref = marketplace.ref
-        if ref and ref.startswith('-'):
-            _cleanup_clone_dir(clone_dir)
-            return None, f'Invalid ref: {ref}'
-        # Clone like the agent-server does: shallow for a branch or tag, full
-        # history only when a commit SHA must be checked out.
-        pinned_sha = ref if ref and _FULL_SHA_RE.fullmatch(ref) else None
-        clone_args = ['git', 'clone']
-        if not pinned_sha:
-            clone_args += ['--depth', '1']
-            if ref:
-                clone_args += ['--branch', ref]
-        result = subprocess.run(
-            [*clone_args, '--', clone_url, str(clone_dir)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=_bearer_auth_git_env(clone_url, bearer_token),
-        )
-
-        if result.returncode != 0:
-            _cleanup_clone_dir(clone_dir)
-            return None, f'Git clone failed: {result.stderr}'
-
-        if pinned_sha:
-            checkout_result = subprocess.run(
-                ['git', '-C', str(clone_dir), 'checkout', pinned_sha],
-                capture_output=True,
-                text=True,
-                timeout=60,
+        async with _CLONE_SLOTS:
+            await _fetch_marketplace_files(
+                clone_url=clone_url,
+                ref=ref,
+                pinned_sha=pinned_sha,
+                env=_bearer_auth_git_env(clone_url, bearer_token),
+                dest=clone_dir,
+                repo_path=marketplace.repo_path,
+                select=select,
+                expand=expand,
+                max_file_bytes=max_file_bytes,
             )
-            if checkout_result.returncode != 0:
-                _cleanup_clone_dir(clone_dir)
-                return None, f'Git checkout failed: {checkout_result.stderr}'
-
-        # Navigate to repo_path if specified
-        if marketplace.repo_path:
-            skills_path = clone_dir / marketplace.repo_path
-            if not skills_path.exists():
-                _cleanup_clone_dir(clone_dir)
-                return None, f'Repo path not found: {marketplace.repo_path}'
-            return skills_path, ''
-
-        return clone_dir, ''
-
-    except subprocess.TimeoutExpired:
+    except GitTimeoutError:
+        _cleanup_clone_dir(clone_dir)
         return None, 'Git clone timed out'
-    except Exception as e:
-        return None, f'Clone failed: {str(e)}'
+    except _RepoPathNotFoundError:
+        _cleanup_clone_dir(clone_dir)
+        return None, f'Repo path not found: {marketplace.repo_path}'
+    except GitRefError as e:
+        _cleanup_clone_dir(clone_dir)
+        return None, f'Git checkout failed: {e}'
+    except FileTooLargeError as e:
+        _cleanup_clone_dir(clone_dir)
+        return None, str(e)
+    except GitError as e:
+        _cleanup_clone_dir(clone_dir)
+        return None, f'Git clone failed: {e}'
+    except BaseException as e:
+        _cleanup_clone_dir(clone_dir)
+        if isinstance(e, Exception):
+            return None, f'Clone failed: {str(e)}'
+        raise
+
+    if marketplace.repo_path:
+        return clone_dir / marketplace.repo_path, ''
+    return clone_dir, ''
+
+
+class _RepoPathNotFoundError(Exception):
+    pass
+
+
+async def _fetch_marketplace_files(
+    *,
+    clone_url: str,
+    ref: str | None,
+    pinned_sha: str | None,
+    env: Mapping[str, str] | None,
+    dest: Path,
+    repo_path: str | None,
+    select: Callable[[str], bool],
+    expand: Callable[[Path], Iterable[str]] | None,
+    max_file_bytes: int,
+) -> None:
+    """Fill ``dest`` with the files ``select`` picks from the repository.
+
+    Only commit and directory data is downloaded up front; each picked file is
+    fetched afterwards, within ``max_file_bytes`` per file and
+    ``_MAX_FETCHED_BYTES`` in total. ``select`` and ``expand`` see paths
+    relative to ``repo_path``.
+    """
+    await clone_tree(
+        clone_url,
+        dest,
+        ref=ref,
+        pinned_sha=pinned_sha,
+        env=env,
+        timeout=_GIT_TIMEOUT_SECONDS,
+        max_bytes=_MAX_TREE_BYTES,
+    )
+    prefix = f'{repo_path.strip("/")}/' if repo_path else ''
+    in_scope = {
+        f.path[len(prefix) :]: f
+        for f in await list_files(dest)
+        if f.path.startswith(prefix)
+    }
+    if prefix and not in_scope:
+        raise _RepoPathNotFoundError
+    (dest / prefix).mkdir(parents=True, exist_ok=True)
+
+    async def write(relative_paths: Iterable[str]) -> None:
+        picked = [in_scope[p] for p in relative_paths if p in in_scope]
+        if len(picked) > _MAX_FETCHED_FILES:
+            raise GitError(f'More than {_MAX_FETCHED_FILES} files to read')
+        await write_files(
+            dest,
+            picked,
+            env=env,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=_MAX_FETCHED_BYTES,
+        )
+
+    await write([p for p in in_scope if select(p)])
+    if expand is not None:
+        await write(expand(dest / prefix))
 
 
 def _cleanup_clone_dir(clone_dir: Path) -> None:
@@ -615,7 +717,9 @@ def _cleanup_clone_dir(clone_dir: Path) -> None:
     response_model=MarketplaceSkillsPreviewResponse,
 )
 async def get_marketplace_skills(
-    marketplaces: list[MarketplaceRegistration],
+    marketplaces: Annotated[
+        list[MarketplaceRegistration], Body(max_length=_MAX_MARKETPLACES_PER_REQUEST)
+    ],
     user_context: UserContext = user_context_dependency,
 ) -> MarketplaceSkillsPreviewResponse:
     """Get skills from marketplace repositories.
@@ -624,9 +728,9 @@ async def get_marketplace_skills(
     without requiring an active sandbox session. Useful for previewing what
     skills a marketplace provides before or after adding it.
 
-    Each call clones the marketplace repos fresh; this endpoint is admin-only
-    and low-traffic, so caching the git clones here would buy little for the
-    cross-user / pod-local complexity a shared cache introduces.
+    Each call fetches the marketplace metadata fresh; any signed-in user can
+    reach this endpoint, so it downloads only manifests and SKILL.md files,
+    within fixed size limits, and never a whole repository.
 
     Args:
         marketplaces: List of marketplace registrations to fetch skills from.
@@ -793,9 +897,8 @@ def _check_failure(error: str) -> MarketplaceCheckResponse:
             'Git clone failed',
             'Invalid repository path',
             'Invalid clone URL',
-            # The host matched a connected provider, but resolving its
-            # authenticated URL failed.
-            'Unsupported marketplace host',
+            _REPOSITORY_NOT_REACHABLE,
+            _NO_ACCOUNT_FOR_HOST,
         )
     ):
         return MarketplaceCheckResponse(status='error', reason='not_found')
