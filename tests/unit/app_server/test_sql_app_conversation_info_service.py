@@ -7,6 +7,7 @@ and batch operations against the test database.
 
 from datetime import datetime, timezone
 from typing import AsyncGenerator
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -26,6 +27,7 @@ from openhands.app_server.app_conversation.sql_app_conversation_info_service imp
 from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
     SQLAppConversationStartTaskService,
 )
+from openhands.app_server.event_callback import trajectory_ingress_outbox as outbox
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.pending_messages.pending_message_service import (
     SQLPendingMessageService,
@@ -1534,6 +1536,46 @@ class TestSoftDelete:
 
         # Still hidden --- save preserved deleted_at rather than resurrecting.
         assert await service.get_app_conversation_info(cid) is None
+
+    @pytest.mark.usefixtures('app_db_session')
+    async def test_resave_during_delete_cannot_reopen_ingress(
+        self, service, sample_conversation_info, async_session_maker, monkeypatch
+    ):
+        conversation = await service.save_app_conversation_info(
+            sample_conversation_info
+        )
+        reference = uuid4()
+        evidence = {'proof': 'preserve'}
+        assert await outbox.enqueue_ingress(
+            'owner', conversation.id, reference, 'requested', evidence
+        )
+        merge = service.db_session.merge
+
+        async def delete_before_merge(stored):
+            async with async_session_maker() as deleting_session:
+                deleting_service = SQLAppConversationInfoService(
+                    db_session=deleting_session, user_context=service.user_context
+                )
+                assert await deleting_service.delete_app_conversation_info(
+                    conversation.id
+                )
+            return await merge(stored)
+
+        monkeypatch.setattr(service.db_session, 'merge', delete_before_merge)
+        await service.save_app_conversation_info(
+            conversation.model_copy(update={'title': 'Updated during deletion'})
+        )
+        assert await service.get_app_conversation_info(conversation.id) is None
+        assert not await outbox.enqueue_ingress(
+            'owner', conversation.id, uuid4(), 'requested', evidence
+        )
+        publish = AsyncMock()
+        assert not await outbox.publish_next_ingress(publish)
+        publish.assert_not_awaited()
+        assert (
+            await outbox.read_ingress('owner', conversation.id, reference, 'requested')
+            == evidence
+        )
 
 
 class TestTagsContainsFilter:

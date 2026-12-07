@@ -502,22 +502,17 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         # stored value directly by primary key (not via ``_secure_select``) so
         # this works under the ADMIN webhook context as well.
         created_at = info.created_at
-        # Preserve the stored created_at AND soft-delete marker on upsert so a
-        # lifecycle webhook (which rebuilds the model without these fields) cannot
-        # drift created_at forward or un-delete a soft-deleted conversation.
-        deleted_at: datetime | None = None
         existing = (
             await self.db_session.execute(
-                select(
-                    StoredConversationMetadata.created_at,
-                    StoredConversationMetadata.deleted_at,
-                ).where(StoredConversationMetadata.conversation_id == str(info.id))
+                select(StoredConversationMetadata.created_at).where(
+                    StoredConversationMetadata.conversation_id == str(info.id)
+                )
             )
         ).one_or_none()
         if existing is not None:
-            created_at, deleted_at = existing
+            created_at = existing.created_at
 
-        stored = self._stored_metadata(info, created_at, deleted_at)
+        stored = self._stored_metadata(info, created_at)
         if preserve_title and existing is not None:
             # Webhooks must not overwrite a title settled after their initial read.
             del stored.title
@@ -534,7 +529,7 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         insert refuses the duplicate key instead of merging the stub's defaults
         over the start's title and repositories.
         """
-        self.db_session.add(self._stored_metadata(info, info.created_at, None))
+        self.db_session.add(self._stored_metadata(info, info.created_at))
         try:
             await self.db_session.commit()
         except IntegrityError:
@@ -546,7 +541,6 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         self,
         info: AppConversationInfo,
         created_at: datetime,
-        deleted_at: datetime | None,
     ) -> StoredConversationMetadata:
         metrics = info.metrics or MetricsSnapshot()
         usage = metrics.accumulated_token_usage or TokenUsage()
@@ -593,7 +587,6 @@ class SQLAppConversationInfoService(AppConversationInfoService):
             ),
             public=info.public,
             tags=info.tags if info.tags else None,
-            deleted_at=deleted_at,
         )
 
     async def update_conversation_statistics(
