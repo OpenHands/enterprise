@@ -3,6 +3,7 @@ import json
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -932,6 +933,64 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
     assert await ingress.read('requested') is None
     assert await ingress.read('accepted') is None
     assert (await ingress.read_archive('requested'))['proof'] == 'expected'
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_batch_retries_to_same_watermark(tmp_path, monkeypatch):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    batches = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_batches'
+    )
+    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
+    staged = Event()
+    resume = Event()
+
+    class PausedStore(archive.DirectoryStore):
+        def put(self, key, data):
+            ref = super().put(key, data)
+            if '/seals/' in key and not staged.is_set():
+                staged.set()
+                assert resume.wait(15)
+            return ref
+
+    store = PausedStore(tmp_path / 'archive')
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
+    )
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    journal = journal_type.Journal(tmp_path / 'spool', str(info.id))
+    journal.append('test_record', {'sequence': 1})
+    body, through = batches.batch_after(journal, 0)
+    assert through == 1
+    stream = f'/webhooks/trajectories/{info.id}/{journal.instance_id}/journal'
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        pending = asyncio.create_task(
+            client.post(stream, params={'first': 1}, content=body)
+        )
+        try:
+            assert await asyncio.to_thread(staged.wait, 15)
+            winner = await client.post(stream, params={'first': 1}, content=body)
+        finally:
+            resume.set()
+            racing = await pending
+
+        assert winner.status_code == 200
+        assert racing.status_code in (200, 503)
+        if racing.status_code == 503:
+            assert racing.headers['Retry-After'] == '2'
+            racing = await client.post(stream, params={'first': 1}, content=body)
+        assert racing.status_code == 200
+        expected = {'acked_through': 1}
+        assert racing.json() == winner.json() == expected
+        assert (await client.get(stream)).json() == expected
 
 
 @pytest.mark.asyncio

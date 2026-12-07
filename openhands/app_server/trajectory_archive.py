@@ -1,4 +1,5 @@
 import hashlib
+import logging
 from collections.abc import Iterable
 from copy import copy, deepcopy
 from functools import lru_cache
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
         Head,
         ObjectRef,
     )
+
+logger = logging.getLogger(__name__)
 
 
 class _ArchivePrefix:
@@ -334,6 +337,10 @@ def require_s3_conditional_writes(client: Any, bucket: str) -> None:
         if not state.supported:
             error = OSError('Trajectory storage requires conditional S3 writes')
             state.failure = (monotonic() + _S3_FAILED_PROBE_TTL, error)
+            logger.error(
+                'Trajectory archive storage requires S3 conditional writes. '
+                'The backend ignored a write precondition.'
+            )
             raise _copy_probe_error(error)
 
 

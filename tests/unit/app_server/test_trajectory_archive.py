@@ -21,7 +21,9 @@ def _s3_error(status):
 
 
 @pytest.mark.parametrize('checks', [2, 3])
-def test_s3_conditional_write_failure_is_cached_until_rechecked(monkeypatch, checks):
+def test_s3_conditional_write_failure_is_cached_until_rechecked(
+    monkeypatch, caplog, checks
+):
     now = Mock(return_value=100)
     monkeypatch.setattr(trajectory_archive, 'monotonic', now)
     client = Mock()
@@ -31,14 +33,25 @@ def test_s3_conditional_write_failure_is_cached_until_rechecked(monkeypatch, che
 
     for _ in range(10):
         with pytest.raises(OSError, match='requires conditional S3 writes'):
-            require_s3_conditional_writes(client, 'archive')
+            require_s3_conditional_writes(client, 'private-bucket')
     assert client.put_object.call_count == checks
+    assert [
+        (record.levelname, record.getMessage())
+        for record in caplog.records
+        if record.name == trajectory_archive.__name__
+    ] == [
+        (
+            'ERROR',
+            'Trajectory archive storage requires S3 conditional writes. '
+            'The backend ignored a write precondition.',
+        ),
+    ]
 
     now.return_value += trajectory_archive._S3_FAILED_PROBE_TTL
     client.put_object.side_effect = [_s3_error(412)] * 3
-    require_s3_conditional_writes(client, 'archive')
+    require_s3_conditional_writes(client, 'private-bucket')
     now.return_value += trajectory_archive._S3_FAILED_PROBE_TTL
-    require_s3_conditional_writes(client, 'archive')
+    require_s3_conditional_writes(client, 'private-bucket')
     assert client.put_object.call_count == checks + 3
 
 
