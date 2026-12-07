@@ -486,6 +486,30 @@ def _bearer_auth_git_env(
     }
 
 
+def _url_credentials_git_env(
+    clone_url: str, env: Mapping[str, str] | None
+) -> tuple[str, Mapping[str, str] | None]:
+    """Move the credentials in ``clone_url`` out of the URL git is given.
+
+    Git stores that URL as the clone's ``origin`` remote, so a token in it
+    would sit in ``.git/config`` for every later reader of the clone. Git gets
+    the URL without credentials instead, plus a GIT_CONFIG_*
+    ``url.<clone_url>.insteadOf`` that rewrites it back on each request.
+    """
+    parsed = urlparse(clone_url)
+    if '@' not in parsed.netloc:
+        return clone_url, env
+    remote_url = parsed._replace(netloc=parsed.netloc.rpartition('@')[2]).geturl()
+    base = os.environ if env is None else env
+    n = int(base.get('GIT_CONFIG_COUNT') or 0)
+    return remote_url, {
+        **base,
+        'GIT_CONFIG_COUNT': str(n + 1),
+        f'GIT_CONFIG_KEY_{n}': f'url.{clone_url}.insteadOf',
+        f'GIT_CONFIG_VALUE_{n}': remote_url,
+    }
+
+
 async def _clone_marketplace_repo(
     marketplace: MarketplaceRegistration,
     user_context: UserContext,
@@ -666,6 +690,7 @@ async def _fetch_marketplace_files(
     ``_MAX_FETCHED_BYTES`` in total. ``select`` and ``expand`` see paths
     relative to ``repo_path``.
     """
+    clone_url, env = _url_credentials_git_env(clone_url, env)
     await clone_tree(
         clone_url,
         dest,
