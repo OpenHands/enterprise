@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from copy import copy, deepcopy
 from functools import lru_cache
 from itertools import batched
+from math import ceil
 from pathlib import PurePosixPath
 from threading import Lock
 from time import monotonic
@@ -299,6 +300,16 @@ _s3_probe_cache_lock = Lock()
 _S3ProbeError: TypeAlias = ClientError | BotoCoreError | OSError
 
 
+class S3ConditionalWritesUnsupported(OSError):
+    def __init__(self, retry_at: float) -> None:
+        super().__init__('Trajectory storage requires conditional S3 writes')
+        self.retry_at = retry_at
+
+    @property
+    def retry_after(self) -> int:
+        return max(1, ceil(self.retry_at - monotonic()))
+
+
 class _S3ProbeState:
     def __init__(self) -> None:
         self.lock = Lock()
@@ -312,6 +323,8 @@ def _s3_probe_state(_client: Any, _bucket: str) -> _S3ProbeState:
 
 
 def _copy_probe_error(error: _S3ProbeError) -> _S3ProbeError:
+    if isinstance(error, S3ConditionalWritesUnsupported):
+        return S3ConditionalWritesUnsupported(error.retry_at)
     if isinstance(error, ClientError):
         # Botocore's copy protocol loses generated ClientError subclasses.
         return type(error)(deepcopy(error.response), error.operation_name)
@@ -335,8 +348,9 @@ def require_s3_conditional_writes(client: Any, bucket: str) -> None:
             state.failure = (monotonic() + _S3_PROBE_ERROR_TTL, _copy_probe_error(exc))
             raise
         if not state.supported:
-            error = OSError('Trajectory storage requires conditional S3 writes')
-            state.failure = (monotonic() + _S3_FAILED_PROBE_TTL, error)
+            retry_at = monotonic() + _S3_FAILED_PROBE_TTL
+            error = S3ConditionalWritesUnsupported(retry_at)
+            state.failure = (retry_at, error)
             logger.error(
                 'Trajectory archive storage requires S3 conditional writes. '
                 'The backend ignored a write precondition.'

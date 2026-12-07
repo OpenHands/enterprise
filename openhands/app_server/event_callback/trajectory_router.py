@@ -51,6 +51,7 @@ from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 from openhands.app_server.trajectory_archive import (
     GoogleCloudArchive,
     S3Archive,
+    S3ConditionalWritesUnsupported,
     require_s3_conditional_writes,
 )
 from openhands.app_server.user.user_context import UserContext
@@ -68,7 +69,10 @@ _STORE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OS
 
 
 def _retryable(detail: str, cause: Exception | None = None) -> HTTPException:
-    if isinstance(cause, RefreshError):
+    retry_after = 2
+    if isinstance(cause, S3ConditionalWritesUnsupported):
+        retry_after = cause.retry_after
+    elif isinstance(cause, RefreshError):
         logger.warning('Trajectory archive storage credential refresh failed.')
         detail = 'Trajectory archive storage credentials unavailable'
     elif isinstance(
@@ -90,7 +94,9 @@ def _retryable(detail: str, cause: Exception | None = None) -> HTTPException:
         )
         detail = 'Trajectory archive storage access denied'
     return HTTPException(
-        status.HTTP_503_SERVICE_UNAVAILABLE, detail, headers={'Retry-After': '2'}
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail,
+        headers={'Retry-After': str(retry_after)},
     )
 
 

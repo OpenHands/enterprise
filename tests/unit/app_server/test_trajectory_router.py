@@ -215,6 +215,66 @@ async def test_cached_s3_probe_denial_preserves_the_receiver_response(
     assert 'private-bucket' not in caplog.text
 
 
+async def test_unsupported_s3_write_retry_after_tracks_probe_cooldown(
+    monkeypatch, caplog
+):
+    pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
+    )
+    event = AwsEventServiceInjector(bucket_name='private-bucket')
+    monkeypatch.setattr(
+        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
+    )
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(trajectory_archive, 'monotonic', clock)
+    s3 = Mock()
+    monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', lambda _: s3)
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    root = f'/webhooks/trajectories/{info.id}/{uuid4()}'
+    run_id = uuid4()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        responses = await asyncio.gather(
+            client.get(f'{root}/journal'),
+            client.get(f'{root}/witness'),
+            client.post(f'{root}/journal?first=1'),
+            client.post(f'{root}/witness?first=1'),
+            client.put(f'{root}/journal/fragments/' + 'a' * 64),
+            client.put(f'{root}/witness/fragments/' + 'a' * 64),
+            client.post(f'{root}/admissions/{run_id}', json={'origin': 'evaluation'}),
+            client.put(
+                f'{root}/ingress/{run_id}',
+                json={
+                    'phase': 'requested',
+                    'kind': 'run',
+                    'channel': 'agent_server_api',
+                    'run_requested': True,
+                    'run_id': str(run_id),
+                },
+            ),
+        )
+        assert [(r.status_code, r.headers.get('Retry-After')) for r in responses] == [
+            (503, '60')
+        ] * 8
+        assert s3.put_object.call_count == 2
+        for now, expected, probe_writes in [
+            (100.1, '60', 2),
+            (121.25, '39', 2),
+            (159.9, '1', 2),
+            (160.0, '60', 4),
+        ]:
+            clock.return_value = now
+            response = await client.get(f'{root}/journal')
+            assert response.status_code == 503
+            assert response.headers['Retry-After'] == expected
+            assert s3.put_object.call_count == probe_writes
+    assert caplog.text.count('The backend ignored a write precondition.') == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('lookup', 'status', 'marker'),
