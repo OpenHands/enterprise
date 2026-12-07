@@ -160,7 +160,18 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
     # The clone's git data holds the authenticated remote URL, and every member
     # can download the bundle.
     if '.git' in (part.lower() for part in entrypoint.relative_to(root).parts):
-        raise ValueError('entrypoint resolves into the git data')
+        logger.warning(
+            'Refused canvas app %r: its entrypoint %r points into the git data',
+            manifest.name,
+            manifest.entrypoint,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "The app entrypoint must not point into the repository's "
+                '.git directory.'
+            ),
+        )
     if entrypoint.stat().st_size > MAX_BUNDLE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

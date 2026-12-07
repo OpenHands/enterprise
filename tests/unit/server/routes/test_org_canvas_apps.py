@@ -365,6 +365,7 @@ class TestInstallOrgCanvasApp:
 
         # Assert
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert '.git directory' in response.json()['detail']
         store.create.assert_not_called()
 
     def test_source_with_embedded_credentials_is_refused(self, mock_app, org_id):
