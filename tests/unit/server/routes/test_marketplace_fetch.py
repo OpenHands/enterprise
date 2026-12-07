@@ -4,9 +4,13 @@
 ``url.<base>.insteadOf``, so the unmodified fetch code runs end to end.
 """
 
+import base64
 import json
 import os
 import subprocess
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,6 +19,8 @@ import pytest
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.skills_router import (
     _clone_marketplace_repo,
+    _fetch_marketplace_files,
+    _is_preview_file,
     get_marketplace_skills,
 )
 from server.routes.org_canvas_apps import (
@@ -280,3 +286,96 @@ async def test_canvas_symlinked_entrypoint_is_not_followed(remote, user_context)
     assert not (clone_dir / 'extension.js').exists()
     with pytest.raises(ValueError):
         _read_package(clone_dir, None)
+
+
+TOKEN = 'ghp_installer_token'
+
+
+@pytest.fixture
+def authenticated_url(remote, monkeypatch) -> Iterator[str]:
+    """``remote`` over smart HTTP, answering only requests that carry TOKEN."""
+    expected = 'Basic ' + base64.b64encode(f'x-access-token:{TOKEN}'.encode()).decode()
+
+    class GitHttpBackend(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.headers.get('Authorization') != expected:
+                self.send_response(401)
+                self.send_header('WWW-Authenticate', 'Basic realm="git"')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            path, _, query = self.path.partition('?')
+            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            out = subprocess.run(
+                ['git', 'http-backend'],
+                input=body,
+                capture_output=True,
+                check=True,
+                env={
+                    **os.environ,
+                    'GIT_PROJECT_ROOT': str(remote.parent),
+                    'GIT_HTTP_EXPORT_ALL': '1',
+                    'GIT_PROTOCOL': self.headers.get('Git-Protocol', ''),
+                    'PATH_INFO': path,
+                    'QUERY_STRING': query,
+                    'REQUEST_METHOD': self.command,
+                    'CONTENT_TYPE': self.headers.get('Content-Type', ''),
+                    'CONTENT_LENGTH': str(len(body)),
+                    'HTTP_CONTENT_ENCODING': self.headers.get('Content-Encoding', ''),
+                },
+            ).stdout
+            head, _, payload = out.partition(b'\r\n\r\n')
+            headers = dict(line.split(': ', 1) for line in head.decode().split('\r\n'))
+            self.send_response(int(headers.pop('Status', '200').split()[0]))
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_POST = do_GET
+
+    # A credential helper on the test machine (a keychain) must not store or
+    # supply the token.
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '2')
+    monkeypatch.setenv('GIT_CONFIG_KEY_1', 'credential.helper')
+    monkeypatch.setenv('GIT_CONFIG_VALUE_1', '')
+    monkeypatch.setenv('GIT_TERMINAL_PROMPT', '0')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), GitHttpBackend)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host, port = server.server_address[:2]
+    yield f'http://x-access-token:{TOKEN}@{host}:{port}/{remote.name}'
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pinned', [False, True], ids=['branch', 'pinned-sha'])
+async def test_the_token_reaches_the_host_but_is_not_stored_in_the_clone(
+    authenticated_url, remote, tmp_path, pinned
+):
+    sha = write(remote, {'skills/a/SKILL.md': SKILL.format(name='a')})
+    dest = tmp_path / 'clone'
+
+    await _fetch_marketplace_files(
+        clone_url=authenticated_url,
+        ref=sha if pinned else None,
+        pinned_sha=sha if pinned else None,
+        env=None,
+        dest=dest,
+        repo_path=None,
+        select=_is_preview_file,
+        expand=None,
+        max_file_bytes=MB,
+    )
+
+    # The host only answers requests carrying the token.
+    assert (dest / 'skills/a/SKILL.md').read_text() == SKILL.format(name='a')
+    assert [
+        str(f.relative_to(dest))
+        for f in dest.rglob('*')
+        if f.is_file() and TOKEN.encode() in f.read_bytes()
+    ] == []
