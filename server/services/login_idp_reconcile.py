@@ -11,6 +11,10 @@ installation currently has, and creates a missing row. It never changes or
 re-enables an existing row, so an admin who disabled or edited one keeps that
 choice. To stop offering a provider, disable its row: a deleted row comes back
 at the next start while its setting is still on.
+
+A row is created only if Keycloak has an enabled identity provider under the
+row's alias: a button that leads to a missing or disabled identity provider
+cannot sign anyone in.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import os
 from urllib.parse import urlparse
 
+from keycloak.exceptions import KeycloakGetError
 from pydantic import SecretStr
 from sqlalchemy import ColumnElement, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth import constants
+from server.auth.keycloak_manager import get_keycloak_admin
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import OAuthProviderDetails, SamlProviderDetails
 from storage.database import a_session_maker
@@ -90,6 +96,29 @@ def _keycloak_login_details(
     )
 
 
+async def _keycloak_idp_enabled(alias: str) -> bool:
+    """Whether Keycloak has an enabled identity provider ``alias``.
+
+    A failed lookup raises instead of answering, so that an unreachable
+    Keycloak never reads as "disabled" or "enabled".
+    """
+    try:
+        identity_provider = await get_keycloak_admin().a_get_idp(alias)
+    except KeycloakGetError as exc:
+        if exc.response_code != 404:
+            raise
+        logger.warning(
+            'login_idp_reconcile_keycloak_idp_missing', extra={'idp_hint': alias}
+        )
+        return False
+    enabled = identity_provider['enabled']
+    if not enabled:
+        logger.info(
+            'login_idp_reconcile_keycloak_idp_disabled', extra={'idp_hint': alias}
+        )
+    return enabled
+
+
 def _routes_to_hint(hint: str) -> ColumnElement[bool]:
     return (
         AuthProvider.details['authorization_url']
@@ -116,6 +145,8 @@ async def _ensure_enterprise_sso_row(
             _routes_to_hint(_ENTERPRISE_SSO_HINT),
         ),
     ):
+        return False
+    if not await _keycloak_idp_enabled(_ENTERPRISE_SSO_HINT):
         return False
 
     session.add(
@@ -160,6 +191,8 @@ async def _ensure_azure_devops_row(session: AsyncSession, realm_base_url: str) -
             _routes_to_hint(_AZURE_DEVOPS_HINT),
         ),
     ):
+        return False
+    if not await _keycloak_idp_enabled(_AZURE_DEVOPS_HINT):
         return False
 
     session.add(

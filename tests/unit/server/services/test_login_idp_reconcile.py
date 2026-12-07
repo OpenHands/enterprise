@@ -6,6 +6,7 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
+from keycloak.exceptions import KeycloakGetError
 from sqlalchemy import select
 
 from openhands.app_server.integrations.service_types import ProviderType
@@ -26,6 +27,33 @@ def keycloak_settings(monkeypatch):
     monkeypatch.setattr(constants, 'ENABLE_ENTERPRISE_SSO', '')
     monkeypatch.setattr(constants, 'AZURE_DEVOPS_CLIENT_ID', '')
     monkeypatch.delenv('ENTERPRISE_SSO_DISPLAY_NAME', raising=False)
+
+
+class FakeKeycloakAdmin:
+    """The realm's identity providers, answering like Keycloak's admin API."""
+
+    def __init__(self) -> None:
+        self.identity_providers: dict[str, bool] = {
+            'enterprise_sso': True,
+            'azure_devops': True,
+        }
+        self.failure: KeycloakGetError | None = None
+        self.looked_up: list[str] = []
+
+    async def a_get_idp(self, idp_alias: str) -> dict:
+        self.looked_up.append(idp_alias)
+        if self.failure is not None:
+            raise self.failure
+        if idp_alias not in self.identity_providers:
+            raise KeycloakGetError('Identity provider not found', response_code=404)
+        return {'alias': idp_alias, 'enabled': self.identity_providers[idp_alias]}
+
+
+@pytest.fixture(autouse=True)
+def keycloak_admin():
+    admin = FakeKeycloakAdmin()
+    with patch('server.services.login_idp_reconcile.get_keycloak_admin', lambda: admin):
+        yield admin
 
 
 @pytest.fixture(autouse=True)
@@ -308,3 +336,87 @@ async def test_concurrent_runs_create_one_row(monkeypatch, session_maker):
 
     assert sorted(len(created) for created in results) == [0, 0, 0, 2]
     assert len(_login_rows(session_maker)) == 2
+
+
+@pytest.mark.parametrize(
+    'alias, setting, existing',
+    [
+        ('enterprise_sso', ('ENABLE_ENTERPRISE_SSO', 'true'), None),
+        ('azure_devops', ('AZURE_DEVOPS_CLIENT_ID', 'az-client'), _git_row),
+    ],
+)
+async def test_no_row_when_keycloak_disables_the_identity_provider(
+    monkeypatch, session_maker, keycloak_admin, alias, setting, existing
+):
+    monkeypatch.setattr(constants, *setting)
+    if existing:
+        existing(session_maker)
+    keycloak_admin.identity_providers[alias] = False
+
+    assert await reconcile_login_idps() == []
+    assert _login_rows(session_maker) == []
+
+    keycloak_admin.identity_providers[alias] = True
+    assert await reconcile_login_idps() == [alias]
+
+
+@pytest.mark.parametrize(
+    'alias, setting, existing',
+    [
+        ('enterprise_sso', ('ENABLE_ENTERPRISE_SSO', 'true'), None),
+        ('azure_devops', ('AZURE_DEVOPS_CLIENT_ID', 'az-client'), _git_row),
+    ],
+)
+async def test_no_row_when_keycloak_has_no_such_identity_provider(
+    monkeypatch, session_maker, keycloak_admin, alias, setting, existing
+):
+    monkeypatch.setattr(constants, *setting)
+    if existing:
+        existing(session_maker)
+    del keycloak_admin.identity_providers[alias]
+
+    assert await reconcile_login_idps() == []
+    assert _login_rows(session_maker) == []
+
+
+async def test_a_disabled_identity_provider_only_blocks_its_own_row(
+    monkeypatch, session_maker, keycloak_admin
+):
+    monkeypatch.setattr(constants, 'ENABLE_ENTERPRISE_SSO', 'true')
+    monkeypatch.setattr(constants, 'AZURE_DEVOPS_CLIENT_ID', 'az-client')
+    _git_row(session_maker)
+    keycloak_admin.identity_providers['enterprise_sso'] = False
+
+    assert await reconcile_login_idps() == ['azure_devops']
+
+
+async def test_a_failed_keycloak_lookup_creates_nothing_and_raises(
+    monkeypatch, session_maker, keycloak_admin
+):
+    monkeypatch.setattr(constants, 'ENABLE_ENTERPRISE_SSO', 'true')
+    keycloak_admin.failure = KeycloakGetError('boom', response_code=500)
+
+    with pytest.raises(KeycloakGetError):
+        await reconcile_login_idps()
+
+    assert _login_rows(session_maker) == []
+
+
+async def test_keycloak_is_not_asked_when_the_rows_already_exist(
+    monkeypatch, session_maker, keycloak_admin
+):
+    monkeypatch.setattr(constants, 'ENABLE_ENTERPRISE_SSO', 'true')
+    monkeypatch.setattr(constants, 'AZURE_DEVOPS_CLIENT_ID', 'az-client')
+    _git_row(session_maker)
+    await reconcile_login_idps()
+    keycloak_admin.looked_up.clear()
+
+    assert await reconcile_login_idps() == []
+
+    assert keycloak_admin.looked_up == []
+
+
+async def test_keycloak_is_not_asked_when_no_setting_is_on(keycloak_admin):
+    await reconcile_login_idps()
+
+    assert keycloak_admin.looked_up == []
