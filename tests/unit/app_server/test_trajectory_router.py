@@ -5,15 +5,21 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from botocore.exceptions import ClientError
 from fastapi import FastAPI, HTTPException
-from google.api_core.exceptions import Forbidden, ServiceUnavailable
+from google.api_core.exceptions import (
+    Forbidden,
+    NotFound,
+    PreconditionFailed,
+    ServiceUnavailable,
+)
 from google.auth.exceptions import RefreshError
+from google.cloud import storage
 from sqlalchemy import select
 
 from openhands.app_server import trajectory_archive
@@ -1058,9 +1064,134 @@ async def test_concurrent_first_batch_retries_to_same_watermark(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('versioned', [False, True])
+@pytest.mark.parametrize('head_survives', [True, False])
+async def test_watermark_rechecks_a_gcs_head_after_its_generation_disappears(
+    monkeypatch, tmp_path, head_survives
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    batches = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_batches'
+    )
+    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
+    )
+    local = archive.DirectoryStore(tmp_path / 'archive')
+    journal = journal_type.Journal(tmp_path / 'spool', str(info.id))
+    for after in range(2):
+        journal.append('test_record', {'index': after})
+        data, _ = batches.batch_after(journal, after)
+        batches.commit_batch(local, str(info.id), after + 1, data)
+    head_key = f'shadow/v1/{info.id}/head.json'
+    verified = local.head(head_key)
+    through, checksum = batches.archive_checkpoint(local, str(info.id))
+    bucket = Mock(spec=storage.Bucket)
+    old_meta, old_data = Mock(generation=17), Mock()
+    old_data.download_as_bytes.side_effect = NotFound('old generation disappeared')
+    new_meta, new_data = Mock(generation=18), Mock()
+    new_data.download_as_bytes.return_value = verified.data
+    if not head_survives:
+        new_meta.reload.side_effect = NotFound('head disappeared')
+        bucket.list_blobs.return_value = []
+    bucket.blob.side_effect = [old_meta, old_data, new_meta, new_data]
+    cloud = trajectory_archive.GoogleCloudArchive(bucket, 'capture')
+    local_head = local.head
+
+    def head(key):
+        if key == head_key:
+            return cloud.head(key)
+        if not head_survives and key.endswith('/published.json'):
+            return None
+        return local_head(key)
+
+    monkeypatch.setattr(local, 'head', head)
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: local)
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.get(
+            f'/webhooks/trajectories/{info.id}/{uuid4()}/journal',
+            params={'prefix': 'true'},
+        )
+    old_meta.reload.assert_called_once()
+    new_meta.reload.assert_called_once()
+    if head_survives:
+        assert response.status_code == 200
+        assert response.json() == {'acked_through': through, 'prefix_sha256': checksum}
+        new_data.download_as_bytes.assert_called_once()
+    else:
+        assert response.status_code == 503
+        assert 'acked_through' not in response.json()
+        new_data.download_as_bytes.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('provider_error', 'post_status'), [(NotFound, 503), (PreconditionFailed, 409)]
+)
+async def test_gcs_pin_failure_distinguishes_missing_and_conflicting_revisions(
+    monkeypatch, tmp_path, provider_error, post_status
+):
+    archive = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_archive'
+    )
+    batches = pytest.importorskip(
+        'openhands.agent_server.persistence.trajectory_batches'
+    )
+    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
+    info = AppConversationInfo(
+        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
+    )
+    local = archive.DirectoryStore(tmp_path / 'archive')
+    journal = journal_type.Journal(tmp_path / 'spool', str(info.id))
+    journal.append('test_record', {'index': 1})
+    data, _ = batches.batch_after(journal, 0)
+    batches.commit_batch(local, str(info.id), 1, data)
+    _, checksum = batches.archive_checkpoint(local, str(info.id))
+    head_key = f'shadow/v1/{info.id}/head.json'
+    head = local.head(head_key)
+
+    bucket = Mock(spec=storage.Bucket, client=MagicMock())
+    cloud = trajectory_archive.GoogleCloudArchive(bucket, 'capture')
+    bucket.blob.return_value.reload.side_effect = provider_error('pinned failure')
+
+    def check_pins(refs):
+        cloud.check_pins(ref.model_copy(update={'generation': '17'}) for ref in refs)
+
+    monkeypatch.setattr(local, 'check_pins', check_pins, raising=False)
+    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: local)
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    stream = f'/webhooks/trajectories/{info.id}/{uuid4()}/journal'
+    journal.append('test_record', {'index': 2})
+    tail, _ = batches.batch_after(journal, 1)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        read = await client.get(stream)
+        written = await client.post(
+            stream, params={'first': 2, 'prefix_sha256': checksum}, content=tail
+        )
+    assert read.status_code == 503
+    assert written.status_code == post_status
+    assert 'acked_through' not in read.json()
+    assert 'acked_through' not in written.json()
+    assert local.head(head_key) == head
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('versioned', 'missing_object'),
+    [(False, 'segment'), (True, 'segment'), (True, 'seal')],
+)
 async def test_sdk_upload_and_verified_read_through_minio(
-    tmp_path, monkeypatch, versioned
+    tmp_path, monkeypatch, versioned, missing_object
 ):
     endpoint = os.environ.get('TEST_TRAJECTORY_S3_ENDPOINT')
     if not endpoint:
@@ -1126,9 +1257,8 @@ async def test_sdk_upload_and_verified_read_through_minio(
         head_key = f'shadow/v1/{info.id}/head.json'
         head = store.head(head_key)
         assert head is not None
-        seal = archive.read_seal(
-            store, archive.ObjectRef.model_validate_json(head.data)
-        )
+        seal_ref = archive.ObjectRef.model_validate_json(head.data)
+        seal = archive.read_seal(store, seal_ref)
         assert seal.runs == {run: 'finished'}
         assert [
             item.record.sequence for item in archive.read_segments(store, seal)
@@ -1136,7 +1266,7 @@ async def test_sdk_upload_and_verified_read_through_minio(
             1,
             2,
         ]
-        ref = seal.segments[0].object
+        ref = seal_ref if missing_object == 'seal' else seal.segments[0].object
         assert ref.generation.startswith('version:') == versioned
         key = store._key(ref.key)
         s3.put_object(
@@ -1152,8 +1282,13 @@ async def test_sdk_upload_and_verified_read_through_minio(
         assert (await client.get(stream)).status_code == 503
         journal.append('test_record', {}, payloads=('tail',))
         tail, _ = publisher.batch_after(journal, 2)
-        response = await client.post(stream, params={'first': 3}, content=tail)
-        assert response.status_code == 409
+        response = await client.post(
+            stream,
+            params={'first': 3, 'prefix_sha256': seal.prefix_sha256},
+            content=tail,
+        )
+        assert response.status_code == (503 if versioned else 409)
+        assert 'acked_through' not in response.json()
         assert store.head(head_key) == head
 
     store.advance('cas-test.json', None, b'first')

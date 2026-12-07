@@ -219,6 +219,15 @@ class GoogleCloudArchive(_ArchivePrefix):
         return blob
 
     def head(self, key: str) -> 'Head | None':
+        try:
+            return self._read_head(key)
+        except FileNotFoundError as exc:
+            current = self._read_head(key)
+            if current is None:
+                raise OSError('Trajectory head changed during read') from exc
+            return current
+
+    def _read_head(self, key: str) -> 'Head | None':
         from openhands.agent_server.persistence.trajectory_archive import Head
 
         blob = self._blob(key)
@@ -241,10 +250,7 @@ class GoogleCloudArchive(_ArchivePrefix):
         generation = blob.generation
         if generation is None:
             raise ValueError('Trajectory object is missing its generation')
-        try:
-            data = self._read_generation(key, generation)
-        except FileNotFoundError as exc:
-            raise OSError('Trajectory head changed during read') from exc
+        data = self._read_generation(key, generation)
         return Head(str(generation), data)
 
     def advance(self, key: str, previous: 'Head | None', data: bytes) -> None:

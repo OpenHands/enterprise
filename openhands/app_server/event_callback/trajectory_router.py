@@ -17,7 +17,7 @@ from botocore.exceptions import (
     PartialCredentialsError,
 )
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from google.api_core.exceptions import Forbidden, GoogleAPIError, Unauthorized
+from google.api_core.exceptions import Forbidden, GoogleAPIError, NotFound, Unauthorized
 from google.auth.exceptions import (
     DefaultCredentialsError,
     GoogleAuthError,
@@ -734,6 +734,14 @@ async def post_batch(
             require_prefix=True,
         )
     except ArchiveGap as exc:
+        cause = exc.__cause__
+        if isinstance(cause, FileNotFoundError):
+            cause = cause.__cause__
+        if isinstance(cause, NotFound) or (
+            isinstance(cause, ClientError)
+            and cause.response.get('ResponseMetadata', {}).get('HTTPStatusCode') == 404
+        ):
+            raise _retryable('Trajectory archive is unavailable', cause) from exc
         raise HTTPException(
             status.HTTP_409_CONFLICT, 'Trajectory range conflicts'
         ) from exc
