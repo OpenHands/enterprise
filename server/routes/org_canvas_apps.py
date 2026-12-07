@@ -157,6 +157,10 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
             detail='Apps with a managed backend are not supported on this deployment.',
         )
     entrypoint = resolve_entrypoint(manifest, package_dir)
+    # The clone's git data holds the authenticated remote URL, and every member
+    # can download the bundle.
+    if '.git' in (part.lower() for part in entrypoint.relative_to(root).parts):
+        raise ValueError('entrypoint resolves into the git data')
     if entrypoint.stat().st_size > MAX_BUNDLE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
