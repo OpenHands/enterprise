@@ -5,8 +5,14 @@ GitLab token or mints a grant for one: the credential-helper and
 ``LookupSecret`` exchange (``GET /api/v1/webhooks/secrets``), the
 sandbox-scoped provider-secret lookup, and the conversation start.
 
-With the beta off every answer is "allowed" and nothing is read. With it on,
-a lookup failure denies.
+A sandbox's persisted GitLab access mode (``v1_remote_sandbox.gitlab_access``)
+is honored on every credential path whatever ``GITLAB_RELAY_ENABLED`` says:
+the deployment switch gates new brokered offers, relay traffic and new lease
+issuance, never whether a sandbox created brokered may start receiving its
+owner's GitLab credentials. A lookup failure denies, with the switch on or
+off. With the switch off, a sandbox without a row counts as direct: brokered
+rows are written only by the Runtime API backend and never change mode, and
+the broker-only org list is not applied.
 """
 
 from __future__ import annotations
@@ -31,14 +37,15 @@ SANDBOX_CLAIM = 'sandbox_id'
 async def gitlab_suppressed_for_sandbox(sandbox_id: str | None) -> bool:
     """Whether a sandbox must receive no GitLab credential at all.
 
-    True for a brokered sandbox and for any sandbox of an org where only
-    brokered GitLab access is allowed. False with the beta off. True when the
-    sandbox row cannot be read.
+    True for a brokered sandbox, whatever the deployment switch says, and,
+    with the switch on, for any sandbox of an org where only brokered GitLab
+    access is allowed. True when the sandbox row cannot be read. A missing row
+    (or no sandbox) is suppressed only with the switch on: with it off such a
+    sandbox was never brokered.
     """
-    if not is_gitlab_relay_enabled():
-        return False
+    relay_enabled = is_gitlab_relay_enabled()
     if not sandbox_id:
-        return True
+        return relay_enabled
     try:
         from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
 
@@ -47,7 +54,7 @@ async def gitlab_suppressed_for_sandbox(sandbox_id: str | None) -> bool:
         _logger.warning('gitlab_relay:sandbox_mode_lookup_failed', exc_info=True)
         return True
     if record is None:
-        return True
+        return relay_enabled
     if record.gitlab_access != SandboxGitLabAccess.DIRECT.value:
         return True
     return is_broker_enforced_for_org(record.credential_org_id)
@@ -63,10 +70,10 @@ async def scope_user_context_to_sandbox(user_context: object, sandbox_id: str) -
     For a sandbox that must receive no GitLab credential, the context then
     yields no GitLab token, handler, env var, named OAuth secret or
     authenticated URL. Raises ``GitLabCredentialScopeError`` when it would have
-    to and cannot. No-op with the beta off.
+    to and cannot. Applies with the deployment switch off too, so a sandbox
+    created brokered never turns direct (the context is still bound to the
+    sandbox, so its GitLab grants name it).
     """
-    if not is_gitlab_relay_enabled():
-        return
     suppressed = await gitlab_suppressed_for_sandbox(sandbox_id)
     scope = getattr(user_context, 'scope_gitlab_credentials', None)
     if callable(scope):
@@ -92,16 +99,24 @@ async def gitlab_grant_allowed(
 ) -> bool:
     """Whether a GitLab grant of ``user_id`` may be exchanged for a token.
 
-    A grant naming a sandbox is honored only for a direct sandbox of that
-    user outside any broker-only org. A grant naming none (minted before the
-    beta, or by an older runtime) cannot be tied to a sandbox, so it is
-    refused while its user has any brokered sandbox or belongs to a
-    broker-only org: a legacy grant must not reach a brokered sandbox's
-    project around the relay. ``org_id`` is the org an org-bound reference
-    names.
+    A grant naming a sandbox is honored only for a direct sandbox: with the
+    deployment switch on, a direct sandbox of that user outside any
+    broker-only org; with it off, a direct sandbox of that user or a legacy
+    sandbox with no stored row. A grant naming none cannot be tied to a sandbox,
+    so it is judged by its principal:
+
+    * an org-bound reference (``org_id``, signed for one org) is refused when
+      that org is broker-only or when its user has a brokered sandbox whose
+      credentials belong to that org. Memberships and brokered sandboxes of
+      other orgs do not matter: the reference reads that org's secrets only.
+    * a legacy reference (no org) is refused while its user has any brokered
+      sandbox or, with the switch on, belongs to a broker-only org.
+
+    Brokered sandboxes are counted whatever the switch says, so switching the
+    beta off never hands a brokered sandbox's project a direct credential.
+    Any lookup failure refuses.
     """
-    if not is_gitlab_relay_enabled():
-        return True
+    relay_enabled = is_gitlab_relay_enabled()
     try:
         from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
 
@@ -109,14 +124,21 @@ async def gitlab_grant_allowed(
             return False
         if sandbox_id is not None:
             record = await GitLabRelayLeaseStore.get_sandbox_record(sandbox_id)
+            if record is None:
+                return not relay_enabled
             return (
-                record is not None
-                and record.created_by_user_id == user_id
+                record.created_by_user_id == user_id
                 and record.gitlab_access == SandboxGitLabAccess.DIRECT.value
                 and not is_broker_enforced_for_org(record.credential_org_id)
             )
+        if org_id is not None:
+            return not await GitLabRelayLeaseStore.user_has_brokered_sandbox(
+                user_id, credential_org_id=org_id
+            )
         if await GitLabRelayLeaseStore.user_has_brokered_sandbox(user_id):
             return False
+        if not relay_enabled:
+            return True
         return not await _user_in_enforced_org(user_id)
     except Exception:
         _logger.warning('gitlab_relay:grant_policy_failed', exc_info=True)
@@ -126,11 +148,10 @@ async def gitlab_grant_allowed(
 async def is_gitlab_oauth_provider(oauth_provider_id: int) -> bool:
     """Whether a named OAuth secret's provider row is a GitLab provider.
 
-    True when the row cannot be read (with the beta on), so the caller treats
-    it as GitLab and applies the GitLab policy.
+    True when the row cannot be read, so the caller treats it as GitLab and
+    applies the GitLab policy. Answered with the deployment switch off too:
+    named OAuth secrets of a brokered sandbox stay withheld (OHE-4328).
     """
-    if not is_gitlab_relay_enabled():
-        return False
     try:
         from storage.auth_provider_details import OAuthProviderDetails
         from storage.auth_provider_store import AuthProviderStore

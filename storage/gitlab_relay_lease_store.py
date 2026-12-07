@@ -165,17 +165,19 @@ class GitLabRelayLeaseStore:
         )
 
     @staticmethod
-    async def user_has_brokered_sandbox(user_id: str) -> bool:
-        """Whether any sandbox row of ``user_id`` is brokered."""
+    async def user_has_brokered_sandbox(
+        user_id: str, *, credential_org_id: UUID | None = None
+    ) -> bool:
+        """Whether any sandbox row of ``user_id`` is brokered.
+
+        With ``credential_org_id``, only sandboxes whose credentials belong to
+        that org count (an org-bound reference reads that org's secrets only).
+        """
+        conditions = [
+            StoredSandbox.created_by_user_id == user_id,
+            StoredSandbox.gitlab_access == SandboxGitLabAccess.BROKERED.value,
+        ]
+        if credential_org_id is not None:
+            conditions.append(StoredSandbox.credential_org_id == credential_org_id)
         async with a_session_maker() as session:
-            return bool(
-                await session.scalar(
-                    select(
-                        exists().where(
-                            StoredSandbox.created_by_user_id == user_id,
-                            StoredSandbox.gitlab_access
-                            == SandboxGitLabAccess.BROKERED.value,
-                        )
-                    )
-                )
-            )
+            return bool(await session.scalar(select(exists().where(*conditions))))

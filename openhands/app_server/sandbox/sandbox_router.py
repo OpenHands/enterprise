@@ -46,6 +46,7 @@ from openhands.app_server.sandbox.sandbox_models import (
     StartedSandboxInfo,
 )
 from openhands.app_server.sandbox.sandbox_service import (
+    SandboxResumeOutcome,
     SandboxService,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
@@ -245,21 +246,28 @@ async def resume_sandbox_for_user(
     HTTP callers can return immediately; callers delivering a message can wait
     for credential bindings and conversation hydration before sending it.
     """
-    exists = await sandbox_service.resume_sandbox(sandbox_id)
-    if not exists:
+    outcome = await _resume_with_outcome(sandbox_service, sandbox_id)
+    if outcome == SandboxResumeOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
     await db_session.commit()
-    # A resumed sandbox runs on a new pod: its relay lease must not outlive
-    # the old one, whoever resumed it (OHE-4328).
-    await _revoke_gitlab_relay_lease(sandbox_id)
+    pod_changed = outcome != SandboxResumeOutcome.ALREADY_ACTIVE
+    if pod_changed:
+        # A resumed sandbox runs on a new pod: its relay lease must not
+        # outlive the old one, whoever resumed it (OHE-4328). A no-op resume
+        # keeps the pod, so its lease stays valid and is left alone.
+        await _revoke_gitlab_relay_lease(sandbox_id)
 
     try:
         user_info = await user_context.get_user_info()
-        # Who resumed matters only to a brokered GitLab sandbox (OHE-4328);
-        # with the beta off the restore is called exactly as before.
-        resume_options: dict[str, str | None] = {}
-        if _gitlab_relay_enabled():
+        # Who resumed matters only to a brokered GitLab sandbox whose pod
+        # changed (OHE-4328); otherwise, with the beta off, the restore is
+        # called exactly as before.
+        resume_options: dict[str, str | bool | None] = {}
+        if not pod_changed:
+            # Nothing to re-check or mint: the running pod keeps its lease.
+            resume_options['pod_changed'] = False
+        elif _gitlab_relay_enabled():
             resume_options['resumer_user_id'] = await user_context.get_user_id()
         # Restore even without a saved identity: the default one is applied.
         return asyncio.create_task(
@@ -286,19 +294,46 @@ def _gitlab_relay_enabled() -> bool:
     return is_gitlab_relay_enabled()
 
 
-def _resumer_options(resumer_user_id: str | None) -> dict[str, str]:
-    """``resumer_user_id`` as a keyword argument, only when there is one."""
-    return {} if resumer_user_id is None else {'resumer_user_id': resumer_user_id}
+def _resumer_options(
+    resumer_user_id: str | None, pod_changed: bool = True
+) -> dict[str, str | bool]:
+    """``resumer_user_id`` and ``pod_changed`` as keyword arguments, each only
+    when it differs from the default."""
+    options: dict[str, str | bool] = {}
+    if resumer_user_id is not None:
+        options['resumer_user_id'] = resumer_user_id
+    if not pod_changed:
+        options['pod_changed'] = False
+    return options
+
+
+async def _resume_with_outcome(
+    sandbox_service: SandboxService, sandbox_id: str
+) -> SandboxResumeOutcome:
+    """Resume, reporting whether this call moved the runtime (OHE-4328).
+
+    The outcome comes from the service's own decision point, the same runtime
+    read that decides whether to call the Runtime API, never from a separate
+    pre-read that a concurrent resume could invalidate. A service that is not
+    a ``SandboxService`` (or cannot tell) reports success as ``RESUMED``: a
+    pod change, the safe reading.
+    """
+    if isinstance(sandbox_service, SandboxService):
+        return await sandbox_service.resume_sandbox_with_outcome(sandbox_id)
+    if await sandbox_service.resume_sandbox(sandbox_id):
+        return SandboxResumeOutcome.RESUMED
+    return SandboxResumeOutcome.NOT_FOUND
 
 
 async def _revoke_gitlab_relay_lease(sandbox_id: str) -> None:
-    """Revoke a brokered sandbox's relay lease. No-op with the beta off.
+    """Revoke a sandbox's active relay lease after its pod changed.
 
-    A failure is logged: the relay also refuses the old lease, since its pod
-    UID no longer matches the sandbox's pod.
+    Done whatever ``GITLAB_RELAY_ENABLED`` says: a lease issued while the beta
+    was on must not survive a pod change made while it is off. A sandbox
+    without a lease (every direct one) matches no row. A failure is logged:
+    the relay also refuses the old lease, since its pod UID no longer matches
+    the sandbox's pod.
     """
-    if not _gitlab_relay_enabled():
-        return
     try:
         from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
 
@@ -316,9 +351,13 @@ async def _restore_git_user_settings_after_resume(
     git_user_name: str | None,
     git_user_email: str | None,
     resumer_user_id: str | None = None,
+    pod_changed: bool = True,
 ) -> None:
     """Restore Git identity and credentials after the sandbox's ephemeral home
     is recreated.
+
+    ``pod_changed`` is False after a no-op resume (the runtime was already
+    starting or running): a brokered sandbox then keeps its relay lease.
 
     Also re-sends the Codex credential bindings the resumed agent server waits
     for before it hydrates those conversations.
@@ -356,7 +395,9 @@ async def _restore_git_user_settings_after_resume(
                 git_user_email,
             )
             await _restore_git_credentials(
-                sandbox, workspace, **_resumer_options(resumer_user_id)
+                sandbox,
+                workspace,
+                **_resumer_options(resumer_user_id, pod_changed),
             )
     except Exception:
         _logger.warning(
@@ -370,6 +411,7 @@ async def _restore_git_credentials(
     sandbox: SandboxInfo,
     workspace: AsyncRemoteWorkspace,
     resumer_user_id: str | None = None,
+    pod_changed: bool = True,
 ) -> None:
     """Re-deliver the owner's git credential helpers to a resumed sandbox.
 
@@ -393,7 +435,9 @@ async def _restore_git_credentials(
         async with get_app_conversation_service(state) as service:
             if isinstance(service, LiveStatusAppConversationService):
                 await service.restore_git_credentials_after_resume(
-                    sandbox, workspace, **_resumer_options(resumer_user_id)
+                    sandbox,
+                    workspace,
+                    **_resumer_options(resumer_user_id, pod_changed),
                 )
     except Exception:
         _logger.warning(

@@ -344,15 +344,16 @@ def _gitlab_access_planning_needed(request: Any) -> bool:
 def _gitlab_grant_claims(user_context: UserContext) -> dict[str, str]:
     """Claims a GitLab grant carries for the brokered-GitLab policy (OHE-4328).
 
-    With the beta on and the sandbox known, the sandbox it was minted for, so
-    the exchange can honor it only for a direct sandbox. Empty otherwise, which
-    keeps grants unchanged with the beta off.
+    The sandbox it was minted for, once the context is bound to one, so the
+    exchange honors it only for a direct sandbox. Bound (and so claimed) with
+    the deployment switch off too: the grant must keep naming its sandbox for
+    the exchange to tell a direct sandbox from a brokered one. Empty for a
+    context bound to no sandbox.
     """
-    from server.gitlab_relay.config import is_gitlab_relay_enabled
     from server.gitlab_relay.policy import SANDBOX_CLAIM
 
     sandbox_id = getattr(user_context, 'gitlab_sandbox_id', None)
-    if not is_gitlab_relay_enabled() or not isinstance(sandbox_id, str):
+    if not isinstance(sandbox_id, str):
         return {}
     return {SANDBOX_CLAIM: sandbox_id}
 
@@ -360,13 +361,11 @@ def _gitlab_grant_claims(user_context: UserContext) -> dict[str, str]:
 async def _is_brokered_sandbox(sandbox_id: str) -> bool:
     """Whether a sandbox was created brokered (OHE-4328).
 
-    False with the beta off, without a lookup. True when the row cannot be
-    read, so an unknown sandbox is never reused or joined.
+    Read from the persisted access mode whatever ``GITLAB_RELAY_ENABLED``
+    says, so turning the beta off never lets a brokered sandbox be reused or
+    joined. True when the row cannot be read. A missing row counts as
+    brokered only with the beta on: with it off it was never created brokered.
     """
-    from server.gitlab_relay.config import is_gitlab_relay_enabled
-
-    if not is_gitlab_relay_enabled():
-        return False
     try:
         from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
 
@@ -374,7 +373,9 @@ async def _is_brokered_sandbox(sandbox_id: str) -> bool:
     except Exception:
         _logger.warning('gitlab_relay:sandbox_mode_lookup_failed', exc_info=True)
         return True
-    return record is None or record.gitlab_access != SandboxGitLabAccess.DIRECT.value
+    if record is None:
+        return _gitlab_relay_enabled()
+    return record.gitlab_access != SandboxGitLabAccess.DIRECT.value
 
 
 GITLAB_RELAY_LEASE_MASK_KEY = 'gitlab-relay'
@@ -416,7 +417,8 @@ async def _scope_gitlab_credentials(user_context: UserContext, sandbox_id: str) 
 
     A brokered sandbox, or any sandbox of a broker-only org, then receives no
     GitLab credential through this context. Fails closed: a context that
-    cannot withhold them must not serve such a sandbox. No-op with the beta off.
+    cannot withhold them must not serve such a sandbox. Applies with the beta
+    off too: the sandbox's persisted access mode decides.
     """
     from server.gitlab_relay.policy import (
         GitLabCredentialScopeError,
@@ -2210,6 +2212,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         sandbox: SandboxInfo,
         workspace: AsyncRemoteWorkspace,
         resumer_user_id: str | None = None,
+        pod_changed: bool = True,
     ) -> None:
         """Re-deliver this user's git credential helpers to a resumed sandbox.
 
@@ -2227,13 +2230,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         A brokered GitLab sandbox (OHE-4328) gets no GitLab helper. When its
         owner resumed it, the project and the owner's role are confirmed
-        again and a new lease, bound to the new pod, is delivered.
+        again and a new lease, bound to the new pod, is delivered. After a
+        no-op resume (``pod_changed`` False: the runtime was already starting
+        or running) its lease is still bound to the running pod, so it is
+        neither revoked, re-checked nor re-minted. A brokered sandbox gets no
+        GitLab helper whatever ``GITLAB_RELAY_ENABLED`` says; only a new
+        lease needs the beta on.
         """
         relay_lease = (
             await self._reissue_gitlab_relay_lease_after_resume(
                 sandbox, workspace, resumer_user_id
             )
-            if _gitlab_relay_enabled()
+            if pod_changed and _gitlab_relay_enabled()
             else None
         )
         # After the re-check above, which needs the owner's GitLab connection.
@@ -2275,12 +2283,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         sign-in is needed. Any failure leaves the sandbox without a lease
         (the relay then refuses it) and is logged, never raised.
         """
-        from server.gitlab_relay.config import (
-            gitlab_relay_base_url,
-            is_gitlab_relay_enabled,
-        )
+        from server.gitlab_relay.config import gitlab_relay_base_url
 
-        if not is_gitlab_relay_enabled():
+        if not _gitlab_relay_enabled():
             return None
         from server.gitlab_relay.launch import (
             gitlab_project_url,

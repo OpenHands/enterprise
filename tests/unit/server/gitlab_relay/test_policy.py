@@ -2,7 +2,7 @@
 
 import uuid
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -40,15 +40,22 @@ def owner(create_user):
 
 
 @pytest.fixture
+def beta_off(monkeypatch):
+    """The deployment kill switch: ``GITLAB_RELAY_ENABLED`` unset."""
+    monkeypatch.delenv('GITLAB_RELAY_ENABLED', raising=False)
+    monkeypatch.delenv('GITLAB_RELAY_ENFORCED_ORG_IDS', raising=False)
+
+
+@pytest.fixture
 def add_sandbox(async_session_maker, owner):
-    async def _add(access: SandboxGitLabAccess):
+    async def _add(access: SandboxGitLabAccess, credential_org_id=None):
         sandbox_id = f'sb-{uuid.uuid4().hex[:8]}'
         async with async_session_maker() as session:
             session.add(
                 StoredSandbox(
                     id=sandbox_id,
                     created_by_user_id=str(owner.id),
-                    credential_org_id=owner.current_org_id,
+                    credential_org_id=credential_org_id or owner.current_org_id,
                     sandbox_spec_id='spec',
                     gitlab_access=access.value,
                 )
@@ -59,18 +66,105 @@ def add_sandbox(async_session_maker, owner):
     return _add
 
 
-async def test_with_the_beta_off_nothing_is_read_and_everything_is_allowed(
-    monkeypatch,
+async def test_with_the_beta_off_a_never_brokered_user_keeps_direct_gitlab(
+    beta_off, owner, add_sandbox
 ):
-    monkeypatch.delenv('GITLAB_RELAY_ENABLED', raising=False)
+    """The kill switch leaves ordinary direct launches as they were."""
+    sandbox_id = await add_sandbox(SandboxGitLabAccess.DIRECT)
+
+    assert await policy.gitlab_grant_allowed(str(owner.id), sandbox_id=sandbox_id)
+    assert await policy.gitlab_grant_allowed(str(owner.id), sandbox_id=None)
+    assert await policy.gitlab_grant_allowed(
+        str(owner.id), sandbox_id=None, org_id=owner.current_org_id
+    )
+    assert not await policy.gitlab_suppressed_for_sandbox(sandbox_id)
+    # A sandbox without a row (another backend) was never brokered.
+    assert await policy.gitlab_grant_allowed(str(owner.id), sandbox_id='no-row')
+    assert not await policy.gitlab_suppressed_for_sandbox('no-row')
+    assert not await policy.gitlab_suppressed_for_sandbox(None)
+
+
+async def test_with_the_beta_off_a_brokered_sandbox_never_turns_direct(
+    beta_off, owner, add_sandbox
+):
+    """Rollback: the persisted access mode outlives the deployment switch."""
+    brokered = await add_sandbox(SandboxGitLabAccess.BROKERED)
+    direct = await add_sandbox(SandboxGitLabAccess.DIRECT)
+
+    # Token export and context suppression.
+    assert await policy.gitlab_suppressed_for_sandbox(brokered)
+    calls = []
+    context = SimpleNamespace(
+        scope_gitlab_credentials=lambda sid, suppressed: calls.append((sid, suppressed))
+    )
+    await policy.scope_user_context_to_sandbox(context, brokered)
+    await policy.scope_user_context_to_sandbox(context, direct)
+    assert calls == [(brokered, True), (direct, False)]
+    with pytest.raises(policy.GitLabCredentialScopeError):
+        await policy.scope_user_context_to_sandbox(object(), brokered)
+
+    # Grant exchange: a grant naming the brokered sandbox, and a legacy or
+    # org-bound grant of its user (provider-type and named OAuth references
+    # reach the same decision).
+    assert not await policy.gitlab_grant_allowed(str(owner.id), sandbox_id=brokered)
+    assert not await policy.gitlab_grant_allowed(str(owner.id), sandbox_id=None)
+    assert not await policy.gitlab_grant_allowed(
+        str(owner.id), sandbox_id=None, org_id=owner.current_org_id
+    )
+    # The user's direct sandbox keeps its own grants.
+    assert await policy.gitlab_grant_allowed(str(owner.id), sandbox_id=direct)
+
+
+async def test_with_the_beta_off_a_grant_for_another_users_direct_sandbox_is_refused(
+    beta_off, add_sandbox, create_user
+):
+    sandbox_id = await add_sandbox(SandboxGitLabAccess.DIRECT)
+    other = create_user()
+
+    assert not await policy.gitlab_grant_allowed(str(other.id), sandbox_id=sandbox_id)
+
+
+async def test_with_the_beta_off_lookup_failures_still_refuse(beta_off):
     with patch(
         'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.get_sandbox_record',
-        new=AsyncMock(side_effect=AssertionError('read')),
+        new=AsyncMock(side_effect=RuntimeError('db down')),
     ):
-        assert await policy.gitlab_grant_allowed('u', sandbox_id='sb')
-        assert await policy.gitlab_grant_allowed('u', sandbox_id=None)
-        assert not await policy.gitlab_suppressed_for_sandbox('sb')
-        assert not await policy.is_gitlab_oauth_provider(1)
+        assert not await policy.gitlab_grant_allowed('u', sandbox_id='sb')
+        assert await policy.gitlab_suppressed_for_sandbox('sb')
+    with patch(
+        'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.user_has_brokered_sandbox',
+        new=AsyncMock(side_effect=RuntimeError('db down')),
+    ):
+        assert not await policy.gitlab_grant_allowed('u', sandbox_id=None)
+
+
+async def test_with_the_beta_off_named_oauth_providers_are_still_classified(
+    beta_off,
+):
+    """The named OAuth path keeps recognizing GitLab rows with the switch off."""
+    from openhands.app_server.integrations.service_types import ProviderType
+    from storage.auth_provider_details import OAuthProviderDetails
+
+    gitlab_details = Mock(spec=OAuthProviderDetails)
+    gitlab_details.provider_type = ProviderType.GITLAB
+    jira_details = Mock(spec=OAuthProviderDetails)
+    jira_details.provider_type = 'jira'
+    rows = {
+        1: SimpleNamespace(details=gitlab_details),
+        2: SimpleNamespace(details=jira_details),
+    }
+    with patch(
+        'storage.auth_provider_store.AuthProviderStore.get_by_id',
+        new=AsyncMock(side_effect=lambda provider_id: rows.get(provider_id)),
+    ):
+        assert await policy.is_gitlab_oauth_provider(1)
+        assert not await policy.is_gitlab_oauth_provider(2)
+        assert not await policy.is_gitlab_oauth_provider(3)
+    with patch(
+        'storage.auth_provider_store.AuthProviderStore.get_by_id',
+        new=AsyncMock(side_effect=RuntimeError('db down')),
+    ):
+        assert await policy.is_gitlab_oauth_provider(7)
 
 
 async def test_a_grant_for_a_direct_sandbox_of_its_user_is_honored(
@@ -177,3 +271,84 @@ async def test_scoping_marks_a_brokered_sandbox_suppressed(beta_on, owner, add_s
     await policy.scope_user_context_to_sandbox(context, sandbox_id)
 
     assert calls == [(sandbox_id, True)]
+
+
+# --- org-bound references without a sandbox claim ----------------------------
+
+
+async def test_an_org_bound_reference_is_judged_by_its_own_org_only(
+    beta_on, monkeypatch, owner, add_sandbox
+):
+    """A brokered sandbox in one org restricts references signed for that org,
+    not references signed for an unaffected org of the same user."""
+    restricted = owner.current_org_id
+    unaffected = uuid.uuid4()
+    await add_sandbox(SandboxGitLabAccess.BROKERED, credential_org_id=restricted)
+    # A broker-only org elsewhere: unrelated to either reference.
+    monkeypatch.setenv('GITLAB_RELAY_ENFORCED_ORG_IDS', str(uuid.uuid4()))
+
+    with patch.object(
+        policy,
+        '_user_in_enforced_org',
+        new=AsyncMock(side_effect=AssertionError('other memberships read')),
+    ):
+        assert await policy.gitlab_grant_allowed(
+            str(owner.id), sandbox_id=None, org_id=unaffected
+        )
+        assert not await policy.gitlab_grant_allowed(
+            str(owner.id), sandbox_id=None, org_id=restricted
+        )
+    # A legacy reference names no org: any brokered sandbox still refuses it.
+    assert not await policy.gitlab_grant_allowed(str(owner.id), sandbox_id=None)
+
+
+async def test_an_org_bound_reference_is_refused_for_a_broker_only_org(
+    beta_on, monkeypatch, owner
+):
+    enforced = uuid.uuid4()
+    monkeypatch.setenv('GITLAB_RELAY_ENFORCED_ORG_IDS', str(enforced))
+
+    assert not await policy.gitlab_grant_allowed(
+        str(owner.id), sandbox_id=None, org_id=enforced
+    )
+    assert await policy.gitlab_grant_allowed(
+        str(owner.id), sandbox_id=None, org_id=uuid.uuid4()
+    )
+
+
+async def test_org_bound_references_follow_brokered_sandboxes_with_the_beta_off(
+    beta_off, owner, add_sandbox
+):
+    restricted = owner.current_org_id
+    await add_sandbox(SandboxGitLabAccess.BROKERED, credential_org_id=restricted)
+
+    assert not await policy.gitlab_grant_allowed(
+        str(owner.id), sandbox_id=None, org_id=restricted
+    )
+    assert await policy.gitlab_grant_allowed(
+        str(owner.id), sandbox_id=None, org_id=uuid.uuid4()
+    )
+
+
+async def test_an_org_bound_reference_fails_closed_without_db_state(beta_on):
+    with patch(
+        'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.user_has_brokered_sandbox',
+        new=AsyncMock(side_effect=RuntimeError('db down')),
+    ):
+        assert not await policy.gitlab_grant_allowed(
+            'u', sandbox_id=None, org_id=uuid.uuid4()
+        )
+
+
+async def test_an_org_bound_reference_keeps_its_sandbox_claim_checks(
+    beta_on, owner, add_sandbox, create_user
+):
+    sandbox_id = await add_sandbox(SandboxGitLabAccess.DIRECT)
+    other = create_user()
+
+    assert await policy.gitlab_grant_allowed(
+        str(owner.id), sandbox_id=sandbox_id, org_id=owner.current_org_id
+    )
+    assert not await policy.gitlab_grant_allowed(
+        str(other.id), sandbox_id=sandbox_id, org_id=owner.current_org_id
+    )

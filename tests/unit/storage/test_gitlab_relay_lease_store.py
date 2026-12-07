@@ -225,3 +225,14 @@ async def test_user_has_brokered_sandbox(owner, add_sandbox, create_user):
 
     assert await GitLabRelayLeaseStore.user_has_brokered_sandbox(str(owner.id))
     assert not await GitLabRelayLeaseStore.user_has_brokered_sandbox(str(other.id))
+
+
+async def test_user_has_brokered_sandbox_in_one_credential_org(owner, add_sandbox):
+    await add_sandbox(access=SandboxGitLabAccess.BROKERED)
+
+    assert await GitLabRelayLeaseStore.user_has_brokered_sandbox(
+        str(owner.id), credential_org_id=owner.current_org_id
+    )
+    assert not await GitLabRelayLeaseStore.user_has_brokered_sandbox(
+        str(owner.id), credential_org_id=uuid.uuid4()
+    )

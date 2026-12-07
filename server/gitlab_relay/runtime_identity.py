@@ -2,9 +2,9 @@
 
 Enterprise does not decide which pod is calling: the Runtime API does, from
 the pod UID it pinned at admission. This module defines the exact input the
-Runtime API must provide and refuses everything else. No Runtime API release
-provides it yet (see ``.pr/ohe-4328-handoff.md``): until one does, every lookup
-answers "unavailable" and the brokered path stays closed.
+Runtime API must provide and refuses everything else. A Runtime API that does
+not declare the capability below (every release before pod identity shipped)
+answers every lookup "unavailable", and the brokered path stays closed.
 
 Required Runtime API contract (version ``openhands.pod-identity/v1``):
 

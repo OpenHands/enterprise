@@ -121,6 +121,8 @@ async def principal(
         'storage.org_secrets_store',
         'storage.auth_provider_store',
         'storage.oauth_token_store',
+        # The brokered GitLab policy reads sandbox rows on redemption (OHE-4328).
+        'storage.gitlab_relay_lease_store',
     ):
         monkeypatch.setattr(f'{module}.a_session_maker', async_session_maker)
     monkeypatch.setattr('storage.encrypt_utils.get_jwt_service', lambda: JWT)

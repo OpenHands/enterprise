@@ -190,9 +190,23 @@ async def test_new_gitlab_grants_name_their_sandbox(beta_on):
     assert payloads['github'] == {'user_id': 'user-1', 'provider_type': 'github'}
 
 
-async def test_grants_are_unchanged_with_the_beta_off(beta_off):
+async def test_grants_name_their_sandbox_with_the_beta_off_too(beta_off):
+    """The exchange tells a direct sandbox from a brokered one by this claim,
+    so it is minted whatever the deployment switch says."""
     tokens = await _mint_git_credential_access_tokens_for_user(
         _mint_context('sb-1'), _jwt_service(), 'https://app/secrets'
+    )
+
+    assert json.loads(tokens['gitlab']) == {
+        'user_id': 'user-1',
+        'provider_type': 'gitlab',
+        'sandbox_id': 'sb-1',
+    }
+
+
+async def test_grants_of_an_unbound_context_are_unchanged(beta_off):
+    tokens = await _mint_git_credential_access_tokens_for_user(
+        _mint_context(None), _jwt_service(), 'https://app/secrets'
     )
 
     assert json.loads(tokens['gitlab']) == {
@@ -224,14 +238,75 @@ def test_the_lease_is_masked_like_the_helper_jwts():
 # --- the exchange endpoint judges every GitLab grant ------------------------
 
 
-async def test_the_exchange_is_unchanged_with_the_beta_off(beta_off):
+@pytest.mark.parametrize(
+    ('payload', 'sandbox_id'),
+    [
+        ({'provider_type': 'gitlab', 'sandbox_id': 'sb-brokered'}, 'sb-brokered'),
+        ({'provider_type': 'gitlab'}, None),
+        ({'oauth_provider_id': 1, 'sandbox_id': 'sb-brokered'}, 'sb-brokered'),
+        ({'oauth_provider_id': 1}, None),
+    ],
+)
+async def test_the_exchange_still_judges_gitlab_grants_with_the_beta_off(
+    beta_off, gitlab_oauth_is_provider_1, payload, sandbox_id
+):
+    """Rollback: both credential paths (provider token and named OAuth) keep
+    asking the persisted-mode policy after the kill switch is turned off."""
     with patch(
-        'server.gitlab_relay.policy.gitlab_grant_allowed', new=AsyncMock()
+        'server.gitlab_relay.policy.gitlab_grant_allowed',
+        new=AsyncMock(return_value=False),
     ) as policy:
-        assert await webhook_router._gitlab_grant_allowed(
-            {'provider_type': 'gitlab'}, 'u'
+        assert not await webhook_router._gitlab_grant_allowed(payload, 'u')
+
+    policy.assert_awaited_once_with('u', sandbox_id=sandbox_id, org_id=None)
+
+
+async def test_a_brokered_named_oauth_grant_reads_no_token_with_the_beta_off(
+    beta_off, gitlab_oauth_is_provider_1
+):
+    jwt_service = Mock()
+    jwt_service.verify_jws_token = Mock(
+        return_value={
+            'user_id': 'u',
+            'oauth_provider_id': 1,
+            'sandbox_id': 'sb-brokered',
+        }
+    )
+    with (
+        patch(
+            'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.get_sandbox_record',
+            new=AsyncMock(
+                return_value=SimpleNamespace(
+                    gitlab_access=SandboxGitLabAccess.BROKERED.value,
+                    created_by_user_id='u',
+                    credential_org_id=None,
+                )
+            ),
+        ),
+        patch.object(webhook_router, '_resolve_user_context', new=AsyncMock()) as ctx,
+    ):
+        with pytest.raises(HTTPException) as refused:
+            await webhook_router.get_secret(
+                access_token='lookup-jwt', jwt_service=jwt_service
+            )
+
+    assert refused.value.status_code == 403
+    ctx.assert_not_awaited()
+
+
+async def test_an_org_bound_saved_gitlab_token_is_judged(beta_off):
+    with patch(
+        'server.gitlab_relay.policy.gitlab_grant_allowed',
+        new=AsyncMock(return_value=False),
+    ) as policy:
+        assert not await webhook_router._gitlab_grant_allowed(
+            {'secret_name': 'gitlab_token'}, 'u', org_id='org-1'
         )
-    policy.assert_not_awaited()
+        assert await webhook_router._gitlab_grant_allowed(
+            {'secret_name': 'JIRA_TOKEN'}, 'u', org_id='org-1'
+        )
+
+    policy.assert_awaited_once_with('u', sandbox_id=None, org_id='org-1')
 
 
 async def test_other_providers_are_not_judged(beta_on):
@@ -640,16 +715,67 @@ async def test_an_unreadable_sandbox_mode_counts_as_brokered(beta_on):
         assert await _is_brokered_sandbox('sb-1')
 
 
-async def test_sandbox_mode_is_not_read_with_the_beta_off(beta_off):
+@pytest.mark.parametrize(
+    ('record', 'brokered'),
+    [
+        (SimpleNamespace(gitlab_access='brokered'), True),
+        (SimpleNamespace(gitlab_access='direct'), False),
+        # No row: another backend's sandbox, never created brokered.
+        (None, False),
+    ],
+)
+async def test_the_persisted_mode_still_bars_reuse_with_the_beta_off(
+    beta_off, record, brokered
+):
     from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
         _is_brokered_sandbox,
     )
 
     with patch(
         'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.get_sandbox_record',
-        new=AsyncMock(side_effect=AssertionError('read')),
+        new=AsyncMock(return_value=record),
     ):
-        assert not await _is_brokered_sandbox('sb-1')
+        assert await _is_brokered_sandbox('sb-1') is brokered
+
+
+async def test_an_unreadable_sandbox_mode_counts_as_brokered_with_the_beta_off(
+    beta_off,
+):
+    from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
+        _is_brokered_sandbox,
+    )
+
+    with patch(
+        'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.get_sandbox_record',
+        new=AsyncMock(side_effect=RuntimeError('db down')),
+    ):
+        assert await _is_brokered_sandbox('sb-1')
+
+
+async def test_no_other_start_joins_a_brokered_sandbox_with_the_beta_off(beta_off):
+    sandbox_info = SimpleNamespace(id='sb-brokered', credential_org_id=None)
+    service = SimpleNamespace(
+        sandbox_service=SimpleNamespace(
+            get_sandbox=AsyncMock(return_value=sandbox_info)
+        ),
+        user_context=Mock(),
+        app_mode='oss',
+    )
+    with (
+        patch(
+            'openhands.app_server.app_conversation.live_status_app_conversation_service.get_credential_org_id',
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
+            'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.get_sandbox_record',
+            new=AsyncMock(return_value=SimpleNamespace(gitlab_access='brokered')),
+        ),
+    ):
+        stream = LiveStatusAppConversationService._wait_for_sandbox_start(
+            service, _start_task(sandbox_id='sb-brokered')
+        )
+        with pytest.raises(SandboxError, match='brokered'):
+            await stream.__anext__()
 
 
 # --- start-time policy --------------------------------------------------------
@@ -890,9 +1016,13 @@ async def test_resume_does_not_touch_the_relay_with_the_beta_off(beta_off):
     service = _restore_service(reissue=Mock(side_effect=AssertionError('called')))
     sandbox = SimpleNamespace(id='sb-1')
 
-    await LiveStatusAppConversationService.restore_git_credentials_after_resume(
-        service, sandbox, Mock()
-    )
+    with patch(
+        'server.gitlab_relay.policy.gitlab_suppressed_for_sandbox',
+        new=AsyncMock(return_value=False),
+    ):
+        await LiveStatusAppConversationService.restore_git_credentials_after_resume(
+            service, sandbox, Mock()
+        )
 
     service._configure_git_credential_helpers.assert_not_awaited()
     service._mask_secrets_in_sandbox_conversations.assert_not_awaited()
@@ -935,11 +1065,13 @@ def _resume_user_context():
     return user_context
 
 
-async def _resume(user_context):
+async def _resume(user_context, sandbox_service=None):
     from unittest.mock import MagicMock
 
-    sandbox_service = AsyncMock()
-    sandbox_service.resume_sandbox.return_value = True
+    if sandbox_service is None:
+        # Not a SandboxService: its success counts as a pod change.
+        sandbox_service = AsyncMock()
+        sandbox_service.resume_sandbox.return_value = True
 
     def create_task(coroutine):
         coroutine.close()
@@ -961,7 +1093,9 @@ async def _resume(user_context):
     return restore, revoke
 
 
-async def test_a_resume_reads_nothing_new_with_the_beta_off(beta_off):
+async def test_a_resume_with_the_beta_off_restores_as_before_and_revokes(beta_off):
+    """With the beta off the restore is called exactly as before; a lease
+    issued while it was on still dies with its pod."""
     user_context = _resume_user_context()
 
     restore, revoke = await _resume(user_context)
@@ -970,7 +1104,7 @@ async def test_a_resume_reads_nothing_new_with_the_beta_off(beta_off):
         'sandbox-1', 'Resume Test User', 'resume@example.com'
     )
     user_context.get_user_id.assert_not_awaited()
-    revoke.assert_not_awaited()
+    revoke.assert_awaited_once_with('sandbox-1')
 
 
 async def test_a_resume_names_who_resumed_with_the_beta_on(beta_on):
@@ -990,3 +1124,173 @@ async def test_a_resume_names_who_resumed_with_the_beta_on(beta_on):
 def test_the_resumer_is_passed_on_only_when_known():
     assert sandbox_router._resumer_options(None) == {}
     assert sandbox_router._resumer_options('user-1') == {'resumer_user_id': 'user-1'}
+
+
+# --- a no-op resume keeps the running pod's lease -------------------------------
+
+
+def _outcome_service(*outcomes):
+    from openhands.app_server.sandbox.sandbox_service import SandboxService
+
+    sandbox_service = Mock(spec=SandboxService)
+    sandbox_service.resume_sandbox_with_outcome = AsyncMock(side_effect=outcomes)
+    sandbox_service.resume_sandbox = AsyncMock(
+        side_effect=AssertionError('the bool API hides the outcome')
+    )
+    return sandbox_service
+
+
+@pytest.mark.parametrize('beta', ['true', None])
+async def test_a_same_pod_resume_keeps_the_lease(monkeypatch, beta):
+    from openhands.app_server.sandbox.sandbox_service import SandboxResumeOutcome
+
+    if beta:
+        monkeypatch.setenv('GITLAB_RELAY_ENABLED', beta)
+    else:
+        monkeypatch.delenv('GITLAB_RELAY_ENABLED', raising=False)
+    user_context = _resume_user_context()
+
+    restore, revoke = await _resume(
+        user_context, _outcome_service(SandboxResumeOutcome.ALREADY_ACTIVE)
+    )
+
+    revoke.assert_not_awaited()
+    # No resumer: nothing is re-checked or minted for the running pod.
+    user_context.get_user_id.assert_not_awaited()
+    restore.assert_called_once_with(
+        'sandbox-1', 'Resume Test User', 'resume@example.com', pod_changed=False
+    )
+
+
+async def test_a_restart_resume_revokes_and_reissues(beta_on):
+    from openhands.app_server.sandbox.sandbox_service import SandboxResumeOutcome
+
+    user_context = _resume_user_context()
+
+    restore, revoke = await _resume(
+        user_context, _outcome_service(SandboxResumeOutcome.RESUMED)
+    )
+
+    revoke.assert_awaited_once_with('sandbox-1')
+    restore.assert_called_once_with(
+        'sandbox-1',
+        'Resume Test User',
+        'resume@example.com',
+        resumer_user_id='user-1',
+    )
+
+
+async def test_a_missing_sandbox_is_404_without_side_effects(beta_on):
+    from openhands.app_server.sandbox.sandbox_service import SandboxResumeOutcome
+
+    with pytest.raises(HTTPException) as missing:
+        await _resume(
+            _resume_user_context(),
+            _outcome_service(SandboxResumeOutcome.NOT_FOUND),
+        )
+
+    assert missing.value.status_code == 404
+
+
+async def test_concurrent_resumes_revoke_and_reissue_once(beta_on):
+    """Two resumes race on a paused sandbox: the one that wins the transition
+    revokes and reissues; the loser, told by the same decision point that the
+    runtime is already starting, keeps whatever lease the winner delivers."""
+    import asyncio
+
+    from openhands.app_server.sandbox.sandbox_service import (
+        SandboxResumeOutcome,
+        SandboxService,
+    )
+
+    state = {'status': 'paused'}
+    lock = asyncio.Lock()
+
+    async def resume_with_outcome(sandbox_id):
+        async with lock:  # the runtime API's conditional update
+            if state['status'] == 'paused':
+                state['status'] = 'starting'
+                return SandboxResumeOutcome.RESUMED
+            return SandboxResumeOutcome.ALREADY_ACTIVE
+
+    sandbox_service = Mock(spec=SandboxService)
+    sandbox_service.resume_sandbox_with_outcome = resume_with_outcome
+    restored = []
+
+    def create_task(coroutine):
+        coroutine.close()
+        return Mock()
+
+    with (
+        patch.object(
+            sandbox_router,
+            '_restore_git_user_settings_after_resume',
+            new=Mock(side_effect=lambda *a, **kw: restored.append(kw) or AsyncMock()()),
+        ),
+        patch.object(sandbox_router.asyncio, 'create_task', side_effect=create_task),
+        patch(
+            'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.revoke_for_sandbox',
+            new=AsyncMock(return_value=1),
+        ) as revoke,
+    ):
+        await asyncio.gather(
+            *(
+                sandbox_router.resume_sandbox(
+                    'sandbox-1', _resume_user_context(), sandbox_service, AsyncMock()
+                )
+                for _ in range(2)
+            )
+        )
+
+    revoke.assert_awaited_once_with('sandbox-1')
+    assert len(restored) == 2
+    assert {'pod_changed': False} in restored
+    assert {'resumer_user_id': 'user-1'} in restored
+
+
+async def test_a_same_pod_restore_neither_rechecks_nor_mints(beta_on):
+    service = _restore_service(reissue=AsyncMock(side_effect=AssertionError('mint')))
+    service.user_context.scope_gitlab_credentials = Mock()
+    sandbox = SimpleNamespace(id='sb-1')
+    with patch(
+        'server.gitlab_relay.policy.gitlab_suppressed_for_sandbox',
+        new=AsyncMock(return_value=True),
+    ):
+        await LiveStatusAppConversationService.restore_git_credentials_after_resume(
+            service, sandbox, Mock(), resumer_user_id='user-1', pod_changed=False
+        )
+
+    service._reissue_gitlab_relay_lease_after_resume.assert_not_awaited()
+    # Still a brokered sandbox: no GitLab helper either.
+    service.user_context.scope_gitlab_credentials.assert_called_once_with('sb-1', True)
+
+
+async def test_an_owner_resume_with_the_beta_off_issues_no_gitlab_helper(beta_off):
+    """Rollback: a brokered sandbox resumed after the kill switch gets no
+    GitLab credential-helper grant (and no new lease)."""
+    service = _restore_service(reissue=AsyncMock(side_effect=AssertionError('mint')))
+    context = AuthUserContext(user_auth=_user_auth())
+    service.user_context = context
+    service.jwt_service = _jwt_service()
+    service.web_url = 'https://app'
+    service._secret_lookup_url = Mock(return_value='https://app/secrets')
+    sandbox = SimpleNamespace(id='sb-brokered')
+    with patch(
+        'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.get_sandbox_record',
+        new=AsyncMock(
+            return_value=SimpleNamespace(
+                gitlab_access=SandboxGitLabAccess.BROKERED.value,
+                created_by_user_id='user-1',
+                credential_org_id=None,
+            )
+        ),
+    ):
+        await LiveStatusAppConversationService.restore_git_credentials_after_resume(
+            service, sandbox, Mock(), resumer_user_id='user-1'
+        )
+
+    assert context.gitlab_credentials_suppressed
+    [call] = service._configure_git_credential_helpers.await_args_list
+    tokens = call.args[1]
+    assert 'gitlab' not in tokens
+    assert 'github' in tokens

@@ -64,7 +64,10 @@ from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.types import SessionExpiredError
-from openhands.app_server.user.auth_user_context import AuthUserContext
+from openhands.app_server.user.auth_user_context import (
+    AuthUserContext,
+    is_gitlab_token_secret_name,
+)
 from openhands.app_server.user.specifiy_user_context import (
     ADMIN,
     USER_CONTEXT_ATTR,
@@ -714,21 +717,23 @@ async def _gitlab_grant_allowed(
 ) -> bool:
     """Whether a grant may be exchanged under the brokered-GitLab policy.
 
-    Applies only to grants for a GitLab token: a GitLab provider type, or a
-    named OAuth secret of a GitLab provider. Every other grant is allowed.
+    Applies only to grants for a GitLab token: a GitLab provider type, a
+    named OAuth secret of a GitLab provider, or (org-bound references only) a
+    custom secret saved as ``GITLAB_TOKEN``. Every other grant is allowed.
     Credential-helper and ``LookupSecret`` grants alike, minted by any
     runtime version: one without a ``sandbox_id`` claim is judged by its
-    user (OHE-4328).
+    principal (OHE-4328).
+
+    Evaluated with ``GITLAB_RELAY_ENABLED`` off too: a sandbox created
+    brokered keeps refusing GitLab grants after the deployment switch is
+    turned off (the policy reads its persisted access mode).
     """
-    from server.gitlab_relay.config import is_gitlab_relay_enabled
     from server.gitlab_relay.policy import (
         SANDBOX_CLAIM,
         gitlab_grant_allowed,
         is_gitlab_oauth_provider,
     )
 
-    if not is_gitlab_relay_enabled():
-        return True
     if 'provider_type' in payload:
         is_gitlab = payload['provider_type'] == ProviderType.GITLAB.value
     elif 'oauth_provider_id' in payload:
@@ -738,6 +743,8 @@ async def _gitlab_grant_allowed(
             )
         except (TypeError, ValueError):
             return False
+    elif 'secret_name' in payload:
+        is_gitlab = is_gitlab_token_secret_name(str(payload['secret_name']))
     else:
         return True
     if not is_gitlab:

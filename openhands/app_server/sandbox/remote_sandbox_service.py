@@ -43,6 +43,7 @@ from openhands.app_server.sandbox.sandbox_service import (
     LLM_API_KEY_REFRESH_HEADERS_VARIABLE,
     LLM_API_KEY_REFRESH_URL_VARIABLE,
     WEBHOOK_CALLBACK_VARIABLE,
+    SandboxResumeOutcome,
     SandboxService,
     SandboxServiceInjector,
 )
@@ -887,20 +888,38 @@ class RemoteSandboxService(SandboxService):
     async def resume_sandbox(self, sandbox_id: str) -> bool:
         """Resume a paused sandbox, or no-op when its runtime is already active.
 
+        True unless the sandbox is missing; see ``resume_sandbox_with_outcome``.
+        """
+        outcome = await self.resume_sandbox_with_outcome(sandbox_id)
+        return outcome != SandboxResumeOutcome.NOT_FOUND
+
+    async def resume_sandbox_with_outcome(
+        self, sandbox_id: str
+    ) -> SandboxResumeOutcome:
+        """Resume a paused sandbox, or no-op when its runtime is already active,
+        and say which happened.
+
         The runtime state is resolved BEFORE any side effect, so repeated
         requests for an active runtime never trigger sandbox-limit cleanup or a
         runtime API /resume call:
 
-        - no stored record, runtime 404, or runtime ``stopped``/unknown: return
-          False (the router answers 404: the sandbox is missing);
-        - runtime ``starting``/``running``: return True with no side effects;
-          the existing session key is neither returned nor rotated;
-        - runtime ``paused``/``error``: sandbox-limit cleanup, then /resume;
+        - no stored record, runtime 404, or runtime ``stopped``/unknown:
+          ``NOT_FOUND`` (the router answers 404: the sandbox is missing);
+        - runtime ``starting``/``running``: ``ALREADY_ACTIVE`` with no side
+          effects; the existing session key is neither returned nor rotated;
+        - runtime ``paused``/``error``: sandbox-limit cleanup, then /resume:
+          ``RESUMED``;
         - runtime API 409: re-check once (``_resolve_resume_conflict``), then
-          True, False, or a structured 409 ``SandboxError``;
+          ``ALREADY_ACTIVE`` (a concurrent resume won the transition: this
+          call changed nothing), ``NOT_FOUND``, or a structured 409
+          ``SandboxError``;
         - runtime API lookup/resume failure: 502 ``SandboxError``, unless a
-          re-check finds the runtime already ``starting``/``running`` (the
-          /resume response was lost): True.
+          re-check finds the runtime already ``starting``/``running`` (this
+          call's /resume response was lost): ``RESUMED``.
+
+        The outcome is decided from the same runtime read that decides
+        whether to call /resume, so a caller never needs a separate, racy
+        pre-read to tell a no-op from a pod change.
 
         Security: When a sandbox is resumed, the runtime-api generates a new
         session_api_key and returns it. This invalidates any previously leaked
@@ -908,25 +927,25 @@ class RemoteSandboxService(SandboxService):
         """
         stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
         await customer_gateway_hooks.assert_resume_allowed(
             stored_sandbox.credential_org_id, stored_sandbox.created_at
         )
 
         runtime_data = await self._get_runtime_for_resume(sandbox_id)
         if runtime_data is None:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
 
         status = self._get_sandbox_status_from_runtime(runtime_data)
         if status in _ACTIVE_SANDBOX_STATUSES:
             _logger.info(
                 f'Sandbox {sandbox_id} is already {status.value}; resume is a no-op'
             )
-            return True
+            return SandboxResumeOutcome.ALREADY_ACTIVE
         if status not in _RESUMABLE_SANDBOX_STATUSES:
             # stopped / unknown: the runtime is gone, which is distinct from a
             # state conflict.
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
 
         # Enforce sandbox limits only when a real paused-to-starting transition
         # is about to happen (this fetches the runtime API's global /list).
@@ -949,23 +968,25 @@ class RemoteSandboxService(SandboxService):
             )
         except httpx.HTTPError as e:
             if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                return True
+                return SandboxResumeOutcome.RESUMED
             raise SandboxError(
                 status_code=502,
                 detail=f'Runtime API resume failed for sandbox {sandbox_id}',
             ) from e
 
         if response.status_code == 404:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
         if response.status_code == 409:
-            return await self._resolve_resume_conflict(sandbox_id, response)
+            if await self._resolve_resume_conflict(sandbox_id, response):
+                return SandboxResumeOutcome.ALREADY_ACTIVE
+            return SandboxResumeOutcome.NOT_FOUND
         if response.status_code >= 400:
             _logger.warning(
                 f'Runtime API resume failed for sandbox {sandbox_id}: '
                 f'HTTP {response.status_code}'
             )
             if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                return True
+                return SandboxResumeOutcome.RESUMED
             raise SandboxError(
                 status_code=502,
                 detail=(
@@ -986,7 +1007,7 @@ class RemoteSandboxService(SandboxService):
                 f'Updated session_api_key_hash for sandbox {sandbox_id} after resume'
             )
 
-        return True
+        return SandboxResumeOutcome.RESUMED
 
     async def pause_sandbox(self, sandbox_id: str) -> bool:
         """Pause a running sandbox.
