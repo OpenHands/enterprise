@@ -14,7 +14,7 @@ from botocore.exceptions import ClientError
 from fastapi import FastAPI, HTTPException
 from google.api_core.exceptions import Forbidden, ServiceUnavailable
 from google.auth.exceptions import RefreshError
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 
 from openhands.app_server import trajectory_archive
 from openhands.app_server.app_conversation.app_conversation_models import (
@@ -29,6 +29,11 @@ from openhands.app_server.event_callback import (
     trajectory_ingress_outbox,
     trajectory_router,
     webhook_router,
+)
+from openhands.app_server.event_callback.trajectory_lifecycle import (
+    StoredTrajectoryLifecycle,
+    encode_deletion_marker,
+    publish_next_lifecycle,
 )
 
 
@@ -567,7 +572,9 @@ async def test_ingress_retries_an_unavailable_published_object(
 
 
 @pytest.mark.asyncio
-async def test_direct_completion_requires_prior_acceptance(monkeypatch, tmp_path):
+async def test_direct_completion_requires_prior_acceptance(
+    monkeypatch, tmp_path, app_db_session
+):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
     )
@@ -608,7 +615,7 @@ async def test_direct_completion_requires_prior_acceptance(monkeypatch, tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failed_write', ['put', 'advance'])
 async def test_sdk_drains_into_cloud_with_existing_auth_scope(
-    tmp_path, monkeypatch, failed_write
+    tmp_path, monkeypatch, failed_write, app_db_session
 ):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
@@ -737,7 +744,7 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
 
 @pytest.mark.asyncio
 async def test_receiver_keeps_capture_lineage_across_replacement_and_replay(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, app_db_session
 ):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
@@ -893,7 +900,7 @@ async def test_s3_watermark_distinguishes_a_missing_bucket_from_an_empty_archive
 
 
 @pytest.mark.asyncio
-async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
+async def test_deleted_ingress_flushes_to_minio_after_lifecycle_marker(
     monkeypatch, app_db_session, async_session_maker
 ):
     endpoint = os.environ.get('TEST_TRAJECTORY_S3_ENDPOINT')
@@ -932,11 +939,22 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
         assert all(
             gap.parked_reason == 'HTTP 503' and gap.retry_scheduled for gap in gaps
         )
-        sequence, matching_sequence = [gap.sequence for gap in gaps]
+        sequence = gaps[0].sequence
         conversation = await session.get(
             StoredConversationMetadata, str(ingress.conversation_id)
         )
         conversation.deleted_at = outage
+
+    await outbox.maintain_ingress_outbox()
+    retry_attempt = outage + timedelta(seconds=2)
+    assert await publish_next_lifecycle(
+        trajectory_router.publish_lifecycle_deletion, now=retry_attempt
+    )
+    async with async_session_maker() as session:
+        lifecycle_gap = await session.get(
+            StoredTrajectoryLifecycle, ('owner', ingress.conversation_id)
+        )
+        assert lifecycle_gap.reason == 'HTTP 503' and lifecycle_gap.published_at is None
 
     client = trajectory_router._get_shared_s3_client(endpoint)
     client.create_bucket(Bucket=bucket)
@@ -958,7 +976,12 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
     assert not await outbox.publish_next_ingress(publish, now=retry_at)
     assert await ingress.read('requested') == {'proof': 'expected'}
     assert await already_archived.read('requested') == {'proof': 'matching'}
-    assert await outbox.retry_deleted_ingress_gaps() == [sequence, matching_sequence]
+    assert await publish_next_lifecycle(
+        trajectory_router.publish_lifecycle_deletion, now=retry_at
+    )
+    marker_key = f'users/owner/trajectory-pilot/{ingress.conversation_id.hex}/lifecycle/conversation_deleted.json'
+    with client.get_object(Bucket=bucket, Key=marker_key)['Body'] as body:
+        assert body.read() == encode_deletion_marker(ingress.conversation_id, outage)
     assert await outbox.publish_next_ingress(publish, now=retry_at)
     assert await outbox.publish_next_ingress(publish, now=retry_at)
     async with async_session_maker() as session:
@@ -988,9 +1011,6 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
     assert await outbox.retry_parked_ingress(sequence)
     assert await outbox.publish_next_ingress(publish, now=retry_at)
     assert (await ingress.read_archive('requested'))['phase'] == 'requested'
-    assert not await outbox.publish_next_ingress(publish, now=retry_at)
-    assert await ingress.read_archive('accepted') is None
-    assert len(await outbox.retry_deleted_ingress_gaps()) == 1
     assert await outbox.publish_next_ingress(publish, now=retry_at)
     assert (await ingress.read_archive('accepted'))['phase'] == 'accepted'
     await outbox.maintain_ingress_outbox(now=retry_at)
@@ -1000,7 +1020,9 @@ async def test_deleted_ingress_can_flush_to_minio_after_explicit_repair(
 
 
 @pytest.mark.asyncio
-async def test_concurrent_first_batch_retries_to_same_watermark(tmp_path, monkeypatch):
+async def test_concurrent_first_batch_retries_to_same_watermark(
+    tmp_path, monkeypatch, app_db_session
+):
     archive = pytest.importorskip(
         'openhands.agent_server.persistence.trajectory_archive'
     )
@@ -1060,7 +1082,7 @@ async def test_concurrent_first_batch_retries_to_same_watermark(tmp_path, monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize('versioned', [False, True])
 async def test_sdk_upload_and_verified_read_through_minio(
-    tmp_path, monkeypatch, versioned
+    tmp_path, monkeypatch, versioned, app_db_session, async_session_maker
 ):
     endpoint = os.environ.get('TEST_TRAJECTORY_S3_ENDPOINT')
     if not endpoint:
@@ -1075,6 +1097,8 @@ async def test_sdk_upload_and_verified_read_through_minio(
     info = AppConversationInfo(
         id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
     )
+    async with async_session_maker.begin() as session:
+        session.add(StoredConversationMetadata(conversation_id=str(info.id)))
     bucket = f'trajectory-test-{uuid4().hex}'
     now = Mock(return_value=100)
     monkeypatch.setattr(trajectory_archive, 'monotonic', now)
@@ -1138,6 +1162,46 @@ async def test_sdk_upload_and_verified_read_through_minio(
         ]
         ref = seal.segments[0].object
         assert ref.generation.startswith('version:') == versioned
+        outbox = trajectory_ingress_outbox
+        async with async_session_maker.begin() as session:
+            marker = await session.get(
+                StoredTrajectoryLifecycle, ('test-user', info.id)
+            )
+            assert marker is not None and marker.published_at is None
+            if not versioned:
+                await session.execute(delete(StoredTrajectoryLifecycle))
+            deleted_at = datetime.now(UTC)
+            await session.execute(
+                update(StoredConversationMetadata)
+                .where(StoredConversationMetadata.conversation_id == str(info.id))
+                .values(deleted_at=deleted_at)
+            )
+        monkeypatch.delenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', raising=False)
+        await outbox.maintain_ingress_outbox()
+        if not versioned:
+            assert not await publish_next_lifecycle(
+                trajectory_router.publish_lifecycle_deletion
+            )
+            assert not await outbox.reconcile_deleted_lifecycle('wrong-owner', info.id)
+            assert await outbox.reconcile_deleted_lifecycle('test-user', info.id)
+        assert await publish_next_lifecycle(
+            trajectory_router.publish_lifecycle_deletion
+        )
+        root = f'users/test-user/trajectory-pilot/{info.id.hex}'
+        lifecycle = trajectory_router._configured_store(f'{root}/lifecycle')
+        deletion = lifecycle.head('conversation_deleted.json')
+        assert deletion is not None
+        assert deletion.data == encode_deletion_marker(info.id, deleted_at)
+        await trajectory_router.publish_lifecycle_deletion(
+            'test-user', info.id, deleted_at
+        )
+        with pytest.raises(HTTPException) as conflict:
+            await trajectory_router.publish_lifecycle_deletion(
+                'test-user', info.id, deleted_at + timedelta(seconds=1)
+            )
+        assert conflict.value.status_code == 409
+        assert lifecycle.head('conversation_deleted.json') == deletion
+        assert store.head(head_key) == head
         key = store._key(ref.key)
         s3.put_object(
             Bucket=bucket, Key=key, Body=store.get(ref) if versioned else b'replacement'
