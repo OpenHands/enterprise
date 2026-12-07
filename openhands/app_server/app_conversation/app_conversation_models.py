@@ -410,6 +410,21 @@ class AppConversationStartRequest(OpenHandsModel):
         ),
     )
     processors: list[EventCallbackProcessor] | None = Field(default=None)
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            'Hard cost ceiling in USD for this conversation, forwarded to the '
+            "agent-server's start request. The agent-server checks the "
+            "conversation's accumulated LLM cost after each agent step, so a step "
+            'can overshoot it; when it is reached the run stops with a '
+            '`MaxBudgetReached` error. Accumulated cost does not reset between '
+            'runs. Omit or null for no cap. Only supported for OpenHands agents: '
+            'an ACP agent launch with a cap is refused, and so is a launch in a '
+            'sandbox whose agent-server predates the field (openhands-sdk <1.59.0).'
+        ),
+    )
     llm_model: str | None = None
     # One-off launch override: run THIS conversation on a saved LLM profile (by
     # name) without activating it, like the in-conversation switch_profile.
