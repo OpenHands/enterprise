@@ -875,6 +875,9 @@ async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_los
     assert await outbox.enqueue_ingress(
         'owner', conversation, reference, 'accepted', {'proof': 'unpublished'}
     )
+    select_receipts = text(
+        'SELECT phase, evidence, published FROM trajectory_ingress_outbox ORDER BY phase'
+    )
     await asyncio.to_thread(
         postgres_testdb.run_alembic,
         test_database.server,
@@ -883,13 +886,7 @@ async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_los
         '233',
     )
     async with async_session_maker() as session:
-        rows = (
-            await session.execute(
-                text(
-                    'SELECT phase, evidence, published FROM trajectory_ingress_outbox ORDER BY phase'
-                )
-            )
-        ).all()
+        rows = (await session.execute(select_receipts)).all()
         assert rows == [
             ('accepted', {'proof': 'unpublished'}, False),
             ('requested', {'proof': 'published'}, True),
@@ -924,9 +921,21 @@ async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_los
         '231',
     )
     async with async_session_maker() as session:
-        assert (
-            await session.scalar(
-                text("SELECT to_regclass('trajectory_ingress_outbox')")
-            )
-            is None
-        )
+        rows = (await session.execute(select_receipts)).all()
+        assert rows == [
+            ('accepted', {'proof': 'unpublished'}, True),
+            ('requested', {'proof': 'published'}, True),
+        ]
+    await asyncio.to_thread(
+        postgres_testdb.run_alembic,
+        test_database.server,
+        test_database.name,
+        'upgrade',
+        'head',
+    )
+    assert await outbox.read_ingress('owner', conversation, reference, 'accepted') == {
+        'proof': 'unpublished'
+    }
+    assert await outbox.read_ingress('owner', conversation, reference, 'requested') == {
+        'proof': 'published'
+    }
