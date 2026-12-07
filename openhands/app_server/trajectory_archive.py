@@ -1,6 +1,7 @@
 import hashlib
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from functools import lru_cache
@@ -12,6 +13,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 import requests
+import urllib3
 from botocore.exceptions import BotoCoreError, ClientError
 from google.api_core.exceptions import (
     GoogleAPICallError,
@@ -35,9 +37,22 @@ class GCSArchiveDeadline:
     def __init__(self, seconds: float) -> None:
         self._end = monotonic() + seconds
         self._cancelled = Event()
+        self._lock = Lock()
+        self._aborts: list[Callable[[], None]] = []
 
     def cancel(self) -> None:
-        self._cancelled.set()
+        with self._lock:
+            self._cancelled.set()
+            aborts, self._aborts = self._aborts, []
+        for abort in aborts:
+            abort()
+
+    def abort_on_cancel(self, abort: Callable[[], None]) -> None:
+        with self._lock:
+            if not self._cancelled.is_set():
+                self._aborts.append(abort)
+                return
+        abort()
 
     def remaining(self) -> float:
         remaining = self._end - monotonic()
@@ -58,12 +73,49 @@ def _gcs_timeout() -> tuple[float, float]:
     return connect, remaining - connect
 
 
+def _abortable(response: requests.Response) -> Callable[[], None] | None:
+    raw = response.raw
+    if getattr(raw, 'connection', None) is None:
+        return None
+    lock = Lock()
+    attached = True
+    release = raw.release_conn
+
+    def release_conn() -> None:
+        nonlocal attached
+        with lock:
+            attached = False
+        release()
+
+    def abort() -> None:
+        # The pool may reuse the connection once released, so only shut it
+        # down while this response still owns it.
+        with lock:
+            if attached:
+                with suppress(OSError, RuntimeError, ValueError):
+                    raw.shutdown()
+
+    raw.release_conn = release_conn  # type: ignore[method-assign]
+    return abort
+
+
 class _GCSDeadlineSession(requests.Session):
     def send(
         self, request: requests.PreparedRequest, **kwargs: Any
     ) -> requests.Response:
         kwargs['timeout'] = _gcs_timeout()
-        return super().send(request, **kwargs)
+        deadline = gcs_archive_deadline.get()
+        if deadline is None:
+            return super().send(request, **kwargs)
+        stream = kwargs.get('stream', False)
+        kwargs['stream'] = True
+        response = super().send(request, **kwargs)
+        abort = _abortable(response)
+        if abort is not None:
+            deadline.abort_on_cancel(abort)
+        if not stream:
+            _ = response.content
+        return response
 
 
 class _GCSAuthorizedSession(AuthorizedSession, _GCSDeadlineSession):
@@ -192,7 +244,7 @@ class GoogleCloudArchive(_ArchivePrefix):
             if exc.code not in (404, 410, 412):
                 raise
             raise FileNotFoundError('Pinned trajectory object is unavailable') from exc
-        except OSError as exc:
+        except (OSError, urllib3.exceptions.HTTPError) as exc:
             raise GoogleAPIError('GCS trajectory read was interrupted') from exc
 
     def check_pins(self, refs: Iterable['ObjectRef']) -> None:

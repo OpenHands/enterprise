@@ -156,7 +156,7 @@ async def test_gcs_lineage_and_readback_share_one_deadline(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('cancelled', [False, True])
-async def test_slow_gcs_response_keeps_its_slot_and_cannot_continue(
+async def test_slow_gcs_response_releases_its_slot_at_the_deadline(
     gcs_receiver, gcs_backend, monkeypatch, cancelled
 ):
     transport, root, slots, _ = gcs_receiver
@@ -193,15 +193,41 @@ async def test_slow_gcs_response_keeps_its_slot_and_cannot_continue(
                 response = await asyncio.wait_for(pending, timeout=2)
                 assert response.status_code == 503
                 assert response.headers['Retry-After'] == '2'
-            assert slots.locked()
-            assert (await client.get(f'{root}/journal')).status_code == 503
+            async with asyncio.timeout(1):
+                while slots.locked():
+                    await asyncio.sleep(0.01)
+            assert not release.is_set()
             assert len(calls) == 1
         finally:
             release.set()
-        async with asyncio.timeout(3):
-            while slots.locked():
-                await asyncio.sleep(0.01)
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_gcs_body_reset_mid_download_is_retryable(gcs_receiver, gcs_backend):
+    transport, root, slots, _ = gcs_receiver
+    backend, _, calls = gcs_backend
+
+    def truncated_media(handler):
+        if 'alt' not in parse_qs(urlsplit(handler.path).query):
+            _json_reply(handler, 200, {'generation': '17', 'size': '64'})
+            return
+        handler.send_response(200)
+        handler.send_header('Content-Length', '64')
+        handler.end_headers()
+        handler.wfile.write(b'{"partial"')
+        handler.wfile.flush()
+        handler.close_connection = True
+
+    backend.reply = truncated_media
+    async with httpx.AsyncClient(
+        transport=transport, base_url='http://receiver'
+    ) as client:
+        response = await client.get(f'{root}/journal')
+    assert response.status_code == 503
+    assert response.headers['Retry-After'] == '2'
+    assert any('alt=media' in path for _, path, _ in calls)
+    assert not slots.locked()
 
 
 @pytest.mark.asyncio
