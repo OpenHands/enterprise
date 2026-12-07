@@ -1153,6 +1153,7 @@ async def test_watermark_rechecks_a_gcs_head_after_its_generation_disappears(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('app_db_session')
 @pytest.mark.parametrize(
     ('provider_error', 'post_status'), [(NotFound, 503), (PreconditionFailed, 409)]
 )

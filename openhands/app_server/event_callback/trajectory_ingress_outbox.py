@@ -411,8 +411,8 @@ async def reconcile_deleted_lifecycle(owner: str, conversation_id: UUID) -> bool
         ):
             return False
         registered = await session.get(marker, (owner, conversation_id)) is not None
-    if not registered and not await asyncio.to_thread(
-        _run_archive, verify_lifecycle_archive, owner, conversation_id
+    if not registered and not await _run_archive(
+        verify_lifecycle_archive, owner, conversation_id
     ):
         return False
     async with sessions.begin() as session:
