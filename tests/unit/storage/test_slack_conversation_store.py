@@ -3,6 +3,10 @@
 A thread is ``(channel_id, parent_id)``. Starts claim it with a pending row
 that only its owner can promote or release. Rows of threads that already had
 several rows when revision 232 ran have no status and are never changed.
+
+The holder keeps a heartbeat and must win ``begin_create`` before its start may
+ask for the conversation; a pending row never allowed to create is released
+once its holder is gone, which also fences that holder.
 """
 
 import asyncio
@@ -292,3 +296,195 @@ async def test_index_is_partial_on_status(async_session_maker):
     assert definition is not None
     assert 'UNIQUE' in definition
     assert 'status IS NOT NULL' in definition
+
+
+async def _age_heartbeat(async_session_maker, row_id: int) -> None:
+    """As if the row's holder had not shown it is alive for an hour."""
+    async with async_session_maker() as session:
+        await session.execute(
+            text(
+                'UPDATE slack_conversation SET heartbeat_at = now() - interval '
+                "'1 hour' WHERE id = :row_id"
+            ),
+            {'row_id': row_id},
+        )
+        await session.commit()
+
+
+async def _insert_pending_before_233(async_session_maker, conversation_id: str) -> int:
+    """A pending row as revision 232 code writes it: no heartbeat."""
+    async with async_session_maker() as session:
+        row_id = await session.scalar(
+            text(
+                'INSERT INTO slack_conversation (conversation_id, channel_id, '
+                'keycloak_user_id, parent_id, v1_enabled, status) '
+                'VALUES (:conversation_id, :channel_id, :owner, :parent_id, '
+                "true, 'pending') RETURNING id"
+            ),
+            {
+                'conversation_id': conversation_id,
+                'channel_id': CHANNEL,
+                'owner': OWNER,
+                'parent_id': PARENT,
+            },
+        )
+        await session.commit()
+    return row_id
+
+
+async def test_claim_records_a_heartbeat_and_no_create(store, async_session_maker):
+    claim = await _claim(store, 'conv-a')
+    assert claim.conversation is not None
+
+    (row,) = await _rows(async_session_maker)
+    assert row.heartbeat_at is not None
+    assert row.create_started_at is None
+    lookup = await store.lookup_thread(CHANNEL, PARENT)
+    assert (lookup.state, lookup.holder_stale) == (SlackThreadState.STARTING, False)
+
+    await _age_heartbeat(async_session_maker, claim.conversation.id)
+    assert (await store.lookup_thread(CHANNEL, PARENT)).holder_stale is True
+    assert await store.heartbeat_claim(claim.conversation.id, 'conv-a') is True
+    assert (await store.lookup_thread(CHANNEL, PARENT)).holder_stale is False
+
+
+async def test_begin_create_is_a_one_time_compare_and_set(store, async_session_maker):
+    claim = await _claim(store, 'conv-a')
+    assert claim.conversation is not None
+    row_id = claim.conversation.id
+
+    assert await store.begin_create(row_id, 'conv-other') is False
+    assert await store.begin_create(row_id, 'conv-a') is True
+    assert await store.begin_create(row_id, 'conv-a') is False
+
+    (row,) = await _rows(async_session_maker)
+    assert row.create_started_at is not None
+    assert row.status == SLACK_CONVERSATION_PENDING
+
+
+async def test_live_claim_before_create_is_not_released(store):
+    claim = await _claim(store, 'conv-a')
+    assert claim.conversation is not None
+
+    released = await store.release_abandoned_claim(
+        claim.conversation.id, 'conv-a', start_stopped=False
+    )
+
+    assert released is False
+    assert (
+        await store.lookup_thread(CHANNEL, PARENT)
+    ).state is SlackThreadState.STARTING
+
+
+@pytest.mark.parametrize('start_stopped', [False, True], ids=['stale', 'stopped'])
+async def test_abandoned_claim_before_create_is_released_and_its_holder_fenced(
+    store, async_session_maker, start_stopped
+):
+    old = await _claim(store, 'conv-old')
+    assert old.conversation is not None
+    if not start_stopped:
+        await _age_heartbeat(async_session_maker, old.conversation.id)
+
+    assert await store.release_abandoned_claim(
+        old.conversation.id, 'conv-old', start_stopped=start_stopped
+    )
+    new = await _claim(store, 'conv-new')
+    assert new.state is SlackThreadState.CLAIMED
+
+    # The paused old holder resumes: it can neither create nor touch the row.
+    assert await store.begin_create(old.conversation.id, 'conv-old') is False
+    assert await store.heartbeat_claim(old.conversation.id, 'conv-old') is False
+    assert await store.promote_claim(old.conversation.id, 'conv-old') is False
+    assert [r.conversation_id for r in await _rows(async_session_maker)] == ['conv-new']
+
+
+async def test_release_and_begin_create_race_has_one_winner(store, async_session_maker):
+    for attempt in range(5):
+        claim = await _claim(store, f'conv-{attempt}')
+        assert claim.conversation is not None
+        await _age_heartbeat(async_session_maker, claim.conversation.id)
+
+        created, released = await asyncio.gather(
+            store.begin_create(claim.conversation.id, f'conv-{attempt}'),
+            store.release_abandoned_claim(
+                claim.conversation.id, f'conv-{attempt}', start_stopped=False
+            ),
+        )
+
+        assert created != released
+        rows = await _rows(async_session_maker)
+        if created:
+            assert [r.create_started_at is not None for r in rows] == [True]
+            assert await store.release_claim(claim.conversation.id, f'conv-{attempt}')
+        else:
+            assert rows == []
+
+
+@pytest.mark.parametrize('start_stopped', [False, True], ids=['stale', 'stopped'])
+async def test_claim_allowed_to_create_is_never_released_automatically(
+    store, async_session_maker, start_stopped
+):
+    claim = await _claim(store, 'conv-a')
+    assert claim.conversation is not None
+    assert await store.begin_create(claim.conversation.id, 'conv-a')
+    await _age_heartbeat(async_session_maker, claim.conversation.id)
+
+    assert (
+        await store.release_abandoned_claim(
+            claim.conversation.id, 'conv-a', start_stopped=start_stopped
+        )
+        is False
+    )
+    assert [r.conversation_id for r in await _rows(async_session_maker)] == ['conv-a']
+
+
+async def test_pending_row_from_before_233_is_never_released_as_abandoned(
+    store, async_session_maker
+):
+    row_id = await _insert_pending_before_233(async_session_maker, 'conv-old')
+
+    lookup = await store.lookup_thread(CHANNEL, PARENT)
+    assert (lookup.state, lookup.holder_stale) == (SlackThreadState.STARTING, False)
+    assert (
+        await store.release_abandoned_claim(row_id, 'conv-old', start_stopped=True)
+        is False
+    )
+    assert [r.conversation_id for r in await _rows(async_session_maker)] == ['conv-old']
+
+
+async def test_stalled_claims_are_listed_but_never_removed(store, async_session_maker):
+    claim = await _claim(store, 'conv-a')
+    assert claim.conversation is not None
+    row_id = claim.conversation.id
+    assert await store.begin_create(row_id, 'conv-a')
+
+    # Its start is alive.
+    assert await store.list_stalled_claims() == []
+
+    await _age_heartbeat(async_session_maker, row_id)
+    assert [r.id for r in await store.list_stalled_claims()] == [row_id]
+    # Silence does not fence a holder past begin_create: it stays linked.
+    assert (
+        await store.release_abandoned_claim(row_id, 'conv-a', start_stopped=True)
+        is False
+    )
+    lookup = await store.lookup_thread(CHANNEL, PARENT)
+    assert (lookup.state, lookup.holder_stale) == (SlackThreadState.STARTING, True)
+
+
+async def test_rows_from_before_233_are_listed_and_active_rows_are_not(
+    store, async_session_maker
+):
+    legacy_id = await _insert_pending_before_233(async_session_maker, 'conv-old')
+    active = await store.claim_thread(
+        channel_id=CHANNEL,
+        parent_id='1700000000.000200',
+        conversation_id='conv-active',
+        keycloak_user_id=OWNER,
+        org_id=None,
+    )
+    assert active.conversation is not None
+    assert await store.promote_claim(active.conversation.id, 'conv-active')
+    await _age_heartbeat(async_session_maker, active.conversation.id)
+
+    assert [r.id for r in await store.list_stalled_claims()] == [legacy_id]

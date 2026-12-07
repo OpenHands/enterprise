@@ -1,7 +1,9 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+from typing import NoReturn
 from uuid import UUID, uuid4
 
 import httpx
@@ -140,8 +142,14 @@ def thread_routing_error(state: SlackThreadState) -> SlackError:
     code = {
         SlackThreadState.MAPPED: SlackErrorCode.THREAD_HAS_CONVERSATION,
         SlackThreadState.DUPLICATE: SlackErrorCode.THREAD_MAPPING_CONFLICT,
+        SlackThreadState.UNCONFIRMED: SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED,
     }.get(state, SlackErrorCode.THREAD_CONVERSATION_STARTING)
     return SlackError(code, log_context={'thread_state': state.value})
+
+
+# How often a start holding a thread's pending row shows it is alive. Well
+# under SLACK_CLAIM_STALE_AFTER, so a live start is never taken to be gone.
+SLACK_CLAIM_HEARTBEAT_SECONDS = 30.0
 
 
 class SlackStartOutcome(Enum):
@@ -171,6 +179,11 @@ def slack_start_outcome(
 
     ``stopped`` means the start will not continue: it ended in ERROR, or its
     generator raised.
+
+    This is the only evidence for rows written before revision 233. Newer rows
+    record in the database whether their start was allowed to create the
+    conversation (``create_started_at``), which is stronger: see
+    ``settle_starting_thread``.
     """
     if task.app_conversation_id is not None:
         if task.app_conversation_id.hex == conversation_id:
@@ -192,45 +205,271 @@ async def get_start_task(task_id: UUID) -> AppConversationStartTask | None:
         return await service.get_app_conversation_start_task(task_id)
 
 
-async def settle_starting_thread(lookup: SlackThreadLookup) -> SlackThreadLookup:
-    """Settle a thread whose conversation is still starting, if its start task has.
+async def get_conversation_owner(conversation_id: str) -> str | None:
+    """Who created the app conversation ``conversation_id``, or None if the app
+    server has no record of it.
 
-    The pending row is promoted when its start task shows the conversation
-    started, and released only when the start stopped before asking for a
-    conversation. Anything else (still running, an error after the
-    conversation was requested, no start task recorded yet, a task that cannot
-    be found or read) leaves the thread starting, so no second conversation can
-    start. The thread is then read again.
+    The record is saved only after the agent server accepted the create
+    request, so it proves the conversation exists. Its absence proves nothing:
+    the agent server may have created the conversation before the record was
+    saved.
     """
-    claim = lookup.conversation
-    if lookup.state is not SlackThreadState.STARTING or claim is None:
-        return lookup
+    from openhands.app_server.config import get_app_conversation_info_service
+    from openhands.app_server.user.specifiy_user_context import ADMIN
+
+    state = InjectorState()
+    setattr(state, USER_CONTEXT_ATTR, ADMIN)
+    async with get_app_conversation_info_service(state) as service:
+        info = await service.get_app_conversation_info(UUID(conversation_id))
+    if info is None:
+        return None
+    return info.created_by_user_id or ''
+
+
+async def get_slack_callback_threads(conversation_id: str) -> list[tuple[str, str]]:
+    """The Slack threads, ``(channel_id, parent_id)``, that active Slack
+    callbacks registered for the conversation ``conversation_id`` reply to.
+
+    The start service saves the conversation's app record first and registers
+    its callbacks after it, so a record without the Slack callback is a
+    conversation whose replies would never reach the thread.
+    """
+    from openhands.app_server.config import get_event_callback_service
+    from openhands.app_server.event_callback.event_callback_models import (
+        EventCallbackStatus,
+    )
+    from openhands.app_server.user.specifiy_user_context import ADMIN
+
+    state = InjectorState()
+    setattr(state, USER_CONTEXT_ATTR, ADMIN)
+    async with get_event_callback_service(state) as service:
+        page = await service.search_event_callbacks(
+            conversation_id__eq=UUID(conversation_id),
+            event_kind__eq=SlackV1CallbackProcessor.event_kind,
+        )
+    threads = []
+    for callback in page.items:
+        processor = callback.processor
+        if callback.status is not EventCallbackStatus.ACTIVE or not isinstance(
+            processor, SlackV1CallbackProcessor
+        ):
+            continue
+        data = processor.slack_view_data
+        channel_id = data.get('channel_id')
+        parent_id = data.get('thread_ts') or data.get('message_ts')
+        if channel_id and parent_id:
+            threads.append((channel_id, parent_id))
+    return threads
+
+
+async def conversation_is_routable(claim: SlackConversation) -> bool | None:
+    """Whether a pending row's conversation is complete enough to route to.
+
+    True only when the app server has the conversation's record, the record
+    belongs to the row's owner, and an active Slack callback for this same
+    conversation replies to the row's thread. A record without that callback
+    may be a start still between saving the record and registering its
+    callbacks, or one that failed in between: it is never routed to. False
+    when any part is missing (which does not prove nothing was created);
+    None when it cannot be read.
+    """
+    try:
+        owner = await asyncio.wait_for(
+            get_conversation_owner(claim.conversation_id), timeout=GENERAL_TIMEOUT
+        )
+        if owner is None:
+            return False
+        if owner != claim.keycloak_user_id:
+            # Never link a thread to someone else's conversation.
+            logger.warning('slack_thread_conversation_owner_mismatch')
+            return False
+        threads = await asyncio.wait_for(
+            get_slack_callback_threads(claim.conversation_id),
+            timeout=GENERAL_TIMEOUT,
+        )
+    except Exception:
+        logger.warning('slack_thread_conversation_unavailable', exc_info=True)
+        return None
+    if (claim.channel_id, claim.parent_id) not in threads:
+        logger.info('slack_thread_conversation_callback_missing')
+        return False
+    return True
+
+
+async def _read_start_task(
+    claim: SlackConversation,
+) -> tuple[AppConversationStartTask | None, bool]:
+    """The start task of a pending row, and whether it could be read.
+
+    Not readable only when reading failed; a task never recorded or no longer
+    stored (old tasks are cleaned up) reads as None.
+    """
     if claim.start_task_id is None:
-        return lookup
+        return None, True
     try:
         task = await asyncio.wait_for(
             get_start_task(claim.start_task_id), timeout=GENERAL_TIMEOUT
         )
     except Exception:
         logger.warning('slack_thread_start_task_unavailable', exc_info=True)
-        return lookup
-    if task is None:
-        return lookup
-    outcome = slack_start_outcome(
-        task,
-        claim.conversation_id,
-        stopped=task.status is AppConversationStartTaskStatus.ERROR,
-    )
-    if outcome is SlackStartOutcome.STARTED:
-        await slack_conversation_store.promote_claim(claim.id, claim.conversation_id)
-    elif outcome is SlackStartOutcome.NOT_STARTED:
-        await slack_conversation_store.release_claim(claim.id, claim.conversation_id)
-    else:
-        return lookup
-    logger.info('slack_thread_start_settled', extra={'outcome': outcome.value})
+        return None, False
+    return task, True
+
+
+async def _reread(claim: SlackConversation, outcome: str) -> SlackThreadLookup:
+    logger.info('slack_thread_start_settled', extra={'outcome': outcome})
     assert claim.parent_id is not None
     return await slack_conversation_store.lookup_thread(
         claim.channel_id, claim.parent_id
+    )
+
+
+async def settle_starting_thread(lookup: SlackThreadLookup) -> SlackThreadLookup:
+    """Settle a thread whose conversation is still starting, if its start has.
+
+    - A start task that emitted READY for the row's conversation maps the
+      thread.
+    - A start never allowed to create its conversation (no
+      ``create_started_at``) is released once it stopped or its holder went
+      quiet: nothing was created, and the release fences a paused holder.
+    - A start that was allowed to create is mapped only if its conversation is
+      routable: the owner's app record and this thread's Slack callback are
+      both persisted (``conversation_is_routable``). Otherwise, once the start
+      stopped or its holder went quiet, the thread is UNCONFIRMED: it stays
+      linked and no second conversation starts, but the requester is told to
+      use OpenHands directly instead of "still starting".
+    - Anything else (a live start, a start task or record that cannot be
+      read) leaves the thread starting.
+
+    Rows written before revision 233 have no heartbeat and are settled only
+    from their start task, as before.
+    """
+    claim = lookup.conversation
+    if lookup.state is not SlackThreadState.STARTING or claim is None:
+        return lookup
+    task, task_readable = await _read_start_task(claim)
+    stopped = task is not None and task.status is AppConversationStartTaskStatus.ERROR
+    outcome = (
+        slack_start_outcome(task, claim.conversation_id, stopped=stopped)
+        if task is not None
+        else SlackStartOutcome.UNKNOWN
+    )
+    if outcome is SlackStartOutcome.STARTED:
+        await slack_conversation_store.promote_claim(claim.id, claim.conversation_id)
+        return await _reread(claim, outcome.value)
+
+    if claim.heartbeat_at is None:
+        # Written before revision 233: its start never asked begin_create.
+        if outcome is SlackStartOutcome.NOT_STARTED:
+            await slack_conversation_store.release_claim(
+                claim.id, claim.conversation_id
+            )
+            return await _reread(claim, outcome.value)
+        return lookup
+
+    if claim.create_started_at is None:
+        if stopped or lookup.holder_stale:
+            # Re-read either way: if the release lost a race, the row was
+            # settled or allowed to create meanwhile.
+            await slack_conversation_store.release_abandoned_claim(
+                claim.id, claim.conversation_id, start_stopped=stopped
+            )
+            return await _reread(claim, 'abandoned_before_create')
+        return lookup
+
+    routable = await conversation_is_routable(claim)
+    if routable:
+        await slack_conversation_store.promote_claim(claim.id, claim.conversation_id)
+        return await _reread(claim, 'routable')
+    if routable is None or not task_readable:
+        return lookup
+    if stopped or lookup.holder_stale:
+        logger.warning(
+            'slack_thread_start_unconfirmed',
+            extra={
+                'channel_id': claim.channel_id,
+                'parent_id': claim.parent_id,
+                'conversation_id': claim.conversation_id,
+                'start_stopped': stopped,
+            },
+        )
+        return SlackThreadLookup(SlackThreadState.UNCONFIRMED, claim)
+    return lookup
+
+
+async def keep_claim_alive(claim: SlackConversation) -> None:
+    """Refresh the claim's heartbeat until cancelled or the claim is gone."""
+    while True:
+        await asyncio.sleep(SLACK_CLAIM_HEARTBEAT_SECONDS)
+        try:
+            alive = await slack_conversation_store.heartbeat_claim(
+                claim.id, claim.conversation_id
+            )
+        except Exception:
+            logger.warning('slack_thread_heartbeat_failed', exc_info=True)
+            continue
+        if not alive:
+            # Settled, or released because this start stalled. begin_create
+            # will refuse it too.
+            logger.info('slack_thread_heartbeat_stopped')
+            return
+
+
+async def _close_start(starts: object) -> None:
+    """Close a start generator that will not be resumed again.
+
+    A start paused at a checkpoint is never resumed after this, so closing it
+    cannot create a conversation.
+    """
+    aclose = getattr(starts, 'aclose', None)
+    if aclose is None:
+        return
+    try:
+        await aclose()
+    except Exception:
+        logger.debug('slack_start_close_failed', exc_info=True)
+
+
+async def raise_for_stopped_start(
+    claim: SlackConversation,
+    task: AppConversationStartTask,
+    *,
+    ready: bool,
+    create_requested: bool,
+    settle: Callable[..., Awaitable[None]],
+) -> NoReturn:
+    """Raise the requester's error for a start that ended in ERROR.
+
+    ``settle`` is the view's ``_settle_claim``; it maps the thread when the
+    conversation turns out to exist.
+    """
+    started_message = (
+        f'The conversation started, but a later step failed: {task.detail}\n'
+        'Mention me again in this thread to continue it.'
+    )
+    if ready:
+        logger.error(f'V1 conversation failed after starting: {task.detail}')
+        raise StartingConvoException(started_message)
+    if not create_requested:
+        # Stopped at or before its checkpoint: nothing was requested, and the
+        # caller frees the thread.
+        if isinstance(task._startup_error, DailySandboxLimitReached):
+            raise task._startup_error
+        logger.error(f'Failed to start V1 conversation: {task.detail}')
+        raise StartingConvoException(f'Failed to start the conversation: {task.detail}')
+    if await conversation_is_routable(claim):
+        # The conversation and this thread's Slack callback were saved before
+        # a later step failed: the thread is linked to it.
+        await asyncio.shield(settle(claim, started=True))
+        logger.error(f'V1 conversation failed after creation: {task.detail}')
+        raise StartingConvoException(started_message)
+    # A conversation may exist: keep the thread linked to it.
+    logger.error(f'V1 conversation start failed after the request: {task.detail}')
+    raise StartingConvoException(
+        f'Failed to start the conversation: {task.detail}\n'
+        'It may have been created, so this thread stays linked to it and will '
+        'not start another. If it appears in OpenHands, continue it there; '
+        'otherwise start a new thread.'
     )
 
 
@@ -483,6 +722,27 @@ class SlackNewConversationView(SlackViewInterface):
         except Exception:
             logger.exception('slack_thread_start_task_record_failed')
 
+    async def _begin_create(self, claim: SlackConversation) -> None:
+        """Take the thread's permission to create the conversation.
+
+        Called with the start paused at its STARTING_CONVERSATION checkpoint,
+        before it is resumed to ask the agent server. Raises when the claim is
+        no longer this start's (it stalled and was released, so another start
+        may hold the thread) or the permission cannot be recorded; the start
+        must then not be resumed.
+        """
+        if await slack_conversation_store.begin_create(claim.id, claim.conversation_id):
+            return
+        logger.warning(
+            'slack_thread_start_superseded',
+            extra={
+                'channel_id': self.channel_id,
+                'parent_id': self.thread_parent_id,
+                'conversation_id': claim.conversation_id,
+            },
+        )
+        raise SlackError(SlackErrorCode.THREAD_START_SUPERSEDED)
+
     def _create_slack_v1_callback_processor(self) -> SlackV1CallbackProcessor:
         """Create a SlackV1CallbackProcessor for V1 conversation handling."""
         return SlackV1CallbackProcessor(
@@ -565,70 +825,70 @@ class SlackNewConversationView(SlackViewInterface):
         # nothing. Every start for this thread across workers goes through the
         # claim; only its holder starts a conversation.
         claim = await self._claim_thread()
+        heartbeat = asyncio.create_task(keep_claim_alive(claim))
         last_task: AppConversationStartTask | None = None
         ready = False
+        # Set once the start has been resumed past its STARTING_CONVERSATION
+        # checkpoint, i.e. allowed to ask the agent server for the
+        # conversation. Until then no conversation can exist.
+        create_requested = False
         try:
             async with get_app_conversation_service(
                 injector_state
             ) as app_conversation_service:
-                async for task in app_conversation_service.start_app_conversation(
-                    start_request
-                ):
-                    if last_task is None:
-                        await self._record_start_task(claim, task.id)
-                    last_task = task
-                    stopped = task.status == AppConversationStartTaskStatus.ERROR
-                    outcome = slack_start_outcome(
-                        task, self.conversation_id, stopped=stopped
-                    )
-                    if outcome is SlackStartOutcome.STARTED and not ready:
-                        # Map the thread as soon as the conversation exists; an
-                        # error after READY never unmaps it.
-                        ready = True
-                        await self._settle_claim(claim, started=True)
-                    if not stopped:
-                        continue
-                    if ready:
-                        logger.error(
-                            f'V1 conversation failed after starting: {task.detail}'
+                starts = app_conversation_service.start_app_conversation(start_request)
+                try:
+                    async for task in starts:
+                        if last_task is None:
+                            await self._record_start_task(claim, task.id)
+                        last_task = task
+                        stopped = task.status == AppConversationStartTaskStatus.ERROR
+                        outcome = slack_start_outcome(
+                            task, self.conversation_id, stopped=stopped
                         )
-                        raise StartingConvoException(
-                            'The conversation started, but a later step failed: '
-                            f'{task.detail}\nMention me again in this thread to '
-                            'continue it.'
-                        )
-                    if outcome is SlackStartOutcome.NOT_STARTED:
-                        # No conversation was requested; the handler below frees
-                        # the thread.
-                        if isinstance(task._startup_error, DailySandboxLimitReached):
-                            raise task._startup_error
-                        logger.error(f'Failed to start V1 conversation: {task.detail}')
-                        raise StartingConvoException(
-                            f'Failed to start the conversation: {task.detail}'
-                        )
-                    # A conversation may exist: keep the thread linked to it.
-                    logger.error(
-                        f'V1 conversation start failed after creation: {task.detail}'
-                    )
-                    raise StartingConvoException(
-                        f'Failed to start the conversation: {task.detail}\n'
-                        'It may have been created, so this thread stays linked to '
-                        'it and will not start another. If it appears in '
-                        'OpenHands, continue it there; otherwise start a new '
-                        'thread.'
-                    )
-        except Exception:
-            if not ready and (
-                last_task is None
-                or slack_start_outcome(last_task, self.conversation_id, stopped=True)
-                is SlackStartOutcome.NOT_STARTED
-            ):
-                # The start stopped before asking for a conversation, so none
-                # was created. A start that stopped later stays pending.
-                await self._settle_claim(claim, started=False)
+                        if outcome is SlackStartOutcome.STARTED and not ready:
+                            # Map the thread as soon as the conversation
+                            # exists; an error or a cancellation after READY
+                            # never unmaps it.
+                            ready = True
+                            await asyncio.shield(
+                                self._settle_claim(claim, started=True)
+                            )
+                        if stopped:
+                            await raise_for_stopped_start(
+                                claim,
+                                task,
+                                ready=ready,
+                                create_requested=create_requested,
+                                settle=self._settle_claim,
+                            )
+                        if not create_requested and task.agent_server_url is not None:
+                            # The service saved this task (STARTING_CONVERSATION)
+                            # and is paused; it asks the agent server for the
+                            # conversation only when resumed. Resume only with
+                            # the thread's permission, so a start whose claim
+                            # was released never creates one.
+                            await self._begin_create(claim)
+                            create_requested = True
+                finally:
+                    await _close_start(starts)
+        except BaseException:
+            # Includes cancellation. A start never resumed past its checkpoint
+            # created nothing, so its claim is freed, shielded from a further
+            # cancellation. A start that may have asked keeps the thread.
+            if not create_requested and not ready:
+                await asyncio.shield(self._settle_claim(claim, started=False))
             raise
+        finally:
+            heartbeat.cancel()
 
         if not ready:
+            if not create_requested:
+                # The start ended before its checkpoint without an error.
+                await self._settle_claim(claim, started=False)
+                raise StartingConvoException(
+                    'Failed to start the conversation. Please try again.'
+                )
             logger.warning(
                 'slack_thread_start_unfinished',
                 extra={'conversation_id': self.conversation_id},
@@ -895,14 +1155,15 @@ class SlackFactory:
         if thread.state in (
             SlackThreadState.DUPLICATE,
             SlackThreadState.STARTING,
+            SlackThreadState.UNCONFIRMED,
         ) or (
             thread.state is SlackThreadState.MAPPED
             and SlackFactory.did_user_select_repo_from_form(message)
         ):
-            # A duplicate or still-starting thread is not routed at all. A
-            # picker answered after the thread got its conversation is not
-            # run, and its repository choice is not used: the requester is
-            # asked to mention again to continue the existing conversation.
+            # A duplicate, still-starting or unconfirmed thread is not routed
+            # at all. A picker answered after the thread got its conversation
+            # is not run, and its repository choice is not used: the requester
+            # is asked to mention again to continue the existing conversation.
             raise thread_routing_error(thread.state)
 
         conversation = thread.conversation

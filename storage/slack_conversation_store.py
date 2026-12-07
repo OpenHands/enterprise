@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from enum import Enum
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from storage.database import a_session_maker
@@ -28,13 +29,39 @@ class SlackThreadState(Enum):
     DUPLICATE = 'duplicate'
     # The caller just claimed the thread and must now start its conversation.
     CLAIMED = 'claimed'
+    # Never stored: a start that was allowed to create the conversation is
+    # over or gone, and nothing confirms whether the conversation exists.
+    UNCONFIRMED = 'unconfirmed'
+
+
+# How long a start holding a pending row may go without showing it is alive
+# before it is taken to be gone. Its holder refreshes heartbeat_at far more
+# often than this while it runs.
+SLACK_CLAIM_STALE_AFTER = timedelta(minutes=3)
 
 
 @dataclass(frozen=True)
 class SlackThreadLookup:
     state: SlackThreadState
-    # The single row for MAPPED, STARTING and CLAIMED; None otherwise.
+    # The single row for MAPPED, STARTING, CLAIMED and UNCONFIRMED; None
+    # otherwise.
     conversation: SlackConversation | None = None
+    # For a pending row with a heartbeat: its holder has not shown it is alive
+    # for SLACK_CLAIM_STALE_AFTER, measured by the database clock.
+    holder_stale: bool = False
+
+
+def _pending(row_id: int, conversation_id: str) -> list[ColumnElement[bool]]:
+    """The caller's own pending row."""
+    return [
+        SlackConversation.id == row_id,
+        SlackConversation.conversation_id == conversation_id,
+        SlackConversation.status == SLACK_CONVERSATION_PENDING,
+    ]
+
+
+def _stale(stale_after: timedelta) -> ColumnElement[bool]:
+    return SlackConversation.heartbeat_at < func.now() - stale_after
 
 
 @dataclass
@@ -46,12 +73,23 @@ class SlackConversationStore:
     failed. Promote and release only act on the caller's own pending row
     (matched on ``id`` and ``conversation_id``), so they never touch a row
     another start put there.
+
+    The holder keeps ``heartbeat_at`` fresh and sets ``create_started_at``
+    (``begin_create``) before it lets the start ask the agent server for the
+    conversation. A pending row without ``create_started_at`` whose holder is
+    gone is released by ``release_abandoned_claim``; deleting the row also
+    fences the holder, whose ``begin_create`` then fails.
     """
 
-    async def lookup_thread(self, channel_id: str, parent_id: str) -> SlackThreadLookup:
+    async def lookup_thread(
+        self,
+        channel_id: str,
+        parent_id: str,
+        stale_after: timedelta = SLACK_CLAIM_STALE_AFTER,
+    ) -> SlackThreadLookup:
         async with a_session_maker() as session:
             result = await session.execute(
-                select(SlackConversation)
+                select(SlackConversation, _stale(stale_after))
                 .where(
                     SlackConversation.channel_id == channel_id,
                     SlackConversation.parent_id == parent_id,
@@ -59,14 +97,16 @@ class SlackConversationStore:
                 .order_by(SlackConversation.id)
                 .limit(2)
             )
-            rows = list(result.scalars().all())
+            rows = list(result.all())
         if not rows:
             return SlackThreadLookup(SlackThreadState.NONE)
         if len(rows) > 1:
             return SlackThreadLookup(SlackThreadState.DUPLICATE)
-        row = rows[0]
+        row, stale = rows[0]
         if row.status == SLACK_CONVERSATION_PENDING:
-            return SlackThreadLookup(SlackThreadState.STARTING, row)
+            return SlackThreadLookup(
+                SlackThreadState.STARTING, row, holder_stale=bool(stale)
+            )
         return SlackThreadLookup(SlackThreadState.MAPPED, row)
 
     async def claim_thread(
@@ -96,6 +136,7 @@ class SlackConversationStore:
                     parent_id=parent_id,
                     v1_enabled=True,
                     status=SLACK_CONVERSATION_PENDING,
+                    heartbeat_at=func.now(),
                 )
                 .on_conflict_do_nothing(
                     index_elements=['channel_id', 'parent_id'],
@@ -139,6 +180,35 @@ class SlackConversationStore:
             row_id, conversation_id, start_task_id=start_task_id
         )
 
+    async def heartbeat_claim(self, row_id: int, conversation_id: str) -> bool:
+        """Show that the start holding the caller's pending row is alive.
+
+        False once the row is no longer the caller's: it was released (for
+        example because the holder stalled) or settled.
+        """
+        return await self._update_pending(
+            row_id, conversation_id, heartbeat_at=func.now()
+        )
+
+    async def begin_create(self, row_id: int, conversation_id: str) -> bool:
+        """Allow the caller's start to ask the agent server for its conversation.
+
+        Compare-and-set on the caller's own pending row that has not been
+        allowed yet. False means the row was released or taken over: the
+        caller must not let its start continue.
+        """
+        async with a_session_maker() as session:
+            result = await session.execute(
+                update(SlackConversation)
+                .where(
+                    *_pending(row_id, conversation_id),
+                    SlackConversation.create_started_at.is_(None),
+                )
+                .values(create_started_at=func.now(), heartbeat_at=func.now())
+            )
+            await session.commit()
+        return bool(result.rowcount)
+
     async def promote_claim(self, row_id: int, conversation_id: str) -> bool:
         """Mark the caller's pending row as started."""
         return await self._update_pending(
@@ -146,17 +216,66 @@ class SlackConversationStore:
         )
 
     async def release_claim(self, row_id: int, conversation_id: str) -> bool:
-        """Remove the caller's pending row after its start definitely failed."""
+        """Remove the caller's pending row after its start definitely failed.
+
+        Only the holder calls this, and only when it knows its start never
+        asked the agent server for the conversation.
+        """
         async with a_session_maker() as session:
             result = await session.execute(
-                delete(SlackConversation).where(
-                    SlackConversation.id == row_id,
-                    SlackConversation.conversation_id == conversation_id,
-                    SlackConversation.status == SLACK_CONVERSATION_PENDING,
-                )
+                delete(SlackConversation).where(*_pending(row_id, conversation_id))
             )
             await session.commit()
         return bool(result.rowcount)
+
+    async def release_abandoned_claim(
+        self,
+        row_id: int,
+        conversation_id: str,
+        *,
+        start_stopped: bool,
+        stale_after: timedelta = SLACK_CLAIM_STALE_AFTER,
+    ) -> bool:
+        """Remove a pending row whose start never asked for its conversation.
+
+        Only a row that was never allowed to create (``create_started_at``
+        unset) and that records a heartbeat (written by a start that asks
+        ``begin_create`` first) qualifies. Its start must have stopped, or its
+        holder must have gone quiet for ``stale_after``, so a live start is
+        not taken over. Deleting the row fences a holder that is only paused.
+        """
+        conditions = [
+            *_pending(row_id, conversation_id),
+            SlackConversation.create_started_at.is_(None),
+            SlackConversation.heartbeat_at.is_not(None),
+        ]
+        if not start_stopped:
+            conditions.append(_stale(stale_after))
+        async with a_session_maker() as session:
+            result = await session.execute(delete(SlackConversation).where(*conditions))
+            await session.commit()
+        return bool(result.rowcount)
+
+    async def list_stalled_claims(
+        self, stale_after: timedelta = SLACK_CLAIM_STALE_AFTER
+    ) -> list[SlackConversation]:
+        """Pending rows whose holder has gone quiet, or never recorded one.
+
+        Read-only diagnostics. A quiet holder that already passed
+        ``begin_create`` (or a row from before revision 233) is not fenced by
+        its silence: it may still resume and ask for its conversation, so
+        nothing here removes such a row.
+        """
+        async with a_session_maker() as session:
+            result = await session.execute(
+                select(SlackConversation)
+                .where(
+                    SlackConversation.status == SLACK_CONVERSATION_PENDING,
+                    _stale(stale_after) | SlackConversation.heartbeat_at.is_(None),
+                )
+                .order_by(SlackConversation.id)
+            )
+            return list(result.scalars().all())
 
     async def _update_pending(
         self, row_id: int, conversation_id: str, **values
@@ -164,11 +283,7 @@ class SlackConversationStore:
         async with a_session_maker() as session:
             result = await session.execute(
                 update(SlackConversation)
-                .where(
-                    SlackConversation.id == row_id,
-                    SlackConversation.conversation_id == conversation_id,
-                    SlackConversation.status == SLACK_CONVERSATION_PENDING,
-                )
+                .where(*_pending(row_id, conversation_id))
                 .values(**values)
             )
             await session.commit()

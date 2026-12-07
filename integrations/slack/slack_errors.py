@@ -31,6 +31,8 @@ class SlackErrorCode(Enum):
     THREAD_HAS_CONVERSATION = 'SLACK_ERR_011'
     THREAD_CONVERSATION_STARTING = 'SLACK_ERR_012'
     THREAD_MAPPING_CONFLICT = 'SLACK_ERR_013'
+    THREAD_CONVERSATION_UNCONFIRMED = 'SLACK_ERR_014'
+    THREAD_START_SUPERSEDED = 'SLACK_ERR_015'
     UNEXPECTED_ERROR = 'SLACK_ERR_999'
 
 
@@ -127,6 +129,17 @@ _USER_MESSAGES: dict[SlackErrorCode, str] = {
         'cannot tell which one to continue (ref: {code}). Please start a new '
         'thread, or contact your OpenHands administrator.'
     ),
+    SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED: (
+        '⚠️ The OpenHands conversation for this thread was requested, but I could '
+        'not confirm that it was created and connected to this thread, so I will '
+        'not start another one here (ref: {code}). If it appears in your '
+        'OpenHands conversations, continue it there; otherwise start a new thread.'
+    ),
+    SlackErrorCode.THREAD_START_SUPERSEDED: (
+        'This request stalled before its conversation was created, and the '
+        'thread was handed to a newer request, so it was stopped and nothing '
+        'was started. Mention me again in this thread if you still need it.'
+    ),
     SlackErrorCode.UNEXPECTED_ERROR: (
         'Uh oh! There was an unexpected error (ref: {code}). Please try again later.'
     ),
@@ -164,5 +177,7 @@ SLACK_THREAD_ROUTING_ERRORS = frozenset(
         SlackErrorCode.THREAD_HAS_CONVERSATION,
         SlackErrorCode.THREAD_CONVERSATION_STARTING,
         SlackErrorCode.THREAD_MAPPING_CONFLICT,
+        SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED,
+        SlackErrorCode.THREAD_START_SUPERSEDED,
     }
 )
