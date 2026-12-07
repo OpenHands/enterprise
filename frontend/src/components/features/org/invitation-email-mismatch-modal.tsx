@@ -30,7 +30,7 @@ export function InvitationEmailMismatchModal() {
       }
       primaryButtonText={t(I18nKey.ORG$INVITATION_SIGN_IN_WITH_ANOTHER_ACCOUNT)}
       primaryButtonTestId="invitation-email-mismatch-sign-in"
-      onPrimaryClick={() => logout({ userInitiated: true })}
+      onPrimaryClick={() => logout()}
       secondaryButtonText={t(I18nKey.BUTTON$CLOSE)}
       secondaryButtonTestId="invitation-email-mismatch-close"
       onClose={() => {

@@ -173,7 +173,7 @@ describe("SettingsNavUserMenu", () => {
     await user.click(screen.getByText("ACCOUNT_SETTINGS$LOGOUT"));
 
     expect(logoutMutate).toHaveBeenCalledTimes(1);
-    expect(logoutMutate).toHaveBeenCalledWith({ userInitiated: true });
+    expect(logoutMutate).toHaveBeenCalledWith();
   });
 
   it("displays the user's profile avatar when one is available", () => {

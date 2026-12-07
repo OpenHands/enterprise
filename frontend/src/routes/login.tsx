@@ -10,7 +10,11 @@ import { LoginContent } from "#/components/features/auth/login-content";
 import { EmailVerificationModal } from "#/components/features/waitlist/email-verification-modal";
 import { RequestSubmittedModal } from "#/components/features/onboarding/request-submitted-modal";
 import { navigateOrHardRedirect } from "#/utils/cross-app-redirect";
-import { isSignedOutLogin } from "#/utils/signed-out-login";
+import {
+  hasSignedOutLogin,
+  isSignedOutLogin,
+  subscribeSignedOutLogin,
+} from "#/utils/signed-out-login";
 
 interface LocationState {
   showRequestSubmittedModal?: boolean;
@@ -30,7 +34,6 @@ export default function LoginPage() {
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const returnTo = getSafeReturnTo(searchParams);
-  const signedOut = isSignedOutLogin(searchParams);
   const locationState = location.state as LocationState | null;
 
   const config = useConfig();
@@ -57,6 +60,14 @@ export default function LoginPage() {
 
   const enableOauthV2Login =
     !!config.data?.feature_flags?.enable_oauth_v2_login;
+  const signedOutInBrowser = React.useSyncExternalStore(
+    subscribeSignedOutLogin,
+    hasSignedOutLogin,
+    () => false,
+  );
+  const signedOut =
+    enableOauthV2Login &&
+    (isSignedOutLogin(searchParams) || signedOutInBrowser);
   const { data: v2IdpProviders, isLoading: v2ProvidersLoading } =
     usePublicIdpProviders(enableOauthV2Login);
 
@@ -72,7 +83,7 @@ export default function LoginPage() {
   const autoRedirectV2Provider = signedOut ? null : singleV2Provider;
 
   React.useEffect(() => {
-    if (autoRedirectV2Provider) {
+    if (autoRedirectV2Provider && !hasSignedOutLogin()) {
       const target =
         returnTo && returnTo !== "/"
           ? `/oauth/${autoRedirectV2Provider.id}/login?redirect_url=${encodeURIComponent(returnTo)}`

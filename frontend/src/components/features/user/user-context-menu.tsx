@@ -80,7 +80,7 @@ export function UserContextMenu({
   const isCTAEnabled = isEnterpriseCloud && !isMobile;
 
   const handleLogout = () => {
-    logout({ userInitiated: true });
+    logout();
     onClose();
   };
 

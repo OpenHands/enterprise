@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -8,6 +8,7 @@ import OptionService from "#/api/option-service/option-service.api";
 import AuthService from "#/api/auth-service/auth-service.api";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { authProvidersService } from "#/api/auth-providers-service/auth-providers-service.api";
+import { hasSignedOutLogin, setSignedOutLogin } from "#/utils/signed-out-login";
 
 const { useEmailVerificationMock, resendEmailVerificationMock } = vi.hoisted(
   () => ({
@@ -163,6 +164,7 @@ describe("LoginPage", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    setSignedOutLogin(false);
   });
 
   describe("Rendering", () => {
@@ -794,6 +796,27 @@ describe("LoginPage", () => {
         `/oauth/7/login?redirect_url=${encodeURIComponent("/settings")}`,
       );
       expect(window.location.href).toBe("");
+    });
+
+    it("keeps a login entry without the URL marker signed out until the user picks Sign in", async () => {
+      setSignedOutLogin(true);
+      const entry = "/login?returnTo=%2Fsettings";
+      render(<RouterStub initialEntries={[entry]} />, {
+        wrapper: createWrapper(),
+      });
+
+      expect(await screen.findByTestId("signed-out-message")).toBeVisible();
+      expect(window.location.href).toBe("");
+      const signIn = screen.getByRole("link", { name: "AUTH$SIGN_IN" });
+      expect(signIn).toHaveAttribute(
+        "href",
+        "/oauth/7/login?redirect_url=%2Fsettings",
+      );
+      document.addEventListener("click", (event) => event.preventDefault(), {
+        once: true,
+      });
+      fireEvent.click(signIn);
+      expect(hasSignedOutLogin()).toBe(false);
     });
 
     it("keeps a pending invitation on the signed-out confirmation", async () => {

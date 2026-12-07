@@ -16,6 +16,7 @@ import { useRecaptcha } from "#/hooks/use-recaptcha";
 import { useConfig } from "#/hooks/query/use-config";
 import { displayErrorToast } from "#/utils/custom-toast-handlers";
 import { cn } from "#/utils/utils";
+import { setSignedOutLogin } from "#/utils/signed-out-login";
 import { LoginCTA } from "./login-cta";
 import { useAppMode } from "#/hooks/use-app-mode";
 
@@ -51,6 +52,7 @@ function V2ProviderButton({
   return (
     <a
       href={href}
+      onClick={() => setSignedOutLogin(false)}
       data-testid={`v2-idp-provider-${provider.id}`}
       className={cn(BUTTON_BASE_CLASSES, "text-white")}
       style={{ backgroundColor: provider.color }}

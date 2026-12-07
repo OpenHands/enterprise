@@ -7,7 +7,37 @@
  * straight back in. This marker tells `/login` to show a signed-out
  * confirmation and wait for the person to choose to sign in again.
  */
-export const SIGNED_OUT_PARAM = "signed_out";
+const SIGNED_OUT_PARAM = "signed_out";
+const SIGNED_OUT_STORAGE_KEY = "openhands_signed_out";
+
+/** Share the sign-out state across tabs until the user chooses a provider. */
+export function setSignedOutLogin(signedOut: boolean): void {
+  try {
+    if (signedOut) {
+      localStorage.setItem(SIGNED_OUT_STORAGE_KEY, "1");
+    } else {
+      localStorage.removeItem(SIGNED_OUT_STORAGE_KEY);
+    }
+  } catch {
+    // The logout URL still carries the marker if storage is unavailable.
+  }
+}
+
+export function hasSignedOutLogin(): boolean {
+  try {
+    return localStorage.getItem(SIGNED_OUT_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeSignedOutLogin(onChange: () => void): () => void {
+  const handleStorage = (event: StorageEvent) => {
+    if (event.key === SIGNED_OUT_STORAGE_KEY || event.key === null) onChange();
+  };
+  window.addEventListener("storage", handleStorage);
+  return () => window.removeEventListener("storage", handleStorage);
+}
 
 /** Whether `/login` was reached through an explicit sign-out. */
 export function isSignedOutLogin(searchParams: URLSearchParams): boolean {
