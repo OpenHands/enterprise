@@ -31,6 +31,7 @@ from openhands.app_server.utils.slack_config import (
     get_slack_context_mode,
 )
 from storage.slack_conversation import SlackConversation
+from storage.slack_conversation_store import SlackThreadLookup, SlackThreadState
 from storage.slack_user import SlackUser
 
 # ---------------------------------------------------------------------------
@@ -394,18 +395,27 @@ class TestV1ConversationCreation:
         assert result == slack_new_conversation_view.conversation_id
         mock_create_v1.assert_called_once()
 
+    @patch('integrations.slack.slack_view.slack_conversation_store')
     @patch('integrations.slack.slack_view.get_app_conversation_service')
     @patch.object(SlackNewConversationView, '_get_instructions', new_callable=AsyncMock)
     async def test_v1_conversation_start_error_surfaces_task_detail(
         self,
         mock_get_instructions,
         mock_get_app_conversation_service,
+        mock_store,
         slack_new_conversation_view,
         mock_jinja_env,
     ):
         """A failed start raises the user-facing exception with the task detail."""
         # Arrange
         mock_get_instructions.return_value = ('Hello OpenHands!', '')
+        mock_store.claim_thread = AsyncMock(
+            side_effect=lambda **kw: SlackThreadLookup(
+                SlackThreadState.CLAIMED, SlackConversation(id=1, **kw)
+            )
+        )
+        mock_store.record_start_task = AsyncMock(return_value=True)
+        mock_store.release_claim = AsyncMock(return_value=True)
         detail = (
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
@@ -433,6 +443,7 @@ class TestV1ConversationCreation:
 
         # Assert
         assert str(exc_info.value) == f'Failed to start the conversation: {detail}'
+        mock_store.release_claim.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

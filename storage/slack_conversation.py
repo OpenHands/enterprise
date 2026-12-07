@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, Identity, String
+from sqlalchemy import ForeignKey, Identity, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from storage.base import Base
@@ -9,9 +9,27 @@ from storage.base import Base
 if TYPE_CHECKING:
     from storage.org import Org
 
+# A row whose conversation is still starting, and one whose conversation has
+# started. Revision 232 marked each existing thread that had one row active and
+# left threads with several rows without a status; the server default makes
+# rows written without a status (by code older than 232) active.
+SLACK_CONVERSATION_PENDING = 'pending'
+SLACK_CONVERSATION_ACTIVE = 'active'
+
 
 class SlackConversation(Base):
     __tablename__ = 'slack_conversation'
+    __table_args__ = (
+        # One row per thread among rows with a status. Rows of threads that
+        # already had several rows have none and are kept as they are.
+        Index(
+            'uq_slack_conversation_thread',
+            'channel_id',
+            'parent_id',
+            unique=True,
+            postgresql_where=text('status IS NOT NULL'),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Identity(), primary_key=True)
     conversation_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
@@ -20,6 +38,10 @@ class SlackConversation(Base):
     org_id: Mapped[UUID | None] = mapped_column(ForeignKey('org.id'), nullable=True)
     parent_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     v1_enabled: Mapped[bool | None] = mapped_column(nullable=True)
+    status: Mapped[str | None] = mapped_column(
+        String, nullable=True, server_default=SLACK_CONVERSATION_ACTIVE
+    )
+    start_task_id: Mapped[UUID | None] = mapped_column(nullable=True)
 
     # Relationships
     org: Mapped['Org | None'] = relationship(
