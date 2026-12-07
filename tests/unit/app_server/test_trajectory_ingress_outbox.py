@@ -1,7 +1,10 @@
 import asyncio
 import logging
 import socket
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -480,6 +483,96 @@ async def test_batch_retry_deleted_ingress_skips_conflicts_and_preserves_phase_o
     async with async_session_maker() as session:
         held = await session.scalars(select(row.sequence).order_by(row.sequence))
         assert list(held) == [sequences[index] for index in (0, 1, 2, 3, 8)]
+
+
+@pytest.mark.parametrize('operation', ['retry', 'hold', 'resume'])
+async def test_ingress_batch_limit_with_nested_loops_and_locked_rows(
+    async_session_maker, monkeypatch, operation
+):
+    row = outbox.StoredTrajectoryIngress
+    batch_size = 100
+    monkeypatch.setattr(outbox, '_CLEANUP_BATCH_SIZE', batch_size)
+    conversation = uuid4()
+    now = datetime.now(UTC)
+    entries = [
+        row(
+            owner='owner',
+            conversation_id=conversation,
+            reference=uuid4(),
+            phase='requested',
+            evidence={},
+            parked=True,
+            retry_scheduled=operation == 'hold',
+            parked_reason='HTTP 503',
+            failures=25,
+            ready_at=now + timedelta(seconds=index),
+        )
+        for index in range(250)
+    ]
+    async with async_session_maker.begin() as session:
+        session.add(
+            StoredConversationMetadata(
+                conversation_id=str(conversation),
+                deleted_at=None if operation == 'resume' else now,
+            )
+        )
+        session.add_all(entries)
+        await session.flush()
+        sequences = [entry.sequence for entry in entries]
+    for _ in range(3):
+        async with async_session_maker.begin() as session:
+            await session.execute(update(row).values(failures=row.failures + 1))
+    async with async_session_maker.begin() as session:
+        await session.execute(text('ANALYZE trajectory_ingress_outbox'))
+
+    async def run_batch(session, after_sequence=0):
+        for planner in ('hashjoin', 'mergejoin', 'material', 'hashagg', 'sort'):
+            await session.execute(text(f'SET LOCAL enable_{planner} = off'))
+        if operation == 'retry':
+
+            @asynccontextmanager
+            async def begin():
+                yield session
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    outbox,
+                    'ingress_sessions',
+                    AsyncMock(return_value=SimpleNamespace(begin=begin)),
+                )
+                return await outbox.retry_deleted_ingress_gaps(after_sequence)
+
+        if operation == 'hold':
+            await outbox._hold_deleted_parked_gaps(session)
+        else:
+            await outbox._resume_exhausted_transient_gaps(session)
+        changed = await session.scalars(
+            select(row.sequence).where(row.retry_scheduled.is_(operation == 'resume'))
+        )
+        changed = set(changed)
+        return [sequence for sequence in sequences if sequence in changed]
+
+    async with asyncio.timeout(10):
+        async with async_session_maker() as session:
+            assert await run_batch(session) == sequences[:batch_size]
+        async with async_session_maker.begin() as locker:
+            await locker.execute(
+                select(row.sequence)
+                .where(row.sequence == sequences[0])
+                .with_for_update()
+            )
+            async with async_session_maker.begin() as first:
+                assert await run_batch(first) == sequences[1:101]
+                async with async_session_maker.begin() as second:
+                    assert await run_batch(second) == sequences[101:201]
+
+        async with async_session_maker.begin() as session:
+            if operation == 'retry':
+                assert await run_batch(session, sequences[200]) == sequences[201:]
+                assert await run_batch(session) == sequences[:1]
+                assert not await run_batch(session)
+            else:
+                assert await run_batch(session) == sequences
 
 
 async def test_enqueue_waiting_on_compaction_cannot_admit_duplicate(

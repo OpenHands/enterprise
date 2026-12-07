@@ -319,10 +319,14 @@ async def retry_deleted_ingress_gaps(after_sequence: int = 0) -> list[int]:
         .order_by(row.sequence)
         .limit(_GAP_LIST_PAGE_SIZE)
         .with_for_update(skip_locked=True)
+        .cte('candidates')
+        .prefix_with('MATERIALIZED')
     )
     sessions = await ingress_sessions()
     async with sessions.begin() as session:
-        requeued = await session.scalars(_requeue_ingress(row.sequence.in_(candidates)))
+        requeued = await session.scalars(
+            _requeue_ingress(row.sequence == candidates.c.sequence)
+        )
         return sorted(requeued)
 
 
@@ -393,9 +397,13 @@ async def _hold_deleted_parked_gaps(session: AsyncSession) -> None:
         .order_by(row.ready_at, row.sequence)
         .limit(_CLEANUP_BATCH_SIZE)
         .with_for_update(skip_locked=True)
+        .cte('scheduled')
+        .prefix_with('MATERIALIZED')
     )
     await session.execute(
-        update(row).where(row.sequence.in_(scheduled)).values(retry_scheduled=False)
+        update(row)
+        .where(row.sequence == scheduled.c.sequence)
+        .values(retry_scheduled=False)
     )
 
 
@@ -416,9 +424,13 @@ async def _resume_exhausted_transient_gaps(session: AsyncSession) -> None:
         .order_by(row.sequence)
         .limit(_CLEANUP_BATCH_SIZE)
         .with_for_update(skip_locked=True)
+        .cte('resumable')
+        .prefix_with('MATERIALIZED')
     )
     await session.execute(
-        update(row).where(row.sequence.in_(resumable)).values(retry_scheduled=True)
+        update(row)
+        .where(row.sequence == resumable.c.sequence)
+        .values(retry_scheduled=True)
     )
 
 
