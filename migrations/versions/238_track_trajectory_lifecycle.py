@@ -30,4 +30,14 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute(f'LOCK TABLE {_TABLE} IN ACCESS EXCLUSIVE MODE')
+    op.execute(
+        f"""
+        DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM {_TABLE}) THEN
+                RAISE EXCEPTION 'Cannot drop the trajectory lifecycle outbox with enrollment evidence';
+            END IF;
+        END $$
+        """
+    )
     op.drop_table(_TABLE)
