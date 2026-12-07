@@ -67,12 +67,14 @@ The Cloud trajectory publisher reports PostgreSQL publication gaps to DogStatsD
 as `openhands.trajectory_ingress.unresolved_gaps`, with `conversation_state`
 set to `live` or `deleted`. Each value is a database-wide snapshot. Use the latest
 or maximum value across replicas. The `trajectory_ingress_gap_backlog` JSON log
-reports the same counts as `unresolved_gap_count` and `deleted_gap_count`.
+reports the same counts as `unresolved_gap_count` and `deleted_gap_count` while
+gaps exist and once when the count returns to zero.
 The `trajectory_ingress_gap_parked` and `trajectory_ingress_gap_recovered` logs
 identify individual gaps by outbox sequence.
 
-The publisher parks a live receipt after a terminal error or 24 failures.
-Parked transient failures retry hourly for live conversations. This includes
+The publisher parks a receipt after a terminal error or 24 failures.
+Parked transient failures retry hourly when its lifecycle allows publication.
+This includes
 temporarily unavailable archive reads during verification. Maintenance also
 reschedules known transient failures that exhausted retries on earlier
 publishers. Immutable archive conflicts and unknown errors require manual
@@ -86,26 +88,33 @@ python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list -
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --deleted
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox --retry-deleted
 python -m openhands.app_server.event_callback.trajectory_ingress_outbox 123
-python -m openhands.app_server.event_callback.trajectory_ingress_outbox --purge-deleted 123e4567-e89b-12d3-a456-426614174000
+python -m openhands.app_server.event_callback.trajectory_ingress_outbox --reconcile-deleted "$CONVERSATION_ID" --owner "$ARCHIVE_OWNER"
 ```
 
-When a conversation is deleted, unpublished outbox receipts stay in PostgreSQL
-pending an operator decision. Use `--list --deleted` to see conversation IDs,
-receipt sequences, and retry status. After fixing the underlying issue,
-`--retry-deleted` requeues up to 100 held receipts that have never been attempted
-or have a recorded transient HTTP error or timeout. Review terminal errors
-and unknown failures individually before retrying by sequence. Each requeued
-receipt receives one scheduled attempt. A failed attempt puts it back on hold.
-Later phases stay held until explicitly requeued and the earlier phases have
-published.
+After a pilot conversation is deleted, the publisher writes
+`lifecycle/conversation_deleted.json` at its protected conversation archive
+root. The marker is independent of journal, witness, admission, and receipt
+objects. It covers previously published recordings and needs no new events.
+The publisher verifies the marker before automatically delivering remaining
+outbox phases in reference order.
 
-`--purge-deleted CONVERSATION_ID` permanently removes up to 100 held,
-unpublished outbox receipts for that deleted conversation. Receipts already
-queued for recovery stay in the outbox. Purging operates on PostgreSQL;
-existing archive objects and exports follow their own retention policies.
-Both batch commands print the affected sequences in order. Pass the last
-sequence with `--after-sequence` to continue, then start a fresh sweep to reach
-rows skipped because they were locked or waiting for an earlier phase.
+Use `--list --deleted` to see conversation IDs, receipt sequences, and retry
+status. Transient failures retry automatically. `--retry-deleted` can expedite
+up to 100 previously parked receipts with a transient HTTP error or timeout.
+It prints the affected sequences in order. Pass the last sequence with
+`--after-sequence` to continue, then start a fresh sweep to reach skipped or
+phase-blocked rows. Inspect terminal errors and unknown failures individually
+before retrying a sequence. The publisher preserves authentic immutable
+conflicts for repair.
+
+The receiver records enrollment for authenticated archive writes, and the worker
+also recognizes currently enrolled IDs and owners proved by SQL receipts.
+Use `--reconcile-deleted` for one previously archived conversation whose old
+enrollment and SQL receipts are gone, or to retry a blocked marker after repair.
+It requires the original protected archive owner. When the enrollment record
+is missing, it verifies the existing journal seal before queuing the marker.
+Run a fresh comparison at each delivery boundary to pick up a newly published
+lifecycle marker.
 
 After seven days, published receipts are eligible for compaction into one
 PostgreSQL row per reference. Replay checks and forwarded receipt validation

@@ -1,9 +1,9 @@
 import asyncio
 import json
 import logging
-import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
@@ -40,8 +40,15 @@ from openhands.app_server.event.google_cloud_event_service import (
 from openhands.app_server.event_callback.trajectory_ingress_outbox import (
     StoredTrajectoryIngress,
     enqueue_ingress,
+    ingress_sessions,
     read_ingress,
     stage_ingress,
+)
+from openhands.app_server.event_callback.trajectory_lifecycle import (
+    DELETION_MARKER,
+    encode_deletion_marker,
+    enrolled_conversations,
+    register_trajectory_owners,
 )
 from openhands.app_server.event_callback.webhook_router import (
     sandbox_conversation,
@@ -65,6 +72,7 @@ CAPTURE_DISABLED = 'capture-disabled'
 router = APIRouter(prefix='/webhooks/trajectories')
 logger = logging.getLogger(__name__)
 _archive_slots = asyncio.Semaphore(16)
+_recorded_enrollments: dict[tuple[str, UUID], None] = {}
 _STORE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
 
 
@@ -159,13 +167,7 @@ def _configured_store(prefix: str) -> GoogleCloudArchive | S3Archive:
 
 
 def enrolled(conversation_id: UUID) -> bool:
-    for candidate in os.environ.get('OPENHANDS_TRAJECTORY_CLOUD_IDS', '').split(','):
-        try:
-            if UUID(candidate.strip()) == conversation_id:
-                return True
-        except ValueError:
-            continue
-    return False
+    return conversation_id in enrolled_conversations()
 
 
 def _check_capture(info: AppConversationInfo, capture_id: UUID, *, claim: bool) -> None:
@@ -195,6 +197,27 @@ def _check_capture(info: AppConversationInfo, capture_id: UUID, *, claim: bool) 
         ) from exc
     except _STORE_ERRORS as exc:
         raise _retryable('Trajectory archive is unavailable', exc) from exc
+
+
+async def _claim_capture(info: AppConversationInfo, capture_id: UUID) -> None:
+    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    owner = info.created_by_user_id
+    if not owner:
+        raise _retryable('Trajectory archive owner is unavailable')
+    key = (owner, info.id)
+    if key in _recorded_enrollments:
+        return
+    try:
+        sessions = await ingress_sessions()
+        async with sessions.begin() as session:
+            await register_trajectory_owners(
+                session, [{'owner': owner, 'conversation_id': info.id}]
+            )
+    except SQLAlchemyError as exc:
+        raise _retryable('Unable to record trajectory enrollment') from exc
+    if len(_recorded_enrollments) >= 4096:
+        del _recorded_enrollments[next(iter(_recorded_enrollments))]
+    _recorded_enrollments[key] = None
 
 
 def ingress_channel(user_context: UserContext) -> str:
@@ -364,6 +387,59 @@ async def publish_ingress(entry: StoredTrajectoryIngress) -> None:
     await ingress.write_archive(entry.phase, entry.evidence)
 
 
+async def publish_lifecycle_deletion(
+    owner: str, conversation_id: UUID, deleted_at: datetime
+) -> None:
+    from openhands.agent_server.persistence.trajectory_archive import (
+        ObjectUnavailable,
+        _persist,
+    )
+
+    data = encode_deletion_marker(conversation_id, deleted_at)
+
+    def persist() -> None:
+        root = f'users/{owner}/trajectory-pilot/{conversation_id.hex}'
+        _persist(_configured_store(f'{root}/lifecycle'), DELETION_MARKER, data)
+
+    try:
+        await asyncio.to_thread(persist)
+    except ObjectUnavailable as exc:
+        raise _retryable('Unable to verify trajectory lifecycle marker', exc) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, 'Trajectory lifecycle marker conflicts'
+        ) from exc
+    except (*_STORE_ERRORS, HTTPException) as exc:
+        raise _retryable('Unable to store trajectory lifecycle marker', exc) from exc
+
+
+def verify_lifecycle_archive(owner: str, conversation_id: UUID) -> bool:
+    from openhands.agent_server.persistence.trajectory_archive import (
+        ObjectRef,
+        read_seal,
+    )
+
+    root = f'users/{owner}/trajectory-pilot/{conversation_id.hex}'
+    lineage = _configured_store(f'{root}/lineage').head('capture.json')
+    if lineage is not None:
+        capture = UUID(json.loads(lineage.data)['capture_id']).hex
+    else:
+        captures = [
+            prefix
+            for prefix in _configured_store(root).child_prefixes()
+            if len(prefix) == 32 and all(ch in '0123456789abcdef' for ch in prefix)
+        ]
+        if len(captures) != 1:
+            return False
+        capture = captures[0]
+    archive = _configured_store(f'{root}/{capture}/journal')
+    head = archive.head(f'shadow/v1/{conversation_id}/head.json')
+    if head is None:
+        return False
+    seal = read_seal(archive, ObjectRef.model_validate_json(head.data))
+    return UUID(seal.conversation_id) == conversation_id
+
+
 async def require_ingress_support(
     client: httpx.AsyncClient, server_url: str, headers: dict[str, str]
 ) -> None:
@@ -502,7 +578,7 @@ async def store_ingress_receipt(
     info: Enrolled,
     _slot: ArchiveSlot,
 ) -> Response:
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _claim_capture(info, capture_id)
     if receipt.event_id and receipt.event_id != reference:
         raise HTTPException(status.HTTP_409_CONFLICT, 'Input event identity conflicts')
     if receipt.kind == 'run' and receipt.run_id != reference:
@@ -633,7 +709,7 @@ async def post_batch(
     )
 
     body = await _bounded_body(request)
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _claim_capture(info, capture_id)
     try:
         store = await asyncio.to_thread(_store, info, capture_id, stream)
         through = await asyncio.to_thread(
@@ -684,7 +760,7 @@ async def put_fragment(
     from openhands.agent_server.persistence.trajectory_batches import store_fragment
 
     body = await _bounded_body(request)
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _claim_capture(info, capture_id)
     try:
         store = await asyncio.to_thread(_store, info, capture_id, stream)
         ref = await asyncio.to_thread(
@@ -713,7 +789,7 @@ async def register_run(
 ) -> Response:
     from openhands.agent_server.persistence.trajectory_archive import _persist
 
-    await asyncio.to_thread(_check_capture, info, capture_id, claim=True)
+    await _claim_capture(info, capture_id)
     data = json.dumps(
         {'conversation_id': str(info.id), 'run_id': run_id.hex, 'origin': body.origin},
         sort_keys=True,

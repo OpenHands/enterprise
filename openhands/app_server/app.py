@@ -49,23 +49,41 @@ def combine_lifespans(*lifespans):
 
 @contextlib.asynccontextmanager
 async def trajectory_ingress_lifespan(app: FastAPI):
-    task = None
-    if os.environ.get('OPENHANDS_TRAJECTORY_CLOUD_IDS', '').strip():
-        from openhands.app_server.event_callback.trajectory_ingress_outbox import (
-            publish_ingress_outbox,
-        )
-        from openhands.app_server.event_callback.trajectory_router import (
-            publish_ingress,
-        )
+    from sqlalchemy.exc import SQLAlchemyError
 
-        task = asyncio.create_task(publish_ingress_outbox(publish_ingress))
+    from openhands.app_server.event_callback.trajectory_ingress_outbox import (
+        has_trajectory_backlog,
+        publish_ingress_outbox,
+    )
+    from openhands.app_server.event_callback.trajectory_lifecycle import (
+        enrolled_conversations,
+    )
+    from openhands.app_server.event_callback.trajectory_router import (
+        publish_ingress,
+        publish_lifecycle_deletion,
+    )
+
+    async def publish_when_enrolled() -> None:
+        while True:
+            try:
+                active = (
+                    bool(enrolled_conversations()) or await has_trajectory_backlog()
+                )
+            except (SQLAlchemyError, OSError):
+                active = False
+            if active:
+                await publish_ingress_outbox(
+                    publish_ingress, publish_lifecycle_deletion
+                )
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(publish_when_enrolled())
     try:
         yield
     finally:
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 lifespans = [

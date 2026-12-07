@@ -16,6 +16,10 @@ from openhands.app_server.app_conversation.sql_app_conversation_info_service imp
     StoredConversationMetadata,
 )
 from openhands.app_server.event_callback import trajectory_ingress_outbox as outbox
+from openhands.app_server.event_callback.trajectory_lifecycle import (
+    StoredTrajectoryLifecycle,
+    publish_next_lifecycle,
+)
 from tests import postgres_testdb
 
 pytestmark = pytest.mark.usefixtures('app_db_session')
@@ -180,15 +184,24 @@ async def test_retry_budget_and_unexpected_failure_do_not_block_other_refs(
     assert 'private provider response' not in caplog.text
 
 
-async def test_stalled_maintenance_does_not_block_publisher(
+async def test_stalled_maintenance_and_lifecycle_do_not_block_ingress_publisher(
     monkeypatch, async_session_maker
 ):
     maintenance_started = asyncio.Event()
     maintenance_stopped = asyncio.Event()
+    lifecycle_started = asyncio.Event()
     conversation, reference = uuid4(), uuid4()
     assert await outbox.enqueue_ingress(
         'owner', conversation, reference, 'requested', {}
     )
+    deleted = uuid4()
+    async with async_session_maker.begin() as session:
+        session.add(
+            StoredConversationMetadata(
+                conversation_id=str(deleted), deleted_at=datetime.now(UTC)
+            )
+        )
+        session.add(StoredTrajectoryLifecycle(owner='owner', conversation_id=deleted))
 
     async def hold_maintenance():
         maintenance_started.set()
@@ -200,9 +213,14 @@ async def test_stalled_maintenance_does_not_block_publisher(
     async def publish(entry):
         assert entry.reference == reference
         await maintenance_started.wait()
+        await lifecycle_started.wait()
+
+    async def hold_lifecycle(*_args):
+        lifecycle_started.set()
+        await asyncio.Future()
 
     monkeypatch.setattr(outbox, 'maintain_ingress_outbox', hold_maintenance)
-    task = asyncio.create_task(outbox.publish_ingress_outbox(publish))
+    task = asyncio.create_task(outbox.publish_ingress_outbox(publish, hold_lifecycle))
     try:
         row = outbox.StoredTrajectoryIngress
         async with asyncio.timeout(5):
@@ -301,14 +319,11 @@ async def test_deleted_gaps_keep_evidence_and_have_separate_backlog(
     assert capsys.readouterr().out == ''
     await outbox.print_ingress_gaps(deleted=True)
     deleted_gap, held_successor = capsys.readouterr().out.splitlines()
-    assert (
-        f'phase=requested attempts=1 reason=HTTP {error_code} retry_at=manual'
-        in deleted_gap
-    )
+    assert f'phase=requested attempts=1 reason=HTTP {error_code}' in deleted_gap
     sequence = int(deleted_gap.split()[0].split('=')[1])
     successor = int(held_successor.split()[0].split('=')[1])
     assert f'conversation_id={conversation}' in held_successor
-    assert 'phase=accepted attempts=0 reason=unknown retry_at=manual' in held_successor
+    assert 'phase=accepted attempts=0 reason=unknown' in held_successor
     assert not await outbox.retry_parked_ingress(successor)
     assert (
         await outbox.read_ingress('owner', conversation, reference, 'requested')
@@ -320,30 +335,32 @@ async def test_deleted_gaps_keep_evidence_and_have_separate_backlog(
     )
     async with async_session_maker() as session:
         gap = await session.get(outbox.StoredTrajectoryIngress, sequence)
-        assert gap.parked and not gap.retry_scheduled
+        assert gap.parked and gap.retry_scheduled is (error_code == 503)
 
     recovered = []
 
     async def available(entry):
         recovered.append(entry.phase)
 
-    monkeypatch.setattr(outbox, '_MAX_FAILURES', 24)
-    assert await outbox.retry_parked_ingress(sequence)
-    assert await outbox.publish_next_ingress(unavailable, now=recovery_at)
-    async with async_session_maker() as session:
-        gap = await session.get(outbox.StoredTrajectoryIngress, sequence)
-        assert gap.parked and not gap.retry_scheduled
     for day in (1, 2, 30):
         later = recovery_at + timedelta(days=day)
         await assert_backlog(live=0, deleted=2, at=later)
         assert not await outbox.publish_next_ingress(available, now=later)
-    assert await outbox.retry_parked_ingress(sequence)
+    marker = AsyncMock()
+    assert await publish_next_lifecycle(marker, now=recovery_at)
+    marker.assert_awaited_once_with('owner', conversation, now)
+    if error_code == 409:
+        assert not await outbox.publish_next_ingress(available, now=recovery_at)
+        assert await outbox.retry_parked_ingress(sequence)
     assert await outbox.publish_next_ingress(available, now=recovery_at)
-    assert not await outbox.publish_next_ingress(available, now=recovery_at)
-    assert await outbox.retry_parked_ingress(successor)
     assert await outbox.publish_next_ingress(available, now=recovery_at)
     assert recovered == ['requested', 'accepted']
     await assert_backlog(live=0, deleted=0)
+    caplog.clear()
+    await outbox.maintain_ingress_outbox(now=now + timedelta(days=1))
+    assert not any(
+        record.message == 'trajectory_ingress_gap_backlog' for record in caplog.records
+    )
     for model in (outbox.StoredTrajectoryIngress, outbox.StoredPublishedIngress):
         async with async_session_maker() as session:
             assert await session.scalar(select(func.count()).select_from(model)) == 0
@@ -402,6 +419,8 @@ async def test_compaction_replays_idempotently_and_removes_deleted_conversations
     async with async_session_maker.begin() as session:
         await session.execute(update(StoredConversationMetadata).values(deleted_at=now))
 
+    await outbox.maintain_ingress_outbox(now=now)
+    assert await publish_next_lifecycle(AsyncMock(), now=now)
     await outbox.maintain_ingress_outbox(now=now)
     assert (
         await outbox.read_ingress('owner', conversation, reference, 'requested') is None
@@ -468,6 +487,8 @@ async def test_batch_retry_deleted_ingress_skips_conflicts_and_preserves_phase_o
     )
     assert sorted(second) == [[], [sequences[7]]]
     assert not await outbox.retry_deleted_ingress_gaps()
+    await outbox.maintain_ingress_outbox()
+    assert await publish_next_lifecycle(AsyncMock())
 
     observed = []
 
@@ -476,11 +497,6 @@ async def test_batch_retry_deleted_ingress_skips_conflicts_and_preserves_phase_o
 
     while await outbox.publish_next_ingress(publish):
         pass
-    assert {sequence for sequence, _, _ in observed} == {
-        sequences[index] for index in (4, 6, 7)
-    }
-    assert await outbox.retry_deleted_ingress_gaps() == [sequences[5]]
-    assert await outbox.publish_next_ingress(publish)
     assert {sequence for sequence, _, _ in observed} == {
         sequences[index] for index in (4, 5, 6, 7)
     }
@@ -496,7 +512,7 @@ async def test_batch_retry_deleted_ingress_skips_conflicts_and_preserves_phase_o
         assert list(held) == [sequences[index] for index in (0, 1, 2, 3, 8)]
 
 
-async def test_concurrent_delete_holds_queued_receipt_until_operator_recovery(
+async def test_concurrent_delete_waits_for_marker_before_automatic_delivery(
     async_session_maker,
 ):
     row = outbox.StoredTrajectoryIngress
@@ -535,83 +551,103 @@ async def test_concurrent_delete_holds_queued_receipt_until_operator_recovery(
     async with async_session_maker() as session:
         held = await session.scalar(select(row))
         assert held and not held.published and held.evidence == {'proof': 'preserve'}
-        sequence = held.sequence
-    assert await outbox.retry_deleted_ingress_gaps() == [sequence]
+    await outbox.maintain_ingress_outbox()
+    marker = AsyncMock()
+    assert await publish_next_lifecycle(marker)
+    marker.assert_awaited_once()
     assert await outbox.publish_next_ingress(publish)
     publish.assert_awaited_once()
 
 
-async def test_purge_deleted_ingress_pages_skip_locks_and_protect_outside_scope(
-    async_session_maker,
+async def test_lifecycle_deletion_only_backfill_scopes_concurrent_retries(
+    async_session_maker, monkeypatch
 ):
-    row = outbox.StoredTrajectoryIngress
-    deleted, other_deleted, live, unknown = (uuid4() for _ in range(4))
-
-    def receipt(conversation, **state):
-        return row(
-            owner='owner',
-            conversation_id=conversation,
-            reference=uuid4(),
-            phase='requested',
-            evidence={'proof': 'synthetic'},
-            **state,
-        )
-
-    held = [receipt(deleted, parked=index % 2 == 0) for index in range(205)]
-    authorized = receipt(deleted)
-    protected = [
-        authorized,
-        receipt(deleted, published=True),
-        receipt(other_deleted),
-        receipt(live),
-        receipt(unknown),
-    ]
+    due = datetime.now(UTC) + timedelta(seconds=2)
+    enrolled, timeout, cooldown, conflict, unenrolled, live = (
+        uuid4() for _ in range(6)
+    )
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(enrolled))
+    marker = StoredTrajectoryLifecycle
     async with async_session_maker.begin() as session:
         session.add_all(
+            StoredConversationMetadata(
+                conversation_id=str(conversation),
+                deleted_at=None if conversation == live else due,
+            )
+            for conversation in (
+                enrolled,
+                timeout,
+                cooldown,
+                conflict,
+                unenrolled,
+                live,
+            )
+        )
+        session.add_all(
             [
-                StoredConversationMetadata(
-                    conversation_id=str(deleted), deleted_at=datetime.now(UTC)
-                ),
-                StoredConversationMetadata(
-                    conversation_id=str(other_deleted), deleted_at=datetime.now(UTC)
-                ),
-                StoredConversationMetadata(conversation_id=str(live)),
+                marker(owner='owner', conversation_id=conversation)
+                for conversation in (timeout, cooldown, conflict, live)
             ]
         )
-        session.add_all([*held, *protected])
-        await session.flush()
-        held_sequences = [entry.sequence for entry in held]
-        protected_sequences = {entry.sequence for entry in protected}
-        authorized_sequence = authorized.sequence
+    await outbox.maintain_ingress_outbox(now=due)
+    attempts = []
+    release = asyncio.Event()
+    all_started = asyncio.Event()
 
-    assert await outbox.retry_parked_ingress(authorized_sequence)
-    async with asyncio.timeout(10):
-        async with async_session_maker.begin() as locker:
-            await locker.execute(
-                select(row.sequence)
-                .where(row.sequence == held_sequences[0])
-                .with_for_update()
-            )
-            pages = await asyncio.gather(
-                outbox.purge_deleted_ingress(deleted),
-                outbox.purge_deleted_ingress(deleted),
-            )
-            assert sorted(pages) == [held_sequences[1:101], held_sequences[101:201]]
-            assert (
-                await outbox.purge_deleted_ingress(
-                    deleted, after_sequence=held_sequences[200]
-                )
-                == held_sequences[201:]
-            )
-        assert await outbox.purge_deleted_ingress(deleted) == held_sequences[:1]
-    assert not await outbox.purge_deleted_ingress(deleted)
-    assert not await outbox.purge_deleted_ingress(live)
-    assert not await outbox.purge_deleted_ingress(unknown)
+    async def publish(owner, conversation_id, deleted_at):
+        assert deleted_at == due
+        attempts.append((owner, conversation_id))
+        if len(attempts) == 4:
+            all_started.set()
+        await release.wait()
+        if conversation_id == timeout:
+            raise TimeoutError
+        if conversation_id == cooldown:
+            raise HTTPException(503, headers={'Retry-After': '60'})
+        if conversation_id == conflict:
+            raise HTTPException(409)
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        workers = [
+            tasks.create_task(publish_next_lifecycle(publish, now=due))
+            for _ in range(4)
+        ]
+        await all_started.wait()
+        assert not await publish_next_lifecycle(publish, now=due)
+        release.set()
+    assert all(worker.result() for worker in workers)
+    assert set(attempts) == {
+        ('root', enrolled),
+        ('owner', timeout),
+        ('owner', cooldown),
+        ('owner', conflict),
+    }
     async with async_session_maker() as session:
-        assert set(await session.scalars(select(row.sequence))) == protected_sequences
+        entries = {
+            entry.conversation_id: entry
+            for entry in await session.scalars(select(marker))
+        }
+        assert entries[enrolled].published_at == due
+        assert entries[timeout].reason == 'TimeoutError'
+        assert entries[cooldown].ready_at == due + timedelta(seconds=60)
+        assert entries[conflict].reason == 'HTTP 409' and entries[conflict].blocked
+        assert entries[live].published_at is None
+        assert unenrolled not in entries
+
+    recover = AsyncMock()
+    assert not await publish_next_lifecycle(recover, now=due + timedelta(seconds=1))
+    assert await publish_next_lifecycle(recover, now=due + timedelta(seconds=2))
+    recover.assert_awaited_once_with('owner', timeout, due)
+    assert not await publish_next_lifecycle(recover, now=due + timedelta(seconds=59))
+    assert await publish_next_lifecycle(recover, now=due + timedelta(seconds=60))
+    assert recover.await_args.args == ('owner', cooldown, due)
+    assert not await publish_next_lifecycle(recover, now=due + timedelta(days=1))
+    assert await outbox.reconcile_deleted_lifecycle('owner', conflict)
+    assert await publish_next_lifecycle(recover, now=due + timedelta(days=1))
+    assert recover.await_args.args == ('owner', conflict, due)
 
 
-@pytest.mark.parametrize('operation', ['retry', 'hold', 'resume'])
+@pytest.mark.parametrize('operation', ['retry', 'resume'])
 async def test_ingress_batch_limit_with_nested_loops_and_locked_rows(
     async_session_maker, monkeypatch, operation
 ):
@@ -628,7 +664,6 @@ async def test_ingress_batch_limit_with_nested_loops_and_locked_rows(
             phase='requested',
             evidence={},
             parked=True,
-            retry_scheduled=operation == 'hold',
             parked_reason='HTTP 503',
             failures=25,
             ready_at=now + timedelta(seconds=index),
@@ -668,13 +703,8 @@ async def test_ingress_batch_limit_with_nested_loops_and_locked_rows(
                 )
                 return await outbox.retry_deleted_ingress_gaps(after_sequence)
 
-        if operation == 'hold':
-            await outbox._hold_deleted_parked_gaps(session)
-        else:
-            await outbox._resume_exhausted_transient_gaps(session)
-        changed = await session.scalars(
-            select(row.sequence).where(row.retry_scheduled.is_(operation == 'resume'))
-        )
+        await outbox._resume_exhausted_transient_gaps(session)
+        changed = await session.scalars(select(row.sequence).where(row.retry_scheduled))
         changed = set(changed)
         return [sequence for sequence in sequences if sequence in changed]
 
@@ -843,6 +873,7 @@ async def test_maintenance_resumes_only_known_live_exhausted_transient_gaps(
         published.add(entry.evidence['proof'])
 
     assert not await outbox.publish_next_ingress(publish, now=now)
+    await outbox.maintain_ingress_outbox(now=now)
     await outbox.maintain_ingress_outbox(now=now)
     while await outbox.publish_next_ingress(publish, now=now):
         pass
