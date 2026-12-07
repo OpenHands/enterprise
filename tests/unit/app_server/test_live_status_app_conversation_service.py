@@ -5756,6 +5756,69 @@ class TestLiveStatusAppConversationService:
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
 
+    @pytest.mark.parametrize('resume', [False, True], ids=['closed', 'resumed'])
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_app_conversation_asks_for_the_conversation_only_when_resumed(
+        self, mock_conversation_info_class, mock_remote_workspace_class, resume
+    ):
+        """The start task is saved and yielded as STARTING_CONVERSATION, with
+        its agent_server_url, before the agent server is asked to create the
+        conversation; a caller that closes the start there asks nothing.
+
+        Slack relies on this to take its thread's permission before a
+        conversation can be created (integrations/slack/slack_view.py).
+        """
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        self.service._process_pending_messages = AsyncMock()
+        saved = []
+
+        async def save(task):
+            saved.append((task.status, task.agent_server_url))
+            return task
+
+        self.mock_app_conversation_start_task_service.save_app_conversation_start_task = AsyncMock(
+            side_effect=save
+        )
+
+        def create_requests():
+            return [
+                call
+                for call in self.mock_httpx_client.post.await_args_list
+                if call.args and str(call.args[0]).endswith('/api/conversations')
+            ]
+
+        starts = self.service.start_app_conversation(
+            AppConversationStartRequest(title='Gated create')
+        )
+        async for task in starts:
+            if task.agent_server_url is not None:
+                break
+        else:  # pragma: no cover
+            pytest.fail('the start never reached STARTING_CONVERSATION')
+
+        assert task.status == AppConversationStartTaskStatus.STARTING_CONVERSATION
+        assert saved[-1] == (
+            AppConversationStartTaskStatus.STARTING_CONVERSATION,
+            task.agent_server_url,
+        )
+        assert all(url is None for _, url in saved[:-1])
+        assert create_requests() == []
+
+        if resume:
+            remaining = [task async for task in starts]
+            assert len(create_requests()) == 1
+            assert remaining[-1].status == AppConversationStartTaskStatus.READY
+        else:
+            await starts.aclose()
+            assert create_requests() == []
+
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
     )
