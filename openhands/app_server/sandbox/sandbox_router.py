@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from typing import Annotated, cast
+from typing import Annotated, Protocol, TypedDict, cast
 
 import httpx
 from fastapi import (
@@ -235,6 +235,17 @@ async def resume_sandbox(
     return Success()
 
 
+class _ResumeOptions(TypedDict, total=False):
+    resumer_user_id: str | None
+    pod_changed: bool
+
+
+class _LegacyResumer(Protocol):
+    """A sandbox service that only exposes the boolean resume outcome."""
+
+    async def resume_sandbox(self, sandbox_id: str) -> bool: ...
+
+
 async def resume_sandbox_for_user(
     sandbox_id: str,
     user_context: UserContext,
@@ -263,7 +274,7 @@ async def resume_sandbox_for_user(
         # Who resumed matters only to a brokered GitLab sandbox whose pod
         # changed (OHE-4328); otherwise, with the beta off, the restore is
         # called exactly as before.
-        resume_options: dict[str, str | bool | None] = {}
+        resume_options: _ResumeOptions = {}
         if not pod_changed:
             # Nothing to re-check or mint: the running pod keeps its lease.
             resume_options['pod_changed'] = False
@@ -296,10 +307,10 @@ def _gitlab_relay_enabled() -> bool:
 
 def _resumer_options(
     resumer_user_id: str | None, pod_changed: bool = True
-) -> dict[str, str | bool]:
+) -> _ResumeOptions:
     """``resumer_user_id`` and ``pod_changed`` as keyword arguments, each only
     when it differs from the default."""
-    options: dict[str, str | bool] = {}
+    options: _ResumeOptions = {}
     if resumer_user_id is not None:
         options['resumer_user_id'] = resumer_user_id
     if not pod_changed:
@@ -308,7 +319,7 @@ def _resumer_options(
 
 
 async def _resume_with_outcome(
-    sandbox_service: SandboxService, sandbox_id: str
+    sandbox_service: SandboxService | _LegacyResumer, sandbox_id: str
 ) -> SandboxResumeOutcome:
     """Resume, reporting whether this call moved the runtime (OHE-4328).
 
