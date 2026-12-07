@@ -7,6 +7,27 @@ and self-hosted OpenHands Enterprise installs run. The public OpenHands Cloud is
 
 The licence for this repository is described in the top-level [README](../../README.md).
 
+## Roll back Enterprise after a database upgrade
+
+Before deploying an older Enterprise image, set the following in the effective
+Helm values for the rollback release, including a Replicated rollback release.
+
+```yaml
+databaseMigrations:
+  migrate: false
+```
+
+Check that the rendered OpenHands Deployment omits the `migrate-db` init
+container. If migrations were enabled separately in the application, set
+`RUN_MIGRATIONS_ON_STARTUP=false` before starting the older image. Keep the
+upgraded database at its current revision during the application rollback.
+Re-enable migrations when deploying a release that recognizes that revision.
+
+For example, the Stable 1.105.0 migration code ends at revision `230`.
+Against a PostgreSQL database upgraded to `236`, both `alembic current` and
+the init container's `alembic upgrade head` fail with
+`Can't locate revision identified by '236'`.
+
 ## Extension of the OpenHands app server
 
 The SaaS server builds on top of the OpenHands app server (`openhands/`), extending its functionality. The two are

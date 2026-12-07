@@ -1,15 +1,17 @@
 import hashlib
 import logging
 from collections.abc import Iterable
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from functools import lru_cache
 from itertools import batched
 from math import ceil
 from pathlib import PurePosixPath
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+import requests
 from botocore.exceptions import BotoCoreError, ClientError
 from google.api_core.exceptions import (
     GoogleAPICallError,
@@ -17,6 +19,7 @@ from google.api_core.exceptions import (
     NotFound,
     PreconditionFailed,
 )
+from google.auth.transport.requests import AuthorizedSession, Request
 from google.cloud import storage
 
 if TYPE_CHECKING:
@@ -26,6 +29,74 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+
+class GCSArchiveDeadline:
+    def __init__(self, seconds: float) -> None:
+        self._end = monotonic() + seconds
+        self._cancelled = Event()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def remaining(self) -> float:
+        remaining = self._end - monotonic()
+        if self._cancelled.is_set() or remaining <= 0:
+            raise TimeoutError('Trajectory archive request deadline exhausted')
+        return remaining
+
+
+gcs_archive_deadline: ContextVar[GCSArchiveDeadline | None] = ContextVar(
+    'gcs_archive_deadline', default=None
+)
+
+
+def _gcs_timeout() -> tuple[float, float]:
+    deadline = gcs_archive_deadline.get()
+    remaining = deadline.remaining() if deadline is not None else 4.0
+    connect = min(2.0, remaining / 2)
+    return connect, remaining - connect
+
+
+class _GCSDeadlineSession(requests.Session):
+    def send(
+        self, request: requests.PreparedRequest, **kwargs: Any
+    ) -> requests.Response:
+        kwargs['timeout'] = _gcs_timeout()
+        return super().send(request, **kwargs)
+
+
+class _GCSAuthorizedSession(AuthorizedSession, _GCSDeadlineSession):
+    def __init__(self, credentials: Any) -> None:
+        self._credential_session = _GCSDeadlineSession()
+        super().__init__(credentials, auth_request=Request(self._credential_session))
+
+    def request(self, *args: Any, **kwargs: Any) -> requests.Response:
+        deadline = gcs_archive_deadline.get()
+        if deadline is not None:
+            kwargs['max_allowed_time'] = deadline.remaining()
+        return super().request(*args, **kwargs)
+
+    def close(self) -> None:
+        self._credential_session.close()
+        super().close()
+
+
+class GCSArchiveClient(storage.Client):
+    _http_internal: requests.Session | None
+
+    @property
+    def _http(self) -> requests.Session:
+        if self._http_internal is None:
+            session = _GCSAuthorizedSession(self._credentials)
+            session.configure_mtls_channel(self._client_cert_source)
+            self._http_internal = session
+        return self._http_internal
+
+
+@lru_cache(maxsize=1)
+def get_gcs_archive_client() -> storage.Client:
+    return GCSArchiveClient()
 
 
 class _ArchivePrefix:
@@ -61,17 +132,31 @@ class GoogleCloudArchive(_ArchivePrefix):
 
     def child_prefixes(self) -> Iterable[str]:
         prefix = f'{self._prefix}/'
-        listing = self._bucket.list_blobs(prefix=prefix, delimiter='/', timeout=30)
-        for page in listing.pages:
-            for child in page.prefixes:
-                yield child.removeprefix(prefix).rstrip('/')
+        page_token = None
+        while True:
+            listing = self._bucket.list_blobs(
+                prefix=prefix,
+                delimiter='/',
+                page_token=page_token,
+                timeout=_gcs_timeout(),
+                retry=None,
+            )
+            page = next(listing.pages, None)
+            if page is not None:
+                for child in page.prefixes:
+                    yield child.removeprefix(prefix).rstrip('/')
+            page_token = listing.next_page_token
+            if page_token is None:
+                return
 
     def put(self, key: str, data: bytes) -> 'ObjectRef':
         from openhands.agent_server.persistence.trajectory_archive import ObjectRef
 
         blob = self._blob(key)
         try:
-            blob.upload_from_string(data, if_generation_match=0, timeout=30)
+            blob.upload_from_string(
+                data, if_generation_match=0, timeout=_gcs_timeout(), retry=None
+            )
         except PreconditionFailed:
             existing = self.head(key)
             if existing is None:
@@ -98,7 +183,10 @@ class GoogleCloudArchive(_ArchivePrefix):
     def _read_generation(self, key: str, generation: int) -> bytes:
         try:
             return self._blob(key, generation).download_as_bytes(
-                if_generation_match=generation, raw_download=True, timeout=30
+                if_generation_match=generation,
+                raw_download=True,
+                timeout=_gcs_timeout(),
+                retry=None,
             )
         except GoogleAPICallError as exc:
             if exc.code not in (404, 410, 412):
@@ -127,20 +215,34 @@ class GoogleCloudArchive(_ArchivePrefix):
             raise ValueError('A generation is required to read a GCS trajectory')
         generation = int(ref.generation)
         blob = self._blob(ref.key, generation)
-        blob.reload(if_generation_match=generation, timeout=30)
+        blob.reload(if_generation_match=generation, timeout=_gcs_timeout(), retry=None)
         return blob
 
     def head(self, key: str) -> 'Head | None':
+        try:
+            return self._read_head(key)
+        except FileNotFoundError as exc:
+            current = self._read_head(key)
+            if current is None:
+                raise OSError('Trajectory head changed during read') from exc
+            return current
+
+    def _read_head(self, key: str) -> 'Head | None':
         from openhands.agent_server.persistence.trajectory_archive import Head
 
         blob = self._blob(key)
         try:
-            blob.reload(timeout=30)
+            blob.reload(timeout=_gcs_timeout(), retry=None)
         except NotFound:
             # Object and bucket lookups share 404. Listing only needs object IAM.
             next(
                 iter(
-                    self._bucket.list_blobs(prefix=blob.name, max_results=1, timeout=30)
+                    self._bucket.list_blobs(
+                        prefix=blob.name,
+                        max_results=1,
+                        timeout=_gcs_timeout(),
+                        retry=None,
+                    )
                 ),
                 None,
             )
@@ -148,17 +250,17 @@ class GoogleCloudArchive(_ArchivePrefix):
         generation = blob.generation
         if generation is None:
             raise ValueError('Trajectory object is missing its generation')
-        try:
-            data = self._read_generation(key, generation)
-        except FileNotFoundError as exc:
-            raise OSError('Trajectory head changed during read') from exc
+        data = self._read_generation(key, generation)
         return Head(str(generation), data)
 
     def advance(self, key: str, previous: 'Head | None', data: bytes) -> None:
         generation = int(previous.revision) if previous else 0
         try:
             self._blob(key).upload_from_string(
-                data, if_generation_match=generation, timeout=30
+                data,
+                if_generation_match=generation,
+                timeout=_gcs_timeout(),
+                retry=None,
             )
         except PreconditionFailed as exc:
             current = self.head(key)

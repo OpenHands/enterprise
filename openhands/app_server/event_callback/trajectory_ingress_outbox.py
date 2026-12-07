@@ -396,6 +396,7 @@ async def retry_deleted_ingress_gaps(after_sequence: int = 0) -> list[int]:
 
 async def reconcile_deleted_lifecycle(owner: str, conversation_id: UUID) -> bool:
     from openhands.app_server.event_callback.trajectory_router import (
+        _run_archive,
         verify_lifecycle_archive,
     )
 
@@ -411,7 +412,7 @@ async def reconcile_deleted_lifecycle(owner: str, conversation_id: UUID) -> bool
             return False
         registered = await session.get(marker, (owner, conversation_id)) is not None
     if not registered and not await asyncio.to_thread(
-        verify_lifecycle_archive, owner, conversation_id
+        _run_archive, verify_lifecycle_archive, owner, conversation_id
     ):
         return False
     async with sessions.begin() as session:
