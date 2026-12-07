@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import joinedload
 
+from openhands.app_server.settings.agent_profiles import AgentProfiles
 from openhands.app_server.settings.llm_profiles import (
     LLMProfiles,
     detach_provider_connection,
@@ -63,6 +64,8 @@ from server.verified_models.default_profile import (
     uses_deployment_default_profile,
 )
 from storage.agent_profile_resolution import (
+    AgentProfileScope,
+    agent_profile_llm_profiles,
     apply_provider_connection,
     load_agent_profiles,
     load_llm_profiles,
@@ -348,16 +351,19 @@ class SaasSettingsStore(SettingsStore):
             return None
         active_id = str(active_id)
         profile = None
-        for envelope, profiles in (
-            (personal_envelope, load_member_agent_profiles(org_member)),
-            (raw_envelope, load_agent_profiles(org)),
-        ):
+        found_scope: AgentProfileScope | None = None
+        candidates: tuple[tuple[AgentProfileScope, Any, AgentProfiles], ...] = (
+            ('personal', personal_envelope, load_member_agent_profiles(org_member)),
+            ('org', raw_envelope, load_agent_profiles(org)),
+        )
+        for scope, envelope, profiles in candidates:
             if active_id not in (envelope or {}).get('profiles', {}):
                 continue
             name = profiles.name_for_id(active_id)
             if name is None:
                 raise HTTPException(422, detail={'code': 'agent_profile_unreadable'})
             profile = profiles.load(name)
+            found_scope = scope
             break
         if profile is None:
             raise HTTPException(404, detail={'code': 'agent_profile_not_found'})
@@ -373,7 +379,13 @@ class SaasSettingsStore(SettingsStore):
                 org_launch_stores(
                     org,
                     mcp_config,
-                    llm_profiles=llm_profiles,
+                    llm_profiles=agent_profile_llm_profiles(
+                        llm_profiles
+                        if llm_profiles is not None
+                        else load_llm_profiles(org),
+                        org_member,
+                        found_scope,
+                    ),
                     fallback_api_key=effective_llm_api_key,
                 ),
             )
