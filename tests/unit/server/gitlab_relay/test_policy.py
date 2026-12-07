@@ -279,8 +279,9 @@ async def test_scoping_marks_a_brokered_sandbox_suppressed(beta_on, owner, add_s
 async def test_an_org_bound_reference_is_judged_by_its_own_org_only(
     beta_on, monkeypatch, owner, add_sandbox
 ):
-    """A brokered sandbox in one org restricts references signed for that org,
-    not references signed for an unaffected org of the same user."""
+    """A brokered sandbox in one org restricts org-scoped references (a custom
+    ``GITLAB_TOKEN`` of the org) signed for that org, not those signed for an
+    unaffected org of the same user."""
     restricted = owner.current_org_id
     unaffected = uuid.uuid4()
     await add_sandbox(SandboxGitLabAccess.BROKERED, credential_org_id=restricted)
@@ -293,10 +294,16 @@ async def test_an_org_bound_reference_is_judged_by_its_own_org_only(
         new=AsyncMock(side_effect=AssertionError('other memberships read')),
     ):
         assert await policy.gitlab_grant_allowed(
-            str(owner.id), sandbox_id=None, org_id=unaffected
+            str(owner.id),
+            sandbox_id=None,
+            org_id=unaffected,
+            scope=policy.GitLabGrantScope.ORG,
         )
         assert not await policy.gitlab_grant_allowed(
-            str(owner.id), sandbox_id=None, org_id=restricted
+            str(owner.id),
+            sandbox_id=None,
+            org_id=restricted,
+            scope=policy.GitLabGrantScope.ORG,
         )
     # A legacy reference names no org: any brokered sandbox still refuses it.
     assert not await policy.gitlab_grant_allowed(str(owner.id), sandbox_id=None)
@@ -308,11 +315,15 @@ async def test_an_org_bound_reference_is_refused_for_a_broker_only_org(
     enforced = uuid.uuid4()
     monkeypatch.setenv('GITLAB_RELAY_ENFORCED_ORG_IDS', str(enforced))
 
-    assert not await policy.gitlab_grant_allowed(
-        str(owner.id), sandbox_id=None, org_id=enforced
-    )
+    for scope in policy.GitLabGrantScope:
+        assert not await policy.gitlab_grant_allowed(
+            str(owner.id), sandbox_id=None, org_id=enforced, scope=scope
+        )
     assert await policy.gitlab_grant_allowed(
-        str(owner.id), sandbox_id=None, org_id=uuid.uuid4()
+        str(owner.id),
+        sandbox_id=None,
+        org_id=uuid.uuid4(),
+        scope=policy.GitLabGrantScope.ORG,
     )
 
 
@@ -323,10 +334,16 @@ async def test_org_bound_references_follow_brokered_sandboxes_with_the_beta_off(
     await add_sandbox(SandboxGitLabAccess.BROKERED, credential_org_id=restricted)
 
     assert not await policy.gitlab_grant_allowed(
-        str(owner.id), sandbox_id=None, org_id=restricted
+        str(owner.id),
+        sandbox_id=None,
+        org_id=restricted,
+        scope=policy.GitLabGrantScope.ORG,
     )
     assert await policy.gitlab_grant_allowed(
-        str(owner.id), sandbox_id=None, org_id=uuid.uuid4()
+        str(owner.id),
+        sandbox_id=None,
+        org_id=uuid.uuid4(),
+        scope=policy.GitLabGrantScope.ORG,
     )
 
 
@@ -335,9 +352,10 @@ async def test_an_org_bound_reference_fails_closed_without_db_state(beta_on):
         'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.user_has_brokered_sandbox',
         new=AsyncMock(side_effect=RuntimeError('db down')),
     ):
-        assert not await policy.gitlab_grant_allowed(
-            'u', sandbox_id=None, org_id=uuid.uuid4()
-        )
+        for scope in policy.GitLabGrantScope:
+            assert not await policy.gitlab_grant_allowed(
+                'u', sandbox_id=None, org_id=uuid.uuid4(), scope=scope
+            )
 
 
 async def test_an_org_bound_reference_keeps_its_sandbox_claim_checks(

@@ -18,6 +18,7 @@ the broker-only org list is not applied.
 from __future__ import annotations
 
 import logging
+from enum import Enum
 from uuid import UUID
 
 from openhands.app_server.integrations.service_types import ProviderType
@@ -84,6 +85,23 @@ async def scope_user_context_to_sandbox(user_context: object, sandbox_id: str) -
         )
 
 
+class GitLabGrantScope(str, Enum):
+    """What a GitLab grant without a ``sandbox_id`` claim resolves (OHE-4328).
+
+    ``USER``: the user's own provider token (``provider_type`` or a named
+    ``oauth_provider_id``). It is stored per user and provider, not per org,
+    so an ``org_id`` signed into the envelope does not narrow whose credential
+    it releases: it is judged like a legacy reference.
+    ``ORG``: a custom ``GITLAB_TOKEN`` read from the signed org's own secret
+    store, judged by that org only.
+
+    Callers pass the scope explicitly; the default is ``USER``, the stricter.
+    """
+
+    USER = 'user'
+    ORG = 'org'
+
+
 async def _user_in_enforced_org(user_id: str) -> bool:
     from storage.org_member_store import OrgMemberStore
 
@@ -96,6 +114,7 @@ async def gitlab_grant_allowed(
     *,
     sandbox_id: str | None,
     org_id: UUID | None = None,
+    scope: GitLabGrantScope = GitLabGrantScope.USER,
 ) -> bool:
     """Whether a GitLab grant of ``user_id`` may be exchanged for a token.
 
@@ -105,12 +124,16 @@ async def gitlab_grant_allowed(
     sandbox with no stored row. A grant naming none cannot be tied to a sandbox,
     so it is judged by its principal:
 
-    * an org-bound reference (``org_id``, signed for one org) is refused when
-      that org is broker-only or when its user has a brokered sandbox whose
-      credentials belong to that org. Memberships and brokered sandboxes of
-      other orgs do not matter: the reference reads that org's secrets only.
-    * a legacy reference (no org) is refused while its user has any brokered
-      sandbox or, with the switch on, belongs to a broker-only org.
+    * any reference signed for a broker-only org (``org_id``) is refused.
+    * an org-scoped reference (``scope=ORG``: a custom ``GITLAB_TOKEN`` of the
+      signed org's secret store) is refused when its user has a brokered
+      sandbox whose credentials belong to that org. Memberships and brokered
+      sandboxes of other orgs do not matter: it reads that org's secrets only.
+    * a user-scoped reference (``scope=USER``: ``provider_type`` or a named
+      ``oauth_provider_id``, org-bound or not) and a legacy reference (no
+      org) release the user's own token, so they are refused while the user
+      has any brokered sandbox, in any org or with no recorded org, or, with
+      the switch on, belongs to a broker-only org.
 
     Brokered sandboxes are counted whatever the switch says, so switching the
     beta off never hands a brokered sandbox's project a direct credential.
@@ -131,7 +154,7 @@ async def gitlab_grant_allowed(
                 and record.gitlab_access == SandboxGitLabAccess.DIRECT.value
                 and not is_broker_enforced_for_org(record.credential_org_id)
             )
-        if org_id is not None:
+        if org_id is not None and scope == GitLabGrantScope.ORG:
             return not await GitLabRelayLeaseStore.user_has_brokered_sandbox(
                 user_id, credential_org_id=org_id
             )

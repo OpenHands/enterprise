@@ -483,6 +483,7 @@ class SlackUpdateExistingConversationView(SlackNewConversationView):
         from openhands.agent_server.models import SendMessageRequest
         from openhands.app_server.config import (
             get_app_conversation_info_service,
+            get_db_session,
             get_httpx_client,
             get_sandbox_service,
         )
@@ -491,7 +492,11 @@ class SlackUpdateExistingConversationView(SlackNewConversationView):
             ensure_conversation_found,
             get_agent_server_url_from_sandbox,
         )
+        from openhands.app_server.sandbox.sandbox_router import (
+            resume_sandbox_for_user,
+        )
         from openhands.app_server.services.injector import InjectorState
+        from openhands.app_server.user.auth_user_context import AuthUserContext
         from openhands.app_server.user.specifiy_user_context import (
             ADMIN,
             USER_CONTEXT_ATTR,
@@ -518,7 +523,26 @@ class SlackUpdateExistingConversationView(SlackNewConversationView):
 
             if sandbox and sandbox.status == SandboxStatus.PAUSED:
                 logger.info('[Slack V1]: Attempting to resume paused sandbox')
-                await sandbox_service.resume_sandbox(app_conversation_info.sandbox_id)
+                if self.saas_user_auth is None:
+                    # Never resume without an authenticated actor: the
+                    # injector context here is ADMIN (OHE-4328).
+                    raise StartingConvoException(
+                        'Could not resume this conversation: your OpenHands '
+                        'account could not be verified.'
+                    )
+                # The same lifecycle as the HTTP and webhook resume (OHE-4328):
+                # relay lease revoked on a pod change, credentials restored
+                # for the Slack user who sent this message. The restoration
+                # finishes before the message reaches the agent.
+                async with get_db_session(state) as db_session:
+                    restore_task = await resume_sandbox_for_user(
+                        app_conversation_info.sandbox_id,
+                        AuthUserContext(user_auth=self.saas_user_auth),
+                        sandbox_service,
+                        db_session,
+                    )
+                if restore_task is not None:
+                    await restore_task
 
             running_sandbox = await sandbox_service.wait_for_sandbox_running(
                 app_conversation_info.sandbox_id,

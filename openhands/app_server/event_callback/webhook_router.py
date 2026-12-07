@@ -720,6 +720,9 @@ async def _gitlab_grant_allowed(
     Applies only to grants for a GitLab token: a GitLab provider type, a
     named OAuth secret of a GitLab provider, or (org-bound references only) a
     custom secret saved as ``GITLAB_TOKEN``. Every other grant is allowed.
+    Provider types and named OAuth secrets are the user's own tokens and are
+    judged with ``GitLabGrantScope.USER`` even when an org is signed in; only
+    the custom secret, read from the org's secret store, is org-scoped.
     Credential-helper and ``LookupSecret`` grants alike, minted by any
     runtime version: one without a ``sandbox_id`` claim is judged by its
     principal (OHE-4328).
@@ -730,10 +733,12 @@ async def _gitlab_grant_allowed(
     """
     from server.gitlab_relay.policy import (
         SANDBOX_CLAIM,
+        GitLabGrantScope,
         gitlab_grant_allowed,
         is_gitlab_oauth_provider,
     )
 
+    scope = GitLabGrantScope.USER
     if 'provider_type' in payload:
         is_gitlab = payload['provider_type'] == ProviderType.GITLAB.value
     elif 'oauth_provider_id' in payload:
@@ -745,6 +750,7 @@ async def _gitlab_grant_allowed(
             return False
     elif 'secret_name' in payload:
         is_gitlab = is_gitlab_token_secret_name(str(payload['secret_name']))
+        scope = GitLabGrantScope.ORG
     else:
         return True
     if not is_gitlab:
@@ -753,12 +759,16 @@ async def _gitlab_grant_allowed(
     if sandbox_id is not None and not isinstance(sandbox_id, str):
         return False
     allowed = await gitlab_grant_allowed(
-        str(user_id), sandbox_id=sandbox_id, org_id=org_id
+        str(user_id), sandbox_id=sandbox_id, org_id=org_id, scope=scope
     )
     if not allowed:
         _logger.info(
             'webhooks:gitlab_grant_refused',
-            extra={'user_id': user_id, 'has_sandbox_claim': sandbox_id is not None},
+            extra={
+                'user_id': user_id,
+                'has_sandbox_claim': sandbox_id is not None,
+                'scope': scope.value,
+            },
         )
     return allowed
 

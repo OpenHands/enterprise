@@ -258,7 +258,11 @@ async def test_the_exchange_still_judges_gitlab_grants_with_the_beta_off(
     ) as policy:
         assert not await webhook_router._gitlab_grant_allowed(payload, 'u')
 
-    policy.assert_awaited_once_with('u', sandbox_id=sandbox_id, org_id=None)
+    from server.gitlab_relay.policy import GitLabGrantScope
+
+    policy.assert_awaited_once_with(
+        'u', sandbox_id=sandbox_id, org_id=None, scope=GitLabGrantScope.USER
+    )
 
 
 async def test_a_brokered_named_oauth_grant_reads_no_token_with_the_beta_off(
@@ -306,7 +310,11 @@ async def test_an_org_bound_saved_gitlab_token_is_judged(beta_off):
             {'secret_name': 'JIRA_TOKEN'}, 'u', org_id='org-1'
         )
 
-    policy.assert_awaited_once_with('u', sandbox_id=None, org_id='org-1')
+    from server.gitlab_relay.policy import GitLabGrantScope
+
+    policy.assert_awaited_once_with(
+        'u', sandbox_id=None, org_id='org-1', scope=GitLabGrantScope.ORG
+    )
 
 
 async def test_other_providers_are_not_judged(beta_on):
@@ -336,7 +344,11 @@ async def test_gitlab_grants_follow_the_policy(
     ) as policy:
         assert not await webhook_router._gitlab_grant_allowed(payload, 'u')
 
-    policy.assert_awaited_once_with('u', sandbox_id=sandbox_id, org_id=None)
+    from server.gitlab_relay.policy import GitLabGrantScope
+
+    policy.assert_awaited_once_with(
+        'u', sandbox_id=sandbox_id, org_id=None, scope=GitLabGrantScope.USER
+    )
 
 
 async def test_a_malformed_sandbox_claim_is_refused(beta_on):
