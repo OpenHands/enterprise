@@ -40,9 +40,9 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 # OHE trusts can sign their own answers. Customer Center prints them with
 # `npm run license:public-key`.
 TRUSTED_PUBLIC_KEYS: dict[str, str] = {
-    'staging-1': (
+    'staging-2': (
         '-----BEGIN PUBLIC KEY-----\n'
-        'MCowBQYDK2VwAyEAE6HEy4HtofQuQOzCOewGdgg7pcbBBwmkKUe6BvkM3cU=\n'
+        'MCowBQYDK2VwAyEANFSwJW3oapoPUqGSAWcGnh64RA/V4I+L2iCpC51hGxo=\n'
         '-----END PUBLIC KEY-----\n'
     ),
     'prod-1': (

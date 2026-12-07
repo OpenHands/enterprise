@@ -4,11 +4,14 @@ import asyncio
 import json
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import OperationalError
 
 from server.licensing import service as service_module
 from server.licensing.config import LicenseConfig
@@ -17,6 +20,7 @@ from server.licensing.service import (
     require_feature,
     require_license,
 )
+from storage.instance_settings_store import InstanceSettingsStore
 from tests.unit.license_signing import (
     LICENSE_KEY,
     NOW,
@@ -74,7 +78,19 @@ def clock():
 
 
 @pytest.fixture
-def make_service(signer: Signer, customer_center: FakeCustomerCenter, clock: Clock):
+def instance_id_lookup(monkeypatch):
+    lookup = AsyncMock(return_value=uuid4())
+    monkeypatch.setattr(InstanceSettingsStore, 'get_or_create_instance_id', lookup)
+    return lookup
+
+
+@pytest.fixture
+def make_service(
+    signer: Signer,
+    customer_center: FakeCustomerCenter,
+    clock: Clock,
+    instance_id_lookup: AsyncMock,
+):
     def make(config_loader=None, **overrides) -> LicenseService:
         return LicenseService(
             _config(**overrides),
@@ -118,7 +134,7 @@ async def test_pending_allows_until_the_first_check(make_service):
 
 
 async def test_valid_answer_sets_features_and_limits(
-    make_service, customer_center, signer
+    make_service, customer_center, signer, instance_id_lookup
 ):
     customer_center.response = httpx.Response(200, json=signer.sign(valid_payload()))
     service = make_service()
@@ -135,6 +151,25 @@ async def test_valid_answer_sets_features_and_limits(
 
     [request] = customer_center.requests
     assert str(request.url) == 'https://cc.example/api/v1/licenses/validate'
+    assert json.loads(request.content) == {
+        'license_key': LICENSE_KEY,
+        'instance_id': str(instance_id_lookup.return_value),
+    }
+
+
+async def test_online_check_sends_only_the_key_if_instance_id_lookup_fails(
+    make_service, customer_center, signer, instance_id_lookup
+):
+    instance_id_lookup.side_effect = OperationalError(
+        None, None, OSError('unavailable')
+    )
+    customer_center.response = httpx.Response(200, json=signer.sign(valid_payload()))
+
+    status = await make_service().check_now()
+
+    assert status.state == 'valid'
+    instance_id_lookup.assert_awaited_once_with()
+    [request] = customer_center.requests
     assert json.loads(request.content) == {'license_key': LICENSE_KEY}
 
 
@@ -468,7 +503,7 @@ def license_file(tmp_path, signer):
 
 
 async def test_offline_license_is_licensed_without_calling_customer_center(
-    make_service, customer_center, license_file
+    make_service, customer_center, license_file, instance_id_lookup
 ):
     service = make_service(offline_license_file=license_file())
 
@@ -481,6 +516,7 @@ async def test_offline_license_is_licensed_without_calling_customer_center(
     assert service.within_limit('users', 10)
     assert not service.within_limit('users', 11)
     assert customer_center.requests == []
+    instance_id_lookup.assert_not_awaited()
 
 
 @pytest.mark.parametrize('license_key', [None, 'ohe_lic_some_other_key'])
