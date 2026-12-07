@@ -591,6 +591,30 @@ async def test_org_marketplace_operations_use_displayed_revision(async_session_m
 
 
 @pytest.mark.asyncio
+async def test_defaults_write_invalidates_app_revision(async_session_maker):
+    from unittest.mock import patch
+
+    from server.routes.org_models import OrgUpdate
+    from storage.org_store import OrgStore
+
+    async with async_session_maker() as session:
+        org = Org(name='shared-settings-revision')
+        session.add(org)
+        await session.commit()
+        org_id = org.id
+        stale = OrgAppSettingsUpdate(
+            last_known_updated_at=org.updated_at, max_budget_per_task=10
+        )
+        with patch('storage.org_store.a_session_maker', async_session_maker):
+            await OrgStore.update_org(
+                org_id, OrgUpdate(conversation_settings_diff={'max_iterations': 120})
+            )
+        with pytest.raises(OrgConcurrentModificationError):
+            await OrgAppSettingsStore(session).update_org_app_settings(org_id, stale)
+        assert org.conversation_settings['max_iterations'] == 120
+
+
+@pytest.mark.asyncio
 async def test_app_settings_authorize_each_write_for_target_org(async_session_maker):
     from sqlalchemy import select
 

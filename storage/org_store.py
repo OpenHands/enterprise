@@ -1,6 +1,7 @@
 """Store class for managing organizations."""
 
 from dataclasses import dataclass
+from datetime import timezone
 from typing import Any, Optional
 from uuid import UUID
 
@@ -10,6 +11,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from openhands.app_server.settings.marketplace_composition import (
+    duplicate_marketplace_names,
+    edit_marketplaces,
+)
 from openhands.app_server.settings.settings_editor import (
     apply_operation,
     apply_settings_edit,
@@ -18,10 +23,12 @@ from openhands.app_server.settings.settings_editor import (
     resolve_list_edits,
 )
 from openhands.app_server.settings.settings_models import (
+    MarketplaceScope,
     Settings,
     _load_persisted_agent_settings,
     _load_persisted_conversation_settings,
     agent_llm,
+    normalize_marketplaces,
 )
 from openhands.app_server.utils.llm import is_openhands_model
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -49,6 +56,7 @@ from server.constants import (
     is_in_cluster_url,
 )
 from server.routes.org_models import (
+    OrgAppSettingsUpdate,
     OrgConcurrentModificationError,
     OrgMemberSettingsUpdate,
     OrgUpdate,
@@ -614,100 +622,160 @@ class OrgStore:
             )
 
     @staticmethod
+    async def _write_settings(
+        session: AsyncSession,
+        org_id: UUID,
+        org_kwargs: dict[str, Any],
+        update_data: OrgUpdate | OrgAppSettingsUpdate | None = None,
+        *,
+        user_id: str | None = None,
+    ) -> tuple[Org, str] | None:
+        """Authorize and apply writes under one org lock, without committing."""
+        result = await session.execute(
+            select(Org)
+            .where(Org.id == org_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        org = result.scalars().first()
+        if org is None:
+            return None
+
+        org_kwargs = {key: value for key, value in org_kwargs.items() if key != 'id'}
+        edits = update_data.settings_edits if update_data else None
+        app = update_data if isinstance(update_data, OrgAppSettingsUpdate) else None
+        defaults = update_data if isinstance(update_data, OrgUpdate) else None
+        if app is not None:
+            org_kwargs.update(
+                app.model_dump(
+                    exclude_unset=True,
+                    exclude={
+                        'last_known_updated_at',
+                        'settings_edits',
+                        'agent_settings_diff',
+                    },
+                )
+            )
+            expected = app.last_known_updated_at
+            admin = (
+                'registered_marketplaces' in org_kwargs
+                or bool(edits)
+                or app.agent_settings_diff is not None
+            )
+        else:
+            expected = defaults.org_settings_revision if edits and defaults else None
+            admin = True
+
+        if user_id is not None and (
+            app is not None
+            or 'member_settings_denials' in org_kwargs
+            or (defaults and defaults.restricted_fields())
+        ):
+            await OrgStore.require_settings_writer(session, org, user_id, admin=admin)
+
+        if edits and expected is None:
+            raise ValueError('Settings edits require a revision')
+        if expected is not None:
+            actual = org.updated_at
+            if app is not None:
+                expected = (
+                    expected
+                    if expected.tzinfo
+                    else expected.replace(tzinfo=timezone.utc)
+                )
+                actual = (
+                    actual if actual.tzinfo else actual.replace(tzinfo=timezone.utc)
+                )
+            if actual != expected:
+                raise OrgConcurrentModificationError(str(org.id), expected, actual)
+
+        key = 'registered_marketplaces'
+        if app is not None and (key in org_kwargs or edits):
+            if edits and key in org_kwargs:
+                raise ValueError(
+                    'Settings edits require a revision and no marketplace snapshot'
+                )
+            marketplaces = (
+                edit_marketplaces(
+                    org.registered_marketplaces, MarketplaceScope.ORG, edits
+                )
+                if edits
+                else normalize_marketplaces(org_kwargs[key], MarketplaceScope.ORG)
+            )
+            if conflicts := duplicate_marketplace_names(marketplaces):
+                raise ValueError(
+                    'Duplicate marketplace name(s) not allowed: '
+                    + ', '.join(sorted(conflicts))
+                )
+            org_kwargs[key] = marketplaces
+        elif edits and defaults:
+            blocks = {
+                key: getattr(org, key)
+                for key in ('agent_settings', 'conversation_settings')
+            }
+            agent = None
+            changed = set()
+            for edit in edits:
+                block, *path = edit.path
+                if (
+                    not (
+                        editable_conversation_path(edit.path)
+                        or (
+                            editable_member_agent_path(edit.path)
+                            and path not in (['tools'], ['condenser'])
+                        )
+                    )
+                    or edit.op not in ('set', 'inherit')
+                    or getattr(defaults, f'{block}_diff') is not None
+                ):
+                    raise ValueError('Unsupported organization defaults edit')
+                if block == 'agent_settings':
+                    if agent is None:
+                        agent = OrgStore.get_agent_settings_from_org(org)
+                    if agent.agent_kind == 'acp' or (
+                        path[0] == 'condenser'
+                        and path[1] not in type(agent.condenser).model_fields
+                    ):
+                        raise ValueError(
+                            'Unsupported agent settings path for this variant'
+                        )
+                blocks = apply_operation(blocks, edit, sparse=True)
+                changed.add(block)
+            org_kwargs.update({block: blocks[block] for block in changed})
+
+        old_name = org.name
+        for key, value in org_kwargs.items():
+            if hasattr(org, key):
+                setattr(org, key, value)
+
+        if update_data is not None and update_data.agent_settings_diff is not None:
+            org.agent_settings = OrgStore._apply_agent_diff(
+                org.agent_settings, update_data.agent_settings_diff
+            ).model_dump(mode='json', exclude_unset=True)
+        if defaults is not None and defaults.conversation_settings_diff is not None:
+            org.conversation_settings = apply_settings_edit(
+                OrgStore.get_conversation_settings_from_org(org),
+                defaults.conversation_settings_diff,
+            ).model_dump(mode='json', exclude_unset=True)
+        return org, old_name
+
+    @staticmethod
     async def _update_org_kwargs(
         org_id: UUID,
         org_kwargs: dict[str, Any],
         user_id: str | None = None,
         update_data: OrgUpdate | None = None,
     ) -> Optional[Org]:
-        """Internal helper for updating organization fields from raw kwargs."""
+        """Update organization fields and synchronize shared LLM settings."""
         from storage.org_member_store import OrgMemberStore
 
-        org_kwargs = dict(org_kwargs)
-
         async with a_session_maker() as session:
-            result = await session.execute(
-                select(Org).filter(Org.id == org_id).with_for_update()
+            result = await OrgStore._write_settings(
+                session, org_id, org_kwargs, update_data, user_id=user_id
             )
-            org = result.scalars().first()
-            if not org:
+            if result is None:
                 return None
-
-            if user_id is not None and (
-                'member_settings_denials' in org_kwargs
-                or (update_data and update_data.restricted_fields())
-            ):
-                await OrgStore.require_settings_writer(
-                    session, org, user_id, admin=True
-                )
-
-            if update_data and update_data.settings_edits:
-                expected = update_data.org_settings_revision
-                if expected is None:
-                    raise ValueError('Settings edits require a revision')
-                if expected != org.updated_at:
-                    raise OrgConcurrentModificationError(
-                        str(org.id), expected, org.updated_at
-                    )
-                blocks = {
-                    key: getattr(org, key)
-                    for key in ('agent_settings', 'conversation_settings')
-                }
-                agent = None
-                changed = set()
-                for edit in update_data.settings_edits:
-                    block, *path = edit.path
-                    if (
-                        not (
-                            editable_conversation_path(edit.path)
-                            or (
-                                editable_member_agent_path(edit.path)
-                                and path not in (['tools'], ['condenser'])
-                            )
-                        )
-                        or edit.op not in ('set', 'inherit')
-                        or getattr(update_data, f'{block}_diff') is not None
-                    ):
-                        raise ValueError('Unsupported organization defaults edit')
-                    if block == 'agent_settings':
-                        if agent is None:
-                            agent = OrgStore.get_agent_settings_from_org(org)
-                        if agent.agent_kind == 'acp' or (
-                            path[0] == 'condenser'
-                            and path[1] not in type(agent.condenser).model_fields
-                        ):
-                            raise ValueError(
-                                'Unsupported agent settings path for this variant'
-                            )
-                    blocks = apply_operation(blocks, edit, sparse=True)
-                    changed.add(block)
-                org_kwargs.update({block: blocks[block] for block in changed})
-
-            old_name = org.name
-
-            if 'id' in org_kwargs:
-                org_kwargs.pop('id')
-
-            agent_settings_diff = (
-                update_data.agent_settings_diff if update_data else None
-            )
-            conversation_settings_diff = (
-                update_data.conversation_settings_diff if update_data else None
-            )
-            for key, value in org_kwargs.items():
-                if hasattr(org, key):
-                    setattr(org, key, value)
-
-            if agent_settings_diff is not None:
-                org.agent_settings = OrgStore._apply_agent_diff(
-                    org.agent_settings, agent_settings_diff
-                ).model_dump(mode='json', exclude_unset=True)
-
-            if conversation_settings_diff is not None:
-                org.conversation_settings = apply_settings_edit(
-                    OrgStore.get_conversation_settings_from_org(org),
-                    conversation_settings_diff,
-                ).model_dump(mode='json', exclude_unset=True)
+            org, old_name = result
 
             if update_data is not None and update_data.touches_llm_defaults():
                 if user_id is None:

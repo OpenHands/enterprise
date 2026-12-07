@@ -4205,6 +4205,39 @@ async def test_agent_save_does_not_pin_an_inherited_sibling(
 
 
 @pytest.mark.asyncio
+async def test_revisioned_agent_edit_with_top_level_preference(
+    session_maker, async_session_maker, org_with_multiple_members_fixture
+):
+    from openhands.app_server.settings.settings_editor import SettingsEdit
+    from storage.org import Org
+
+    fixture = org_with_multiple_members_fixture
+    with session_maker() as session:
+        org = session.get(Org, fixture['org_id'])
+        org.agent_settings = {'condenser': {'enabled': True, 'max_size': 80}}
+        session.commit()
+    store, loaded = await _load_member(session_maker, async_session_maker, fixture, {})
+    loaded._submitted_settings = {'enable_memory_context': True}
+    loaded.update(loaded._submitted_settings)
+    loaded._member_edits = [
+        SettingsEdit(
+            path=['agent_settings', 'condenser', 'enabled'], op='set', value=False
+        )
+    ]
+    with _patched_sessions(async_session_maker):
+        await store.store(loaded)
+        updated = await store.load()
+    assert updated.enable_memory_context is True
+    assert updated.agent_settings.condenser.enabled is False
+    with session_maker() as session:
+        org = session.get(Org, fixture['org_id'])
+        member = next(
+            m for m in org.org_members if m.user_id == fixture['member1_user_id']
+        )
+        assert member.agent_settings_diff['condenser'] == {'enabled': False}
+
+
+@pytest.mark.asyncio
 async def test_unrelated_save_preserves_newer_personal_marketplaces(
     session_maker, async_session_maker, org_with_multiple_members_fixture
 ):

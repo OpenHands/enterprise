@@ -1239,9 +1239,11 @@ class SaasSettingsStore(SettingsStore):
 
             member_mcp_config = org_member.effective_mcp_config
             before = item._loaded_agent
-            if before is None or before.get('agent_kind') != agent_settings_update.get(
+            if any(edit.path[0] == 'agent_settings' for edit in item._member_edits):
+                org_member.agent_settings_diff = edited_agent
+            elif before is None or before.get(
                 'agent_kind'
-            ):
+            ) != agent_settings_update.get('agent_kind'):
                 org_member.agent_settings_diff = agent_settings_update
             else:
                 owned = drop_retired_tool_switches(org_member.agent_settings_diff)
@@ -1259,8 +1261,6 @@ class SaasSettingsStore(SettingsStore):
                 if owned.get('tools') == [] and before.get('tools') != []:
                     owned['schema_version'] = agent_settings_update['schema_version']
                 org_member.agent_settings_diff = owned
-            if any(edit.path[0] == 'agent_settings' for edit in item._member_edits):
-                org_member.agent_settings_diff = edited_agent
             org_member.conversation_settings_diff = effective_conversation_diff
             org_member.title_llm_profile = item.title_llm_profile
             if item._mcp_config_updated:
