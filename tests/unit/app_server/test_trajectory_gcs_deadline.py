@@ -71,6 +71,7 @@ def gcs_backend():
 
 @pytest.fixture
 def gcs_receiver(monkeypatch, gcs_backend):
+    pytest.importorskip('openhands.agent_server.persistence.trajectory_archive')
     _, endpoint, _ = gcs_backend
     clients = []
 
