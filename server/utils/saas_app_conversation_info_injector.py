@@ -114,7 +114,7 @@ class SaasSQLAppConversationInfoService(SQLAppConversationInfoService):
         user = await self._get_current_user()
         return user.current_org_id if user else None
 
-    async def _secure_select(self):
+    async def _secure_select(self, *, include_deleted: bool = False):
         query = (
             select(StoredConversationMetadata)
             .join(
@@ -122,14 +122,13 @@ class SaasSQLAppConversationInfoService(SQLAppConversationInfoService):
                 StoredConversationMetadata.conversation_id
                 == StoredConversationMetadataSaas.conversation_id,
             )
-            .where(
-                StoredConversationMetadata.conversation_version == 'V1',
-                StoredConversationMetadata.deleted_at.is_(None),
-            )
+            .where(StoredConversationMetadata.conversation_version == 'V1')
         )
+        if not include_deleted:
+            query = query.where(StoredConversationMetadata.deleted_at.is_(None))
         return await self._apply_user_and_org_filter(query)
 
-    async def _secure_select_with_saas_metadata(self):
+    async def _secure_select_with_saas_metadata(self, *, include_deleted: bool = False):
         """Select query that includes SAAS metadata for retrieving user_id."""
         query = (
             select(StoredConversationMetadata, StoredConversationMetadataSaas)
@@ -138,11 +137,10 @@ class SaasSQLAppConversationInfoService(SQLAppConversationInfoService):
                 StoredConversationMetadata.conversation_id
                 == StoredConversationMetadataSaas.conversation_id,
             )
-            .where(
-                StoredConversationMetadata.conversation_version == 'V1',
-                StoredConversationMetadata.deleted_at.is_(None),
-            )
+            .where(StoredConversationMetadata.conversation_version == 'V1')
         )
+        if not include_deleted:
+            query = query.where(StoredConversationMetadata.deleted_at.is_(None))
         return await self._apply_user_and_org_filter(query)
 
     async def search_app_conversation_info(
@@ -319,10 +317,12 @@ class SaasSQLAppConversationInfoService(SQLAppConversationInfoService):
         return query
 
     async def get_app_conversation_info(
-        self, conversation_id: UUID
+        self, conversation_id: UUID, *, include_deleted: bool = False
     ) -> AppConversationInfo | None:
         """Get conversation info with user_id from SAAS metadata."""
-        query = await self._secure_select_with_saas_metadata()
+        query = await self._secure_select_with_saas_metadata(
+            include_deleted=include_deleted
+        )
         query = query.where(
             StoredConversationMetadata.conversation_id == str(conversation_id)
         )

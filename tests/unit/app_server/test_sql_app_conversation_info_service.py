@@ -1475,6 +1475,23 @@ class TestSoftDelete:
         assert await service.delete_app_conversation_info(cid) is False
 
     @pytest.mark.asyncio
+    async def test_include_deleted_resolves_soft_deleted_row(
+        self,
+        service: SQLAppConversationInfoService,
+        sample_conversation_info: AppConversationInfo,
+    ):
+        await service.save_app_conversation_info(sample_conversation_info)
+        cid = sample_conversation_info.id
+        assert await service.delete_app_conversation_info(cid)
+
+        assert await service.get_app_conversation_info(cid) is None
+        stored = await service.get_app_conversation_info(cid, include_deleted=True)
+        assert stored is not None
+        assert stored.id == cid
+        assert stored.sandbox_id == sample_conversation_info.sandbox_id
+        assert await service.count_app_conversation_info() == 0
+
+    @pytest.mark.asyncio
     async def test_delete_nonexistent_returns_false(
         self, service: SQLAppConversationInfoService
     ):

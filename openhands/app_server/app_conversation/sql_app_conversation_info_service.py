@@ -443,9 +443,9 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         return count or 0
 
     async def get_app_conversation_info(
-        self, conversation_id: UUID
+        self, conversation_id: UUID, *, include_deleted: bool = False
     ) -> AppConversationInfo | None:
-        query = await self._secure_select()
+        query = await self._secure_select(include_deleted=include_deleted)
         query = query.where(
             StoredConversationMetadata.conversation_id == str(conversation_id)
         )
@@ -913,11 +913,12 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         await self.db_session.commit()
         return bool(cast(CursorResult, result).rowcount)
 
-    async def _secure_select(self):
+    async def _secure_select(self, *, include_deleted: bool = False):
         query = select(StoredConversationMetadata).where(
-            StoredConversationMetadata.conversation_version == 'V1',
-            StoredConversationMetadata.deleted_at.is_(None),
+            StoredConversationMetadata.conversation_version == 'V1'
         )
+        if not include_deleted:
+            query = query.where(StoredConversationMetadata.deleted_at.is_(None))
         return query
 
     def _to_info(

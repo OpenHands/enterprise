@@ -326,12 +326,23 @@ async def valid_conversation(
 
 
 async def sandbox_conversation(
-    conversation_id: UUID, sandbox_record: SandboxRecord, *, allow_missing: bool
+    conversation_id: UUID,
+    sandbox_record: SandboxRecord,
+    *,
+    allow_missing: bool,
+    include_deleted: bool = False,
 ) -> AppConversationInfo:
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     async with get_app_conversation_info_service(state) as service:
-        app_conversation_info = await service.get_app_conversation_info(conversation_id)
+        if include_deleted:
+            app_conversation_info = await service.get_app_conversation_info(
+                conversation_id, include_deleted=True
+            )
+        else:
+            app_conversation_info = await service.get_app_conversation_info(
+                conversation_id
+            )
     if not app_conversation_info:
         if not allow_missing:
             raise HTTPException(status.HTTP_404_NOT_FOUND, 'Conversation not found')

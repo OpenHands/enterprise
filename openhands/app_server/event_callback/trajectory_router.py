@@ -210,7 +210,9 @@ async def enrolled_conversation(
     sandbox: Annotated[SandboxRecord, Depends(valid_sandbox)],
 ) -> AppConversationInfo:
     try:
-        info = await sandbox_conversation(conversation_id, sandbox, allow_missing=False)
+        info = await sandbox_conversation(
+            conversation_id, sandbox, allow_missing=False, include_deleted=True
+        )
     except HTTPException as exc:
         if exc.status_code == status.HTTP_404_NOT_FOUND:
             raise _retryable('Trajectory conversation is not registered yet') from exc

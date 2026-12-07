@@ -57,6 +57,49 @@ def test_enrollment_matches_uuid_value(monkeypatch, representation):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('sandbox_id', 'owner', 'expected'),
+    [('sandbox', 'owner', 'accepted'), ('other', 'owner', 401), ('sandbox', 'x', 401)],
+)
+async def test_deleted_conversation_tail_resolves_with_sandbox_binding(
+    sandbox_id, owner, expected, monkeypatch
+):
+    conversation = uuid4()
+    monkeypatch.setenv('OPENHANDS_TRAJECTORY_CLOUD_IDS', str(conversation))
+    deleted = AppConversationInfo(
+        id=conversation, sandbox_id='sandbox', created_by_user_id='owner'
+    )
+    lookups = []
+
+    @asynccontextmanager
+    async def info_service(_state):
+        async def get_app_conversation_info(conversation_id, *, include_deleted=False):
+            lookups.append(include_deleted)
+            return deleted if include_deleted else None
+
+        yield SimpleNamespace(get_app_conversation_info=get_app_conversation_info)
+
+    monkeypatch.setattr(
+        webhook_router, 'get_app_conversation_info_service', info_service
+    )
+    sandbox = SimpleNamespace(id=sandbox_id, created_by_user_id=owner)
+
+    if expected == 'accepted':
+        info = await trajectory_router.enrolled_conversation(conversation, sandbox)
+        assert info is deleted
+    else:
+        with pytest.raises(AuthError):
+            await trajectory_router.enrolled_conversation(conversation, sandbox)
+    assert lookups == [True]
+    with pytest.raises(HTTPException) as missing:
+        await webhook_router.sandbox_conversation(
+            conversation, sandbox, allow_missing=False
+        )
+    assert missing.value.status_code == 404
+    assert lookups == [True, False]
+
+
+@pytest.mark.asyncio
 async def test_rotated_sandbox_key_is_denied_by_receiver(monkeypatch):
     @asynccontextmanager
     async def sandbox_service(_state):
@@ -306,9 +349,11 @@ async def test_cloud_disabled_marker_requires_a_registered_owned_conversation(
     app.include_router(trajectory_router.router)
     app.dependency_overrides[trajectory_router.valid_sandbox] = lambda: sandbox
 
-    async def lookup_conversation(conversation_id, current_sandbox, *, allow_missing):
+    async def lookup_conversation(
+        conversation_id, current_sandbox, *, allow_missing, include_deleted
+    ):
         assert conversation_id == conversation and current_sandbox is sandbox
-        assert not allow_missing
+        assert not allow_missing and include_deleted
         if lookup == 'missing_conversation':
             raise HTTPException(404)
         if lookup == 'wrong_sandbox':
@@ -640,9 +685,11 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
     sandbox = SimpleNamespace(id='sandbox', created_by_user_id='test-user')
     app.dependency_overrides[trajectory_router.valid_sandbox] = lambda: sandbox
 
-    async def load_conversation(conversation_id, sandbox_record, *, allow_missing):
+    async def load_conversation(
+        conversation_id, sandbox_record, *, allow_missing, include_deleted
+    ):
         assert sandbox_record is sandbox
-        assert not allow_missing
+        assert not allow_missing and include_deleted
         return AppConversationInfo(
             id=conversation_id, sandbox_id=sandbox.id, created_by_user_id='test-user'
         )

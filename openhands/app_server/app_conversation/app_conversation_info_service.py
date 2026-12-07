@@ -50,7 +50,7 @@ class AppConversationInfoService(ABC):
 
     @abstractmethod
     async def get_app_conversation_info(
-        self, conversation_id: UUID
+        self, conversation_id: UUID, *, include_deleted: bool = False
     ) -> AppConversationInfo | None:
         """Get a single conversation info, returning None if missing."""
 
