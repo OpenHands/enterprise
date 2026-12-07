@@ -84,12 +84,10 @@ export default function AgentSettingsScreen() {
   const [toolConcurrency, setToolConcurrency] = useState<string | boolean>(
     initialToolConcurrency,
   );
-  const [inheritConcurrency, setInheritConcurrency] = useState(false);
   const revision = settings?.member_settings_revision;
   const concurrencyPath = `agent_settings.${TOOL_CONCURRENCY_FIELD_KEY}`;
   useEffect(() => {
     setToolConcurrency(initialToolConcurrency);
-    setInheritConcurrency(false);
   }, [initialToolConcurrency, revision]);
 
   const initialMemoryEnabled = !!settings?.enable_memory_context;
@@ -158,8 +156,7 @@ export default function AgentSettingsScreen() {
     selectedProvider,
   );
 
-  const toolConcurrencyDirty =
-    inheritConcurrency || toolConcurrency !== initialToolConcurrency;
+  const toolConcurrencyDirty = toolConcurrency !== initialToolConcurrency;
   const memoryDirty = isMemoryEnabled !== initialMemoryEnabled;
   const settingsDirty =
     isDirty || (!isAcp && (toolConcurrencyDirty || memoryDirty));
@@ -197,26 +194,22 @@ export default function AgentSettingsScreen() {
       agentSettingsDiff = { agent_kind: "openhands" };
     } else if (toolConcurrencyField && toolConcurrencyDirty) {
       const path = concurrencyPath.split(".");
-      if (revision && inheritConcurrency) {
-        concurrencyEdit = { path, op: "inherit" };
-      } else {
-        let coerced: SettingsValue;
-        try {
-          // Reuse the schema-driven coercion + min/max (cap-at-10) validation
-          // instead of re-implementing it; throws a user-facing message.
-          coerced = coerceFieldValue(toolConcurrencyField, toolConcurrency);
-        } catch (error) {
-          displayErrorToast(
-            error instanceof Error ? error.message : t(I18nKey.ERROR$GENERIC),
-          );
-          return;
-        }
-        // Non-nullable int (default 1); skip empty input rather than send the
-        // ``null`` the backend would reject.
-        if (coerced != null) {
-          if (revision) concurrencyEdit = { path, op: "set", value: coerced };
-          else agentSettingsDiff[TOOL_CONCURRENCY_FIELD_KEY] = coerced;
-        }
+      let coerced: SettingsValue;
+      try {
+        // Reuse the schema-driven coercion + min/max (cap-at-10) validation
+        // instead of re-implementing it; throws a user-facing message.
+        coerced = coerceFieldValue(toolConcurrencyField, toolConcurrency);
+      } catch (error) {
+        displayErrorToast(
+          error instanceof Error ? error.message : t(I18nKey.ERROR$GENERIC),
+        );
+        return;
+      }
+      // Non-nullable int (default 1); skip empty input rather than send the
+      // ``null`` the backend would reject.
+      if (coerced != null) {
+        if (revision) concurrencyEdit = { path, op: "set", value: coerced };
+        else agentSettingsDiff[TOOL_CONCURRENCY_FIELD_KEY] = coerced;
       }
     }
 
@@ -237,7 +230,6 @@ export default function AgentSettingsScreen() {
       },
       onSuccess: () => {
         displaySuccessToast(t(I18nKey.SETTINGS$SAVED));
-        setInheritConcurrency(false);
         setIsDirty(false);
       },
     });
@@ -292,24 +284,8 @@ export default function AgentSettingsScreen() {
                 isSavingAny ||
                 settingsEditDenied(settings, concurrencyPath, "set")
               }
-              onChange={(value) => {
-                setInheritConcurrency(false);
-                setToolConcurrency(value);
-              }}
+              onChange={setToolConcurrency}
             />
-            {revision &&
-              !isDirty &&
-              !settingsEditDenied(settings, concurrencyPath, "inherit") && (
-                <button
-                  type="button"
-                  className="text-sm underline"
-                  disabled={isSavingAny}
-                  aria-pressed={inheritConcurrency}
-                  onClick={() => setInheritConcurrency(!inheritConcurrency)}
-                >
-                  {t(I18nKey.SETTINGS$USE_ORG_DEFAULT)}
-                </button>
-              )}
           </section>
         ) : null}
 

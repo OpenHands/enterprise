@@ -314,42 +314,35 @@ describe("AgentSettingsScreen — minimal generic ACP UX", () => {
     ).not.toBeInTheDocument();
   });
 
-  it.each(["set", "inherit"] as const)(
-    "sends a revisioned %s for parallel tool calls",
-    async (op) => {
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(baseConfig);
-      vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
-        ...openHandsSettingsWithConcurrency(2),
-        member_settings_revision: "revision",
-      });
-      const save = vi
-        .spyOn(SettingsService, "saveSettings")
-        .mockResolvedValue(true);
-      renderAgentSettings();
-      const input = await screen.findByTestId(
-        "sdk-settings-tool_concurrency_limit",
-      );
-      if (op === "set") {
-        await userEvent.clear(input);
-        await userEvent.type(input, "4");
-      } else {
-        await userEvent.click(
-          screen.getByRole("button", { name: "SETTINGS$USE_ORG_DEFAULT" }),
-        );
-      }
-      await userEvent.click(screen.getByTestId("agent-save-button"));
-      expect(save.mock.calls[0][0]).toEqual({
-        member_settings_revision: "revision",
-        settings_edits: [
-          {
-            path: ["agent_settings", "tool_concurrency_limit"],
-            op,
-            ...(op === "set" ? { value: 4 } : {}),
-          },
-        ],
-      });
-    },
-  );
+  it("sends a revisioned set for changed parallel tool calls", async () => {
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(baseConfig);
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...openHandsSettingsWithConcurrency(2),
+      member_settings_revision: "revision",
+    });
+    const save = vi
+      .spyOn(SettingsService, "saveSettings")
+      .mockResolvedValue(true);
+    renderAgentSettings();
+    const input = await screen.findByTestId(
+      "sdk-settings-tool_concurrency_limit",
+    );
+    expect(input).toHaveValue(2);
+    expect(screen.getByTestId("agent-save-button")).toBeDisabled();
+    await userEvent.clear(input);
+    await userEvent.type(input, "4");
+    await userEvent.click(screen.getByTestId("agent-save-button"));
+    expect(save).toHaveBeenCalledWith({
+      member_settings_revision: "revision",
+      settings_edits: [
+        {
+          path: ["agent_settings", "tool_concurrency_limit"],
+          op: "set",
+          value: 4,
+        },
+      ],
+    });
+  });
 
   it("rejects a tool_concurrency_limit above the cap of 10", async () => {
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(baseConfig);

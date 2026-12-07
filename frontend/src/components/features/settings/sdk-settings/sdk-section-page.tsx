@@ -241,7 +241,6 @@ export function SdkSectionPage({
     scope === "personal"
       ? settings?.member_settings_revision
       : settings?.org_settings_revision;
-  const [inherit, setInherit] = React.useState<string[]>([]);
   const usesEditor = (source: SettingsValueSource, key: string) =>
     Boolean(
       revision &&
@@ -250,11 +249,8 @@ export function SdkSectionPage({
         (key.startsWith("verification.") &&
           key !== "verification.critic_api_key")),
     );
-  const blocked = (
-    source: SettingsValueSource,
-    key: string,
-    op: "set" | "inherit",
-  ) => settingsEditDenied(settings, `${source}.${key}`, op);
+  const blocked = (source: SettingsValueSource, key: string) =>
+    settingsEditDenied(settings, `${source}.${key}`, "set");
   const agentSchemaQuery = useAgentSettingsSchema(
     settings?.agent_settings_schema,
   );
@@ -406,7 +402,6 @@ export function SdkSectionPage({
     setView("basic");
     setValuesBySource({});
     setDirtyBySource({});
-    setInherit([]);
   }, [scope, sourcesSignature]);
 
   React.useEffect(() => {
@@ -414,7 +409,6 @@ export function SdkSectionPage({
 
     setValuesBySource(initialValuesBySource);
     setDirtyBySource({});
-    setInherit([]);
     setView((currentView) => {
       if (!hasHydratedViewRef.current) {
         hasHydratedViewRef.current = true;
@@ -491,15 +485,17 @@ export function SdkSectionPage({
           [fieldKey]: nextValue,
         },
       }));
-      setDirtyBySource((prev) => ({
-        ...prev,
-        [sourceKey]: {
-          ...(prev[sourceKey] ?? {}),
-          [fieldKey]: true,
-        },
-      }));
+      setDirtyBySource((prev) => {
+        const dirty = { ...(prev[sourceKey] ?? {}) };
+        if (nextValue === initialValuesBySource?.[sourceKey]?.[fieldKey]) {
+          delete dirty[fieldKey];
+        } else {
+          dirty[fieldKey] = true;
+        }
+        return { ...prev, [sourceKey]: dirty };
+      });
     },
-    [fieldKeyToSource],
+    [fieldKeyToSource, initialValuesBySource],
   );
 
   const handleError = React.useCallback(
@@ -535,9 +531,7 @@ export function SdkSectionPage({
           )) {
             if (!usesEditor(src.settingsSource, field.key)) continue;
             const path = [src.settingsSource, ...field.key.split(".")];
-            if (inherit.includes(field.key))
-              edits.push({ path, op: "inherit" });
-            else if (sourceDirty[field.key])
+            if (sourceDirty[field.key])
               edits.push({
                 path,
                 op: "set",
@@ -546,8 +540,6 @@ export function SdkSectionPage({
           }
           continue;
         }
-        if (inherit.length > 0 && Object.keys(sourceDirty).length === 0)
-          continue;
         const diff = buildSdkSettingsPayloadForView(
           schema,
           sourceValues,
@@ -591,7 +583,6 @@ export function SdkSectionPage({
       onSuccess: () => {
         displaySuccessToast(t(I18nKey.SETTINGS$SAVED_WARNING));
         setDirtyBySource({});
-        setInherit([]);
         onSaveSuccess?.();
       },
     });
@@ -683,43 +674,13 @@ export function SdkSectionPage({
                         isReadOnly ||
                         Boolean(
                           usesEditor(src.settingsSource, field.key) &&
-                          blocked(src.settingsSource, field.key, "set"),
+                          blocked(src.settingsSource, field.key),
                         )
                       }
-                      onChange={(nextValue) => {
-                        setInherit((keys) =>
-                          keys.filter(
-                            (key) =>
-                              key !== field.key &&
-                              !(
-                                field.key === "verification.critic_api_key" &&
-                                key.startsWith("verification.")
-                              ),
-                          ),
-                        );
-                        handleFieldChange(field.key, nextValue);
-                      }}
+                      onChange={(nextValue) =>
+                        handleFieldChange(field.key, nextValue)
+                      }
                     />
-                    {usesEditor(src.settingsSource, field.key) &&
-                      !flatDirty["verification.critic_api_key"] &&
-                      !isReadOnly &&
-                      scope === "personal" &&
-                      !blocked(src.settingsSource, field.key, "inherit") && (
-                        <button
-                          type="button"
-                          className="text-sm underline"
-                          aria-pressed={inherit.includes(field.key)}
-                          onClick={() =>
-                            setInherit((keys) =>
-                              keys.includes(field.key)
-                                ? keys.filter((key) => key !== field.key)
-                                : [...keys, field.key],
-                            )
-                          }
-                        >
-                          {t(I18nKey.SETTINGS$USE_ORG_DEFAULT)}
-                        </button>
-                      )}
                   </div>
                 ))}
               </div>
@@ -735,9 +696,7 @@ export function SdkSectionPage({
             type="button"
             variant="primary"
             isDisabled={
-              isPending ||
-              saveDisabledByCaller ||
-              (!isDirty && !extraDirty && inherit.length === 0)
+              isPending || saveDisabledByCaller || (!isDirty && !extraDirty)
             }
             onClick={handleSave}
           >

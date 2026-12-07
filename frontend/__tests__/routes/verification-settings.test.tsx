@@ -69,33 +69,7 @@ beforeEach(() => {
 });
 
 describe("VerificationSettingsScreen", () => {
-  it("resets a personal conversation setting through a revisioned edit", async () => {
-    vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
-      buildSettings({ member_settings_revision: "loaded-revision" }),
-    );
-    const save = vi
-      .spyOn(SettingsService, "saveSettings")
-      .mockResolvedValue(true);
-    renderVerificationSettingsScreen();
-    const [inherit] = await screen.findAllByRole("button", {
-      name: "SETTINGS$USE_ORG_DEFAULT",
-    });
-    await userEvent.click(inherit);
-    await userEvent.click(screen.getByTestId("save-button"));
-    await waitFor(() =>
-      expect(save).toHaveBeenCalledWith({
-        member_settings_revision: "loaded-revision",
-        settings_edits: [
-          {
-            path: ["conversation_settings", "confirmation_mode"],
-            op: "inherit",
-          },
-        ],
-      }),
-    );
-  });
-
-  it("submits critic changes through the same revisioned editor", async () => {
+  it("saves the changed critic setting without pinning the unchanged conversation setting", async () => {
     vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
       buildSettings({ member_settings_revision: "displayed-revision" }),
     );
@@ -103,6 +77,12 @@ describe("VerificationSettingsScreen", () => {
       .spyOn(SettingsService, "saveSettings")
       .mockResolvedValue(true);
     renderVerificationSettingsScreen();
+    const confirmation = await screen.findByTestId(
+      "sdk-settings-confirmation_mode",
+    );
+    await userEvent.click(confirmation);
+    await userEvent.click(confirmation);
+    expect(screen.getByTestId("save-button")).toBeDisabled();
     await userEvent.click(
       await screen.findByTestId("sdk-settings-verification.critic_enabled"),
     );
@@ -285,7 +265,7 @@ it("updates the existing organization verification form with a scoped edit", asy
 });
 
 describe("CondenserSettingsScreen", () => {
-  it.each(["set", "inherit"] as const)("sends a revisioned %s", async (op) => {
+  it("sends a revisioned set for changed condenser settings", async () => {
     vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
       buildSettings({
         member_settings_revision: "loaded-revision",
@@ -319,21 +299,17 @@ describe("CondenserSettingsScreen", () => {
       .spyOn(SettingsService, "saveSettings")
       .mockResolvedValue(true);
     renderVerificationSettingsScreen(<CondenserSettingsScreen />);
-    const control =
-      op === "set"
-        ? await screen.findByTestId("sdk-settings-condenser.enabled")
-        : await screen.findByRole("button", {
-            name: "SETTINGS$USE_ORG_DEFAULT",
-          });
-    await userEvent.click(control);
+    await userEvent.click(
+      await screen.findByTestId("sdk-settings-condenser.enabled"),
+    );
     await userEvent.click(screen.getByTestId("save-button"));
     expect(save).toHaveBeenCalledWith({
       member_settings_revision: "loaded-revision",
       settings_edits: [
         {
           path: ["agent_settings", "condenser", "enabled"],
-          op,
-          ...(op === "set" ? { value: false } : {}),
+          op: "set",
+          value: false,
         },
       ],
     });
