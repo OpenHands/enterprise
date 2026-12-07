@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = '236'
-down_revision = '235'
+revision = '237'
+down_revision = '236'
 
 
 def upgrade() -> None:

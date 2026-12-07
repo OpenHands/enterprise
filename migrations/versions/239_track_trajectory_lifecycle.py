@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = '238'
-down_revision = '237'
+revision = '239'
+down_revision = '238'
 
 _TABLE = 'trajectory_lifecycle_outbox'
 

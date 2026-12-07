@@ -5756,59 +5756,68 @@ class TestLiveStatusAppConversationService:
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
 
-    @pytest.mark.parametrize(
-        ('marker', 'detail'),
-        [
-            ('capture-disabled', 'Trajectory capture is disabled in Agent Server'),
-            (None, 'Sandbox trajectory ingress precondition failed'),
-        ],
-    )
+    @pytest.mark.parametrize('resume', [False, True], ids=['closed', 'resumed'])
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
     )
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
     )
-    async def test_start_app_conversation_distinguishes_sandbox_capture_disabled(
-        self,
-        mock_conversation_info_class,
-        mock_remote_workspace_class,
-        marker,
-        detail,
-        monkeypatch,
+    async def test_start_app_conversation_asks_for_the_conversation_only_when_resumed(
+        self, mock_conversation_info_class, mock_remote_workspace_class, resume
     ):
-        from openhands.app_server.event_callback import trajectory_router
+        """The start task is saved and yielded as STARTING_CONVERSATION, with
+        its agent_server_url, before the agent server is asked to create the
+        conversation; a caller that closes the start there asks nothing.
 
+        Slack relies on this to take its thread's permission before a
+        conversation can be created (integrations/slack/slack_view.py).
+        """
         self._arrange_start_app_conversation(
             uuid4(), mock_conversation_info_class, mock_remote_workspace_class
         )
-        ingress = AsyncMock(spec=trajectory_router.TrajectoryIngress)
-        ingress.reference = uuid4()
-        ingress.dispatch.return_value = True
-        monkeypatch.setattr(trajectory_router, 'enrolled', lambda _: True)
-        monkeypatch.setattr(trajectory_router, 'TrajectoryIngress', lambda *_: ingress)
-        headers = {'X-OpenHands-Trajectory-Error': marker} if marker else {}
-        self.mock_httpx_client.post = AsyncMock(
-            return_value=httpx.Response(
-                412,
-                headers=headers,
-                request=httpx.Request(
-                    'POST', 'http://agent-server:8000/api/conversations'
-                ),
-            )
+        self.service._process_pending_messages = AsyncMock()
+        saved = []
+
+        async def save(task):
+            saved.append((task.status, task.agent_server_url))
+            return task
+
+        self.mock_app_conversation_start_task_service.save_app_conversation_start_task = AsyncMock(
+            side_effect=save
         )
 
-        tasks = [
-            task
-            async for task in self.service._start_app_conversation(
-                AppConversationStartRequest(title='Trajectory start')
-            )
-        ]
+        def create_requests():
+            return [
+                call
+                for call in self.mock_httpx_client.post.await_args_list
+                if call.args and str(call.args[0]).endswith('/api/conversations')
+            ]
 
-        assert tasks[-1].status == AppConversationStartTaskStatus.ERROR
-        assert tasks[-1].detail == detail
-        assert ingress.write.await_args.args[0] == 'cancelled'
-        ingress.ambiguous.assert_not_awaited()
+        starts = self.service.start_app_conversation(
+            AppConversationStartRequest(title='Gated create')
+        )
+        async for task in starts:
+            if task.agent_server_url is not None:
+                break
+        else:  # pragma: no cover
+            pytest.fail('the start never reached STARTING_CONVERSATION')
+
+        assert task.status == AppConversationStartTaskStatus.STARTING_CONVERSATION
+        assert saved[-1] == (
+            AppConversationStartTaskStatus.STARTING_CONVERSATION,
+            task.agent_server_url,
+        )
+        assert all(url is None for _, url in saved[:-1])
+        assert create_requests() == []
+
+        if resume:
+            remaining = [task async for task in starts]
+            assert len(create_requests()) == 1
+            assert remaining[-1].status == AppConversationStartTaskStatus.READY
+        else:
+            await starts.aclose()
+            assert create_requests() == []
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
@@ -8408,6 +8417,60 @@ class TestLiveStatusAppConversationService:
         )
         names = {tool.name for tool in _runtime_agent(result).tools}
         assert ('browser_tool_set' in names) == (browser_available and tools != [])
+
+    @pytest.mark.parametrize(
+        ('marker', 'detail'),
+        [
+            ('capture-disabled', 'Trajectory capture is disabled in Agent Server'),
+            (None, 'Sandbox trajectory ingress precondition failed'),
+        ],
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_app_conversation_distinguishes_sandbox_capture_disabled(
+        self,
+        mock_conversation_info_class,
+        mock_remote_workspace_class,
+        marker,
+        detail,
+        monkeypatch,
+    ):
+        from openhands.app_server.event_callback import trajectory_router
+
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        ingress = AsyncMock(spec=trajectory_router.TrajectoryIngress)
+        ingress.reference = uuid4()
+        ingress.dispatch.return_value = True
+        monkeypatch.setattr(trajectory_router, 'enrolled', lambda _: True)
+        monkeypatch.setattr(trajectory_router, 'TrajectoryIngress', lambda *_: ingress)
+        headers = {'X-OpenHands-Trajectory-Error': marker} if marker else {}
+        self.mock_httpx_client.post = AsyncMock(
+            return_value=httpx.Response(
+                412,
+                headers=headers,
+                request=httpx.Request(
+                    'POST', 'http://agent-server:8000/api/conversations'
+                ),
+            )
+        )
+
+        tasks = [
+            task
+            async for task in self.service._start_app_conversation(
+                AppConversationStartRequest(title='Trajectory start')
+            )
+        ]
+
+        assert tasks[-1].status == AppConversationStartTaskStatus.ERROR
+        assert tasks[-1].detail == detail
+        assert ingress.write.await_args.args[0] == 'cancelled'
+        ingress.ambiguous.assert_not_awaited()
 
 
 class TestPluginHandling:

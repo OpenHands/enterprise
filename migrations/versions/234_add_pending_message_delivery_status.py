@@ -5,8 +5,8 @@ from importlib import import_module
 import sqlalchemy as sa
 from alembic import op
 
-revision = '233'
-down_revision = '232'
+revision = '234'
+down_revision = '233'
 
 _OUTBOX = 'trajectory_ingress_outbox'
 _RECEIPT_SCOPE = ['owner', 'conversation_id', 'reference', 'phase']

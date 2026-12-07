@@ -4,8 +4,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision = '234'
-down_revision = '233'
+revision = '235'
+down_revision = '234'
 
 _OUTBOX = 'trajectory_ingress_outbox'
 _RECEIPTS = 'trajectory_ingress_published_receipts'

@@ -3,8 +3,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = '235'
-down_revision = '234'
+revision = '236'
+down_revision = '235'
 
 _OUTBOX = 'trajectory_ingress_outbox'
 _RECEIPTS = 'trajectory_ingress_published_receipts'

@@ -18,10 +18,10 @@ def test_empty_lifecycle_outbox_can_downgrade_and_reupgrade(engine, test_databas
     migrate = postgres_testdb.run_alembic
     server, database = test_database.server, test_database.name
     assert inspect(engine).has_table('trajectory_lifecycle_outbox')
-    migrate(server, database, 'downgrade', '237')
+    migrate(server, database, 'downgrade', '238')
     assert not inspect(engine).has_table('trajectory_lifecycle_outbox')
     assert inspect(engine).has_table('trajectory_ingress_outbox')
-    migrate(server, database, 'upgrade', '238')
+    migrate(server, database, 'upgrade', '239')
     assert inspect(engine).has_table('trajectory_lifecycle_outbox')
     with engine.connect() as conn:
         assert (
@@ -44,7 +44,7 @@ async def test_lifecycle_downgrade_waits_for_and_preserves_enrollment(
                 test_database.server,
                 test_database.name,
                 'downgrade',
-                '237',
+                '238',
             )
 
     async with async_session_maker() as observer:

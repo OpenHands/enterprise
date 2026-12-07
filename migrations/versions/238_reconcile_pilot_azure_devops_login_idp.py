@@ -2,8 +2,8 @@
 
 from importlib import import_module
 
-revision = '237'
-down_revision = '236'
+revision = '238'
+down_revision = '237'
 
 
 def upgrade() -> None:

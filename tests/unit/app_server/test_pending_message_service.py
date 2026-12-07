@@ -581,7 +581,7 @@ async def test_owner_retry_migration_preserves_delivery_evidence(
 ):
     database = test_database.name
     server = test_database.server
-    postgres_testdb.run_alembic(server, database, 'downgrade', '235')
+    postgres_testdb.run_alembic(server, database, 'downgrade', '236')
     with engine.begin() as connection:
         connection.execute(
             text(
@@ -593,7 +593,7 @@ async def test_owner_retry_migration_preserves_delivery_evidence(
             )
         )
 
-    postgres_testdb.run_alembic(server, database, 'upgrade', '236')
+    postgres_testdb.run_alembic(server, database, 'upgrade', '237')
     with engine.begin() as connection:
         assert connection.execute(
             text(
@@ -621,7 +621,7 @@ async def test_owner_retry_migration_preserves_delivery_evidence(
             is True
         )
 
-    postgres_testdb.run_alembic(server, database, 'downgrade', '235')
+    postgres_testdb.run_alembic(server, database, 'downgrade', '236')
     with engine.begin() as connection:
         assert connection.execute(
             text('SELECT delivery_status FROM pending_messages ORDER BY id')

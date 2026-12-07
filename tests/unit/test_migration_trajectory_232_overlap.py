@@ -9,7 +9,7 @@ def test_main_232_bootstraps_trajectory_outbox(engine, test_database):
     migrate(test_database.server, test_database.name, 'downgrade', '232')
     assert not inspect(engine).has_table('trajectory_ingress_outbox')
 
-    migrate(test_database.server, test_database.name, 'upgrade', '233')
+    migrate(test_database.server, test_database.name, 'upgrade', '234')
     assert inspect(engine).has_table('trajectory_ingress_outbox')
     columns = inspect(engine).get_columns('pending_messages')
     assert 'delivery_status' in {column['name'] for column in columns}
@@ -18,7 +18,7 @@ def test_main_232_bootstraps_trajectory_outbox(engine, test_database):
 def test_pilot_outbox_rows_survive_downgrade_and_readoption(engine, test_database):
     migrate = postgres_testdb.run_alembic
     server, database = test_database.server, test_database.name
-    migrate(server, database, 'downgrade', '233')
+    migrate(server, database, 'downgrade', '234')
     with engine.begin() as conn:
         conn.execute(
             text("""
@@ -40,7 +40,7 @@ def test_pilot_outbox_rows_survive_downgrade_and_readoption(engine, test_databas
         before = conn.execute(text('SELECT * FROM trajectory_ingress_outbox')).one()
 
     migrate(server, database, 'downgrade', '232')
-    migrate(server, database, 'upgrade', '233')
+    migrate(server, database, 'upgrade', '234')
     with engine.connect() as conn:
         after = conn.execute(text('SELECT * FROM trajectory_ingress_outbox')).one()
     assert before == after
@@ -51,7 +51,7 @@ def test_237_seeds_pilot_236_and_keeps_idp_on_roundtrip(
 ):
     migrate = postgres_testdb.run_alembic
     server, database = test_database.server, test_database.name
-    migrate(server, database, 'downgrade', '236')
+    migrate(server, database, 'downgrade', '237')
     with engine.begin() as conn:
         git_id = conn.execute(
             text("""
@@ -70,14 +70,14 @@ def test_237_seeds_pilot_236_and_keeps_idp_on_roundtrip(
         SELECT id, enabled, details FROM auth_providers
         WHERE is_idp AND title = 'Log in with Azure DevOps'
     """)
-    migrate(server, database, 'upgrade', '237')
+    migrate(server, database, 'upgrade', '238')
     with engine.connect() as conn:
         row = conn.execute(login).one()
     assert row.enabled is True
     assert row.details['legacy_keycloak_git_provider_id'] == git_id
     assert row.details['authorization_url'].endswith('?kc_idp_hint=azure_devops')
 
-    migrate(server, database, 'downgrade', '236')
-    migrate(server, database, 'upgrade', '237')
+    migrate(server, database, 'downgrade', '237')
+    migrate(server, database, 'upgrade', '238')
     with engine.connect() as conn:
         assert conn.execute(login).one() == row

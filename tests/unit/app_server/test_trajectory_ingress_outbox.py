@@ -804,7 +804,7 @@ async def test_migration_adopts_a_preexisting_parked_gap(
         raise HTTPException(409)
 
     assert await outbox.publish_next_ingress(conflict)
-    await migrate('downgrade', '234')
+    await migrate('downgrade', '235')
     async with async_session_maker() as session:
         sequence = await session.scalar(
             text('SELECT sequence FROM trajectory_ingress_outbox WHERE parked')
@@ -904,7 +904,7 @@ async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_los
 
     conversation, reference = uuid4(), uuid4()
     ids = {'conversation': conversation, 'reference': reference}
-    await migrate('downgrade', '234')
+    await migrate('downgrade', '235')
     async with async_session_maker.begin() as session:
         await session.execute(
             text("""
@@ -932,7 +932,7 @@ async def test_downgrade_restores_compacted_receipts_and_refuses_unpublished_los
         ('accepted', {'proof': 'unpublished'}, False),
         ('requested', {'proof': 'published'}, True),
     ]
-    await migrate('downgrade', '233')
+    await migrate('downgrade', '234')
     async with async_session_maker() as session:
         assert (await session.execute(select_receipts)).all() == expected
 
