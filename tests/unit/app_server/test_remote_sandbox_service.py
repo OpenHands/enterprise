@@ -515,7 +515,7 @@ class TestEnvironmentInitialization:
         }
         assert upload == (
             {
-                'OPENHANDS_TRAJECTORY_SPOOL': '/tmp/openhands-trajectories',
+                'OPENHANDS_TRAJECTORY_SPOOL': '/var/openhands/trajectories',
                 'OPENHANDS_TRAJECTORY_CLOUD_URL': environment[
                     WEBHOOK_CALLBACK_VARIABLE
                 ],

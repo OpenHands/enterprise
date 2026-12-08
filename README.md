@@ -56,14 +56,6 @@ The preferred method of installing OpenHands Enterprise is via our Replicated in
 - Fist, read the [Quick Start guide](https://docs.openhands.dev/enterprise/quick-start) to understand system requirements for OpenHands Enterprise
 - Then, [register for a Trial account](https://install.r9.all-hands.dev/openhands/signup) via the Replicated installer portal.
 
-When Enterprise uses an S3-compatible event store, trajectory capture
-(`TRAJECTORY_CAPTURE_ENABLED`) requires the store to honor `If-None-Match: *`
-on object creation and `If-Match` on replacement. The receiver probes both
-conditions and returns a retryable HTTP 503 when the store ignores them. An
-older Replicated validation with MinIO `RELEASE.2023-05-18` found that the
-bundled store ignored conditional writes.
-[Compatibility test](https://github.com/OpenHands/enterprise/pull/1511#issuecomment-7110294071)
-
 ### Run Locally with Docker Compose
 
 For a local evaluation or development, `docker-compose.yml` starts the whole stack (app, worker, automation service, Agent Canvas, PostgreSQL and a reverse proxy) from the released images. Docker with the Compose plugin is the only requirement.

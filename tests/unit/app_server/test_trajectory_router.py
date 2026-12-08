@@ -1,43 +1,240 @@
 import asyncio
 import json
-import os
+import socket
+import threading
 from contextlib import asynccontextmanager
-from threading import Event
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
+import boto3
 import httpx
 import pytest
-from botocore.exceptions import ClientError
-from fastapi import FastAPI, HTTPException
-from google.api_core.exceptions import (
-    Forbidden,
-    NotFound,
-    PreconditionFailed,
-    ServiceUnavailable,
-)
+from botocore.exceptions import ClientError, NoCredentialsError
+from fastapi import FastAPI
+from google.api_core.exceptions import Forbidden, ServiceUnavailable
 from google.auth.exceptions import RefreshError
 from google.cloud import storage
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.wait_strategies import HttpWaitStrategy
 
 from openhands.app_server import trajectory_archive
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
 )
-from openhands.app_server.errors import AuthError
+from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.event.aws_event_service import AwsEventServiceInjector
+from openhands.app_server.event.filesystem_event_service import (
+    FilesystemEventServiceInjector,
+)
+from openhands.app_server.event.google_cloud_event_service import (
+    GoogleCloudEventServiceInjector,
+)
 from openhands.app_server.event_callback import trajectory_router, webhook_router
+
+ROWS = (
+    (Path(__file__).parent / 'fixtures' / 'trajectory' / 'capture.ndjson')
+    .read_bytes()
+    .splitlines(keepends=True)
+)
+FAKE_GCS_IMAGE = 'fsouza/fake-gcs-server@sha256:d47b4cf8b87006cab8fbbecfa5f06a2a3c5722e464abddc0d107729663d40ec4'
+MINIO_IMAGE = 'cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1'
+S3_USER = 'trajectory-test'
+S3_SECRET = 'trajectory-test-secret'
+SESSION_KEY = 'sandbox-session-key'
+OWNER = 'owner-1'
+
+
+def rows(first: int, last: int) -> bytes:
+    return b''.join(ROWS[first - 1 : last])
+
+
+def segment(first: int, last: int) -> str:
+    return f'segments/{first:012d}-{last:012d}.ndjson'
+
+
+def large_row(size: int) -> bytes:
+    return b'{"v":1,"seq":1,"data":{"blob":"' + b'x' * size + b'"}}\n'
+
+
+@pytest.fixture(scope='module')
+def fake_gcs():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    url = f'http://127.0.0.1:{port}'
+    container = (
+        DockerContainer(FAKE_GCS_IMAGE)
+        .with_command(['-scheme', 'http', '-port', '4443', '-external-url', url])
+        .with_bind_ports(4443, port)
+        .waiting_for(HttpWaitStrategy(4443, '/storage/v1/b'))
+    )
+    with container:
+        yield url
+
+
+@pytest.fixture(scope='module')
+def minio():
+    container = (
+        DockerContainer(MINIO_IMAGE)
+        .with_command('server /data')
+        .with_env('MINIO_ROOT_USER', S3_USER)
+        .with_env('MINIO_ROOT_PASSWORD', S3_SECRET)
+        .with_exposed_ports(9000)
+        .waiting_for(HttpWaitStrategy(9000, '/minio/health/live'))
+    )
+    with container:
+        host = container.get_container_host_ip()
+        yield f'http://{host}:{container.get_exposed_port(9000)}'
+
+
+class GcsBucket:
+    def __init__(self, name: str) -> None:
+        self.client = storage.Client()
+        self.bucket = self.client.create_bucket(name)
+        self.event = GoogleCloudEventServiceInjector(bucket_name=name)
+
+    def put(self, key: str, data: bytes) -> None:
+        self.bucket.blob(key).upload_from_string(data)
+
+    def objects(self) -> dict[str, tuple[bytes, str]]:
+        return {
+            blob.name: (blob.download_as_bytes(), str(blob.generation))
+            for blob in self.client.list_blobs(self.bucket)
+        }
+
+
+class S3Bucket:
+    def __init__(self, endpoint: str, name: str) -> None:
+        self.client = boto3.session.Session().client('s3', endpoint_url=endpoint)
+        self.client.create_bucket(Bucket=name)
+        self.name = name
+        self.event = AwsEventServiceInjector(bucket_name=name, endpoint_url=endpoint)
+
+    def put(self, key: str, data: bytes) -> None:
+        self.client.put_object(Bucket=self.name, Key=key, Body=data)
+
+    def objects(self) -> dict[str, tuple[bytes, str]]:
+        found = {}
+        pages = self.client.get_paginator('list_objects_v2').paginate(Bucket=self.name)
+        for page in pages:
+            for item in page.get('Contents', []):
+                result = self.client.get_object(Bucket=self.name, Key=item['Key'])
+                found[item['Key']] = (result['Body'].read(), result['ETag'])
+        return found
+
+
+def use_event_store(monkeypatch, event) -> None:
+    monkeypatch.setattr(
+        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
+    )
 
 
 @pytest.fixture(autouse=True)
 def capture_enabled(monkeypatch):
     monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', 'true')
+    clear = trajectory_archive._bucket.cache_clear
+    clear()
+    yield
+    clear()
 
 
-def _head_key(conversation) -> str:
-    from openhands.agent_server.persistence.trajectory_batches import archive_prefix
+@pytest.fixture
+def stub_store(monkeypatch):
+    use_event_store(
+        monkeypatch,
+        AwsEventServiceInjector(bucket_name='unused', endpoint_url='http://unused'),
+    )
 
-    return f'{archive_prefix(str(conversation))}/head.json'
+
+@pytest.fixture(params=['gcs', 's3'])
+def bucket(request, monkeypatch):
+    name = f'trajectory-{uuid4().hex[:12]}'
+    if request.param == 'gcs':
+        monkeypatch.setenv('STORAGE_EMULATOR_HOST', request.getfixturevalue('fake_gcs'))
+        store: GcsBucket | S3Bucket = GcsBucket(name)
+    else:
+        monkeypatch.setenv('AWS_ACCESS_KEY_ID', S3_USER)
+        monkeypatch.setenv('AWS_SECRET_ACCESS_KEY', S3_SECRET)
+        monkeypatch.setenv('AWS_DEFAULT_REGION', 'us-east-1')
+        monkeypatch.setenv('AWS_EC2_METADATA_DISABLED', 'true')
+        store = S3Bucket(request.getfixturevalue('minio'), name)
+    use_event_store(monkeypatch, store.event)
+    return store
+
+
+@pytest.fixture
+def world(monkeypatch):
+    world = SimpleNamespace(
+        sandboxes={
+            SESSION_KEY: SimpleNamespace(id='sandbox', created_by_user_id=OWNER)
+        },
+        conversations={},
+        lookups=[],
+    )
+
+    @asynccontextmanager
+    async def sandbox_service(_state):
+        async def by_key(key):
+            world.lookups.append('sandbox')
+            return world.sandboxes.get(key)
+
+        yield SimpleNamespace(get_sandbox_record_by_session_api_key=by_key)
+
+    @asynccontextmanager
+    async def conversation_service(_state):
+        async def get(conversation_id):
+            world.lookups.append('conversation')
+            return world.conversations.get(conversation_id)
+
+        yield SimpleNamespace(get_app_conversation_info=get)
+
+    monkeypatch.setattr(webhook_router, 'get_sandbox_service', sandbox_service)
+    monkeypatch.setattr(
+        webhook_router, 'get_app_conversation_info_service', conversation_service
+    )
+    return world
+
+
+@pytest.fixture
+def capture(world):
+    conversation, capture_id = uuid4(), uuid4()
+    world.conversations[conversation] = AppConversationInfo(
+        id=conversation, sandbox_id='sandbox', created_by_user_id=OWNER
+    )
+    return SimpleNamespace(
+        url=f'/webhooks/trajectories/{conversation}/{capture_id}',
+        prefix=f'users/{OWNER}/trajectories/{conversation.hex}/{capture_id.hex}',
+        conversation=conversation,
+    )
+
+
+@pytest.fixture
+async def client(world):
+    app = FastAPI()
+    app.include_router(trajectory_router.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url='http://test',
+        headers={'X-Session-API-Key': SESSION_KEY},
+    ) as client:
+        yield client
+
+
+async def post(client, capture, first: int, body: bytes) -> httpx.Response:
+    return await client.post(capture.url, params={'first': first}, content=body)
+
+
+def stored(bucket, capture) -> dict[str, bytes]:
+    return {
+        key.removeprefix(f'{capture.prefix}/'): data
+        for key, (data, _) in bucket.objects().items()
+        if key.startswith(f'{capture.prefix}/')
+    }
+
+
+def head(acked_through: int) -> bytes:
+    return json.dumps({'acked_through': acked_through}).encode()
 
 
 @pytest.mark.parametrize(
@@ -47,892 +244,392 @@ def _head_key(conversation) -> str:
 def test_capture_toggle_accepts_true_and_one(monkeypatch, value, enabled):
     monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', value)
     assert trajectory_archive.trajectory_capture_enabled() is enabled
+    assert (
+        bool(trajectory_archive.trajectory_upload_env('https://web/hooks')) is enabled
+    )
 
 
-@pytest.mark.asyncio
+async def test_batches_are_stored_unchanged_and_advance_the_head(
+    bucket, client, capture
+):
+    assert (await client.get(capture.url)).json() == {'acked_through': 0}
+
+    first = await post(client, capture, 1, rows(1, 3))
+    second = await post(client, capture, 4, rows(4, 9))
+
+    assert (first.status_code, first.json()) == (200, {'acked_through': 3})
+    assert (second.status_code, second.json()) == (200, {'acked_through': 9})
+    assert (await client.get(capture.url)).json() == {'acked_through': 9}
+    assert stored(bucket, capture) == {
+        segment(1, 3): rows(1, 3),
+        segment(4, 9): rows(4, 9),
+        'head.json': head(9),
+    }
+
+
+async def test_replayed_batch_answers_with_the_stored_watermark(
+    bucket, client, capture
+):
+    assert (await post(client, capture, 1, rows(1, 3))).status_code == 200
+    before = bucket.objects()
+
+    replay = await post(client, capture, 1, rows(1, 3))
+    overlap = await post(client, capture, 2, rows(2, 4))
+
+    assert (replay.status_code, replay.json()) == (409, {'acked_through': 3})
+    assert (overlap.status_code, overlap.json()) == (409, {'acked_through': 3})
+    assert bucket.objects() == before
+
+
+async def test_batch_after_a_gap_is_refused_without_writing(bucket, client, capture):
+    response = await post(client, capture, 3, rows(3, 4))
+
+    assert (response.status_code, response.json()) == (409, {'acked_through': 0})
+    assert stored(bucket, capture) == {}
+
+
+def receiver_bucket():
+    return trajectory_archive._bucket(trajectory_router._storage_config())
+
+
+async def test_retry_after_a_crash_between_segment_and_head(
+    bucket, client, capture, monkeypatch
+):
+    def crash(*_args):
+        raise OSError('process died before the head moved')
+
+    with monkeypatch.context() as fault:
+        fault.setattr(receiver_bucket(), 'replace', crash)
+        failed = await post(client, capture, 1, rows(1, 3))
+    assert failed.status_code == 503
+    assert failed.headers['Retry-After'] == '5'
+    assert stored(bucket, capture) == {segment(1, 3): rows(1, 3)}
+    orphan = bucket.objects()[f'{capture.prefix}/{segment(1, 3)}']
+
+    retried = await post(client, capture, 1, rows(1, 3))
+
+    assert (retried.status_code, retried.json()) == (200, {'acked_through': 3})
+    assert bucket.objects()[f'{capture.prefix}/{segment(1, 3)}'] == orphan
+    assert stored(bucket, capture)['head.json'] == head(3)
+
+
+async def test_orphan_segment_is_harmless_when_the_retry_is_rebatched(
+    bucket, client, capture
+):
+    bucket.put(f'{capture.prefix}/{segment(1, 2)}', rows(1, 2))
+
+    response = await post(client, capture, 1, rows(1, 4))
+
+    assert response.json() == {'acked_through': 4}
+    assert stored(bucket, capture) == {
+        segment(1, 2): rows(1, 2),
+        segment(1, 4): rows(1, 4),
+        'head.json': head(4),
+    }
+
+
+@pytest.mark.parametrize('acked', [0, 2])
+async def test_different_rows_for_a_stored_range_conflict(
+    bucket, client, capture, acked
+):
+    if acked:
+        assert (await post(client, capture, 1, rows(1, acked))).status_code == 200
+    first, last = acked + 1, acked + 2
+    other = rows(first, last).replace(b'"seq"', b'"other"')
+    bucket.put(f'{capture.prefix}/{segment(first, last)}', other)
+
+    response = await post(client, capture, first, rows(first, last))
+
+    assert (response.status_code, response.json()) == (409, {'acked_through': acked})
+    contents = stored(bucket, capture)
+    assert contents[segment(first, last)] == other
+    assert contents.get('head.json') == (head(acked) if acked else None)
+
+
+@pytest.mark.parametrize('lasts', [(3, 3), (3, 2)])
+async def test_concurrent_batches_settle_on_one_head(
+    bucket, client, capture, monkeypatch, lasts
+):
+    store = receiver_bucket()
+    create = store.create
+    both_read_the_head = threading.Barrier(2, timeout=10)
+
+    def create_together(key, data):
+        both_read_the_head.wait()
+        return create(key, data)
+
+    monkeypatch.setattr(store, 'create', create_together)
+    responses = await asyncio.gather(
+        *(post(client, capture, 1, rows(1, last)) for last in lasts)
+    )
+
+    final = json.loads(stored(bucket, capture)['head.json'])['acked_through']
+    assert final in lasts
+    for response, last in zip(responses, lasts, strict=True):
+        assert response.json() == {'acked_through': final}
+        assert response.status_code == (200 if final >= last else 409)
+
+
+async def test_single_large_row_is_stored(bucket, client, capture):
+    row = large_row(9 * 2**20)
+
+    response = await post(client, capture, 1, row)
+
+    assert response.json() == {'acked_through': 1}
+    assert stored(bucket, capture)[segment(1, 1)] == row
+
+
 @pytest.mark.parametrize(
-    ('sandbox_id', 'owner', 'expected'),
+    ('body', 'status'),
     [
-        ('sandbox', 'owner', 'accepted'),
-        ('other', 'owner', 401),
-        ('sandbox', 'x', 401),
-        ('sandbox', 'owner', 503),
+        (lambda: large_row(2**20) * 5, 413),
+        (lambda: large_row(32 * 2**20), 413),
+        (lambda: rows(1, 1) * 1001, 413),
+        (lambda: b'', 422),
+        (lambda: rows(1, 2).rstrip(b'\n'), 422),
+        (lambda: rows(1, 1) + b'\n' + rows(2, 2), 422),
+        (lambda: b'\n' + rows(1, 1), 422),
     ],
 )
-async def test_receiver_binds_the_conversation_to_its_sandbox(
-    sandbox_id, owner, expected, monkeypatch
+async def test_malformed_or_oversized_batches_are_refused(
+    bucket, client, capture, body, status
 ):
-    conversation = uuid4()
-    stored = AppConversationInfo(
-        id=conversation, sandbox_id='sandbox', created_by_user_id='owner'
-    )
-
-    @asynccontextmanager
-    async def info_service(_state):
-        async def get_app_conversation_info(conversation_id):
-            assert conversation_id == conversation
-            return None if expected == 503 else stored
-
-        yield SimpleNamespace(get_app_conversation_info=get_app_conversation_info)
-
-    monkeypatch.setattr(
-        webhook_router, 'get_app_conversation_info_service', info_service
-    )
-    sandbox = SimpleNamespace(id=sandbox_id, created_by_user_id=owner)
-
-    if expected == 'accepted':
-        info = await trajectory_router.capture_conversation(conversation, sandbox)
-        assert info is stored
-    elif expected == 503:
-        with pytest.raises(HTTPException) as missing:
-            await trajectory_router.capture_conversation(conversation, sandbox)
-        assert missing.value.status_code == 503
-        assert missing.value.headers['Retry-After'] == '2'
-    else:
-        with pytest.raises(AuthError):
-            await trajectory_router.capture_conversation(conversation, sandbox)
-
-
-@pytest.mark.asyncio
-async def test_rotated_sandbox_key_is_denied_by_receiver(monkeypatch):
-    @asynccontextmanager
-    async def sandbox_service(_state):
-        async def lookup(key):
-            assert key == 'retired-key'
-            return None
-
-        yield SimpleNamespace(get_sandbox_record_by_session_api_key=lookup)
-
-    monkeypatch.setattr(webhook_router, 'get_sandbox_service', sandbox_service)
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        response = await client.get(
-            f'/webhooks/trajectories/{uuid4()}/{uuid4()}/journal',
-            headers={'X-Session-API-Key': 'retired-key'},
-        )
-    assert response.status_code == 401
-    assert response.json()['detail'] == 'Invalid session API key'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('enabled', ['true', 'false'])
-@pytest.mark.parametrize(
-    ('method', 'suffix'),
-    [('POST', 'journal?first=1'), ('PUT', 'journal/fragments/' + 'a' * 64)],
-)
-async def test_trajectory_writes_require_a_sandbox_session_key(
-    method, suffix, enabled, monkeypatch
-):
-    monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', enabled)
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        response = await client.request(
-            method,
-            f'/webhooks/trajectories/{uuid4()}/{uuid4()}/{suffix}',
-            headers={'Authorization': 'Bearer test-service-account-key'},
-        )
-    assert response.status_code == 401
-    assert response.json()['detail'] == 'X-Session-API-Key header is required'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('enabled', 'lookup', 'status'),
-    [
-        ('false', 'owned', 410),
-        ('true', 'unsupported_store', 410),
-        ('true', 'missing_owner', 410),
-        ('true', 'missing_conversation', 503),
-        ('true', 'wrong_sandbox', 401),
-    ],
-)
-async def test_unstorable_uploads_tell_the_sender_to_stop(
-    enabled, lookup, status, monkeypatch
-):
-    if lookup == 'unsupported_store':
-        pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
-    monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', enabled)
-    monkeypatch.setattr(
-        trajectory_router,
-        'get_global_config',
-        lambda: SimpleNamespace(event=SimpleNamespace()),
-    )
-    conversation = uuid4()
-    sandbox = SimpleNamespace(id='sandbox', created_by_user_id='owner')
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.valid_sandbox] = lambda: sandbox
-    lookups = []
-
-    async def lookup_conversation(conversation_id, current_sandbox, *, allow_missing):
-        assert conversation_id == conversation and current_sandbox is sandbox
-        assert not allow_missing
-        lookups.append(conversation_id)
-        if lookup == 'missing_conversation':
-            raise HTTPException(404)
-        if lookup == 'wrong_sandbox':
-            raise AuthError()
-        return AppConversationInfo(
-            id=conversation_id,
-            sandbox_id=sandbox.id,
-            created_by_user_id=None if lookup == 'missing_owner' else 'owner',
-        )
-
-    monkeypatch.setattr(trajectory_router, 'sandbox_conversation', lookup_conversation)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        response = await client.post(
-            f'/webhooks/trajectories/{conversation}/{uuid4()}/journal?first=1'
-        )
+    response = await post(client, capture, 1, body())
 
     assert response.status_code == status
-    assert lookups == ([] if enabled == 'false' else [conversation])
+    assert stored(bucket, capture) == {}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('failure', 'detail', 'warning'),
-    [
-        (
-            Forbidden('private backend detail'),
-            'Trajectory archive storage access denied',
-            'Check backend credentials and permissions.',
-        ),
-        (
-            ClientError(
-                {
-                    'Error': {
-                        'Code': 'AccessDenied',
-                        'Message': 'private backend detail',
-                    },
-                    'ResponseMetadata': {'HTTPStatusCode': 403},
-                },
-                'HeadObject',
-            ),
-            'Trajectory archive storage access denied',
-            'Check backend credentials and permissions.',
-        ),
-        (
-            RefreshError('private backend detail'),
-            'Trajectory archive storage credentials unavailable',
-            'Trajectory archive storage credential refresh failed.',
-        ),
-        (
-            ServiceUnavailable('private backend detail'),
-            'Trajectory archive is unavailable',
-            None,
-        ),
-    ],
-)
-async def test_watermark_reports_storage_access_denial_safely(
-    failure, detail, warning, monkeypatch, caplog
-):
-    pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
+@pytest.mark.parametrize('params', [{'first': 0}, {'first': 'x'}, {}])
+async def test_batch_needs_a_positive_first_row(client, capture, params):
+    response = await client.post(capture.url, params=params, content=rows(1, 1))
+    assert response.status_code == 422
+
+
+async def test_captures_of_one_conversation_are_independent(bucket, client, capture):
+    other = SimpleNamespace(
+        url=f'/webhooks/trajectories/{capture.conversation}/{uuid4()}'
     )
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
 
-    def fail_storage(*_args):
-        raise failure
+    assert (await post(client, capture, 1, rows(1, 2))).status_code == 200
+    assert (await post(client, other, 1, rows(1, 3))).status_code == 200
+    assert (await client.get(capture.url)).json() == {'acked_through': 2}
+    assert (await client.get(other.url)).json() == {'acked_through': 3}
 
-    monkeypatch.setattr(trajectory_router, '_configured_store', fail_storage)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        response = await client.get(
-            f'/webhooks/trajectories/{info.id}/{uuid4()}/journal'
+
+async def test_other_bucket_objects_are_untouched(bucket, client, capture):
+    conversation = capture.conversation.hex
+    seeded = {
+        f'users/{OWNER}/v1_conversations/{conversation}/{uuid4().hex}.json': b'{}',
+        f'users/{OWNER}/v1_conversations/{conversation}/index.json': b'[]',
+        f'users/other/v1_conversations/{conversation}/{uuid4().hex}.json': b'{}',
+        f'users/{OWNER}/trajectories/{conversation}/{uuid4().hex}/head.json': head(7),
+        f'{capture.prefix}-sibling/head.json': head(1),
+    }
+    for key, data in seeded.items():
+        bucket.put(key, data)
+    before = bucket.objects()
+
+    await post(client, capture, 1, rows(1, 3))
+    await post(client, capture, 1, rows(1, 3))
+    await post(client, capture, 9, rows(9, 9))
+    await post(client, capture, 4, b'')
+    await post(client, capture, 4, rows(4, 9))
+    await client.get(capture.url)
+
+    after = bucket.objects()
+    assert {key: after[key] for key in before} == before
+    assert {
+        key.removeprefix(f'{capture.prefix}/') for key in after.keys() - before.keys()
+    } == {segment(1, 3), segment(4, 9), 'head.json'}
+
+
+async def test_storage_runs_on_the_receiver_pool(bucket, client, capture, monkeypatch):
+    store = receiver_bucket()
+    read = store.read
+    threads = []
+
+    def record(key):
+        threads.append(threading.current_thread().name)
+        return read(key)
+
+    monkeypatch.setattr(store, 'read', record)
+    await post(client, capture, 1, rows(1, 1))
+    await client.get(capture.url)
+
+    assert threads and all(name.startswith('trajectory-store') for name in threads)
+
+
+async def test_busy_receiver_answers_503_before_any_lookup(
+    bucket, client, capture, world, monkeypatch
+):
+    slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(trajectory_router, '_slots', slots)
+
+    async with slots:
+        busy = await asyncio.wait_for(post(client, capture, 1, rows(1, 1)), 10)
+    assert (busy.status_code, busy.headers['Retry-After']) == (503, '5')
+    assert world.lookups == []
+
+    assert (await post(client, capture, 1, rows(1, 1))).status_code == 200
+
+
+@pytest.mark.parametrize('kind', ['gcs', 's3'])
+async def test_unreachable_storage_answers_503(client, capture, monkeypatch, kind):
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        closed = f'http://127.0.0.1:{probe.getsockname()[1]}'
+    if kind == 'gcs':
+        monkeypatch.setenv('STORAGE_EMULATOR_HOST', closed)
+        use_event_store(monkeypatch, GoogleCloudEventServiceInjector(bucket_name='b'))
+    else:
+        monkeypatch.setenv('AWS_ACCESS_KEY_ID', S3_USER)
+        monkeypatch.setenv('AWS_SECRET_ACCESS_KEY', S3_SECRET)
+        monkeypatch.setenv('AWS_DEFAULT_REGION', 'us-east-1')
+        use_event_store(
+            monkeypatch,
+            AwsEventServiceInjector(bucket_name='bucket', endpoint_url=closed),
         )
 
-    assert response.status_code == 503
-    assert response.headers['Retry-After'] == '2'
-    assert response.json()['detail'] == detail
-    diagnostics = [
-        record.message
-        for record in caplog.records
-        if record.name == trajectory_router.__name__
-    ]
-    assert bool(diagnostics) is bool(warning)
-    if warning:
-        assert warning in diagnostics[0]
-    assert 'private backend detail' not in caplog.text
+    for response in (
+        await client.get(capture.url),
+        await post(client, capture, 1, rows(1, 1)),
+    ):
+        assert response.status_code == 503
+        assert response.headers['Retry-After'] == '5'
 
 
-@pytest.mark.asyncio
-async def test_cached_s3_probe_denial_preserves_the_receiver_response(
-    monkeypatch, caplog
-):
-    pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
-    )
-    event = AwsEventServiceInjector(bucket_name='private-bucket')
-    monkeypatch.setattr(
-        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
-    )
-    monkeypatch.setattr(trajectory_archive, 'monotonic', lambda: 100)
-    s3 = Mock()
-    s3.put_object.side_effect = ClientError(
-        {
-            'Error': {'Code': 'AccessDenied', 'Message': 'private backend detail'},
-            'ResponseMetadata': {'HTTPStatusCode': 403},
-        },
+def s3_error(status: int, code: str) -> ClientError:
+    return ClientError(
+        {'Error': {'Code': code}, 'ResponseMetadata': {'HTTPStatusCode': status}},
         'PutObject',
     )
-    monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', lambda _: s3)
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        for _ in range(2):
-            response = await client.get(
-                f'/webhooks/trajectories/{info.id}/{uuid4()}/journal'
-            )
-            assert response.status_code == 503
-            assert response.headers['Retry-After'] == '2'
-            assert (
-                response.json()['detail'] == 'Trajectory archive storage access denied'
-            )
-    assert s3.put_object.call_count == 1
-    assert caplog.text.count('Check backend credentials and permissions.') == 2
-    assert 'private backend detail' not in caplog.text
-    assert 'private-bucket' not in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_unsupported_s3_write_retry_after_tracks_probe_cooldown(
-    monkeypatch, caplog
+class FailingBucket:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def read(self, key):
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    'error',
+    [
+        ServiceUnavailable('backend detail'),
+        Forbidden('backend detail'),
+        RefreshError('backend detail'),
+        NoCredentialsError(),
+        s3_error(503, 'SlowDown'),
+        TimeoutError('read timed out'),
+    ],
+)
+async def test_storage_errors_answer_503(
+    stub_store, client, capture, monkeypatch, error
 ):
-    pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
-    )
-    event = AwsEventServiceInjector(bucket_name='private-bucket')
-    monkeypatch.setattr(
-        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
-    )
-    clock = Mock(return_value=100.0)
-    monkeypatch.setattr(trajectory_archive, 'monotonic', clock)
-    s3 = Mock()
-    monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', lambda _: s3)
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    root = f'/webhooks/trajectories/{info.id}/{uuid4()}'
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        responses = await asyncio.gather(
-            client.get(f'{root}/journal'),
-            client.post(f'{root}/journal?first=1'),
-            client.put(f'{root}/journal/fragments/' + 'a' * 64),
-        )
-        assert [(r.status_code, r.headers.get('Retry-After')) for r in responses] == [
-            (503, '60')
-        ] * 3
-        assert s3.put_object.call_count == 2
-        for now, expected, probe_writes in [
-            (100.1, '60', 2),
-            (121.25, '39', 2),
-            (159.9, '1', 2),
-            (160.0, '60', 4),
-        ]:
-            clock.return_value = now
-            response = await client.get(f'{root}/journal')
-            assert response.status_code == 503
-            assert response.headers['Retry-After'] == expected
-            assert s3.put_object.call_count == probe_writes
-    assert caplog.text.count('The backend ignored a write precondition.') == 2
+    monkeypatch.setattr(trajectory_archive, '_bucket', lambda _: FailingBucket(error))
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('failed_write', ['put', 'advance'])
-async def test_sdk_drains_into_cloud_with_existing_auth_scope(
-    tmp_path, monkeypatch, failed_write
-):
-    archive = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_archive'
-    )
-    publisher = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_webhook'
-    )
-    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
-    conversation = uuid4()
-    journal = journal_type.Journal(tmp_path / 'spool', str(conversation))
-    run = uuid4().hex
-    store = archive.DirectoryStore(tmp_path / 'gcs')
-    lineage = archive.DirectoryStore(tmp_path / 'lineage')
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    sandbox = SimpleNamespace(id='sandbox', created_by_user_id='test-user')
-    app.dependency_overrides[trajectory_router.valid_sandbox] = lambda: sandbox
-
-    async def load_conversation(conversation_id, sandbox_record, *, allow_missing):
-        assert sandbox_record is sandbox
-        assert not allow_missing
-        return AppConversationInfo(
-            id=conversation_id, sandbox_id=sandbox.id, created_by_user_id='test-user'
-        )
-
-    monkeypatch.setattr(trajectory_router, 'sandbox_conversation', load_conversation)
-    monkeypatch.setattr(
-        trajectory_router,
-        '_configured_store',
-        lambda prefix: lineage if prefix.endswith('/lineage') else store,
-    )
-    slots = asyncio.Semaphore(1)
-    monkeypatch.setattr(trajectory_router, '_archive_slots', slots)
-    root = f'/webhooks/trajectories/{conversation}/{journal.instance_id}'
-
-    class LoseFirstReply(httpx.ASGITransport):
-        lost = False
-        fragment_requests = 0
-        interrupt_fragments = False
-        lose_fragment = False
-
-        async def handle_async_request(self, request):
-            if request.method == 'PUT' and self.interrupt_fragments:
-                self.fragment_requests += 1
-                if self.fragment_requests == 2:
-                    raise httpx.ReadError('fragment upload interrupted')
-            lose_fragment = (
-                self.lose_fragment and request.url.params.get('fragmented') == 'true'
-            )
-            if lose_fragment:
-                self.lose_fragment = False
-                first = json.loads(request.content)['fragments'][0]
-                (store.root / first['key']).unlink()
-            response = await super().handle_async_request(request)
-            if lose_fragment:
-                assert response.status_code == 503
-                assert response.headers['Retry-After'] == '2'
-            if (
-                not self.lost
-                and request.method == 'POST'
-                and response.status_code == 200
-            ):
-                self.lost = True
-                raise httpx.ReadError('acknowledgment was lost')
-            return response
-
-    transport = LoseFirstReply(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
-        monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', 'false')
-        disabled = await client.get(f'{root}/journal')
-        assert disabled.status_code == 410
-        monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', 'true')
-        async with slots:
-            busy = await client.get(f'{root}/journal')
-        assert busy.status_code == 503
-        assert busy.headers['Retry-After'] == '2'
-        journal.append('run_start', {}, run_id=run)
-
-        def fail_write(*_args, **_kwargs):
-            raise ServiceUnavailable('simulated GCS outage')
-
-        with monkeypatch.context() as fault:
-            fault.setattr(store, failed_write, fail_write)
-            with pytest.raises(httpx.HTTPStatusError) as failure:
-                await publisher._drain(client, f'{root}/journal', journal)
-        assert failure.value.response.status_code == 503
-        assert failure.value.response.headers['Retry-After'] == '2'
-        assert (await client.get(f'{root}/journal')).json() == {'acked_through': 0}
-        with pytest.raises(httpx.ReadError):
-            await publisher._drain(client, f'{root}/journal', journal, after=0)
-        journal.append('run_end', {'status': 'finished'}, run_id=run)
-        await publisher._drain(client, f'{root}/journal', journal, after=0)
-        assert (await client.get(f'{root}/journal')).json() == {'acked_through': 2}
-        response = await client.post(f'{root}/journal?first=4', content=b'{}\n')
-        assert response.status_code == 409
-        if failed_write == 'advance':
-            large = 'data' * (2**20 + 10)
-            journal.append('test_record', {}, payloads=(large,))
-            journal.append('test_record', {}, payloads=('tail',))
-            transport.interrupt_fragments = True
-            with pytest.raises(httpx.ReadError, match='fragment upload interrupted'):
-                await publisher._drain(client, f'{root}/journal', journal, after=2)
-            assert (await client.get(f'{root}/journal')).json() == {'acked_through': 2}
-            transport.interrupt_fragments = False
-            stream = publisher._Stream(f'{root}/journal', journal, after=2)
-            transport.lose_fragment = True
-            await stream.flush(client, 0)
-            assert not stream.stopped and not stream.caught_up
-            assert (await client.get(f'{root}/journal')).json() == {'acked_through': 2}
-            await stream.flush(client, stream.retry_at)
-            assert stream.caught_up and stream.after == 4
-
-    head = store.head(_head_key(conversation))
-    assert head is not None
-    seal = archive.read_seal(store, archive.ObjectRef.model_validate_json(head.data))
-    assert seal.runs == {run: 'finished'}
-    if failed_write == 'advance':
-        records = list(archive.read_segments(store, seal))
-        assert records[-2].payloads == (large,)
-        assert records[-1].payloads == ('tail',)
-
-
-@pytest.mark.asyncio
-async def test_receiver_keeps_capture_lineage_across_replacement_and_replay(
-    tmp_path, monkeypatch
-):
-    archive = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_archive'
-    )
-    publisher = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_webhook'
-    )
-    batches = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_batches'
-    )
-    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='owner'
-    )
-    conversation = str(info.id)
-    original = journal_type.Journal(tmp_path / 'original', conversation)
-    original.append('test_record', {'value': 1})
-    original.append('test_record', {'value': 2})
-    replacement = journal_type.Journal(tmp_path / 'replacement', conversation)
-    replacement.append('test_record', {'value': 'unrelated previous record'})
-    replacement.append('test_record', {'value': 'unrelated last record'})
-    replacement.append('test_record', {'value': 'would be spliced'})
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    monkeypatch.setattr(
-        trajectory_router,
-        '_configured_store',
-        lambda prefix: archive.DirectoryStore(tmp_path / 'archive' / prefix),
-    )
-    root = f'/webhooks/trajectories/{info.id}'
-    original_url = f'{root}/{original.instance_id}/journal'
-    replacement_url = f'{root}/{replacement.instance_id}/journal'
-
-    class LoseSecondAck(httpx.ASGITransport):
-        lost = False
-
-        async def handle_async_request(self, request):
-            response = await super().handle_async_request(request)
-            if request.url.params.get('first') == '2' and not self.lost:
-                self.lost = True
-                assert response.status_code == 200
-                raise httpx.ReadError('acknowledgment was lost')
-            return response
-
-    async with httpx.AsyncClient(
-        transport=LoseSecondAck(app=app), base_url='http://test'
-    ) as client:
-        store = trajectory_router._store(info, UUID(original.instance_id))
-        initial, _ = publisher.batch_after(original, 0)
-        first_record = initial.splitlines(keepends=True)[0]
-        claimed = await client.post(
-            original_url, params={'first': 1}, content=first_record
-        )
-        assert claimed.json() == {'acked_through': 1}
-        assert (await client.get(replacement_url)).status_code == 409
-        with monkeypatch.context() as boundaries:
-            boundaries.setattr(batches, 'MAX_BATCH_RECORDS', 1)
-            with pytest.raises(httpx.ReadError, match='acknowledgment was lost'):
-                await publisher._drain(client, original_url, original)
-        head_key = _head_key(conversation)
-        head = store.head(head_key)
-        assert head is not None
-        assert (await client.get(replacement_url)).status_code == 409
-        new_data, _ = publisher.batch_after(replacement, 0)
-        rejected = await client.post(
-            replacement_url, params={'first': 1}, content=new_data
-        )
-        assert rejected.status_code == 409
-        with pytest.raises(ValueError, match='prefix conflicts'):
-            await publisher._drain(client, original_url, replacement)
-        splice, _ = publisher.batch_after(replacement, 2)
-        assert (
-            await client.post(original_url, params={'first': 3}, content=splice)
-        ).status_code == 409
-        assert store.head(head_key) == head
-
-        resumed = journal_type.Journal(tmp_path / 'original', conversation)
-        resumed.append('test_record', {'value': 3})
-        assert await publisher._drain(client, original_url, resumed, after=0) == (
-            3,
-            True,
-        )
-        assert await publisher._drain(client, original_url, resumed) == (3, True)
-        final_head = store.head(head_key)
-        assert final_head is not None
-        seal = archive.read_seal(
-            store, archive.ObjectRef.model_validate_json(final_head.data)
-        )
-        assert [
-            item.record.data['value'] for item in archive.read_segments(store, seal)
-        ] == [
-            1,
-            2,
-            3,
-        ]
-
-
-@pytest.mark.asyncio
-async def test_s3_watermark_distinguishes_a_missing_bucket_from_an_empty_archive(
-    monkeypatch,
-):
-    pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
-    )
-    event = AwsEventServiceInjector(
-        bucket_name='tenant-minio', endpoint_url='http://configured-minio:9000'
-    )
-    monkeypatch.setattr(
-        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
-    )
-    s3 = Mock()
-
-    def conditional_write(**kwargs):
-        if kwargs.get('IfMatch') or conditional_write.seeded:
-            raise ClientError(
-                {
-                    'Error': {'Code': 'PreconditionFailed'},
-                    'ResponseMetadata': {'HTTPStatusCode': 412},
-                },
-                'PutObject',
-            )
-        conditional_write.seeded = True
-
-    conditional_write.seeded = False
-    s3.put_object.side_effect = conditional_write
-    s3_client = Mock(return_value=s3)
-    monkeypatch.setattr(trajectory_router, '_get_shared_s3_client', s3_client)
-    gcs_client = Mock(side_effect=AssertionError('S3 configuration used GCS'))
-    monkeypatch.setattr(trajectory_router, 'get_gcs_archive_client', gcs_client)
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    root = f'/webhooks/trajectories/{info.id}/{uuid4()}/journal'
-
-    def missing(code):
-        return ClientError(
-            {'Error': {'Code': code}, 'ResponseMetadata': {'HTTPStatusCode': 404}},
-            'GetObject',
-        )
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        s3.get_object.side_effect = missing('NoSuchBucket')
-        unavailable = await client.get(root)
-        assert unavailable.status_code == 503
-        assert unavailable.headers['Retry-After'] == '2'
-        s3.get_object.side_effect = missing('NoSuchKey')
-        assert (await client.get(root)).json() == {'acked_through': 0}
-        assert s3.get_object.call_args.kwargs['Bucket'] == 'tenant-minio'
-    s3_client.assert_called_with('http://configured-minio:9000')
-    gcs_client.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_concurrent_first_batch_retries_to_same_watermark(tmp_path, monkeypatch):
-    archive = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_archive'
-    )
-    batches = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_batches'
-    )
-    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
-    staged = Event()
-    resume = Event()
-
-    class PausedStore(archive.DirectoryStore):
-        def put(self, key, data):
-            ref = super().put(key, data)
-            if '/seals/' in key and not staged.is_set():
-                staged.set()
-                assert resume.wait(15)
-            return ref
-
-    store = PausedStore(tmp_path / 'archive')
-    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: store)
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
-    )
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    journal = journal_type.Journal(tmp_path / 'spool', str(info.id))
-    journal.append('test_record', {'sequence': 1})
-    body, through = batches.batch_after(journal, 0)
-    assert through == 1
-    stream = f'/webhooks/trajectories/{info.id}/{journal.instance_id}/journal'
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        pending = asyncio.create_task(
-            client.post(stream, params={'first': 1}, content=body)
-        )
-        try:
-            assert await asyncio.to_thread(staged.wait, 15)
-            winner = await client.post(stream, params={'first': 1}, content=body)
-        finally:
-            resume.set()
-            racing = await pending
-
-        assert winner.status_code == 200
-        assert racing.status_code in (200, 503)
-        if racing.status_code == 503:
-            assert racing.headers['Retry-After'] == '2'
-            racing = await client.post(stream, params={'first': 1}, content=body)
-        assert racing.status_code == 200
-        expected = {'acked_through': 1}
-        assert racing.json() == winner.json() == expected
-        assert (await client.get(stream)).json() == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('head_survives', [True, False])
-async def test_watermark_rechecks_a_gcs_head_after_its_generation_disappears(
-    monkeypatch, tmp_path, head_survives
-):
-    archive = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_archive'
-    )
-    batches = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_batches'
-    )
-    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
-    )
-    local = archive.DirectoryStore(tmp_path / 'archive')
-    journal = journal_type.Journal(tmp_path / 'spool', str(info.id))
-    for after in range(2):
-        journal.append('test_record', {'index': after})
-        data, _ = batches.batch_after(journal, after)
-        batches.commit_batch(local, str(info.id), after + 1, data)
-    head_key = _head_key(info.id)
-    verified = local.head(head_key)
-    through, checksum = batches.archive_checkpoint(local, str(info.id))
-    bucket = Mock(spec=storage.Bucket)
-    old_meta, old_data = Mock(generation=17), Mock()
-    old_data.download_as_bytes.side_effect = NotFound('old generation disappeared')
-    new_meta, new_data = Mock(generation=18), Mock()
-    new_data.download_as_bytes.return_value = verified.data
-    if not head_survives:
-        new_meta.reload.side_effect = NotFound('head disappeared')
-        bucket.list_blobs.return_value = []
-    bucket.blob.side_effect = [old_meta, old_data, new_meta, new_data]
-    cloud = trajectory_archive.GoogleCloudArchive(bucket, 'capture')
-    local_head = local.head
-
-    def head(key):
-        if key == head_key:
-            return cloud.head(key)
-        if not head_survives and key.endswith('/published.json'):
-            return None
-        return local_head(key)
-
-    monkeypatch.setattr(local, 'head', head)
-    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: local)
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        response = await client.get(
-            f'/webhooks/trajectories/{info.id}/{uuid4()}/journal',
-            params={'prefix': 'true'},
-        )
-    old_meta.reload.assert_called_once()
-    new_meta.reload.assert_called_once()
-    if head_survives:
-        assert response.status_code == 200
-        assert response.json() == {'acked_through': through, 'prefix_sha256': checksum}
-        new_data.download_as_bytes.assert_called_once()
-    else:
+    for response in (
+        await client.get(capture.url),
+        await post(client, capture, 1, rows(1, 1)),
+    ):
         assert response.status_code == 503
-        assert 'acked_through' not in response.json()
-        new_data.download_as_bytes.assert_not_called()
+        assert response.headers['Retry-After'] == '5'
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('provider_error', 'post_status'), [(NotFound, 503), (PreconditionFailed, 409)]
-)
-async def test_gcs_pin_failure_distinguishes_missing_and_conflicting_revisions(
-    monkeypatch, tmp_path, provider_error, post_status
+class NoConditionalWrites:
+    def get_object(self, **_):
+        raise s3_error(404, 'NoSuchKey')
+
+    def put_object(self, **_):
+        raise s3_error(501, 'NotImplemented')
+
+
+async def test_store_rejecting_conditional_writes_answers_410(
+    stub_store, client, capture, monkeypatch
 ):
-    archive = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_archive'
-    )
-    batches = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_batches'
-    )
-    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
-    )
-    local = archive.DirectoryStore(tmp_path / 'archive')
-    journal = journal_type.Journal(tmp_path / 'spool', str(info.id))
-    journal.append('test_record', {'index': 1})
-    data, _ = batches.batch_after(journal, 0)
-    batches.commit_batch(local, str(info.id), 1, data)
-    _, checksum = batches.archive_checkpoint(local, str(info.id))
-    head_key = _head_key(info.id)
-    head = local.head(head_key)
+    store = trajectory_archive._S3Bucket(NoConditionalWrites(), 'bucket')
+    monkeypatch.setattr(trajectory_archive, '_bucket', lambda _: store)
 
-    bucket = Mock(spec=storage.Bucket, client=MagicMock())
-    cloud = trajectory_archive.GoogleCloudArchive(bucket, 'capture')
-    bucket.blob.return_value.reload.side_effect = provider_error('pinned failure')
-
-    def check_pins(refs):
-        cloud.check_pins(ref.model_copy(update={'generation': '17'}) for ref in refs)
-
-    monkeypatch.setattr(local, 'check_pins', check_pins, raising=False)
-    monkeypatch.setattr(trajectory_router, '_configured_store', lambda prefix: local)
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    stream = f'/webhooks/trajectories/{info.id}/{uuid4()}/journal'
-    journal.append('test_record', {'index': 2})
-    tail, _ = batches.batch_after(journal, 1)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        read = await client.get(stream)
-        written = await client.post(
-            stream, params={'first': 2, 'prefix_sha256': checksum}, content=tail
-        )
-    assert read.status_code == 503
-    assert written.status_code == post_status
-    assert 'acked_through' not in read.json()
-    assert 'acked_through' not in written.json()
-    assert local.head(head_key) == head
+    assert (await post(client, capture, 1, rows(1, 1))).status_code == 410
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('versioned', 'missing_object'),
-    [(False, 'segment'), (True, 'segment'), (True, 'seal')],
-)
-async def test_sdk_upload_and_verified_read_through_minio(
-    tmp_path, monkeypatch, versioned, missing_object
+@pytest.mark.parametrize('event', [None, FilesystemEventServiceInjector()])
+async def test_capture_off_or_unsupported_storage_answers_410_without_lookups(
+    client, capture, world, monkeypatch, event
 ):
-    endpoint = os.environ.get('TEST_TRAJECTORY_S3_ENDPOINT')
-    if not endpoint:
-        pytest.skip('Set TEST_TRAJECTORY_S3_ENDPOINT to use a disposable MinIO server')
-    archive = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_archive'
-    )
-    publisher = pytest.importorskip(
-        'openhands.agent_server.persistence.trajectory_webhook'
-    )
-    journal_type = pytest.importorskip('openhands.sdk.observability.trajectory_journal')
-    info = AppConversationInfo(
-        id=uuid4(), sandbox_id='sandbox', created_by_user_id='test-user'
-    )
-    bucket = f'trajectory-test-{uuid4().hex}'
-    now = Mock(return_value=100)
-    monkeypatch.setattr(trajectory_archive, 'monotonic', now)
-    event = AwsEventServiceInjector(bucket_name=bucket, endpoint_url=endpoint)
+    if event is None:
+        monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', 'false')
+        event = AwsEventServiceInjector(bucket_name='unused')
+    use_event_store(monkeypatch, event)
     monkeypatch.setattr(
-        trajectory_router, 'get_global_config', lambda: SimpleNamespace(event=event)
+        trajectory_archive, '_bucket', lambda _: pytest.fail('storage was used')
     )
+
+    for response in (
+        await client.get(capture.url),
+        await post(client, capture, 1, rows(1, 1)),
+        await client.post(
+            capture.url, params={'first': 1}, headers={'X-Session-API-Key': ''}
+        ),
+    ):
+        assert response.status_code == 410
+    assert world.lookups == []
+
+
+async def test_conversation_without_owner_answers_410(
+    stub_store, client, world, monkeypatch
+):
+    monkeypatch.setattr(webhook_router, 'app_mode', AppMode.OPENHANDS)
+    world.sandboxes[SESSION_KEY] = SimpleNamespace(
+        id='sandbox', created_by_user_id=None
+    )
+    conversation = uuid4()
+    world.conversations[conversation] = AppConversationInfo(
+        id=conversation, sandbox_id='sandbox', created_by_user_id=None
+    )
+
+    response = await client.post(
+        f'/webhooks/trajectories/{conversation}/{uuid4()}',
+        params={'first': 1},
+        content=rows(1, 1),
+    )
+
+    assert response.status_code == 410
+
+
+@pytest.mark.parametrize(
+    ('headers', 'conversation', 'status'),
+    [
+        ({'X-Session-API-Key': ''}, 'owned', 401),
+        ({'X-Session-API-Key': 'retired-key'}, 'owned', 401),
+        ({}, 'other_sandbox', 401),
+        ({}, 'other_owner', 401),
+        ({}, 'unregistered', 503),
+    ],
+)
+async def test_sandbox_must_own_the_conversation(
+    stub_store, client, world, monkeypatch, headers, conversation, status
+):
     monkeypatch.setattr(
-        trajectory_router,
-        'get_gcs_archive_client',
-        Mock(side_effect=AssertionError('S3 configuration used GCS')),
+        trajectory_archive, '_bucket', lambda _: pytest.fail('storage was used')
     )
-    app = FastAPI()
-    app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
-    journal = journal_type.Journal(tmp_path / 'spool', str(info.id))
-    capture = journal.instance_id
-    stream = f'/webhooks/trajectories/{info.id}/{capture}/journal'
-    run = uuid4().hex
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url='http://test'
-    ) as client:
-        assert (await client.get(stream)).status_code == 503
-        s3 = trajectory_router._get_shared_s3_client(endpoint)
-        s3.create_bucket(Bucket=bucket)
-        if versioned:
-            s3.put_bucket_versioning(
-                Bucket=bucket, VersioningConfiguration={'Status': 'Enabled'}
-            )
-        assert (await client.get(stream)).status_code == 503
-        now.return_value += trajectory_archive._S3_PROBE_ERROR_TTL
-        assert (await client.get(stream)).json() == {'acked_through': 0}
-        journal.append('run_start', {}, run_id=run)
-        assert await publisher._drain(client, stream, journal) == (1, True)
-        first, _ = publisher.batch_after(journal, 0)
-        duplicate = await client.post(stream, params={'first': 1}, content=first)
-        assert duplicate.json() == {'acked_through': 1}
-        journal.append('run_end', {'status': 'finished'}, run_id=run)
-        assert await publisher._drain(client, stream, journal) == (2, True)
-        assert await publisher._drain(client, stream, journal) == (2, True)
-
-        conversation_root = f'users/test-user/trajectories/{info.id.hex}'
-        with s3.get_object(
-            Bucket=bucket, Key=f'{conversation_root}/lineage/capture.json'
-        )['Body'] as claim:
-            assert json.loads(claim.read()) == {'capture_id': UUID(capture).hex}
-        store = trajectory_router._store(info, UUID(capture))
-        head_key = _head_key(info.id)
-        assert store._key(head_key) == (
-            f'{conversation_root}/{UUID(capture).hex}/journal/{head_key}'
+    conversation_id = uuid4()
+    if conversation != 'unregistered':
+        world.conversations[conversation_id] = AppConversationInfo(
+            id=conversation_id,
+            sandbox_id='elsewhere' if conversation == 'other_sandbox' else 'sandbox',
+            created_by_user_id='someone' if conversation == 'other_owner' else OWNER,
         )
-        head = store.head(head_key)
-        assert head is not None
-        seal_ref = archive.ObjectRef.model_validate_json(head.data)
-        seal = archive.read_seal(store, seal_ref)
-        assert seal.runs == {run: 'finished'}
-        assert [
-            item.record.sequence for item in archive.read_segments(store, seal)
-        ] == [
-            1,
-            2,
-        ]
-        ref = seal_ref if missing_object == 'seal' else seal.segments[0].object
-        assert ref.generation.startswith('version:') == versioned
-        key = store._key(ref.key)
-        s3.put_object(
-            Bucket=bucket, Key=key, Body=store.get(ref) if versioned else b'replacement'
-        )
-        if versioned:
-            assert (await client.get(stream)).json() == {'acked_through': 2}
-            s3.delete_object(
-                Bucket=bucket,
-                Key=key,
-                VersionId=ref.generation.removeprefix('version:'),
-            )
-        assert (await client.get(stream)).status_code == 503
-        journal.append('test_record', {}, payloads=('tail',))
-        tail, _ = publisher.batch_after(journal, 2)
-        response = await client.post(
-            stream,
-            params={'first': 3, 'prefix_sha256': seal.prefix_sha256},
-            content=tail,
-        )
-        assert response.status_code == (503 if versioned else 409)
-        assert 'acked_through' not in response.json()
-        assert store.head(head_key) == head
+    url = f'/webhooks/trajectories/{conversation_id}/{uuid4()}'
 
-    store.advance('cas-test.json', None, b'first')
-    previous = store.head('cas-test.json')
-    store.advance('cas-test.json', previous, b'second')
-    with pytest.raises(OSError, match='head changed'):
-        store.advance('cas-test.json', previous, b'stale')
-    assert store.head('cas-test.json').data == b'second'
+    for response in (
+        await client.get(url, headers=headers),
+        await client.post(
+            url, params={'first': 1}, content=rows(1, 1), headers=headers
+        ),
+    ):
+        assert response.status_code == status
+        if status == 503:
+            assert response.headers['Retry-After'] == '5'
