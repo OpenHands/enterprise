@@ -176,6 +176,9 @@ from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     grouped_workspace_dir,
 )
+from openhands.app_server.settings.verification_requirement import (
+    assert_request_meets_requirement,
+)
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
@@ -1250,6 +1253,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **request.tags,
                     **start_conversation_request.tags,
                 }
+            # Launch invariant for the org's *Require confirmation*: the request
+            # is about to leave for the agent server, after every builder and
+            # hook has run, so nothing past this point can weaken it.
+            assert_request_meets_requirement(
+                start_conversation_request,
+                getattr(user, 'org_verification_requirement', None),
+            )
             # Start conversation...
             body_json = start_conversation_request.model_dump(
                 mode='json', context={'expose_secrets': True}
