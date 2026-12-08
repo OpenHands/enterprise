@@ -82,6 +82,16 @@ class Org(Base):
     enable_shared_conversation_discovery: Mapped[bool] = mapped_column(
         nullable=False, server_default=true()
     )
+    # Org Admin switch "Require confirmation" (Organization Defaults >
+    # Verification), off by default. While on, the org's own
+    # ``conversation_settings.confirmation_mode`` / ``security_analyzer`` are a
+    # floor no member's settings may weaken (see
+    # ``openhands.app_server.settings.verification_requirement``). A column,
+    # not a key in ``conversation_settings``, so the member merge and the
+    # org-default fan-out to member rows can never carry it.
+    require_verification_confirmation: Mapped[bool] = mapped_column(
+        nullable=False, server_default=false()
+    )
     sandbox_grouping_strategy: Mapped[str | None] = mapped_column(String, nullable=True)
     # Name of the sandbox spec used for this org's new sandboxes, unless the
     # user picked another. Must be a spec the org may use (see

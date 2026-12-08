@@ -213,6 +213,7 @@ const MOCK_ADMIN_PERMISSIONS = [
   "view_org_conversations",
   "manage_service_accounts",
   "manage_org_mcp",
+  "view_audit_log",
 ];
 export const MOCK_ROLE_PERMISSIONS: Record<OrganizationUserRole, string[]> = {
   member: MOCK_MEMBER_PERMISSIONS,

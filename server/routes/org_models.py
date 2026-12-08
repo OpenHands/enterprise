@@ -16,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     _load_persisted_agent_settings,
@@ -349,6 +350,9 @@ class OrgUpdate(BaseModel):
     llm_api_key: str | None = None
     agent_settings_diff: dict[str, Any] | None = None
     conversation_settings_diff: dict[str, Any] | None = None
+    # Organization Defaults > Verification > "Require confirmation". Org-only:
+    # never fanned out to member rows (see ``get_member_updates``).
+    require_verification_confirmation: StrictBool | None = None
 
     @model_validator(mode='after')
     def _normalize_settings_diffs(self) -> 'OrgUpdate':
@@ -461,6 +465,7 @@ class OrgUpdate(BaseModel):
         return self.updated_fields() & {
             'enable_conversation_usage_detail',
             'enable_shared_conversation_discovery',
+            'require_verification_confirmation',
             'default_sandbox_spec_name',
             'agent_settings_diff',
             'conversation_settings_diff',
@@ -513,6 +518,7 @@ class OrgDefaultsSettingsResponse(BaseModel):
     )
     llm_api_key_set: bool = False
     search_api_key: str | None = None  # Masked in response
+    require_verification_confirmation: bool = False
 
     @staticmethod
     def _mask_key(secret: SecretStr | None) -> str | None:
@@ -544,6 +550,8 @@ class OrgDefaultsSettingsResponse(BaseModel):
             ),
             llm_api_key_set=org.llm_api_key is not None,
             search_api_key=cls._mask_key(org.search_api_key),
+            require_verification_confirmation=org.require_verification_confirmation
+            is True,
         )
 
     @staticmethod
@@ -649,6 +657,33 @@ class ServiceAccountSecretUpsert(BaseModel):
 
     value: SecretStr
     description: str | None = None
+
+
+class GitHubAppServiceAccountGitConnection(BaseModel):
+    provider: Literal['github']
+    app_id: int = Field(gt=0)
+    installation_id: int = Field(gt=0)
+    private_key: SecretStr = Field(min_length=1, max_length=16384)
+
+
+class BitbucketDataCenterServiceAccountGitConnection(BaseModel):
+    provider: Literal['bitbucket_data_center']
+    host: str = Field(min_length=1, max_length=2048)
+    token: SecretStr = Field(min_length=1, max_length=4096)
+
+
+ServiceAccountGitConnectionUpsert = Annotated[
+    GitHubAppServiceAccountGitConnection
+    | BitbucketDataCenterServiceAccountGitConnection,
+    Field(discriminator='provider'),
+]
+
+
+class ServiceAccountGitConnectionResponse(BaseModel):
+    provider: ProviderType
+    host: str | None = None
+    github_app_id: int | None = None
+    github_installation_id: int | None = None
 
 
 class ServiceAccountPage(BaseModel):

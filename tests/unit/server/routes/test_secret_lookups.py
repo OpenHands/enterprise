@@ -27,10 +27,14 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import SecretStr, ValidationError
 
+from integrations.bitbucket_data_center.bitbucket_dc_service import (
+    SaaSBitbucketDCService,
+)
+from integrations.github.github_service import SaaSGitHubService
 from openhands.app_server.config import get_global_config
 from openhands.app_server.event_callback import webhook_router
 from openhands.app_server.event_callback.webhook_router import get_secret
-from openhands.app_server.integrations.provider import ProviderToken
+from openhands.app_server.integrations.provider import ProviderHandler, ProviderToken
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.docker_sandbox_service import (
     DockerSandboxServiceInjector,
@@ -52,7 +56,14 @@ from server.routes.service import (
     service_router,
 )
 from server.services import secret_lookup_service
+from server.services import (
+    service_account_git_connection_service as git_connection_module,
+)
 from server.services.secret_lookup_service import sandbox_secret_lookup_url
+from server.services.service_account_git_connection_service import (
+    ServiceAccountGitConnectionService,
+    _InstallationToken,
+)
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import OAuthProviderDetails
 from storage.auth_provider_store import AuthProviderStore
@@ -61,6 +72,9 @@ from storage.org_member import OrgMember
 from storage.org_secrets_store import OrgSecretsStore
 from storage.role import Role
 from storage.saas_secrets_store import SaasSecretsStore
+from storage.service_account_git_connection_store import (
+    ServiceAccountGitConnectionStore,
+)
 from storage.user import User
 from tests.unit.private_git_server import PrivateGitServer, make_bare_repo
 from tests.unit.unscoped_jws import mint_unscoped_jws_token
@@ -874,6 +888,105 @@ async def test_conversation_references_resolve_as_before(
     resolved = await _resolve(token)
 
     assert resolved.body.decode() == VALUES['GITHUB_TOKEN']
+
+
+@pytest.fixture
+async def service_account(principal, monkeypatch, session_maker, async_session_maker):
+    """The principal as a service account of org A, with the deployed SaaS git
+    services, whose own refresh reads only linked-account token stores."""
+    user, org_a, _org_b = principal
+    with session_maker() as session:
+        row = session.get(User, user.id)
+        row.account_type = 'service'
+        row.current_org_id = org_a.id
+        session.commit()
+    for module in (
+        'storage.service_account_git_connection_store',
+        'storage.offline_token_store',
+    ):
+        monkeypatch.setattr(f'{module}.a_session_maker', async_session_maker)
+    monkeypatch.setattr(
+        'openhands.app_server.integrations.provider.GithubServiceImpl',
+        SaaSGitHubService,
+    )
+    monkeypatch.setattr(
+        'openhands.app_server.integrations.provider.BitbucketDCServiceImpl',
+        SaaSBitbucketDCService,
+    )
+    return user, org_a
+
+
+async def _connect_service_account(monkeypatch, user, org_id, provider):
+    """Store the service account's managed connection; returns a callable giving
+    the token a lookup is expected to resolve to."""
+    store = ServiceAccountGitConnectionStore()
+    if provider is ProviderType.BITBUCKET_DATA_CENTER:
+        await store.upsert(
+            org_id,
+            user.id,
+            provider=provider.value,
+            host='bitbucket.example.com',
+            credentials={'token': 'fake-bitbucket-dc-access-token'},
+        )
+        return lambda: 'fake-bitbucket-dc-access-token'
+
+    minted: list[str] = []
+
+    # GitHub's installation-token endpoint is the only external call.
+    async def mint(app_id, installation_id, private_key):
+        minted.append(f'fake-installation-token-{len(minted)}')
+        return _InstallationToken(
+            minted[-1], datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+    monkeypatch.setattr(
+        ServiceAccountGitConnectionService,
+        '_mint_github_app_token',
+        staticmethod(mint),
+    )
+    monkeypatch.setattr(git_connection_module, '_installation_tokens', {})
+    await store.upsert(
+        org_id,
+        user.id,
+        provider=provider.value,
+        host=None,
+        credentials={'app_id': 1, 'installation_id': 2, 'private_key': 'fake'},
+    )
+    return lambda: minted[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'provider', [ProviderType.GITHUB, ProviderType.BITBUCKET_DATA_CENTER]
+)
+async def test_service_account_references_resolve_to_its_managed_connection(
+    service_account, monkeypatch, caplog, provider
+):
+    caplog.set_level(logging.INFO)
+    user, org_a = service_account
+    current_token = await _connect_service_account(
+        monkeypatch, user, org_a.id, provider
+    )
+
+    # A conversation's credential helper and its <PROVIDER>_TOKEN LookupSecret.
+    conversation_reference = JWT.create_jws_token(
+        payload={'user_id': str(user.id), 'provider_type': provider.value},
+        audience=JwtAudience.SECRET_LOOKUP,
+    )
+    resolved = await _resolve(conversation_reference)
+    assert resolved.body.decode() == current_token()
+
+    # An automation's org-bound reference.
+    env_key = ProviderHandler.get_provider_env_key(provider)
+    response = await _sign(user.id, org_a.id, [env_key])
+    resolved = await _resolve(response.secrets[env_key].headers['X-Access-Token'])
+    assert resolved.body.decode() == current_token()
+    assert current_token() not in caplog.text
+
+    await ServiceAccountGitConnectionStore().delete(org_a.id, user.id)
+    with pytest.raises(HTTPException) as revoked:
+        await _resolve(conversation_reference)
+    assert revoked.value.status_code == 404
 
 
 # ---------------------------------------------------------------------------

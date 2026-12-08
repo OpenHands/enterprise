@@ -1136,6 +1136,20 @@ class SaasUserAuth(UserAuth):
             git_provider=provider_type, git_provider_id=provider.id
         )
 
+    async def get_git_access_error(
+        self, repository: str, git_provider: ProviderType | None
+    ) -> str | None:
+        if not self.is_service_account():
+            return None
+        from server.services.service_account_git_connection_service import (
+            ServiceAccountGitConnectionService,
+        )
+
+        connected = next(iter(await self._get_all_provider_tokens() or {}), None)
+        return ServiceAccountGitConnectionService.access_error(
+            repository, git_provider, connected
+        )
+
     async def get_provider_tokens(
         self, git_provider_id: int | None = None
     ) -> PROVIDER_TOKEN_TYPE | None:
@@ -1191,6 +1205,26 @@ class SaasUserAuth(UserAuth):
     async def _get_all_provider_tokens(self) -> PROVIDER_TOKEN_TYPE | None:
         logger.debug('saas_user_auth_get_provider_tokens')
         if self.provider_tokens is not None:
+            return self.provider_tokens
+        if self.is_service_account():
+            from server.services.service_account_git_connection_service import (
+                ServiceAccountGitConnectionError,
+                ServiceAccountGitConnectionService,
+            )
+
+            org_id = await self.get_effective_org_id()
+            try:
+                managed = (
+                    await ServiceAccountGitConnectionService().get_provider_token(
+                        org_id, UUID(self.user_id)
+                    )
+                    if org_id is not None
+                    else None
+                )
+            except ServiceAccountGitConnectionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            managed_tokens = {managed[0]: managed[1]} if managed else {}
+            self.provider_tokens = MappingProxyType(managed_tokens)
             return self.provider_tokens
         if self.oauth_v2_cookie:
             return await self._v2_get_provider_tokens()
