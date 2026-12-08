@@ -8,7 +8,10 @@ import {
   usePreviewSamlMetadata,
   useUpdateAuthProvider,
 } from "#/hooks/mutation/use-auth-provider-mutations";
-import { useAuthProvider } from "#/hooks/query/use-auth-providers";
+import {
+  useAuthProvider,
+  useAuthProviders,
+} from "#/hooks/query/use-auth-providers";
 import { useSuperAdminTeamOrganizations } from "#/hooks/query/use-super-admin";
 import type {
   AuthProvider,
@@ -33,11 +36,10 @@ import {
   KIND_OAUTH,
   KIND_PASSWORD,
   KIND_SAML,
-  LEGACY_KEYCLOAK_TYPE_OPTIONS,
-  type LegacyKeycloakType,
   OAUTH_BRAND_OPTIONS,
   buildUpdatePayload,
   hasIncompleteGroupOrgMapping,
+  isGitProvider,
   toFormState,
 } from "./auth-provider-form";
 import LinkExternalIcon from "#/icons/link-external.svg?react";
@@ -204,6 +206,13 @@ function AuthProviderForm({ provider }: AuthProviderFormProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const updateProvider = useUpdateAuthProvider();
+  const { data: authProviders } = useAuthProviders();
+  const gitProviderItems = (authProviders ?? [])
+    .filter(isGitProvider)
+    .map((gitProvider) => ({
+      key: String(gitProvider.id),
+      label: gitProvider.title,
+    }));
   const providerId = provider.id;
   const initial = useMemo(() => toFormState(provider), [provider]);
   const hasClientSecret =
@@ -570,25 +579,29 @@ function AuthProviderForm({ provider }: AuthProviderFormProps) {
               showOptionalTag
             />
             <SettingsDropdownInput
-              testId="super-admin-auth-provider-legacy-keycloak-type"
-              name="legacy_keycloak_type"
-              label={t(I18nKey.SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_TYPE)}
-              items={LEGACY_KEYCLOAK_TYPE_OPTIONS}
-              selectedKey={form.legacyKeycloakType || null}
+              testId="super-admin-auth-provider-legacy-keycloak-git-provider"
+              name="legacy_keycloak_git_provider_id"
+              label={t(
+                I18nKey.SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_GIT_PROVIDER,
+              )}
+              items={gitProviderItems}
+              selectedKey={form.legacyKeycloakGitProviderId || null}
               onSelectionChange={(key) =>
                 setForm((prev) => ({
                   ...prev,
-                  legacyKeycloakType: (key ?? "") as LegacyKeycloakType | "",
+                  legacyKeycloakGitProviderId: key ? String(key) : "",
                 }))
               }
               isClearable
               showOptionalTag
             />
             <p
-              data-testid="super-admin-auth-provider-legacy-keycloak-type-hint"
+              data-testid="super-admin-auth-provider-legacy-keycloak-git-provider-hint"
               className="text-xs text-tertiary-alt"
             >
-              {t(I18nKey.SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_TYPE_HINT)}
+              {t(
+                I18nKey.SUPER_ADMIN$AUTH_PROVIDER_LEGACY_KEYCLOAK_GIT_PROVIDER_HINT,
+              )}
             </p>
             <SettingsInput
               testId="super-admin-auth-provider-named-secret"

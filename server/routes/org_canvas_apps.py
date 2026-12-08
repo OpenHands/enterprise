@@ -17,7 +17,7 @@ import asyncio
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -120,6 +120,43 @@ def _carries_credentials(source: str) -> bool:
     return source.startswith(('http://', 'https://')) and '@' in urlparse(source).netloc
 
 
+def _entrypoint_paths(clone_dir: Path, repo_path: str | None) -> list[str]:
+    """The entrypoint the manifest names, as a path in the repository.
+
+    Empty when the manifest cannot be read: ``_read_package`` then reports why.
+    """
+    package_dir = clone_dir / repo_path if repo_path else clone_dir
+    try:
+        # Not load_from_dir: it requires the entrypoint, which is not fetched yet.
+        manifest = CanvasExtensionManifest.model_validate_json(
+            (package_dir / MANIFEST_FILENAME).read_text()
+        )
+    except (ValidationError, ValueError, OSError):
+        return []
+    entrypoint = PurePosixPath(manifest.entrypoint).as_posix()
+    return ['/'.join(p for p in (repo_path, entrypoint) if p)]
+
+
+async def _fetch_app_source(
+    registration: MarketplaceRegistration, user_context: UserContext
+) -> tuple[Path | None, str]:
+    """Fetch the manifest and the entrypoint it names, and nothing else.
+
+    The repository root comes back, with the commit in its git data: the path
+    is resolved inside it and the commit is read from it.
+    """
+    manifest_path = '/'.join(
+        p for p in (registration.repo_path, MANIFEST_FILENAME) if p
+    )
+    return await _clone_marketplace_repo(
+        registration.model_copy(update={'repo_path': None}),
+        user_context,
+        select=lambda path: path == manifest_path,
+        expand=lambda root: _entrypoint_paths(root, registration.repo_path),
+        max_file_bytes=MAX_BUNDLE_BYTES,
+    )
+
+
 def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
     """Validate the app package inside a clone and read what gets stored.
 
@@ -139,6 +176,21 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
             detail='Apps with a managed backend are not supported on this deployment.',
         )
     entrypoint = resolve_entrypoint(manifest, package_dir)
+    # The clone's git data holds the authenticated remote URL, and every member
+    # can download the bundle.
+    if '.git' in (part.lower() for part in entrypoint.relative_to(root).parts):
+        logger.warning(
+            'Refused canvas app %r: its entrypoint %r points into the git data',
+            manifest.name,
+            manifest.entrypoint,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "The app entrypoint must not point into the repository's "
+                '.git directory.'
+            ),
+        )
     if entrypoint.stat().st_size > MAX_BUNDLE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -273,12 +325,16 @@ async def install_org_canvas_app(
             ),
         )
 
-    # Cloned without ``repo_path`` so the clone root comes back: the commit is
-    # read from it, the path is resolved inside it and all of it is removed.
-    clone_dir, _ = await _clone_marketplace_repo(
-        registration.model_copy(update={'repo_path': None}), user_context
-    )
+    clone_dir, clone_error = await _fetch_app_source(registration, user_context)
     if clone_dir is None:
+        if clone_error.startswith('File too large'):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    'The app entrypoint is larger than '
+                    f'{MAX_BUNDLE_BYTES // (1024 * 1024)} MB.'
+                ),
+            )
         # The clone error can quote the authenticated URL, so it is not returned.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

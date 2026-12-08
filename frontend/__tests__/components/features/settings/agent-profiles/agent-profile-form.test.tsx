@@ -240,4 +240,32 @@ describe("AgentProfileForm secrets", () => {
       secretsSelected: ["SHARED_DATADOG_KEY"],
     });
   });
+
+  it("marks the secrets that are delivered through the secret proxy", () => {
+    // Arrange
+    const secrets: ProfileScopeItem[] = [
+      { name: "PROXIED_TOKEN", scope: "personal", delivery: "proxy" },
+      { name: "DIRECT_TOKEN", scope: "personal", delivery: "direct" },
+    ];
+
+    // Act
+    renderForm({
+      state: {
+        ...newAgentProfileFormState(deps),
+        secretsMode: "custom",
+        secretsSelected: [],
+      },
+      scope: "personal",
+      mcpServers: [],
+      secrets,
+    });
+
+    // Assert
+    expect(
+      screen.getByTestId("agent-profile-secret-PROXIED_TOKEN-proxy-badge"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("agent-profile-secret-DIRECT_TOKEN-proxy-badge"),
+    ).not.toBeInTheDocument();
+  });
 });
