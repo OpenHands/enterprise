@@ -55,6 +55,7 @@ import { SuperAdminDashboard } from "./super-admin-dashboard";
 import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
+import { InstanceLitellmVerboseLogsSetting } from "./instance-litellm-verbose-logs-setting";
 import { OrgSandboxSpecLimitsSetting } from "./org-sandbox-spec-limits-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
@@ -858,6 +859,7 @@ export function SuperAdminInstance() {
       <InstanceLogoSetting />
       <InstanceCompanyNameSetting />
       <InstanceOfflineLicense />
+      <InstanceLitellmVerboseLogsSetting />
       <div className="flex flex-col gap-1">
         <SettingsSwitch
           isToggled={!personalWorkspacesHidden}

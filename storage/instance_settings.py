@@ -58,6 +58,12 @@ class InstanceSettings(Base):
     org_sandbox_spec_limits: Mapped[dict[str, Any] | None] = mapped_column(
         JSON, nullable=True
     )
+    # LiteLLM proxy logging controls a Super Admin saved. Persisted here and
+    # templated into the proxy's config/env by the deployment packaging; the
+    # proxy picks them up on next restart. See ``InstanceSettingsStore``.
+    litellm_log_settings: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

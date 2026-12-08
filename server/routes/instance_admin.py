@@ -168,11 +168,26 @@ class AdminUserGroupsUpdate(BaseModel):
     role: Literal['owner', 'admin', 'member'] | None = None
 
 
+class LitellmLogSettings(BaseModel):
+    """LiteLLM proxy logging controls a Super Admin saved.
+
+    Persisted on the instance and templated into the proxy's ``config.yaml``
+    and ``LITELLM_LOG`` env by the deployment packaging. The proxy picks them
+    up on next restart; they are not applied dynamically.
+    """
+
+    set_verbose: bool = False
+    disable_error_logs: bool = True
+    # ``ERROR`` (proxy default), ``INFO``, or ``DEBUG``.
+    log_level: Literal['ERROR', 'INFO', 'DEBUG'] = 'ERROR'
+
+
 class InstanceSettingsResponse(BaseModel):
     """The company name and logo shown across the instance."""
 
     company_name: str | None = None
     logo: str | None = None
+    litellm_log_settings: LitellmLogSettings | None = None
 
 
 class InstanceSettingsUpdate(BaseModel):
@@ -180,6 +195,7 @@ class InstanceSettingsUpdate(BaseModel):
 
     company_name: str | None = Field(default=None, max_length=255)
     logo: str | None = None
+    litellm_log_settings: LitellmLogSettings | None = None
 
     @field_validator('logo')
     @classmethod
@@ -1048,8 +1064,15 @@ def _instance_settings_response(
 ) -> InstanceSettingsResponse:
     if settings is None:
         return InstanceSettingsResponse()
+    litellm_log_settings = None
+    if settings.litellm_log_settings:
+        litellm_log_settings = LitellmLogSettings(
+            **settings.litellm_log_settings
+        )
     return InstanceSettingsResponse(
-        company_name=settings.company_name, logo=settings.logo
+        company_name=settings.company_name,
+        logo=settings.logo,
+        litellm_log_settings=litellm_log_settings,
     )
 
 
@@ -1086,13 +1109,30 @@ async def update_instance_settings(
         if settings is None:
             settings = InstanceSettings(id=1)
             session.add(settings)
+        litellm_log_changes = changes.pop('litellm_log_settings', None)
         for field, value in changes.items():
             setattr(settings, field, value)
+        if litellm_log_changes is None and 'litellm_log_settings' in body.model_fields_set:
+            # Explicit ``null`` clears the saved controls.
+            settings.litellm_log_settings = None
+        elif litellm_log_changes is not None:
+            # ``model_dump(exclude_unset=True)`` on the parent still fills the
+            # nested model's defaults, so re-dump the nested model with
+            # ``exclude_unset`` to merge partial updates onto the saved dict
+            # without wiping previously saved fields.
+            nested = body.litellm_log_settings
+            nested_changes = nested.model_dump(exclude_unset=True) if nested else {}
+            current = dict(settings.litellm_log_settings or {})
+            current.update(nested_changes)
+            settings.litellm_log_settings = current
         await session.commit()
 
+    logged_changes = dict(changes)
+    if litellm_log_changes is not None:
+        logged_changes['litellm_log_settings'] = litellm_log_changes
     logger.info(
         'admin:instance_settings:update',
-        extra={'caller_user_id': caller_user_id, 'fields': sorted(changes)},
+        extra={'caller_user_id': caller_user_id, 'fields': sorted(logged_changes)},
     )
     return _instance_settings_response(settings)
 

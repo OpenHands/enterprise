@@ -1452,7 +1452,11 @@ async def test_get_instance_settings_is_empty_before_anything_is_saved(
 
     # Assert
     assert resp.status_code == 200
-    assert resp.json() == {'company_name': None, 'logo': None}
+    assert resp.json() == {
+        'company_name': None,
+        'logo': None,
+        'litellm_log_settings': None,
+    }
 
 
 @pytest.mark.asyncio
@@ -1472,7 +1476,11 @@ async def test_saved_instance_settings_are_visible_to_other_signed_in_users(
 
     # Assert
     assert resp.status_code == 200
-    assert resp.json() == {'company_name': 'Acme', 'logo': LOGO}
+    assert resp.json() == {
+        'company_name': 'Acme',
+        'logo': LOGO,
+        'litellm_log_settings': None,
+    }
 
 
 @pytest.mark.asyncio
@@ -1486,7 +1494,11 @@ async def test_update_instance_settings_requires_super_admin(
 
     # Assert
     assert resp.status_code == 403
-    assert saved.json() == {'company_name': None, 'logo': None}
+    assert saved.json() == {
+        'company_name': None,
+        'logo': None,
+        'litellm_log_settings': None,
+    }
 
 
 @pytest.mark.asyncio
@@ -1505,7 +1517,69 @@ async def test_update_instance_settings_keeps_omitted_fields_and_clears_null_one
 
     # Assert
     assert resp.status_code == 200
-    assert resp.json() == {'company_name': 'Acme', 'logo': None}
+    assert resp.json() == {
+        'company_name': 'Acme',
+        'logo': None,
+        'litellm_log_settings': None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_update_instance_settings_persists_litellm_log_settings(
+    mock_app, grant_manage_super_admins, instance_settings_db
+):
+    # Act
+    async with _client(mock_app) as client:
+        resp = await client.patch(
+            '/api/admin/instance-settings',
+            json={
+                'litellm_log_settings': {
+                    'set_verbose': True,
+                    'disable_error_logs': False,
+                    'log_level': 'INFO',
+                }
+            },
+        )
+
+    # Assert
+    assert resp.status_code == 200
+    assert resp.json()['litellm_log_settings'] == {
+        'set_verbose': True,
+        'disable_error_logs': False,
+        'log_level': 'INFO',
+    }
+
+
+@pytest.mark.asyncio
+async def test_update_instance_settings_merges_litellm_log_settings(
+    mock_app, grant_manage_super_admins, instance_settings_db
+):
+    # Arrange
+    async with _client(mock_app) as client:
+        await client.patch(
+            '/api/admin/instance-settings',
+            json={
+                'litellm_log_settings': {
+                    'set_verbose': True,
+                    'disable_error_logs': False,
+                    'log_level': 'INFO',
+                }
+            },
+        )
+
+        # Act: omit ``log_level``; it must be preserved.
+        resp = await client.patch(
+            '/api/admin/instance-settings',
+            json={'litellm_log_settings': {'set_verbose': False}},
+        )
+
+    # Assert
+    assert resp.status_code == 200
+    assert resp.json()['litellm_log_settings'] == {
+        'set_verbose': False,
+        'disable_error_logs': False,
+        'log_level': 'INFO',
+    }
 
 
 @pytest.mark.asyncio

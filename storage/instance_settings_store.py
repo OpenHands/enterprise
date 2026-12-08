@@ -127,3 +127,30 @@ class InstanceSettingsStore:
                 )
             )
             await session.commit()
+
+    @staticmethod
+    async def get_litellm_log_settings() -> dict[str, Any] | None:
+        """The LiteLLM proxy logging controls a Super Admin saved, if any."""
+        async with a_session_maker() as session:
+            return await session.scalar(
+                select(InstanceSettings.litellm_log_settings).where(
+                    InstanceSettings.id == 1
+                )
+            )
+
+    @staticmethod
+    async def save_litellm_log_settings(settings: dict[str, Any]) -> None:
+        """Save the LiteLLM proxy logging controls in place of the prior ones.
+
+        The row is created if it does not exist yet.
+        """
+        values = {'litellm_log_settings': settings}
+        async with a_session_maker() as session:
+            await session.execute(
+                insert(InstanceSettings)
+                .values(id=1, **values)
+                .on_conflict_do_update(
+                    index_elements=[InstanceSettings.id], set_=values
+                )
+            )
+            await session.commit()
