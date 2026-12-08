@@ -39,6 +39,8 @@ from openhands.sdk.profiles import (
     ACPAgentProfile,
     AgentProfileStoreProtocol,
     OpenHandsAgentProfile,
+    cascade_rename,
+    find_referrers,
     save_profile_preserving_identity,
 )
 from storage.org import Org
@@ -107,6 +109,49 @@ class TestAgentProfilesContainer:
         summaries = {s['name']: s for s in store.list_summaries()}
         assert summaries['reviewer']['llm_profile_ref'] == 'haiku'
         assert summaries['claude']['llm_profile_ref'] is None  # ACP carries no ref
+
+    def test_llm_profile_referrers_include_the_available_routes(self):
+        """An LLM profile a profile only offers as a route is still referenced,
+        so the FK guard keeps it from being deleted."""
+        store = AgentProfiles()
+        save_profile_preserving_identity(
+            store,
+            OpenHandsAgentProfile(
+                name='reviewer',
+                llm_profile_ref='primary',
+                available_llm_profile_refs=['fallback'],
+            ),
+        )
+
+        referrers = find_referrers(store, 'fallback')
+
+        assert referrers == ['reviewer']
+
+    @pytest.mark.parametrize(
+        ('renamed', 'default_route', 'available_routes'),
+        [
+            ('primary', 'primary-v2', ['primary-v2', 'fallback']),
+            ('fallback', 'primary', ['primary', 'fallback-v2']),
+        ],
+    )
+    def test_llm_profile_rename_repoints_only_the_routes_that_cite_it(
+        self, renamed, default_route, available_routes
+    ):
+        store = AgentProfiles()
+        save_profile_preserving_identity(
+            store,
+            OpenHandsAgentProfile(
+                name='reviewer',
+                llm_profile_ref='primary',
+                available_llm_profile_refs=['fallback'],
+            ),
+        )
+
+        cascade_rename(store, renamed, f'{renamed}-v2')
+
+        profile = store.load('reviewer')
+        assert profile.llm_profile_ref == default_route
+        assert profile.available_llm_profile_refs == available_routes
 
     def test_rename_preserves_id_and_active_pointer(self):
         store = AgentProfiles()
