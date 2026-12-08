@@ -3692,6 +3692,70 @@ class TestLiveStatusAppConversationService:
             'credential: profile-scoped-git-jwt'
         )
 
+    async def _launch_with_secret_proxy(self, monkeypatch, acp=False, **kwargs):
+        """The built start request and the call that asked the secret proxy
+        service for placeholders, on a deployment that runs the secret proxy."""
+        from openhands.sdk.settings import ACPAgentSettings
+
+        monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+        monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
+        self.mock_user_context.get_secrets = AsyncMock(return_value={})
+        self.mock_user_context.get_provider_tokens = AsyncMock(return_value={})
+        self.mock_user_context.get_effective_org_id = AsyncMock(return_value=uuid4())
+        launch_secrets = AsyncMock(
+            return_value={'PROXIED': StaticSecret(value=SecretStr('ohsp_placeholder'))}
+        )
+        settings = (
+            ACPAgentSettings(acp_server='claude-code')
+            if acp
+            else OpenHandsAgentSettings(llm={'model': 'gpt-4', 'api_key': 'test-key'})
+        )
+        with patch('server.secret_proxy.service.launch_secrets', launch_secrets):
+            result = await self._build_request_with_agent_settings(settings, **kwargs)
+        return result, launch_secrets.await_args.kwargs
+
+    @pytest.mark.parametrize('acp', [False, True])
+    @pytest.mark.asyncio
+    async def test_launch_delivers_a_placeholder_for_a_proxy_delivered_secret(
+        self, acp, monkeypatch
+    ):
+        # Arrange
+        self.mock_user.active_agent_profile_secret_refs = ['PROXIED']
+
+        # Act
+        result, asked = await self._launch_with_secret_proxy(monkeypatch, acp=acp)
+
+        # Assert: the profile's secret scope goes with the request.
+        assert result.secrets['PROXIED'].get_value() == 'ohsp_placeholder'
+        assert asked['names'] == ['PROXIED']
+        assert asked['org_only'] is False
+        assert asked['sandbox_id'] == self.mock_sandbox.id
+
+    @pytest.mark.asyncio
+    async def test_org_scoped_launch_asks_for_shared_proxy_secrets_only(
+        self, monkeypatch
+    ):
+        # Arrange
+        self.mock_user.active_agent_profile_scope = 'org'
+
+        # Act
+        _, asked = await self._launch_with_secret_proxy(monkeypatch)
+
+        # Assert
+        assert asked['org_only'] is True
+
+    @pytest.mark.asyncio
+    async def test_launch_reports_names_that_outrank_a_proxy_delivered_secret(
+        self, monkeypatch
+    ):
+        # Act: a secret passed with the request keeps its own value.
+        _, asked = await self._launch_with_secret_proxy(
+            monkeypatch, api_secrets={'EXPLICIT': SecretStr('explicit-value')}
+        )
+
+        # Assert
+        assert asked['taken'] == {'EXPLICIT'}
+
     async def _launch_org_profile_secrets(self, secret_refs, org_id=None):
         """Custom secrets an org-scoped launch gets: two org-shared secrets on
         offer, next to a personal secret the launching member saved.
