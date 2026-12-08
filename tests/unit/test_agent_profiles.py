@@ -14,6 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI, HTTPException, status
 from fastapi.testclient import TestClient
+from openhands.sdk.mcp.config import MCPServer
+from openhands.sdk.profiles import (
+    SEED_PROFILE_NAME,
+    ACPAgentProfile,
+    AgentProfileStoreProtocol,
+    OpenHandsAgentProfile,
+    cascade_rename,
+    find_referrers,
+    save_profile_preserving_identity,
+)
 from sqlalchemy import select, update
 
 from openhands.app_server.app_conversation.live_status_app_conversation_service import (
@@ -27,22 +37,13 @@ from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
 )
+from openhands.app_server.settings.llm_profiles import LLMProfiles
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     Settings,
 )
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth import get_user_id
-from openhands.sdk.mcp.config import MCPServer
-from openhands.sdk.profiles import (
-    SEED_PROFILE_NAME,
-    ACPAgentProfile,
-    AgentProfileStoreProtocol,
-    OpenHandsAgentProfile,
-    cascade_rename,
-    find_referrers,
-    save_profile_preserving_identity,
-)
 from storage.org import Org
 from storage.org_mcp_servers import OrgMcpServer, dump_org_mcp_servers
 from storage.org_member import OrgMember
@@ -60,6 +61,7 @@ with patch('storage.database.a_session_maker'):
         clear_org_default_agent_profile,
         delete_agent_profile,
         get_agent_profile,
+        get_agent_profile_launch_options,
         list_agent_profiles,
         materialize_agent_profile,
         rename_agent_profile,
@@ -1375,6 +1377,7 @@ class TestPersistedVsResolvedSettingsView:
         self, async_session_maker, patch_agent_routes
     ):
         from openhands.sdk.launch import LaunchRuntime, ResolvedLaunch, finalize
+
         from storage.saas_settings_store import SaasSettingsStore
 
         org_id = patch_agent_routes
@@ -2293,6 +2296,75 @@ class TestOrgMcpServerListings:
                 await store.store(settings)
 
     @pytest.mark.asyncio
+    @pytest.mark.asyncio
+    async def test_launch_options_list_personal_and_org_resources(
+        self, async_session_maker, patch_agent_routes, monkeypatch
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await _set_org_mcp_servers(async_session_maker, org_id, ORG_LISTINGS)
+        await _set_member_mcp_config(async_session_maker, org_id, MEMBER_MCP_SERVERS)
+
+        async with async_session_maker() as session:
+            org = await session.get(Org, org_id)
+            profiles = LLMProfiles()
+            profiles.save(
+                'Team Claude',
+                {'model': 'anthropic/claude-sonnet-4', 'api_key': 'sk-org'},
+            )
+            org.llm_profiles = profiles.model_dump(
+                mode='json', context={'expose_secrets': True}
+            )
+            await session.commit()
+
+        settings = Settings()
+        settings.llm_profiles.save(
+            'Fast', {'model': 'openai/gpt-4o-mini', 'api_key': 'sk-personal'}
+        )
+
+        class PersonalSecrets:
+            async def list_personal(self):
+                return [('NPM_TOKEN', 'personal npm token')]
+
+        class SharedSecrets:
+            async def list_shared(self):
+                secret = MagicMock()
+                secret.name = 'ORG_OPENAI_KEY'
+                secret.description = 'shared OpenAI key'
+                return [secret]
+
+        async def personal_store(*_args, **_kwargs):
+            return PersonalSecrets()
+
+        async def shared_store(*_args, **_kwargs):
+            return SharedSecrets()
+
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.SaasSecretsStore.get_instance',
+            personal_store,
+        )
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.OrgSecretsStore.get_instance',
+            shared_store,
+        )
+
+        options = await get_agent_profile_launch_options(
+            effective_org_id=org_id, user_id=uid, settings=settings
+        )
+
+        assert {(p.scope, p.name, p.editable) for p in options.llm_profiles} == {
+            ('personal', 'Fast', True),
+            ('org', 'Team Claude', False),
+        }
+        assert {(m.scope, m.name, m.editable) for m in options.mcp_servers} >= {
+            ('personal', 'a', True),
+            ('org', 'datadog-shared', False),
+        }
+        assert {(s.scope, s.name, s.editable) for s in options.secrets} == {
+            ('personal', 'NPM_TOKEN', True),
+            ('org', 'ORG_OPENAI_KEY', False),
+        }
+
     async def test_personal_profile_can_choose_an_org_listing(
         self, async_session_maker, patch_agent_routes
     ):
