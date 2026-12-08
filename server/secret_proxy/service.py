@@ -426,9 +426,7 @@ async def _drop_suppressed_gitlab_rows(
     for placeholder, encrypted_value, hosts, sandbox_id, secret_name in rows:
         if is_gitlab_token_secret_name(secret_name):
             if sandbox_id not in suppressed:
-                suppressed[sandbox_id] = await gitlab_suppressed_for_sandbox(
-                    sandbox_id
-                )
+                suppressed[sandbox_id] = await gitlab_suppressed_for_sandbox(sandbox_id)
             if suppressed[sandbox_id]:
                 continue
         kept.append((placeholder, encrypted_value, hosts))
