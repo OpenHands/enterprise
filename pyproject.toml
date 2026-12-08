@@ -1,6 +1,6 @@
 [project]
 name = "openhands-ai"
-version = "1.106.1"
+version = "1.107.0"
 description = "OpenHands Enterprise: the OpenHands app server plus the SaaS/enterprise server that runs on top of it"
 requires-python = ">=3.12,<3.14"
 
@@ -30,7 +30,7 @@ dependencies = [
   "deprecation==2.1.0",
   "dirhash==0.5.0",
   "docker==7.2.0",
-  "e2b==2.66.0",
+  "e2b==2.67.1",
   "fastapi",
   "fastmcp>=4.2.0,<5",
   "filelock>=4.3.2",
@@ -45,7 +45,7 @@ dependencies = [
   "html2text==2025.4.15",
   "httpx==0.29.0",
   "httpx-aiohttp==0.2.0",
-  "httpx2>=2.16.2,<3",
+  "httpx2>=2.17.0,<3",
   "ipywidgets==8.1.9",
   "jinja2==3.1.6",
   "joblib==1.6.0",
@@ -68,13 +68,13 @@ dependencies = [
   "opentelemetry-api==1.39.1",
   "opentelemetry-exporter-otlp-proto-grpc==1.39.1",
   "orjson==3.13.0",                                 # Pinned to fix CVE-2025-67221
-  "pandas==3.1.1",
+  "pandas==3.1.2",
   "pathspec>=1.1.1",
   "pexpect==4.9.0",
   "pg8000==1.31.7",
   "pillow==13.0.0",
   "playwright==1.65.2",
-  "posthog==8.4.0",
+  "posthog==8.6.0",
   "procrastinate==3.10.0",
   "prometheus-client==0.26.0",
   "prompt-toolkit==3.0.53",
@@ -140,8 +140,8 @@ dev = [
 test = [
   "freezegun==1.5.5",
   "gevent==26.9.0",
-  "hypothesis==6.170.24",
-  "moto[s3]>=5.2.5,<6.0.0",
+  "hypothesis==6.170.27",
+  "moto[s3]>=5.2.6,<6.0.0",
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",
   "pytest-cov==7.1.0",

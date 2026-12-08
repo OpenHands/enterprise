@@ -404,3 +404,75 @@ async def test_duplicate_metadata_edit_returns_conflict(rotation, async_session_
         },
     )
     assert response.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# Approved hosts of a proxy-delivered secret: a host is added only in the same
+# write that supplies the value.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def proxy_allowlisted(monkeypatch):
+    """The secret proxy runs; ``allowlisted.return_value`` says whether the
+    organization may use it."""
+    from server.services.feature_flag_service import feature_flag_service
+
+    monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+    monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
+    allowlisted = AsyncMock(return_value=True)
+    monkeypatch.setattr(feature_flag_service, 'is_org_allowlisted', allowlisted)
+    return allowlisted
+
+
+def _replacement_with_hosts(rotation, hosts: list[str]) -> dict:
+    version = rotation.client.get(rotation.base + '/version').json()['version']
+    return {
+        'expected_version': version,
+        'request_id': str(uuid4()),
+        'value': 'fake-re-entered',
+        'proxy_hosts': hosts,
+    }
+
+
+@pytest.mark.asyncio
+async def test_replacement_stores_a_new_approved_host_with_its_value(
+    rotation, proxy_allowlisted
+):
+    # Arrange
+    from openhands.app_server.secrets.secrets_models import SecretDelivery
+
+    await rotation.store.update_shared(
+        'TOKEN', delivery=SecretDelivery.PROXY, proxy_hosts=['api.example.com']
+    )
+    payload = _replacement_with_hosts(
+        rotation, ['api.example.com', 'Files.Example.net']
+    )
+
+    # Act
+    response = rotation.client.put(rotation.base + '/value', json=payload)
+
+    # Assert: the new host gets the value that came with it, not the old one.
+    assert response.status_code == 200
+    stored = await rotation.store.get_shared('TOKEN')
+    assert stored.delivery == 'proxy'
+    assert stored.proxy_hosts == ['api.example.com', 'files.example.net']
+    assert rotation.jwt.decrypt_value(stored.secret_value) == 'fake-re-entered'
+
+
+@pytest.mark.asyncio
+async def test_replacement_with_approved_hosts_needs_an_eligible_org(
+    rotation, proxy_allowlisted
+):
+    # Arrange
+    proxy_allowlisted.return_value = False
+    payload = _replacement_with_hosts(rotation, ['api.example.com'])
+
+    # Act
+    response = rotation.client.put(rotation.base + '/value', json=payload)
+
+    # Assert
+    assert response.status_code == 400
+    stored = await rotation.store.get_shared('TOKEN')
+    assert stored.delivery == 'direct'
+    assert rotation.jwt.decrypt_value(stored.secret_value) == 'fake-old'

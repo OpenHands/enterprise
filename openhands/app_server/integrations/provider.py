@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 from urllib.parse import quote
 
 from pydantic import (
@@ -96,6 +96,18 @@ class CustomSecretScope(str, Enum):
     ORGANIZATION = 'organization'
 
 
+class SecretDelivery(str, Enum):
+    """How a custom secret reaches a sandbox.
+
+    ``DIRECT``: the value is delivered to the sandbox. ``PROXY``: the sandbox
+    gets a placeholder, and the secret proxy swaps it for the value on requests
+    to the secret's approved hosts.
+    """
+
+    DIRECT = 'direct'
+    PROXY = 'proxy'
+
+
 # Guidance surfaced to the agent above each scope group in ``<CUSTOM_SECRETS>``
 # (via the SDK's ``scope`` / ``scope_description`` fields). The agent uses these
 # to decide whose identity a secret represents before acting with it.
@@ -169,6 +181,11 @@ class CustomSecret(BaseModel):
     # ``is_org_shared`` when secrets are loaded, never persisted back (the
     # store serializer reads only ``secret`` and ``description``).
     scope: CustomSecretScope = CustomSecretScope.PERSONAL
+    # How the secret reaches a sandbox and, for ``PROXY``, the hosts the secret
+    # proxy may send the value to. Like ``scope``, not part of the serialized
+    # secret: only the SaaS secrets store reads and writes them.
+    delivery: SecretDelivery = SecretDelivery.DIRECT
+    proxy_hosts: tuple[str, ...] = ()
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -176,7 +193,7 @@ class CustomSecret(BaseModel):
     )
 
     @classmethod
-    def from_value(cls, secret_value: CustomSecret | dict[str, str]) -> CustomSecret:
+    def from_value(cls, secret_value: CustomSecret | dict[str, Any]) -> CustomSecret:
         """Factory method to create a ProviderToken from various input types"""
         if isinstance(secret_value, CustomSecret):
             return secret_value
@@ -189,7 +206,15 @@ class CustomSecret(BaseModel):
                 if scope_value
                 else CustomSecretScope.PERSONAL
             )
-            return cls(secret=SecretStr(secret), description=description, scope=scope)
+            return cls(
+                secret=SecretStr(secret),
+                description=description,
+                scope=scope,
+                delivery=SecretDelivery(
+                    secret_value.get('delivery') or SecretDelivery.DIRECT
+                ),
+                proxy_hosts=tuple(secret_value.get('proxy_hosts') or ()),
+            )
 
         else:
             raise ValueError('Unsupport Provider token type')
