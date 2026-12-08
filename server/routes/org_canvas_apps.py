@@ -5,8 +5,9 @@ The server fetches it once and stores the manifest, entrypoint and icon of that
 exact commit, so members only ever load the approved code. Every member can
 list the organization's apps and switch each one on or off for themselves.
 Removing an app also switches it off for every member. An app can store small
-JSON values for each member and for the whole organization; they outlive the
-app's removal.
+JSON values for each member and for the whole organization; every member reads
+the organization's, only its admins write them. They outlive the app's removal,
+so approving it again from the same source keeps them.
 
 The paths and payloads mirror the agent-server's ``/api/canvas-extensions`` so
 Agent Canvas uses one contract for both backends. An app that declares a
@@ -25,7 +26,15 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel, ValidationError
 
 from openhands.agent_server.canvas_extensions.installed import (
@@ -53,14 +62,13 @@ from openhands.app_server.user.skills_router import (
     _clone_marketplace_repo,
 )
 from openhands.app_server.user.user_context import UserContext
-from openhands.app_server.user_auth import reject_service_account
+from openhands.app_server.user_auth import get_user_id, reject_service_account
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
 from server.services.feature_flag_service import feature_flag_service
 from storage.org_canvas_app import StoredOrgCanvasApp
 from storage.org_canvas_app_storage_store import (
-    MAX_STORAGE_KEYS,
     OrgCanvasAppStorageFullError,
     OrgCanvasAppStorageKeyNotFoundError,
     OrgCanvasAppStorageStore,
@@ -607,6 +615,21 @@ def _storage(
     )
 
 
+async def require_storage_write(
+    request: Request,
+    org_id: UUID,
+    scope: StorageScope = 'user',
+    user_id: str | None = Depends(get_user_id),
+) -> str:
+    """Any member writes their own keys; only an org admin writes the org's."""
+    permission = (
+        Permission.VIEW_ORG_SETTINGS
+        if scope == 'user'
+        else Permission.EDIT_ORG_SETTINGS
+    )
+    return await require_permission(permission)(request, org_id, user_id)
+
+
 def _check_storage_key(key: str) -> None:
     segments = key.split('/')
     if (
@@ -703,13 +726,14 @@ async def put_org_canvas_app_storage_value(
     key: str,
     body: CanvasAppStorageValue,
     scope: StorageScope = 'user',
-    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    user_id: str = Depends(require_storage_write),
 ) -> CanvasAppStorageKeyResponse:
-    """Store a JSON value under ``key``. Any org member.
+    """Store a JSON value under ``key``. Any member for ``scope=user``, an org
+    admin for ``scope=org``.
 
     422 when the value holds NaN, Infinity or a lone surrogate, which JSON
     cannot store; 413 when the JSON-encoded value is larger than 1 MiB, 409
-    when a new key would take the app past its key limit for this scope.
+    when the write would take the app past a key or byte limit.
     """
     _check_storage_key(key)
     try:
@@ -730,13 +754,9 @@ async def put_org_canvas_app_storage_value(
         await _storage(org_id, name, scope, user_id).put(key, body.value)
     except OrgCanvasAppNotFoundError:
         raise _app_not_installed(name) from None
-    except OrgCanvasAppStorageFullError:
+    except OrgCanvasAppStorageFullError as exc:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f'The app already stores {MAX_STORAGE_KEYS} keys here. Delete '
-                'one before adding another.'
-            ),
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
         ) from None
     return CanvasAppStorageKeyResponse(key=key)
 
@@ -751,9 +771,10 @@ async def delete_org_canvas_app_storage_value(
     name: str,
     key: str,
     scope: StorageScope = 'user',
-    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    user_id: str = Depends(require_storage_write),
 ) -> CanvasAppStorageKeyResponse:
-    """Remove ``key`` from the app's storage. Any org member."""
+    """Remove ``key`` from the app's storage. Any member for ``scope=user``, an
+    org admin for ``scope=org``."""
     _check_storage_key(key)
     try:
         await _storage(org_id, name, scope, user_id).delete(key)

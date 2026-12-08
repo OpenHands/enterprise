@@ -10,7 +10,7 @@ import hashlib
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import delete, exists, select
+from sqlalchemy import delete, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,7 @@ from storage.org_canvas_app import (
     StoredCanvasAppBundle,
     StoredCanvasAppIcon,
     StoredOrgCanvasApp,
+    StoredOrgCanvasAppStorage,
     StoredOrgMemberCanvasApp,
 )
 
@@ -73,7 +74,8 @@ class OrgCanvasAppStore:
         """Add the app with ``bundle`` as its entrypoint and ``icon`` as its icon.
 
         Each file is stored once for every organization that approves the
-        same bytes.
+        same bytes. What an earlier app of that name stored stays only when it
+        came from the same source and path: that is the same app, updated.
         """
         async with a_session_maker() as session:
             # Entrypoint first, then icon: ``delete`` locks them in this order.
@@ -84,9 +86,25 @@ class OrgCanvasAppStore:
                 app.icon_sha256 = await _store_file(session, StoredCanvasAppIcon, icon)
             session.add(app)
             try:
-                await session.commit()
+                await session.flush()
             except IntegrityError as exc:
                 raise OrgCanvasAppAlreadyExistsError(app.name) from exc
+            # No storage write of this name runs meanwhile: each needs the app
+            # row, which other transactions see only once this one commits,
+            # and removing the previous app waited for the writes holding it.
+            await session.execute(
+                delete(StoredOrgCanvasAppStorage).where(
+                    StoredOrgCanvasAppStorage.org_id == self.org_id,
+                    StoredOrgCanvasAppStorage.name == app.name,
+                    or_(
+                        StoredOrgCanvasAppStorage.source != app.source,
+                        StoredOrgCanvasAppStorage.repo_path.is_distinct_from(
+                            app.repo_path
+                        ),
+                    ),
+                )
+            )
+            await session.commit()
 
     async def delete(self, name: str) -> bool:
         """Remove the app, and with it every member's enablement of it.

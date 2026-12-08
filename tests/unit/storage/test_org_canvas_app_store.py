@@ -22,6 +22,8 @@ from storage.org_canvas_app import (
     StoredOrgCanvasAppStorage,
 )
 from storage.org_canvas_app_storage_store import (
+    MAX_APP_STORAGE_BYTES,
+    MAX_STORAGE_BYTES,
     MAX_STORAGE_KEYS,
     OrgCanvasAppStorageFullError,
     OrgCanvasAppStorageKeyNotFoundError,
@@ -382,8 +384,14 @@ async def board(store, members, async_session_maker):
         yield
 
 
-def _fill(session_maker: sessionmaker, user_id: UUID | None, count: int) -> None:
-    """Store ``count`` keys for ``board`` without going through the store."""
+def _fill(
+    session_maker: sessionmaker, user_id: UUID | None, count: int, size: int = 1
+) -> None:
+    """Store ``count`` keys for ``board`` without going through the store.
+
+    Each counts as ``size`` bytes, whatever its value.
+    """
+    app = _app('board')
     with session_maker() as session:
         session.execute(
             insert(StoredOrgCanvasAppStorage),
@@ -394,6 +402,9 @@ def _fill(session_maker: sessionmaker, user_id: UUID | None, count: int) -> None
                     'user_id': user_id,
                     'key': f'fill/{index:04d}',
                     'value': index,
+                    'size': size,
+                    'source': app.source,
+                    'repo_path': app.repo_path,
                 }
                 for index in range(count)
             ],
@@ -560,6 +571,55 @@ async def test_the_limit_counts_each_owner_and_app_separately(
         await _storage(ALICE).put('k', 1)
 
 
+@pytest.mark.parametrize('user_id', [ALICE, None], ids=['user', 'org'])
+async def test_a_write_past_the_owners_byte_limit_is_refused(
+    board, session_maker, user_id
+):
+    # Arrange: one byte left; ``"ab"`` is 4 bytes, ``1`` is 1.
+    _fill(session_maker, user_id, 1, size=MAX_STORAGE_BYTES - 1)
+
+    # Act / Assert
+    with pytest.raises(OrgCanvasAppStorageFullError, match='25 MiB here'):
+        await _storage(user_id).put('k', 'ab')
+    await _storage(user_id).put('k', 1)
+    assert await _storage(user_id).get('k') == 1
+
+
+async def test_a_write_that_does_not_grow_the_storage_works_past_the_limit(
+    board, session_maker
+):
+    # Arrange: ``fill/0000`` counts 2 bytes, and Alice is past her limit.
+    _fill(session_maker, ALICE, 1, size=2)
+    await _storage(ALICE).put('big', 0)
+    with session_maker() as session:
+        session.execute(
+            text("UPDATE org_canvas_app_storage SET size = :size WHERE key = 'big'"),
+            {'size': MAX_STORAGE_BYTES},
+        )
+        session.commit()
+
+    # Act: the same size, then smaller.
+    await _storage(ALICE).put('fill/0000', 22)
+    await _storage(ALICE).put('fill/0000', 3)
+
+    # Assert
+    assert await _storage(ALICE).get('fill/0000') == 3
+    with pytest.raises(OrgCanvasAppStorageFullError):
+        await _storage(ALICE).put('fill/0000', 'grows')
+
+
+async def test_a_write_past_the_apps_byte_limit_in_the_org_is_refused(
+    board, session_maker
+):
+    # Arrange: Alice's keys (put there directly) leave the app one byte.
+    _fill(session_maker, ALICE, 1, size=MAX_APP_STORAGE_BYTES - 1)
+
+    # Act / Assert
+    with pytest.raises(OrgCanvasAppStorageFullError, match='in this organization'):
+        await _storage(BOB).put('k', 'ab')
+    await _storage(BOB).put('k', 1)
+
+
 @pytest.fixture
 def inserts_wait_for_each_other():
     """Hold each storage INSERT until two are waiting, or for one second.
@@ -610,6 +670,24 @@ async def test_two_new_keys_written_at_once_cannot_pass_the_limit(
     assert len(await _storage(user_id).list_keys()) == MAX_STORAGE_KEYS
 
 
+async def test_two_owners_writing_at_once_cannot_pass_the_apps_byte_limit(
+    board, session_maker, inserts_wait_for_each_other
+):
+    # Arrange: room for one more byte in the org.
+    _fill(session_maker, ALICE, 1, size=MAX_APP_STORAGE_BYTES - 1)
+
+    # Act
+    results = await asyncio.gather(
+        _storage(BOB).put('x', 1), _storage(None).put('y', 1), return_exceptions=True
+    )
+
+    # Assert
+    assert sorted(type(result).__name__ for result in results) == [
+        'NoneType',
+        'OrgCanvasAppStorageFullError',
+    ]
+
+
 async def test_storage_outlives_removing_and_approving_the_app_again(board, store):
     # Arrange
     await _storage(ALICE).put('k', 'alice')
@@ -624,6 +702,50 @@ async def test_storage_outlives_removing_and_approving_the_app_again(board, stor
     # Assert
     assert await _storage(ALICE).get('k') == 'alice'
     assert await _storage(None).get('k') == 'org'
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'source': 'github:mallory/canvas-apps'},
+        {'repo_path': 'apps/other'},
+        {'repo_path': None},
+    ],
+    ids=['source', 'path', 'no-path'],
+)
+async def test_an_app_approved_from_elsewhere_under_the_name_starts_empty(
+    board, store, session_maker, change
+):
+    # Arrange
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(None).put('k', 'org')
+    await store.delete('board')
+    other = _app('board')
+    for column, value in change.items():
+        setattr(other, column, value)
+
+    # Act
+    await store.create(other, OTHER_BUNDLE)
+
+    # Assert
+    assert _stored_owners(session_maker) == []
+    assert await _storage(ALICE).list_keys() == []
+
+
+async def test_a_failed_approval_under_a_taken_name_keeps_the_storage(
+    board, store, session_maker
+):
+    # Arrange
+    await _storage(ALICE).put('k', 'alice')
+    other = _app('board')
+    other.source = 'github:mallory/canvas-apps'
+
+    # Act
+    with pytest.raises(OrgCanvasAppAlreadyExistsError):
+        await store.create(other, OTHER_BUNDLE)
+
+    # Assert
+    assert await _storage(ALICE).get('k') == 'alice'
 
 
 async def test_a_member_leaving_takes_only_their_own_keys(board, session_maker):

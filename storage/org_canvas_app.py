@@ -6,7 +6,9 @@ the icon if the app has one, is stored once, keyed by its SHA-256, and shared
 by every organization that approved the same file. A member row means that
 member has the app enabled; removing the app removes those rows with it.
 What an app stores for a member or for the organization stays when the app
-is removed.
+is removed, so approving it again from the same source (how an app is
+updated) keeps it; an app approved under that name from another source
+starts empty.
 """
 
 from datetime import datetime
@@ -21,6 +23,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Identity,
     Index,
+    Integer,
     LargeBinary,
     String,
     text,
@@ -104,8 +107,10 @@ class StoredOrgCanvasAppStorage(Base):
 
     ``user_id`` is the member the key belongs to, or ``NULL`` for a key shared
     with the organization. There is no foreign key to the app: removing and
-    approving an app again (how an app is updated) keeps its keys. Deleting
-    the organization removes them, and removing a member removes theirs.
+    approving an app again from the same ``source`` and ``repo_path`` (how an
+    app is updated) keeps its keys, and approving another app under that name
+    removes them. Deleting the organization removes them, and removing a
+    member removes theirs.
     """
 
     __tablename__ = 'org_canvas_app_storage'
@@ -143,3 +148,8 @@ class StoredOrgCanvasAppStorage(Base):
     user_id: Mapped[UUID | None] = mapped_column(nullable=True)
     key: Mapped[str] = mapped_column(String, nullable=False)
     value: Mapped[Any] = mapped_column(JSON, nullable=False)
+    # Bytes of ``value`` as compact UTF-8 JSON, counted against the quotas.
+    size: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Where the app that stored the key came from.
+    source: Mapped[str] = mapped_column(String, nullable=False)
+    repo_path: Mapped[str | None] = mapped_column(String, nullable=True)

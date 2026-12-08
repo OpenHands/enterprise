@@ -18,8 +18,9 @@ def _store(engine: Engine, org_id, user_id, key: str, value: str = '1') -> None:
     with engine.begin() as conn:
         conn.execute(
             text(
-                f'INSERT INTO {TABLE} (org_id, name, user_id, key, value) '
-                "VALUES (:org_id, 'board', :user_id, :key, :value)"
+                f'INSERT INTO {TABLE} '
+                '(org_id, name, user_id, key, value, size, source) '
+                "VALUES (:org_id, 'board', :user_id, :key, :value, 1, 'github:a/b')"
             ),
             {'org_id': org_id, 'user_id': user_id, 'key': key, 'value': value},
         )

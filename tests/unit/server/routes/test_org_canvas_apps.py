@@ -876,7 +876,11 @@ def _url(org_id, key: str | None = None, name: str = 'board') -> str:
     return base if key is None else f'{base}/{key}'
 
 
-def _fill(session_maker, org_id, user_id: str | None, count: int) -> None:
+def _fill(
+    session_maker, org_id, user_id: str | None, count: int, size: int = 1
+) -> None:
+    """Store ``count`` keys for ``board``, each counted as ``size`` bytes."""
+    app = _stored('board')
     with session_maker() as session:
         session.execute(
             insert(StoredOrgCanvasAppStorage),
@@ -887,11 +891,19 @@ def _fill(session_maker, org_id, user_id: str | None, count: int) -> None:
                     'user_id': None if user_id is None else uuid.UUID(user_id),
                     'key': f'fill/{index:04d}',
                     'value': index,
+                    'size': size,
+                    'source': app.source,
+                    'repo_path': app.repo_path,
                 }
                 for index in range(count)
             ],
         )
         session.commit()
+
+
+def _as_role(scope: str):
+    """The role that may write ``scope``: any member its own, an admin the org's."""
+    return _patch_role('admin' if scope == 'org' else 'member')
 
 
 class TestOrgCanvasAppStorage:
@@ -904,15 +916,18 @@ class TestOrgCanvasAppStorage:
         params = {'scope': scope}
 
         # Act
-        put = await storage_client.put(
-            _url(org_id, 'boards/sprint'), params=params, json={'value': value}
-        )
-        got = await storage_client.get(_url(org_id, 'boards/sprint'), params=params)
-        listed = await storage_client.get(_url(org_id), params=params)
-        deleted = await storage_client.delete(
-            _url(org_id, 'boards/sprint'), params=params
-        )
-        after = await storage_client.get(_url(org_id, 'boards/sprint'), params=params)
+        with _as_role(scope):
+            put = await storage_client.put(
+                _url(org_id, 'boards/sprint'), params=params, json={'value': value}
+            )
+            got = await storage_client.get(_url(org_id, 'boards/sprint'), params=params)
+            listed = await storage_client.get(_url(org_id), params=params)
+            deleted = await storage_client.delete(
+                _url(org_id, 'boards/sprint'), params=params
+            )
+            after = await storage_client.get(
+                _url(org_id, 'boards/sprint'), params=params
+            )
 
         # Assert
         assert (put.status_code, put.json()) == (200, {'key': 'boards/sprint'})
@@ -966,23 +981,31 @@ class TestOrgCanvasAppStorage:
         assert deleted.status_code == status.HTTP_404_NOT_FOUND
         assert mine.json() == {'value': 'mine'}
 
-    async def test_every_member_shares_the_org_scope(
+    async def test_every_member_reads_the_org_scope_an_admin_writes(
         self, storage_client, mock_app, org_id
     ):
         # Arrange
         org = {'scope': 'org'}
-        await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 1})
+        with _as_role('org'):
+            await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 1})
 
         # Act
         _as(mock_app, OTHER_USER_ID)
         read = await storage_client.get(_url(org_id, 'k'), params=org)
-        await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 2})
+        listed = await storage_client.get(_url(org_id), params=org)
+        put = await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 2})
+        deleted = await storage_client.delete(_url(org_id, 'k'), params=org)
         _as(mock_app, TEST_USER_ID)
+        with _as_role('org'):
+            await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 3})
         reread = await storage_client.get(_url(org_id, 'k'), params=org)
 
         # Assert
         assert read.json() == {'value': 1}
-        assert reread.json() == {'value': 2}
+        assert listed.json() == {'keys': ['k']}
+        assert put.status_code == status.HTTP_403_FORBIDDEN
+        assert deleted.status_code == status.HTTP_403_FORBIDDEN
+        assert reread.json() == {'value': 3}
 
     @pytest.mark.parametrize(
         ('method', 'key'),
@@ -1183,12 +1206,13 @@ class TestOrgCanvasAppStorage:
         params = {'scope': scope}
 
         # Act
-        new = await storage_client.put(
-            _url(org_id, 'new'), params=params, json={'value': 1}
-        )
-        replaced = await storage_client.put(
-            _url(org_id, 'fill/0000'), params=params, json={'value': 'again'}
-        )
+        with _as_role(scope):
+            new = await storage_client.put(
+                _url(org_id, 'new'), params=params, json={'value': 1}
+            )
+            replaced = await storage_client.put(
+                _url(org_id, 'fill/0000'), params=params, json={'value': 'again'}
+            )
         listed = await storage_client.get(_url(org_id), params=params)
 
         # Assert
@@ -1196,6 +1220,21 @@ class TestOrgCanvasAppStorage:
         assert '1000 keys' in new.json()['detail']
         assert replaced.status_code == status.HTTP_200_OK
         assert len(listed.json()['keys']) == 1000
+
+    async def test_a_write_past_the_byte_limit_returns_409(
+        self, storage_client, org_id, session_maker
+    ):
+        # Arrange: 25 MiB less 2 bytes, so a 3-byte value no longer fits.
+        _fill(session_maker, org_id, TEST_USER_ID, 1, size=25 * 1024 * 1024 - 2)
+
+        # Act
+        new = await storage_client.put(_url(org_id, 'new'), json={'value': 'a'})
+        fits = await storage_client.put(_url(org_id, 'new'), json={'value': 1})
+
+        # Assert
+        assert new.status_code == status.HTTP_409_CONFLICT
+        assert '25 MiB' in new.json()['detail']
+        assert fits.status_code == status.HTTP_200_OK
 
     async def test_keys_are_listed_by_prefix_and_sorted(self, storage_client, org_id):
         # Arrange
@@ -1214,14 +1253,15 @@ class TestOrgCanvasAppStorage:
         assert boards.json() == {'keys': ['boards/a', 'boards/z']}
         assert none.json() == {'keys': []}
 
-    async def test_storage_survives_removing_and_approving_the_app_again(
+    async def test_storage_survives_approving_the_app_again_from_its_source(
         self, storage_client, org_id
     ):
         # Arrange
         await storage_client.put(_url(org_id, 'k'), json={'value': 'mine'})
-        await storage_client.put(
-            _url(org_id, 'k'), params={'scope': 'org'}, json={'value': 'shared'}
-        )
+        with _as_role('org'):
+            await storage_client.put(
+                _url(org_id, 'k'), params={'scope': 'org'}, json={'value': 'shared'}
+            )
 
         # Act
         await OrgCanvasAppStore(org_id).delete('board')
@@ -1234,6 +1274,25 @@ class TestOrgCanvasAppStorage:
         assert while_removed.status_code == status.HTTP_409_CONFLICT
         assert mine.json() == {'value': 'mine'}
         assert shared.json() == {'value': 'shared'}
+
+    async def test_an_app_from_another_source_does_not_get_the_storage(
+        self, storage_client, org_id
+    ):
+        # Arrange
+        await storage_client.put(_url(org_id, 'k'), json={'value': 'mine'})
+        await OrgCanvasAppStore(org_id).delete('board')
+        other = _stored('board')
+        other.org_id = org_id
+        other.source = 'github:mallory/canvas-apps'
+
+        # Act
+        await OrgCanvasAppStore(org_id).create(other, BUNDLE.encode())
+        mine = await storage_client.get(_url(org_id, 'k'))
+        listed = await storage_client.get(_url(org_id))
+
+        # Assert
+        assert mine.status_code == status.HTTP_404_NOT_FOUND
+        assert listed.json() == {'keys': []}
 
     @pytest.mark.parametrize(
         ('method', 'key'),

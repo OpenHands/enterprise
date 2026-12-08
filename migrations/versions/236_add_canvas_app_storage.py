@@ -2,7 +2,9 @@
 
 A key with a ``user_id`` belongs to that member and goes when they leave the
 organization; a key without one is shared with the organization. Keys stay
-when an app is removed, so there is no foreign key to the app.
+when an app is removed, so there is no foreign key to the app; each key records
+the source of the app that stored it, so an app approved again from another
+source does not get them.
 
 Revision ID: 236
 Revises: 235
@@ -34,6 +36,9 @@ def upgrade() -> None:
         sa.Column('user_id', sa.UUID(), nullable=True),
         sa.Column('key', sa.String(), nullable=False),
         sa.Column('value', sa.JSON(), nullable=False),
+        sa.Column('size', sa.Integer(), nullable=False),
+        sa.Column('source', sa.String(), nullable=False),
+        sa.Column('repo_path', sa.String(), nullable=True),
         sa.ForeignKeyConstraint(
             ['org_id', 'user_id'],
             ['org_member.org_id', 'org_member.user_id'],

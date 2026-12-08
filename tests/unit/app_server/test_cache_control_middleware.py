@@ -30,6 +30,10 @@ def client() -> TestClient:
     def api_sample() -> dict[str, str]:
         return {'ok': 'yes'}
 
+    @app.get('/api/{rest:path}')
+    def api_path(rest: str) -> dict[str, str]:
+        return {'rest': rest}
+
     return TestClient(app)
 
 
@@ -54,7 +58,16 @@ def test_fingerprinted_assets_are_cached_aggressively(
     assert 'pragma' not in response.headers
 
 
-@pytest.mark.parametrize('path', ['/canvas/index.html', '/api/v1/sample'])
+@pytest.mark.parametrize(
+    'path',
+    [
+        '/canvas/index.html',
+        '/api/v1/sample',
+        # An app storage key under 'assets/' is private data, not a file.
+        '/api/organizations/o/canvas-extensions/installed/board/storage/assets/x',
+        '/api/v1/assets/x',
+    ],
+)
 def test_non_asset_paths_are_not_cached(client: TestClient, path: str) -> None:
     response = client.get(path)
     assert response.status_code == 200

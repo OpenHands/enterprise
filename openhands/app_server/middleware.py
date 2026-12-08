@@ -241,7 +241,10 @@ class LocalhostCORSMiddleware(CORSMiddleware):
         return result
 
 
-_FINGERPRINTED_ASSET_RE = re.compile(r'(^|/)assets/')
+# Only the two SPAs serve files: '/' and '/canvas'. Anchored, so an API path
+# that merely contains 'assets/' (an app storage key, say) is neither cached
+# publicly nor exempt from rate limiting.
+_FINGERPRINTED_ASSET_RE = re.compile(r'^/(?:canvas/)?assets/')
 
 
 class CacheControlMiddleware(BaseHTTPMiddleware):
@@ -251,7 +254,7 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         response = await call_next(request)
-        if _FINGERPRINTED_ASSET_RE.search(request.url.path):
+        if _FINGERPRINTED_ASSET_RE.match(request.url.path):
             # The content of the assets directory has fingerprinted file names
             # so we cache aggressively. This matches both the top-level SPA
             # (`/assets/...`) and the Agent Canvas SPA mounted under a
@@ -336,7 +339,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # tripped the limiter and each file past the first 10/s picked up an
         # extra ~1s `asyncio.sleep` (or an outright 429 past 20/s).
         return not (
-            _FINGERPRINTED_ASSET_RE.search(request.url.path)
+            _FINGERPRINTED_ASSET_RE.match(request.url.path)
             or self._is_sandbox_resume_request(request)
         )
 
