@@ -265,11 +265,11 @@ describe("AcceptTOS", () => {
   });
 
   it.each([
-    [false, true],
-    [true, false],
+    [true, true],
+    [false, false],
   ])(
-    "sends the training-license choice (unchecked: %s)",
-    async (uncheck, optedIn) => {
+    "sends the training-license choice (checked: %s)",
+    async (check, optedIn) => {
       vi.spyOn(OptionService, "getConfig").mockResolvedValue(
         createSaasConfig("cloud"),
       );
@@ -281,8 +281,8 @@ describe("AcceptTOS", () => {
       render(<AcceptTOS />, { wrapper: createWrapper() });
 
       const optIn = await screen.findByTestId("training-license-checkbox");
-      expect(optIn).toBeChecked();
-      if (uncheck) {
+      expect(optIn).not.toBeChecked();
+      if (check) {
         await user.click(optIn);
       }
       const [tosCheckbox] = screen

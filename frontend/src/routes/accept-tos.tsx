@@ -46,7 +46,7 @@ export default function AcceptTOS() {
     !trainingLicense.opted_in &&
     trainingLicense.credit_amount > 0;
   const [isTrainingLicenseChecked, setIsTrainingLicenseChecked] =
-    React.useState(true);
+    React.useState(false);
 
   const handleAcceptTOS = () => {
     if (isTosAccepted && !isSubmitting) {
