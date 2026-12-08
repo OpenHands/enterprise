@@ -329,8 +329,11 @@ async def test_signs_one_reference_per_name_and_lists_the_rest(
     assert audit_record.secret_count == len(response.secrets)
     assert audit_record.missing_count == len(response.missing)
     assert audit_record.bound_count == 0
-    assert audit_record.purpose_present is True
-    audit_fields = repr(vars(audit_record))
+    assert audit_record.user_id == str(user.id)
+    assert audit_record.org_id == str(org_a.id)
+    fields = vars(audit_record)
+    assert {'service_id', 'ttl_seconds', 'purpose', 'automation_id'}.isdisjoint(fields)
+    audit_fields = repr(fields)
     assert 'plugin_source' not in audit_fields
     for name in [*response.secrets, *response.missing]:
         assert name not in audit_fields

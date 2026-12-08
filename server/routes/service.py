@@ -427,7 +427,7 @@ class SecretLookupsRequest(BaseModel):
 
     names: list[str] = Field(min_length=1, max_length=MAX_NAMES)
     ttl_seconds: int = Field(default=DEFAULT_TTL_SECONDS, ge=1, le=MAX_TTL_SECONDS)
-    # The audit log records only whether a purpose was supplied.
+    # Legacy request metadata retained for compatibility with callers.
     purpose: str | None = Field(default=None, max_length=64)
     automation_id: str | None = Field(default=None, max_length=64)
     # Who will redeem GitLab provider references (OHE-4328): the automations
@@ -516,7 +516,7 @@ async def create_secret_lookups(
         503: service authentication is not configured, or sandboxes have no
             URL to reach the lookup endpoint.
     """
-    service_id = await validate_service_api_key(x_service_api_key)
+    await validate_service_api_key(x_service_api_key)
 
     # Only an active membership of an active user gets references, and the
     # lookup handler checks the same rule again for each redemption. A missing
@@ -570,16 +570,10 @@ async def create_secret_lookups(
     logger.info(
         'service:secret_lookups_signed',
         extra={
-            'service_id': service_id,
             'user_id': principal_id,
             'org_id': str(org_id),
             'secret_count': len(references),
             'missing_count': len(missing),
-            'ttl_seconds': request.ttl_seconds,
-            'purpose_present': request.purpose is not None,
-            'automation_id': request.automation_id,
-            'consumer': consumer,
-            'consumer_sandbox_id': request.sandbox_id,
             'bound_count': bound_count,
         },
     )
