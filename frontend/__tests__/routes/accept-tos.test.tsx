@@ -29,9 +29,19 @@ vi.mock("react-router", async (importOriginal) => ({
 
 vi.mock("#/api/open-hands-axios", () => ({
   openHands: {
+    get: vi.fn(),
     post: vi.fn(),
   },
 }));
+
+const trainingLicenseStatus = (enabled: boolean) => ({
+  data: {
+    enabled,
+    opted_in: false,
+    credits_granted: false,
+    credit_amount: 100,
+  },
+});
 
 // The global mock of `t` drops interpolation values. Keep them, so a test can
 // check which product the heading names.
@@ -80,6 +90,7 @@ describe("AcceptTOS", () => {
     sessionStorage.clear();
     useSelectedOrganizationStore.setState({ organizationId: "test-org-id" });
     vi.stubGlobal("location", { href: "" });
+    vi.mocked(openHands.get).mockResolvedValue(trainingLicenseStatus(false));
   });
 
   afterEach(() => {
@@ -252,4 +263,38 @@ describe("AcceptTOS", () => {
       "https://www.openhands.dev/tos",
     );
   });
+
+  it.each([
+    ["TRAINING_LICENSE$OPT_IN_BUTTON {\"amount\":100}", true],
+    ["TRAINING_LICENSE$DECLINE_BUTTON", false],
+  ])(
+    "sends the training-license choice made with %s",
+    async (buttonName, optedIn) => {
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createSaasConfig("cloud"),
+      );
+      vi.mocked(openHands.get).mockResolvedValue(trainingLicenseStatus(true));
+      vi.mocked(openHands.post).mockResolvedValue({
+        data: { redirect_url: "/dashboard" },
+      });
+      const user = userEvent.setup();
+      render(<AcceptTOS />, { wrapper: createWrapper() });
+
+      const choice = await screen.findByRole("button", { name: buttonName });
+      expect(choice).toBeDisabled();
+      expect(
+        screen.queryByRole("button", { name: "TOS$CONTINUE" }),
+      ).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("checkbox"));
+      await user.click(choice);
+      await new Promise(process.nextTick);
+
+      expect(openHands.get).toHaveBeenCalledWith("/api/training-license");
+      expect(openHands.post).toHaveBeenCalledWith("/api/accept_tos", {
+        redirect_url: "/dashboard",
+        training_license_opt_in: optedIn,
+      });
+    },
+  );
 });

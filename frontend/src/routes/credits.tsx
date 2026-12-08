@@ -10,6 +10,7 @@ import { isBillingHidden } from "#/utils/org/billing-visibility";
 import { AddCreditsModal } from "#/components/features/org/add-credits-modal";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { LoadingSpinner } from "#/components/shared/loading-spinner";
+import { TrainingLicenseSection } from "#/components/features/training-license/training-license-section";
 import CreditCardIcon from "#/icons/credit-card.svg?react";
 import { I18nKey } from "#/i18n/declaration";
 import {
@@ -111,6 +112,8 @@ function CreditsSettingsScreen() {
           {t(I18nKey.ORG$ADD)}
         </BrandButton>
       )}
+
+      <TrainingLicenseSection className={creditsModuleWidthClassName} />
 
       {addCreditsFormVisible && (
         <AddCreditsModal onClose={() => setAddCreditsFormVisible(false)} />

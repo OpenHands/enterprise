@@ -12,6 +12,7 @@ import {
 } from "#/constants/legal-links";
 import { useAcceptTos } from "#/hooks/mutation/use-accept-tos";
 import { useAppMode } from "#/hooks/use-app-mode";
+import { useTrainingLicense } from "#/hooks/query/use-training-license";
 
 const CLOUD_PRODUCT_NAME = "OpenHands Cloud";
 const ENTERPRISE_PRODUCT_NAME = "OpenHands Enterprise";
@@ -25,6 +26,7 @@ export default function AcceptTOS() {
   const redirectUrl = searchParams.get("redirect_url") || "/";
 
   const { mutate: acceptTOS, isPending: isSubmitting } = useAcceptTos();
+  const { data: trainingLicense } = useTrainingLicense();
 
   // Name the product the terms cover. Until the web-client config is in the
   // cache (or on a backend that reports no deployment_mode) keep the generic
@@ -39,9 +41,9 @@ export default function AcceptTOS() {
     ? ENTERPRISE_TERMS_OF_SERVICE_URL
     : TERMS_OF_SERVICE_URL;
 
-  const handleAcceptTOS = () => {
+  const handleAcceptTOS = (trainingLicenseOptIn?: boolean) => {
     if (isTosAccepted && !isSubmitting) {
-      acceptTOS({ redirectUrl });
+      acceptTOS({ redirectUrl, trainingLicenseOptIn });
     }
   };
 
@@ -68,15 +70,43 @@ export default function AcceptTOS() {
           onChange={() => setIsTosAccepted((prev) => !prev)}
         />
 
-        <BrandButton
-          isDisabled={!isTosAccepted || isSubmitting}
-          type="button"
-          variant="primary"
-          onClick={handleAcceptTOS}
-          className="w-full font-semibold"
-        >
-          {isSubmitting ? t(I18nKey.HOME$LOADING) : t(I18nKey.TOS$CONTINUE)}
-        </BrandButton>
+        {trainingLicense?.enabled ? (
+          <div className="flex w-full flex-col gap-3">
+            <p className="text-sm text-gray-500 text-center">
+              {t(I18nKey.TRAINING_LICENSE$OPT_IN_DESCRIPTION)}
+            </p>
+            <BrandButton
+              isDisabled={!isTosAccepted || isSubmitting}
+              type="button"
+              variant="primary"
+              onClick={() => handleAcceptTOS(true)}
+              className="w-full font-semibold"
+            >
+              {t(I18nKey.TRAINING_LICENSE$OPT_IN_BUTTON, {
+                amount: trainingLicense.credit_amount,
+              })}
+            </BrandButton>
+            <BrandButton
+              isDisabled={!isTosAccepted || isSubmitting}
+              type="button"
+              variant="secondary"
+              onClick={() => handleAcceptTOS(false)}
+              className="w-full"
+            >
+              {t(I18nKey.TRAINING_LICENSE$DECLINE_BUTTON)}
+            </BrandButton>
+          </div>
+        ) : (
+          <BrandButton
+            isDisabled={!isTosAccepted || isSubmitting}
+            type="button"
+            variant="primary"
+            onClick={() => handleAcceptTOS()}
+            className="w-full font-semibold"
+          >
+            {isSubmitting ? t(I18nKey.HOME$LOADING) : t(I18nKey.TOS$CONTINUE)}
+          </BrandButton>
+        )}
       </div>
     </ModalBackdrop>
   );
