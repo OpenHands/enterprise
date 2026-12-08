@@ -155,6 +155,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     agent_profile_spec_unavailable,
     is_custom_sandbox_spec,
     looks_like_image_reference,
+    profile_spec_fallback_allowed,
     resolve_sandbox_spec,
     sandbox_selector_enabled,
 )
@@ -1678,8 +1679,22 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             _logger,
             agent_profile_spec_lookup(self.user_context, profile_sandbox),
             supports_egress_groups=True,
+            profile_spec_fallback=await self._profile_spec_fallback_allowed(),
         )
         return spec_egress_group(spec)
+
+    async def _profile_spec_fallback_allowed(self) -> bool:
+        """Whether a missing Agent Profile spec may fall back to the default,
+        decided as ``start_sandbox`` decides it on this backend (PRD-224).
+
+        A sandbox service that does not declare ``supports_egress_groups``
+        cannot be shown unable to launch a grouped spec, so it gets no
+        fallback.
+        """
+        return await profile_spec_fallback_allowed(
+            self.sandbox_spec_service,
+            getattr(self.sandbox_service, 'supports_egress_groups', None),
+        )
 
     async def _require_profile_spec_available(
         self,
@@ -1694,9 +1709,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         check runs earlier, before a running sandbox is reused or an explicit
         ``sandbox_id`` attached: neither path starts a sandbox, and the reuse
         lookup turns any error into "start a new one". The assigned spec may
-        have named an egress group, so its loss is never read as "use the
-        default". A child conversation on its parent's sandbox is exempt: that
-        sandbox's spec was chosen by the parent's start.
+        have named an egress group, so its loss is read as "use the default"
+        only where ``start_sandbox`` would read it so: a backend that cannot
+        launch a grouped spec, or a catalog that names no group. A child
+        conversation on its parent's sandbox is exempt: that sandbox's spec
+        was chosen by the parent's start.
         """
         service = self.sandbox_spec_service
         spec_id = await agent_profile_spec_lookup(self.user_context, profile_sandbox)()
@@ -1707,6 +1724,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if sandbox_id is not None and await self._inherits_parent_sandbox(
             request, sandbox_id
         ):
+            return
+        if await self._profile_spec_fallback_allowed():
             return
         raise agent_profile_spec_unavailable(spec_id)
 
@@ -1759,6 +1778,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
                 supports_egress_groups=True,
+                profile_spec_fallback=await self._profile_spec_fallback_allowed(),
             )
         selected = spec_egress_group(spec) if spec is not None else None
         actual = await self.sandbox_service.get_verified_egress_group(sandbox.id)

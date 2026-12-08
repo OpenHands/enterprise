@@ -143,15 +143,19 @@ async def resolve_sandbox_spec(
     logger: logging.Logger,
     profile_spec_lookup: ProfileSpecLookup | None = None,
     supports_egress_groups: bool = False,
+    profile_spec_fallback: bool | None = None,
 ) -> SandboxSpecInfo:
     """Return the SandboxSpecInfo to use for a new sandbox.
 
     Resolution order:
     1. ``sandbox_spec_id`` (caller-explicit) — not found is a hard error.
     2. ``profile_spec_lookup()`` (the Agent Profile's sandbox spec), awaited
-       only when no explicit spec was given — a spec the profile assigns that
-       no longer resolves is refused (422, ``agent_profile_spec_unavailable``),
-       never replaced by the default.
+       only when no explicit spec was given. A spec the profile assigns that
+       no longer resolves falls back to the default, with a warning, only
+       where that cannot lose an egress group
+       (``profile_spec_fallback_allowed``); otherwise it is refused (422,
+       ``agent_profile_spec_unavailable``). ``profile_spec_fallback``
+       overrides that decision for callers that already made it.
     3. System default (first spec returned by the service), when the profile
        assigns none.
 
@@ -161,7 +165,12 @@ async def resolve_sandbox_spec(
     no fallback to another, less restricted spec.
     """
     spec = await _resolve_sandbox_spec(
-        sandbox_spec_id, sandbox_spec_service, logger, profile_spec_lookup
+        sandbox_spec_id,
+        sandbox_spec_service,
+        logger,
+        profile_spec_lookup,
+        supports_egress_groups,
+        profile_spec_fallback,
     )
     group = spec_egress_group(spec)
     if group and not supports_egress_groups:
@@ -179,6 +188,8 @@ async def _resolve_sandbox_spec(
     sandbox_spec_service: SandboxSpecService,
     logger: logging.Logger,
     profile_spec_lookup: ProfileSpecLookup | None,
+    supports_egress_groups: bool,
+    profile_spec_fallback: bool | None,
 ) -> SandboxSpecInfo:
     if sandbox_spec_id is not None:
         spec = await sandbox_spec_service.get_sandbox_spec(sandbox_spec_id)
@@ -191,11 +202,49 @@ async def _resolve_sandbox_spec(
         spec = await sandbox_spec_service.get_sandbox_spec(profile_spec_id)
         if spec is not None:
             return spec
-        # The assigned spec may have named an egress group (PRD-224): never
-        # put the launch on the default instead.
-        logger.warning('Agent profile sandbox spec %r not found.', profile_spec_id)
-        raise agent_profile_spec_unavailable(profile_spec_id)
+        if profile_spec_fallback is None:
+            profile_spec_fallback = await profile_spec_fallback_allowed(
+                sandbox_spec_service, supports_egress_groups
+            )
+        if not profile_spec_fallback:
+            # The assigned spec may have named an egress group (PRD-224):
+            # never put the launch on the default instead.
+            logger.warning('Agent profile sandbox spec %r not found.', profile_spec_id)
+            raise agent_profile_spec_unavailable(profile_spec_id)
+        logger.warning(
+            'Agent profile sandbox spec %r not found; falling back.',
+            profile_spec_id,
+        )
     return await sandbox_spec_service.get_default_sandbox_spec()
+
+
+async def profile_spec_fallback_allowed(
+    sandbox_spec_service: SandboxSpecService,
+    supports_egress_groups: object,
+) -> bool:
+    """Whether a missing Agent Profile spec may fall back to the default.
+
+    Only where the missing spec provably could not have put the launch in an
+    egress group (PRD-224):
+
+    - the backend cannot launch a grouped spec at all
+      (``supports_egress_groups`` is ``False``: Docker, process, E2B, the
+      Kubernetes agent backend), so the spec never had a group to lose. Their
+      spec IDs follow the bundled agent-server image, so a profile saved
+      before an upgrade keeps launching, as it did before PRD-224;
+    - the backend can (``True``, runtime-api) but the spec catalog names no
+      group anywhere, as on a runtime-api without egress groups, or with only
+      the default specs.
+
+    Anything else is refused: a catalog that lists a group, a catalog that
+    cannot be read (the error propagates), or a backend whose capability is
+    unknown (``supports_egress_groups`` not a ``bool``).
+    """
+    if supports_egress_groups is False:
+        return True
+    if supports_egress_groups is not True:
+        return False
+    return not await sandbox_spec_service.has_egress_groups()
 
 
 def agent_profile_spec_unavailable(spec_id: str) -> SandboxError:

@@ -347,6 +347,10 @@ async def test_runtime_api_refusal_is_reported_clearly():
 
     assert exc.value.status_code == 409
     assert 'not configured' in exc.value.detail
+    # No runtime backs the row: the caller's commit of the failed start task
+    # must not store it.
+    stored = service.db_session.add.call_args.args[0]
+    service.db_session.expunge.assert_called_once_with(stored)
 
 
 @pytest.mark.asyncio
@@ -784,14 +788,23 @@ async def _start(service, profile=None):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('_no_credential_org')
-@pytest.mark.parametrize('specs', [[OPEN, LOCKED], [OPEN]])
+@pytest.mark.parametrize(
+    'specs, backend',
+    [
+        ([OPEN, LOCKED], True),  # runtime-api whose catalog lists a group
+        ([OPEN], None),  # a backend that does not declare its capability
+    ],
+    ids=['grouped-catalog', 'unknown-backend'],
+)
 @pytest.mark.parametrize('profile', [RETIRED, None], ids=['snapshot', 'looked-up'])
-async def test_missing_profile_spec_neither_reuses_nor_starts(specs, profile):
+async def test_missing_profile_spec_neither_reuses_nor_starts(specs, backend, profile):
     # The assigned spec may have named a group: an ungrouped running sandbox,
     # or a fresh one on the default, would launch outside it.
     service = _conversation_service(
         _Specs(specs), [_running('ungrouped')], profile_spec='retired'
     )
+    if backend is not None:
+        service.sandbox_service.supports_egress_groups = backend
     service.sandbox_service.start_sandbox = AsyncMock()
 
     with pytest.raises(SandboxError) as exc:
@@ -842,6 +855,7 @@ async def test_explicit_spec_wins_over_a_missing_profile_spec(monkeypatch):
 @pytest.mark.parametrize('profile', [RETIRED, None], ids=['snapshot', 'looked-up'])
 async def test_missing_profile_spec_refuses_an_explicit_attach(profile):
     service = _attaching_service(_Specs([OPEN, LOCKED]), _existing(None), None)
+    service.sandbox_service.supports_egress_groups = True
     service.user_context.get_agent_profile_sandbox_spec_id.return_value = 'retired'
 
     with pytest.raises(SandboxError) as exc:
@@ -869,3 +883,151 @@ async def test_child_on_its_parent_sandbox_ignores_a_missing_profile_spec():
 
     assert task.sandbox_id == 'sb-1'
     service.sandbox_service.get_verified_egress_group.assert_awaited_once_with('sb-1')
+
+
+# Where a missing spec provably cannot have named a group, the default stands
+# in for it as it did before PRD-224: on a backend that cannot launch a
+# grouped spec (Docker, process, ...; spec IDs follow the agent-server image,
+# so an upgrade retires a profile's saved spec), and on runtime-api whose
+# catalog names no group.
+NO_GROUP_CASES = pytest.mark.parametrize(
+    'specs, backend',
+    [([OPEN, LOCKED], False), ([OPEN], True)],
+    ids=['backend-without-groups', 'catalog-without-groups'],
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@NO_GROUP_CASES
+@pytest.mark.parametrize('profile', [RETIRED, None], ids=['snapshot', 'looked-up'])
+async def test_missing_profile_spec_reuses_on_the_default_where_no_group_is_lost(
+    specs, backend, profile
+):
+    service = _conversation_service(
+        _Specs(specs),
+        [_running('grouped', 'restricted'), _running('ungrouped')],
+        profile_spec='retired',
+    )
+    service.sandbox_service.supports_egress_groups = backend
+    service.sandbox_service.start_sandbox = AsyncMock()
+
+    task = await _start(service, profile)
+
+    # The default (OPEN) names no group: only the ungrouped sandbox is reused.
+    assert task.sandbox_id == 'ungrouped'
+    service.sandbox_service.start_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@NO_GROUP_CASES
+async def test_missing_profile_spec_starts_fresh_where_no_group_is_lost(specs, backend):
+    service = _conversation_service(_Specs(specs), [], profile_spec='retired')
+    service.sandbox_service.supports_egress_groups = backend
+    service.sandbox_service.start_sandbox = AsyncMock(return_value=_running('fresh'))
+
+    task = await _start(service, RETIRED)
+
+    assert task.sandbox_id == 'fresh'
+    service.sandbox_service.start_sandbox.assert_awaited_once()
+    assert (
+        service.sandbox_service.start_sandbox.call_args.kwargs['profile_sandbox']
+        is RETIRED
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+@NO_GROUP_CASES
+@pytest.mark.parametrize('profile', [RETIRED, None], ids=['snapshot', 'looked-up'])
+async def test_missing_profile_spec_attaches_where_no_group_is_lost(
+    specs, backend, profile
+):
+    service = _attaching_service(_Specs(specs), _existing(None), None)
+    service.sandbox_service.supports_egress_groups = backend
+    service.user_context.get_agent_profile_sandbox_spec_id.return_value = 'retired'
+
+    task = await _attach(service, profile)
+
+    assert task.sandbox_id == 'sb-1'
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_missing_profile_spec_attach_still_checks_the_default_group():
+    # The default names a group; the sandbox is in none: the fallback never
+    # skips the egress group check.
+    service = _attaching_service(_Specs([LOCKED]), _existing(None), None)
+    service.sandbox_service.supports_egress_groups = False
+    service.user_context.get_agent_profile_sandbox_spec_id.return_value = 'retired'
+
+    with pytest.raises(SandboxError) as exc:
+        await _attach(service, RETIRED)
+
+    assert exc.value.status_code == 409
+    service.sandbox_service.resume_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_no_credential_org')
+async def test_unreadable_catalog_neither_reuses_nor_starts():
+    specs = _Specs([OPEN])
+    specs.has_egress_groups = AsyncMock(
+        side_effect=SandboxError('runtime-api down', status_code=502)
+    )
+    service = _conversation_service(specs, [_running('ungrouped')], 'retired')
+    service.sandbox_service.supports_egress_groups = True
+    service.sandbox_service.start_sandbox = AsyncMock()
+
+    with pytest.raises(SandboxError) as exc:
+        await _start(service, RETIRED)
+
+    assert exc.value.status_code == 502
+    service.sandbox_service.search_sandboxes.assert_not_called()
+    service.sandbox_service.start_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_runtime_api_start_falls_back_only_without_groups():
+    api = _RuntimeApi(CATALOG, _response(200, _runtime(from_warm_pool=True)))
+    service = _service(_Specs([OPEN]), api)
+
+    info = await service.start_sandbox(profile_sandbox=RETIRED)
+
+    assert info.sandbox_spec_id == 'open'
+    assert api.paths() == ['/start']
+
+
+@pytest.mark.asyncio
+async def test_runtime_api_start_refuses_a_missing_spec_with_groups():
+    api = _RuntimeApi(CATALOG, _response(200, _runtime()))
+    service = _service(_Specs([OPEN, LOCKED]), api)
+
+    with pytest.raises(SandboxError) as exc:
+        await service.start_sandbox(profile_sandbox=RETIRED)
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
+    assert api.paths() == []
+    service.db_session.add.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'backend, expected',
+    [('docker', False), ('process', False), ('remote', True)],
+)
+def test_only_the_runtime_api_backend_launches_grouped_specs(backend, expected):
+    from openhands.app_server.sandbox.docker_sandbox_service import (
+        DockerSandboxService,
+    )
+    from openhands.app_server.sandbox.process_sandbox_service import (
+        ProcessSandboxService,
+    )
+
+    cls = {
+        'docker': DockerSandboxService,
+        'process': ProcessSandboxService,
+        'remote': RemoteSandboxService,
+    }[backend]
+    assert cls.supports_egress_groups is expected

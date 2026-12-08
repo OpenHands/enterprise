@@ -28,6 +28,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     agent_profile_spec_lookup,
     get_agent_server_image,
     is_custom_sandbox_spec,
+    profile_spec_fallback_allowed,
     resolve_sandbox_spec,
 )
 
@@ -269,28 +270,82 @@ async def test_resolve_sandbox_spec_rejects_an_unknown_explicit_spec():
         )
 
 
-@pytest.mark.parametrize('supports_egress_groups', [False, True])
-async def test_resolve_sandbox_spec_refuses_a_missing_assigned_profile_spec(
+@pytest.mark.parametrize(
+    'supports_egress_groups',
+    [False, True],
+    ids=['backend-without-groups', 'runtime-api-catalog-without-groups'],
+)
+async def test_resolve_sandbox_spec_falls_back_where_no_group_can_be_lost(
     supports_egress_groups,
 ):
-    """A spec the Agent Profile assigns that no longer resolves is refused
-    (PRD-224): it may have named an egress group, so the default never stands
-    in for it."""
+    """A spec the Agent Profile assigns that no longer resolves (an image
+    retired by an upgrade) still falls back to the default where it cannot
+    have named an egress group: the backend cannot launch a grouped spec, or
+    the catalog names no group (PRD-224)."""
+    logger = MagicMock()
+
+    resolved = await resolve_sandbox_spec(
+        None,
+        _SPECS,
+        logger,
+        AsyncMock(return_value='image:retired'),
+        supports_egress_groups=supports_egress_groups,
+    )
+
+    assert resolved is _DEFAULT
+    assert 'image:retired' in logger.warning.call_args.args
+
+
+async def test_backend_without_groups_falls_back_even_if_the_catalog_has_some():
+    """Docker, process and the other backends never launch a grouped spec, so
+    the catalog is not even read to decide."""
+    has_groups = AsyncMock(return_value=True)
+    with patch.object(_SPECS, 'has_egress_groups', has_groups):
+        assert await profile_spec_fallback_allowed(_SPECS, False) is True
+    has_groups.assert_not_awaited()
+
+
+async def _refused(**kwargs):
     default = AsyncMock(wraps=_SPECS.get_default_sandbox_spec)
     with patch.object(_SPECS, 'get_default_sandbox_spec', default):
         with pytest.raises(SandboxError) as exc:
             await resolve_sandbox_spec(
-                None,
-                _SPECS,
-                _LOG,
-                AsyncMock(return_value='image:retired'),
-                supports_egress_groups=supports_egress_groups,
+                None, _SPECS, _LOG, AsyncMock(return_value='image:retired'), **kwargs
             )
-
-    assert exc.value.status_code == 422
-    assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
-    assert "'image:retired'" in exc.value.detail['message']
     default.assert_not_awaited()
+    return exc.value
+
+
+async def test_resolve_sandbox_spec_refuses_a_missing_spec_where_groups_exist():
+    """On runtime-api with a catalog that lists a group, the missing spec may
+    have named it: refused, never replaced by the default (PRD-224)."""
+    with patch.object(_SPECS, 'has_egress_groups', AsyncMock(return_value=True)):
+        error = await _refused(supports_egress_groups=True)
+
+    assert error.status_code == 422
+    assert error.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
+    assert "'image:retired'" in error.detail['message']
+
+
+async def test_resolve_sandbox_spec_refuses_when_the_catalog_cannot_be_read():
+    down = AsyncMock(side_effect=SandboxError('runtime-api down', status_code=502))
+    with patch.object(_SPECS, 'has_egress_groups', down):
+        error = await _refused(supports_egress_groups=True)
+
+    assert error.status_code == 502
+
+
+async def test_resolve_sandbox_spec_honors_a_caller_decided_refusal():
+    """``profile_spec_fallback=False`` (a caller that could not show the
+    backend unable to launch a grouped spec) refuses even without groups."""
+    error = await _refused(supports_egress_groups=True, profile_spec_fallback=False)
+
+    assert error.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
+
+
+@pytest.mark.parametrize('capability', [None, 'yes', 1, MagicMock()])
+async def test_unknown_backend_capability_never_falls_back(capability):
+    assert await profile_spec_fallback_allowed(_SPECS, capability) is False
 
 
 async def test_resolve_sandbox_spec_skips_the_profile_lookup_when_not_needed():

@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, ClassVar
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -151,6 +151,9 @@ class RemoteSandboxService(SandboxService):
     sandbox table (see ``sandbox_store``). The runtime API is the source of
     truth for what is running now.
     """
+
+    # runtime-api applies a spec's egress group (PRD-224).
+    supports_egress_groups: ClassVar[bool] = True
 
     sandbox_spec_service: SandboxSpecService
     api_url: str
@@ -746,7 +749,10 @@ class RemoteSandboxService(SandboxService):
                 json=start_request,
             )
             if egress_group and response.status_code == 400:
-                # runtime-api refuses an unusable group before allocating.
+                # runtime-api refuses an unusable group before allocating, so
+                # no runtime backs the pending row: drop it, or the caller's
+                # commit of the failed start task would store it (MISSING).
+                self.db_session.expunge(stored_sandbox)
                 raise SandboxError(
                     'Runtime API refused to start a sandbox in egress group '
                     f'{egress_group!r}: {_runtime_api_error_message(response)}',

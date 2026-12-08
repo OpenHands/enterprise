@@ -3,6 +3,7 @@ import json
 import logging
 import time
 from abc import ABC, abstractmethod
+from typing import ClassVar
 
 import httpx
 
@@ -207,6 +208,10 @@ def _start_failure_error(sandbox_id: str, detail: str | None) -> SandboxError:
 
 class SandboxService(ABC):
     """Service for accessing sandboxes in which conversations may be run."""
+
+    supports_egress_groups: ClassVar[bool] = False
+    """Whether this backend can start a sandbox on a spec that names an egress
+    group (PRD-224). Only the runtime-api backend can."""
 
     @abstractmethod
     async def search_sandboxes(
