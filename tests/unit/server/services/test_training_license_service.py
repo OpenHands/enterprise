@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -116,3 +117,45 @@ def test_enabled_only_on_cloud_with_the_flag(mode, flag, expected):
         patch.object(training_license_service, 'ENABLE_TRAINING_LICENSE_OPT_IN', flag),
     ):
         assert is_training_license_enabled() is expected
+
+
+@pytest.mark.asyncio
+async def test_importing_an_outside_opt_in_records_it_once(db, litellm, create_user):
+    user = create_user(email='member@example.com')
+    opted_in_at = datetime(2026, 12, 9, 10, 30)
+
+    first = await TrainingLicenseService.import_opt_in(
+        'Member@Example.com ', 'freetokens', opted_in_at
+    )
+    again = await TrainingLicenseService.import_opt_in(
+        'member@example.com', 'freetokens', opted_in_at
+    )
+
+    assert first == ('recorded', True)
+    assert again == ('already_recorded', True)
+    litellm.assert_awaited_once()
+    async with db() as session:
+        rows = (
+            await session.scalars(
+                select(TrainingLicenseConsent).where(
+                    TrainingLicenseConsent.user_id == user.id
+                )
+            )
+        ).all()
+    assert [(r.opted_in, r.source, r.created_at) for r in rows] == [
+        (True, 'freetokens', opted_in_at)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_importing_needs_exactly_one_matching_person(db, litellm, create_user):
+    create_user(email='twice@example.com')
+    create_user(email='twice@example.com')
+
+    assert await TrainingLicenseService.import_opt_in(
+        'nobody@example.com', 'freetokens'
+    ) == ('no_account', False)
+    assert await TrainingLicenseService.import_opt_in(
+        'twice@example.com', 'freetokens'
+    ) == ('ambiguous', False)
+    litellm.assert_not_awaited()

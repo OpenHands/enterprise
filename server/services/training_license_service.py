@@ -4,14 +4,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from server.constants import DEPLOYMENT_MODE
 from server.logger import logger
 from storage.database import a_session_maker
 from storage.lite_llm_manager import LiteLlmManager
 from storage.training_license_consent import TrainingLicenseConsent
-from storage.user import User
+from storage.user import ACCOUNT_TYPE_HUMAN, User
 
 ENABLE_TRAINING_LICENSE_OPT_IN = os.getenv(
     'ENABLE_TRAINING_LICENSE_OPT_IN', 'false'
@@ -50,14 +50,18 @@ class TrainingLicenseService:
 
     @staticmethod
     async def record_choice(
-        user_id: str, opted_in: bool, source: str
+        user_id: str,
+        opted_in: bool,
+        source: str,
+        recorded_at: datetime | None = None,
     ) -> TrainingLicenseStatus:
         async with a_session_maker() as session:
-            session.add(
-                TrainingLicenseConsent(
-                    user_id=uuid.UUID(user_id), opted_in=opted_in, source=source
-                )
+            consent = TrainingLicenseConsent(
+                user_id=uuid.UUID(user_id), opted_in=opted_in, source=source
             )
+            if recorded_at is not None:
+                consent.created_at = recorded_at
+            session.add(consent)
             await session.commit()
         logger.info(
             'training_license:choice_recorded',
@@ -109,6 +113,40 @@ class TrainingLicenseService:
             },
         )
         return True
+
+    @staticmethod
+    async def import_opt_in(
+        email: str, source: str, opted_in_at: datetime | None = None
+    ) -> tuple[str, bool]:
+        """Record an opt-in collected outside the app; returns (status, credits_granted)."""
+        async with a_session_maker() as session:
+            user_ids = (
+                await session.scalars(
+                    select(User.id).where(
+                        func.lower(User.email) == email.strip().lower(),
+                        User.account_type == ACCOUNT_TYPE_HUMAN,
+                    )
+                )
+            ).all()
+            if len(user_ids) != 1:
+                return ('no_account' if not user_ids else 'ambiguous'), False
+            user_id = user_ids[0]
+            already_imported = await session.scalar(
+                select(TrainingLicenseConsent.id)
+                .where(
+                    TrainingLicenseConsent.user_id == user_id,
+                    TrainingLicenseConsent.source == source,
+                )
+                .limit(1)
+            )
+        if already_imported is not None:
+            await TrainingLicenseService.grant_credits_once(str(user_id))
+            current = await TrainingLicenseService.get_status(str(user_id))
+            return 'already_recorded', current.credits_granted
+        current = await TrainingLicenseService.record_choice(
+            str(user_id), True, source, recorded_at=opted_in_at
+        )
+        return 'recorded', current.credits_granted
 
     @staticmethod
     async def org_received_training_credits(org_id: UUID) -> bool:
