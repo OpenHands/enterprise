@@ -140,55 +140,16 @@ async def test_opting_in_again_restores_only_the_unspent_credits(
 
 
 @pytest.mark.asyncio
-async def test_free_tier_returns_when_nothing_is_left(db, budget, create_user):
+async def test_using_up_the_credits_ends_the_free_tier(db, budget, create_user):
     user_id = str(create_user().id)
 
     await TrainingLicenseService.record_choice(user_id, True, 'settings')
     budget.spend = 100.0
     await TrainingLicenseService.record_choice(user_id, False, 'settings')
-
-    assert budget.updates == [100.0, 0.0]
-    assert budget.max_budget is None
-
-
-@pytest.mark.asyncio
-async def test_free_tier_returns_when_the_credits_run_out_while_opted_in(
-    db, budget, create_user
-):
-    user_id = str(create_user().id)
     await TrainingLicenseService.record_choice(user_id, True, 'settings')
-    budget.spend = 100.0
 
-    assert await TrainingLicenseService.return_spent_free_tier_users() == 1
-    assert await TrainingLicenseService.return_spent_free_tier_users() == 0
-
-    assert budget.updates == [100.0, 0.0]
-    assert budget.max_budget is None
-    current = await TrainingLicenseService.get_status(user_id)
-    assert current.opted_in and not current.credits_granted
-    assert current.credit_amount == 0
-    await TrainingLicenseService.record_choice(user_id, False, 'settings')
-    await TrainingLicenseService.record_choice(user_id, True, 'settings')
-    assert budget.updates == [100.0, 0.0]
-
-
-@pytest.mark.asyncio
-async def test_the_sweep_leaves_a_remaining_balance_alone(db, budget, create_user):
-    await TrainingLicenseService.record_choice(str(create_user().id), True, 'settings')
-    budget.spend = 99.5
-
-    assert await TrainingLicenseService.return_spent_free_tier_users() == 0
     assert budget.updates == [100.0]
-
-
-@pytest.mark.asyncio
-async def test_the_sweep_leaves_paid_workspaces_alone(db, budget, create_user):
-    budget.max_budget = budget.spend = 20.0
-    await TrainingLicenseService.record_choice(str(create_user().id), True, 'settings')
-    budget.spend = 120.0
-
-    assert await TrainingLicenseService.return_spent_free_tier_users() == 0
-    assert budget.updates == [120.0]
+    assert budget.max_budget == 100.0
 
 
 @pytest.mark.asyncio

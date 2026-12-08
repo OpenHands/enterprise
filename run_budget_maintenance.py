@@ -10,7 +10,6 @@ from server.logger import logger
 from server.maintenance_task_processor.org_budget_maintenance_processor import (
     OrgBudgetMaintenanceProcessor,
 )
-from server.services.training_license_service import TrainingLicenseService
 from storage.database import session_maker
 from storage.maintenance_task import MaintenanceTask, MaintenanceTaskStatus
 from storage.org_budget_settings import OrgBudgetSettings
@@ -97,13 +96,6 @@ async def run() -> None:
         logger.info('Enqueued org budget maintenance tasks', extra={'orgs': total})
     else:
         logger.info('No org budget settings found; skipping maintenance enqueue')
-
-    returned = await TrainingLicenseService.return_spent_free_tier_users()
-    if returned:
-        logger.info(
-            'Returned users with spent opt-in credits to the free tier',
-            extra={'users': returned},
-        )
 
     await run_maintenance_tasks.main()
 
