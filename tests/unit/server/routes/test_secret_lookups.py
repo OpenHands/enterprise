@@ -325,8 +325,16 @@ async def test_signs_one_reference_per_name_and_lists_the_rest(
     _assert_no_values(response.model_dump_json())
     _assert_no_values(caplog.text)
     signed = [r for r in caplog.records if r.message == 'service:secret_lookups_signed']
-    assert signed[-1].purpose == 'plugin_source'
-    assert signed[-1].missing == response.missing
+    (audit_record,) = signed
+    assert audit_record.secret_count == len(response.secrets)
+    assert audit_record.missing_count == len(response.missing)
+    assert audit_record.bound_count == 0
+    assert audit_record.purpose_present is True
+    audit_fields = repr(vars(audit_record))
+    assert 'plugin_source' not in audit_fields
+    for name in [*response.secrets, *response.missing]:
+        assert name not in audit_fields
+    _assert_no_values(audit_fields)
 
 
 @pytest.mark.asyncio

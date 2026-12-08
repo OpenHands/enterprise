@@ -427,7 +427,7 @@ class SecretLookupsRequest(BaseModel):
 
     names: list[str] = Field(min_length=1, max_length=MAX_NAMES)
     ttl_seconds: int = Field(default=DEFAULT_TTL_SECONDS, ge=1, le=MAX_TTL_SECONDS)
-    # For the audit log only.
+    # The audit log records only whether a purpose was supplied.
     purpose: str | None = Field(default=None, max_length=64)
     automation_id: str | None = Field(default=None, max_length=64)
     # Who will redeem GitLab provider references (OHE-4328): the automations
@@ -544,14 +544,14 @@ async def create_secret_lookups(
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=request.ttl_seconds)
     consumer = request.automation_consumer
     references: dict[str, SecretLookupReference] = {}
-    bound: list[str] = []
+    bound_count = 0
     for name, target in targets.items():
         signed = await bind_gitlab_provider_target(
             target, consumer, sandbox_id=request.sandbox_id
         )
         is_bound = CONSUMER_CLAIM in signed.claims
         if is_bound:
-            bound.append(name)
+            bound_count += 1
         references[name] = SecretLookupReference(
             kind=target.kind,
             provider=target.provider,
@@ -573,14 +573,14 @@ async def create_secret_lookups(
             'service_id': service_id,
             'user_id': principal_id,
             'org_id': str(org_id),
-            'secret_names': sorted(references),
-            'missing': missing,
+            'secret_count': len(references),
+            'missing_count': len(missing),
             'ttl_seconds': request.ttl_seconds,
-            'purpose': request.purpose,
+            'purpose_present': request.purpose is not None,
             'automation_id': request.automation_id,
             'consumer': consumer,
             'consumer_sandbox_id': request.sandbox_id,
-            'bound_names': sorted(bound),
+            'bound_count': bound_count,
         },
     )
 
