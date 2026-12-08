@@ -14,6 +14,7 @@ export type AuthProviderPresetKey =
   | "okta"
   | "oauth"
   | "github"
+  | "github_enterprise"
   | "gitlab"
   | "bitbucket"
   | "bitbucket_data_center"
@@ -46,7 +47,7 @@ function oauthDetails(
     | "named_secret"
     | "attribute_mapping"
   > &
-    Partial<Pick<OAuthProviderDetails, "attribute_mapping">>,
+    Partial<Pick<OAuthProviderDetails, "attribute_mapping" | "named_secret">>,
 ): OAuthProviderDetails {
   return {
     kind: "OAuthProviderDetails",
@@ -140,6 +141,24 @@ export const AUTH_PROVIDER_PRESETS: AuthProviderPreset[] = [
         token_url: "https://github.com/login/oauth/access_token",
         userinfo_url: "https://api.github.com/user",
         scopes: ["repo", "user:email", "workflow"],
+      }),
+    },
+  },
+  {
+    key: "github_enterprise",
+    label: I18nKey.SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE,
+    params: {
+      ...LOGIN_DEFAULTS,
+      title: "Log in with GitHub Enterprise",
+      icon: whiteIcon(githubLogo),
+      color: "#9E28B0",
+      details: oauthDetails({
+        provider_type: "github",
+        authorization_url: "https://PLACEHOLDER/login/oauth/authorize",
+        token_url: "https://PLACEHOLDER/login/oauth/access_token",
+        userinfo_url: "https://PLACEHOLDER/api/v3/user",
+        scopes: ["repo", "user:email", "workflow"],
+        named_secret: "GITHUB_ENTERPRISE_TOKEN",
       }),
     },
   },
