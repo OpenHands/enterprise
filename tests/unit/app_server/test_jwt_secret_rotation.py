@@ -138,3 +138,17 @@ def test_recovery_material_cannot_also_be_a_fallback(monkeypatch, tmp_path):
 
     with pytest.raises(ValueError, match='JWT recovery key'):
         get_default_encryption_keys(tmp_path)
+
+
+def test_valid_signature_does_not_allow_an_unknown_kid(rotation):
+    _, _, promoted = rotation
+    primary = promoted.get_key(promoted.default_key_id)
+    token = jwt.encode(
+        {'aud': AUDIENCE.value},
+        primary.key.get_secret_value(),
+        algorithm='HS256',
+        headers={'kid': 'unconfigured-key'},
+    )
+
+    with pytest.raises(ValueError, match='unknown key ID'):
+        promoted.verify_jws_token(token, audience=AUDIENCE)
