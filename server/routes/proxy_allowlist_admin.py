@@ -1,11 +1,12 @@
-"""Super-admin CRUD for the MCP server allowlist (OHE-4336).
+"""Super-admin CRUD for the proxy allowlist (OHE-4336).
 
-The app server connects to an MCP server for the connection test, the OAuth
-install flow and the call-tool route only when the server's URL matches an
-enabled row here (see ``server.services.mcp_server_allowlist``). Servers outside
-the list are still saved and used from sandboxes.
+Where the app server proxies a request to a user-supplied URL, it connects only
+when the URL matches an enabled row here for that feature's purpose (see
+``server.services.proxy_allowlist``). The ``mcp`` purpose covers the MCP
+connection test, OAuth install flow and call-tool route; MCP servers outside the
+list are still saved and used from sandboxes.
 
-Every endpoint requires ``Permission.MANAGE_MCP_ALLOWLIST``, granted only to the
+Every endpoint requires ``Permission.MANAGE_PROXY_ALLOWLIST``, granted only to the
 ``superadmin`` super role. Each change is recorded in the audit log.
 """
 
@@ -14,7 +15,15 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel, Field
 
 from server.auth.authorization import Permission, require_permission
@@ -28,36 +37,46 @@ from server.routes.admin_pagination import (
     parse_page_offset,
 )
 from server.services.audit_service import (
-    CATEGORY_MCP,
-    MCP_ALLOWLIST_CREATED,
-    MCP_ALLOWLIST_DELETED,
-    MCP_ALLOWLIST_UPDATED,
-    TARGET_MCP_ALLOWLIST_ENTRY,
+    CATEGORY_PROXY,
+    PROXY_ALLOWLIST_CREATED,
+    PROXY_ALLOWLIST_DELETED,
+    PROXY_ALLOWLIST_UPDATED,
+    TARGET_PROXY_ALLOWLIST_ENTRY,
     record_audit_event,
 )
-from server.services.mcp_server_allowlist import (
+from server.services.proxy_allowlist import (
     DEFAULT_PORTS,
-    InvalidMcpUrlError,
+    KNOWN_PURPOSES,
+    InvalidProxyUrlError,
     invalidate_allowlist_cache,
     normalize_host_pattern,
     normalize_path_prefix,
+    normalize_purpose,
     normalize_scheme,
 )
-from storage.mcp_server_allowlist import McpServerAllowlistEntry
-from storage.mcp_server_allowlist_store import (
+from storage.proxy_allowlist import ProxyAllowlistEntry
+from storage.proxy_allowlist_store import (
     AllowlistEntryExistsError,
-    McpServerAllowlistStore,
+    ProxyAllowlistStore,
 )
 
-mcp_allowlist_admin_router = APIRouter(
-    prefix='/api/admin/mcp-allowlist', tags=['Admin']
+proxy_allowlist_admin_router = APIRouter(
+    prefix='/api/admin/proxy-allowlist', tags=['Admin']
 )
 
-_AUDITED_FIELDS = ('scheme', 'host_pattern', 'port', 'path_prefix', 'enabled')
+_AUDITED_FIELDS = (
+    'purpose',
+    'scheme',
+    'host_pattern',
+    'port',
+    'path_prefix',
+    'enabled',
+)
 
 
 class AllowlistEntryResponse(BaseModel):
     id: int
+    purpose: str
     scheme: str
     host_pattern: str
     port: int
@@ -77,6 +96,13 @@ class AllowlistEntryListResponse(PageMeta):
 class AllowlistEntryRequest(BaseModel):
     """The editable fields of a row. ``PUT`` replaces all of them."""
 
+    purpose: str = Field(
+        description=(
+            'The proxying feature the row applies to; one of '
+            f'{", ".join(KNOWN_PURPOSES)}. A host approved for one purpose is '
+            'not approved for another.'
+        ),
+    )
     scheme: str = Field(default='https', description='`http` or `https`.')
     host_pattern: str = Field(
         description=(
@@ -99,7 +125,7 @@ class AllowlistEntryRequest(BaseModel):
     enabled: bool = True
 
 
-def _to_response(entry: McpServerAllowlistEntry) -> AllowlistEntryResponse:
+def _to_response(entry: ProxyAllowlistEntry) -> AllowlistEntryResponse:
     return AllowlistEntryResponse.model_validate(entry, from_attributes=True)
 
 
@@ -107,6 +133,7 @@ def _normalized_values(body: AllowlistEntryRequest) -> dict[str, Any]:
     try:
         scheme = normalize_scheme(body.scheme)
         return {
+            'purpose': normalize_purpose(body.purpose),
             'scheme': scheme,
             'host_pattern': normalize_host_pattern(body.host_pattern),
             'port': body.port or DEFAULT_PORTS[scheme],
@@ -114,7 +141,7 @@ def _normalized_values(body: AllowlistEntryRequest) -> dict[str, Any]:
             'description': (body.description or '').strip() or None,
             'enabled': body.enabled,
         }
-    except InvalidMcpUrlError as exc:
+    except InvalidProxyUrlError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
@@ -145,7 +172,7 @@ async def _audit(
     request: Request,
     user_id: str,
     action: str,
-    entry: McpServerAllowlistEntry,
+    entry: ProxyAllowlistEntry,
     changes: list[dict[str, Any]],
 ) -> None:
     await record_audit_event(
@@ -153,67 +180,68 @@ async def _audit(
         user_id=user_id,
         org_id=None,
         action=action,
-        category=CATEGORY_MCP,
-        target_type=TARGET_MCP_ALLOWLIST_ENTRY,
+        category=CATEGORY_PROXY,
+        target_type=TARGET_PROXY_ALLOWLIST_ENTRY,
         target_id=str(entry.id),
         target_name=f'{entry.scheme}://{entry.host_pattern}:{entry.port}{entry.path_prefix}',
         changes=changes,
     )
 
 
-@mcp_allowlist_admin_router.get('', response_model=AllowlistEntryListResponse)
+@proxy_allowlist_admin_router.get('', response_model=AllowlistEntryListResponse)
 async def list_allowlist_entries(
     page_id: PageIdQuery = None,
     limit: LimitQuery = DEFAULT_PAGE_SIZE,
     q: SearchQuery = None,
-    _: str = Depends(require_permission(Permission.MANAGE_MCP_ALLOWLIST)),
+    purpose: Annotated[
+        str | None, Query(description='Only rows for this purpose.')
+    ] = None,
+    _: str = Depends(require_permission(Permission.MANAGE_PROXY_ALLOWLIST)),
 ) -> AllowlistEntryListResponse:
     offset = parse_page_offset(page_id)
-    entries, total = await McpServerAllowlistStore.list_page(offset, limit, q)
+    entries, total = await ProxyAllowlistStore.list_page(offset, limit, q, purpose)
     return AllowlistEntryListResponse(
         items=[_to_response(entry) for entry in entries],
         **page_meta(total, offset, limit),
     )
 
 
-@mcp_allowlist_admin_router.post(
+@proxy_allowlist_admin_router.post(
     '', response_model=AllowlistEntryResponse, status_code=status.HTTP_201_CREATED
 )
 async def create_allowlist_entry(
     request: Request,
     body: AllowlistEntryRequest,
     user_id: Annotated[
-        str, Depends(require_permission(Permission.MANAGE_MCP_ALLOWLIST))
+        str, Depends(require_permission(Permission.MANAGE_PROXY_ALLOWLIST))
     ],
 ) -> AllowlistEntryResponse:
     values = _normalized_values(body)
     try:
-        entry = await McpServerAllowlistStore.create(values, created_by=user_id)
+        entry = await ProxyAllowlistStore.create(values, created_by=user_id)
     except AllowlistEntryExistsError as exc:
         raise _already_exists() from exc
     invalidate_allowlist_cache()
-    await _audit(request, user_id, MCP_ALLOWLIST_CREATED, entry, _changes({}, values))
+    await _audit(request, user_id, PROXY_ALLOWLIST_CREATED, entry, _changes({}, values))
     return _to_response(entry)
 
 
-@mcp_allowlist_admin_router.put('/{entry_id}', response_model=AllowlistEntryResponse)
+@proxy_allowlist_admin_router.put('/{entry_id}', response_model=AllowlistEntryResponse)
 async def update_allowlist_entry(
     request: Request,
     entry_id: int,
     body: AllowlistEntryRequest,
     user_id: Annotated[
-        str, Depends(require_permission(Permission.MANAGE_MCP_ALLOWLIST))
+        str, Depends(require_permission(Permission.MANAGE_PROXY_ALLOWLIST))
     ],
 ) -> AllowlistEntryResponse:
     values = _normalized_values(body)
-    existing = await McpServerAllowlistStore.get(entry_id)
+    existing = await ProxyAllowlistStore.get(entry_id)
     if existing is None:
         raise _not_found()
     old = {field: getattr(existing, field) for field in _AUDITED_FIELDS}
     try:
-        entry = await McpServerAllowlistStore.update(
-            entry_id, values, updated_by=user_id
-        )
+        entry = await ProxyAllowlistStore.update(entry_id, values, updated_by=user_id)
     except AllowlistEntryExistsError as exc:
         raise _already_exists() from exc
     if entry is None:
@@ -221,28 +249,28 @@ async def update_allowlist_entry(
     invalidate_allowlist_cache()
     changes = _changes(old, values)
     if changes:
-        await _audit(request, user_id, MCP_ALLOWLIST_UPDATED, entry, changes)
+        await _audit(request, user_id, PROXY_ALLOWLIST_UPDATED, entry, changes)
     return _to_response(entry)
 
 
-@mcp_allowlist_admin_router.delete(
+@proxy_allowlist_admin_router.delete(
     '/{entry_id}', status_code=status.HTTP_204_NO_CONTENT
 )
 async def delete_allowlist_entry(
     request: Request,
     entry_id: int,
     user_id: Annotated[
-        str, Depends(require_permission(Permission.MANAGE_MCP_ALLOWLIST))
+        str, Depends(require_permission(Permission.MANAGE_PROXY_ALLOWLIST))
     ],
 ) -> Response:
-    entry = await McpServerAllowlistStore.delete(entry_id)
+    entry = await ProxyAllowlistStore.delete(entry_id)
     if entry is None:
         raise _not_found()
     invalidate_allowlist_cache()
     await _audit(
         request,
         user_id,
-        MCP_ALLOWLIST_DELETED,
+        PROXY_ALLOWLIST_DELETED,
         entry,
         _changes({field: getattr(entry, field) for field in _AUDITED_FIELDS}, {}),
     )

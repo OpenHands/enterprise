@@ -164,7 +164,7 @@ class Permission(str, Enum):
 
     # Instance-level administration of the MCP servers the app server may
     # connect to (OHE-4336). Granted only to the ``superadmin`` super role.
-    MANAGE_MCP_ALLOWLIST = 'manage_mcp_allowlist'
+    MANAGE_PROXY_ALLOWLIST = 'manage_proxy_allowlist'
 
 
 class RoleName(str, Enum):
@@ -340,7 +340,7 @@ SUPER_ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.CREATE_SIGNUP_LINK,
             Permission.MANAGE_OAUTH_PROVIDERS,
             Permission.MANAGE_WARM_RUNTIMES,
-            Permission.MANAGE_MCP_ALLOWLIST,
+            Permission.MANAGE_PROXY_ALLOWLIST,
         ]
     ),
     RoleName.MEMBER: frozenset(),

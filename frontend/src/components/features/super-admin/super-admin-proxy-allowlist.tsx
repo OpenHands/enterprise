@@ -4,17 +4,17 @@ import { Plus } from "lucide-react";
 import { OrgModal } from "#/components/shared/modals/org-modal";
 import { Pagination } from "#/ui/pagination";
 import {
-  useCreateMcpAllowlistEntry,
-  useDeleteMcpAllowlistEntry,
-  useUpdateMcpAllowlistEntry,
-} from "#/hooks/mutation/use-mcp-allowlist-mutations";
-import { useSuperAdminMcpAllowlist } from "#/hooks/query/use-super-admin-mcp-allowlist";
+  useCreateProxyAllowlistEntry,
+  useDeleteProxyAllowlistEntry,
+  useUpdateProxyAllowlistEntry,
+} from "#/hooks/mutation/use-proxy-allowlist-mutations";
+import { useSuperAdminProxyAllowlist } from "#/hooks/query/use-super-admin-proxy-allowlist";
 import { useClampPage } from "#/hooks/use-clamp-page";
 import { useDebounce } from "#/hooks/use-debounce";
 import type {
-  McpAllowlistEntry,
-  McpAllowlistEntryFields,
-} from "#/api/mcp-allowlist-service/mcp-allowlist.types";
+  ProxyAllowlistEntry,
+  ProxyAllowlistEntryFields,
+} from "#/api/proxy-allowlist-service/proxy-allowlist.types";
 import { I18nKey } from "#/i18n/declaration";
 import {
   SUPER_ADMIN_NAV_ITEMS,
@@ -26,17 +26,21 @@ import {
   SuperAdminRowMenu,
   SuperAdminTable,
 } from "./super-admin-chrome";
+import { purposeLabel } from "./proxy-allowlist-purposes";
 import { SuperAdminSearchField } from "./super-admin-search-field";
-import { McpAllowlistEntryModal } from "./super-admin-mcp-allowlist-modal";
+import { ProxyAllowlistEntryModal } from "./super-admin-proxy-allowlist-modal";
 
 const PAGE_SIZE = 20;
 
 const navCopy = () =>
   SUPER_ADMIN_NAV_ITEMS.find(
-    (item) => item.to === SUPER_ADMIN_PATHS.mcpAllowlist,
+    (item) => item.to === SUPER_ADMIN_PATHS.proxyAllowlist,
   ) ?? SUPER_ADMIN_NAV_ITEMS[0];
 
-const entryFields = (entry: McpAllowlistEntry): McpAllowlistEntryFields => ({
+const entryFields = (
+  entry: ProxyAllowlistEntry,
+): ProxyAllowlistEntryFields => ({
+  purpose: entry.purpose,
   scheme: entry.scheme,
   host_pattern: entry.host_pattern,
   port: entry.port,
@@ -45,23 +49,23 @@ const entryFields = (entry: McpAllowlistEntry): McpAllowlistEntryFields => ({
   enabled: entry.enabled,
 });
 
-export function SuperAdminMcpAllowlist() {
+export function SuperAdminProxyAllowlist() {
   const { t } = useTranslation();
   const copy = navCopy();
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const debouncedQuery = useDebounce(query.trim(), 300);
-  const { data, isLoading, isError } = useSuperAdminMcpAllowlist({
+  const { data, isLoading, isError } = useSuperAdminProxyAllowlist({
     page,
     limit: PAGE_SIZE,
     q: debouncedQuery || undefined,
   });
-  const create = useCreateMcpAllowlistEntry();
-  const update = useUpdateMcpAllowlistEntry();
-  const remove = useDeleteMcpAllowlistEntry();
+  const create = useCreateProxyAllowlistEntry();
+  const update = useUpdateProxyAllowlistEntry();
+  const remove = useDeleteProxyAllowlistEntry();
   const [adding, setAdding] = useState(false);
-  const [toEdit, setToEdit] = useState<McpAllowlistEntry | null>(null);
-  const [toDelete, setToDelete] = useState<McpAllowlistEntry | null>(null);
+  const [toEdit, setToEdit] = useState<ProxyAllowlistEntry | null>(null);
+  const [toDelete, setToDelete] = useState<ProxyAllowlistEntry | null>(null);
 
   const totalPages = data ? Math.ceil(data.total / PAGE_SIZE) : 0;
   useClampPage(page, totalPages, setPage);
@@ -69,7 +73,7 @@ export function SuperAdminMcpAllowlist() {
   return (
     <div
       className="flex flex-col gap-4"
-      data-testid="super-admin-mcp-allowlist"
+      data-testid="super-admin-proxy-allowlist"
     >
       <SuperAdminPageHeader
         title={t(copy.text)}
@@ -78,21 +82,21 @@ export function SuperAdminMcpAllowlist() {
           <BrandButton
             type="button"
             variant="primary"
-            testId="super-admin-add-mcp-allowlist-entry"
+            testId="super-admin-add-proxy-allowlist-entry"
             startContent={<Plus className="h-4 w-4" />}
             onClick={() => setAdding(true)}
           >
-            {t(I18nKey.SUPER_ADMIN$ADD_MCP_ALLOWLIST_ENTRY)}
+            {t(I18nKey.SUPER_ADMIN$ADD_PROXY_ALLOWLIST_ENTRY)}
           </BrandButton>
         }
       />
       <p className="text-sm text-[var(--oh-muted)]">
-        {t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_HINT)}
+        {t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_HINT)}
       </p>
       <SuperAdminSearchField
-        testId="super-admin-mcp-allowlist-search"
+        testId="super-admin-proxy-allowlist-search"
         value={query}
-        placeholder={t(I18nKey.SUPER_ADMIN$SEARCH_MCP_ALLOWLIST)}
+        placeholder={t(I18nKey.SUPER_ADMIN$SEARCH_PROXY_ALLOWLIST)}
         onChange={(value) => {
           setQuery(value);
           setPage(1);
@@ -108,16 +112,22 @@ export function SuperAdminMcpAllowlist() {
           {t(I18nKey.SUPER_ADMIN$LOAD_ERROR)}
         </p>
       ) : null}
-      <SuperAdminTable<McpAllowlistEntry>
-        testId="super-admin-mcp-allowlist-table"
+      <SuperAdminTable<ProxyAllowlistEntry>
+        testId="super-admin-proxy-allowlist-table"
         rows={data?.items ?? []}
         getRowKey={(row) => String(row.id)}
-        empty={t(I18nKey.SUPER_ADMIN$EMPTY_MCP_ALLOWLIST)}
+        empty={t(I18nKey.SUPER_ADMIN$EMPTY_PROXY_ALLOWLIST)}
         columns={[
           {
+            key: "purpose",
+            header: t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_COL_PURPOSE),
+            className: "w-[12%]",
+            render: (row) => purposeLabel(t, row.purpose),
+          },
+          {
             key: "host",
-            header: t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_COL_HOST),
-            className: "w-[28%]",
+            header: t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_COL_HOST),
+            className: "w-[22%]",
             render: (row) => (
               <span className="block truncate" title={row.host_pattern}>
                 {row.scheme === "http" ? "http://" : ""}
@@ -127,8 +137,8 @@ export function SuperAdminMcpAllowlist() {
           },
           {
             key: "path",
-            header: t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_COL_PATH),
-            className: "w-[18%]",
+            header: t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_COL_PATH),
+            className: "w-[14%]",
             render: (row) => (
               <span className="block truncate" title={row.path_prefix}>
                 {row.path_prefix}
@@ -137,14 +147,14 @@ export function SuperAdminMcpAllowlist() {
           },
           {
             key: "port",
-            header: t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_COL_PORT),
+            header: t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_COL_PORT),
             className: "w-[8%]",
             render: (row) => row.port,
           },
           {
             key: "description",
-            header: t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_COL_DESCRIPTION),
-            className: "w-[26%]",
+            header: t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_COL_DESCRIPTION),
+            className: "w-[20%]",
             render: (row) => (
               <span className="block truncate" title={row.description ?? ""}>
                 {row.description ?? "—"}
@@ -153,12 +163,12 @@ export function SuperAdminMcpAllowlist() {
           },
           {
             key: "status",
-            header: t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_COL_STATUS),
+            header: t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_COL_STATUS),
             className: "w-[12%]",
             render: (row) =>
               row.enabled
-                ? t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_STATUS_ENABLED)
-                : t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_STATUS_DISABLED),
+                ? t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_STATUS_ENABLED)
+                : t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_STATUS_DISABLED),
           },
           {
             key: "actions",
@@ -166,21 +176,21 @@ export function SuperAdminMcpAllowlist() {
             className: "w-12 min-w-12 text-right",
             render: (row) => (
               <SuperAdminRowMenu
-                testId={`super-admin-mcp-allowlist-actions-${row.id}`}
+                testId={`super-admin-proxy-allowlist-actions-${row.id}`}
                 ariaLabel={t(I18nKey.SUPER_ADMIN$ROW_ACTIONS)}
                 items={[
                   {
                     label: t(I18nKey.BUTTON$EDIT),
-                    testId: `super-admin-mcp-allowlist-edit-${row.id}`,
+                    testId: `super-admin-proxy-allowlist-edit-${row.id}`,
                     onSelect: () => setToEdit(row),
                   },
                   {
                     label: t(
                       row.enabled
-                        ? I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_DISABLE
-                        : I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_ENABLE,
+                        ? I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_DISABLE
+                        : I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_ENABLE,
                     ),
-                    testId: `super-admin-mcp-allowlist-toggle-${row.id}`,
+                    testId: `super-admin-proxy-allowlist-toggle-${row.id}`,
                     onSelect: () =>
                       update.mutate({
                         ...entryFields(row),
@@ -190,7 +200,7 @@ export function SuperAdminMcpAllowlist() {
                   },
                   {
                     label: t(I18nKey.BUTTON$DELETE),
-                    testId: `super-admin-mcp-allowlist-delete-${row.id}`,
+                    testId: `super-admin-proxy-allowlist-delete-${row.id}`,
                     destructive: true,
                     onSelect: () => setToDelete(row),
                   },
@@ -208,7 +218,7 @@ export function SuperAdminMcpAllowlist() {
         />
       ) : null}
       {adding ? (
-        <McpAllowlistEntryModal
+        <ProxyAllowlistEntryModal
           isLoading={create.isPending}
           onSubmit={(fields) =>
             create.mutate(fields, { onSuccess: () => setAdding(false) })
@@ -217,7 +227,7 @@ export function SuperAdminMcpAllowlist() {
         />
       ) : null}
       {toEdit ? (
-        <McpAllowlistEntryModal
+        <ProxyAllowlistEntryModal
           entry={toEdit}
           isLoading={update.isPending}
           onSubmit={(fields) =>
@@ -231,11 +241,11 @@ export function SuperAdminMcpAllowlist() {
       ) : null}
       {toDelete ? (
         <OrgModal
-          testId="super-admin-mcp-allowlist-delete-confirm"
-          title={t(I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_DELETE_TITLE)}
+          testId="super-admin-proxy-allowlist-delete-confirm"
+          title={t(I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_DELETE_TITLE)}
           description={
             <Trans
-              i18nKey={I18nKey.SUPER_ADMIN$MCP_ALLOWLIST_DELETE_CONFIRM}
+              i18nKey={I18nKey.SUPER_ADMIN$PROXY_ALLOWLIST_DELETE_CONFIRM}
               values={{
                 name: `${toDelete.host_pattern}${toDelete.path_prefix}`,
               }}
@@ -244,8 +254,8 @@ export function SuperAdminMcpAllowlist() {
           }
           primaryButtonText={t(I18nKey.BUTTON$CONFIRM)}
           secondaryButtonText={t(I18nKey.BUTTON$CANCEL)}
-          primaryButtonTestId="super-admin-mcp-allowlist-delete-confirm-submit"
-          secondaryButtonTestId="super-admin-mcp-allowlist-delete-confirm-cancel"
+          primaryButtonTestId="super-admin-proxy-allowlist-delete-confirm-submit"
+          secondaryButtonTestId="super-admin-proxy-allowlist-delete-confirm-cancel"
           onPrimaryClick={() =>
             remove.mutate(
               { id: toDelete.id },

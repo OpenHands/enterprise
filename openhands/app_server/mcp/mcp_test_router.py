@@ -31,8 +31,9 @@ The probe makes the app-server pod open an outbound HTTP/SSE connection to a
 user-supplied URL, which is a server-side request forgery (SSRF) surface. The
 route therefore:
 
-- accepts only URLs that match a row of the MCP server allowlist
-  (``mcp_server_allowlist``, managed by super admins), checked on every call;
+- accepts only URLs that match a row of the proxy allowlist for the ``mcp``
+  purpose (``proxy_allowlist``, managed by super admins), checked on every
+  call;
 - accepts only ``http`` / ``https`` URLs;
 - connects only to public unicast addresses (``ssrf_guard``). The check runs
   when the connection is made, on the address the client then connects to, so
@@ -88,10 +89,11 @@ from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.skills.utils import expand_variable_references
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
-from server.services.mcp_server_allowlist import (
-    InvalidMcpUrlError,
-    McpUrlNotAllowedError,
-    ensure_mcp_url_allowed,
+from server.services.proxy_allowlist import (
+    PURPOSE_MCP,
+    InvalidProxyUrlError,
+    ProxyUrlNotAllowedError,
+    ensure_proxy_url_allowed,
 )
 
 _DEFAULT_SERVER_NAME = 'test-server'
@@ -437,12 +439,12 @@ async def _validate_probe_request(
         )
 
     try:
-        await ensure_mcp_url_allowed(request.resolved_server.url or '')
-    except InvalidMcpUrlError as exc:
+        await ensure_proxy_url_allowed(request.resolved_server.url or '', PURPOSE_MCP)
+    except InvalidProxyUrlError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
-    except McpUrlNotAllowedError as exc:
+    except ProxyUrlNotAllowedError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
         ) from exc
@@ -472,7 +474,7 @@ async def _validate_probe_request(
         'connection and timeout failures and for references to secrets that '
         'are not set; `stdio` servers and URLs that resolve to non-public '
         'addresses are rejected with 422, and URLs that are not on the '
-        'allowlist of approved MCP servers with 403.'
+        'proxy allowlist for MCP servers with 403.'
     ),
 )
 async def test_mcp_server(

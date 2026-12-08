@@ -5,30 +5,30 @@ import {
   type SuperAdminPage,
 } from "../super-admin-service/super-admin-service.api";
 import type {
-  McpAllowlistEntry,
-  McpAllowlistEntryFields,
-} from "./mcp-allowlist.types";
+  ProxyAllowlistEntry,
+  ProxyAllowlistEntryFields,
+} from "./proxy-allowlist.types";
 
-const BASE = "/api/admin/mcp-allowlist";
+const BASE = "/api/admin/proxy-allowlist";
 
-export const mcpAllowlistService = {
+export const proxyAllowlistService = {
   listEntries: async (params: SuperAdminListParams = {}) => {
-    const { data } = await openHands.get<SuperAdminPage<McpAllowlistEntry>>(
+    const { data } = await openHands.get<SuperAdminPage<ProxyAllowlistEntry>>(
       `${BASE}?${listQuery(params)}`,
     );
     return data;
   },
 
-  createEntry: async (fields: McpAllowlistEntryFields) => {
-    const { data } = await openHands.post<McpAllowlistEntry>(BASE, fields);
+  createEntry: async (fields: ProxyAllowlistEntryFields) => {
+    const { data } = await openHands.post<ProxyAllowlistEntry>(BASE, fields);
     return data;
   },
 
   updateEntry: async ({
     id,
     ...fields
-  }: McpAllowlistEntryFields & { id: number }) => {
-    const { data } = await openHands.put<McpAllowlistEntry>(
+  }: ProxyAllowlistEntryFields & { id: number }) => {
+    const { data } = await openHands.put<ProxyAllowlistEntry>(
       `${BASE}/${id}`,
       fields,
     );

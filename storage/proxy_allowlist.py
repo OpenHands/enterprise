@@ -1,13 +1,15 @@
-"""MCP server URLs the app server may connect to (OHE-4336).
+"""URLs the app server may connect to on a user's behalf (OHE-4336).
 
-The app server opens its own connection to an MCP server for the connection
-test, the OAuth install flow and the call-tool route. Those connections go only
-to URLs that match a row here, so a user cannot aim them at a host of their
-choosing. Servers outside the list still work from sandboxes.
+Wherever the app server proxies a request to a URL a user supplied, it connects
+only if the URL matches an enabled row here for that feature's ``purpose``, so
+a user cannot aim the connection at a host of their choosing. ``mcp`` is the
+first purpose: the MCP connection test, OAuth install flow and call-tool route
+(MCP servers outside the list still work from sandboxes). A host approved for
+one purpose is not approved for another.
 
-A row is a scheme, a host (exact, or one wildcard label such as
+A row is a purpose, a scheme, a host (exact, or one wildcard label such as
 ``*.mcp.example.com``), a port and a path prefix. ``server.services.
-mcp_server_allowlist`` does the matching.
+proxy_allowlist`` does the matching and knows the purposes.
 """
 
 from datetime import UTC, datetime
@@ -25,21 +27,28 @@ from sqlalchemy.orm import Mapped, mapped_column
 from storage.base import Base
 
 
-class McpServerAllowlistEntry(Base):
-    __tablename__ = 'mcp_server_allowlist'
+class ProxyAllowlistEntry(Base):
+    __tablename__ = 'proxy_allowlist'
     __table_args__ = (
         UniqueConstraint(
+            'purpose',
             'scheme',
             'host_pattern',
             'port',
             'path_prefix',
-            name='uq_mcp_server_allowlist_target',
+            name='uq_proxy_allowlist_target',
         ),
-        CheckConstraint("scheme IN ('http', 'https')", name='ck_mcp_allowlist_scheme'),
-        CheckConstraint('port BETWEEN 1 AND 65535', name='ck_mcp_allowlist_port'),
+        CheckConstraint(
+            "purpose ~ '^[a-z][a-z0-9_]*$'", name='ck_proxy_allowlist_purpose'
+        ),
+        CheckConstraint(
+            "scheme IN ('http', 'https')", name='ck_proxy_allowlist_scheme'
+        ),
+        CheckConstraint('port BETWEEN 1 AND 65535', name='ck_proxy_allowlist_port'),
     )
 
     id: Mapped[int] = mapped_column(Identity(), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False)
     scheme: Mapped[str] = mapped_column(String(5), nullable=False)
     host_pattern: Mapped[str] = mapped_column(String(253), nullable=False)
     port: Mapped[int] = mapped_column(Integer, nullable=False)

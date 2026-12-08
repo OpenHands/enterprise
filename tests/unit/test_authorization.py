@@ -1534,7 +1534,7 @@ class TestSuperRolePermissions:
                 Permission.MANAGE_FEATURE_FLAGS,
                 Permission.MANAGE_OAUTH_PROVIDERS,
                 Permission.MANAGE_WARM_RUNTIMES,
-                Permission.MANAGE_MCP_ALLOWLIST,
+                Permission.MANAGE_PROXY_ALLOWLIST,
                 Permission.MANAGE_ORG_QUOTA,
                 Permission.CREATE_SIGNUP_LINK,
             ]

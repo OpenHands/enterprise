@@ -2,8 +2,8 @@ from unittest.mock import patch
 
 import pytest
 
-from server.services.mcp_server_allowlist import invalidate_allowlist_cache
-from storage.mcp_server_allowlist_store import McpServerAllowlistStore
+from server.services.proxy_allowlist import PURPOSE_MCP, invalidate_allowlist_cache
+from storage.proxy_allowlist_store import ProxyAllowlistStore
 
 APPROVED_MCP_HOSTS = (
     '*.example.com',
@@ -22,12 +22,11 @@ async def approved_mcp_hosts(async_session_maker, monkeypatch):
     """
     monkeypatch.delenv('MCP_TEST_ALLOW_LOCAL_TARGETS', raising=False)
     invalidate_allowlist_cache()
-    with patch(
-        'storage.mcp_server_allowlist_store.a_session_maker', async_session_maker
-    ):
+    with patch('storage.proxy_allowlist_store.a_session_maker', async_session_maker):
         for host in APPROVED_MCP_HOSTS:
-            await McpServerAllowlistStore.create(
+            await ProxyAllowlistStore.create(
                 {
+                    'purpose': PURPOSE_MCP,
                     'scheme': 'https',
                     'host_pattern': host,
                     'port': 443,

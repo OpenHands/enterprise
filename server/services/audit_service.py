@@ -30,24 +30,24 @@ from storage.org_store import OrgStore
 
 CATEGORY_SECRET = 'secret'
 TARGET_ORG_SECRET = 'org_secret'
-CATEGORY_MCP = 'mcp'
-TARGET_MCP_ALLOWLIST_ENTRY = 'mcp_allowlist_entry'
+CATEGORY_PROXY = 'proxy'
+TARGET_PROXY_ALLOWLIST_ENTRY = 'proxy_allowlist_entry'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
 ORG_SECRET_VALUE_REPLACED = 'org.secret.value_replaced'
 ORG_SECRET_DELETED = 'org.secret.deleted'
 
-MCP_ALLOWLIST_CREATED = 'instance.mcp_allowlist.created'
-MCP_ALLOWLIST_UPDATED = 'instance.mcp_allowlist.updated'
-MCP_ALLOWLIST_DELETED = 'instance.mcp_allowlist.deleted'
+PROXY_ALLOWLIST_CREATED = 'instance.proxy_allowlist.created'
+PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
+PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
 
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
     TARGET_ORG_SECRET: frozenset({'name', 'value_version'}),
-    TARGET_MCP_ALLOWLIST_ENTRY: frozenset(
-        {'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
+    TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
+        {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
     ),
 }
 

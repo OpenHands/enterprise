@@ -1,9 +1,10 @@
-"""Add mcp_server_allowlist: the MCP server URLs the app server may connect to.
+"""Add proxy_allowlist: the URLs the app server may connect to for a user.
 
-The app server connects to an MCP server for the connection test, the OAuth
-install flow and the call-tool route. Those connections are limited to URLs
-that match a row here (OHE-4336). The table starts with the remote servers of
-the extensions integration catalog; a super admin adds the rest.
+Where the app server proxies a request to a user-supplied URL, the connection is
+limited to URLs that match an enabled row for that feature's purpose (OHE-4336).
+The first purpose is ``mcp`` (the MCP connection test, OAuth install flow and
+call-tool route). The table starts with the remote servers of the extensions
+integration catalog under that purpose; a super admin adds the rest.
 
 Revision ID: 238
 Revises: 237
@@ -21,7 +22,8 @@ down_revision: str | None = '237'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-# (host_pattern, path_prefix, description). Every entry is https on port 443.
+# (host_pattern, path_prefix, description). Every entry is https on port 443,
+# purpose ``mcp``.
 _SEED: list[tuple[str, str, str]] = [
     ('api.githubcopilot.com', '/mcp', 'GitHub'),
     ('api.salesforce.com', '/platform/mcp', 'Salesforce'),
@@ -50,8 +52,9 @@ _SEED: list[tuple[str, str, str]] = [
 
 def upgrade() -> None:
     table = op.create_table(
-        'mcp_server_allowlist',
+        'proxy_allowlist',
         sa.Column('id', sa.Integer(), sa.Identity(), primary_key=True),
+        sa.Column('purpose', sa.String(32), nullable=False),
         sa.Column('scheme', sa.String(5), nullable=False),
         sa.Column('host_pattern', sa.String(253), nullable=False),
         sa.Column('port', sa.Integer(), nullable=False),
@@ -63,22 +66,27 @@ def upgrade() -> None:
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
         sa.UniqueConstraint(
+            'purpose',
             'scheme',
             'host_pattern',
             'port',
             'path_prefix',
-            name='uq_mcp_server_allowlist_target',
+            name='uq_proxy_allowlist_target',
         ),
         sa.CheckConstraint(
-            "scheme IN ('http', 'https')", name='ck_mcp_allowlist_scheme'
+            "purpose ~ '^[a-z][a-z0-9_]*$'", name='ck_proxy_allowlist_purpose'
         ),
-        sa.CheckConstraint('port BETWEEN 1 AND 65535', name='ck_mcp_allowlist_port'),
+        sa.CheckConstraint(
+            "scheme IN ('http', 'https')", name='ck_proxy_allowlist_scheme'
+        ),
+        sa.CheckConstraint('port BETWEEN 1 AND 65535', name='ck_proxy_allowlist_port'),
     )
     now = datetime.now(UTC)
     op.bulk_insert(
         table,
         [
             {
+                'purpose': 'mcp',
                 'scheme': 'https',
                 'host_pattern': host,
                 'port': 443,
@@ -94,4 +102,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table('mcp_server_allowlist')
+    op.drop_table('proxy_allowlist')

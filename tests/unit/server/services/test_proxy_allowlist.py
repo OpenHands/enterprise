@@ -1,4 +1,4 @@
-"""Matching MCP server URLs against the allowlist rules, and the service on the
+"""Matching proxied URLs against the allowlist rules, and the service on the
 real table (the seeded rows included)."""
 
 import importlib.util
@@ -7,19 +7,21 @@ from unittest.mock import patch
 
 import pytest
 
-from server.services import mcp_server_allowlist as allowlist
-from server.services.mcp_server_allowlist import (
+from server.services import proxy_allowlist as allowlist
+from server.services.proxy_allowlist import (
+    PURPOSE_MCP,
     AllowlistRule,
-    InvalidMcpUrlError,
-    McpUrlNotAllowedError,
-    ensure_mcp_url_allowed,
+    InvalidProxyUrlError,
+    ProxyUrlNotAllowedError,
+    ensure_proxy_url_allowed,
     invalidate_allowlist_cache,
     normalize_host_pattern,
     normalize_path_prefix,
+    normalize_purpose,
     normalize_url,
     rule_matches,
 )
-from storage.mcp_server_allowlist_store import McpServerAllowlistStore
+from storage.proxy_allowlist_store import ProxyAllowlistStore
 
 
 def _rule(host: str, path: str = '/', scheme: str = 'https', port: int = 443):
@@ -89,7 +91,7 @@ def test_other_hosts_schemes_and_ports_do_not_match(url):
     ],
 )
 def test_urls_that_parsers_could_read_differently_are_rejected(url):
-    with pytest.raises(InvalidMcpUrlError):
+    with pytest.raises(InvalidProxyUrlError):
         normalize_url(url)
 
 
@@ -179,7 +181,7 @@ def test_host_patterns_are_normalized(pattern, normalized):
     ],
 )
 def test_bad_host_patterns_are_refused(pattern):
-    with pytest.raises(InvalidMcpUrlError):
+    with pytest.raises(InvalidProxyUrlError):
         normalize_host_pattern(pattern)
 
 
@@ -195,7 +197,7 @@ def test_path_prefixes_are_normalized(prefix, normalized):
     'prefix', ['mcp', '/a/../b', '/a?x=1', '/a#b', '/a\\b', '/a%2fb']
 )
 def test_bad_path_prefixes_are_refused(prefix):
-    with pytest.raises(InvalidMcpUrlError):
+    with pytest.raises(InvalidProxyUrlError):
         normalize_path_prefix(prefix)
 
 
@@ -204,9 +206,9 @@ def _migration_seed() -> list[tuple[str, str, str]]:
         Path(__file__).parents[4]
         / 'migrations'
         / 'versions'
-        / '238_add_mcp_server_allowlist.py'
+        / '238_add_proxy_allowlist.py'
     )
-    spec = importlib.util.spec_from_file_location('mcp_allowlist_migration', path)
+    spec = importlib.util.spec_from_file_location('proxy_allowlist_migration', path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -219,12 +221,11 @@ async def table(async_session_maker, monkeypatch):
     truncated after migrating, so the migration's rows are inserted here."""
     monkeypatch.delenv('MCP_TEST_ALLOW_LOCAL_TARGETS', raising=False)
     invalidate_allowlist_cache()
-    with patch(
-        'storage.mcp_server_allowlist_store.a_session_maker', async_session_maker
-    ):
+    with patch('storage.proxy_allowlist_store.a_session_maker', async_session_maker):
         for host, path, description in _migration_seed():
-            await McpServerAllowlistStore.create(
+            await ProxyAllowlistStore.create(
                 {
+                    'purpose': PURPOSE_MCP,
                     'scheme': 'https',
                     'host_pattern': host,
                     'port': 443,
@@ -251,7 +252,7 @@ async def table(async_session_maker, monkeypatch):
     ],
 )
 async def test_the_servers_of_the_integration_catalog_are_seeded(table, url):
-    await ensure_mcp_url_allowed(url)
+    await ensure_proxy_url_allowed(url, PURPOSE_MCP)
 
 
 @pytest.mark.parametrize(
@@ -269,13 +270,15 @@ async def test_the_servers_of_the_integration_catalog_are_seeded(table, url):
     ],
 )
 async def test_other_urls_are_refused(table, url):
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed(url)
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed(url, PURPOSE_MCP)
 
 
 async def test_an_invalid_url_is_reported_without_echoing_it(table):
-    with pytest.raises(InvalidMcpUrlError) as exc_info:
-        await ensure_mcp_url_allowed('https://user:s3cret@mcp.atlassian.com/mcp')
+    with pytest.raises(InvalidProxyUrlError) as exc_info:
+        await ensure_proxy_url_allowed(
+            'https://user:s3cret@mcp.atlassian.com/mcp', PURPOSE_MCP
+        )
 
     assert 's3cret' not in str(exc_info.value)
 
@@ -284,11 +287,12 @@ async def test_an_entry_the_super_admin_adds_takes_effect_after_the_cache_expire
     table,
 ):
     url = 'https://mcp.corp.example/mcp'
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed(url)
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed(url, PURPOSE_MCP)
 
-    await McpServerAllowlistStore.create(
+    await ProxyAllowlistStore.create(
         {
+            'purpose': PURPOSE_MCP,
             'scheme': 'https',
             'host_pattern': 'mcp.corp.example',
             'port': 443,
@@ -298,22 +302,24 @@ async def test_an_entry_the_super_admin_adds_takes_effect_after_the_cache_expire
         },
         created_by='admin',
     )
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed(url)  # still cached
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed(url, PURPOSE_MCP)  # still cached
 
     invalidate_allowlist_cache()
-    await ensure_mcp_url_allowed(url)
+    await ensure_proxy_url_allowed(url, PURPOSE_MCP)
 
 
 async def test_the_cache_expires(table, monkeypatch):
-    await ensure_mcp_url_allowed('https://mcp.linear.app/mcp')
+    await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', PURPOSE_MCP)
     [linear] = [
         entry
-        for entry in await McpServerAllowlistStore.list_enabled()
+        for entry in await ProxyAllowlistStore.list_enabled()
         if entry.host_pattern == 'mcp.linear.app'
     ]
-    await McpServerAllowlistStore.delete(linear.id)
-    await ensure_mcp_url_allowed('https://mcp.linear.app/mcp')  # still cached
+    await ProxyAllowlistStore.delete(linear.id)
+    await ensure_proxy_url_allowed(
+        'https://mcp.linear.app/mcp', PURPOSE_MCP
+    )  # still cached
 
     real_monotonic = allowlist.time.monotonic()
     monkeypatch.setattr(
@@ -322,36 +328,66 @@ async def test_the_cache_expires(table, monkeypatch):
         lambda: real_monotonic + allowlist.CACHE_TTL_SECONDS + 1,
     )
 
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed('https://mcp.linear.app/mcp')
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', PURPOSE_MCP)
 
 
 async def test_a_disabled_entry_does_not_match(table):
     [linear] = [
         entry
-        for entry in await McpServerAllowlistStore.list_enabled()
+        for entry in await ProxyAllowlistStore.list_enabled()
         if entry.host_pattern == 'mcp.linear.app'
     ]
-    await McpServerAllowlistStore.update(
-        linear.id, {'enabled': False}, updated_by='admin'
-    )
+    await ProxyAllowlistStore.update(linear.id, {'enabled': False}, updated_by='admin')
     invalidate_allowlist_cache()
 
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed('https://mcp.linear.app/mcp')
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', PURPOSE_MCP)
 
 
 async def test_the_development_switch_skips_the_check(table, monkeypatch):
     monkeypatch.setenv('MCP_TEST_ALLOW_LOCAL_TARGETS', 'true')
 
-    await ensure_mcp_url_allowed('http://localhost:3000/mcp')
+    await ensure_proxy_url_allowed('http://localhost:3000/mcp', PURPOSE_MCP)
 
 
 async def test_every_seeded_row_passes_the_validation_an_admin_edit_would(table):
-    entries = await McpServerAllowlistStore.list_enabled()
+    entries = await ProxyAllowlistStore.list_enabled()
 
     assert len(entries) > 15
     for entry in entries:
         assert normalize_host_pattern(entry.host_pattern) == entry.host_pattern
         assert normalize_path_prefix(entry.path_prefix) == entry.path_prefix
         assert (entry.scheme, entry.port) == ('https', 443)
+
+
+async def test_a_host_approved_for_another_purpose_is_not_approved_for_mcp(table):
+    url = 'https://proxy.corp.example/x'
+    await ProxyAllowlistStore.create(
+        {
+            'purpose': 'other_feature',
+            'scheme': 'https',
+            'host_pattern': 'proxy.corp.example',
+            'port': 443,
+            'path_prefix': '/',
+            'description': None,
+            'enabled': True,
+        },
+        created_by='admin',
+    )
+    invalidate_allowlist_cache()
+
+    await ensure_proxy_url_allowed(url, 'other_feature')
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed(url, PURPOSE_MCP)
+
+
+async def test_a_purpose_with_no_rows_allows_nothing(table):
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', 'other_feature')
+
+
+def test_only_known_purposes_are_accepted():
+    assert normalize_purpose(' MCP ') == PURPOSE_MCP
+    with pytest.raises(InvalidProxyUrlError):
+        normalize_purpose('everything')

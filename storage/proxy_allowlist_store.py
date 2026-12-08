@@ -1,4 +1,4 @@
-"""Database operations for the MCP server allowlist."""
+"""Database operations for the proxy allowlist."""
 
 from __future__ import annotations
 
@@ -8,39 +8,37 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from storage.database import a_session_maker
-from storage.mcp_server_allowlist import McpServerAllowlistEntry
+from storage.proxy_allowlist import ProxyAllowlistEntry
 
 
 class AllowlistEntryExistsError(Exception):
     pass
 
 
-class McpServerAllowlistStore:
+class ProxyAllowlistStore:
     """Every method opens its own session and commits what it changes."""
 
     @staticmethod
-    async def list_enabled() -> Sequence[McpServerAllowlistEntry]:
+    async def list_enabled() -> Sequence[ProxyAllowlistEntry]:
         async with a_session_maker() as session:
             result = await session.execute(
-                select(McpServerAllowlistEntry).where(McpServerAllowlistEntry.enabled)
+                select(ProxyAllowlistEntry).where(ProxyAllowlistEntry.enabled)
             )
             return result.scalars().all()
 
     @staticmethod
     async def list_page(
-        offset: int, limit: int, query: str | None
-    ) -> tuple[Sequence[McpServerAllowlistEntry], int]:
-        """One page ordered by host then path, and the total that match ``query``."""
-        match = select(McpServerAllowlistEntry)
+        offset: int, limit: int, query: str | None, purpose: str | None = None
+    ) -> tuple[Sequence[ProxyAllowlistEntry], int]:
+        """One page ordered by host then path, and the total that match the filters."""
+        match = select(ProxyAllowlistEntry)
+        if purpose:
+            match = match.where(ProxyAllowlistEntry.purpose == purpose)
         if query:
             match = match.where(
                 or_(
-                    McpServerAllowlistEntry.host_pattern.icontains(
-                        query, autoescape=True
-                    ),
-                    McpServerAllowlistEntry.description.icontains(
-                        query, autoescape=True
-                    ),
+                    ProxyAllowlistEntry.host_pattern.icontains(query, autoescape=True),
+                    ProxyAllowlistEntry.description.icontains(query, autoescape=True),
                 )
             )
         async with a_session_maker() as session:
@@ -49,9 +47,10 @@ class McpServerAllowlistStore:
             )
             result = await session.execute(
                 match.order_by(
-                    McpServerAllowlistEntry.host_pattern,
-                    McpServerAllowlistEntry.path_prefix,
-                    McpServerAllowlistEntry.id,
+                    ProxyAllowlistEntry.purpose,
+                    ProxyAllowlistEntry.host_pattern,
+                    ProxyAllowlistEntry.path_prefix,
+                    ProxyAllowlistEntry.id,
                 )
                 .offset(offset)
                 .limit(limit)
@@ -59,15 +58,13 @@ class McpServerAllowlistStore:
             return result.scalars().all(), total or 0
 
     @staticmethod
-    async def get(entry_id: int) -> McpServerAllowlistEntry | None:
+    async def get(entry_id: int) -> ProxyAllowlistEntry | None:
         async with a_session_maker() as session:
-            return await session.get(McpServerAllowlistEntry, entry_id)
+            return await session.get(ProxyAllowlistEntry, entry_id)
 
     @staticmethod
-    async def create(
-        values: dict[str, Any], created_by: str
-    ) -> McpServerAllowlistEntry:
-        entry = McpServerAllowlistEntry(
+    async def create(values: dict[str, Any], created_by: str) -> ProxyAllowlistEntry:
+        entry = ProxyAllowlistEntry(
             **values, created_by=created_by, updated_by=created_by
         )
         async with a_session_maker() as session:
@@ -82,9 +79,9 @@ class McpServerAllowlistStore:
     @staticmethod
     async def update(
         entry_id: int, values: dict[str, Any], updated_by: str
-    ) -> McpServerAllowlistEntry | None:
+    ) -> ProxyAllowlistEntry | None:
         async with a_session_maker() as session:
-            entry = await session.get(McpServerAllowlistEntry, entry_id)
+            entry = await session.get(ProxyAllowlistEntry, entry_id)
             if entry is None:
                 return None
             for field, value in values.items():
@@ -98,9 +95,9 @@ class McpServerAllowlistStore:
             return entry
 
     @staticmethod
-    async def delete(entry_id: int) -> McpServerAllowlistEntry | None:
+    async def delete(entry_id: int) -> ProxyAllowlistEntry | None:
         async with a_session_maker() as session:
-            entry = await session.get(McpServerAllowlistEntry, entry_id)
+            entry = await session.get(ProxyAllowlistEntry, entry_id)
             if entry is None:
                 return None
             await session.delete(entry)

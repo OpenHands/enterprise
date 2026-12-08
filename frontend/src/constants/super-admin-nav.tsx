@@ -21,7 +21,7 @@ export const SUPER_ADMIN_PATHS = {
   instance: "/super-admin/instance",
   authProviders: "/super-admin/auth-providers",
   sandboxSpecs: "/super-admin/sandbox-specs",
-  mcpAllowlist: "/super-admin/mcp-servers",
+  proxyAllowlist: "/super-admin/proxy-allowlist",
   license: "/super-admin/license",
 } as const;
 
@@ -88,9 +88,9 @@ export const SUPER_ADMIN_NAV_ITEMS: SettingsNavItem[] = [
   },
   {
     icon: <Plug className="size-4" strokeWidth={2} aria-hidden />,
-    to: SUPER_ADMIN_PATHS.mcpAllowlist,
-    text: "SUPER_ADMIN$NAV_MCP_ALLOWLIST",
-    subtitle: "SUPER_ADMIN$MCP_ALLOWLIST_SUBLINE",
+    to: SUPER_ADMIN_PATHS.proxyAllowlist,
+    text: "SUPER_ADMIN$NAV_PROXY_ALLOWLIST",
+    subtitle: "SUPER_ADMIN$PROXY_ALLOWLIST_SUBLINE",
   },
   {
     icon: <BadgeCheck className="size-4" strokeWidth={2} aria-hidden />,

@@ -85,7 +85,7 @@ export default [
         "auth-providers/:providerId/users",
         "routes/super-admin-auth-provider-users.tsx",
       ),
-      route("mcp-servers", "routes/super-admin-mcp-allowlist.tsx"),
+      route("proxy-allowlist", "routes/super-admin-proxy-allowlist.tsx"),
       route("sandbox-specs", "routes/super-admin-sandbox-specs.tsx"),
       route("sandbox-specs/new", "routes/super-admin-sandbox-spec-edit.tsx", {
         id: "super-admin-sandbox-spec-new",

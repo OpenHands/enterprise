@@ -1,4 +1,4 @@
-"""Route-level tests for the super-admin MCP server allowlist API.
+"""Route-level tests for the super-admin proxy allowlist API.
 
 Authorization runs through the real ``require_permission`` and the table is the
 real one. The audit recorder is replaced by a spy: it writes through the
@@ -16,17 +16,19 @@ from sqlalchemy import select
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.user_auth.user_auth import AuthType
 from server.auth.saas_user_auth import SaasUserAuth
-from server.routes.mcp_allowlist_admin import mcp_allowlist_admin_router
-from server.services.mcp_server_allowlist import (
-    McpUrlNotAllowedError,
-    ensure_mcp_url_allowed,
+from server.routes.proxy_allowlist_admin import proxy_allowlist_admin_router
+from server.services.proxy_allowlist import (
+    PURPOSE_MCP,
+    ProxyUrlNotAllowedError,
+    ensure_proxy_url_allowed,
     invalidate_allowlist_cache,
 )
 from storage.audit_event import AuditEvent
 
-BASE = '/api/admin/mcp-allowlist'
+BASE = '/api/admin/proxy-allowlist'
 ADMIN_ID = str(uuid.uuid4())
 ENTRY = {
+    'purpose': 'mcp',
     'host_pattern': 'mcp.corp.example',
     'path_prefix': '/mcp',
     'description': 'Corp MCP',
@@ -36,7 +38,7 @@ ENTRY = {
 @pytest.fixture
 def audit():
     with patch(
-        'server.routes.mcp_allowlist_admin.record_audit_event', AsyncMock()
+        'server.routes.proxy_allowlist_admin.record_audit_event', AsyncMock()
     ) as spy:
         yield spy
 
@@ -46,11 +48,9 @@ def client(async_session_maker, audit, monkeypatch):
     monkeypatch.delenv('MCP_TEST_ALLOW_LOCAL_TARGETS', raising=False)
     invalidate_allowlist_cache()
     app = FastAPI()
-    app.include_router(mcp_allowlist_admin_router)
+    app.include_router(proxy_allowlist_admin_router)
     app.dependency_overrides[get_user_id] = lambda: ADMIN_ID
-    with patch(
-        'storage.mcp_server_allowlist_store.a_session_maker', async_session_maker
-    ):
+    with patch('storage.proxy_allowlist_store.a_session_maker', async_session_maker):
         yield AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
     invalidate_allowlist_cache()
 
@@ -95,6 +95,7 @@ async def test_create_normalizes_and_returns_the_entry(client, as_super_admin):
     response = await client.post(
         BASE,
         json={
+            'purpose': 'mcp',
             'host_pattern': ' MCP.Corp.Example. ',
             'path_prefix': '/mcp/',
             'description': ' Corp MCP ',
@@ -112,7 +113,8 @@ async def test_create_normalizes_and_returns_the_entry(client, as_super_admin):
 
 async def test_http_entries_default_to_port_80(client, as_super_admin):
     response = await client.post(
-        BASE, json={'scheme': 'http', 'host_pattern': 'mcp.corp.example'}
+        BASE,
+        json={'purpose': 'mcp', 'scheme': 'http', 'host_pattern': 'mcp.corp.example'},
     )
 
     assert response.json()['port'] == 80
@@ -120,12 +122,12 @@ async def test_http_entries_default_to_port_80(client, as_super_admin):
 
 async def test_create_takes_effect_at_once(client, as_super_admin):
     url = 'https://mcp.corp.example/mcp/v1'
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed(url)  # primes the cache
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed(url, PURPOSE_MCP)  # primes the cache
 
     await client.post(BASE, json=ENTRY)
 
-    await ensure_mcp_url_allowed(url)
+    await ensure_proxy_url_allowed(url, PURPOSE_MCP)
 
 
 @pytest.mark.parametrize(
@@ -141,12 +143,14 @@ async def test_create_takes_effect_at_once(client, as_super_admin):
         {'host_pattern': 'mcp.example.com', 'path_prefix': 'mcp'},
         {'host_pattern': 'mcp.example.com', 'port': 0},
         {'host_pattern': 'mcp.example.com', 'port': 70000},
+        {'host_pattern': 'mcp.example.com', 'purpose': 'everything'},
+        {'host_pattern': 'mcp.example.com', 'purpose': ''},
     ],
 )
 async def test_create_rejects_entries_the_matcher_cannot_use(
     client, as_super_admin, audit, body
 ):
-    response = await client.post(BASE, json=body)
+    response = await client.post(BASE, json={'purpose': 'mcp', **body})
 
     assert response.status_code == 422
     audit.assert_not_called()
@@ -166,7 +170,12 @@ async def test_create_rejects_a_duplicate(client, as_super_admin):
 async def test_list_is_paged_searched_and_ordered(client, as_super_admin):
     for host in ['c.example.com', 'a.example.com', 'b.other.test']:
         await client.post(
-            BASE, json={'host_pattern': host, 'description': f'srv {host}'}
+            BASE,
+            json={
+                'purpose': 'mcp',
+                'host_pattern': host,
+                'description': f'srv {host}',
+            },
         )
 
     first = (await client.get(BASE, params={'limit': 2})).json()
@@ -185,6 +194,22 @@ async def test_list_is_paged_searched_and_ordered(client, as_super_admin):
     assert wildcard_chars['total'] == 0
 
 
+async def test_list_can_be_limited_to_one_purpose(client, as_super_admin):
+    await client.post(BASE, json=ENTRY)
+
+    mcp = (await client.get(BASE, params={'purpose': 'mcp'})).json()
+    other = (await client.get(BASE, params={'purpose': 'other_feature'})).json()
+
+    assert (mcp['total'], other['total']) == (1, 0)
+    assert mcp['items'][0]['purpose'] == 'mcp'
+
+
+async def test_create_requires_a_purpose(client, as_super_admin):
+    response = await client.post(BASE, json={'host_pattern': 'mcp.example.com'})
+
+    assert response.status_code == 422
+
+
 async def test_list_rejects_a_malformed_page_id(client, as_super_admin):
     response = await client.get(BASE, params={'page_id': 'abc'})
 
@@ -197,6 +222,7 @@ async def test_update_replaces_the_editable_fields(client, as_super_admin):
     response = await client.put(
         f'{BASE}/{created["id"]}',
         json={
+            'purpose': 'mcp',
             'host_pattern': '*.mcp.corp.example',
             'path_prefix': '/',
             'enabled': False,
@@ -214,17 +240,21 @@ async def test_update_replaces_the_editable_fields(client, as_super_admin):
 
 async def test_a_disabled_entry_stops_matching_at_once(client, as_super_admin):
     created = (await client.post(BASE, json=ENTRY)).json()
-    await ensure_mcp_url_allowed('https://mcp.corp.example/mcp')  # primes the cache
+    await ensure_proxy_url_allowed(
+        'https://mcp.corp.example/mcp', PURPOSE_MCP
+    )  # primes the cache
 
     await client.put(f'{BASE}/{created["id"]}', json={**ENTRY, 'enabled': False})
 
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed('https://mcp.corp.example/mcp')
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed('https://mcp.corp.example/mcp', PURPOSE_MCP)
 
 
 async def test_update_to_another_entrys_target_conflicts(client, as_super_admin):
     await client.post(BASE, json=ENTRY)
-    other = (await client.post(BASE, json={'host_pattern': 'other.example.com'})).json()
+    other = (
+        await client.post(BASE, json={**ENTRY, 'host_pattern': 'other.example.com'})
+    ).json()
 
     response = await client.put(f'{BASE}/{other["id"]}', json=ENTRY)
 
@@ -238,14 +268,16 @@ async def test_update_and_delete_of_an_unknown_entry_are_404(client, as_super_ad
 
 async def test_delete_removes_the_entry_at_once(client, as_super_admin):
     created = (await client.post(BASE, json=ENTRY)).json()
-    await ensure_mcp_url_allowed('https://mcp.corp.example/mcp')  # primes the cache
+    await ensure_proxy_url_allowed(
+        'https://mcp.corp.example/mcp', PURPOSE_MCP
+    )  # primes the cache
 
     response = await client.delete(f'{BASE}/{created["id"]}')
 
     assert response.status_code == 204
     assert (await client.get(BASE)).json()['total'] == 0
-    with pytest.raises(McpUrlNotAllowedError):
-        await ensure_mcp_url_allowed('https://mcp.corp.example/mcp')
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed('https://mcp.corp.example/mcp', PURPOSE_MCP)
 
 
 async def test_changes_are_audited_without_an_org(client, as_super_admin, audit):
@@ -254,9 +286,9 @@ async def test_changes_are_audited_without_an_org(client, as_super_admin, audit)
     await client.delete(f'{BASE}/{created["id"]}')
 
     created_call, updated_call, deleted_call = audit.await_args_list
-    assert created_call.kwargs['action'] == 'instance.mcp_allowlist.created'
-    assert updated_call.kwargs['action'] == 'instance.mcp_allowlist.updated'
-    assert deleted_call.kwargs['action'] == 'instance.mcp_allowlist.deleted'
+    assert created_call.kwargs['action'] == 'instance.proxy_allowlist.created'
+    assert updated_call.kwargs['action'] == 'instance.proxy_allowlist.updated'
+    assert deleted_call.kwargs['action'] == 'instance.proxy_allowlist.deleted'
     for call in audit.await_args_list:
         assert call.kwargs['org_id'] is None
         assert call.kwargs['user_id'] == ADMIN_ID
@@ -266,6 +298,7 @@ async def test_changes_are_audited_without_an_org(client, as_super_admin, audit)
         {'field': 'enabled', 'old': True, 'new': False}
     ]
     assert {c['field'] for c in created_call.kwargs['changes']} == {
+        'purpose',
         'scheme',
         'host_pattern',
         'port',
@@ -303,17 +336,15 @@ async def test_the_recorded_event_reaches_the_audit_table(
     )
     invalidate_allowlist_cache()
     app = FastAPI()
-    app.include_router(mcp_allowlist_admin_router)
+    app.include_router(proxy_allowlist_admin_router)
     app.dependency_overrides[get_user_id] = lambda: ADMIN_ID
-    with patch(
-        'storage.mcp_server_allowlist_store.a_session_maker', async_session_maker
-    ):
+    with patch('storage.proxy_allowlist_store.a_session_maker', async_session_maker):
         client = AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
         created = (await client.post(BASE, json=ENTRY)).json()
 
     async with async_session_maker() as session:
         [event] = (await session.execute(select(AuditEvent))).scalars().all()
-    assert event.action == 'instance.mcp_allowlist.created'
+    assert event.action == 'instance.proxy_allowlist.created'
     assert event.org_id is None
     assert str(event.actor_user_id) == ADMIN_ID
     assert event.actor_email == 'root@acme.org'
