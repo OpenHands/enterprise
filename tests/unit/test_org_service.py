@@ -2267,7 +2267,7 @@ async def test_check_byor_export_enabled_returns_false_when_disabled_without_cre
             return_value=mock_org,
         ),
         patch(
-            'server.services.training_license_service.TrainingLicenseService.org_received_training_credits',
+            'server.services.training_license_service.TrainingLicenseService.org_holds_training_credits',
             AsyncMock(return_value=False),
         ),
         patch(
@@ -2306,7 +2306,7 @@ async def test_check_byor_export_enabled_ignores_training_license_credits():
             AsyncMock(return_value=mock_org),
         ),
         patch(
-            'server.services.training_license_service.TrainingLicenseService.org_received_training_credits',
+            'server.services.training_license_service.TrainingLicenseService.org_holds_training_credits',
             AsyncMock(return_value=True),
         ),
         patch(
@@ -2362,7 +2362,7 @@ async def test_check_byor_export_enabled_sets_flag_when_disabled_with_credits():
             return_value=mock_org,
         ),
         patch(
-            'server.services.training_license_service.TrainingLicenseService.org_received_training_credits',
+            'server.services.training_license_service.TrainingLicenseService.org_holds_training_credits',
             AsyncMock(return_value=False),
         ),
         patch(
@@ -2419,7 +2419,7 @@ async def test_check_byor_export_enabled_returns_false_when_billing_disabled_wit
             return_value=mock_org,
         ),
         patch(
-            'server.services.training_license_service.TrainingLicenseService.org_received_training_credits',
+            'server.services.training_license_service.TrainingLicenseService.org_holds_training_credits',
             AsyncMock(return_value=False),
         ),
         patch(

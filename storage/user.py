@@ -49,6 +49,7 @@ class User(Base):
     training_credits_granted_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True
     )
+    training_credits_spend_at_grant: Mapped[float | None] = mapped_column(nullable=True)
     first_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     enable_sound_notifications: Mapped[bool | None] = mapped_column(nullable=True)

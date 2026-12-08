@@ -1,4 +1,4 @@
-"""Record training-data licensing choices and the one-time credit grant.
+"""Record training-data licensing choices and the opt-in credit grant.
 
 Revision ID: 237
 Revises: 236
@@ -41,9 +41,14 @@ def upgrade() -> None:
         'user',
         sa.Column('training_credits_granted_at', sa.DateTime(), nullable=True),
     )
+    op.add_column(
+        'user',
+        sa.Column('training_credits_spend_at_grant', sa.Float(), nullable=True),
+    )
 
 
 def downgrade() -> None:
+    op.drop_column('user', 'training_credits_spend_at_grant')
     op.drop_column('user', 'training_credits_granted_at')
     op.drop_index(
         'ix_training_license_consent_user_id', table_name='training_license_consent'

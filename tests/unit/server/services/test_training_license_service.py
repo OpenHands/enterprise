@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import func, select
@@ -13,6 +13,27 @@ from server.services.training_license_service import (
 from storage.training_license_consent import TrainingLicenseConsent
 
 
+class FakeBudget:
+    def __init__(self, max_budget: float | None = None, spend: float = 0.0):
+        self.max_budget = max_budget
+        self.spend = spend
+        self.updates: list[float] = []
+        self.fail_next = 0
+
+    async def get_user_team_info(self, user_id, org_id):
+        return {'spend': self.spend}
+
+    def get_budget_from_team_info(self, team_info, user_id, org_id):
+        return self.max_budget, self.spend
+
+    async def update_team_and_users_budget(self, org_id, max_budget):
+        if self.fail_next:
+            self.fail_next -= 1
+            raise RuntimeError('LiteLLM down')
+        self.max_budget = max_budget
+        self.updates.append(max_budget)
+
+
 @pytest.fixture
 def db(async_session_maker):
     with patch.object(training_license_service, 'a_session_maker', async_session_maker):
@@ -20,25 +41,19 @@ def db(async_session_maker):
 
 
 @pytest.fixture
-def litellm():
+def budget():
+    fake = FakeBudget()
+    manager = training_license_service.LiteLlmManager
     with (
+        patch.object(manager, 'get_user_team_info', fake.get_user_team_info),
         patch.object(
-            training_license_service.LiteLlmManager,
-            'get_user_team_info',
-            AsyncMock(return_value={'spend': 2.5}),
+            manager, 'get_budget_from_team_info', fake.get_budget_from_team_info
         ),
         patch.object(
-            training_license_service.LiteLlmManager,
-            'get_budget_from_team_info',
-            MagicMock(return_value=(None, 2.5)),
+            manager, 'update_team_and_users_budget', fake.update_team_and_users_budget
         ),
-        patch.object(
-            training_license_service.LiteLlmManager,
-            'update_team_and_users_budget',
-            AsyncMock(),
-        ) as update,
     ):
-        yield update
+        yield fake
 
 
 async def _consent_rows(session_maker, user_id) -> int:
@@ -49,25 +64,59 @@ async def _consent_rows(session_maker, user_id) -> int:
 
 
 @pytest.mark.asyncio
-async def test_opting_in_grants_credits_once(db, litellm, create_user):
+async def test_opting_in_adds_credits_and_opting_out_removes_them(
+    db, budget, create_user
+):
     user = create_user()
     user_id = str(user.id)
+    budget.spend = 2.5
 
-    first = await TrainingLicenseService.record_choice(
-        user_id, True, 'terms_of_service'
-    )
-    await TrainingLicenseService.record_choice(user_id, False, 'settings')
+    opted_in = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    assert opted_in.opted_in and opted_in.credits_granted
+    assert await TrainingLicenseService.org_holds_training_credits(user.id)
+
+    opted_out = await TrainingLicenseService.record_choice(user_id, False, 'settings')
+    assert not opted_out.opted_in and not opted_out.credits_granted
+    assert not await TrainingLicenseService.org_holds_training_credits(user.id)
+
     again = await TrainingLicenseService.record_choice(user_id, True, 'settings')
-
-    assert first.opted_in and first.credits_granted
-    assert again.opted_in and again.credits_granted
-    litellm.assert_awaited_once_with(user_id, 102.5)
+    assert again.credits_granted
+    assert budget.updates == [102.5, 2.5, 102.5]
     assert await _consent_rows(db, user.id) == 3
-    assert await TrainingLicenseService.org_received_training_credits(user.id)
 
 
 @pytest.mark.asyncio
-async def test_opting_out_records_the_choice_without_credits(db, litellm, create_user):
+async def test_opting_out_keeps_purchased_credits(db, budget, create_user):
+    user_id = str(create_user().id)
+
+    await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    budget.spend = 30.0
+    budget.max_budget += 50.0
+    await TrainingLicenseService.record_choice(user_id, False, 'settings')
+
+    assert budget.updates == [100.0, 80.0]
+    assert budget.max_budget - budget.spend == 50.0
+
+
+@pytest.mark.asyncio
+async def test_opting_out_after_using_the_credits_removes_nothing(
+    db, budget, create_user
+):
+    user_id = str(create_user().id)
+
+    await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    budget.max_budget += 50.0
+    budget.spend = 120.0
+    current = await TrainingLicenseService.record_choice(user_id, False, 'settings')
+
+    assert budget.updates == [100.0]
+    assert not current.credits_granted
+
+
+@pytest.mark.asyncio
+async def test_opting_out_without_credits_records_only_the_choice(
+    db, budget, create_user
+):
     user = create_user()
 
     current = await TrainingLicenseService.record_choice(
@@ -75,36 +124,34 @@ async def test_opting_out_records_the_choice_without_credits(db, litellm, create
     )
 
     assert not current.opted_in and not current.credits_granted
-    litellm.assert_not_awaited()
+    assert budget.updates == []
     assert await _consent_rows(db, user.id) == 1
-    assert not await TrainingLicenseService.org_received_training_credits(user.id)
 
 
 @pytest.mark.asyncio
-async def test_a_failed_grant_is_retried_on_the_next_opt_in(db, litellm, create_user):
-    user = create_user()
-    user_id = str(user.id)
-    litellm.side_effect = [RuntimeError('LiteLLM down'), None]
+async def test_a_failed_grant_is_retried_on_the_next_opt_in(db, budget, create_user):
+    user_id = str(create_user().id)
+    budget.fail_next = 1
 
     failed = await TrainingLicenseService.record_choice(user_id, True, 'settings')
     retried = await TrainingLicenseService.record_choice(user_id, True, 'settings')
 
     assert failed.opted_in and not failed.credits_granted
     assert retried.credits_granted
-    assert litellm.await_count == 2
+    assert budget.updates == [100.0]
 
 
 @pytest.mark.asyncio
-async def test_unknown_budget_grants_nothing(db, litellm, create_user):
+async def test_unknown_budget_grants_nothing(db, budget, create_user):
     user = create_user()
     with patch.object(
         training_license_service.LiteLlmManager,
         'get_budget_from_team_info',
-        MagicMock(return_value=None),
+        lambda *args: None,
     ):
-        assert not await TrainingLicenseService.grant_credits_once(str(user.id))
-    litellm.assert_not_awaited()
-    assert not await TrainingLicenseService.grant_credits_once(str(uuid.uuid4()))
+        assert not await TrainingLicenseService.grant_credits(str(user.id))
+    assert budget.updates == []
+    assert not await TrainingLicenseService.grant_credits(str(uuid.uuid4()))
 
 
 @pytest.mark.parametrize(
@@ -120,7 +167,7 @@ def test_enabled_only_on_cloud_with_the_flag(mode, flag, expected):
 
 
 @pytest.mark.asyncio
-async def test_importing_an_outside_opt_in_records_it_once(db, litellm, create_user):
+async def test_importing_an_outside_opt_in_records_it_once(db, budget, create_user):
     user = create_user(email='member@example.com')
     opted_in_at = datetime(2026, 12, 9, 10, 30)
 
@@ -133,7 +180,7 @@ async def test_importing_an_outside_opt_in_records_it_once(db, litellm, create_u
 
     assert first == ('recorded', True)
     assert again == ('already_recorded', True)
-    litellm.assert_awaited_once()
+    assert budget.updates == [100.0]
     async with db() as session:
         rows = (
             await session.scalars(
@@ -148,7 +195,25 @@ async def test_importing_an_outside_opt_in_records_it_once(db, litellm, create_u
 
 
 @pytest.mark.asyncio
-async def test_importing_needs_exactly_one_matching_person(db, litellm, create_user):
+async def test_an_import_does_not_override_a_later_opt_out(db, budget, create_user):
+    user = create_user(email='member@example.com')
+    await TrainingLicenseService.record_choice(str(user.id), False, 'settings')
+
+    result = await TrainingLicenseService.import_opt_in(
+        'member@example.com', 'freetokens', datetime(2020, 1, 1)
+    )
+    rerun = await TrainingLicenseService.import_opt_in(
+        'member@example.com', 'freetokens', datetime(2020, 1, 1)
+    )
+
+    assert result == ('recorded', False)
+    assert rerun == ('already_recorded', False)
+    assert budget.updates == []
+    assert not (await TrainingLicenseService.get_status(str(user.id))).opted_in
+
+
+@pytest.mark.asyncio
+async def test_importing_needs_exactly_one_matching_person(db, budget, create_user):
     create_user(email='twice@example.com')
     create_user(email='twice@example.com')
 
@@ -158,4 +223,4 @@ async def test_importing_needs_exactly_one_matching_person(db, litellm, create_u
     assert await TrainingLicenseService.import_opt_in(
         'twice@example.com', 'freetokens'
     ) == ('ambiguous', False)
-    litellm.assert_not_awaited()
+    assert budget.updates == []
