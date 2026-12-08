@@ -4,7 +4,7 @@ import json
 from base64 import b64decode, b64encode
 from typing import Any
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from pydantic import BaseModel, SecretStr, TypeAdapter
 from sqlalchemy import JSON, String, TypeDecorator
 from sqlalchemy.engine.interfaces import Dialect
@@ -71,14 +71,18 @@ def encrypt_legacy_value(value: str | SecretStr) -> str:
         return b64encode(get_fernet().encrypt(value.encode())).decode()
 
 
-def get_fernet():
+def get_fernet() -> MultiFernet:
     global _fernet
     if _fernet is None:
         jwt_svc = get_jwt_service()
-        default_key = jwt_svc.get_key(jwt_svc._default_key_id)
-        secret = default_key.key.get_secret_value()
-        fernet_key = b64encode(hashlib.sha256(secret.encode()).digest())
-        _fernet = Fernet(fernet_key)
+        primary_id = jwt_svc.default_key_id
+        key_ids = [primary_id] + [
+            key_id for key_id in jwt_svc.key_ids if key_id != primary_id
+        ]
+        keys = [jwt_svc.get_key(key_id).key.get_secret_value() for key_id in key_ids]
+        _fernet = MultiFernet(
+            [Fernet(b64encode(hashlib.sha256(key.encode()).digest())) for key in keys]
+        )
     return _fernet
 
 

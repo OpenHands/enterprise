@@ -16,6 +16,7 @@ class EncryptionKey(BaseModel):
     id: str = Field(default_factory=lambda: base62.encodebytes(os.urandom(32)))
     key: SecretStr
     active: bool = True
+    verify_signatures: bool = True
     notes: str | None = None
     created_at: datetime.datetime = Field(default_factory=utc_now)
 
@@ -39,14 +40,32 @@ def get_default_encryption_keys(workspace_dir: Path) -> list[EncryptionKey]:
         # which is critical for multi-pod deployments where tokens may be
         # created by one pod and verified by another.
         key_id = base62.encodebytes(hashlib.sha256(jwt_secret.encode()).digest())
-        return [
-            EncryptionKey(
+        keys = {
+            key_id: EncryptionKey(
                 id=key_id,
                 key=SecretStr(jwt_secret),
-                active=True,
                 notes='jwt secret master key',
             )
-        ]
+        }
+        for env_name, verify_signatures in (
+            ('JWT_SECRET_FALLBACKS', True),
+            ('JWT_SECRET_RECOVERY_KEYS', False),
+        ):
+            for secret in filter(None, os.getenv(env_name, '').split(',')):
+                key_id = base62.encodebytes(hashlib.sha256(secret.encode()).digest())
+                if key_id in keys:
+                    if keys[key_id].verify_signatures != verify_signatures:
+                        raise ValueError(
+                            'A JWT recovery key cannot also be configured for verification'
+                        )
+                    continue
+                keys[key_id] = EncryptionKey(
+                    id=key_id,
+                    key=SecretStr(secret),
+                    active=False,
+                    verify_signatures=verify_signatures,
+                )
+        return list(keys.values())
 
     key_file = workspace_dir / '.keys'
     type_adapter: TypeAdapter[list[EncryptionKey]] = TypeAdapter(list[EncryptionKey])
