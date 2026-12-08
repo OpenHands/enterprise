@@ -11,7 +11,10 @@ from server.routes.training_license import (
     training_license_admin_router,
     training_license_router,
 )
-from server.services.training_license_service import TrainingLicenseStatus
+from server.services.training_license_service import (
+    CreditSyncError,
+    TrainingLicenseStatus,
+)
 
 USER_ID = '12345678-1234-5678-1234-567812345678'
 
@@ -55,6 +58,19 @@ async def test_settings_change_records_the_choice(client):
         'credit_amount': 100.0,
     }
     record.assert_awaited_once_with(USER_ID, True, source='settings')
+
+
+@pytest.mark.asyncio
+async def test_settings_change_reports_credits_that_could_not_be_updated(client):
+    record = AsyncMock(side_effect=CreditSyncError(USER_ID))
+    with (
+        patch.object(training_license, 'is_training_license_enabled', lambda: True),
+        patch.object(training_license.TrainingLicenseService, 'record_choice', record),
+    ):
+        async with client:
+            resp = await client.post('/api/training-license', json={'opted_in': True})
+
+    assert resp.status_code == 503
 
 
 @pytest.mark.asyncio

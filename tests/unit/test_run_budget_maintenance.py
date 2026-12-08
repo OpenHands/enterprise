@@ -2,6 +2,9 @@
 
 import ast
 import pathlib
+from unittest.mock import AsyncMock
+
+import pytest
 
 
 def _budget_maintenance_tree() -> ast.Module:
@@ -30,3 +33,21 @@ def test_run_budget_maintenance_sets_immediate_task_delay() -> None:
         'Budget maintenance tasks must set delay=0 for deployed DB schemas without '
         'a delay default'
     )
+
+
+@pytest.mark.asyncio
+async def test_run_budget_maintenance_retries_opt_in_credits(monkeypatch) -> None:
+    import run_budget_maintenance
+
+    sync = AsyncMock(return_value=0)
+    monkeypatch.setattr(run_budget_maintenance, 'enqueue_budget_tasks', lambda: 0)
+    monkeypatch.setattr(
+        run_budget_maintenance.run_maintenance_tasks, 'main', AsyncMock()
+    )
+    monkeypatch.setattr(
+        run_budget_maintenance.TrainingLicenseService, 'sync_unsettled_users', sync
+    )
+
+    await run_budget_maintenance.run()
+
+    sync.assert_awaited_once()

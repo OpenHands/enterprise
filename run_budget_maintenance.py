@@ -10,6 +10,7 @@ from server.logger import logger
 from server.maintenance_task_processor.org_budget_maintenance_processor import (
     OrgBudgetMaintenanceProcessor,
 )
+from server.services.training_license_service import TrainingLicenseService
 from storage.database import session_maker
 from storage.maintenance_task import MaintenanceTask, MaintenanceTaskStatus
 from storage.org_budget_settings import OrgBudgetSettings
@@ -96,6 +97,13 @@ async def run() -> None:
         logger.info('Enqueued org budget maintenance tasks', extra={'orgs': total})
     else:
         logger.info('No org budget settings found; skipping maintenance enqueue')
+
+    try:
+        synced = await TrainingLicenseService.sync_unsettled_users()
+        if synced:
+            logger.info('Synced opt-in credits', extra={'users': synced})
+    except Exception:
+        logger.exception('training_license:sync_unsettled_users_failed')
 
     await run_maintenance_tasks.main()
 

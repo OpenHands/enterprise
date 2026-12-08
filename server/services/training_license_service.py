@@ -1,10 +1,10 @@
 import os
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.constants import DEPLOYMENT_MODE
@@ -44,6 +44,14 @@ def _same_cap(a: float | None, b: float | None) -> bool:
     if a is None or b is None:
         return a is None and b is None
     return abs(a - b) < 0.005
+
+
+class CreditSyncError(Exception):
+    """The choice is recorded but the credits do not match it yet."""
+
+
+class _NeedsReview(Exception):
+    pass
 
 
 @dataclass
@@ -143,6 +151,8 @@ def _apply(user: User, adjustment: TrainingCreditAdjustment) -> None:
 
 @asynccontextmanager
 async def _personal_budget_lock(user_id: str):
+    # Mutual exclusion only: work inside commits on its own, and a pending
+    # adjustment left by a crash is settled on the next sync.
     async with a_session_maker() as lock_session:
         await lock_team_budget(lock_session, user_id)
         yield
@@ -152,18 +162,29 @@ async def _personal_budget_lock(user_id: str):
 class TrainingLicenseService:
     @staticmethod
     async def get_status(user_id: str) -> TrainingLicenseStatus:
+        latest_choice = (
+            select(TrainingLicenseConsent.opted_in)
+            .where(TrainingLicenseConsent.user_id == User.id)
+            .order_by(
+                TrainingLicenseConsent.created_at.desc(),
+                TrainingLicenseConsent.id.desc(),
+            )
+            .limit(1)
+            .scalar_subquery()
+        )
         async with a_session_maker() as session:
-            opted_in = await _latest_choice(session, uuid.UUID(user_id))
-            credits = (
+            row = (
                 await session.execute(
                     select(
-                        User.training_credits_granted_at, User.training_credits_used
+                        latest_choice,
+                        User.training_credits_granted_at,
+                        User.training_credits_used,
                     ).where(User.id == uuid.UUID(user_id))
                 )
             ).first()
-        granted_at, used = credits if credits else (None, 0.0)
+        opted_in, granted_at, used = row if row else (None, None, 0.0)
         return TrainingLicenseStatus(
-            opted_in=opted_in,
+            opted_in=bool(opted_in),
             credits_granted=granted_at is not None,
             credit_amount=_credits_available(used or 0.0),
         )
@@ -175,6 +196,7 @@ class TrainingLicenseService:
         source: str,
         recorded_at: datetime | None = None,
     ) -> TrainingLicenseStatus:
+        """Record a choice and move the credits to match; raise CreditSyncError if they could not be."""
         async with _personal_budget_lock(user_id):
             async with a_session_maker() as session:
                 consent = TrainingLicenseConsent(
@@ -197,10 +219,69 @@ class TrainingLicenseService:
             for _ in range(2):
                 if not await TrainingLicenseService._step(user_id):
                     return
-        except Exception:
+        except _NeedsReview as exc:
+            raise CreditSyncError(user_id) from exc
+        except Exception as exc:
             logger.exception(
                 'training_license:credit_sync_failed', extra={'user_id': user_id}
             )
+            raise CreditSyncError(user_id) from exc
+
+    @staticmethod
+    async def sync_unsettled_users(limit: int = 500) -> int:
+        """Retry users whose credits do not match their latest choice; return how many now do."""
+        if not is_training_license_enabled():
+            return 0
+        latest = (
+            select(TrainingLicenseConsent.user_id, TrainingLicenseConsent.opted_in)
+            .distinct(TrainingLicenseConsent.user_id)
+            .order_by(
+                TrainingLicenseConsent.user_id,
+                TrainingLicenseConsent.created_at.desc(),
+                TrainingLicenseConsent.id.desc(),
+            )
+            .subquery()
+        )
+        pending = select(TrainingCreditAdjustment.user_id).where(
+            TrainingCreditAdjustment.status == PENDING
+        )
+        blocked = select(TrainingCreditAdjustment.user_id).where(
+            TrainingCreditAdjustment.status == NEEDS_REVIEW
+        )
+        async with a_session_maker() as session:
+            user_ids = (
+                await session.scalars(
+                    select(User.id)
+                    .join(latest, latest.c.user_id == User.id)
+                    .where(
+                        or_(
+                            User.id.in_(pending),
+                            and_(
+                                latest.c.opted_in.is_(True),
+                                User.training_credits_granted_at.is_(None),
+                                User.training_credits_used
+                                < TRAINING_LICENSE_CREDITS_USD,
+                            ),
+                            and_(
+                                latest.c.opted_in.is_(False),
+                                User.training_credits_granted_at.is_not(None),
+                            ),
+                        ),
+                        User.id.not_in(blocked),
+                    )
+                    .order_by(User.id)
+                    .limit(limit)
+                )
+            ).all()
+        synced = 0
+        for user_id in user_ids:
+            try:
+                async with _personal_budget_lock(str(user_id)):
+                    await TrainingLicenseService._sync_credits(str(user_id))
+                synced += 1
+            except CreditSyncError:
+                continue
+        return synced
 
     @staticmethod
     async def _step(user_id: str) -> bool:
@@ -220,7 +301,7 @@ class TrainingLicenseService:
                 .limit(1)
             )
             if earlier is not None and earlier.status == NEEDS_REVIEW:
-                return False
+                raise _NeedsReview()
             opted_in = await _latest_choice(session, uid)
             if earlier is None and not _needs_change(user, opted_in):
                 return False
@@ -265,7 +346,7 @@ class TrainingLicenseService:
                     'cap': cap,
                 },
             )
-            return False
+            raise _NeedsReview()
         await session.commit()
         logger.info(
             'training_license:adjustment_settled',
@@ -313,24 +394,25 @@ class TrainingLicenseService:
         if len(user_ids) != 1:
             return ('no_account' if not user_ids else 'ambiguous'), False
         user_id = str(user_ids[0])
-        async with _personal_budget_lock(user_id):
-            async with a_session_maker() as session:
-                already_imported = await session.scalar(
-                    select(TrainingLicenseConsent.id)
-                    .where(
-                        TrainingLicenseConsent.user_id == user_ids[0],
-                        TrainingLicenseConsent.source == source,
+        with suppress(CreditSyncError):
+            async with _personal_budget_lock(user_id):
+                async with a_session_maker() as session:
+                    already_imported = await session.scalar(
+                        select(TrainingLicenseConsent.id)
+                        .where(
+                            TrainingLicenseConsent.user_id == user_ids[0],
+                            TrainingLicenseConsent.source == source,
+                        )
+                        .limit(1)
                     )
-                    .limit(1)
-                )
-                if already_imported is None:
-                    consent = TrainingLicenseConsent(
-                        user_id=user_ids[0], opted_in=True, source=source
-                    )
-                    consent.created_at = opted_in_at or _now()
-                    session.add(consent)
-                    await session.commit()
-            await TrainingLicenseService._sync_credits(user_id)
+                    if already_imported is None:
+                        consent = TrainingLicenseConsent(
+                            user_id=user_ids[0], opted_in=True, source=source
+                        )
+                        consent.created_at = opted_in_at or _now()
+                        session.add(consent)
+                        await session.commit()
+                await TrainingLicenseService._sync_credits(user_id)
         current = await TrainingLicenseService.get_status(user_id)
         status = 'recorded' if already_imported is None else 'already_recorded'
         return status, current.credits_granted

@@ -6,6 +6,7 @@ import { TrainingLicenseSection } from "#/components/features/training-license/t
 import OptionService from "#/api/option-service/option-service.api";
 import { trainingLicenseService } from "#/api/training-license-service/training-license-service.api";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
+import * as toastHandlers from "#/utils/custom-toast-handlers";
 
 const status = (overrides = {}) => ({
   enabled: true,
@@ -69,6 +70,28 @@ describe("TrainingLicenseSection", () => {
 
     await waitFor(() => expect(update).toHaveBeenCalled());
     expect(update.mock.calls[0][0]).toBe(true);
+    await waitFor(() =>
+      expect(screen.getByTestId("training-license-toggle")).toBeChecked(),
+    );
+  });
+
+  it("shows the saved choice when the credits could not be updated", async () => {
+    const getStatus = vi
+      .spyOn(trainingLicenseService, "getStatus")
+      .mockResolvedValueOnce(status())
+      .mockResolvedValue(status({ opted_in: true }));
+    vi.spyOn(trainingLicenseService, "update").mockRejectedValue(
+      new Error("Request failed with status code 503"),
+    );
+    const errorToast = vi.spyOn(toastHandlers, "displayErrorToast");
+    const user = userEvent.setup();
+
+    renderSection();
+    await screen.findByTestId("training-license-section");
+    await user.click(screen.getByText("TRAINING_LICENSE$SETTINGS_TITLE"));
+
+    await waitFor(() => expect(errorToast).toHaveBeenCalled());
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(2));
     await waitFor(() =>
       expect(screen.getByTestId("training-license-toggle")).toBeChecked(),
     );

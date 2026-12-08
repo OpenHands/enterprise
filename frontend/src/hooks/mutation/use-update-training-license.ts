@@ -16,6 +16,7 @@ export const useUpdateTrainingLicense = () => {
       queryClient.invalidateQueries({ queryKey: ["user", "balance"] });
     },
     onError: () => {
+      queryClient.invalidateQueries({ queryKey: TRAINING_LICENSE_QUERY_KEY });
       displayErrorToast(t(I18nKey.ERROR$GENERIC));
     },
   });

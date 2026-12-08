@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
@@ -7,6 +8,7 @@ from sqlalchemy import func, select
 
 from server.services import training_license_service
 from server.services.training_license_service import (
+    CreditSyncError,
     TrainingLicenseService,
     is_training_license_enabled,
 )
@@ -199,7 +201,9 @@ async def test_a_failed_grant_is_retried_on_the_next_opt_in(db, budget, create_u
     user_id = str(create_user().id)
     budget.fail_next = 1
 
-    failed = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    with pytest.raises(CreditSyncError):
+        await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    failed = await TrainingLicenseService.get_status(user_id)
     retried = await TrainingLicenseService.record_choice(user_id, True, 'settings')
 
     assert failed.opted_in and not failed.credits_granted
@@ -215,8 +219,10 @@ async def test_unknown_budget_grants_nothing(db, budget, create_user):
         'get_budget_from_team_info',
         lambda *args: None,
     ):
-        current = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+        with pytest.raises(CreditSyncError):
+            await TrainingLicenseService.record_choice(user_id, True, 'settings')
 
+    current = await TrainingLicenseService.get_status(user_id)
     assert current.opted_in and not current.credits_granted
     assert budget.updates == []
 
@@ -233,12 +239,17 @@ async def _adjustments(session_maker, user_id) -> list[tuple[str, str]]:
     return [(row.kind, row.status) for row in rows]
 
 
-def _unsaved_finish():
-    return patch.object(
-        TrainingLicenseService,
-        '_finish',
-        AsyncMock(side_effect=RuntimeError('database unavailable')),
-    )
+@contextlib.asynccontextmanager
+async def _unsaved_finish():
+    with (
+        patch.object(
+            TrainingLicenseService,
+            '_finish',
+            AsyncMock(side_effect=RuntimeError('database unavailable')),
+        ),
+        pytest.raises(CreditSyncError),
+    ):
+        yield
 
 
 @pytest.mark.asyncio
@@ -249,14 +260,15 @@ async def test_a_change_applied_but_not_saved_is_not_applied_again(
     user_id = str(user.id)
     budget.max_budget = 50.0
 
-    with _unsaved_finish():
-        unsaved = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    async with _unsaved_finish():
+        await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    unsaved = await TrainingLicenseService.get_status(user_id)
     retried = await TrainingLicenseService.record_choice(user_id, True, 'settings')
 
     assert not unsaved.credits_granted and retried.credits_granted
     assert budget.updates == [150.0]
 
-    with _unsaved_finish():
+    async with _unsaved_finish():
         await TrainingLicenseService.record_choice(user_id, False, 'settings')
     retried = await TrainingLicenseService.record_choice(user_id, False, 'settings')
 
@@ -276,7 +288,8 @@ async def test_a_change_that_never_reached_litellm_is_planned_again(
     user = create_user()
     budget.fail_next = 1
 
-    await TrainingLicenseService.record_choice(str(user.id), True, 'settings')
+    with pytest.raises(CreditSyncError):
+        await TrainingLicenseService.record_choice(str(user.id), True, 'settings')
     budget.spend = 10.0
     retried = await TrainingLicenseService.record_choice(str(user.id), True, 'settings')
 
@@ -293,13 +306,14 @@ async def test_an_unexplained_cap_is_left_for_review(db, budget, create_user):
     user = create_user()
     user_id = str(user.id)
 
-    with _unsaved_finish():
+    async with _unsaved_finish():
         await TrainingLicenseService.record_choice(user_id, True, 'settings')
     budget.max_budget += 20.0
-    current = await TrainingLicenseService.record_choice(user_id, True, 'settings')
-    await TrainingLicenseService.record_choice(user_id, False, 'settings')
+    for opted_in in (True, False):
+        with pytest.raises(CreditSyncError):
+            await TrainingLicenseService.record_choice(user_id, opted_in, 'settings')
 
-    assert not current.credits_granted
+    assert not (await TrainingLicenseService.get_status(user_id)).credits_granted
     assert budget.updates == [100.0]
     assert budget.max_budget == 120.0
     assert await _adjustments(db, user.id) == [('grant', 'needs_review')]
@@ -326,6 +340,76 @@ async def test_a_later_choice_waits_for_the_change_in_progress(db, budget, creat
     current = await TrainingLicenseService.get_status(user_id)
     assert not current.opted_in and not current.credits_granted
     assert budget.updates == [100.0, 0.0]
+
+
+@pytest.fixture
+def enabled():
+    with (
+        patch.object(training_license_service, 'DEPLOYMENT_MODE', 'cloud'),
+        patch.object(training_license_service, 'ENABLE_TRAINING_LICENSE_OPT_IN', True),
+    ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_the_budget_job_retries_credits_that_did_not_follow_the_choice(
+    db, budget, create_user, enabled
+):
+    failed = str(create_user().id)
+    settled = str(create_user().id)
+    reviewed = str(create_user().id)
+    await TrainingLicenseService.record_choice(settled, True, 'settings')
+    async with _unsaved_finish():
+        await TrainingLicenseService.record_choice(reviewed, True, 'settings')
+    budget.max_budget = 999.0
+    with pytest.raises(CreditSyncError):
+        await TrainingLicenseService.record_choice(reviewed, True, 'settings')
+    budget.max_budget = None
+    budget.fail_next = 1
+    with pytest.raises(CreditSyncError):
+        await TrainingLicenseService.record_choice(failed, True, 'settings')
+    updates_before = list(budget.updates)
+
+    assert await TrainingLicenseService.sync_unsettled_users() == 1
+
+    assert (await TrainingLicenseService.get_status(failed)).credits_granted
+    assert budget.updates == updates_before + [100.0]
+    assert await TrainingLicenseService.sync_unsettled_users() == 0
+
+
+@pytest.mark.asyncio
+async def test_the_budget_job_does_nothing_when_disabled(db, budget, create_user):
+    user_id = str(create_user().id)
+    budget.fail_next = 1
+    with pytest.raises(CreditSyncError):
+        await TrainingLicenseService.record_choice(user_id, True, 'settings')
+
+    assert await TrainingLicenseService.sync_unsettled_users() == 0
+    assert budget.updates == []
+
+
+@pytest.mark.asyncio
+async def test_imports_for_one_person_wait_for_each_other(db, budget, create_user):
+    user = create_user(email='member@example.com')
+    budget.gate = asyncio.Event()
+
+    first = asyncio.create_task(
+        TrainingLicenseService.import_opt_in('member@example.com', 'freetokens')
+    )
+    await asyncio.wait_for(budget.entered.wait(), 5)
+    second = asyncio.create_task(
+        TrainingLicenseService.import_opt_in('member@example.com', 'freetokens')
+    )
+    await asyncio.sleep(0.3)
+    assert not second.done()
+
+    budget.gate.set()
+    assert await asyncio.gather(first, second) == [
+        ('recorded', True),
+        ('already_recorded', True),
+    ]
+    assert await _consent_rows(db, user.id) == 1
+    assert budget.updates == [100.0]
 
 
 @pytest.mark.parametrize(

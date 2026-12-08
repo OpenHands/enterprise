@@ -9,6 +9,7 @@ from server.auth.authorization import Permission, require_permission
 from server.auth.terms_of_service import to_naive_utc
 from server.services.training_license_service import (
     TRAINING_LICENSE_CREDITS_USD,
+    CreditSyncError,
     TrainingLicenseService,
     is_training_license_enabled,
 )
@@ -49,9 +50,15 @@ async def update_training_license(
 ) -> TrainingLicenseResponse:
     if not is_training_license_enabled():
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    current = await TrainingLicenseService.record_choice(
-        user_id, body.opted_in, source='settings'
-    )
+    try:
+        current = await TrainingLicenseService.record_choice(
+            user_id, body.opted_in, source='settings'
+        )
+    except CreditSyncError:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='The choice was saved but the credits could not be updated yet',
+        )
     return TrainingLicenseResponse(enabled=True, **asdict(current))
 
 

@@ -20,6 +20,7 @@ from server.routes.auth import (
     _get_post_auth_redirect,
     accept_tos,
 )
+from server.services.training_license_service import CreditSyncError
 from storage.instance_settings import InstanceSettings
 from storage.role import Role
 from storage.user import User
@@ -91,16 +92,23 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('body_opt_in', 'enabled', 'recorded'),
+    ('body_opt_in', 'enabled', 'recorded', 'credits_fail'),
     [
-        (True, True, True),
-        (False, True, True),
-        (True, False, False),
-        (None, True, False),
+        (True, True, True, False),
+        (False, True, True, False),
+        (True, False, False, False),
+        (None, True, False, False),
+        (True, True, True, True),
     ],
 )
 async def test_accept_tos_records_the_training_license_choice(
-    body_opt_in, enabled, recorded, mock_request, create_user, async_session_maker
+    body_opt_in,
+    enabled,
+    recorded,
+    credits_fail,
+    mock_request,
+    create_user,
+    async_session_maker,
 ):
     user = create_user(email='member@example.com')
     body = {'redirect_url': 'https://example.com/'}
@@ -110,7 +118,9 @@ async def test_accept_tos_records_the_training_license_choice(
     user_auth = MagicMock(spec=SaasUserAuth)
     user_auth.oauth_v2_cookie = True
     user_auth.get_user_id = AsyncMock(return_value=str(user.id))
-    record_choice = AsyncMock()
+    record_choice = AsyncMock(
+        side_effect=CreditSyncError(str(user.id)) if credits_fail else None
+    )
 
     with (
         patch('server.routes.auth.get_user_auth', AsyncMock(return_value=user_auth)),

@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import json
 import re
 import uuid
@@ -67,6 +68,7 @@ from server.services.org_invitation_service import (
     UserAlreadyMemberError,
 )
 from server.services.training_license_service import (
+    CreditSyncError,
     TrainingLicenseService,
     is_training_license_enabled,
 )
@@ -1142,9 +1144,10 @@ async def accept_tos(request: Request):
 
         training_license_opt_in = body.get('training_license_opt_in')
         if isinstance(training_license_opt_in, bool) and is_training_license_enabled():
-            await TrainingLicenseService.record_choice(
-                user_id, training_license_opt_in, source='terms_of_service'
-            )
+            with contextlib.suppress(CreditSyncError):
+                await TrainingLicenseService.record_choice(
+                    user_id, training_license_opt_in, source='terms_of_service'
+                )
 
         if first_acceptance:
             try:
