@@ -36,7 +36,7 @@ from openhands.app_server.config import (
     get_sandbox_service,
     get_sandbox_spec_service,
 )
-from openhands.app_server.integrations.provider import CustomSecret
+from openhands.app_server.integrations.provider import CustomSecret, SecretDelivery
 from openhands.app_server.sandbox.sandbox_models import (
     AgentProfileSandboxStartRequest,
     SandboxInfo,
@@ -571,7 +571,8 @@ async def load_codex_credential(
     secrets_store = await user_context.user_auth.get_secrets_store()
     secrets = await secrets_store.load_personal()
     secret = secrets.custom_secrets.get(CODEX_AUTH_SECRET_NAME) if secrets else None
-    if secret is None:
+    # A proxy-delivered value never goes to a sandbox.
+    if secret is None or secret.delivery == SecretDelivery.PROXY:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail='Secret not found')
     value = secret.secret.get_secret_value()
     if not is_valid_codex_auth(value):
@@ -604,7 +605,11 @@ async def replace_codex_credential(
         current = (
             secrets.custom_secrets.get(CODEX_AUTH_SECRET_NAME) if secrets else None
         )
-        if secrets is None or current is None:
+        if (
+            secrets is None
+            or current is None
+            or current.delivery == SecretDelivery.PROXY
+        ):
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail='Secret not found')
         if credential_version(current.secret.get_secret_value()) != (
             replacement.expected_version

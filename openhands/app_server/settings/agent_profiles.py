@@ -47,6 +47,7 @@ from openhands.sdk.profiles import (
     ProfileLimitExceeded,
     validate_agent_profile,
 )
+from openhands.sdk.profiles.agent_profile_store import canonical_profile_name
 
 # Mirrors ``MAX_AGENT_PROFILES`` in the local agent-server router
 # (openhands-agent-server/.../agent_profiles_router.py) so both backends share
@@ -150,8 +151,9 @@ class AgentProfiles(BaseModel):
 
     def list_summaries(self) -> _ProfileSummaries:
         """Metadata projection ``{id, name, agent_kind, revision, llm_profile_ref,
-        mcp_server_refs}`` per profile — the shape the SDK FK scans and the list
-        endpoint consume. ``llm_profile_ref`` is ``None`` for ACP profiles."""
+        available_llm_profile_refs, mcp_server_refs}`` per profile — the shape the
+        SDK FK scans and the list endpoint consume. The LLM refs are ``None`` for
+        ACP profiles."""
         summaries: list[dict[str, Any]] = []
         for pid, profile in self.profiles.items():
             summaries.append(
@@ -162,6 +164,11 @@ class AgentProfiles(BaseModel):
                     'revision': profile.revision,
                     'llm_profile_ref': (
                         profile.llm_profile_ref
+                        if isinstance(profile, OpenHandsAgentProfile)
+                        else None
+                    ),
+                    'available_llm_profile_refs': (
+                        profile.available_llm_profile_refs
                         if isinstance(profile, OpenHandsAgentProfile)
                         else None
                     ),
@@ -226,15 +233,35 @@ class AgentProfiles(BaseModel):
         # ``name`` edit only.
         self.profiles[pid] = profile.model_copy(update={'name': new_name})
 
-    def set_llm_profile_ref(self, name: str, new_ref: str) -> None:
-        """Repoint one OpenHands profile's ``llm_profile_ref`` (the FK cascade
-        write primitive). No-op for a missing or ACP-kind profile."""
+    def set_llm_profile_ref(
+        self, name: str, new_ref: str, old_ref: str | None = None
+    ) -> None:
+        """Repoint one OpenHands profile's LLM profile refs from ``old_ref`` to
+        ``new_ref`` (the FK cascade write primitive): ``llm_profile_ref`` and each
+        ``available_llm_profile_refs`` entry that names it, as the SDK file store
+        does. Without ``old_ref`` the profile's ``llm_profile_ref`` is the one
+        repointed. No-op for a missing or ACP-kind profile."""
         entry = self._entry_for_name(name)
         if entry is None:
             return
         pid, profile = entry
-        if isinstance(profile, OpenHandsAgentProfile):
-            self.profiles[pid] = profile.model_copy(update={'llm_profile_ref': new_ref})
+        if not isinstance(profile, OpenHandsAgentProfile):
+            return
+        old_key = canonical_profile_name(old_ref or profile.llm_profile_ref)
+        update: dict[str, Any] = {}
+        if canonical_profile_name(profile.llm_profile_ref) == old_key:
+            update['llm_profile_ref'] = new_ref
+        refs = profile.available_llm_profile_refs
+        if isinstance(refs, list):
+            # A validated list always holds ``llm_profile_ref``, so repointing
+            # its entries keeps the default route in it.
+            update['available_llm_profile_refs'] = list(
+                dict.fromkeys(
+                    new_ref if canonical_profile_name(ref) == old_key else ref
+                    for ref in refs
+                )
+            )
+        self.profiles[pid] = profile.model_copy(update=update)
 
     def name_for_id(self, profile_id: str | UUID) -> str | None:
         profile = self.profiles.get(str(profile_id))
