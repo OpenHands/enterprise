@@ -24,7 +24,6 @@ from openhands.analytics import get_analytics_service, resolve_analytics_context
 from openhands.app_server.acp_providers import validate_acp_provider_surfaced
 from openhands.app_server.app_conversation.additional_repositories import (
     ConversationRoot,
-    compute_plan_path,
     conversation_roots,
     select_root,
     skill_in_folder,
@@ -63,6 +62,7 @@ from openhands.app_server.app_conversation.app_conversation_service import (
 )
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
+    compute_plan_path,
     get_project_dir,
 )
 from openhands.app_server.app_conversation.app_conversation_start_task_service import (
@@ -384,8 +384,8 @@ def _select_root(ctx: AgentServerContext, repository: str | None) -> Conversatio
     under the working directory; ``repository`` names one of them. A name that
     is not one of the conversation's cloned repositories is a 404.
 
-    Roots come from the conversation's authoritative ``repositories`` field
-    (launch-resolved, grouping-correct) rather than the sandbox spec's base
+    Roots are anchored on ``_conversation_working_dir`` (the launch-pinned,
+    grouping-correct working directory) rather than the sandbox spec's bare
     ``working_dir``; see ``_conversation_roots``.
     """
     root = select_root(_conversation_roots(ctx), repository)
@@ -1888,7 +1888,10 @@ async def read_conversation_file(
     conversation_id: UUID,
     file_path: Annotated[
         str,
-        Query(title='Path to the file to read within the sandbox workspace'),
+        Query(
+            title='Path to the file to read within the sandbox workspace; '
+            'an empty value reads the conversation plan artifact'
+        ),
     ] = '',
     repository: RepositoryQuery = None,
     app_conversation_service: AppConversationService = (
@@ -1899,16 +1902,22 @@ async def read_conversation_file(
 ) -> str:
     """Read a file from a specific conversation's sandbox workspace.
 
-    Returns the content of the file at the specified path if it exists, otherwise returns an empty string.
+    Returns the content of the file at the specified path if it exists,
+    otherwise returns an empty string. A path outside the conversation
+    workspace is a 404 rather than an empty string.
 
     Args:
         conversation_id: The UUID of the conversation
-        file_path: Path to the file to read within the sandbox workspace
+        file_path: Path to the file to read within the sandbox workspace; an
+            empty value defaults to the resolved plan artifact (see
+            ``get_conversation_plan``)
         repository: Folder name of the repository the path is relative to;
-            the primary repository by default
+            the primary repository by default. Ignored when ``file_path`` is
+            empty, since the planner is only ever given the default root's
+            plan path.
 
     Returns:
-        The content of the file or an empty string if the file doesn't exist
+        The content of the file, or an empty string if the file doesn't exist.
     """
     # Get the conversation info
     conversation = await app_conversation_service.get_app_conversation(conversation_id)
@@ -1963,12 +1972,17 @@ async def read_conversation_file(
     # (``{working_dir}/{repo_name}/...``); remap it onto the resolved project
     # dir so the download resolves the right file instead of 404-ing into "".
     # With no ``file_path`` the plan artifact is the default read, resolved
-    # the same way the planner wrote it (provider-aware config dir).
+    # the same way the planner wrote it (provider-aware config dir). The
+    # planner is only ever given the *default* root's plan path (see
+    # ``get_conversation_plan``), so the default read ignores ``repository``
+    # too — otherwise it would resolve a path the planner never wrote.
     if not file_path:
         file_path = compute_plan_path(
-            _select_root(ctx, repository).path, conversation.git_provider
+            _select_root(ctx, None).path, conversation.git_provider
         )
-    resolved_path = _resolve_file_path(file_path, ctx, repository)
+        resolved_path = _resolve_file_path(file_path, ctx, None)
+    else:
+        resolved_path = _resolve_file_path(file_path, ctx, repository)
 
     # Read the file at the specified path
     temp_file_path = None
@@ -2026,7 +2040,6 @@ class ConversationPlanArtifact(BaseModel):
 @router.get('/{conversation_id}/plan')
 async def get_conversation_plan(
     conversation_id: UUID,
-    repository: RepositoryQuery = None,
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
@@ -2040,7 +2053,10 @@ async def get_conversation_plan(
     primary repository's folder (or the working folder when there is none)
     resolved from the launch-pinned working directory, joined with the
     provider-specific plan config directory — so Preview and Build read the
-    file the planner wrote rather than a guessed location. Returns
+    file the planner wrote rather than a guessed location. The planner is
+    only ever given one plan path (the default root's), so this endpoint
+    takes no ``repository`` parameter: one would resolve
+    ``{that folder}/.../PLAN.md``, a path the planner never writes. Returns
     ``exists=False`` and ``content=""`` when the runtime reports no plan file;
     any other runtime failure is a 502.
     """
@@ -2061,7 +2077,7 @@ async def get_conversation_plan(
             detail='Sandbox is paused; resume it before reading the plan.',
         )
 
-    project_dir = _select_root(ctx, repository).path
+    project_dir = _select_root(ctx, None).path
     plan_path = compute_plan_path(project_dir, ctx.conversation.git_provider)
 
     headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
@@ -2406,6 +2422,7 @@ def _resolve_file_path(
     stale_roots: list[str] = []
     if repo_name:
         stale_roots.append(f'{working_dir}/project/{repo_name}')
+        stale_roots.append(f'{working_dir}/{repo_name}')
     stale_roots.append(f'{working_dir}/project')
     stale_roots.append(working_dir)
     for root in sorted({r.rstrip('/') for r in stale_roots}, key=len, reverse=True):

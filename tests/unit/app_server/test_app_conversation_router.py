@@ -1096,20 +1096,6 @@ def _make_httpx_client(
     return client
 
 
-def _bash_response_stub(exit_code=0, stdout='', stderr=''):
-    """Module-level ``find`` response builder for tests outside the list class."""
-    response = MagicMock()
-    response.raise_for_status = MagicMock()
-    response.json = MagicMock(
-        return_value={
-            'exit_code': exit_code,
-            'stdout': stdout,
-            'stderr': stderr,
-        }
-    )
-    return response
-
-
 @pytest.mark.asyncio
 class TestSwitchConversationProfile:
     """Test suite for the /switch_profile endpoint."""
@@ -2824,12 +2810,12 @@ class TestReadConversationFile:
     onto the runtime's actual project dir before downloading.
     """
 
-    def _make_conversation(self, conv_id, selected_repository=None, git_provider=None):
+    def _make_conversation(self, conv_id, selected_repository=None):
         conv = MagicMock()
         conv.id = conv_id
         conv.sandbox_id = 'sandbox-1'
         conv.selected_repository = selected_repository
-        conv.git_provider = git_provider
+        conv.git_provider = None
         # A real dict so ``_conversation_working_dir``/``_select_root`` can read
         # the ``archiveworkspacepath`` tag (unset here → falls back to the
         # sandbox spec's working_dir, matching the pre-grouping behavior).

@@ -18,11 +18,9 @@ from fastapi.responses import JSONResponse
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
-    AppConversationInfo,
 )
 from openhands.app_server.app_conversation.app_conversation_router import (
     AGENT_SERVER,
-    AgentServerContext,
     ConversationPlanArtifact,
     _conversation_roots,
     _conversation_working_dir,
@@ -36,39 +34,9 @@ from openhands.app_server.app_conversation.app_conversation_router import (
 )
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxStatus
-
-
-def _make_agent_server_context(
-    conversation_id,
-    working_dir: str = '/workspace/project',
-    selected_repository: str | None = None,
-    git_provider: ProviderType | None = None,
-    archive_workspace_path: str | None = None,
-    additional_repositories=None,
-) -> AgentServerContext:
-    """Build a minimal AgentServerContext with a real ``tags`` dict."""
-    tags: dict[str, str] = {}
-    if archive_workspace_path is not None:
-        tags[ARCHIVE_WORKSPACE_PATH_TAG_KEY] = archive_workspace_path
-    info = AppConversationInfo(
-        id=conversation_id,
-        created_by_user_id='test-user',
-        sandbox_id=str(uuid4()),
-        llm_model='openai/old-model',
-        selected_repository=selected_repository,
-        git_provider=git_provider,
-        additional_repositories=additional_repositories or [],
-        tags=tags,
-    )
-    sandbox_spec = MagicMock()
-    sandbox_spec.working_dir = working_dir
-    return AgentServerContext(
-        conversation=info,
-        sandbox=MagicMock(status=SandboxStatus.RUNNING),
-        sandbox_spec=sandbox_spec,
-        agent_server_url='http://agent.test',
-        session_api_key='sess-key',
-    )
+from tests.unit.app_server.test_app_conversation_router import (
+    _make_agent_server_context,
+)
 
 
 def _bash_response(stdout='', exit_code=0):
@@ -212,6 +180,24 @@ class TestGroupedWorkspaceRootResolution:
         ctx = _make_agent_server_context(
             conv_id,
             working_dir='/workspace',  # sandbox-spec base (NO_GROUPING convention)
+            selected_repository='OpenHands/enterprise',
+            archive_workspace_path=f'/workspace/project/{conv_id.hex}',
+        )
+        assert (
+            _resolve_file_path('/workspace/project/enterprise/README.md', ctx)
+            == f'/workspace/project/{conv_id.hex}/enterprise/README.md'
+        )
+
+    def test_resolve_file_path_remaps_stale_default_with_project_base(self):
+        """Same remap as above, but with the production sandbox-spec base
+        (``/workspace/project``) rather than ``/workspace``. Without the
+        ``{working_dir}/{repo_name}`` stale root, only the bare
+        ``/workspace/project`` matched, so the repository folder ended up in
+        the resolved path twice (``.../enterprise/enterprise/...``)."""
+        conv_id = uuid4()
+        ctx = _make_agent_server_context(
+            conv_id,
+            working_dir='/workspace/project',  # production sandbox-spec base
             selected_repository='OpenHands/enterprise',
             archive_workspace_path=f'/workspace/project/{conv_id.hex}',
         )

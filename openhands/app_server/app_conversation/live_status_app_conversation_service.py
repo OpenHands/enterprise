@@ -30,7 +30,6 @@ from openhands.app_server.app_conversation.additional_repositories import (
     AdditionalRepositoryRequest,
     agent_server_runs_hooks_from_project_dir,
     agent_working_dir,
-    compute_plan_path,
     hook_project_dir_setting,
     loads_repository_hooks,
     repositories_context,
@@ -67,6 +66,7 @@ from openhands.app_server.app_conversation.app_conversation_service import (
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
     azure_devops_repositories,
+    compute_plan_path,
     credential_helper_key,
     get_project_dir,
     request_git_provider_ids,
@@ -2501,7 +2501,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         Thin wrapper over the shared ``compute_plan_path`` so launch and every
         reader (the typed ``/plan`` contract, Preview, Build) resolve the same
         path the planning tool is handed. See
-        :func:`openhands.app_server.app_conversation.additional_repositories.compute_plan_path`
+        :func:`openhands.app_server.app_conversation.app_conversation_service_base.compute_plan_path`
         for the provider-specific config directory.
         """
         return compute_plan_path(working_dir, git_provider)
