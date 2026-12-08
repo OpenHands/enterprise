@@ -330,6 +330,18 @@ export const useSetCanvasAppsEnabled = () =>
     configFlags: ["enable_canvas_apps"],
   });
 
+/**
+ * Writes the ``ENABLE_SECRET_PROXY`` database flag's Instance switch. The
+ * organizations that may use proxy delivery are that flag's include rules;
+ * the switch on its own admits none. Turning it off revokes live grants.
+ */
+export const useSetSecretProxyEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_SECRET_PROXY",
+    description: "Enable Secret Proxy (beta)",
+    configFlags: ["enable_secret_proxy"],
+  });
+
 /** Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag. */
 export const useSetOrgSandboxSpecsEnabled = () =>
   useSetInstanceFeatureFlag({

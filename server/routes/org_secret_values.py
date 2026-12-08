@@ -1,7 +1,9 @@
 """Conditional atomic replacement of organization-shared secret values.
 
 The existing metadata PUT remains metadata-only. Version tokens are random UUIDs,
-not hashes of secret values. No endpoint here returns a secret value.
+not hashes of secret values. No endpoint here returns a secret value. A
+replacement is also the only write that adds an approved host to a
+proxy-delivered secret, so a new host gets the value that came with it.
 """
 
 from uuid import UUID
@@ -9,6 +11,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 
+from openhands.app_server.secrets.secrets_models import (
+    SecretDelivery,
+    normalize_proxy_hosts,
+)
+from openhands.app_server.utils import secret_proxy_hooks
 from server.auth.authorization import Permission, require_permission
 from server.routes.org_secret_validation import OrgSecretValidationRoute
 from storage.org_secrets_store import (
@@ -25,6 +32,16 @@ class OrgSecretValueReplacement(BaseModel):
     value: SecretStr
     expected_version: UUID
     request_id: UUID
+    # Makes the secret proxy-delivered to exactly these hosts, in the same
+    # write as the value. Omitted: the stored delivery and hosts are kept.
+    proxy_hosts: list[str] | None = None
+
+    @field_validator('proxy_hosts')
+    @classmethod
+    def validate_proxy_hosts(cls, hosts: list[str] | None) -> list[str] | None:
+        if hosts is None:
+            return None
+        return normalize_proxy_hosts(SecretDelivery.PROXY, hosts)
 
     @field_validator('value')
     @classmethod
@@ -79,7 +96,14 @@ async def replace_org_secret_value(
     409 with no write. After a later replacement, reconcile rather than retrying
     an old operation with the newly read version. Running conversations can
     retain earlier snapshots; this is not a live-refresh or revocation API.
+
+    With ``proxy_hosts`` the secret is delivered through the secret proxy to
+    those hosts from this write on, which needs the organization to be
+    eligible for the beta. It is the only way to add an approved host: the
+    delivery endpoint takes no value and can only remove one.
     """
+    if body.proxy_hosts is not None:
+        await secret_proxy_hooks.require_available(org_id)
     store = await OrgSecretsStore.get_instance(org_id)
     try:
         version = await store.replace_shared_value(
@@ -87,6 +111,7 @@ async def replace_org_secret_value(
             body.value.get_secret_value(),
             body.expected_version,
             body.request_id,
+            proxy_hosts=body.proxy_hosts,
         )
     except OrgSecretNotFoundError:
         raise HTTPException(404, detail='Shared secret not found') from None

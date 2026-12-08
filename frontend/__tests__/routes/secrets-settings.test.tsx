@@ -1196,3 +1196,359 @@ describe("Organization-scoped secrets", () => {
     ).not.toBeInTheDocument();
   });
 });
+
+describe("Proxy delivery", () => {
+  const PROXIED_SECRET: CustomSecretWithoutValue = {
+    name: "Proxied_Secret",
+    description: "internal API",
+    scope: "personal",
+    delivery: "proxy",
+    proxy_hosts: ["api.example.com"],
+  };
+  const DIRECT_SECRET: CustomSecretWithoutValue = {
+    name: "Direct_Secret",
+    description: "plain",
+    scope: "personal",
+  };
+
+  // A Super Admin turned the beta on, and the server answers whether the
+  // selected organization is on its allowlist with the secret proxy running.
+  const enableSecretProxy = (
+    appMode: "oss" | "saas" = "oss",
+    orgAvailable = true,
+  ) => {
+    const config = {
+      app_mode: appMode,
+      feature_flags: { enable_secret_proxy: true },
+    };
+    // @ts-expect-error - only return the config we need
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
+    orgStore.useSelectedOrganizationStore.setState({ organizationId: "org-1" });
+    return vi
+      .spyOn(SecretsService, "getSecretProxyAvailability")
+      .mockResolvedValue({ available: orgAvailable });
+  };
+
+  const openAddForm = async () => {
+    await userEvent.click(await screen.findByTestId("add-secret-button"));
+    return screen.findByTestId("add-secret-form");
+  };
+
+  it("should not offer proxy delivery when the deployment runs no secret proxy", async () => {
+    // Arrange
+    const getConfigSpy = vi.spyOn(OptionService, "getConfig");
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    renderSecretsSettings();
+
+    // Act
+    const form = await openAddForm();
+    await waitFor(() => expect(getConfigSpy).toHaveBeenCalled());
+    await getConfigSpy.mock.results[0].value;
+
+    // Assert
+    expect(
+      within(form).queryByTestId("proxy-delivery-checkbox"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("should not offer proxy delivery to an organization outside the beta allowlist", async () => {
+    // Arrange
+    const availabilitySpy = enableSecretProxy("oss", false);
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    renderSecretsSettings();
+
+    // Act
+    const form = await openAddForm();
+    await waitFor(() => expect(availabilitySpy).toHaveBeenCalled());
+    await availabilitySpy.mock.results[0].value;
+
+    // Assert
+    expect(
+      within(form).queryByTestId("proxy-delivery-checkbox"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("should save a new secret with proxy delivery and its approved hosts", async () => {
+    // Arrange
+    enableSecretProxy();
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    const createSecretSpy = vi
+      .spyOn(SecretsService, "createSecret")
+      .mockResolvedValue(true);
+    renderSecretsSettings();
+    const form = await openAddForm();
+
+    // Act
+    await userEvent.type(within(form).getByTestId("name-input"), "API_TOKEN");
+    await userEvent.type(within(form).getByTestId("value-input"), "s3cret");
+    await userEvent.click(
+      await within(form).findByTestId("proxy-delivery-checkbox"),
+    );
+    await userEvent.type(
+      within(form).getByTestId("proxy-hosts-input"),
+      "api.example.com, *.example.org",
+    );
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert
+    expect(createSecretSpy).toHaveBeenCalledWith(
+      "API_TOKEN",
+      "s3cret",
+      undefined,
+      { delivery: "proxy", proxy_hosts: ["api.example.com", "*.example.org"] },
+    );
+  });
+
+  it("should ask for an approved host before saving a proxy-delivered secret", async () => {
+    // Arrange
+    enableSecretProxy();
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    const createSecretSpy = vi.spyOn(SecretsService, "createSecret");
+    renderSecretsSettings();
+    const form = await openAddForm();
+
+    // Act
+    await userEvent.type(within(form).getByTestId("name-input"), "API_TOKEN");
+    await userEvent.type(within(form).getByTestId("value-input"), "s3cret");
+    await userEvent.click(
+      await within(form).findByTestId("proxy-delivery-checkbox"),
+    );
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert
+    expect(
+      within(form).getByText("SECRETS$PROXY_HOSTS_REQUIRED"),
+    ).toBeInTheDocument();
+    expect(createSecretSpy).not.toHaveBeenCalled();
+  });
+
+  it("should mark the secrets that are delivered through the secret proxy", async () => {
+    // Arrange
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([PROXIED_SECRET, DIRECT_SECRET]),
+    );
+
+    // Act
+    renderSecretsSettings();
+
+    // Assert
+    const [proxiedRow, directRow] = await screen.findAllByTestId("secret-item");
+    expect(
+      within(proxiedRow).getByTestId("secret-proxy-badge"),
+    ).toBeInTheDocument();
+    expect(
+      within(directRow).queryByTestId("secret-proxy-badge"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("should keep a proxy-delivered secret on proxy delivery when it is edited", async () => {
+    // Arrange
+    enableSecretProxy();
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([PROXIED_SECRET]),
+    );
+    const updateSecretSpy = vi
+      .spyOn(SecretsService, "updateSecret")
+      .mockResolvedValue(true);
+    renderSecretsSettings();
+    const [row] = await screen.findAllByTestId("secret-item");
+    await userEvent.click(within(row).getByTestId("edit-secret-button"));
+    const form = await screen.findByTestId("edit-secret-form");
+    const checkbox = await within(form).findByTestId("proxy-delivery-checkbox");
+    expect(checkbox).toBeChecked();
+    expect(within(form).getByTestId("proxy-hosts-input")).toHaveValue(
+      "api.example.com",
+    );
+
+    // Act: the server refuses proxy -> direct, so the form does not offer it.
+    await userEvent.click(checkbox);
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).toBeChecked();
+    expect(updateSecretSpy).toHaveBeenCalledWith(
+      "Proxied_Secret",
+      "Proxied_Secret",
+      "internal API",
+      { delivery: "proxy", proxy_hosts: ["api.example.com"] },
+    );
+  });
+
+  it("should change the delivery of an organization secret through its own endpoint", async () => {
+    // Arrange
+    enableSecretProxy("saas");
+    orgStore.useSelectedOrganizationStore.setState({ organizationId: "org-1" });
+    vi.spyOn(organizationService, "getMe").mockResolvedValue({
+      org_id: "org-1",
+      user_id: "user-1",
+      email: "admin@example.com",
+      role: "admin",
+      llm_api_key: "",
+      max_iterations: 100,
+      llm_model: "gpt-4",
+      llm_base_url: "",
+      status: "active",
+      permissions: MOCK_ROLE_PERMISSIONS.admin,
+    });
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    vi.spyOn(organizationService, "getOrgSecrets").mockResolvedValue(
+      createMockSecretsPage([
+        { name: "Org_Secret", description: "shared", scope: "organization" },
+      ]),
+    );
+    vi.spyOn(organizationService, "updateOrgSecret").mockResolvedValue(true);
+    const updateOrgSecretDeliverySpy = vi
+      .spyOn(organizationService, "updateOrgSecretDelivery")
+      .mockResolvedValue();
+    renderSecretsSettings();
+    const orgSection = await screen.findByTestId("org-secrets-section");
+    await userEvent.click(
+      await within(orgSection).findByTestId("edit-secret-button"),
+    );
+    const form = await screen.findByTestId("edit-secret-form");
+
+    // Act
+    await userEvent.click(
+      await within(form).findByTestId("proxy-delivery-checkbox"),
+    );
+    await userEvent.type(
+      within(form).getByTestId("proxy-hosts-input"),
+      "api.example.com",
+    );
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert
+    await waitFor(() =>
+      expect(updateOrgSecretDeliverySpy).toHaveBeenCalledWith(
+        "org-1",
+        "Org_Secret",
+        { delivery: "proxy", proxy_hosts: ["api.example.com"] },
+      ),
+    );
+  });
+
+  it("should save a new approved host together with the value entered for it", async () => {
+    // Arrange
+    enableSecretProxy();
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([PROXIED_SECRET]),
+    );
+    const updateSecretSpy = vi
+      .spyOn(SecretsService, "updateSecret")
+      .mockResolvedValue(true);
+    const createSecretSpy = vi
+      .spyOn(SecretsService, "createSecret")
+      .mockResolvedValue(true);
+    renderSecretsSettings();
+    const [row] = await screen.findAllByTestId("secret-item");
+    await userEvent.click(within(row).getByTestId("edit-secret-button"));
+    const form = await screen.findByTestId("edit-secret-form");
+
+    // Act
+    await userEvent.type(
+      await within(form).findByTestId("proxy-hosts-input"),
+      ", files.example.com",
+    );
+    await userEvent.type(
+      within(form).getByTestId("value-input"),
+      "re-entered-value",
+    );
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert: the server takes a new host only in the write that has the value.
+    await waitFor(() =>
+      expect(createSecretSpy).toHaveBeenCalledWith(
+        "Proxied_Secret",
+        "re-entered-value",
+        "internal API",
+        {
+          delivery: "proxy",
+          proxy_hosts: ["api.example.com", "files.example.com"],
+        },
+      ),
+    );
+    expect(updateSecretSpy).toHaveBeenCalledWith(
+      "Proxied_Secret",
+      "Proxied_Secret",
+      "internal API",
+    );
+  });
+
+  it("should save a new approved host of an organization secret together with its value", async () => {
+    // Arrange
+    enableSecretProxy("saas");
+    vi.spyOn(organizationService, "getMe").mockResolvedValue({
+      org_id: "org-1",
+      user_id: "user-1",
+      email: "admin@example.com",
+      role: "admin",
+      llm_api_key: "",
+      max_iterations: 100,
+      llm_model: "gpt-4",
+      llm_base_url: "",
+      status: "active",
+      permissions: MOCK_ROLE_PERMISSIONS.admin,
+    });
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    vi.spyOn(organizationService, "getOrgSecrets").mockResolvedValue(
+      createMockSecretsPage([
+        {
+          name: "Org_Secret",
+          description: "shared",
+          scope: "organization",
+          delivery: "proxy",
+          proxy_hosts: ["api.example.com"],
+        },
+      ]),
+    );
+    vi.spyOn(organizationService, "updateOrgSecret").mockResolvedValue(true);
+    const updateOrgSecretDeliverySpy = vi
+      .spyOn(organizationService, "updateOrgSecretDelivery")
+      .mockResolvedValue();
+    const replaceOrgSecretValueSpy = vi
+      .spyOn(organizationService, "replaceOrgSecretValue")
+      .mockResolvedValue();
+    renderSecretsSettings();
+    const orgSection = await screen.findByTestId("org-secrets-section");
+    await userEvent.click(
+      await within(orgSection).findByTestId("edit-secret-button"),
+    );
+    const form = await screen.findByTestId("edit-secret-form");
+
+    // Act
+    await userEvent.type(
+      await within(form).findByTestId("proxy-hosts-input"),
+      ", files.example.com",
+    );
+    await userEvent.type(
+      within(form).getByTestId("value-input"),
+      "re-entered-value",
+    );
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert: the delivery endpoint takes no value, so it is not asked to add
+    // the host.
+    await waitFor(() =>
+      expect(replaceOrgSecretValueSpy).toHaveBeenCalledWith(
+        "org-1",
+        "Org_Secret",
+        "re-entered-value",
+        ["api.example.com", "files.example.com"],
+      ),
+    );
+    expect(updateOrgSecretDeliverySpy).not.toHaveBeenCalled();
+  });
+});

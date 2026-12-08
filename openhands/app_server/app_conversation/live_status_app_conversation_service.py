@@ -122,6 +122,7 @@ from openhands.app_server.integrations.provider import (
     CustomSecretScope,
     ProviderHandler,
     ProviderType,
+    SecretDelivery,
     secret_scope_fields,
 )
 from openhands.app_server.integrations.service_types import SuggestedTask
@@ -180,11 +181,14 @@ from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     grouped_workspace_dir,
 )
+from openhands.app_server.settings.verification_requirement import (
+    assert_request_meets_requirement,
+)
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth.user_auth import AuthType
-from openhands.app_server.utils import customer_gateway_hooks
+from openhands.app_server.utils import customer_gateway_hooks, secret_proxy_hooks
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
 )
@@ -603,6 +607,33 @@ def _compose_system_message_suffix(
     return '\n\n'.join(parts) if parts else None
 
 
+# The first agent-server whose start request carries ``max_budget_per_run`` and
+# enforces it. An older one silently ignores the field, so a capped launch there
+# would run uncapped.
+MAX_BUDGET_PER_RUN_MIN_SDK = Version('1.59.0')
+
+
+def _require_budget_runtime(
+    max_budget_per_run: float | None, sandbox_sdk_version: str | None
+) -> None:
+    """Refuse a capped launch in a sandbox that would ignore the cap."""
+    if max_budget_per_run is None:
+        return
+    try:
+        supported = isinstance(sandbox_sdk_version, str) and (
+            Version(sandbox_sdk_version) >= MAX_BUDGET_PER_RUN_MIN_SDK
+        )
+    except InvalidVersion:
+        supported = False
+    if not supported:
+        raise SandboxError(
+            f'This sandbox requires openhands-sdk >={MAX_BUDGET_PER_RUN_MIN_SDK} '
+            'to enforce max_budget_per_run (it reports '
+            f'{sandbox_sdk_version or "an unknown version"}). Upgrade its image '
+            'and start a new sandbox, or start without max_budget_per_run.'
+        )
+
+
 class SandboxRuntime(NamedTuple):
     """What ``/server_info`` says about the sandbox before a start."""
 
@@ -671,8 +702,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     export_lock_refresh_interval_seconds: int = 30
     export_lock_required: bool | None = None
     enable_child_conversation_launcher: bool = False
-    # Deployment-configured default grouping strategy, used when a user/org
-    # has not set ``sandbox_grouping_strategy`` on their own settings. See
+    # Deployment-configured default grouping strategy, used when the launched
+    # Agent Profile sets no ``sandbox_grouping_strategy``. See
     # ``_get_sandbox_grouping_strategy``.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
 
@@ -756,17 +787,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
         return system_message_suffix
 
-    async def _get_sandbox_grouping_strategy(self) -> SandboxGroupingStrategy:
+    async def _get_sandbox_grouping_strategy(
+        self, profile_sandbox: AgentProfileSandboxSpec | None = None
+    ) -> SandboxGroupingStrategy:
         """Get the effective sandbox grouping strategy.
 
-        Precedence: the user/org-configured value from settings, else this
-        service's deployment-configured default (``self.sandbox_grouping_strategy``,
-        set via ``LiveStatusAppConversationServiceInjector``), else
-        ``NO_GROUPING``.
+        Precedence: the strategy of the Agent Profile the launch resolved
+        (``profile_sandbox``), else this service's deployment-configured
+        default (``self.sandbox_grouping_strategy``, set via
+        ``LiveStatusAppConversationServiceInjector``), else ``NO_GROUPING``.
         """
-        user_info = await self.user_context.get_user_info()
         return (
-            user_info.sandbox_grouping_strategy
+            (profile_sandbox.grouping_strategy if profile_sandbox else None)
             or self.sandbox_grouping_strategy
             or SandboxGroupingStrategy.NO_GROUPING
         )
@@ -892,6 +924,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail='client_tools are not supported for ACP agent launches',
+            )
+        if (
+            isinstance(agent_settings, ACPAgentSettings)
+            and request.max_budget_per_run is not None
+        ):
+            # The SDK checks the cap after each agent step, and an ACP step is a
+            # whole prompt turn of the external CLI, whose cost reporting depends
+            # on the ACP server. Refuse rather than promise a cap it may not hold.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='max_budget_per_run is not supported for ACP agent launches',
             )
         if request.llm_profile:
             if not isinstance(agent_settings, OpenHandsAgentSettings):
@@ -1060,8 +1103,16 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_spec_id = getattr(
                 user, 'active_agent_profile_sandbox_spec_id', None
             )
+            profile_grouping_strategy = getattr(
+                user, 'active_agent_profile_sandbox_grouping_strategy', None
+            )
             profile_sandbox = AgentProfileSandboxSpec(
-                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
+                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None,
+                grouping_strategy=(
+                    profile_grouping_strategy
+                    if isinstance(profile_grouping_strategy, SandboxGroupingStrategy)
+                    else None
+                ),
             )
             async for updated_task in self._wait_for_sandbox_start(
                 task, profile_sandbox=profile_sandbox
@@ -1077,6 +1128,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             runtime = await self._ensure_profile_runtime(
                 agent_server_url, sandbox.session_api_key, agent_settings
             )
+            _require_budget_runtime(request.max_budget_per_run, runtime.sdk_version)
             browser_available = runtime.browser_available
 
             # Get the working dir
@@ -1090,7 +1142,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             conversation_id = request.conversation_id or uuid4()
 
             # Setup working dir based on grouping
-            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy()
+            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy(
+                profile_sandbox
+            )
             working_dir = grouped_workspace_dir(
                 sandbox_spec.working_dir,
                 sandbox_grouping_strategy,
@@ -1170,6 +1224,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     additional_repositories=task._additional_repositories,
                     sandbox_sdk_version=runtime.sdk_version,
                     git_provider_id=request.git_provider_id,
+                    max_budget_per_run=request.max_budget_per_run,
                 )
             )
 
@@ -1203,6 +1258,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **request.tags,
                     **start_conversation_request.tags,
                 }
+            # Launch invariant for the org's *Require confirmation*: the request
+            # is about to leave for the agent server, after every builder and
+            # hook has run, so nothing past this point can weaken it.
+            assert_request_meets_requirement(
+                start_conversation_request,
+                getattr(user, 'org_verification_requirement', None),
+            )
             # Start conversation...
             body_json = start_conversation_request.model_dump(
                 mode='json', context={'expose_secrets': True}
@@ -1817,12 +1879,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         always gets a fresh one (PRD-224). Other starts never reuse a sandbox
         that has a group.
 
+        Args:
+            profile_sandbox: The launch's resolved Agent Profile, which may set
+                the grouping strategy.
+
         Returns:
             SandboxInfo if a running sandbox is found, None otherwise.
         """
         try:
             user_id = await self.user_context.get_user_id()
-            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy()
+            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy(
+                profile_sandbox
+            )
 
             # If no grouping, return None to force creation of a new sandbox
             if sandbox_grouping_strategy == SandboxGroupingStrategy.NO_GROUPING:
@@ -2483,8 +2551,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             secret = (
                 secrets.custom_secrets.get(CODEX_AUTH_SECRET_NAME) if secrets else None
             )
-            if secret is None or not is_valid_codex_auth(
-                secret.secret.get_secret_value()
+            # A proxy-delivered value never reaches a sandbox, whether or not
+            # the organization is still eligible for the beta.
+            if (
+                secret is None
+                or secret.delivery == SecretDelivery.PROXY
+                or not is_valid_codex_auth(secret.secret.get_secret_value())
             ):
                 return
             await activate_codex_credential_binding(
@@ -2757,6 +2829,43 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if 'OPENHANDS_API_KEY' in secrets:
             scoped['OPENHANDS_API_KEY'] = secrets['OPENHANDS_API_KEY']
         return scoped
+
+    async def _add_proxy_delivered_secrets(
+        self,
+        secrets: dict,
+        user: UserInfo,
+        sandbox: SandboxInfo,
+        conversation_id: UUID,
+    ) -> None:
+        """Add a placeholder for each proxy-delivered secret the launch may use.
+
+        A proxy-delivered secret's value never reaches the sandbox:
+        ``get_secrets()`` and ``load_shared_values()`` leave it out, and the
+        secret proxy swaps the placeholder for it on requests to the secret's
+        approved hosts. The launched profile's scope applies as it does to
+        delivered secrets, and so does a custom secret's precedence: a name
+        already in ``secrets`` keeps its source. An org-scoped profile gets the
+        org's shared secrets only, as in ``_launch_custom_secrets``.
+        """
+        if not secret_proxy_hooks.enabled():
+            return
+        get_effective_org_id = getattr(self.user_context, 'get_effective_org_id', None)
+        org_id = await get_effective_org_id() if get_effective_org_id else None
+        secrets.update(
+            await secret_proxy_hooks.launch_secrets(
+                user_id=user.id,
+                org_id=org_id,
+                org_only=(
+                    getattr(user, 'active_agent_profile_scope', None) == 'org'
+                    and str(org_id) != user.id
+                ),
+                names=getattr(user, 'active_agent_profile_secret_refs', None),
+                taken=set(secrets),
+                sandbox_id=sandbox.id,
+                conversation_id=conversation_id,
+                sandbox_service=self.sandbox_service,
+            )
+        )
 
     async def _setup_secrets_for_git_providers(
         self, user: UserInfo, git_provider_id: int | None = None
@@ -3788,6 +3897,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         additional_repositories: Sequence[AdditionalRepository] = (),
         sandbox_sdk_version: str | None = None,
         git_provider_id: int | None = None,
+        max_budget_per_run: float | None = None,
     ) -> StartConversationRequest:
         """Build a scoped request for runtime finalization."""
         llm_settings = (
@@ -3837,6 +3947,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             if client_tools:
                 raise ValueError(
                     'client_tools are not supported for ACP agent launches'
+                )
+            if max_budget_per_run is not None:
+                raise ValueError(
+                    'max_budget_per_run is not supported for ACP agent launches'
                 )
             acp_request = await self._build_acp_start_conversation_request(
                 user=user,
@@ -3916,6 +4030,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
         secrets = _apply_profile_secret_scope(secrets, user)
+        await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
         self._register_azure_devops_access_token_secret(
@@ -4177,6 +4292,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         }
         if client_tools:
             create_kwargs['client_tools'] = client_tools
+        if max_budget_per_run is not None:
+            create_kwargs['max_budget_per_run'] = max_budget_per_run
         title_llm_profile = _resolve_title_llm_profile(user, llm.model)
         if title_llm_profile:
             create_kwargs['title_llm_profile'] = title_llm_profile
@@ -4335,6 +4452,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
         secrets = _apply_profile_secret_scope(secrets, user)
+        await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
         self._register_azure_devops_access_token_secret(
@@ -5131,8 +5249,8 @@ class LiveStatusAppConversationServiceInjector(AppConversationServiceInjector):
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = Field(
         default=None,
         description=(
-            'Deployment-wide default sandbox grouping strategy, used when a '
-            'user/org has not explicitly configured one. Falls back to '
+            'Deployment-wide default sandbox grouping strategy, used when the '
+            'launched Agent Profile does not set one. Falls back to '
             'NO_GROUPING when unset.'
         ),
     )

@@ -84,6 +84,13 @@ class UserAuth(ABC):
         """
         return GitProviderSelection(git_provider=git_provider)
 
+    async def get_git_access_error(
+        self, repository: str, git_provider: ProviderType | None
+    ) -> str | None:
+        """Why the user cannot reach ``repository`` and how to fix it, when the
+        auth layer knows better than the provider's generic error."""
+        return None
+
     @abstractmethod
     async def get_user_settings_store(self) -> SettingsStore:
         """Get the settings store for the current user."""

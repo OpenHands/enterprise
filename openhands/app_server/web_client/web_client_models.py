@@ -142,6 +142,17 @@ class WebClientFeatureFlags(BaseModel):
     # flag a Super Admin sets, never from the environment. Default False, so
     # only Super Admins manage sandbox specs until one turns it on.
     enable_org_sandbox_specs: bool = False
+    # Proxy secret delivery (OHE-4274), a Super Admin beta: the
+    # ENABLE_SECRET_PROXY database flag's Instance switch, never from the
+    # environment. Default False. It does not by itself offer proxy delivery:
+    # an organization also needs an explicit allowlist rule on that flag and
+    # the operator transport, and the settings page asks
+    # GET /api/v1/secrets/proxy-delivery for its current organization.
+    enable_secret_proxy: bool = False
+    # Whether the operator configured the secret proxy transport
+    # (SECRET_PROXY_ENABLED with SECRET_PROXY_CONTROL_TOKEN). Shown next to
+    # the Instance switch; without it no organization is eligible.
+    secret_proxy_transport_configured: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')
