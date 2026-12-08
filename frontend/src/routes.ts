@@ -58,6 +58,7 @@ export default [
       route("secrets", "routes/secrets-settings.tsx"),
       route("api-keys", "routes/api-keys.tsx"),
       route("org-members", "routes/manage-organization-members.tsx"),
+      route("audit-log", "routes/audit-log.tsx"),
       route("service-accounts", "routes/service-accounts.tsx"),
       route("sandbox-specs", "routes/org-sandbox-specs.tsx"),
       route("org", "routes/manage-org.tsx"),
