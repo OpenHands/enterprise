@@ -91,6 +91,7 @@ def point_stores_at_test_db(monkeypatch, async_session_maker, jwt_service):
         'storage.org_store',
         'storage.saas_secrets_store',
         'storage.org_secrets_store',
+        'storage.scim_store',
     ):
         monkeypatch.setattr(f'{module}.a_session_maker', async_session_maker)
     # One encryption key for both the test's writes and the launch path's reads:
