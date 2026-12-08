@@ -429,6 +429,15 @@ function GitSettingsScreen() {
                       isBitbucketDCTokenSet,
                       I18nKey.BITBUCKET_DATA_CENTER$NOT_CONNECTED,
                     )}
+                    action={
+                      <GitProviderConnection
+                        provider="bitbucket_data_center"
+                        providerName={t(
+                          I18nKey.BITBUCKET_DATA_CENTER$WEBHOOK_SECTION_TITLE,
+                        )}
+                        isConnected={isBitbucketDCTokenSet}
+                      />
+                    }
                   >
                     {isBitbucketDCTokenSet ? (
                       <BitbucketDCWebhookManager />

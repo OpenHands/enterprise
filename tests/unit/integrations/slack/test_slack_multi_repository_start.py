@@ -32,6 +32,8 @@ from openhands.app_server.integrations.service_types import (
     Repository,
 )
 from openhands.app_server.user_auth.user_auth import UserAuth
+from storage.slack_conversation import SlackConversation
+from storage.slack_conversation_store import SlackThreadLookup, SlackThreadState
 from storage.slack_user import SlackUser
 
 MESSAGE_TS = '1234567890.123456'
@@ -115,6 +117,21 @@ def redis():
         client = AsyncMock()
         get.return_value = client
         yield client
+
+
+@pytest.fixture
+def claimed_thread_store():
+    """A conversation store whose thread claims always succeed."""
+    with patch('integrations.slack.slack_view.slack_conversation_store') as store:
+        store.claim_thread = AsyncMock(
+            side_effect=lambda **kw: SlackThreadLookup(
+                SlackThreadState.CLAIMED, SlackConversation(id=1, **kw)
+            )
+        )
+        store.record_start_task = AsyncMock(return_value=True)
+        store.promote_claim = AsyncMock(return_value=True)
+        store.release_claim = AsyncMock(return_value=True)
+        yield store
 
 
 def _actions(blocks: list[dict]) -> list[dict]:
@@ -652,7 +669,9 @@ class TestFormSelectionView:
         self, mock_team_store, mock_convo_store, slack_user, user_auth
     ):
         mock_team_store.get_team_bot_token = AsyncMock(return_value='xoxb')
-        mock_convo_store.get_slack_conversation = AsyncMock(return_value=None)
+        mock_convo_store.lookup_thread = AsyncMock(
+            return_value=SlackThreadLookup(SlackThreadState.NONE)
+        )
         message = Message(
             source=SourceType.SLACK,
             message={
@@ -706,16 +725,15 @@ class TestStartRequest:
     @patch('integrations.slack.slack_view.resolve_org_for_repo', new_callable=AsyncMock)
     @patch('integrations.slack.slack_view.ProviderHandler')
     @patch('integrations.slack.slack_view.get_app_conversation_service')
-    @patch.object(SlackNewConversationView, 'save_slack_convo', new_callable=AsyncMock)
     @patch.object(SlackNewConversationView, '_get_instructions', new_callable=AsyncMock)
     async def test_start_request_carries_additional_repositories(
         self,
         mock_get_instructions,
-        mock_save,
         mock_get_service,
         mock_provider_handler_cls,
         mock_resolve_org,
         make_view,
+        claimed_thread_store,
     ):
         mock_get_instructions.return_value = ('Fix it', '')
         mock_provider_handler_cls.return_value.verify_repo_provider = AsyncMock(
@@ -730,6 +748,7 @@ class TestStartRequest:
                 created_by_user_id='kc-user',
                 request=request,
                 status=AppConversationStartTaskStatus.READY,
+                app_conversation_id=request.conversation_id,
             )
 
         mock_get_service.return_value.__aenter__.return_value.start_app_conversation = (
@@ -752,16 +771,15 @@ class TestStartRequest:
     @patch('integrations.slack.slack_view.resolve_org_for_repo', new_callable=AsyncMock)
     @patch('integrations.slack.slack_view.ProviderHandler')
     @patch('integrations.slack.slack_view.get_app_conversation_service')
-    @patch.object(SlackNewConversationView, 'save_slack_convo', new_callable=AsyncMock)
     @patch.object(SlackNewConversationView, '_get_instructions', new_callable=AsyncMock)
     async def test_single_repository_request_has_no_additional_repositories(
         self,
         mock_get_instructions,
-        mock_save,
         mock_get_service,
         mock_provider_handler_cls,
         mock_resolve_org,
         make_view,
+        claimed_thread_store,
     ):
         mock_get_instructions.return_value = ('Fix it', '')
         mock_provider_handler_cls.return_value.verify_repo_provider = AsyncMock(
@@ -776,6 +794,7 @@ class TestStartRequest:
                 created_by_user_id='kc-user',
                 request=request,
                 status=AppConversationStartTaskStatus.READY,
+                app_conversation_id=request.conversation_id,
             )
 
         mock_get_service.return_value.__aenter__.return_value.start_app_conversation = (
