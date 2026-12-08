@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -38,11 +39,7 @@ async def get_training_license(
     if not is_training_license_enabled():
         return TrainingLicenseResponse(enabled=False)
     current = await TrainingLicenseService.get_status(user_id)
-    return TrainingLicenseResponse(
-        enabled=True,
-        opted_in=current.opted_in,
-        credits_granted=current.credits_granted,
-    )
+    return TrainingLicenseResponse(enabled=True, **asdict(current))
 
 
 @training_license_router.post('', dependencies=[Depends(reject_service_account)])
@@ -55,11 +52,7 @@ async def update_training_license(
     current = await TrainingLicenseService.record_choice(
         user_id, body.opted_in, source='settings'
     )
-    return TrainingLicenseResponse(
-        enabled=True,
-        opted_in=current.opted_in,
-        credits_granted=current.credits_granted,
-    )
+    return TrainingLicenseResponse(enabled=True, **asdict(current))
 
 
 class OptInImportEntry(BaseModel):

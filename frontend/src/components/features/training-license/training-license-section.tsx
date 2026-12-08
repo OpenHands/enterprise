@@ -40,13 +40,18 @@ export function TrainingLicenseSection({ className }: { className?: string }) {
       >
         {t(I18nKey.TRAINING_LICENSE$TOGGLE_LABEL)}
       </SettingsSwitch>
-      <p className="text-xs text-muted">
-        {status.credits_granted
-          ? t(I18nKey.TRAINING_LICENSE$OPT_OUT_HINT)
-          : t(I18nKey.TRAINING_LICENSE$OFFER_HINT, {
-              amount: status.credit_amount,
-            })}
-      </p>
+      {status.credits_granted && (
+        <p className="text-xs text-muted">
+          {t(I18nKey.TRAINING_LICENSE$OPT_OUT_HINT)}
+        </p>
+      )}
+      {!status.credits_granted && status.credit_amount > 0 && (
+        <p className="text-xs text-muted">
+          {t(I18nKey.TRAINING_LICENSE$OFFER_HINT, {
+            amount: status.credit_amount,
+          })}
+        </p>
+      )}
     </div>
   );
 }

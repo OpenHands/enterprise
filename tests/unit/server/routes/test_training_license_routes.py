@@ -39,7 +39,7 @@ async def test_disabled_program_reports_disabled_and_rejects_changes(client):
 
 @pytest.mark.asyncio
 async def test_settings_change_records_the_choice(client):
-    record = AsyncMock(return_value=TrainingLicenseStatus(True, True))
+    record = AsyncMock(return_value=TrainingLicenseStatus(True, True, 100.0))
     with (
         patch.object(training_license, 'is_training_license_enabled', lambda: True),
         patch.object(training_license.TrainingLicenseService, 'record_choice', record),
@@ -64,7 +64,7 @@ async def test_status_reflects_the_latest_choice(client):
         patch.object(
             training_license.TrainingLicenseService,
             'get_status',
-            AsyncMock(return_value=TrainingLicenseStatus(False, True)),
+            AsyncMock(return_value=TrainingLicenseStatus(False, True, 40.0)),
         ),
     ):
         async with client:
@@ -72,6 +72,7 @@ async def test_status_reflects_the_latest_choice(client):
 
     assert resp.json()['opted_in'] is False
     assert resp.json()['credits_granted'] is True
+    assert resp.json()['credit_amount'] == 40.0
 
 
 @pytest.fixture

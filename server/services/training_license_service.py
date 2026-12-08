@@ -23,10 +23,15 @@ def is_training_license_enabled() -> bool:
     return DEPLOYMENT_MODE == 'cloud' and ENABLE_TRAINING_LICENSE_OPT_IN
 
 
+def _credits_available(used: float) -> float:
+    return max(TRAINING_LICENSE_CREDITS_USD - used, 0.0)
+
+
 @dataclass
 class TrainingLicenseStatus:
     opted_in: bool
     credits_granted: bool
+    credit_amount: float
 
 
 class TrainingLicenseService:
@@ -42,13 +47,18 @@ class TrainingLicenseService:
                 )
                 .limit(1)
             )
-            granted_at = await session.scalar(
-                select(User.training_credits_granted_at).where(
-                    User.id == uuid.UUID(user_id)
+            credits = (
+                await session.execute(
+                    select(
+                        User.training_credits_granted_at, User.training_credits_used
+                    ).where(User.id == uuid.UUID(user_id))
                 )
-            )
+            ).first()
+        granted_at, used = credits if credits else (None, 0.0)
         return TrainingLicenseStatus(
-            opted_in=bool(opted_in), credits_granted=granted_at is not None
+            opted_in=bool(opted_in),
+            credits_granted=granted_at is not None,
+            credit_amount=_credits_available(used or 0.0),
         )
 
     @staticmethod
@@ -94,13 +104,15 @@ class TrainingLicenseService:
 
     @staticmethod
     async def grant_credits(user_id: str) -> bool:
-        """Add the opt-in credits to the user's personal workspace budget."""
-        amount = TRAINING_LICENSE_CREDITS_USD
+        """Add the opt-in credits not yet used to the personal workspace budget."""
         async with a_session_maker() as session:
             user = await session.scalar(
                 select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
             )
             if user is None or user.training_credits_granted_at is not None:
+                return False
+            amount = _credits_available(user.training_credits_used)
+            if amount <= 0:
                 return False
             try:
                 max_budget, spend = await TrainingLicenseService._personal_budget(
@@ -136,7 +148,6 @@ class TrainingLicenseService:
     @staticmethod
     async def revoke_credits(user_id: str) -> bool:
         """Remove what is left of the opt-in credits, counting them as spent first."""
-        amount = TRAINING_LICENSE_CREDITS_USD
         async with a_session_maker() as session:
             user = await session.scalar(
                 select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
@@ -147,8 +158,12 @@ class TrainingLicenseService:
                 max_budget, spend = await TrainingLicenseService._personal_budget(
                     user_id
                 )
-                used = max(spend - (user.training_credits_spend_at_grant or 0.0), 0.0)
-                unused = max(amount - used, 0.0)
+                held = _credits_available(user.training_credits_used)
+                used = min(
+                    max(spend - (user.training_credits_spend_at_grant or 0.0), 0.0),
+                    held,
+                )
+                unused = held - used
                 new_max_budget = max_budget
                 if max_budget is not None and unused > 0:
                     new_max_budget = max(spend, max_budget - unused)
@@ -163,6 +178,7 @@ class TrainingLicenseService:
                 return False
             user.training_credits_granted_at = None
             user.training_credits_spend_at_grant = None
+            user.training_credits_used += used
             await session.commit()
         logger.info(
             'training_license:credits_revoked',

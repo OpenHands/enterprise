@@ -70,7 +70,9 @@ export default function AcceptTOS() {
           onChange={() => setIsTosAccepted((prev) => !prev)}
         />
 
-        {trainingLicense?.enabled ? (
+        {trainingLicense?.enabled &&
+        !trainingLicense.opted_in &&
+        trainingLicense.credit_amount > 0 ? (
           <div className="flex w-full flex-col gap-3">
             <p className="text-sm text-gray-500 text-center">
               {t(I18nKey.TRAINING_LICENSE$OPT_IN_DESCRIPTION)}

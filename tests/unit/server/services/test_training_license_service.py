@@ -112,6 +112,27 @@ async def test_opting_out_after_using_the_credits_removes_nothing(
     assert budget.updates == [100.0]
     assert not current.credits_granted
 
+    again = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    assert again.opted_in and not again.credits_granted
+    assert again.credit_amount == 0
+    assert budget.updates == [100.0]
+
+
+@pytest.mark.asyncio
+async def test_opting_in_again_restores_only_the_unspent_credits(
+    db, budget, create_user
+):
+    user_id = str(create_user().id)
+
+    await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    budget.spend = 30.0
+    out = await TrainingLicenseService.record_choice(user_id, False, 'settings')
+    back = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+
+    assert out.credit_amount == 70.0
+    assert back.credits_granted and back.credit_amount == 70.0
+    assert budget.updates == [100.0, 30.0, 100.0]
+
 
 @pytest.mark.asyncio
 async def test_opting_out_without_credits_records_only_the_choice(
