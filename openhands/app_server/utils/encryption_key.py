@@ -35,10 +35,7 @@ def get_default_encryption_keys(workspace_dir: Path) -> list[EncryptionKey]:
 
     jwt_secret = os.getenv('JWT_SECRET')
     if jwt_secret:
-        # Derive a deterministic key ID from the secret itself.
-        # This ensures all pods using the same JWT_SECRET get the same key ID,
-        # which is critical for multi-pod deployments where tokens may be
-        # created by one pod and verified by another.
+        # Other pods must resolve tokens minted with this secret to the same key.
         key_id = base62.encodebytes(hashlib.sha256(jwt_secret.encode()).digest())
         keys = {
             key_id: EncryptionKey(

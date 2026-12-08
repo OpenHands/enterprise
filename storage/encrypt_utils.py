@@ -80,6 +80,7 @@ def get_fernet() -> MultiFernet:
             key_id for key_id in jwt_svc.key_ids if key_id != primary_id
         ]
         keys = [jwt_svc.get_key(key_id).key.get_secret_value() for key_id in key_ids]
+        # MultiFernet encrypts with its first key.
         _fernet = MultiFernet(
             [Fernet(b64encode(hashlib.sha256(key.encode()).digest())) for key in keys]
         )
