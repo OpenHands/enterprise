@@ -4,8 +4,8 @@ Organizations that approve the same code now share one stored copy, and the
 hash doubles as the file's ETag. Existing apps keep their entrypoint and have
 no icon until they are approved again; a downgrade drops the icons.
 
-Revision ID: 231
-Revises: 230
+Revision ID: 235
+Revises: 234
 Create Date: 2026-12-03
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '231'
-down_revision: str | None = '230'
+revision: str = '235'
+down_revision: str | None = '234'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

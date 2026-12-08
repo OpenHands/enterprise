@@ -1,4 +1,4 @@
-"""Real-DB test for migration 231: each Agent Canvas App entrypoint and icon
+"""Real-DB test for migration 235: each Agent Canvas App entrypoint and icon
 stored once."""
 
 import hashlib
@@ -16,7 +16,7 @@ def _app_columns(engine: Engine) -> set[str]:
     return {c['name'] for c in inspect(engine).get_columns('org_canvas_app')}
 
 
-def _install_at_230(engine: Engine, apps: list[tuple]) -> None:
+def _install_at_234(engine: Engine, apps: list[tuple]) -> None:
     with engine.begin() as conn:
         for org_id, name, bundle in apps:
             conn.execute(
@@ -36,16 +36,16 @@ def test_upgrade_stores_each_existing_entrypoint_once(
     # Arrange
     first, second = create_org().id, create_org().id
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '230'
+        test_database.server, test_database.name, 'downgrade', '234'
     )
-    _install_at_230(
+    _install_at_234(
         engine,
         [(first, 'board', BOARD), (second, 'board', BOARD), (second, 'notes', NOTES)],
     )
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '231'
+        test_database.server, test_database.name, 'upgrade', '235'
     )
 
     # Assert
@@ -83,11 +83,11 @@ def test_downgrade_puts_each_entrypoint_back_and_upgrade_runs_again(
     # Arrange
     first, second = create_org().id, create_org().id
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '230'
+        test_database.server, test_database.name, 'downgrade', '234'
     )
-    _install_at_230(engine, [(first, 'board', BOARD), (second, 'board', BOARD)])
+    _install_at_234(engine, [(first, 'board', BOARD), (second, 'board', BOARD)])
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '231'
+        test_database.server, test_database.name, 'upgrade', '235'
     )
     with engine.begin() as conn:
         conn.execute(text("INSERT INTO canvas_app_icon VALUES ('i', '<svg/>'::bytea)"))
@@ -95,7 +95,7 @@ def test_downgrade_puts_each_entrypoint_back_and_upgrade_runs_again(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '230'
+        test_database.server, test_database.name, 'downgrade', '234'
     )
 
     # Assert
@@ -107,7 +107,7 @@ def test_downgrade_puts_each_entrypoint_back_and_upgrade_runs_again(
         restored = conn.execute(text('SELECT bundle FROM org_canvas_app')).scalars()
         assert list(restored) == [BOARD, BOARD]
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '231'
+        test_database.server, test_database.name, 'upgrade', '235'
     )
     with engine.connect() as conn:
         count = conn.execute(text('SELECT count(*) FROM canvas_app_bundle')).scalar()
