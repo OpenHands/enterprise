@@ -41,9 +41,21 @@ export default function AcceptTOS() {
     ? ENTERPRISE_TERMS_OF_SERVICE_URL
     : TERMS_OF_SERVICE_URL;
 
-  const handleAcceptTOS = (trainingLicenseOptIn?: boolean) => {
+  const offersTrainingLicense =
+    !!trainingLicense?.enabled &&
+    !trainingLicense.opted_in &&
+    trainingLicense.credit_amount > 0;
+  const [isTrainingLicenseChecked, setIsTrainingLicenseChecked] =
+    React.useState(true);
+
+  const handleAcceptTOS = () => {
     if (isTosAccepted && !isSubmitting) {
-      acceptTOS({ redirectUrl, trainingLicenseOptIn });
+      acceptTOS({
+        redirectUrl,
+        trainingLicenseOptIn: offersTrainingLicense
+          ? isTrainingLicenseChecked
+          : undefined,
+      });
     }
   };
 
@@ -70,45 +82,41 @@ export default function AcceptTOS() {
           onChange={() => setIsTosAccepted((prev) => !prev)}
         />
 
-        {trainingLicense?.enabled &&
-        !trainingLicense.opted_in &&
-        trainingLicense.credit_amount > 0 ? (
-          <div className="flex w-full flex-col gap-3">
-            <p className="text-sm text-gray-500 text-center">
-              {t(I18nKey.TRAINING_LICENSE$OPT_IN_DESCRIPTION)}
-            </p>
-            <BrandButton
-              isDisabled={!isTosAccepted || isSubmitting}
-              type="button"
-              variant="primary"
-              onClick={() => handleAcceptTOS(true)}
-              className="w-full font-semibold"
-            >
-              {t(I18nKey.TRAINING_LICENSE$OPT_IN_BUTTON, {
+        {offersTrainingLicense && (
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              data-testid="training-license-checkbox"
+              checked={isTrainingLicenseChecked}
+              onChange={() => setIsTrainingLicenseChecked((prev) => !prev)}
+            />
+            <span>
+              {t(I18nKey.TRAINING_LICENSE$CHECKBOX_LABEL, {
                 amount: trainingLicense.credit_amount,
-              })}
-            </BrandButton>
-            <BrandButton
-              isDisabled={!isTosAccepted || isSubmitting}
-              type="button"
-              variant="secondary"
-              onClick={() => handleAcceptTOS(false)}
-              className="w-full"
-            >
-              {t(I18nKey.TRAINING_LICENSE$DECLINE_BUTTON)}
-            </BrandButton>
-          </div>
-        ) : (
-          <BrandButton
-            isDisabled={!isTosAccepted || isSubmitting}
-            type="button"
-            variant="primary"
-            onClick={() => handleAcceptTOS()}
-            className="w-full font-semibold"
-          >
-            {isSubmitting ? t(I18nKey.HOME$LOADING) : t(I18nKey.TOS$CONTINUE)}
-          </BrandButton>
+              })}{" "}
+              (
+              <a
+                href={TERMS_OF_SERVICE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline underline-offset-2 text-blue-500 hover:text-blue-700"
+              >
+                {t(I18nKey.CTA$LEARN_MORE)}
+              </a>
+              )
+            </span>
+          </label>
         )}
+
+        <BrandButton
+          isDisabled={!isTosAccepted || isSubmitting}
+          type="button"
+          variant="primary"
+          onClick={handleAcceptTOS}
+          className="w-full font-semibold"
+        >
+          {isSubmitting ? t(I18nKey.HOME$LOADING) : t(I18nKey.TOS$CONTINUE)}
+        </BrandButton>
       </div>
     </ModalBackdrop>
   );

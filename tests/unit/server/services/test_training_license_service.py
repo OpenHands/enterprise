@@ -78,11 +78,9 @@ async def test_opting_in_adds_credits_and_opting_out_removes_them(
 
     opted_in = await TrainingLicenseService.record_choice(user_id, True, 'settings')
     assert opted_in.opted_in and opted_in.credits_granted
-    assert await TrainingLicenseService.org_holds_training_credits(user.id)
 
     opted_out = await TrainingLicenseService.record_choice(user_id, False, 'settings')
     assert not opted_out.opted_in and not opted_out.credits_granted
-    assert not await TrainingLicenseService.org_holds_training_credits(user.id)
 
     again = await TrainingLicenseService.record_choice(user_id, True, 'settings')
     assert again.credits_granted

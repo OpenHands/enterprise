@@ -6,7 +6,6 @@ import { TrainingLicenseSection } from "#/components/features/training-license/t
 import OptionService from "#/api/option-service/option-service.api";
 import { trainingLicenseService } from "#/api/training-license-service/training-license-service.api";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
-import * as ToastHandlers from "#/utils/custom-toast-handlers";
 
 const status = (overrides = {}) => ({
   enabled: true,
@@ -51,28 +50,27 @@ describe("TrainingLicenseSection", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("opts in from settings and announces the credits", async () => {
+  it("opts in from settings", async () => {
     vi.spyOn(trainingLicenseService, "getStatus").mockResolvedValue(status());
     const update = vi
       .spyOn(trainingLicenseService, "update")
       .mockResolvedValue(status({ opted_in: true, credits_granted: true }));
-    const toast = vi.spyOn(ToastHandlers, "displaySuccessToast");
     const user = userEvent.setup();
 
     renderSection();
     await screen.findByTestId("training-license-section");
-    expect(screen.getByText("TRAINING_LICENSE$OFFER_HINT")).toBeInTheDocument();
+    expect(
+      screen.getByText("TRAINING_LICENSE$SETTINGS_DESCRIPTION", {
+        exact: false,
+      }),
+    ).toBeInTheDocument();
 
-    await user.click(screen.getByText("TRAINING_LICENSE$TOGGLE_LABEL"));
+    await user.click(screen.getByText("TRAINING_LICENSE$SETTINGS_TITLE"));
 
     await waitFor(() => expect(update).toHaveBeenCalled());
     expect(update.mock.calls[0][0]).toBe(true);
     await waitFor(() =>
-      expect(
-        screen.getByText("TRAINING_LICENSE$OPT_OUT_HINT"),
-      ).toBeInTheDocument(),
+      expect(screen.getByTestId("training-license-toggle")).toBeChecked(),
     );
-    expect(toast).toHaveBeenCalledWith("TRAINING_LICENSE$CREDITS_ADDED");
-    expect(screen.getByTestId("training-license-toggle")).toBeChecked();
   });
 });

@@ -2,7 +2,6 @@ import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from uuid import UUID
 
 from sqlalchemy import func, select
 
@@ -241,11 +240,3 @@ class TrainingLicenseService:
             str(user_id), True, source, recorded_at=opted_in_at
         )
         return 'recorded', current.credits_granted
-
-    @staticmethod
-    async def org_holds_training_credits(org_id: UUID) -> bool:
-        async with a_session_maker() as session:
-            granted_at = await session.scalar(
-                select(User.training_credits_granted_at).where(User.id == org_id)
-            )
-        return granted_at is not None

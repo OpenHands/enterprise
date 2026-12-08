@@ -265,11 +265,11 @@ describe("AcceptTOS", () => {
   });
 
   it.each([
-    ['TRAINING_LICENSE$OPT_IN_BUTTON {"amount":100}', true],
-    ["TRAINING_LICENSE$DECLINE_BUTTON", false],
+    [false, true],
+    [true, false],
   ])(
-    "sends the training-license choice made with %s",
-    async (buttonName, optedIn) => {
+    "sends the training-license choice (unchecked: %s)",
+    async (uncheck, optedIn) => {
       vi.spyOn(OptionService, "getConfig").mockResolvedValue(
         createSaasConfig("cloud"),
       );
@@ -280,14 +280,16 @@ describe("AcceptTOS", () => {
       const user = userEvent.setup();
       render(<AcceptTOS />, { wrapper: createWrapper() });
 
-      const choice = await screen.findByRole("button", { name: buttonName });
-      expect(choice).toBeDisabled();
-      expect(
-        screen.queryByRole("button", { name: "TOS$CONTINUE" }),
-      ).not.toBeInTheDocument();
-
-      await user.click(screen.getByRole("checkbox"));
-      await user.click(choice);
+      const optIn = await screen.findByTestId("training-license-checkbox");
+      expect(optIn).toBeChecked();
+      if (uncheck) {
+        await user.click(optIn);
+      }
+      const [tosCheckbox] = screen
+        .getAllByRole("checkbox")
+        .filter((box) => box !== optIn);
+      await user.click(tosCheckbox);
+      await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
       await new Promise(process.nextTick);
 
       expect(openHands.get).toHaveBeenCalledWith("/api/training-license");

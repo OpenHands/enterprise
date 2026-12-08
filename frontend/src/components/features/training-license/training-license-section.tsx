@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { SettingsSwitch } from "#/components/features/settings/settings-switch";
 import { useUpdateTrainingLicense } from "#/hooks/mutation/use-update-training-license";
 import { useTrainingLicense } from "#/hooks/query/use-training-license";
+import { TERMS_OF_SERVICE_URL } from "#/constants/legal-links";
 import { I18nKey } from "#/i18n/declaration";
 import {
   formControlBorderClassName,
@@ -38,20 +39,23 @@ export function TrainingLicenseSection({ className }: { className?: string }) {
         onToggle={(optedIn) => updateTrainingLicense(optedIn)}
         togglePosition="right"
       >
-        {t(I18nKey.TRAINING_LICENSE$TOGGLE_LABEL)}
+        {t(I18nKey.TRAINING_LICENSE$SETTINGS_TITLE, {
+          amount: status.credit_amount,
+        })}
       </SettingsSwitch>
-      {status.credits_granted && (
-        <p className="text-xs text-muted">
-          {t(I18nKey.TRAINING_LICENSE$OPT_OUT_HINT)}
-        </p>
-      )}
-      {!status.credits_granted && status.credit_amount > 0 && (
-        <p className="text-xs text-muted">
-          {t(I18nKey.TRAINING_LICENSE$OFFER_HINT, {
-            amount: status.credit_amount,
-          })}
-        </p>
-      )}
+      <p className="text-xs text-muted">
+        {t(I18nKey.TRAINING_LICENSE$SETTINGS_DESCRIPTION, {
+          amount: status.credit_amount,
+        })}{" "}
+        <a
+          href={TERMS_OF_SERVICE_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline"
+        >
+          {t(I18nKey.CTA$LEARN_MORE)}
+        </a>
+      </p>
     </div>
   );
 }
