@@ -131,6 +131,9 @@ no network policy: they only label the pod.
   group endpoint, and when the group is not in the catalog. There is no fallback
   to an unlabelled sandbox. If runtime-api answers a grouped start without the
   group, or from the warm pool, Enterprise stops that runtime and fails (502).
+  If runtime-api refuses the grouped start (400), the pending sandbox row is
+  dropped from the database session before the 409 is reported, so the start
+  task's save does not record a sandbox that was never started.
 - **Reuse.** A conversation whose effective spec (agent profile or default) is
   grouped never reuses a running sandbox, and an ungrouped one never reuses a
   grouped sandbox.
@@ -142,18 +145,31 @@ no network policy: they only label the pod.
   runtime record (`get_verified_egress_group`), never from the request, and must
   equal the spec's group; otherwise, or when runtime-api cannot report it, the
   start fails with 409 before the sandbox is resumed or any agent work begins.
-  On deployments whose specs name no group, attaching a sandbox that shows no
-  group is unchanged and makes no extra call.
+  When no spec names a group and the attached sandbox shows none, the egress
+  check makes no Runtime API group lookup (`get_verified_egress_group`) and
+  the attach proceeds as before; the Agent Profile spec lookup that guards a
+  missing assigned spec may still run. Known limitation: a sandbox
+  started with an explicit `sandbox_spec_id` whose group differs from the
+  Agent Profile or default spec cannot be reattached by its `sandbox_id`
+  (except by a child conversation of the conversation that started it); the
+  409 stands, because the request cannot name the spec it expects.
 - **Missing Agent Profile spec.** When an Agent Profile assigns a sandbox spec
   that no longer resolves for the caller (deleted, renamed, or out of the
   organization's reach), the launch is refused with 422
   `agent_profile_sandbox_spec_unavailable` before any running sandbox is
   reused, an explicit `sandbox_id` attached or a sandbox started; the assigned
-  spec may have named a group, so it never falls back to the default. A
+  spec may have named a group, so it never falls back to the default. This
+  holds on the runtime-api backend whatever its egress group catalog shows,
+  and on any backend that does not declare `egress_group_support`. Only a
+  backend known unable to apply groups (`egress_group_support = False`:
+  Docker, E2B, Kubernetes agent sandbox, process) keeps the earlier behavior,
+  a warning and the default spec, for new, reused and attached sandboxes
+  alike; the attach group check still runs against that default. A
   profile without an assigned spec still uses the default, an explicit
   `sandbox_spec_id` still wins over the profile, and a child conversation on
   its parent's sandbox is not affected. `POST
-  /api/v1/sandboxes/start-with-agent-profile` answers the same 422. This is
+  /api/v1/sandboxes/start-with-agent-profile` answers the same 422 on every
+  backend, as it did before egress groups. This is
   distinct from an organization's default sandbox spec setting: when that
   stops resolving, the existing fallback to the system default still applies,
   since no Agent Profile assigned a spec.

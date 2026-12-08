@@ -633,8 +633,13 @@ async def _reject_unknown_sandbox_spec(
     """422 unless the profile's sandbox spec is one this deployment offers.
 
     Only a save is checked here. A spec that stops resolving after the save
-    is refused at launch (422 ``agent_profile_sandbox_spec_unavailable``),
-    never replaced by the default; see ``resolve_sandbox_spec``.
+    is refused at conversation launch (422
+    ``agent_profile_sandbox_spec_unavailable``) unless the sandbox backend is
+    known unable to apply egress groups (``SandboxService.egress_group_support
+    is False``), which keeps the earlier warning and fallback to the default;
+    see ``resolve_sandbox_spec``. ``POST
+    /api/v1/sandboxes/start-with-agent-profile`` refuses it with that 422 on
+    every backend, as it always has.
     """
     if profile.sandbox is None:
         return

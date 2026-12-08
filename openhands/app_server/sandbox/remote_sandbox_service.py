@@ -152,8 +152,7 @@ class RemoteSandboxService(SandboxService):
     truth for what is running now.
     """
 
-    # runtime-api applies a spec's egress group (PRD-224).
-    supports_egress_groups: ClassVar[bool] = True
+    egress_group_support: ClassVar[bool | None] = True
 
     sandbox_spec_service: SandboxSpecService
     api_url: str
@@ -749,9 +748,9 @@ class RemoteSandboxService(SandboxService):
                 json=start_request,
             )
             if egress_group and response.status_code == 400:
-                # runtime-api refuses an unusable group before allocating, so
-                # no runtime backs the pending row: drop it, or the caller's
-                # commit of the failed start task would store it (MISSING).
+                # runtime-api refuses an unusable group before allocating.
+                # Nothing was started: drop the pending row so the caller's
+                # commit (e.g. the start task's save) cannot persist it.
                 self.db_session.expunge(stored_sandbox)
                 raise SandboxError(
                     'Runtime API refused to start a sandbox in egress group '

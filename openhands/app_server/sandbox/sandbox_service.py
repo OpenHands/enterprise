@@ -209,9 +209,13 @@ def _start_failure_error(sandbox_id: str, detail: str | None) -> SandboxError:
 class SandboxService(ABC):
     """Service for accessing sandboxes in which conversations may be run."""
 
-    supports_egress_groups: ClassVar[bool] = False
-    """Whether this backend can start a sandbox on a spec that names an egress
-    group (PRD-224). Only the runtime-api backend can."""
+    #: Whether this backend can start a sandbox in an egress group (PRD-224):
+    #: True for runtime-api, False for a backend known not to, None when not
+    #: declared. Only False lets a launch whose Agent Profile names a sandbox
+    #: spec that no longer resolves fall back to the default, as before egress
+    #: groups; True and None refuse it, since the lost spec may have been
+    #: grouped. Explicit sandbox spec ids are never relaxed.
+    egress_group_support: ClassVar[bool | None] = None
 
     @abstractmethod
     async def search_sandboxes(

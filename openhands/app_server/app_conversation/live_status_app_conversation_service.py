@@ -156,7 +156,6 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     agent_profile_spec_unavailable,
     is_custom_sandbox_spec,
     looks_like_image_reference,
-    profile_spec_fallback_allowed,
     resolve_sandbox_spec,
     sandbox_selector_enabled,
 )
@@ -1741,22 +1740,19 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             _logger,
             agent_profile_spec_lookup(self.user_context, profile_sandbox),
             supports_egress_groups=True,
-            profile_spec_fallback=await self._profile_spec_fallback_allowed(),
+            profile_spec_fallback=self._profile_spec_falls_back(),
         )
         return spec_egress_group(spec)
 
-    async def _profile_spec_fallback_allowed(self) -> bool:
-        """Whether a missing Agent Profile spec may fall back to the default,
-        decided as ``start_sandbox`` decides it on this backend (PRD-224).
+    def _profile_spec_falls_back(self) -> bool:
+        """Whether an Agent Profile spec that no longer resolves falls back to
+        the default for this launch, as it did before egress groups (PRD-224).
 
-        A sandbox service that does not declare ``supports_egress_groups``
-        cannot be shown unable to launch a grouped spec, so it gets no
-        fallback.
+        Only when the sandbox backend is known unable to apply egress groups
+        (``SandboxService.egress_group_support is False``); runtime-api and a
+        backend that does not say refuse it, whatever the spec catalog shows.
         """
-        return await profile_spec_fallback_allowed(
-            self.sandbox_spec_service,
-            getattr(self.sandbox_service, 'supports_egress_groups', None),
-        )
+        return getattr(self.sandbox_service, 'egress_group_support', None) is False
 
     async def _require_profile_spec_available(
         self,
@@ -1771,11 +1767,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         check runs earlier, before a running sandbox is reused or an explicit
         ``sandbox_id`` attached: neither path starts a sandbox, and the reuse
         lookup turns any error into "start a new one". The assigned spec may
-        have named an egress group, so its loss is read as "use the default"
-        only where ``start_sandbox`` would read it so: a backend that cannot
-        launch a grouped spec, or a catalog that names no group. A child
-        conversation on its parent's sandbox is exempt: that sandbox's spec
-        was chosen by the parent's start.
+        have named an egress group, so its loss is never read as "use the
+        default". A child conversation on its parent's sandbox is exempt: that
+        sandbox's spec was chosen by the parent's start. So is a backend known
+        unable to apply egress groups, which keeps the old fallback to the
+        default (``_profile_spec_falls_back``).
         """
         service = self.sandbox_spec_service
         spec_id = await agent_profile_spec_lookup(self.user_context, profile_sandbox)()
@@ -1783,11 +1779,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             return
         if await service.get_sandbox_spec(spec_id) is not None:
             return
+        if self._profile_spec_falls_back():
+            return
         if sandbox_id is not None and await self._inherits_parent_sandbox(
             request, sandbox_id
         ):
-            return
-        if await self._profile_spec_fallback_allowed():
             return
         raise agent_profile_spec_unavailable(spec_id)
 
@@ -1840,7 +1836,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
                 supports_egress_groups=True,
-                profile_spec_fallback=await self._profile_spec_fallback_allowed(),
+                profile_spec_fallback=self._profile_spec_falls_back(),
             )
         selected = spec_egress_group(spec) if spec is not None else None
         actual = await self.sandbox_service.get_verified_egress_group(sandbox.id)
