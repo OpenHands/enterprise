@@ -4,8 +4,8 @@ A key with a ``user_id`` belongs to that member and goes when they leave the
 organization; a key without one is shared with the organization. Keys stay
 when an app is removed, so there is no foreign key to the app.
 
-Revision ID: 232
-Revises: 231
+Revision ID: 236
+Revises: 235
 Create Date: 2026-12-03
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '232'
-down_revision: str | None = '231'
+revision: str = '236'
+down_revision: str | None = '235'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

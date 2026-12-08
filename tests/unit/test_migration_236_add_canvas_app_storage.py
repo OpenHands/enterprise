@@ -1,4 +1,4 @@
-"""Real-DB test for migration 232: what Agent Canvas Apps store per member and org."""
+"""Real-DB test for migration 236: what Agent Canvas Apps store per member and org."""
 
 import uuid
 
@@ -62,13 +62,13 @@ def test_upgrade_adds_storage_keyed_per_member_and_per_org(
     # Arrange
     org_id, user_id = member
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '235'
     )
     assert TABLE not in inspect(engine).get_table_names()
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '232'
+        test_database.server, test_database.name, 'upgrade', '236'
     )
 
     # Assert: one row per key for the member and for the org, no app needed.
@@ -111,13 +111,13 @@ def test_downgrade_removes_the_table_and_upgrade_runs_again(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '235'
     )
 
     # Assert
     assert TABLE not in inspect(engine).get_table_names()
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '232'
+        test_database.server, test_database.name, 'upgrade', '236'
     )
     _store(engine, org_id, user_id, 'k')
     assert _owners(engine) == [user_id]
