@@ -4,8 +4,8 @@ A secret with ``delivery = 'proxy'`` never enters a sandbox. The sandbox gets a
 placeholder, and the secret proxy swaps it for the value on requests to the
 secret's ``proxy_hosts``. Existing secrets stay ``direct``.
 
-Revision ID: 232
-Revises: 231
+Revision ID: 234
+Revises: 233
 Create Date: 2026-12-04
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '232'
-down_revision: str | None = '231'
+revision: str = '234'
+down_revision: str | None = '233'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

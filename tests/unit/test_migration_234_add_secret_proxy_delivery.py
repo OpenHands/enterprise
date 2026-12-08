@@ -1,4 +1,4 @@
-"""Real-DB test for migration 232: proxy delivery of custom secrets."""
+"""Real-DB test for migration 234: proxy delivery of custom secrets."""
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
@@ -15,7 +15,7 @@ def test_upgrade_leaves_existing_secrets_direct(
 ):
     # Arrange
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '233'
     )
     with engine.begin() as conn:
         conn.execute(
@@ -27,7 +27,7 @@ def test_upgrade_leaves_existing_secrets_direct(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '232'
+        test_database.server, test_database.name, 'upgrade', '234'
     )
 
     # Assert
@@ -48,7 +48,7 @@ def test_downgrade_drops_delivery_and_the_grants(
 ):
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '233'
     )
 
     # Assert

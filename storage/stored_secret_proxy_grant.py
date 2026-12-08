@@ -1,4 +1,4 @@
-"""A placeholder a sandbox holds in place of a proxy-delivered secret (migration 232)."""
+"""A placeholder a sandbox holds in place of a proxy-delivered secret (migration 234)."""
 
 from datetime import datetime
 from uuid import UUID
