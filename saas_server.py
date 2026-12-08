@@ -69,6 +69,9 @@ from server.routes.integration.jira import jira_integration_router  # noqa: E402
 from server.routes.integration.jira_dc import jira_dc_integration_router  # noqa: E402
 from server.routes.integration.slack import slack_router  # noqa: E402
 from server.routes.license import license_router  # noqa: E402
+from server.routes.mcp_allowlist_admin import (  # noqa: E402
+    mcp_allowlist_admin_router,
+)
 from server.routes.oauth_device import oauth_device_router  # noqa: E402
 from server.routes.oauth_providers_admin import (  # noqa: E402
     oauth_provider_admin_router,
@@ -275,6 +278,9 @@ base_app.include_router(
 base_app.include_router(
     oauth_provider_admin_router
 )  # Add routes for oauth_providers CRUD (super-admin-only)
+base_app.include_router(
+    mcp_allowlist_admin_router
+)  # Add routes for the MCP server allowlist CRUD (super-admin-only)
 base_app.include_router(
     warm_runtime_admin_router
 )  # Add routes for runtime-api warm runtime configs CRUD (super-admin-only)

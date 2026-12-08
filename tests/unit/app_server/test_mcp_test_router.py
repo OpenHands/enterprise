@@ -29,6 +29,8 @@ from openhands.app_server.utils.dependencies import check_session_api_key
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.secret import StaticSecret
 
+pytestmark = pytest.mark.usefixtures('approved_mcp_hosts')
+
 MCP_URL = 'https://mcp-jira.example.com/mcp'
 STORED_TOKEN = 'Bearer stored-secret-token'
 REDACTED = '**********'
@@ -163,6 +165,45 @@ def test_rejects_stdio_servers(probe):
 
     assert response.status_code == 422
     assert 'stdio' in response.json()['detail']
+    probe.assert_not_called()
+
+
+def test_rejects_servers_that_are_not_on_the_allowlist(probe, resolve):
+    client = _client(settings=None)
+
+    response = client.post(
+        '/api/v1/mcp/test', json={'server': {'url': 'https://unlisted.example.org/mcp'}}
+    )
+
+    assert response.status_code == 403
+    assert 'unlisted.example.org' in response.json()['detail']
+    probe.assert_not_called()
+    resolve.assert_not_called()
+
+
+def test_checks_the_allowlist_after_secret_references_are_expanded(probe):
+    client = _client(
+        settings=None,
+        user_context=_user_context({'MCP_HOST': 'internal.example.org'}),
+    )
+
+    response = client.post(
+        '/api/v1/mcp/test', json={'server': {'url': 'https://${MCP_HOST}/mcp'}}
+    )
+
+    assert response.status_code == 403
+    probe.assert_not_called()
+
+
+def test_rejects_urls_with_user_info_that_hide_the_real_host(probe):
+    client = _client(settings=None)
+
+    response = client.post(
+        '/api/v1/mcp/test',
+        json={'server': {'url': 'https://mcp-jira.example.com@evil.example.org/mcp'}},
+    )
+
+    assert response.status_code == 422
     probe.assert_not_called()
 
 
