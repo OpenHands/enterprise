@@ -68,11 +68,18 @@ assert_started_and_rendered() {
 }
 
 @test "--env-file is read relative to the repository root, instead of .env" {
-  echo APP_PORT=8181 >"$repo/.env"
+  printf 'APP_PORT=8181\nOPENHANDS_AZURE_DEVOPS_SERVICE_CLS=example.EnvFileService\n' >"$repo/.env"
   echo APP_PORT=8383 >"$repo/other.env"
   run_setup --env-file other.env
   assert_started_and_rendered --env-file other.env
   assert_printed_url http://localhost:8383
+  # The app's env_file still passes the .env override; the Compose default is a separate setting.
+  run --separate-stderr env -i HOME="$BATS_TEST_TMPDIR/home" PATH="$PATH" DOCKER_CONFIG="$docker_config" \
+    "$real_docker" compose --project-directory "$repo" --env-file "$repo/other.env" config app
+  assert_success
+  assert_line --partial 'OPENHANDS_AZURE_DEVOPS_SERVICE_CLS: example.EnvFileService'
+  assert_line --partial \
+    'OPENHANDS_AZURE_DEVOPS_DEFAULT_SERVICE_CLS: integrations.azure_devops.azure_devops_service.ComposeAzureDevOpsService'
 }
 
 @test "a first -f file in another directory makes Compose read that directory's .env" {
