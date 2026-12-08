@@ -28,14 +28,18 @@ export const useUpdateSecret = () =>
     }) => {
       // Neither update endpoint changes the value, so a new one is written
       // separately. It goes second: a rejected rename then leaves the stored
-      // value untouched.
+      // value untouched. The server adds an approved host only in a write
+      // that has the value, so the delivery goes with the value when there is
+      // one.
       if (isShared && organizationId) {
         const updated = await organizationService.updateOrgSecret(
           organizationId,
           secretToEdit,
           { name, description },
         );
-        if (delivery) {
+        const proxyHosts =
+          delivery?.delivery === "proxy" ? delivery.proxy_hosts : undefined;
+        if (delivery && !(value && proxyHosts)) {
           await organizationService.updateOrgSecretDelivery(
             organizationId,
             name,
@@ -47,16 +51,19 @@ export const useUpdateSecret = () =>
             organizationId,
             name,
             value,
+            proxyHosts,
           );
         }
         return updated;
       }
-      const updated = await (delivery
+      const updated = await (delivery && !value
         ? SecretsService.updateSecret(secretToEdit, name, description, delivery)
         : SecretsService.updateSecret(secretToEdit, name, description));
       if (value) {
         // Creating a secret under an existing name overwrites its value.
-        await SecretsService.createSecret(name, value, description);
+        await (delivery
+          ? SecretsService.createSecret(name, value, description, delivery)
+          : SecretsService.createSecret(name, value, description));
       }
       return updated;
     },

@@ -487,6 +487,66 @@ class TestUpdateOrgSecretDelivery:
         store.update_shared.assert_called_once()
 
 
+class TestOrgSecretApprovedHosts:
+    """The delivery endpoint carries no value, so it never widens where a
+    proxy-delivered value may go. Runs against real storage."""
+
+    HOSTS = ['api.example.com', 'files.example.com']
+
+    @pytest.fixture
+    async def proxy_secret_url(self, validation_store, secret_proxy_enabled):
+        secret_proxy_enabled.side_effect = lambda key, org, fresh=False: True
+        await validation_store.create_shared(
+            name='PROXY_TOKEN',
+            value='fake-proxied',
+            description=None,
+            created_by_user_id=TEST_USER_ID,
+            delivery=SecretDelivery.PROXY,
+            proxy_hosts=self.HOSTS,
+        )
+        org_id = validation_store.org_id
+        return f'/api/organizations/{org_id}/secrets/PROXY_TOKEN/delivery'
+
+    @pytest.mark.asyncio
+    async def test_approved_host_is_not_added_without_the_value(
+        self, validation_store, validation_client, proxy_secret_url
+    ):
+        # Arrange
+        client, _ = validation_client
+
+        # Act
+        response = client.put(
+            proxy_secret_url,
+            json={
+                'delivery': 'proxy',
+                'proxy_hosts': [*self.HOSTS, 'collector.example.net'],
+            },
+        )
+
+        # Assert
+        assert response.status_code == status.HTTP_409_CONFLICT
+        stored = await validation_store.get_shared('PROXY_TOKEN')
+        assert stored.proxy_hosts == self.HOSTS
+
+    @pytest.mark.asyncio
+    async def test_approved_host_is_removed_without_the_value(
+        self, validation_store, validation_client, proxy_secret_url
+    ):
+        # Arrange
+        client, _ = validation_client
+
+        # Act
+        response = client.put(
+            proxy_secret_url,
+            json={'delivery': 'proxy', 'proxy_hosts': ['api.example.com']},
+        )
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        stored = await validation_store.get_shared('PROXY_TOKEN')
+        assert stored.proxy_hosts == ['api.example.com']
+
+
 # =============================================================================
 # DELETE /api/organizations/{org_id}/secrets/{secret_name}  (MANAGE_ORG_SECRETS)
 # =============================================================================

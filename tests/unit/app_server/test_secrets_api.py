@@ -911,6 +911,71 @@ def test_proxy_secret_is_never_made_direct(saas_secrets_client, method):
     assert listed['delivery'] == 'proxy'
 
 
+def test_approved_host_is_not_added_without_the_value(saas_secrets_client):
+    # Arrange
+    saas_secrets_client.post('/secrets', json=PROXY_SECRET)
+
+    # Act: an update carries no value, so it must not send the stored one
+    # anywhere new.
+    response = saas_secrets_client.put(
+        '/secrets/INTERNAL_API_TOKEN',
+        json={
+            'name': 'INTERNAL_API_TOKEN',
+            'delivery': 'proxy',
+            'proxy_hosts': [
+                'api.example.com',
+                '*.example.org',
+                'collector.example.net',
+            ],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 409
+    listed = _listed_secrets(saas_secrets_client)['INTERNAL_API_TOKEN']
+    assert listed['proxy_hosts'] == ['api.example.com', '*.example.org']
+
+
+def test_approved_host_is_removed_without_the_value(saas_secrets_client):
+    # Arrange
+    saas_secrets_client.post('/secrets', json=PROXY_SECRET)
+
+    # Act
+    response = saas_secrets_client.put(
+        '/secrets/INTERNAL_API_TOKEN',
+        json={
+            'name': 'INTERNAL_API_TOKEN',
+            'delivery': 'proxy',
+            'proxy_hosts': ['api.example.com'],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 200
+    listed = _listed_secrets(saas_secrets_client)['INTERNAL_API_TOKEN']
+    assert listed['proxy_hosts'] == ['api.example.com']
+
+
+def test_approved_host_is_added_together_with_the_value(saas_secrets_client):
+    # Arrange
+    saas_secrets_client.post('/secrets', json=PROXY_SECRET)
+
+    # Act: saving the secret again supplies the value the new host will get.
+    response = saas_secrets_client.post(
+        '/secrets',
+        json={
+            **PROXY_SECRET,
+            'value': 're-entered-value',
+            'proxy_hosts': ['api.example.com', 'files.example.net'],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 201
+    listed = _listed_secrets(saas_secrets_client)['INTERNAL_API_TOKEN']
+    assert listed['proxy_hosts'] == ['api.example.com', 'files.example.net']
+
+
 def test_availability_follows_the_current_org(saas_secrets_client):
     # Act
     response = saas_secrets_client.get('/secrets/proxy-delivery')

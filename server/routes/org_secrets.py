@@ -36,6 +36,7 @@ from storage.org_secrets_store import (
     OrgSecretConflictError,
     OrgSecretNotFoundError,
     OrgSecretsStore,
+    OrgSecretValueRequiredError,
 )
 
 
@@ -205,7 +206,9 @@ async def update_org_secret_delivery(
     The value is never modified. Admin/Owner only. A proxy secret is never
     turned into a direct one (409). Setting up proxy delivery or changing the
     approved hosts needs this organization to be eligible for the beta;
-    re-sending the stored hosts does not.
+    re-sending the stored hosts does not. Approved hosts of a proxy secret can
+    be removed here but not added (409): a new host is stored only together
+    with the value, through the value endpoint.
     """
     store = await OrgSecretsStore.get_instance(org_id)
     current = await store.get_shared(secret_name)
@@ -233,6 +236,11 @@ async def update_org_secret_delivery(
         ) from exc
     except OrgSecretConflictError:
         raise HTTPException(409, detail='Shared secret name is ambiguous') from None
+    except OrgSecretValueRequiredError:
+        # The store decides under the row lock, whatever ``current`` showed.
+        if body.delivery != SecretDelivery.PROXY:
+            secret_proxy_hooks.refuse_downgrade()
+        secret_proxy_hooks.refuse_new_hosts()
     return EditResponse(message='Org-shared secret delivery updated successfully')
 
 

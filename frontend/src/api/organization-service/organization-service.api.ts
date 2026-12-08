@@ -628,10 +628,13 @@ export const organizationService = {
 
   // updateOrgSecret never changes the value. A replacement is conditional on
   // the version read just before it, so a concurrent one is rejected (409).
+  // With proxyHosts the secret is delivered through the secret proxy to those
+  // hosts from the same write on: the only way to add an approved host.
   replaceOrgSecretValue: async (
     orgId: string,
     secretName: string,
     value: string,
+    proxyHosts?: string[],
   ) => {
     const url = `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}`;
     const { data } = await openHands.get<{ version: string }>(`${url}/version`);
@@ -639,6 +642,7 @@ export const organizationService = {
       value,
       expected_version: data.version,
       request_id: randomUUID(),
+      proxy_hosts: proxyHosts,
     });
   },
 

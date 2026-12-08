@@ -15,6 +15,7 @@ from storage.org_secrets_store import (
     OrgSecretAlreadyExistsError,
     OrgSecretNotFoundError,
     OrgSecretsStore,
+    OrgSecretValueRequiredError,
 )
 
 
@@ -269,11 +270,13 @@ class TestOrgSecretsStoreProxyDelivery:
         assert item.proxy_hosts == ['api.example.com']
 
     @pytest.mark.asyncio
-    async def test_switching_to_direct_delivers_the_value_again(self, proxied_store):
+    async def test_update_without_the_value_never_makes_the_secret_direct(
+        self, proxied_store
+    ):
         # Act
-        await proxied_store.update_shared('PROXIED', delivery=SecretDelivery.DIRECT)
+        with pytest.raises(OrgSecretValueRequiredError):
+            await proxied_store.update_shared('PROXIED', delivery=SecretDelivery.DIRECT)
 
         # Assert
-        values = await proxied_store.load_shared_values()
-        assert values['PROXIED'].secret.get_secret_value() == 'proxied-value'
-        assert await proxied_store.load_shared_proxy_rows() == {}
+        assert await proxied_store.load_shared_values() == {}
+        assert set(await proxied_store.load_shared_proxy_rows()) == {'PROXIED'}

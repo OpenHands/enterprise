@@ -80,6 +80,25 @@ def refuse_downgrade() -> NoReturn:
     )
 
 
+def refuse_new_hosts() -> NoReturn:
+    """A proxy secret gets a new approved host only together with its value.
+
+    A new host receives the value, so a write that adds one must supply the
+    value it will receive. Otherwise anyone who may edit the secret could read
+    a value they never entered by pointing it at a host they control: another
+    admin of a shared secret, or code in a sandbox calling the API with the
+    user's ``OPENHANDS_API_KEY``. Removing a host needs no value. Applies
+    whether or not the beta is available.
+    """
+    from fastapi import HTTPException, status
+
+    raise HTTPException(
+        status.HTTP_409_CONFLICT,
+        detail='An approved host can only be added together with the secret '
+        'value; enter the value to add a host',
+    )
+
+
 async def secrets_store_org_id(secrets_store: object) -> UUID | None:
     """The organization a personal secrets store reads and writes, if it has one."""
     resolve = getattr(secrets_store, 'resolve_org_id', None)

@@ -1437,4 +1437,118 @@ describe("Proxy delivery", () => {
       ),
     );
   });
+
+  it("should save a new approved host together with the value entered for it", async () => {
+    // Arrange
+    enableSecretProxy();
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([PROXIED_SECRET]),
+    );
+    const updateSecretSpy = vi
+      .spyOn(SecretsService, "updateSecret")
+      .mockResolvedValue(true);
+    const createSecretSpy = vi
+      .spyOn(SecretsService, "createSecret")
+      .mockResolvedValue(true);
+    renderSecretsSettings();
+    const [row] = await screen.findAllByTestId("secret-item");
+    await userEvent.click(within(row).getByTestId("edit-secret-button"));
+    const form = await screen.findByTestId("edit-secret-form");
+
+    // Act
+    await userEvent.type(
+      await within(form).findByTestId("proxy-hosts-input"),
+      ", files.example.com",
+    );
+    await userEvent.type(
+      within(form).getByTestId("value-input"),
+      "re-entered-value",
+    );
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert: the server takes a new host only in the write that has the value.
+    await waitFor(() =>
+      expect(createSecretSpy).toHaveBeenCalledWith(
+        "Proxied_Secret",
+        "re-entered-value",
+        "internal API",
+        {
+          delivery: "proxy",
+          proxy_hosts: ["api.example.com", "files.example.com"],
+        },
+      ),
+    );
+    expect(updateSecretSpy).toHaveBeenCalledWith(
+      "Proxied_Secret",
+      "Proxied_Secret",
+      "internal API",
+    );
+  });
+
+  it("should save a new approved host of an organization secret together with its value", async () => {
+    // Arrange
+    enableSecretProxy("saas");
+    vi.spyOn(organizationService, "getMe").mockResolvedValue({
+      org_id: "org-1",
+      user_id: "user-1",
+      email: "admin@example.com",
+      role: "admin",
+      llm_api_key: "",
+      max_iterations: 100,
+      llm_model: "gpt-4",
+      llm_base_url: "",
+      status: "active",
+      permissions: MOCK_ROLE_PERMISSIONS.admin,
+    });
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    vi.spyOn(organizationService, "getOrgSecrets").mockResolvedValue(
+      createMockSecretsPage([
+        {
+          name: "Org_Secret",
+          description: "shared",
+          scope: "organization",
+          delivery: "proxy",
+          proxy_hosts: ["api.example.com"],
+        },
+      ]),
+    );
+    vi.spyOn(organizationService, "updateOrgSecret").mockResolvedValue(true);
+    const updateOrgSecretDeliverySpy = vi
+      .spyOn(organizationService, "updateOrgSecretDelivery")
+      .mockResolvedValue();
+    const replaceOrgSecretValueSpy = vi
+      .spyOn(organizationService, "replaceOrgSecretValue")
+      .mockResolvedValue();
+    renderSecretsSettings();
+    const orgSection = await screen.findByTestId("org-secrets-section");
+    await userEvent.click(
+      await within(orgSection).findByTestId("edit-secret-button"),
+    );
+    const form = await screen.findByTestId("edit-secret-form");
+
+    // Act
+    await userEvent.type(
+      await within(form).findByTestId("proxy-hosts-input"),
+      ", files.example.com",
+    );
+    await userEvent.type(
+      within(form).getByTestId("value-input"),
+      "re-entered-value",
+    );
+    await userEvent.click(within(form).getByTestId("submit-button"));
+
+    // Assert: the delivery endpoint takes no value, so it is not asked to add
+    // the host.
+    await waitFor(() =>
+      expect(replaceOrgSecretValueSpy).toHaveBeenCalledWith(
+        "org-1",
+        "Org_Secret",
+        "re-entered-value",
+        ["api.example.com", "files.example.com"],
+      ),
+    );
+    expect(updateOrgSecretDeliverySpy).not.toHaveBeenCalled();
+  });
 });

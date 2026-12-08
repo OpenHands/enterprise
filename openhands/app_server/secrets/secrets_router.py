@@ -77,6 +77,8 @@ async def _resolve_delivery(
     incoming: CustomSecretWithoutValue,
     existing: CustomSecret | None,
     secrets_store: SecretsStore,
+    *,
+    with_value: bool,
 ) -> tuple[SecretDelivery, tuple[str, ...]]:
     """The delivery and approved hosts to store for a personal secret.
 
@@ -85,7 +87,9 @@ async def _resolve_delivery(
     cannot turn a proxy secret into a direct one. A stored proxy secret is
     never turned into a direct one (409). Setting up proxy delivery, or
     changing a proxy secret's approved hosts, needs the store's organization
-    to be eligible for the beta; re-sending the stored hosts does not.
+    to be eligible for the beta; re-sending the stored hosts does not. A
+    request that brings no value (``with_value`` false) can remove approved
+    hosts of a proxy secret but never add one (409).
     """
     if 'delivery' not in incoming.model_fields_set:
         delivery, proxy_hosts = (
@@ -107,6 +111,12 @@ async def _resolve_delivery(
             await secret_proxy_hooks.require_available(
                 await secret_proxy_hooks.secrets_store_org_id(secrets_store)
             )
+        if (
+            stored_hosts is not None
+            and not with_value
+            and not set(proxy_hosts) <= stored_hosts
+        ):
+            secret_proxy_hooks.refuse_new_hosts()
     if delivery == SecretDelivery.PROXY and incoming.name == CODEX_AUTH_SECRET_NAME:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -616,7 +626,10 @@ async def create_custom_secret(
             else ''
         )
         delivery, proxy_hosts = await _resolve_delivery(
-            incoming_secret, custom_secrets.get(secret_name), secrets_store
+            incoming_secret,
+            custom_secrets.get(secret_name),
+            secrets_store,
+            with_value=True,
         )
         custom_secrets[secret_name] = CustomSecret(
             secret=secret_value,
@@ -690,7 +703,7 @@ async def update_custom_secret(
             )
 
         delivery, proxy_hosts = await _resolve_delivery(
-            incoming_secret, existing_secret, secrets_store
+            incoming_secret, existing_secret, secrets_store, with_value=False
         )
         custom_secrets[secret_name] = CustomSecret(
             secret=existing_secret.secret,
