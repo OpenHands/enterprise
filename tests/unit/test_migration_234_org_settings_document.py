@@ -17,7 +17,7 @@ def test_round_trip_preserves_org_ownership_and_credentials(
             test_database.server, test_database.name, direction, target
         )
 
-    migrate('downgrade', '232')
+    migrate('downgrade', '233')
     ids = [uuid.uuid4(), uuid.uuid4()]
     with engine.begin() as conn:
         for idx, org_id in enumerate(ids):
@@ -48,7 +48,7 @@ def test_round_trip_preserves_org_ownership_and_credentials(
             )
             assert '_llm_api_key' not in document
             assert credential == f'opaque-ciphertext-{idx}'
-    migrate('downgrade', '232')
+    migrate('downgrade', '233')
     with engine.connect() as conn:
         for idx, org_id in enumerate(ids):
             conversation, router, credential = conn.execute(
@@ -89,7 +89,7 @@ def test_upgrade_reconciles_colliding_sandbox_stamp(engine, test_database, old_s
         )
     migrate('upgrade', 'head')
     with engine.connect() as conn:
-        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '233'
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '234'
         assert conn.scalar(
             text(
                 "SELECT is_private FROM sandbox_spec_access WHERE sandbox_name = 'private'"
