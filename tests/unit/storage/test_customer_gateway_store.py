@@ -379,7 +379,7 @@ async def test_org_gateway_is_written_to_gateway_config_only(store, session_make
     assert legacy == 0
 
 
-async def test_reads_a_row_as_migration_236_leaves_it(store, session_maker):
+async def test_reads_a_row_as_migration_238_leaves_it(store, session_maker):
     enabled_since = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     with session_maker() as s:
         s.add(
