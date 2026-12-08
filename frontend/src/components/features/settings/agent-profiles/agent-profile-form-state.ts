@@ -5,7 +5,11 @@ import type {
   AgentProfileScope,
 } from "#/api/agent-profiles-service/agent-profiles-service.api";
 import type { ACPProviderConfig } from "#/api/option-service/option.types";
-import type { SettingsFieldSchema, SettingsSchema } from "#/types/settings";
+import type {
+  SandboxGroupingStrategy,
+  SettingsFieldSchema,
+  SettingsSchema,
+} from "#/types/settings";
 import { CUSTOM_PRESET, detectPreset } from "#/utils/acp-agent-form";
 import {
   coerceFieldValue,
@@ -85,6 +89,8 @@ export interface AgentProfileFormState {
   acpModel: string;
   /** ``sandbox.spec_id``; ``null`` = the deployment default image. */
   sandboxSpecId: string | null;
+  /** ``sandbox_grouping_strategy``; ``null`` = the deployment default. */
+  sandboxGroupingStrategy: SandboxGroupingStrategy | null;
 }
 
 export interface AgentProfileFormDeps {
@@ -133,6 +139,7 @@ export function newAgentProfileFormState(
     acpCommandText: "",
     acpModel: "",
     sandboxSpecId: null,
+    sandboxGroupingStrategy: null,
   };
 }
 
@@ -168,6 +175,7 @@ export function agentProfileFormStateFromProfile(
     secretsMode: secrets.mode,
     secretsSelected: secrets.selected,
     sandboxSpecId: profile.sandbox?.spec_id ?? null,
+    sandboxGroupingStrategy: profile.sandbox_grouping_strategy ?? null,
   };
 
   if (profile.agent_kind === "acp") {
@@ -306,6 +314,7 @@ export function buildAgentProfileSaveInput(
       mcp_server_refs: mcpServerRefs,
       secret_refs: secretRefs,
       sandbox,
+      sandbox_grouping_strategy: state.sandboxGroupingStrategy,
     };
   }
 
@@ -329,6 +338,7 @@ export function buildAgentProfileSaveInput(
     mcp_server_refs: mcpServerRefs,
     secret_refs: secretRefs,
     sandbox,
+    sandbox_grouping_strategy: state.sandboxGroupingStrategy,
     // One of the two carries the text; the other is cleared so a mode
     // switch never leaves both set.
     system_message_suffix:

@@ -21,6 +21,7 @@ from openhands.app_server.settings.meta_profiles import (
     referenced_llm_profile_names,
 )
 from openhands.app_server.settings.settings_models import (
+    SandboxGroupingStrategy,
     Settings,
     agent_llm,
     normalize_member_agent_settings_diff,
@@ -132,6 +133,7 @@ class ResolvedAgentProfile(NamedTuple):
     revision: int
     secret_refs: list[str] | None
     sandbox_spec_id: str | None
+    sandbox_grouping_strategy: SandboxGroupingStrategy | None
 
 
 def managed_llm_key_config_from_model(
@@ -393,12 +395,18 @@ class SaasSettingsStore(SettingsStore):
             raise HTTPException(
                 503, detail={'code': 'agent_profile_store_unavailable'}
             ) from exc
+        grouping_strategy = profile.sandbox_grouping_strategy
         return ResolvedAgentProfile(
             launched.settings.model_dump(mode='json', context={'expose_secrets': True}),
             str(profile.id),
             profile.revision,
             profile.secret_refs,
             profile.sandbox.spec_id if profile.sandbox is not None else None,
+            # A saved strategy this deployment no longer knows is skipped, as
+            # a retired sandbox spec is; the launch uses the deployment default.
+            SandboxGroupingStrategy(grouping_strategy)
+            if grouping_strategy in SandboxGroupingStrategy
+            else None,
         )
 
     @staticmethod
@@ -801,6 +809,9 @@ class SaasSettingsStore(SettingsStore):
                 kwargs['active_agent_profile_secret_refs'] = resolved.secret_refs
                 kwargs['active_agent_profile_sandbox_spec_id'] = (
                     resolved.sandbox_spec_id
+                )
+                kwargs['active_agent_profile_sandbox_grouping_strategy'] = (
+                    resolved.sandbox_grouping_strategy
                 )
                 # Which collection the launched profile came from, read by
                 # conversation-start's secrets setup: an org-scoped profile
