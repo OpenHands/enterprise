@@ -17,6 +17,7 @@ ENABLE_TRAINING_LICENSE_OPT_IN = os.getenv(
     'ENABLE_TRAINING_LICENSE_OPT_IN', 'false'
 ).lower() in ('true', '1')
 TRAINING_LICENSE_CREDITS_USD = float(os.getenv('TRAINING_LICENSE_CREDITS_USD', '100'))
+_FREE_TIER_BUDGET = 0.0
 
 
 def is_training_license_enabled() -> bool:
@@ -118,6 +119,14 @@ class TrainingLicenseService:
                 max_budget, spend = await TrainingLicenseService._personal_budget(
                     user_id
                 )
+                was_free_tier = await LiteLlmManager.is_free_tier_team(user_id)
+                if max_budget is None and not was_free_tier:
+                    await session.rollback()
+                    logger.info(
+                        'training_license:unlimited_budget_skipped',
+                        extra={'user_id': user_id},
+                    )
+                    return False
                 baseline = max(spend, max_budget if max_budget is not None else spend)
                 new_max_budget = baseline + amount
                 await LiteLlmManager.update_team_and_users_budget(
@@ -133,6 +142,7 @@ class TrainingLicenseService:
                 tzinfo=None
             )
             user.training_credits_spend_at_grant = spend
+            user.training_credits_from_free_tier = was_free_tier
             await session.commit()
         logger.info(
             'training_license:credits_granted',
@@ -165,11 +175,17 @@ class TrainingLicenseService:
                 )
                 unused = held - used
                 new_max_budget = max_budget
-                if max_budget is not None and unused > 0:
+                if max_budget is not None:
                     new_max_budget = max(spend, max_budget - unused)
-                    await LiteLlmManager.update_team_and_users_budget(
-                        user_id, new_max_budget
-                    )
+                    if (
+                        user.training_credits_from_free_tier
+                        and new_max_budget - spend < 0.01
+                    ):
+                        new_max_budget = _FREE_TIER_BUDGET
+                    if new_max_budget != max_budget:
+                        await LiteLlmManager.update_team_and_users_budget(
+                            user_id, new_max_budget
+                        )
             except Exception:
                 await session.rollback()
                 logger.exception(
@@ -178,6 +194,7 @@ class TrainingLicenseService:
                 return False
             user.training_credits_granted_at = None
             user.training_credits_spend_at_grant = None
+            user.training_credits_from_free_tier = None
             user.training_credits_used += used
             await session.commit()
         logger.info(

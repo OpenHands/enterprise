@@ -3153,6 +3153,30 @@ class TestEnsureFreeTeamModels:
         assert result is False
 
 
+class TestIsFreeTierTeam:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('team', 'expected'),
+        [
+            ({'team_info': {'max_budget': None, 'models': ['free-model']}}, True),
+            ({'team_info': {'max_budget': 0.0, 'models': []}}, True),
+            ({'team_info': {'max_budget': 25.0, 'models': []}}, False),
+            ({'team_info': {'max_budget': None, 'models': []}}, False),
+            (None, False),
+        ],
+    )
+    async def test_reads_the_team_shape(self, team, expected):
+        with (
+            patch.object(LiteLlmManager, 'get_team', AsyncMock(return_value=team)),
+            patch.object(
+                LiteLlmManager,
+                '_resolve_free_llm_models',
+                AsyncMock(return_value=['free-model']),
+            ),
+        ):
+            assert await LiteLlmManager.is_free_tier_team('team-id') is expected
+
+
 class TestGetAllKeysForUser:
     """Test cases for _get_all_keys_for_user method."""
 

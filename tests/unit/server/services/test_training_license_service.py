@@ -17,8 +17,12 @@ class FakeBudget:
     def __init__(self, max_budget: float | None = None, spend: float = 0.0):
         self.max_budget = max_budget
         self.spend = spend
+        self.unlimited = False
         self.updates: list[float] = []
         self.fail_next = 0
+
+    async def is_free_tier_team(self, team_id):
+        return self.max_budget is None and not self.unlimited
 
     async def get_user_team_info(self, user_id, org_id):
         return {'spend': self.spend}
@@ -30,7 +34,7 @@ class FakeBudget:
         if self.fail_next:
             self.fail_next -= 1
             raise RuntimeError('LiteLLM down')
-        self.max_budget = max_budget
+        self.max_budget = None if max_budget == 0 else max_budget
         self.updates.append(max_budget)
 
 
@@ -52,6 +56,7 @@ def budget():
         patch.object(
             manager, 'update_team_and_users_budget', fake.update_team_and_users_budget
         ),
+        patch.object(manager, 'is_free_tier_team', fake.is_free_tier_team),
     ):
         yield fake
 
@@ -81,7 +86,7 @@ async def test_opting_in_adds_credits_and_opting_out_removes_them(
 
     again = await TrainingLicenseService.record_choice(user_id, True, 'settings')
     assert again.credits_granted
-    assert budget.updates == [102.5, 2.5, 102.5]
+    assert budget.updates == [102.5, 0.0, 102.5]
     assert await _consent_rows(db, user.id) == 3
 
 
@@ -131,7 +136,42 @@ async def test_opting_in_again_restores_only_the_unspent_credits(
 
     assert out.credit_amount == 70.0
     assert back.credits_granted and back.credit_amount == 70.0
-    assert budget.updates == [100.0, 30.0, 100.0]
+    assert budget.updates == [100.0, 0.0, 100.0]
+
+
+@pytest.mark.asyncio
+async def test_free_tier_returns_when_nothing_is_left(db, budget, create_user):
+    user_id = str(create_user().id)
+
+    await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    budget.spend = 100.0
+    await TrainingLicenseService.record_choice(user_id, False, 'settings')
+
+    assert budget.updates == [100.0, 0.0]
+    assert budget.max_budget is None
+
+
+@pytest.mark.asyncio
+async def test_a_paid_workspace_stays_paid_after_opting_out(db, budget, create_user):
+    user_id = str(create_user().id)
+    budget.max_budget = budget.spend = 20.0
+
+    await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    await TrainingLicenseService.record_choice(user_id, False, 'settings')
+
+    assert budget.updates == [120.0, 20.0]
+    assert budget.max_budget == 20.0
+
+
+@pytest.mark.asyncio
+async def test_an_unlimited_workspace_gets_no_budget(db, budget, create_user):
+    user_id = str(create_user().id)
+    budget.unlimited = True
+
+    current = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+
+    assert current.opted_in and not current.credits_granted
+    assert budget.updates == []
 
 
 @pytest.mark.asyncio

@@ -51,9 +51,14 @@ def upgrade() -> None:
             'training_credits_used', sa.Float(), nullable=False, server_default='0'
         ),
     )
+    op.add_column(
+        'user',
+        sa.Column('training_credits_from_free_tier', sa.Boolean(), nullable=True),
+    )
 
 
 def downgrade() -> None:
+    op.drop_column('user', 'training_credits_from_free_tier')
     op.drop_column('user', 'training_credits_used')
     op.drop_column('user', 'training_credits_spend_at_grant')
     op.drop_column('user', 'training_credits_granted_at')
