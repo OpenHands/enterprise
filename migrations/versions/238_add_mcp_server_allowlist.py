@@ -10,6 +10,7 @@ Revises: 237
 Create Date: 2026-12-09
 """
 
+from datetime import UTC, datetime
 from typing import Sequence
 
 import sqlalchemy as sa
@@ -73,7 +74,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint('port BETWEEN 1 AND 65535', name='ck_mcp_allowlist_port'),
     )
-    now = sa.func.now()
+    now = datetime.now(UTC)
     op.bulk_insert(
         table,
         [

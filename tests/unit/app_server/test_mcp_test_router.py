@@ -176,7 +176,10 @@ def test_rejects_servers_that_are_not_on_the_allowlist(probe, resolve):
     )
 
     assert response.status_code == 403
-    assert 'unlisted.example.org' in response.json()['detail']
+    assert response.json()['detail'] == (
+        "The app server may not connect to 'unlisted.example.org': it is not on "
+        'the list of approved MCP servers. Ask a super admin to add it.'
+    )
     probe.assert_not_called()
     resolve.assert_not_called()
 
