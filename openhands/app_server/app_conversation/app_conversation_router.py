@@ -11,10 +11,10 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, AsyncGenerator, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -620,13 +620,11 @@ async def update_app_conversation(
 async def send_message_to_conversation(
     conversation_id: UUID,
     request: AppSendMessageRequest,
-    user_context: UserContext = user_context_dependency,
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
     sandbox_service: SandboxService = sandbox_service_dependency,
     httpx_client: httpx.AsyncClient = httpx_client_dependency,
-    idempotency_key: Annotated[str | None, Header(alias='Idempotency-Key')] = None,
 ) -> AppSendMessageResponse:
     """Send a follow-up message to an existing conversation.
 
@@ -731,55 +729,29 @@ async def send_message_to_conversation(
 
     agent_server_url = sandbox_url_for_app_server(agent_server_url)
 
-    from openhands.app_server.event_callback.trajectory_router import (
-        TrajectoryIngress,
-        enrolled,
-        forward_ingress_message,
-        ingress_channel,
-    )
-
-    message = {
-        'role': request.role,
-        'content': [item.model_dump(mode='json') for item in request.content],
-        'run': request.run,
-    }
-    headers = (
-        {'X-Session-API-Key': sandbox.session_api_key}
-        if sandbox.session_api_key
-        else {}
-    )
-    url = f'{agent_server_url}/api/conversations/{conversation_id}/events'
+    # Send message to agent server
     try:
-        if enrolled(conversation_id):
-            try:
-                reference = (
-                    UUID(idempotency_key) if idempotency_key is not None else uuid4()
-                )
-            except ValueError as exc:
-                raise HTTPException(
-                    status.HTTP_422_UNPROCESSABLE_ENTITY, 'Invalid Idempotency-Key'
-                ) from exc
-            ingress = TrajectoryIngress(
-                conversation_id,
-                conversation.created_by_user_id,
-                reference,
-            )
-            await forward_ingress_message(
-                httpx_client,
-                url,
-                message,
-                headers,
-                ingress,
-                ingress_channel(user_context),
-            )
-        else:
-            response = await httpx_client.post(
-                url, json=message, headers=headers, timeout=30.0
-            )
-            response.raise_for_status()
+        content_json = [item.model_dump() for item in request.content]
+        response = await httpx_client.post(
+            f'{agent_server_url}/api/conversations/{conversation_id}/events',
+            json={
+                'role': request.role,
+                'content': content_json,
+                'run': request.run,
+            },
+            headers=(
+                {'X-Session-API-Key': sandbox.session_api_key}
+                if sandbox.session_api_key
+                else {}
+            ),
+            timeout=30.0,
+        )
+        response.raise_for_status()
     except httpx.HTTPStatusError as e:
         logger.exception(
-            'Agent server rejected message with HTTP %s', e.response.status_code
+            f'Agent server returned error when sending message: '
+            f'{e.response.status_code} - {e.response.text}',
+            stack_info=True,
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

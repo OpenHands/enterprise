@@ -99,7 +99,7 @@ def gcs_receiver(monkeypatch, gcs_backend):
     )
     app = FastAPI()
     app.include_router(trajectory_router.router)
-    app.dependency_overrides[trajectory_router.enrolled_conversation] = lambda: info
+    app.dependency_overrides[trajectory_router.capture_conversation] = lambda: info
     transport = httpx.ASGITransport(app=app)
     root = f'/webhooks/trajectories/{info.id}/{uuid4()}'
     yield transport, root, slots, connect
@@ -133,7 +133,7 @@ async def test_gcs_lineage_and_readback_share_one_deadline(
 ):
     transport, root, slots, _ = gcs_receiver
     backend, _, calls = gcs_backend
-    monkeypatch.setattr(trajectory_router, '_GCS_RECEIPT_BUDGET', 1.0)
+    monkeypatch.setattr(trajectory_router, '_GCS_BUDGET', 1.0)
 
     def slow_lookup(handler):
         query = parse_qs(urlsplit(handler.path).query)
@@ -144,9 +144,7 @@ async def test_gcs_lineage_and_readback_share_one_deadline(
     async with httpx.AsyncClient(
         transport=transport, base_url='http://receiver'
     ) as client:
-        response = await client.post(
-            f'{root}/admissions/{uuid4()}', json={'origin': 'interactive'}
-        )
+        response = await client.post(f'{root}/journal?first=1')
     assert response.status_code == 503
     assert response.headers['Retry-After'] == '2'
     assert [method for method, *_ in calls] == ['GET', 'GET']
@@ -162,7 +160,7 @@ async def test_slow_gcs_response_releases_its_slot_at_the_deadline(
     transport, root, slots, _ = gcs_receiver
     backend, _, calls = gcs_backend
     started, release = Event(), Event()
-    monkeypatch.setattr(trajectory_router, '_GCS_STREAM_BUDGET', 0.5)
+    monkeypatch.setattr(trajectory_router, '_GCS_BUDGET', 0.5)
 
     def drip(handler):
         body = b'{"generation":"17"}' + b' ' * 200
@@ -236,7 +234,7 @@ async def test_gcs_credentials_cannot_retry_after_deadline(
 ):
     transport, root, slots, connect = gcs_receiver
     backend, endpoint, calls = gcs_backend
-    monkeypatch.setattr(trajectory_router, '_GCS_RECEIPT_BUDGET', 0.5)
+    monkeypatch.setattr(trajectory_router, '_GCS_BUDGET', 0.5)
     backend.reply = lambda handler: _json_reply(
         handler, 503, {'error': 'temporarily_unavailable'}
     )
@@ -253,9 +251,7 @@ async def test_gcs_credentials_cannot_retry_after_deadline(
         transport=transport, base_url='http://receiver'
     ) as sender:
         started = monotonic()
-        response = await sender.post(
-            f'{root}/admissions/{uuid4()}', json={'origin': 'interactive'}
-        )
+        response = await sender.post(f'{root}/journal?first=1')
         assert monotonic() - started < 1.5
         assert response.status_code == 503
     async with asyncio.timeout(5):

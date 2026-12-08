@@ -4,12 +4,6 @@
 
 import type { V1MessageContent } from "../conversation-service/v1-conversation-service.types";
 
-export interface UnresolvedPendingMessage {
-  id: string;
-  content: V1MessageContent[];
-  delivery_status: "retryable" | "unconfirmed";
-}
-
 /**
  * Response when queueing a pending message
  */

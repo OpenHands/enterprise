@@ -174,11 +174,7 @@ jobs:
             "$TEST_TRAJECTORY_S3_ENDPOINT/minio/health/live"
           uv run --locked --no-sync pytest -q -rs \
             tests/unit/app_server/test_trajectory*.py \
-            tests/unit/app_server/test_webhook_router_auth.py \
-            tests/unit/app_server/test_send_message_endpoint.py \
-            tests/unit/app_server/test_pending_message_router.py \
-            tests/unit/app_server/test_pending_message_service.py \
-            tests/unit/test_snapshot_trajectory_queue.py
+            tests/unit/app_server/test_webhook_router_auth.py
 
   # Gate job: requires the locked suite, receiver lane and combined coverage.
   # Branch protection on main requires the check

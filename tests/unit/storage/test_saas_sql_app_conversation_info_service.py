@@ -700,47 +700,6 @@ class TestSaasSQLAppConversationInfoServiceAdminContext:
         assert admin_get_conv.id == conv.id
 
     @pytest.mark.asyncio
-    async def test_admin_include_deleted_keeps_owner(
-        self,
-        async_session_with_users: AsyncSession,
-    ):
-        from openhands.app_server.user.specifiy_user_context import ADMIN
-
-        user1_service = SaasSQLAppConversationInfoService(
-            db_session=async_session_with_users,
-            user_context=SpecifyUserContext(user_id=str(USER1_ID)),
-        )
-        conv = AppConversationInfo(
-            id=uuid4(),
-            created_by_user_id=str(USER1_ID),
-            sandbox_id='sandbox_user1',
-        )
-        await user1_service.save_app_conversation_info(conv)
-        assert await user1_service.delete_app_conversation_info(conv.id)
-
-        admin_service = SaasSQLAppConversationInfoService(
-            db_session=async_session_with_users,
-            user_context=ADMIN,
-        )
-        assert await admin_service.get_app_conversation_info(conv.id) is None
-        deleted = await admin_service.get_app_conversation_info(
-            conv.id, include_deleted=True
-        )
-        assert deleted is not None
-        assert deleted.created_by_user_id == str(USER1_ID)
-        assert deleted.sandbox_id == 'sandbox_user1'
-        assert await admin_service.count_app_conversation_info() == 0
-
-        user2_service = SaasSQLAppConversationInfoService(
-            db_session=async_session_with_users,
-            user_context=SpecifyUserContext(user_id=str(USER2_ID)),
-        )
-        assert (
-            await user2_service.get_app_conversation_info(conv.id, include_deleted=True)
-            is None
-        )
-
-    @pytest.mark.asyncio
     async def test_secure_select_admin_bypasses_filtering(
         self,
         async_session_with_users: AsyncSession,

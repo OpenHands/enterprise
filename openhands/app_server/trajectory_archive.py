@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import os
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from contextvars import ContextVar
@@ -31,6 +32,20 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+TRAJECTORY_SPOOL = '/tmp/openhands-trajectories'
+
+
+def trajectory_capture_enabled() -> bool:
+    return os.getenv('TRAJECTORY_CAPTURE_ENABLED', 'false').lower() in ('true', '1')
+
+
+def trajectory_upload_env(webhook_url: str) -> dict[str, str]:
+    if not trajectory_capture_enabled():
+        return {}
+    return {
+        'OPENHANDS_TRAJECTORY_SPOOL': TRAJECTORY_SPOOL,
+        'OPENHANDS_TRAJECTORY_CLOUD_URL': webhook_url,
+    }
 
 
 class GCSArchiveDeadline:
@@ -182,25 +197,6 @@ class GoogleCloudArchive(_ArchivePrefix):
     def _blob(self, key: str, generation: int | None = None) -> storage.Blob:
         return self._bucket.blob(self._key(key), generation=generation)
 
-    def child_prefixes(self) -> Iterable[str]:
-        prefix = f'{self._prefix}/'
-        page_token = None
-        while True:
-            listing = self._bucket.list_blobs(
-                prefix=prefix,
-                delimiter='/',
-                page_token=page_token,
-                timeout=_gcs_timeout(),
-                retry=None,
-            )
-            page = next(listing.pages, None)
-            if page is not None:
-                for child in page.prefixes:
-                    yield child.removeprefix(prefix).rstrip('/')
-            page_token = listing.next_page_token
-            if page_token is None:
-                return
-
     def put(self, key: str, data: bytes) -> 'ObjectRef':
         from openhands.agent_server.persistence.trajectory_archive import ObjectRef
 
@@ -325,13 +321,6 @@ class S3Archive(_ArchivePrefix):
         super().__init__(prefix)
         self._client = client
         self._bucket = bucket
-
-    def child_prefixes(self) -> Iterable[str]:
-        prefix = f'{self._prefix}/'
-        listing = self._client.get_paginator('list_objects_v2')
-        for page in listing.paginate(Bucket=self._bucket, Prefix=prefix, Delimiter='/'):
-            for child in page.get('CommonPrefixes', ()):
-                yield child['Prefix'].removeprefix(prefix).rstrip('/')
 
     def _read(self, key: str, **condition: str) -> tuple[dict, bytes]:
         result = self._client.get_object(
@@ -513,9 +502,7 @@ def require_s3_conditional_writes(client: Any, bucket: str) -> None:
 
 
 def _probe_s3_conditional_writes(client: Any, bucket: str) -> bool:
-    probe = dict(
-        Bucket=bucket, Key='trajectory-pilot/conditional-write-probe', Body=b'1'
-    )
+    probe = dict(Bucket=bucket, Key='trajectories/conditional-write-probe', Body=b'1')
     try:
         client.put_object(**probe, IfNoneMatch='*')
     except ClientError as exc:

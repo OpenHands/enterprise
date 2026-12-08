@@ -117,7 +117,6 @@ export interface V1ACPModelInfo {
 }
 
 export interface V1AppConversation {
-  trajectory_ingress?: boolean;
   id: string;
   created_by_user_id: string | null;
   sandbox_id: string;

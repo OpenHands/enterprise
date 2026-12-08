@@ -4,8 +4,7 @@ import { useConversationId } from "#/hooks/use-conversation-id";
 import { V1MessageContent } from "#/api/conversation-service/v1-conversation-service.types";
 
 interface SendResult {
-  queued: boolean;
-  acknowledged?: boolean;
+  queued: boolean; // true if message was queued for later delivery
 }
 
 /**

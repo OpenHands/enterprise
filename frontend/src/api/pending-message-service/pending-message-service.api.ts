@@ -10,7 +10,6 @@ import { openHands } from "../open-hands-axios";
 import type {
   PendingMessageResponse,
   QueuePendingMessageRequest,
-  UnresolvedPendingMessage,
 } from "./pending-message-service.types";
 
 class PendingMessageService {
@@ -29,35 +28,12 @@ class PendingMessageService {
   static async queueMessage(
     conversationId: string,
     message: QueuePendingMessageRequest,
-    idempotencyKey?: string,
   ): Promise<PendingMessageResponse> {
     const { data } = await openHands.post<PendingMessageResponse>(
       `/api/v1/conversations/${conversationId}/pending-messages`,
       message,
-      idempotencyKey
-        ? { headers: { "Idempotency-Key": idempotencyKey } }
-        : undefined,
     );
     return data;
-  }
-
-  static async listUnresolved(conversationId: string) {
-    const { data } = await openHands.get<UnresolvedPendingMessage[]>(
-      `/api/v1/conversations/${conversationId}/pending-messages`,
-    );
-    return data;
-  }
-
-  static async retry(conversationId: string, messageId: string) {
-    await openHands.post(
-      `/api/v1/conversations/${conversationId}/pending-messages/${messageId}/retry`,
-    );
-  }
-
-  static async resolve(conversationId: string, messageId: string) {
-    await openHands.post(
-      `/api/v1/conversations/${conversationId}/pending-messages/${messageId}/resolve`,
-    );
   }
 }
 

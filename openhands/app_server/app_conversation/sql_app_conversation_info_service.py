@@ -37,7 +37,6 @@ from sqlalchemy import (
     Integer,
     Select,
     String,
-    delete,
     func,
     select,
 )
@@ -62,13 +61,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ConversationTitleGeneration,
     ConversationTrigger,
 )
-from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
-    StoredAppConversationStartTask,
-)
 from openhands.app_server.integrations.provider import ProviderType
-from openhands.app_server.pending_messages.pending_message_service import (
-    StoredPendingMessage,
-)
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import LOCAL_USER_ID
@@ -443,9 +436,9 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         return count or 0
 
     async def get_app_conversation_info(
-        self, conversation_id: UUID, *, include_deleted: bool = False
+        self, conversation_id: UUID
     ) -> AppConversationInfo | None:
-        query = await self._secure_select(include_deleted=include_deleted)
+        query = await self._secure_select()
         query = query.where(
             StoredConversationMetadata.conversation_id == str(conversation_id)
         )
@@ -502,17 +495,22 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         # stored value directly by primary key (not via ``_secure_select``) so
         # this works under the ADMIN webhook context as well.
         created_at = info.created_at
+        # Preserve the stored created_at AND soft-delete marker on upsert so a
+        # lifecycle webhook (which rebuilds the model without these fields) cannot
+        # drift created_at forward or un-delete a soft-deleted conversation.
+        deleted_at: datetime | None = None
         existing = (
             await self.db_session.execute(
-                select(StoredConversationMetadata.created_at).where(
-                    StoredConversationMetadata.conversation_id == str(info.id)
-                )
+                select(
+                    StoredConversationMetadata.created_at,
+                    StoredConversationMetadata.deleted_at,
+                ).where(StoredConversationMetadata.conversation_id == str(info.id))
             )
         ).one_or_none()
         if existing is not None:
-            created_at = existing.created_at
+            created_at, deleted_at = existing
 
-        stored = self._stored_metadata(info, created_at)
+        stored = self._stored_metadata(info, created_at, deleted_at)
         if preserve_title and existing is not None:
             # Webhooks must not overwrite a title settled after their initial read.
             del stored.title
@@ -529,7 +527,7 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         insert refuses the duplicate key instead of merging the stub's defaults
         over the start's title and repositories.
         """
-        self.db_session.add(self._stored_metadata(info, info.created_at))
+        self.db_session.add(self._stored_metadata(info, info.created_at, None))
         try:
             await self.db_session.commit()
         except IntegrityError:
@@ -541,6 +539,7 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         self,
         info: AppConversationInfo,
         created_at: datetime,
+        deleted_at: datetime | None,
     ) -> StoredConversationMetadata:
         metrics = info.metrics or MetricsSnapshot()
         usage = metrics.accumulated_token_usage or TokenUsage()
@@ -587,6 +586,7 @@ class SQLAppConversationInfoService(AppConversationInfoService):
             ),
             public=info.public,
             tags=info.tags if info.tags else None,
+            deleted_at=deleted_at,
         )
 
     async def update_conversation_statistics(
@@ -913,12 +913,11 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         await self.db_session.commit()
         return bool(cast(CursorResult, result).rowcount)
 
-    async def _secure_select(self, *, include_deleted: bool = False):
+    async def _secure_select(self):
         query = select(StoredConversationMetadata).where(
-            StoredConversationMetadata.conversation_version == 'V1'
+            StoredConversationMetadata.conversation_version == 'V1',
+            StoredConversationMetadata.deleted_at.is_(None),
         )
-        if not include_deleted:
-            query = query.where(StoredConversationMetadata.deleted_at.is_(None))
         return query
 
     def _to_info(
@@ -1039,23 +1038,6 @@ class SQLAppConversationInfoService(AppConversationInfoService):
 
         # Execute the secure soft-delete query
         result = cast(CursorResult, await self.db_session.execute(update_query))
-        if result.rowcount:
-            task_ids = await self.db_session.scalars(
-                select(StoredAppConversationStartTask.id).where(
-                    StoredAppConversationStartTask.app_conversation_id
-                    == conversation_id
-                )
-            )
-            queue_ids = [
-                str(conversation_id),
-                conversation_id.hex,
-                *(f'task-{task_id.hex}' for task_id in task_ids),
-            ]
-            await self.db_session.execute(
-                delete(StoredPendingMessage).where(
-                    StoredPendingMessage.conversation_id.in_(queue_ids)
-                )
-            )
         await self.db_session.commit()
 
         return result.rowcount > 0

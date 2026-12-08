@@ -489,6 +489,42 @@ class TestEnvironmentInitialization:
         assert environment[WORKER_2] == '12001'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('enabled', 'forwarded'),
+        [('true', True), ('1', True), ('false', False), (None, False)],
+    )
+    async def test_init_environment_forwards_trajectory_upload(
+        self, remote_sandbox_service, monkeypatch, enabled, forwarded
+    ):
+        if enabled is None:
+            monkeypatch.delenv('TRAJECTORY_CAPTURE_ENABLED', raising=False)
+        else:
+            monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', enabled)
+        sandbox_spec = SandboxSpecInfo(
+            id='test-image', command=['test'], working_dir='/workspace'
+        )
+
+        environment = await remote_sandbox_service._init_environment(
+            sandbox_spec, 'test-sandbox-123'
+        )
+
+        upload = {
+            key: value
+            for key, value in environment.items()
+            if key.startswith('OPENHANDS_TRAJECTORY_')
+        }
+        assert upload == (
+            {
+                'OPENHANDS_TRAJECTORY_SPOOL': '/tmp/openhands-trajectories',
+                'OPENHANDS_TRAJECTORY_CLOUD_URL': environment[
+                    WEBHOOK_CALLBACK_VARIABLE
+                ],
+            }
+            if forwarded
+            else {}
+        )
+
+    @pytest.mark.asyncio
     async def test_init_environment_without_web_url(self, remote_sandbox_service):
         """Test environment initialization without web_url."""
         # Setup

@@ -191,14 +191,6 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     ('DELETE', '/api/v1/app-conversations/{conversation_id}'): _RUN_NEEDS,
     ('POST', '/api/v1/app-conversations/stream-start'): _RUN_NEEDS,
     ('POST', '/api/v1/conversations/{conversation_id}/pending-messages'): _RUN_NEEDS,
-    (
-        'POST',
-        '/api/v1/conversations/{conversation_id}/pending-messages/{message_id}/retry',
-    ): _RUN_NEEDS,
-    (
-        'POST',
-        '/api/v1/conversations/{conversation_id}/pending-messages/{message_id}/resolve',
-    ): 'reconciles one retained message in a conversation owned by the caller',
     ('POST', '/api/v1/sandboxes'): _RUN_NEEDS,
     ('POST', '/api/v1/sandboxes/start-with-agent-profile'): _RUN_NEEDS,
     ('POST', '/api/v1/sandboxes/{sandbox_id}/pause'): _RUN_NEEDS,
@@ -222,19 +214,11 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     ): 'sandbox callback, authenticated by session key',
     (
         'POST',
-        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}/admissions/{run_id}',
-    ): 'sandbox callback, authenticated by session key',
-    (
-        'POST',
-        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}/{stream}',
+        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}/journal',
     ): 'sandbox callback, authenticated by session key',
     (
         'PUT',
-        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}/{stream}/fragments/{checksum}',
-    ): 'sandbox callback, authenticated by session key',
-    (
-        'PUT',
-        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}/ingress/{reference}',
+        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}/journal/fragments/{checksum}',
     ): 'sandbox callback, authenticated by session key',
     (
         'POST',

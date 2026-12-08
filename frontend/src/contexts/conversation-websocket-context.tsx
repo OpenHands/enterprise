@@ -55,15 +55,13 @@ import useMetricsStore from "#/stores/metrics-store";
 import { I18nKey } from "#/i18n/declaration";
 import { useConversationHistory } from "#/hooks/query/use-conversation-history";
 import { setConversationState } from "#/utils/conversation-local-storage";
-import { randomUUID } from "#/utils/random-uuid";
 
 // eslint-disable-next-line @typescript-eslint/naming-convention
 export type V1_WebSocketConnectionState =
   "CONNECTING" | "OPEN" | "CLOSED" | "CLOSING";
 
 interface SendMessageResult {
-  queued: boolean;
-  acknowledged?: boolean;
+  queued: boolean; // true if message was queued for later delivery, false if sent immediately
 }
 
 interface ConversationWebSocketContextType {
@@ -91,61 +89,10 @@ const getBudgetErrorMessageKey = (errorMessage: string) => {
   return null;
 };
 
-function sendWithAcknowledgment(
-  socket: WebSocket,
-  message: V1SendMessageRequest,
-  requestId: string,
-): Promise<void> {
-  const request = requestId.replaceAll("-", "");
-  return new Promise((resolve, reject) => {
-    const received = (frame: MessageEvent) => {
-      let event;
-      try {
-        event = JSON.parse(frame.data);
-      } catch {
-        return;
-      }
-      if (
-        event?.type === "input_accepted" &&
-        typeof event.request_id === "string" &&
-        typeof event.event_id === "string" &&
-        event.request_id.replaceAll("-", "") === request &&
-        event.event_id.replaceAll("-", "") === request
-      ) {
-        cleanup();
-        resolve();
-      }
-    };
-    const unconfirmed = () => {
-      cleanup();
-      reject(
-        new Error(
-          "Message acceptance is unconfirmed. Retry after reconnecting.",
-        ),
-      );
-    };
-    const timeout = setTimeout(unconfirmed, 30_000);
-    function cleanup() {
-      clearTimeout(timeout);
-      socket.removeEventListener("message", received);
-      socket.removeEventListener("close", unconfirmed);
-    }
-    socket.addEventListener("message", received);
-    socket.addEventListener("close", unconfirmed);
-    try {
-      socket.send(JSON.stringify({ ...message, request_id: requestId }));
-    } catch (error) {
-      cleanup();
-      reject(error);
-    }
-  });
-}
-
 export function ConversationWebSocketProvider({
   children,
   conversationId,
   conversationUrl,
-  trajectoryIngress,
   sessionApiKey,
   subConversations,
   subConversationIds,
@@ -153,7 +100,6 @@ export function ConversationWebSocketProvider({
   children: React.ReactNode;
   conversationId?: string;
   conversationUrl?: string | null;
-  trajectoryIngress?: boolean;
   sessionApiKey?: string | null;
   subConversations?: V1AppConversation[];
   subConversationIds?: string[];
@@ -171,7 +117,6 @@ export function ConversationWebSocketProvider({
 
   const queryClient = useQueryClient();
   const { addEvent } = useEventStore();
-  const receiptSockets = useRef(new WeakSet<EventTarget>());
   const { setErrorMessage, removeErrorMessage } = useErrorMessageStore();
   const { removeOptimisticUserMessage } = useOptimisticUserMessageStore();
   const { setExecutionStatus } = useV1ConversationStateStore();
@@ -431,12 +376,6 @@ export function ConversationWebSocketProvider({
     (messageEvent: MessageEvent) => {
       try {
         const event = JSON.parse(messageEvent.data);
-        if (event?.type === "input_receipts") {
-          if (messageEvent.currentTarget)
-            receiptSockets.current.add(messageEvent.currentTarget);
-          return;
-        }
-        if (event?.type === "input_accepted") return;
 
         // Count while loading even before the expected count is known
         if (isLoadingHistoryMain) {
@@ -614,12 +553,6 @@ export function ConversationWebSocketProvider({
     (messageEvent: MessageEvent) => {
       try {
         const event = JSON.parse(messageEvent.data);
-        if (event?.type === "input_receipts") {
-          if (messageEvent.currentTarget)
-            receiptSockets.current.add(messageEvent.currentTarget);
-          return;
-        }
-        if (event?.type === "input_accepted") return;
 
         // Count while loading even before the expected count is known
         if (isLoadingHistoryPlanning) {
@@ -789,7 +722,6 @@ export function ConversationWebSocketProvider({
   const mainWebsocketOptions: WebSocketHookOptions = useMemo(() => {
     const queryParams: Record<string, string | boolean> = {
       resend_all: true,
-      input_receipts: true,
     };
 
     if (sessionApiKey) {
@@ -853,7 +785,6 @@ export function ConversationWebSocketProvider({
   const planningWebsocketOptions: WebSocketHookOptions = useMemo(() => {
     const queryParams: Record<string, string | boolean> = {
       resend_all: true,
-      input_receipts: true,
     };
 
     if (sessionApiKey) {
@@ -930,18 +861,6 @@ export function ConversationWebSocketProvider({
     planningWebsocketOptions,
   );
 
-  const pendingIngress = useRef<{
-    targetId: string;
-    content: string;
-    requestId: string;
-  } | null>(null);
-
-  const pendingQueue = useRef<{
-    targetId: string;
-    content: string;
-    requestId: string;
-  } | null>(null);
-
   // Falls back to REST API queue when WebSocket is not connected
   const sendMessage = useCallback(
     async (message: V1SendMessageRequest): Promise<SendMessageResult> => {
@@ -949,39 +868,7 @@ export function ConversationWebSocketProvider({
       const currentSocket =
         currentMode === "plan" ? planningAgentSocket : mainSocket;
 
-      const planningConversation = subConversations?.[0];
-      const targetId =
-        currentMode === "plan" ? planningConversation?.id : conversationId;
-      const useCloudIngress =
-        currentMode === "plan"
-          ? planningConversation?.trajectory_ingress
-          : trajectoryIngress;
-
-      const content = useCloudIngress ? JSON.stringify(message) : undefined;
-      const previous = pendingIngress.current;
-      const retryId =
-        previous?.targetId === targetId && previous?.content === content
-          ? previous?.requestId
-          : undefined;
-
-      const queued = pendingQueue.current;
-      const queuedRetry =
-        queued?.targetId === conversationId &&
-        queued?.content === JSON.stringify(message)
-          ? queued
-          : null;
-
-      if (
-        currentSocket?.readyState !== WebSocket.OPEN ||
-        (trajectoryIngress && queuedRetry)
-      ) {
-        if (retryId) {
-          const error = new Error(
-            "Message acceptance is unconfirmed. Retry after reconnecting.",
-          );
-          setErrorMessage(error.message);
-          throw error;
-        }
+      if (currentSocket?.readyState !== WebSocket.OPEN) {
         // Message will be delivered automatically when conversation becomes ready
         if (!conversationId) {
           const error = new Error("No conversation ID available");
@@ -990,21 +877,13 @@ export function ConversationWebSocketProvider({
         }
 
         try {
-          const requestId = queuedRetry?.requestId ?? randomUUID();
-          pendingQueue.current = {
-            targetId: conversationId,
-            content: JSON.stringify(message),
-            requestId,
-          };
-          const result = await PendingMessageService.queueMessage(
-            conversationId,
-            { role: "user", content: message.content },
-            requestId,
-          );
-          if (pendingQueue.current?.requestId === requestId) {
-            pendingQueue.current = null;
-          }
-          return { queued: result.queued, acknowledged: !result.queued };
+          await PendingMessageService.queueMessage(conversationId, {
+            role: "user",
+            content: message.content,
+          });
+          // Message queued successfully - it will be delivered when ready
+          // Return queued: true so caller knows not to show optimistic UI
+          return { queued: true };
         } catch (error) {
           const errorMessage =
             error instanceof Error
@@ -1016,20 +895,6 @@ export function ConversationWebSocketProvider({
       }
 
       try {
-        if (targetId && content !== undefined) {
-          if (!receiptSockets.current.has(currentSocket)) {
-            throw new Error(
-              "This sandbox does not support trajectory receipts for this conversation.",
-            );
-          }
-          const requestId = retryId ?? randomUUID();
-          pendingIngress.current = { targetId, content, requestId };
-          await sendWithAcknowledgment(currentSocket, message, requestId);
-          if (pendingIngress.current?.requestId === requestId) {
-            pendingIngress.current = null;
-          }
-          return { queued: false, acknowledged: true };
-        }
         currentSocket.send(JSON.stringify(message));
         return { queued: false };
       } catch (error) {
@@ -1039,14 +904,7 @@ export function ConversationWebSocketProvider({
         throw error;
       }
     },
-    [
-      mainSocket,
-      planningAgentSocket,
-      setErrorMessage,
-      conversationId,
-      subConversations,
-      trajectoryIngress,
-    ],
+    [mainSocket, planningAgentSocket, setErrorMessage, conversationId],
   );
 
   useEffect(() => {

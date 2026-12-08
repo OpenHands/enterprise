@@ -1,4 +1,3 @@
-import asyncio
 import contextlib
 import os
 import warnings
@@ -47,50 +46,7 @@ def combine_lifespans(*lifespans):
     return combined_lifespan
 
 
-@contextlib.asynccontextmanager
-async def trajectory_ingress_lifespan(app: FastAPI):
-    from sqlalchemy.exc import SQLAlchemyError
-
-    from openhands.app_server.event_callback.trajectory_ingress_outbox import (
-        has_trajectory_backlog,
-        publish_ingress_outbox,
-    )
-    from openhands.app_server.event_callback.trajectory_lifecycle import (
-        enrolled_conversations,
-    )
-    from openhands.app_server.event_callback.trajectory_router import (
-        publish_ingress,
-        publish_lifecycle_deletion,
-    )
-
-    async def publish_when_enrolled() -> None:
-        while True:
-            try:
-                active = (
-                    bool(enrolled_conversations()) or await has_trajectory_backlog()
-                )
-            except (SQLAlchemyError, OSError):
-                active = False
-            if active:
-                await publish_ingress_outbox(
-                    publish_ingress, publish_lifecycle_deletion
-                )
-            await asyncio.sleep(60)
-
-    task = asyncio.create_task(publish_when_enrolled())
-    try:
-        yield
-    finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-lifespans = [
-    mcp_app.lifespan,
-    get_app_lifespan_service().lifespan,
-    trajectory_ingress_lifespan,
-]
+lifespans = [mcp_app.lifespan, get_app_lifespan_service().lifespan]
 
 
 app = FastAPI(

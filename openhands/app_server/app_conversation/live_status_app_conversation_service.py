@@ -128,9 +128,6 @@ from openhands.app_server.integrations.service_types import SuggestedTask
 from openhands.app_server.mcp.mcp_secret_references import (
     mcp_server_secret_references,
 )
-from openhands.app_server.pending_messages.pending_message_delivery import (
-    deliver_pending_message,
-)
 from openhands.app_server.pending_messages.pending_message_service import (
     PendingMessageService,
 )
@@ -1264,73 +1261,16 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 if sandbox.session_api_key
                 else {}
             )
-            from openhands.app_server.event_callback.trajectory_router import (
-                INGRESS_HEADER,
-                TrajectoryIngress,
-                enrolled,
-                ingress_channel,
-                input_checksum,
-                require_ingress_support,
-                sandbox_ingress_precondition_detail,
+            response = await self.httpx_client.post(
+                f'{agent_server_url}/api/conversations',
+                json=body_json,
+                headers=headers,
+                timeout=self.sandbox_startup_timeout,
             )
-
-            ingress = None
-            evidence: dict[str, Any] = {}
-            dispatch = True
-            if enrolled(conversation_id):
-                initial = body_json.get('initial_message')
-                ingress = TrajectoryIngress(conversation_id, user.id, conversation_id)
-                evidence = {
-                    'kind': 'launch',
-                    'launch_ref': ingress.reference.hex,
-                    'sandbox_id': sandbox.id,
-                    'channel': ingress_channel(self.user_context),
-                    'author': 'system' if request.suggested_task else 'unknown',
-                    'declared_trigger': request.trigger.value
-                    if request.trigger
-                    else None,
-                    'input_sha256': input_checksum(initial) if initial else None,
-                    'run_requested': initial is not None,
-                }
-
-                async def ensure_supported() -> None:
-                    await require_ingress_support(
-                        self.httpx_client, agent_server_url, headers
-                    )
-
-                dispatch = await ingress.dispatch(
-                    evidence, ensure_supported=ensure_supported, idempotent=True
-                )
-                headers[INGRESS_HEADER] = ingress.reference.hex
-            try:
-                if dispatch:
-                    response = await self.httpx_client.post(
-                        f'{agent_server_url}/api/conversations',
-                        json=body_json,
-                        headers=headers,
-                        timeout=self.sandbox_startup_timeout,
-                    )
-                else:
-                    response = await self.httpx_client.get(
-                        f'{agent_server_url}/api/conversations/{conversation_id}',
-                        headers=headers,
-                        timeout=self.sandbox_startup_timeout,
-                    )
-            except (httpx.RequestError, asyncio.CancelledError):
-                if dispatch and ingress is not None:
-                    await ingress.ambiguous()
-                raise
 
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
-                if dispatch and ingress is not None:
-                    if exc.response.status_code == 412:
-                        await ingress.write('cancelled', evidence)
-                        raise SandboxError(
-                            sandbox_ingress_precondition_detail(exc.response)
-                        ) from exc
-                    await ingress.ambiguous()
                 # A custom image that 500s on create is usually an openhands-sdk
                 # mismatch /server_info couldn't reveal; add an actionable hint.
                 image = _sandbox_image(sandbox.sandbox_spec_id, sandbox_spec)
@@ -1345,21 +1285,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         + '; rebuild/re-pin the image if not.'
                     ) from exc
                 raise
-            try:
-                info = ConversationInfo.model_validate(response.json())
-            except ValueError:
-                if dispatch and ingress is not None:
-                    await ingress.ambiguous()
-                raise
-            if dispatch and ingress is not None:
-                if info.id != conversation_id:
-                    await ingress.ambiguous()
-                    raise SandboxError(
-                        'Sandbox returned an unexpected conversation identity'
-                    )
-                verified = await ingress.acknowledge(evidence, response)
-                if verified and evidence['run_requested']:
-                    await ingress.write('completed', {})
+            info = ConversationInfo.model_validate(response.json())
             # Determine kind / llm_model from the request we built (its
             # ``agent`` is the source of truth here): the response echoes
             # the same agent back through the AgentBase discriminator.
@@ -1491,7 +1417,6 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     conversation_id=info.id,
                     agent_server_url=agent_server_url,
                     session_api_key=sandbox.session_api_key,
-                    owner=user.id,
                 )
 
         except Exception as exc:
@@ -4433,58 +4358,82 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         conversation_id: UUID,
         agent_server_url: str,
         session_api_key: str,
-        owner: str | None = None,
     ) -> None:
-        from openhands.app_server.event_callback.trajectory_router import (
-            TrajectoryIngress,
-            enrolled,
-            forward_ingress_message,
+        """Process pending messages queued before conversation was ready.
+
+        Messages are delivered concurrently to the agent server. After processing,
+        all messages are deleted from the database regardless of success or failure.
+
+        Args:
+            task_id: The start task ID (may have been used as conversation_id initially)
+            conversation_id: The real conversation ID
+            agent_server_url: URL of the agent server
+            session_api_key: API key for authenticating with agent server
+        """
+        # Convert UUIDs to strings for the pending message service
+        # The frontend uses task-{uuid.hex} format (no hyphens), matching OpenHandsUUID serialization
+        task_id_str = f'task-{task_id.hex}'
+        # conversation_id uses standard format (with hyphens) for agent server API compatibility
+        conversation_id_str = str(conversation_id)
+
+        _logger.info(f'task_id={task_id_str} conversation_id={conversation_id_str}')
+
+        # First, update any messages that were queued with the task_id
+        updated_count = await self.pending_message_service.update_conversation_id(
+            old_conversation_id=task_id_str,
+            new_conversation_id=conversation_id_str,
+        )
+        _logger.info(f'updated_count={updated_count} ')
+        if updated_count > 0:
+            _logger.info(
+                f'Updated {updated_count} pending messages from task_id={task_id_str} '
+                f'to conversation_id={conversation_id_str}'
+            )
+
+        # Get all pending messages for this conversation
+        pending_messages = await self.pending_message_service.get_pending_messages(
+            conversation_id_str
         )
 
-        conversation = str(conversation_id)
-        await self.pending_message_service.update_conversation_id(
-            old_conversation_id=f'task-{task_id.hex}', new_conversation_id=conversation
-        )
-        pending = await self.pending_message_service.get_pending_messages(
-            conversation, active_only=True
-        )
-        url = f'{agent_server_url}/api/conversations/{conversation}/events'
-        headers = {'X-Session-API-Key': session_api_key}
-        if not enrolled(conversation_id):
-            for message in pending:
-                await deliver_pending_message(
-                    self.pending_message_service,
-                    self.httpx_client,
-                    url,
-                    headers,
-                    message,
-                )
+        if not pending_messages:
             return
 
-        for message in pending:
-            body = {
-                'role': message.role,
-                'content': [item.model_dump(mode='json') for item in message.content],
-                'run': True,
-            }
+        _logger.info(
+            f'Processing {len(pending_messages)} pending messages for '
+            f'conversation {conversation_id_str}'
+        )
+
+        # Process messages sequentially to preserve order
+        for msg in pending_messages:
             try:
-                ingress = TrajectoryIngress(conversation_id, owner, UUID(message.id))
-                try:
-                    await forward_ingress_message(
-                        self.httpx_client, url, body, headers, ingress, 'queued'
-                    )
-                except httpx.HTTPError:
-                    await forward_ingress_message(
-                        self.httpx_client, url, body, headers, ingress, 'queued'
-                    )
-                await self.pending_message_service.delete_message(
-                    conversation, message.id
+                # Serialize content objects to JSON-compatible dicts
+                content_json = [item.model_dump() for item in msg.content]
+                # Use the events endpoint which handles message sending
+                response = await self.httpx_client.post(
+                    f'{agent_server_url}/api/conversations/{conversation_id_str}/events',
+                    json={
+                        'role': msg.role,
+                        'content': content_json,
+                        'run': True,
+                    },
+                    headers={'X-Session-API-Key': session_api_key},
+                    timeout=30.0,
                 )
-            except Exception:
-                _logger.warning(
-                    'Queued message %s is still pending', message.id, exc_info=True
-                )
-                break
+                response.raise_for_status()
+                _logger.debug(f'Delivered pending message {msg.id}')
+            except Exception as e:
+                _logger.warning(f'Failed to deliver pending message {msg.id}: {e}')
+
+        # Delete all pending messages after processing (regardless of success/failure)
+        deleted_count = (
+            await self.pending_message_service.delete_messages_for_conversation(
+                conversation_id_str
+            )
+        )
+        _logger.info(
+            f'Finished processing pending messages for conversation {conversation_id_str}. '
+            f'Deleted {deleted_count} messages.'
+        )
 
     async def update_agent_server_conversation_title(
         self,

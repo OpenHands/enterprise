@@ -7,27 +7,6 @@ and self-hosted OpenHands Enterprise installs run. The public OpenHands Cloud is
 
 The licence for this repository is described in the top-level [README](../../README.md).
 
-## Roll back Enterprise after a database upgrade
-
-Before deploying an older Enterprise image, set the following in the effective
-Helm values for the rollback release, including a Replicated rollback release.
-
-```yaml
-databaseMigrations:
-  migrate: false
-```
-
-Check that the rendered OpenHands Deployment omits the `migrate-db` init
-container. If migrations were enabled separately in the application, set
-`RUN_MIGRATIONS_ON_STARTUP=false` before starting the older image. Keep the
-upgraded database at its current revision during the application rollback.
-Re-enable migrations when deploying a release that recognizes that revision.
-
-For example, the Stable 1.105.0 migration code ends at revision `230`.
-Against a PostgreSQL database upgraded to `236`, both `alembic current` and
-the init container's `alembic upgrade head` fail with
-`Can't locate revision identified by '236'`.
-
 ## Extension of the OpenHands app server
 
 The SaaS server builds on top of the OpenHands app server (`openhands/`), extending its functionality. The two are
@@ -81,68 +60,6 @@ copyable invite links instead).
 | `SMTP_USE_SSL` | Use implicit TLS/SSL | `false` |
 | `SMTP_USE_TLS` | StartTLS upgrade (ignored if SSL) | `true` |
 
-
-### Trajectory ingress outbox
-
-The Cloud trajectory publisher reports PostgreSQL publication gaps to DogStatsD
-as `openhands.trajectory_ingress.unresolved_gaps`, with `conversation_state`
-set to `live` or `deleted`. Each value is a database-wide snapshot. Use the latest
-or maximum value across replicas. The `trajectory_ingress_gap_backlog` JSON log
-reports the same counts as `unresolved_gap_count` and `deleted_gap_count` while
-gaps exist and once when the count returns to zero.
-The `trajectory_ingress_gap_parked` and `trajectory_ingress_gap_recovered` logs
-identify individual gaps by outbox sequence.
-
-The publisher parks a receipt after a terminal error or 24 failures.
-Parked transient failures retry hourly when its lifecycle allows publication.
-This includes
-temporarily unavailable archive reads during verification. Maintenance also
-reschedules known transient failures that exhausted retries on earlier
-publishers. Immutable archive conflicts and unknown errors require manual
-recovery. Later receipts for the same reference wait for the missing phase.
-Use the app server's database configuration to inspect gaps or requeue a
-parked sequence after fixing the underlying issue.
-
-```bash
-python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list
-python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --after-sequence 123
-python -m openhands.app_server.event_callback.trajectory_ingress_outbox --list --deleted
-python -m openhands.app_server.event_callback.trajectory_ingress_outbox --retry-deleted
-python -m openhands.app_server.event_callback.trajectory_ingress_outbox 123
-python -m openhands.app_server.event_callback.trajectory_ingress_outbox --reconcile-deleted "$CONVERSATION_ID" --owner "$ARCHIVE_OWNER"
-```
-
-After a pilot conversation is deleted, the publisher writes
-`lifecycle/conversation_deleted.json` at its protected conversation archive
-root. The marker is independent of journal, witness, admission, and receipt
-objects. It covers previously published recordings and needs no new events.
-The publisher verifies the marker before automatically delivering remaining
-outbox phases in reference order.
-
-Use `--list --deleted` to see conversation IDs, receipt sequences, and retry
-status. Transient failures retry automatically. `--retry-deleted` can expedite
-up to 100 previously parked receipts with a transient HTTP error or timeout.
-It prints the affected sequences in order. Pass the last sequence with
-`--after-sequence` to continue, then start a fresh sweep to reach skipped or
-phase-blocked rows. Inspect terminal errors and unknown failures individually
-before retrying a sequence. The publisher preserves authentic immutable
-conflicts for repair.
-
-The receiver records enrollment for authenticated archive writes, and the worker
-also recognizes currently enrolled IDs and owners proved by SQL receipts.
-Use `--reconcile-deleted` for one previously archived conversation whose old
-enrollment and SQL receipts are gone, or to retry a blocked marker after repair.
-It requires the original protected archive owner. When the enrollment record
-is missing, it verifies the existing journal seal before queuing the marker.
-Run a fresh comparison at each delivery boundary to pick up a newly published
-lifecycle marker.
-
-After seven days, published receipts are eligible for compaction into one
-PostgreSQL row per reference. Replay checks and forwarded receipt validation
-need the phase evidence, such as input digests and event identifiers, even
-when object storage is unavailable. The database retains that compacted evidence
-for the life of the conversation and removes the database copies of successfully
-published receipts after deletion.
 
 # Areas that are BRITTLE!
 

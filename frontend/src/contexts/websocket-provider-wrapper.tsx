@@ -48,9 +48,6 @@ export function WebSocketProviderWrapper({
     <ConversationWebSocketProvider
       conversationId={conversationId}
       conversationUrl={conversation?.conversation_url}
-      trajectoryIngress={
-        isConversationReady && conversation?.trajectory_ingress
-      }
       sessionApiKey={conversation?.session_api_key}
       subConversationIds={conversation?.sub_conversation_ids}
       subConversations={filteredSubConversations}

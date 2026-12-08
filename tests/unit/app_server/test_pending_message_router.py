@@ -17,15 +17,18 @@ from openhands.app_server.pending_messages.pending_message_models import (
 from openhands.app_server.pending_messages.pending_message_router import (
     queue_pending_message,
 )
-from openhands.app_server.pending_messages.pending_message_service import (
-    PendingMessageQueueFull,
-)
 
 
-def _make_mock_service(add_message_return=None):
+def _make_mock_service(
+    add_message_return=None,
+    count_pending_messages_return=0,
+):
     """Create a mock PendingMessageService for testing."""
     service = MagicMock()
     service.add_message = AsyncMock(return_value=add_message_return)
+    service.count_pending_messages = AsyncMock(
+        return_value=count_pending_messages_return
+    )
     return service
 
 
@@ -50,7 +53,10 @@ class TestQueuePendingMessage:
             queued=True,
             position=1,
         )
-        mock_service = _make_mock_service(add_message_return=expected_response)
+        mock_service = _make_mock_service(
+            add_message_return=expected_response,
+            count_pending_messages_return=0,
+        )
         mock_request = _make_mock_request({'content': raw_content, 'role': 'user'})
 
         # Act
@@ -81,7 +87,10 @@ class TestQueuePendingMessage:
             queued=True,
             position=1,
         )
-        mock_service = _make_mock_service(add_message_return=expected_response)
+        mock_service = _make_mock_service(
+            add_message_return=expected_response,
+            count_pending_messages_return=0,
+        )
         mock_request = _make_mock_request({'content': raw_content})
 
         # Act
@@ -176,8 +185,7 @@ class TestQueuePendingMessage:
         # Arrange
         conversation_id = f'task-{uuid4().hex}'
         raw_content = [{'type': 'text', 'text': 'Test message'}]
-        mock_service = _make_mock_service()
-        mock_service.add_message.side_effect = PendingMessageQueueFull
+        mock_service = _make_mock_service(count_pending_messages_return=10)
         mock_request = _make_mock_request({'content': raw_content})
 
         # Act & Assert
@@ -201,7 +209,10 @@ class TestQueuePendingMessage:
             queued=True,
             position=10,
         )
-        mock_service = _make_mock_service(add_message_return=expected_response)
+        mock_service = _make_mock_service(
+            add_message_return=expected_response,
+            count_pending_messages_return=9,
+        )
         mock_request = _make_mock_request({'content': raw_content})
 
         # Act

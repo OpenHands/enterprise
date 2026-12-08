@@ -22,6 +22,7 @@ import {
   createMockUserMessageEvent,
   createMockConversationErrorEvent,
   createMockServerErrorEvent,
+  createMockAgentErrorEvent,
   createMockBrowserObservationEvent,
   createMockBrowserNavigateActionEvent,
   createMockExecuteBashActionEvent,
@@ -41,7 +42,6 @@ import { conversationWebSocketTestSetup } from "./helpers/msw-websocket-setup";
 import { useEventStore } from "#/stores/use-event-store";
 import { isV1Event } from "#/types/v1/type-guards";
 import { useSelectedOrganizationStore } from "#/stores/selected-organization-store";
-import { server as httpServer } from "#/mocks/node";
 
 vi.mock("#/hooks/query/use-user-conversation", () => ({
   useUserConversation: vi.fn(() => ({
@@ -89,7 +89,6 @@ function renderWithWebSocketContext(
   conversationId = "test-conversation-default",
   conversationUrl = "http://localhost:3000/api/conversations/test-conversation-default",
   sessionApiKey: string | null = null,
-  trajectoryIngress = false,
 ) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -109,7 +108,6 @@ function renderWithWebSocketContext(
                 conversationId={conversationId}
                 conversationUrl={conversationUrl}
                 sessionApiKey={sessionApiKey}
-                trajectoryIngress={trajectoryIngress}
               >
                 {children}
               </ConversationWebSocketProvider>
@@ -811,174 +809,6 @@ describe("Conversation WebSocket Handler", () => {
   });
 
   describe("Message Sending", () => {
-    it.each([false, true])(
-      "retries a failed queue request when the socket opens (trajectory ingress: %s)",
-      async (trajectoryIngress: boolean) => {
-        const frames: unknown[] = [];
-        const requestIds: (string | null)[] = [];
-        httpServer.use(
-          http.post("*/pending-messages", ({ request }) => {
-            requestIds.push(request.headers.get("Idempotency-Key"));
-            if (requestIds.length === 1) {
-              return HttpResponse.json({}, { status: 500 });
-            }
-            return HttpResponse.json({
-              id: "queued",
-              queued: true,
-              position: 1,
-            });
-          }),
-        );
-        mswServer.use(
-          wsLink.addEventListener("connection", ({ client, server }) => {
-            server.connect();
-            client.addEventListener("message", (frame) => {
-              frames.push(JSON.parse(String(frame.data)));
-            });
-          }),
-        );
-        let send:
-          | NonNullable<
-              ReturnType<typeof useConversationWebSocket>
-            >["sendMessage"]
-          | undefined;
-        function TestComponent() {
-          const context = useConversationWebSocket();
-          React.useEffect(() => {
-            send = context?.sendMessage;
-          }, [context?.sendMessage]);
-          return (
-            <span data-testid="retry-state">{context?.connectionState}</span>
-          );
-        }
-        const message = {
-          role: "user" as const,
-          content: [{ type: "text" as const, text: "retry me" }],
-        };
-        renderWithWebSocketContext(
-          <TestComponent />,
-          undefined,
-          undefined,
-          null,
-          trajectoryIngress,
-        );
-        await act(async () => {
-          await expect(send!(message)).rejects.toMatchObject({
-            response: { status: 500 },
-          });
-        });
-        await waitFor(() =>
-          expect(screen.getByTestId("retry-state")).toHaveTextContent("OPEN"),
-        );
-
-        await act(async () => {
-          if (trajectoryIngress) {
-            await expect(send!(message)).resolves.toMatchObject({
-              queued: true,
-            });
-          } else {
-            await expect(send!(message)).resolves.toEqual({ queued: false });
-          }
-        });
-        expect(requestIds[0]).toMatch(/^[a-f0-9-]{36}$/);
-        if (trajectoryIngress) {
-          expect(requestIds).toEqual([requestIds[0], requestIds[0]]);
-          expect(frames).toEqual([]);
-        } else {
-          expect(requestIds).toHaveLength(1);
-          await waitFor(() => expect(frames).toEqual([message]));
-        }
-      },
-    );
-
-    it(
-      "waits for durable acceptance on the enrolled browser WebSocket",
-      mswServer.boundary(async () => {
-        let requestId: string | undefined;
-        let accept: (() => void) | undefined;
-        let advertise: (() => void) | undefined;
-        mswServer.resetHandlers(
-          wsLink.addEventListener("connection", ({ client }) => {
-            advertise = () =>
-              client.send(JSON.stringify({ type: "input_receipts" }));
-            client.addEventListener("message", (frame) => {
-              const message = JSON.parse(String(frame.data));
-              if (!message.request_id) return;
-              requestId = message.request_id;
-              client.send(
-                JSON.stringify({
-                  ...createMockUserMessageEvent(),
-                  id: requestId,
-                }),
-              );
-              accept = () =>
-                client.send(
-                  JSON.stringify({
-                    type: "input_accepted",
-                    request_id: requestId,
-                    event_id: requestId,
-                  }),
-                );
-            });
-          }),
-        );
-        let send:
-          | NonNullable<
-              ReturnType<typeof useConversationWebSocket>
-            >["sendMessage"]
-          | undefined;
-        function TestComponent() {
-          const context = useConversationWebSocket();
-          React.useEffect(() => {
-            send = context?.sendMessage;
-          }, [context]);
-          return (
-            <span data-testid="ack-connection">{context?.connectionState}</span>
-          );
-        }
-        renderWithWebSocketContext(
-          <TestComponent />,
-          undefined,
-          undefined,
-          null,
-          true,
-        );
-        await waitFor(() =>
-          expect(screen.getByTestId("ack-connection")).toHaveTextContent(
-            "OPEN",
-          ),
-        );
-        const message = {
-          role: "user" as const,
-          content: [{ type: "text" as const, text: "hello" }],
-        };
-        await act(async () => {
-          await expect(send!(message)).rejects.toThrow(
-            "does not support trajectory receipts",
-          );
-        });
-        expect(requestId).toBeUndefined();
-        await act(async () => {
-          expect(advertise).toBeDefined();
-          advertise?.();
-        });
-        const onAcknowledged = vi.fn();
-        const onRejected = vi.fn();
-        const result = send!(message).then(onAcknowledged, onRejected);
-        await waitFor(() => expect(requestId).toMatch(/^[a-f0-9-]{36}$/));
-        expect(onAcknowledged).not.toHaveBeenCalled();
-        await act(async () => {
-          accept?.();
-          await result;
-        });
-        expect(onRejected).not.toHaveBeenCalled();
-        expect(onAcknowledged).toHaveBeenCalledWith({
-          queued: false,
-          acknowledged: true,
-        });
-      }),
-    );
-
     it("should send user actions through WebSocket when connected", async () => {
       // Arrange
       const conversationId = "test-conversation-send";

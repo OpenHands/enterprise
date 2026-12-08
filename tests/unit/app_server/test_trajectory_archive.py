@@ -159,15 +159,15 @@ def test_gcs_retry_reuses_identical_generation():
     blob.download_as_bytes.return_value = b'archive'
     store = GoogleCloudArchive(bucket, 'private/canary')
 
-    ref = store.put('shadow/v1/archive', b'archive')
+    ref = store.put('journal/v1/archive', b'archive')
     assert ref.generation == '17'
     assert store.get(ref) == b'archive'
     blob.upload_from_string.assert_called_once_with(
         b'archive', if_generation_match=0, timeout=(2.0, 2.0), retry=None
     )
-    bucket.blob.assert_called_with('private/canary/shadow/v1/archive', generation=17)
+    bucket.blob.assert_called_with('private/canary/journal/v1/archive', generation=17)
     with pytest.raises(ValueError, match='conflicts'):
-        store.put('shadow/v1/archive', b'different')
+        store.put('journal/v1/archive', b'different')
 
 
 def test_gcs_retries_when_a_conditional_conflict_has_no_readable_object():
@@ -180,7 +180,7 @@ def test_gcs_retries_when_a_conditional_conflict_has_no_readable_object():
     store = GoogleCloudArchive(bucket, 'private/canary')
 
     with pytest.raises(OSError, match='disappeared'):
-        store.put('requested.json', b'archive')
+        store.put('head.json', b'archive')
     blob.upload_from_string.assert_called_once_with(
         b'archive', if_generation_match=0, timeout=(2.0, 2.0), retry=None
     )

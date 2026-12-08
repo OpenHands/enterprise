@@ -35,7 +35,6 @@ import { getStatusColor, getStatusText } from "#/utils/utils";
 import { useNewConversationCommand } from "#/hooks/mutation/use-new-conversation-command";
 import { I18nKey } from "#/i18n/declaration";
 import { ArchivedBanner } from "./archived-banner";
-import { QueuedMessageRecovery } from "./queued-message-recovery";
 import { useModelStore } from "#/stores/model-store";
 
 export function ChatInterface() {
@@ -190,7 +189,9 @@ export function ChatInterface() {
     const result = await send(
       createChatMessage(prompt, imageUrls, uploadedFiles, timestamp),
     );
-    if (!result.queued && !result.acknowledged) {
+    // Only show optimistic UI if message was sent immediately via WebSocket
+    // If queued for later delivery, the message will appear when actually delivered
+    if (!result.queued) {
       setOptimisticUserMessage(content);
     }
     setMessageToSend("");
@@ -311,13 +312,6 @@ export function ChatInterface() {
           )}
 
           {isArchived && <ArchivedBanner />}
-
-          {!isTask && params.conversationId && (
-            <QueuedMessageRecovery
-              key={params.conversationId}
-              conversationId={params.conversationId}
-            />
-          )}
 
           {!isArchived && (
             <InteractiveChatBox

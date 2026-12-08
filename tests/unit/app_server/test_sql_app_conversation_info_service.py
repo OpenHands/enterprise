@@ -7,32 +7,20 @@ and batch operations against the test database.
 
 from datetime import datetime, timezone
 from typing import AsyncGenerator
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from openhands.agent_server.models import TextContent
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
     AppConversationSortOrder,
-    AppConversationStartRequest,
-    AppConversationStartTask,
     ConversationTrigger,
 )
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
     SQLAppConversationInfoService,
 )
-from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
-    SQLAppConversationStartTaskService,
-)
-from openhands.app_server.event_callback import trajectory_ingress_outbox as outbox
 from openhands.app_server.integrations.service_types import ProviderType
-from openhands.app_server.pending_messages.pending_message_service import (
-    SQLPendingMessageService,
-    StoredPendingMessage,
-)
 from openhands.app_server.user.specifiy_user_context import SpecifyUserContext
 from openhands.app_server.user.user_models import LOCAL_USER_ID
 from openhands.sdk import ConversationStats
@@ -1475,60 +1463,11 @@ class TestSoftDelete:
         assert await service.delete_app_conversation_info(cid) is False
 
     @pytest.mark.asyncio
-    async def test_include_deleted_resolves_soft_deleted_row(
-        self,
-        service: SQLAppConversationInfoService,
-        sample_conversation_info: AppConversationInfo,
-    ):
-        await service.save_app_conversation_info(sample_conversation_info)
-        cid = sample_conversation_info.id
-        assert await service.delete_app_conversation_info(cid)
-
-        assert await service.get_app_conversation_info(cid) is None
-        stored = await service.get_app_conversation_info(cid, include_deleted=True)
-        assert stored is not None
-        assert stored.id == cid
-        assert stored.sandbox_id == sample_conversation_info.sandbox_id
-        assert await service.count_app_conversation_info() == 0
-
-    @pytest.mark.asyncio
     async def test_delete_nonexistent_returns_false(
         self, service: SQLAppConversationInfoService
     ):
         """Deleting a conversation that never existed returns False."""
         assert await service.delete_app_conversation_info(uuid4()) is False
-
-    @pytest.mark.asyncio
-    async def test_delete_clears_conversation_and_start_task_queues(
-        self, service, sample_conversation_info, async_session
-    ):
-        conversation = await service.save_app_conversation_info(
-            sample_conversation_info
-        )
-        tasks = SQLAppConversationStartTaskService(
-            async_session, user_id=sample_conversation_info.created_by_user_id
-        )
-        task = await tasks.save_app_conversation_start_task(
-            AppConversationStartTask(
-                app_conversation_id=conversation.id,
-                created_by_user_id=sample_conversation_info.created_by_user_id,
-                request=AppConversationStartRequest(),
-            )
-        )
-        pending = SQLPendingMessageService(async_session)
-        content = [TextContent(text='queued')]
-        queue_id = str(conversation.id)
-        resolved = await pending.add_message(queue_id, content)
-        assert await pending.claim_message_delivery(queue_id, resolved.id)
-        assert await pending.resolve_message(queue_id, resolved.id)
-        active = await pending.add_message(conversation.id.hex, content)
-        alias = await pending.add_message(f'task-{task.id.hex}', content)
-        unrelated = await pending.add_message(str(uuid4()), content)
-
-        assert await service.delete_app_conversation_info(conversation.id)
-        for message in (resolved, active, alias):
-            assert await async_session.get(StoredPendingMessage, message.id) is None
-        assert await async_session.get(StoredPendingMessage, unrelated.id) is not None
 
     @pytest.mark.asyncio
     async def test_resave_does_not_resurrect_soft_deleted(
@@ -1553,46 +1492,6 @@ class TestSoftDelete:
 
         # Still hidden --- save preserved deleted_at rather than resurrecting.
         assert await service.get_app_conversation_info(cid) is None
-
-    @pytest.mark.usefixtures('app_db_session')
-    async def test_resave_during_delete_cannot_reopen_ingress(
-        self, service, sample_conversation_info, async_session_maker, monkeypatch
-    ):
-        conversation = await service.save_app_conversation_info(
-            sample_conversation_info
-        )
-        reference = uuid4()
-        evidence = {'proof': 'preserve'}
-        assert await outbox.enqueue_ingress(
-            'owner', conversation.id, reference, 'requested', evidence
-        )
-        merge = service.db_session.merge
-
-        async def delete_before_merge(stored):
-            async with async_session_maker() as deleting_session:
-                deleting_service = SQLAppConversationInfoService(
-                    db_session=deleting_session, user_context=service.user_context
-                )
-                assert await deleting_service.delete_app_conversation_info(
-                    conversation.id
-                )
-            return await merge(stored)
-
-        monkeypatch.setattr(service.db_session, 'merge', delete_before_merge)
-        await service.save_app_conversation_info(
-            conversation.model_copy(update={'title': 'Updated during deletion'})
-        )
-        assert await service.get_app_conversation_info(conversation.id) is None
-        assert not await outbox.enqueue_ingress(
-            'owner', conversation.id, uuid4(), 'requested', evidence
-        )
-        publish = AsyncMock()
-        assert not await outbox.publish_next_ingress(publish)
-        publish.assert_not_awaited()
-        assert (
-            await outbox.read_ingress('owner', conversation.id, reference, 'requested')
-            == evidence
-        )
 
 
 class TestTagsContainsFilter:
