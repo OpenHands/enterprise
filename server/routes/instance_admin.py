@@ -1066,9 +1066,7 @@ def _instance_settings_response(
         return InstanceSettingsResponse()
     litellm_log_settings = None
     if settings.litellm_log_settings:
-        litellm_log_settings = LitellmLogSettings(
-            **settings.litellm_log_settings
-        )
+        litellm_log_settings = LitellmLogSettings(**settings.litellm_log_settings)
     return InstanceSettingsResponse(
         company_name=settings.company_name,
         logo=settings.logo,
@@ -1112,7 +1110,10 @@ async def update_instance_settings(
         litellm_log_changes = changes.pop('litellm_log_settings', None)
         for field, value in changes.items():
             setattr(settings, field, value)
-        if litellm_log_changes is None and 'litellm_log_settings' in body.model_fields_set:
+        if (
+            litellm_log_changes is None
+            and 'litellm_log_settings' in body.model_fields_set
+        ):
             # Explicit ``null`` clears the saved controls.
             settings.litellm_log_settings = None
         elif litellm_log_changes is not None:

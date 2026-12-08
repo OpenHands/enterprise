@@ -870,4 +870,43 @@ describe("Super Admin Instance page", () => {
       ).toBeDisabled();
     });
   });
+
+  describe("LiteLLM proxy verbose logs switch", () => {
+    it("is off by default and persists the verbose set when toggled on", async () => {
+      // Arrange
+      mockSuperAdminConfig();
+      vi.spyOn(superAdminService, "getInstanceSettings").mockResolvedValue({
+        company_name: null,
+        logo: null,
+      });
+      const updateInstanceSettings = vi
+        .spyOn(superAdminService, "updateInstanceSettings")
+        .mockResolvedValue({
+          company_name: null,
+          logo: null,
+          litellm_log_settings: {
+            set_verbose: true,
+            disable_error_logs: false,
+            log_level: "INFO",
+          },
+        });
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const toggle = await screen.findByTestId("instance-litellm-verbose-logs");
+      await waitFor(() => expect(toggle).not.toBeChecked());
+
+      // Act
+      await user.click(toggle);
+
+      // Assert
+      expect(updateInstanceSettings).toHaveBeenCalledWith({
+        litellm_log_settings: {
+          set_verbose: true,
+          disable_error_logs: false,
+          log_level: "INFO",
+        },
+      });
+      await waitFor(() => expect(toggle).toBeChecked());
+    });
+  });
 });

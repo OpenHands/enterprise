@@ -81,7 +81,7 @@ export interface LitellmLogSettings {
 export interface InstanceSettings {
   company_name: string | null;
   logo: string | null;
-  litellm_log_settings: LitellmLogSettings | null;
+  litellm_log_settings?: LitellmLogSettings | null;
 }
 
 /** Setup-guide steps done in the guide's organization, read from real data. */
