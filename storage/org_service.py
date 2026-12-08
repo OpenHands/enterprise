@@ -8,6 +8,9 @@ from uuid import UUID, uuid4
 from uuid import UUID as parse_uuid
 
 from openhands.app_server.settings.settings_models import Settings
+from openhands.app_server.settings.verification_requirement import (
+    VerificationRequirementError,
+)
 from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk.settings import ConversationSettings
 from server.constants import ENABLE_BYOR_EXPORT, ORG_SETTINGS_VERSION
@@ -617,6 +620,10 @@ class OrgService:
 
             return updated_org
 
+        except VerificationRequirementError:
+            # A validation refusal, not a database failure: the route maps it
+            # to 422.
+            raise
         except Exception as e:
             raise OrgDatabaseError('Failed to update organization') from e
 

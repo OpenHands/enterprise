@@ -3,6 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.agent_server.utils import utc_now
+from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 
 # Pod security context defaults used when the sandbox spec does not specify
 # run_as_user / run_as_group / fs_group (e.g. plain SandboxSpecInfo from a
@@ -57,8 +58,12 @@ class AgentProfileSandboxSpec(BaseModel):
     ``spec_id=None`` means that profile names no sandbox spec, so the start
     must not look up another profile's. Passing none lets the start look up
     the user's effective profile itself.
+
+    ``grouping_strategy`` is that profile's own. The conversation start reads
+    it before a sandbox is started; ``start_sandbox`` does not use it.
     """
 
     model_config = ConfigDict(frozen=True)
 
     spec_id: str | None
+    grouping_strategy: SandboxGroupingStrategy | None = None

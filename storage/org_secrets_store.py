@@ -20,6 +20,7 @@ from openhands.app_server.secrets.secrets_models import (
     CustomSecret,
     CustomSecretScope,
     CustomSecretWithoutValue,
+    SecretDelivery,
 )
 from openhands.app_server.services.jwt_service import JwtService
 from storage.database import a_session_maker
@@ -36,6 +37,11 @@ class OrgSecretAlreadyExistsError(Exception):
 
 class OrgSecretConflictError(Exception):
     """Stale revision, inconsistent retry, or ambiguous shared-secret identity."""
+
+
+class OrgSecretValueRequiredError(Exception):
+    """Raised when a write without the value would send a proxy-delivered
+    value somewhere new: to another approved host, or into sandboxes."""
 
 
 @dataclass
@@ -67,6 +73,8 @@ class OrgSecretsStore:
                     if row.description
                     else None,
                     scope=CustomSecretScope.ORGANIZATION,
+                    delivery=SecretDelivery(row.delivery),
+                    proxy_hosts=list(row.proxy_hosts or []),
                 )
                 for row in rows
             ]
@@ -88,6 +96,8 @@ class OrgSecretsStore:
         value: str,
         description: str | None,
         created_by_user_id: str,
+        delivery: SecretDelivery = SecretDelivery.DIRECT,
+        proxy_hosts: list[str] | None = None,
     ) -> None:
         """Create a new org-shared secret.
 
@@ -113,6 +123,8 @@ class OrgSecretsStore:
                 secret_value=encrypted_value,
                 description=encrypted_description,
                 is_org_shared=True,
+                delivery=delivery.value,
+                proxy_hosts=proxy_hosts or None,
             )
             session.add(secret)
             try:
@@ -127,14 +139,25 @@ class OrgSecretsStore:
         current_name: str,
         new_name: str | None = None,
         description: str | None = None,
+        delivery: SecretDelivery | None = None,
+        proxy_hosts: list[str] | None = None,
     ) -> list[str]:
         """Change metadata under the same row lock used for value replacement.
 
-        Returns the fields whose value changed (``name``, ``description``), so
-        a caller can tell an edit from a save that changed nothing.
+        Returns which of ``name`` and ``description`` changed, so a caller can
+        tell an edit from a save that changed nothing.
 
         Never merge a detached row: its old encrypted value could overwrite a
-        replacement committed after the metadata read.
+        replacement committed after the metadata read. ``delivery=None`` keeps
+        the stored delivery and approved hosts.
+
+        This write carries no value, so for a proxy-delivered secret it can
+        only remove approved hosts. Adding a host or switching to direct
+        delivery would send the stored value somewhere new and raises
+        ``OrgSecretValueRequiredError``; ``replace_shared_value`` is the write
+        that stores a new host together with the value it receives. The row is
+        checked under its lock, so a request that read it earlier cannot undo
+        a change committed since.
         """
         changed: list[str] = []
         async with a_session_maker() as session:
@@ -181,6 +204,17 @@ class OrgSecretsStore:
                         if description
                         else None
                     )
+                if delivery is not None:
+                    if row.delivery == SecretDelivery.PROXY.value and (
+                        delivery != SecretDelivery.PROXY
+                        or not set(proxy_hosts or []) <= set(row.proxy_hosts or [])
+                    ):
+                        raise OrgSecretValueRequiredError(
+                            f'Org-shared secret {current_name!r} needs its value '
+                            'to be delivered anywhere new'
+                        )
+                    row.delivery = delivery.value
+                    row.proxy_hosts = proxy_hosts or None
         return changed
 
     def _description_differs(self, stored: str | None, description: str) -> bool:
@@ -209,7 +243,12 @@ class OrgSecretsStore:
             return versions[0]
 
     async def replace_shared_value(
-        self, name: str, value: str, expected_version: UUID, request_id: UUID
+        self,
+        name: str,
+        value: str,
+        expected_version: UUID,
+        request_id: UUID,
+        proxy_hosts: list[str] | None = None,
     ) -> UUID:
         """Replace in one transaction; a stale writer cannot overwrite a newer one.
 
@@ -217,6 +256,11 @@ class OrgSecretsStore:
         original revision. After another replacement, old retries conflict.
         Clients must use fresh request IDs for new operations. Only the
         latest receipt is retained; no old values or value hashes are stored.
+
+        ``proxy_hosts`` makes the secret proxy-delivered to exactly those
+        hosts in the same transaction, so a new approved host only ever gets
+        the value that was written with it. ``None`` keeps the stored delivery
+        and hosts.
         """
         async with a_session_maker() as session:
             async with session.begin():
@@ -245,6 +289,10 @@ class OrgSecretsStore:
                             ),
                             value.encode('utf-8'),
                         )
+                        or (
+                            proxy_hosts is not None
+                            and set(proxy_hosts) != set(row.proxy_hosts or [])
+                        )
                     ):
                         raise OrgSecretConflictError(
                             'Replacement request does not match the latest receipt'
@@ -255,6 +303,9 @@ class OrgSecretsStore:
                         'Secret value version changed; read the current version and reconcile'
                     )
                 row.secret_value = self._jwt_svc.encrypt_value(value)
+                if proxy_hosts is not None:
+                    row.delivery = SecretDelivery.PROXY.value
+                    row.proxy_hosts = proxy_hosts
                 row.last_replacement_expected_version = expected_version
                 row.last_replacement_id = request_id
                 row.value_version = uuid4()
@@ -279,12 +330,14 @@ class OrgSecretsStore:
 
         Returns a dict of ``{name: CustomSecret}`` with decrypted values.
         This is the runtime path — never expose these values through the
-        API listing endpoints.
+        API listing endpoints. Proxy-delivered secrets are left out: their
+        values never go to a sandbox (see ``load_shared_proxy_rows``).
         """
         async with a_session_maker() as session:
             query = select(StoredCustomSecrets).filter(
                 StoredCustomSecrets.org_id == self.org_id,
                 StoredCustomSecrets.is_org_shared.is_(True),
+                StoredCustomSecrets.delivery != SecretDelivery.PROXY.value,
             )
             result = await session.execute(query)
             rows = result.scalars().all()
@@ -299,6 +352,18 @@ class OrgSecretsStore:
                     else '',
                 )
             return secrets
+
+    async def load_shared_proxy_rows(self) -> dict[str, StoredCustomSecrets]:
+        """The org's proxy-delivered shared secrets, by name."""
+        async with a_session_maker() as session:
+            result = await session.execute(
+                select(StoredCustomSecrets).filter(
+                    StoredCustomSecrets.org_id == self.org_id,
+                    StoredCustomSecrets.is_org_shared.is_(True),
+                    StoredCustomSecrets.delivery == SecretDelivery.PROXY.value,
+                )
+            )
+            return {row.secret_name: row for row in result.scalars().all()}
 
     @classmethod
     async def get_instance(cls, org_id: UUID) -> OrgSecretsStore:

@@ -21,6 +21,7 @@ import {
   useSetGithubRepoSearchScopedToInstallations,
   useSetOrgMcpServersEnabled,
   useSetOrgSandboxSpecsEnabled,
+  useSetSecretProxyEnabled,
   useSetServiceAccountsEnabled,
   useUpdateSetupState,
 } from "#/hooks/mutation/use-super-admin-mutations";
@@ -841,6 +842,10 @@ export function SuperAdminInstance() {
     mutate: setOrgSandboxSpecsEnabled,
     isPending: isSettingOrgSandboxSpecs,
   } = useSetOrgSandboxSpecsEnabled();
+  const { mutate: setSecretProxyEnabled, isPending: isSettingSecretProxy } =
+    useSetSecretProxyEnabled();
+  const secretProxyTransportConfigured =
+    config?.feature_flags?.secret_proxy_transport_configured === true;
   const { mutate: setAuditLogEnabled, isPending: isSettingAuditLog } =
     useSetAuditLogEnabled();
   const {
@@ -928,6 +933,23 @@ export function SuperAdminInstance() {
         </p>
       </div>
       {orgSandboxSpecsEnabled ? <OrgSandboxSpecLimitsSetting /> : null}
+      <div className="flex flex-col gap-1">
+        <SettingsSwitch
+          testId="super-admin-instance-enable-secret-proxy"
+          isToggled={config?.feature_flags?.enable_secret_proxy === true}
+          isDisabled={isSettingSecretProxy}
+          onToggle={(enabled) => setSecretProxyEnabled(enabled)}
+        >
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY)}
+        </SettingsSwitch>
+        <p className="text-xs text-[var(--oh-muted)]">
+          {t(
+            secretProxyTransportConfigured
+              ? I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY_HINT
+              : I18nKey.SUPER_ADMIN$INSTANCE_SECRET_PROXY_NOT_CONFIGURED,
+          )}
+        </p>
+      </div>
       <div className="flex flex-col gap-1">
         <SettingsSwitch
           testId="super-admin-instance-enable-audit-log"

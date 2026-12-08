@@ -118,6 +118,9 @@ from server.routes.worklogs import (  # noqa: E402
     worklog_summaries_router,
     worklogs_router,
 )
+from server.secret_proxy.config import (  # noqa: E402
+    get_settings as secret_proxy_settings,
+)
 from server.sharing.shared_conversation_router import (  # noqa: E402
     router as shared_conversation_router,
 )
@@ -161,6 +164,12 @@ if customer_gateway_settings() is not None:
     )
 
     base_app.include_router(build_customer_gateway_router())
+if secret_proxy_settings() is not None:
+    from server.secret_proxy.routes import (
+        build_router as build_secret_proxy_router,
+    )
+
+    base_app.include_router(build_secret_proxy_router())
 base_app.include_router(api_router)  # Add additional route for github auth
 base_app.include_router(oauth_router)  # Add additional route for oauth callback
 base_app.include_router(oauth_device_router)  # Add OAuth 2.0 Device Flow routes

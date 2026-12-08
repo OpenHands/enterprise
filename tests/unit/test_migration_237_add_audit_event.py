@@ -1,4 +1,4 @@
-"""Real-DB test for migration 232: the append-only audit_event table."""
+"""Real-DB test for migration 237: the append-only audit_event table."""
 
 import pytest
 from sqlalchemy import inspect, text
@@ -30,11 +30,11 @@ def test_migration_can_be_rolled_back_and_applied_again(
 ):
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '236'
     )
     tables_after_downgrade = inspect(engine).get_table_names()
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '232'
+        test_database.server, test_database.name, 'upgrade', '237'
     )
 
     # Assert

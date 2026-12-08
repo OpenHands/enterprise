@@ -33,6 +33,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartRequest,
     AppConversationStartTask,
     AppConversationStartTaskStatus,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
     AppConversationService,
@@ -50,6 +51,9 @@ from openhands.app_server.app_conversation.skill_loader import (
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
+from openhands.app_server.settings.verification_requirement import (
+    build_confirmation_policy,
+)
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils.git import (
     configure_git_user_settings,
@@ -61,11 +65,8 @@ from openhands.sdk.context import AgentContext
 from openhands.sdk.llm import LLM
 from openhands.sdk.secret import SecretSource
 from openhands.sdk.security import (
-    AlwaysConfirm,
     ConfirmationPolicyBase,
-    ConfirmRisky,
     LLMSecurityAnalyzer,
-    NeverConfirm,
     SecurityAnalyzerBase,
 )
 from openhands.sdk.skills import Skill
@@ -1047,6 +1048,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 return False
             if clean_url is not None:
                 await self._strip_origin_credentials(workspace, git_dir, prefixes)
+            # A conversation started in the workspace of another one keeps the
+            # checkout as it is: its branch and uncommitted changes stay.
+            if (
+                task is not None
+                and task.request.sandbox_workspace == SandboxWorkspace.SAME
+            ):
+                return True
 
         # Checkout the appropriate branch
         if branch:
@@ -1672,15 +1680,11 @@ class AppConversationServiceBase(AppConversationService, ABC):
     def _select_confirmation_policy(
         self, confirmation_mode: bool, security_analyzer: str | None
     ) -> ConfirmationPolicyBase:
-        """Choose confirmation policy using only mode flag and analyzer string."""
-        if not confirmation_mode:
-            return NeverConfirm()
+        """Choose confirmation policy using only mode flag and analyzer string.
 
-        analyzer_kind = (security_analyzer or '').lower()
-        if analyzer_kind == 'llm':
-            return ConfirmRisky()
-
-        return AlwaysConfirm()
+        Same mapping as launch and the org verification floor.
+        """
+        return build_confirmation_policy(confirmation_mode, security_analyzer)
 
     async def _set_security_analyzer_from_settings(
         self,

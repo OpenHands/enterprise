@@ -4,8 +4,8 @@ One row per audited change. Rows are append-only: a trigger rejects every
 UPDATE. The table has no foreign keys, so deleting a user or an organization
 never touches it; names and emails are copied into the row instead.
 
-Revision ID: 232
-Revises: 231
+Revision ID: 237
+Revises: 236
 Create Date: 2026-12-04
 """
 
@@ -15,8 +15,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = '232'
-down_revision: str | None = '231'
+revision: str = '237'
+down_revision: str | None = '236'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

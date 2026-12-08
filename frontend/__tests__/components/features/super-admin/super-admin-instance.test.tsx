@@ -586,6 +586,14 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_org_sandbox_specs",
     },
     {
+      label: "Enable Secret Proxy (beta)",
+      description: "Enable Secret Proxy (beta)",
+      testId: "super-admin-instance-enable-secret-proxy",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY",
+      flagKey: "ENABLE_SECRET_PROXY",
+      configFlag: "enable_secret_proxy",
+    },
+    {
       label: "Enable Audit Log (beta)",
       description: "Show Org Owners and Admins the Audit Log",
       testId: "super-admin-instance-enable-audit-log",

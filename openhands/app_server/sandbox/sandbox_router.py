@@ -36,7 +36,7 @@ from openhands.app_server.config import (
     get_sandbox_service,
     get_sandbox_spec_service,
 )
-from openhands.app_server.integrations.provider import CustomSecret
+from openhands.app_server.integrations.provider import CustomSecret, SecretDelivery
 from openhands.app_server.sandbox.sandbox_models import (
     AgentProfileSandboxStartRequest,
     SandboxInfo,
@@ -50,6 +50,9 @@ from openhands.app_server.sandbox.sandbox_service import (
 )
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.sandbox.session_auth import validate_session_key
+from openhands.app_server.sandbox.verification_resume import (
+    reapply_verification_requirement,
+)
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_router import _secrets_write_lock
 from openhands.app_server.services.db_session import depends_db_session
@@ -280,7 +283,9 @@ async def _restore_git_user_settings_after_resume(
     is recreated.
 
     Also re-sends the Codex credential bindings the resumed agent server waits
-    for before it hydrates those conversations.
+    for before it hydrates those conversations, then re-applies the owner's org
+    verification floor. The floor and the Git restore are separate best-effort
+    steps: neither one's failure skips the other.
     """
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
@@ -303,6 +308,11 @@ async def _restore_git_user_settings_after_resume(
             await _reactivate_codex_credential_bindings(
                 sandbox_service, httpx_client, sandbox
             )
+            await _reapply_verification_requirement(
+                sandbox,
+                httpx_client,
+                sandbox_service._get_agent_server_url(sandbox),
+            )
 
             workspace = AsyncRemoteWorkspace(
                 host=sandbox_service._get_agent_server_url(sandbox),
@@ -324,7 +334,8 @@ async def _restore_git_user_settings_after_resume(
 
 
 async def _restore_git_credentials(
-    sandbox: SandboxInfo, workspace: AsyncRemoteWorkspace
+    sandbox: SandboxInfo,
+    workspace: AsyncRemoteWorkspace,
 ) -> None:
     """Re-deliver the owner's git credential helpers to a resumed sandbox.
 
@@ -343,14 +354,47 @@ async def _restore_git_credentials(
     try:
         # SandboxUserContext carries no provider tokens, so no credential-helper
         # JWT could be minted from it.
+        user_context = await _get_user_context(sandbox)
         state = InjectorState()
-        setattr(state, USER_CONTEXT_ATTR, await _get_user_context(sandbox))
+        setattr(state, USER_CONTEXT_ATTR, user_context)
         async with get_app_conversation_service(state) as service:
             if isinstance(service, LiveStatusAppConversationService):
                 await service.restore_git_credentials_after_resume(sandbox, workspace)
     except Exception:
         _logger.warning(
             'Failed to restore git credentials after resuming sandbox %s',
+            sandbox.id,
+            exc_info=True,
+        )
+
+
+async def _reapply_verification_requirement(
+    sandbox: SandboxInfo,
+    httpx_client: httpx.AsyncClient,
+    agent_server_url: str,
+) -> None:
+    """Raise the resumed sandbox's conversations to the org's verification floor.
+
+    The owner's settings carry the floor while their organization has *Require
+    confirmation* on (see ``verification_resume``). Its own step, with its own
+    owner context: best effort, and a failure is logged and never stops the Git
+    restore that follows, nor does a Git failure stop this.
+    """
+    if not sandbox.created_by_user_id or not sandbox.session_api_key:
+        return
+    try:
+        user_context = await _get_user_context(sandbox)
+        user_info = await user_context.get_user_info()
+        await reapply_verification_requirement(
+            httpx_client,
+            agent_server_url=agent_server_url,
+            session_api_key=sandbox.session_api_key,
+            requirement=user_info.org_verification_requirement,
+            sandbox_id=sandbox.id,
+        )
+    except Exception:
+        _logger.warning(
+            'Failed to re-apply verification requirement on resume of %s',
             sandbox.id,
             exc_info=True,
         )
@@ -527,7 +571,8 @@ async def load_codex_credential(
     secrets_store = await user_context.user_auth.get_secrets_store()
     secrets = await secrets_store.load_personal()
     secret = secrets.custom_secrets.get(CODEX_AUTH_SECRET_NAME) if secrets else None
-    if secret is None:
+    # A proxy-delivered value never goes to a sandbox.
+    if secret is None or secret.delivery == SecretDelivery.PROXY:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail='Secret not found')
     value = secret.secret.get_secret_value()
     if not is_valid_codex_auth(value):
@@ -560,7 +605,11 @@ async def replace_codex_credential(
         current = (
             secrets.custom_secrets.get(CODEX_AUTH_SECRET_NAME) if secrets else None
         )
-        if secrets is None or current is None:
+        if (
+            secrets is None
+            or current is None
+            or current.delivery == SecretDelivery.PROXY
+        ):
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail='Secret not found')
         if credential_version(current.secret.get_secret_value()) != (
             replacement.expected_version
