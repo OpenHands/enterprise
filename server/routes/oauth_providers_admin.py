@@ -57,6 +57,7 @@ from server.services.saml_metadata import (
 )
 from storage.auth_provider import DEFAULT_AUTH_PROVIDER_COLOR, AuthProvider
 from storage.auth_provider_details import (
+    GIT_PROVIDER_TYPES,
     AuthProviderDetails,
     OAuthProviderDetails,
     PasswordProviderDetails,
@@ -234,6 +235,33 @@ async def _validate_password_idp_invariant(
         )
 
 
+async def _validate_legacy_keycloak_git_provider(
+    store: AuthProviderStore, details: AuthProviderDetails
+) -> None:
+    """Require ``legacy_keycloak_git_provider_id`` to name a git-provider row.
+
+    No-op unless ``details`` is an ``OAuthProviderDetails`` with the field set.
+    """
+    if not isinstance(details, OAuthProviderDetails):
+        return
+    git_provider_id = details.legacy_keycloak_git_provider_id
+    if git_provider_id is None:
+        return
+    git_provider = await store.get_by_id(git_provider_id)
+    if (
+        git_provider is None
+        or not isinstance(git_provider.details, OAuthProviderDetails)
+        or git_provider.details.provider_type not in GIT_PROVIDER_TYPES
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                'legacy_keycloak_git_provider_id must be the id of a git '
+                f'provider (got {git_provider_id})'
+            ),
+        )
+
+
 def _check_sso_licensed() -> None:
     """Refuse with 403 when the license doesn't include SSO."""
     try:
@@ -286,7 +314,7 @@ def _carry_forward_unset_oauth_fields(
     """Keep the existing value of every OAuth field the request left out.
 
     Mutates ``details`` in place so a client that doesn't know about a field
-    (e.g. ``legacy_keycloak_type``) can't silently reset it by editing the
+    (e.g. ``legacy_keycloak_git_provider_id``) can't silently reset it by editing the
     row. Fields sent explicitly -- including as ``null`` -- are respected.
     No-op unless both old and new ``details`` are ``OAuthProviderDetails``.
     """
@@ -368,6 +396,7 @@ async def create_oauth_provider(
     await _validate_password_idp_invariant(
         store, body.details, body.is_idp, exclude_id=None
     )
+    await _validate_legacy_keycloak_git_provider(store, body.details)
     if body.is_idp and is_sso_provider(body.details):
         _check_sso_licensed()
     _ensure_sp_keypair(body.details, existing_details=None)
@@ -425,6 +454,7 @@ async def update_oauth_provider(
     await _validate_password_idp_invariant(
         store, resulting_details, resulting_is_idp, exclude_id=provider_id
     )
+    await _validate_legacy_keycloak_git_provider(store, resulting_details)
     # SSO login that is already on can still be edited, so nobody is locked
     # out. Turning it on needs the license.
     if is_sso_login(

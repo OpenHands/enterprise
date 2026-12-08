@@ -85,6 +85,9 @@ def _is_transient_keycloak_error(exc: BaseException) -> bool:
     return isinstance(exc, KeycloakConnectionError)
 
 
+GITHUB_COM_HOST = 'github.com'
+
+
 def _idp_token_host(
     idp_type: ProviderType, host: str | None, provider_host: str | None = None
 ) -> str | None:
@@ -92,8 +95,10 @@ def _idp_token_host(
 
     A host the user stored with their own token wins. Otherwise a GitLab token
     belongs to the host of the provider it came from (``provider_host``), since
-    an install can configure several GitLab hosts. Any other provider gets the
-    install's deployment-wide host, so the frontend addresses repositories on it.
+    an install can configure several GitLab hosts. A GitHub token on a
+    self-managed server (GitHub Enterprise Server) does too; ``github.com`` needs
+    no host. Any other provider gets the install's deployment-wide host, so the
+    frontend addresses repositories on it.
     GitLab always gets one (``gitlab.com`` included): the same provider name
     covers the hosted service and self-managed instances, so a missing host
     would read as the hosted service.
@@ -104,6 +109,8 @@ def _idp_token_host(
         return BITBUCKET_DATA_CENTER_HOST or None
     if idp_type == ProviderType.GITLAB:
         return provider_host or GITLAB_HOST or None
+    if idp_type == ProviderType.GITHUB and provider_host != GITHUB_COM_HOST:
+        return provider_host
     return None
 
 
@@ -865,8 +872,8 @@ class SaasUserAuth(UserAuth):
         mapping.
         """
         from server.auth.oauth_v2_refresh import (
-            get_gitlab_host,
             get_permitted_drift_seconds,
+            get_provider_host,
             make_refresh_callback,
         )
         from storage.auth_provider_details import OAuthProviderDetails
@@ -900,7 +907,7 @@ class SaasUserAuth(UserAuth):
                     host = None
                     if user_secrets and idp_type in user_secrets.provider_tokens:
                         host = user_secrets.provider_tokens[idp_type].host
-                    host = _idp_token_host(idp_type, host, get_gitlab_host(provider))
+                    host = _idp_token_host(idp_type, host, get_provider_host(provider))
 
                     token = await store.get_valid_access_token(
                         permitted_drift_seconds=get_permitted_drift_seconds(provider),
@@ -948,7 +955,7 @@ class SaasUserAuth(UserAuth):
         only. A provider whose read fails is left to the ``auth_tokens`` loop, so
         this path never needs the Keycloak offline session.
         """
-        from server.auth.oauth_v2_refresh import get_gitlab_host
+        from server.auth.oauth_v2_refresh import get_provider_host
         from storage.auth_provider_details import OAuthProviderDetails
         from storage.auth_provider_store import AuthProviderStore
         from storage.oauth_token_store import OAuthTokenStore
@@ -976,7 +983,7 @@ class SaasUserAuth(UserAuth):
             host = None
             if user_secrets and idp_type in user_secrets.provider_tokens:
                 host = user_secrets.provider_tokens[idp_type].host
-            host = _idp_token_host(idp_type, host, get_gitlab_host(provider))
+            host = _idp_token_host(idp_type, host, get_provider_host(provider))
             provider_tokens[idp_type] = ProviderToken(
                 token=SecretStr(token), user_id=None, host=host
             )
@@ -1016,7 +1023,11 @@ class SaasUserAuth(UserAuth):
             if details.provider_type in GIT_PROVIDER_TYPES:
                 result.linked_provider_types.add(details.provider_type)
             name = details.named_secret
-            if not name or details.legacy_keycloak_type or name in seen_names:
+            if (
+                not name
+                or details.legacy_keycloak_git_provider_id is not None
+                or name in seen_names
+            ):
                 continue
             seen_names.add(name)
             result.secrets.append(
@@ -1050,7 +1061,7 @@ class SaasUserAuth(UserAuth):
         if (
             not isinstance(details, OAuthProviderDetails)
             or not details.named_secret
-            or details.legacy_keycloak_type
+            or details.legacy_keycloak_git_provider_id is not None
         ):
             return None
         try:
@@ -1140,8 +1151,8 @@ class SaasUserAuth(UserAuth):
         if scoped is not None:
             return scoped
         from server.auth.oauth_v2_refresh import (
-            get_gitlab_host,
             get_permitted_drift_seconds,
+            get_provider_host,
             make_refresh_callback,
         )
         from storage.oauth_token_store import OAuthTokenStore
@@ -1172,7 +1183,7 @@ class SaasUserAuth(UserAuth):
         tokens[provider_type] = ProviderToken(
             token=SecretStr(token),
             user_id=None,
-            host=_idp_token_host(provider_type, None, get_gitlab_host(provider)),
+            host=_idp_token_host(provider_type, None, get_provider_host(provider)),
         )
         self._scoped_provider_tokens[git_provider_id] = MappingProxyType(tokens)
         return self._scoped_provider_tokens[git_provider_id]

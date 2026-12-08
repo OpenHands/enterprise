@@ -146,12 +146,13 @@ class AuthProviderStore:
             return result.scalars().one_or_none()
 
     async def get_enabled_legacy_keycloak_idp(
-        self, provider_type: str
+        self, git_provider_id: int
     ) -> AuthProvider | None:
-        """The enabled login IDP that federates ``provider_type`` through Keycloak.
+        """The enabled login IDP that federates git provider ``git_provider_id`` through Keycloak.
 
-        These are the rows migration 189 seeds (``details.legacy_keycloak_type``
-        set). If several match, the lowest ``id`` wins.
+        These are the rows migration 189 seeds
+        (``details.legacy_keycloak_git_provider_id`` set). If several match,
+        the lowest ``id`` wins.
         """
         async with a_session_maker() as session:
             result = await session.execute(
@@ -160,8 +161,8 @@ class AuthProviderStore:
                     AuthProvider.kind == OAuthProviderDetails.__name__,
                     AuthProvider.is_idp.is_(True),
                     AuthProvider.enabled.is_(True),
-                    AuthProvider.details['legacy_keycloak_type'].as_string()
-                    == provider_type,
+                    AuthProvider.details['legacy_keycloak_git_provider_id'].as_integer()
+                    == git_provider_id,
                 )
                 .order_by(AuthProvider.id)
                 .limit(1)
