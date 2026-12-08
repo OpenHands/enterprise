@@ -1,4 +1,4 @@
-"""One-off dev JWT data scan and backfill. Return counts only."""
+"""Scan and backfill stored data during JWT rotation. Report counts only."""
 
 from __future__ import annotations
 
