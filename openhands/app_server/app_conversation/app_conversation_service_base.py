@@ -33,6 +33,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartRequest,
     AppConversationStartTask,
     AppConversationStartTaskStatus,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
     AppConversationService,
@@ -1085,6 +1086,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 return False
             if clean_url is not None:
                 await self._strip_origin_credentials(workspace, git_dir, prefixes)
+            # A conversation started in the workspace of another one keeps the
+            # checkout as it is: its branch and uncommitted changes stay.
+            if (
+                task is not None
+                and task.request.sandbox_workspace == SandboxWorkspace.SAME
+            ):
+                return True
 
         # Checkout the appropriate branch
         if branch:

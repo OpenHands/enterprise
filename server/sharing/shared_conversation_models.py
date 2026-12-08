@@ -37,6 +37,9 @@ class SharedConversation(BaseModel):
     parent_conversation_id: OpenHandsUUID | None = None
     sub_conversation_ids: list[OpenHandsUUID] = Field(default_factory=list)
 
+    # Only the listing of an org's shared conversations returns the tags.
+    tags: dict[str, str] | None = None
+
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 

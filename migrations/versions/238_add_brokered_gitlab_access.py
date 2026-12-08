@@ -7,8 +7,8 @@ a sandbox is never promoted or demoted in place (OHE-4328).
 
 ``gitlab_relay_leases`` keeps the digest and scope of each relay lease.
 
-Revision ID: 237
-Revises: 236
+Revision ID: 238
+Revises: 237
 Create Date: 2026-12-05
 """
 
@@ -17,8 +17,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '237'
-down_revision: str | None = '236'
+revision: str = '238'
+down_revision: str | None = '237'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

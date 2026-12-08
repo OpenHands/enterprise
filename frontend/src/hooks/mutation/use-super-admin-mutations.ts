@@ -361,3 +361,11 @@ export const useSetGitLabRelayEnabled = () =>
     description: "Enable GitLab HTTPS Relay (beta) for chosen organizations",
     configFlags: [],
   });
+
+/** Writes the ``ENABLE_AUDIT_LOG`` database flag. */
+export const useSetAuditLogEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_AUDIT_LOG",
+    description: "Show Org Owners and Admins the Audit Log",
+    configFlags: ["enable_audit_log"],
+  });

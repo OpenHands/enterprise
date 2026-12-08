@@ -141,6 +141,11 @@ export interface WebClientFeatureFlags {
    *  ENABLE_ORG_SANDBOX_SPECS database flag only (no env var); off by
    *  default (OHE-4265). */
   enable_org_sandbox_specs?: boolean;
+  /** When true, Org Owners and Admins get the "Audit Log" settings page and
+   *  the server serves their organization's audit events. Events are recorded
+   *  either way. Resolved from the ENABLE_AUDIT_LOG database flag only (no
+   *  env var); off by default (OHE-4287). */
+  enable_audit_log?: boolean;
 }
 
 /** One entry of a model picker; built from what an ACP session reported. */

@@ -56,6 +56,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     GitLabBrokerRequest,
     PluginSpec,
     SandboxGroupingStrategy,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
     AppConversationService,
@@ -789,6 +790,31 @@ def _sandbox_image(stored_spec_id: str, resolved_spec: SandboxSpecInfo) -> str |
     return None
 
 
+def _inherit_repositories(
+    request: AppConversationStartRequest, info: AppConversationInfo
+) -> None:
+    """Give ``request`` the git parameters of ``info`` that it does not set."""
+    if not request.selected_repository:
+        request.selected_repository = info.selected_repository
+        if request.additional_repositories is None:
+            request.additional_repositories = [
+                AdditionalRepositoryRequest(
+                    repository=repo.repository,
+                    branch=repo.branch,
+                    git_provider=repo.git_provider,
+                    git_provider_id=repo.git_provider_id,
+                )
+                for repo in info.additional_repositories
+                if repo.git_provider is not None
+            ] or None
+    if not request.selected_branch:
+        request.selected_branch = info.selected_branch
+    if not request.git_provider:
+        request.git_provider = info.git_provider
+    if request.git_provider_id is None and request.git_provider == info.git_provider:
+        request.git_provider_id = info.git_provider_id
+
+
 @dataclass
 class LiveStatusAppConversationService(AppConversationServiceBase):
     """AppConversationService which combines live status info from the sandbox with stored data."""
@@ -1024,6 +1050,25 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     f'Parent conversation not found: {request.parent_conversation_id}'
                 )
             self._inherit_configuration_from_parent(request, parent_info)
+
+        # A start from an existing conversation uses its sandbox and repositories
+        source_info: AppConversationInfo | None = None
+        if request.source_conversation_id:
+            source_info = (
+                await self.app_conversation_info_service.get_app_conversation_info(
+                    request.source_conversation_id
+                )
+            )
+            if source_info is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        'Source conversation not found: '
+                        f'{request.source_conversation_id}'
+                    ),
+                )
+            request.sandbox_id = source_info.sandbox_id
+            _inherit_repositories(request, source_info)
 
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
@@ -1279,6 +1324,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 sandbox_grouping_strategy,
                 conversation_id.hex,
             )
+            # A start from an existing conversation chooses its folder itself:
+            # one of its own whatever the grouping, or the source's folder.
+            if request.sandbox_workspace == SandboxWorkspace.NEW:
+                working_dir = f'{sandbox_spec.working_dir}/{conversation_id.hex}'
+            elif source_info is not None:
+                source_working_dir = source_info.tags.get(
+                    ARCHIVE_WORKSPACE_PATH_TAG_KEY
+                )
+                if not source_working_dir:
+                    raise SandboxError(
+                        'The workspace folder of the source conversation is not '
+                        'recorded. Start a new workspace in its sandbox instead.'
+                    )
+                working_dir = source_working_dir
 
             # A brokered sandbox's lease, bound to its pod, before setup clones
             # the project through the relay (OHE-4328).
@@ -2729,28 +2788,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.sandbox_id = parent_info.sandbox_id
 
         # Inherit git parameters from parent if not provided
-        if not request.selected_repository:
-            request.selected_repository = parent_info.selected_repository
-            if request.additional_repositories is None:
-                request.additional_repositories = [
-                    AdditionalRepositoryRequest(
-                        repository=repo.repository,
-                        branch=repo.branch,
-                        git_provider=repo.git_provider,
-                        git_provider_id=repo.git_provider_id,
-                    )
-                    for repo in parent_info.additional_repositories
-                    if repo.git_provider is not None
-                ] or None
-        if not request.selected_branch:
-            request.selected_branch = parent_info.selected_branch
-        if not request.git_provider:
-            request.git_provider = parent_info.git_provider
-        if (
-            request.git_provider_id is None
-            and request.git_provider == parent_info.git_provider
-        ):
-            request.git_provider_id = parent_info.git_provider_id
+        _inherit_repositories(request, parent_info)
 
         # Inherit LLM model from parent if not provided
         if inherit_profile and not request.llm_model and parent_info.llm_model:
