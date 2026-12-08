@@ -108,6 +108,15 @@ class SandboxInfo(BaseModel):
         ),
     )
     created_at: datetime = Field(default_factory=utc_now)
+    managed_confirmation_key_id: str | None = Field(
+        default=None,
+        exclude=True,
+        description=(
+            'Internal: the attestation key id the agent server was launched to '
+            'trust in managed tool-confirmation mode, None when unmanaged. Not '
+            'serialized.'
+        ),
+    )
     last_termination: SandboxTermination | None = Field(
         default=None,
         description='Most recent container termination, retained after an automatic restart.',

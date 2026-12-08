@@ -47,6 +47,12 @@ class WebClientFeatureFlags(BaseModel):
     # billing/credits. Mirrors the ENABLE_BYOR_EXPORT env var so the frontend can
     # distinguish "export disabled on this deployment" from "buy credits to enable".
     enable_byor_export: bool = False
+    # Mirrors EXPLICIT_CONFIRMATION_ATTRIBUTION_ENABLED. When true, the web
+    # client reads the App Server's confirmation state before deciding: managed
+    # conversations decide through the App Server (which records the verified
+    # principal), positively legacy runtimes keep the direct path, and anything
+    # else blocks the decision. Default False: the direct path, unchanged.
+    enable_explicit_confirmation_attribution: bool = False
     # When false, the web client hides Super Admin entry points and redirects
     # /super-admin/* to Settings. Defaults to False so the unfinished
     # Super Admin dashboard stays off in production. To turn it on, set both

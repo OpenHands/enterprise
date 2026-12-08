@@ -132,6 +132,12 @@ from openhands.app_server.pending_messages.pending_message_service import (
     PendingMessageService,
 )
 from openhands.app_server.sandbox.docker_sandbox_service import DockerSandboxService
+from openhands.app_server.sandbox.managed_confirmation import (
+    managed_confirmation_policy,
+    managed_key_id_for_conversation,
+    managed_launch_selected,
+    sandbox_managed_key_id,
+)
 from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
@@ -1096,8 +1102,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_sandbox = AgentProfileSandboxSpec(
                 spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
             )
+            managed_key_id = self._conversation_managed_key_id(user)
             async for updated_task in self._wait_for_sandbox_start(
-                task, profile_sandbox=profile_sandbox
+                task, profile_sandbox=profile_sandbox, managed_key_id=managed_key_id
             ):
                 yield updated_task
 
@@ -1696,8 +1703,31 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 result[stored_conversation.sandbox_id].append(stored_conversation.id)
         return result
 
-    async def _find_running_sandbox_for_user(self) -> SandboxInfo | None:
+    @staticmethod
+    def _conversation_managed_key_id(user: Any) -> str | None:
+        """The key a conversation's sandbox is managed with, ``None`` for an
+        unmanaged one.
+
+        A managed agent server accepts only ``ExplicitConfirm``, so only a
+        conversation that gets that policy from its settings may run on one
+        (the same settings ``managed_confirmation_policy`` reads). ACP agents
+        never take the managed policy, so they always run unmanaged.
+        """
+        if isinstance(user.agent_settings, ACPAgentSettings):
+            return None
+        return managed_key_id_for_conversation(
+            confirmation_mode=user.conversation_settings.confirmation_mode,
+            security_analyzer=user.conversation_settings.security_analyzer,
+        )
+
+    async def _find_running_sandbox_for_user(
+        self, managed_key_id: str | None = None
+    ) -> SandboxInfo | None:
         """Find a running sandbox for the current user based on the grouping strategy.
+
+        Only a sandbox with the same managed-confirmation state is reused: a
+        managed one (``managed_key_id``) for a conversation that confirms
+        every action under that key, an unmanaged one for every other.
 
         Returns:
             SandboxInfo if a running sandbox is found, None otherwise.
@@ -1733,6 +1763,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         and sandbox.created_by_user_id == user_id
                         and sandbox.credential_org_id == credential_org_id
                         and sandbox.started_by != SandboxStartedBy.SANDBOX_API
+                        and sandbox_managed_key_id(sandbox) == managed_key_id
                     ):
                         running_sandboxes.append(sandbox)
 
@@ -1927,8 +1958,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         self,
         task: AppConversationStartTask,
         profile_sandbox: AgentProfileSandboxSpec | None = None,
+        managed_key_id: str | None = None,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
-        """Wait for sandbox to start and return info."""
+        """Wait for sandbox to start and return info.
+
+        ``managed_key_id`` is the key a new sandbox is launched managed with
+        (``managed_key_id_for_conversation``); ``None`` (every older caller)
+        means an unmanaged sandbox.
+        """
         # Get or create the sandbox
         if not task.request.sandbox_id:
             requested_spec_id = task.request.sandbox_spec_id
@@ -1936,7 +1973,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 await self._require_selectable_sandbox_spec(requested_spec_id)
             # An explicit spec never reuses a grouped sandbox.
             sandbox = (
-                await self._find_running_sandbox_for_user()
+                await self._find_running_sandbox_for_user(managed_key_id)
                 if requested_spec_id is None
                 else None
             )
@@ -1950,12 +1987,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     else None
                 )
 
-                sandbox = await self.sandbox_service.start_sandbox(
-                    sandbox_spec_id=requested_spec_id,
-                    sandbox_id=sandbox_id_str,
-                    started_by=SandboxStartedBy.APP_CONVERSATION,
-                    profile_sandbox=profile_sandbox,
-                )
+                with managed_launch_selected(managed_key_id):
+                    sandbox = await self.sandbox_service.start_sandbox(
+                        sandbox_spec_id=requested_spec_id,
+                        sandbox_id=sandbox_id_str,
+                        started_by=SandboxStartedBy.APP_CONVERSATION,
+                        profile_sandbox=profile_sandbox,
+                    )
                 task.sandbox_from_warm_pool = sandbox.from_warm_pool
             task.sandbox_id = sandbox.id
         else:
@@ -1970,6 +2008,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             ):
                 raise SandboxError(
                     'Sandbox is not available in the requested organization'
+                )
+            # The sandbox's managed state must match the conversation's. A
+            # managed agent server rejects any policy but ExplicitConfirm
+            # under its key; a conversation that selected a managed key would
+            # lose its attributed confirmation on an unmanaged one. Requests
+            # without a managed key keep using unmanaged sandboxes.
+            sandbox_key_id = sandbox_managed_key_id(sandbox_info)
+            if sandbox_key_id != managed_key_id:
+                raise SandboxError(
+                    'Sandbox runs managed tool confirmation; this conversation '
+                    'cannot use it'
+                    if sandbox_key_id is not None
+                    else 'Sandbox does not run managed tool confirmation, which '
+                    'this conversation requires'
                 )
             sandbox = sandbox_info
 
@@ -4054,6 +4106,16 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             create_kwargs['observability_tags'] = observability_tags
         if request_observability_span_name:
             create_kwargs['observability_span_name'] = request_observability_span_name
+        # Managed tool confirmation (opt-in, K8s agent sandboxes launched
+        # managed with the current key): explicit confirmation instead of
+        # AlwaysConfirm. Every other case keeps the settings' own policy.
+        managed_policy = managed_confirmation_policy(
+            confirmation_mode=conv_settings.confirmation_mode,
+            security_analyzer=conv_settings.security_analyzer,
+            sandbox_key_id=sandbox_managed_key_id(sandbox),
+        )
+        if managed_policy is not None:
+            create_kwargs['confirmation_policy'] = managed_policy
         request = conv_settings.create_request(
             StartConversationRequest, **create_kwargs
         )

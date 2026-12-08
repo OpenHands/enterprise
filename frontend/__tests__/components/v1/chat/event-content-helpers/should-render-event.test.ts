@@ -7,6 +7,8 @@ import {
   createUserMessageEvent,
 } from "test-utils";
 import { ACPToolCallEvent } from "#/types/v1/core/events/acp-tool-call-event";
+import { ConfirmationDecisionEvent } from "#/types/v1/core/events/confirmation-decision-event";
+import { OpenHandsEvent } from "#/types/v1/core";
 
 const makeACPEvent = (
   overrides: Partial<ACPToolCallEvent> = {},
@@ -80,5 +82,31 @@ describe("shouldRenderEvent - ACPToolCallEvent", () => {
     const event = makeACPEvent({ status: null });
 
     expect(shouldRenderEvent(event)).toBe(false);
+  });
+});
+
+describe("shouldRenderEvent - ConfirmationDecisionEvent", () => {
+  const makeDecision = (
+    overrides: Partial<ConfirmationDecisionEvent> = {},
+  ): ConfirmationDecisionEvent => ({
+    kind: "ConfirmationDecisionEvent",
+    id: "decision-1",
+    timestamp: "2026-12-03T10:00:05Z",
+    source: "user",
+    request_id: "req-1",
+    decision: "accept",
+    ...overrides,
+  });
+
+  it.each(["user", "environment"] as const)(
+    "renders a decision from %s",
+    (source) => {
+      expect(shouldRenderEvent(makeDecision({ source }))).toBe(true);
+    },
+  );
+
+  it("does not render a decision event with a source outside the contract", () => {
+    const event = { ...makeDecision(), source: "agent" } as unknown;
+    expect(shouldRenderEvent(event as OpenHandsEvent)).toBe(false);
   });
 });

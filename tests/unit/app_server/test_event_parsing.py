@@ -204,6 +204,36 @@ def test_parse_event_payload_preserves_unknown_top_level_event_without_source():
     assert event.model_dump(mode='json') == payload
 
 
+@pytest.mark.parametrize('source', ['user', 'environment'])
+def test_confirmation_decision_event_survives_storage_for_the_timeline(source):
+    """The V1 timeline reads this event back after a reload.
+
+    The pinned SDK may not know ``ConfirmationDecisionEvent``. Whatever it
+    knows, the webhook parse, the stored JSON and the read back (events
+    search) must keep the payload, ``kind`` and ``source`` the SDK sent.
+    """
+    payload = {
+        'kind': 'ConfirmationDecisionEvent',
+        'id': 'decision-event-1',
+        'timestamp': '2026-12-03T10:00:05',
+        'source': source,
+        'request_id': 'req-1',
+        'decision': 'accept',
+        'decision_id': 'sdk-decision-1',
+        'decided_at': '2026-12-03T10:00:04Z',
+        'action_ids': ['action-1'],
+        'tool_call_ids': ['call-1'],
+    }
+
+    stored = parse_event_payload(copy.deepcopy(payload)).model_dump_json()
+    read_back = parse_event_json(stored)
+
+    assert json.loads(stored) == payload
+    assert read_back.model_dump(mode='json') == payload
+    assert read_back.id == payload['id']
+    assert read_back.source == source
+
+
 @pytest.mark.asyncio
 async def test_on_event_accepts_unknown_action_payload_and_processes_batch():
     conversation_id = uuid4()

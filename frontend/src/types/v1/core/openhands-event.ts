@@ -10,6 +10,7 @@ import {
   CondensationEvent,
   CondensationRequestEvent,
   CondensationSummaryEvent,
+  ConfirmationDecisionEvent,
   ConversationStateUpdateEvent,
   ConversationErrorEvent,
   HookExecutionEvent,
@@ -34,6 +35,8 @@ export type OpenHandsEvent =
   // Transient LLM token streaming deltas
   | StreamingDeltaEvent
   | HookExecutionEvent
+  // Explicit tool-confirmation decisions (audit timeline)
+  | ConfirmationDecisionEvent
   // Conversation management events
   | CondensationEvent
   | CondensationRequestEvent

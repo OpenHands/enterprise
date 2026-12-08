@@ -376,3 +376,42 @@ class TestProcessSandboxServiceInjector:
         assert injector.base_port == 9000
         assert injector.health_check_path == '/health'
         assert injector.agent_server_module == 'custom.agent.module'
+
+
+@pytest.mark.asyncio
+async def test_agent_process_does_not_inherit_app_server_only_settings(
+    process_sandbox_service, temp_dir, monkeypatch
+):
+    """Defense against accidental forwarding only: a process sandbox still
+    shares the App Server's OS account, so managed confirmation attribution
+    treats it as unsupported (server/routes/tool_confirmation_decisions.py)."""
+    from openhands.app_server.sandbox.managed_confirmation import (
+        RESERVED_AGENT_SERVER_ENV_VARS,
+    )
+    from openhands.app_server.sandbox.sandbox_spec_service import (
+        APP_SERVER_ONLY_ENV_VARS,
+    )
+
+    for name in APP_SERVER_ONLY_ENV_VARS:
+        monkeypatch.setenv(name, 'app-server-secret')
+    spec = MockSandboxSpec()
+    spec.initial_env = {name: 'from-spec' for name in RESERVED_AGENT_SERVER_ENV_VARS}
+
+    with patch('subprocess.Popen') as popen:
+        # A successfully started, still-running agent process.
+        popen.return_value.poll.return_value = None
+        popen.return_value.returncode = None
+        await process_sandbox_service._start_agent_process(
+            'sb-1',
+            9100,
+            temp_dir,
+            'session-key',
+            spec,
+            extra_env={name: 'extra' for name in RESERVED_AGENT_SERVER_ENV_VARS},
+        )
+
+    env = popen.call_args.kwargs['env']
+    assert not APP_SERVER_ONLY_ENV_VARS & env.keys()
+    # Never launched managed: no managed-confirmation settings either.
+    assert not RESERVED_AGENT_SERVER_ENV_VARS & env.keys()
+    assert env['SESSION_API_KEY'] == 'session-key'
