@@ -659,7 +659,7 @@ class TestIsSwitchedOn:
 
     Its rules are ignored, so a flag that targets some organizations is on
     here although an anonymous ``is_enabled`` call answers False. A missing
-    row and an evaluation error fall back like ``resolve``.
+    row is off whatever the env, and a load error reaches the caller.
     """
 
     @pytest.fixture(autouse=True)
@@ -670,17 +670,14 @@ class TestIsSwitchedOn:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('key', 'env', 'expected'),
+        ('key', 'env'),
         [
-            ('UNREGISTERED', {}, False),
-            ('ENABLE_BILLING', {}, False),
-            ('ENABLE_BILLING', {'ENABLE_BILLING': 'true'}, True),
-            ('ENABLE_BILLING', {'ENABLE_BILLING': '1'}, True),
+            ('UNREGISTERED', {}),
+            ('ENABLE_BILLING', {}),
+            ('ENABLE_BILLING', {'ENABLE_BILLING': 'true'}),
         ],
     )
-    async def test_no_row_falls_back_to_the_registered_default(
-        self, service, key, env, expected
-    ):
+    async def test_no_row_is_off_whatever_the_env(self, service, key, env):
         # Arrange
         p1, p2 = _patch_store(flag=None, rules=[])
 
@@ -689,7 +686,7 @@ class TestIsSwitchedOn:
             result = await service.is_switched_on(key)
 
         # Assert
-        assert result is expected
+        assert result is False
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -756,17 +753,7 @@ class TestIsSwitchedOn:
         assert switched_on is True
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('key', 'env', 'expected'),
-        [
-            ('UNREGISTERED', {}, False),
-            ('ENABLE_BILLING', {}, False),
-            ('ENABLE_BILLING', {'ENABLE_BILLING': 'true'}, True),
-        ],
-    )
-    async def test_load_error_falls_back_to_the_registered_default(
-        self, service, key, env, expected
-    ):
+    async def test_load_error_reaches_the_caller(self, service):
         # Arrange
         get_flag = patch(
             'server.services.feature_flag_service.FeatureFlagStore.get_flag',
@@ -774,12 +761,9 @@ class TestIsSwitchedOn:
             side_effect=RuntimeError('db down'),
         )
 
-        # Act
-        with get_flag, patch.dict('os.environ', env):
-            result = await service.is_switched_on(key)
-
-        # Assert
-        assert result is expected
+        # Act / Assert
+        with get_flag, pytest.raises(RuntimeError):
+            await service.is_switched_on('ENABLE_BILLING')
 
 
 class TestGetGlobalFlagsEnvFallback:

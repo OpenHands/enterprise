@@ -1100,3 +1100,93 @@ def test_compose_applies_the_analytics_switch_to_the_automation_server():
     automation_switch = automation.get('AUTOMATION_POSTHOG_ENABLED')
 
     assert automation_switch == app['ENABLE_POSTHOG_ANALYTICS']
+
+
+def _compose_default(service: str, name: str) -> str:
+    """The value docker-compose.yml gives a variable when the operator sets nothing."""
+    import re
+    from pathlib import Path
+
+    import yaml
+
+    compose = yaml.safe_load(
+        (Path(__file__).resolve().parents[2] / 'docker-compose.yml').read_text()
+    )
+    value = compose['services'][service]['environment'][name]
+
+    return re.sub(r'\$\{\w+:?-([^}]*)\}', r'\1', value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_compose_starts_the_app_with_analytics_off():
+    """A stock Compose install gives the app no PostHog key to send events with."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    stock_env = {
+        name: _compose_default('app', name)
+        for name in ('ENABLE_POSTHOG_ANALYTICS', 'POSTHOG_CLIENT_KEY')
+    }
+
+    with (
+        patch(
+            'server.app_lifespan.saas_app_lifespan_service.init_analytics_service'
+        ) as mock_init,
+        patch(
+            'server.app_lifespan.saas_app_lifespan_service.DEPLOYMENT_MODE',
+            'self_hosted',
+        ),
+        patch.dict('os.environ', stock_env),
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    assert mock_init.call_args.kwargs['api_key'] == ''
+
+
+def test_compose_gives_the_automation_server_no_analytics_key():
+    """A stock Compose install leaves the automation server without a PostHog key."""
+    key = _compose_default('automation-server', 'AUTOMATION_POSTHOG_API_KEY')
+
+    assert key == ''
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_aenter_reconciles_login_idps():
+    """Startup creates the login rows the current settings call for."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch('server.app_lifespan.saas_app_lifespan_service.init_analytics_service'),
+        patch(
+            'server.services.login_idp_reconcile.reconcile_login_idps',
+            new_callable=AsyncMock,
+        ) as mock_reconcile,
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    mock_reconcile.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_login_idp_reconcile_failure_does_not_block_startup(no_role_rows):
+    """A failed login row reconciliation is logged; startup continues."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch(
+            'server.app_lifespan.saas_app_lifespan_service.init_analytics_service'
+        ) as mock_init,
+        patch(
+            'server.services.login_idp_reconcile.reconcile_login_idps',
+            new_callable=AsyncMock,
+            side_effect=RuntimeError('database down'),
+        ),
+        patch('server.app_lifespan.saas_app_lifespan_service.logger') as mock_logger,
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    mock_init.assert_called_once()
+    no_role_rows.assert_awaited_once()
+    assert mock_logger.exception.call_args.args == ('login_idp_reconcile_failed',)

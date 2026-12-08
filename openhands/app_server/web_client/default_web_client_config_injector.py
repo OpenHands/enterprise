@@ -10,6 +10,7 @@ from openhands.app_server.integrations.jira_dc.config import (
 )
 from openhands.app_server.integrations.provider import ProviderHandler
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.slack_config import is_slack_configured
 from openhands.app_server.web_client.email_change_config import (
     is_email_change_enabled,
@@ -346,13 +347,16 @@ async def _is_flag_switched_on(key: str) -> bool:
     exists on this instance; the feature's own per-organization routes then
     answer 403 to the organizations it is not on for. Only the switch is
     revealed, never who the rules target. OSS installs without the enterprise
-    service get False.
+    service get False, and so does a failed lookup.
     """
     try:
         from server.services.feature_flag_service import feature_flag_service
     except Exception:
         return False
-    return await feature_flag_service.is_switched_on(key)
+    try:
+        return await feature_flag_service.is_switched_on(key)
+    except Exception:
+        return False
 
 
 async def _resolve_enable_integrated_idp() -> bool:
@@ -486,6 +490,11 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                     'ENABLE_ORG_SANDBOX_SPECS', False
                 ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
+                # The Super Admin Instance switch only. Whether the current
+                # organization may use the beta is per org and per request:
+                # GET /api/v1/secrets/proxy-delivery.
+                'enable_secret_proxy': await secret_proxy_hooks.instance_switch_on(),
+                'secret_proxy_transport_configured': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
                 # LiteLLM off means BYOK is the only LLM source; force it on
                 # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.

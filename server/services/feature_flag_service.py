@@ -18,10 +18,9 @@ variable, default value) pair. It is the starting point for both read paths:
 
 To migrate an env-var toggle to a DB-managed flag, register it via
 ``register_env_default`` (or add it to ``_ENV_FLAG_DEFAULTS``). Callers:
-``resolve`` is the fault-tolerant async entry point; ``is_switched_on`` is
-its context-free counterpart that reads only the global switch;
-``resolve_env_default`` is the synchronous half for callers that cannot await
-``is_enabled`` (module import time, sync helpers).
+``resolve`` is the fault-tolerant async entry point; ``resolve_env_default``
+is the synchronous half for callers that cannot await ``is_enabled`` (module
+import time, sync helpers).
 """
 
 import hashlib
@@ -240,29 +239,56 @@ class FeatureFlagService:
             return _env_fallback(key) if default is None else default
 
     async def is_switched_on(self, key: str) -> bool:
-        """Whether ``key``'s global switch is on, whatever its targeting rules.
+        """Whether ``key`` has a database row whose global switch is on.
 
-        For callers with no user or org to evaluate the flag for, which only
-        need to know the feature exists on this instance (the web-client
-        config endpoint), while routes that have the context call ``resolve``.
-        A flag whose include rules target some organizations is off for an
-        anonymous ``is_enabled`` call but switched on here. Only the global
-        switch is revealed, never who the rules include or exclude.
-
-        Fault-tolerant like ``resolve``: a flag with no database row, or an
-        error while loading it, resolves to the registered default (env var /
-        default value; False for unregistered keys).
+        Targeting rules are not evaluated: this is the Super Admin Instance
+        boolean on its own. A flag gated by an organization allowlist (see
+        ``is_org_allowlisted``) uses it for the Instance page toggle, which
+        ``is_enabled`` without a context cannot answer once include rules
+        exist. No row is off; there is no env-var fallback.
         """
-        try:
-            flag, _rules = await self._load(key)
-        except Exception:
-            logger.exception(
-                'Failed to load feature flag %r; falling back to default', key
-            )
-            return _env_fallback(key)
-        if flag is None:
-            return _env_fallback(key)
-        return bool(flag.enabled)
+        flag, _ = await self._load(key)
+        return flag is not None and bool(flag.enabled)
+
+    async def is_org_allowlisted(
+        self, key: str, org_id: str, *, fresh: bool = False
+    ) -> bool:
+        """Whether ``org_id`` is on ``key``'s explicit organization allowlist.
+
+        Stricter than ``is_enabled``: the flag's switch must be on AND an
+        INCLUDE rule must name this org and nothing else (no user, email or
+        percentage). A switch with no such rule admits no org, so turning the
+        Instance boolean on never opens a beta to every organization. An
+        EXCLUDE rule that matches the org wins. ``fresh`` skips the
+        process-local cache, for paths that must not act on a value up to
+        ``cache_ttl`` seconds old (granting a credential).
+        """
+        if fresh:
+            flag = await FeatureFlagStore.get_flag(key)
+            rules = await FeatureFlagStore.list_rules(key) if flag else []
+        else:
+            flag, rules = await self._load(key)
+        return _org_allowlisted(flag, rules, org_id)
+
+    async def allowlisted_org_ids(self, key: str) -> set[str]:
+        """Every org ``is_org_allowlisted`` admits for ``key``, read uncached.
+
+        Lower-cased org ids, as the rules store them or not. Raises on a
+        database error, so a caller that revokes on this answer never revokes
+        on a failed read.
+        """
+        flag = await FeatureFlagStore.get_flag(key)
+        if flag is None or not flag.enabled:
+            return set()
+        rules = await FeatureFlagStore.list_rules(key)
+        candidates = {
+            rule.org_id.lower()
+            for rule in rules
+            if rule.effect == FeatureFlagRuleEffect.INCLUDE.value
+            and _is_org_only_rule(rule)
+            and rule.org_id
+        }
+        return {org for org in candidates if _org_allowlisted(flag, rules, org)}
 
     async def _load(self, key: str) -> tuple[FeatureFlag | None, list[FeatureFlagRule]]:
         import time
@@ -346,6 +372,40 @@ def _env_fallback(key: str) -> bool:
     if val is None:
         return entry.default_bool
     return val.lower() in ('true', '1')
+
+
+def _is_org_only_rule(rule: FeatureFlagRule) -> bool:
+    """A rule that targets one organization and no other dimension."""
+    return (
+        rule.org_id is not None
+        and rule.user_id is None
+        and rule.email_pattern is None
+        and rule.percentage is None
+    )
+
+
+def _org_allowlisted(
+    flag: FeatureFlag | None, rules: list[FeatureFlagRule], org_id: str
+) -> bool:
+    """Explicit-allowlist evaluation; see ``FeatureFlagService.is_org_allowlisted``."""
+    if flag is None or not flag.enabled or not org_id:
+        return False
+    org = org_id.lower()
+    for rule in rules:
+        if rule.effect != FeatureFlagRuleEffect.EXCLUDE.value:
+            continue
+        # An org-only or fully blank exclude applies to this org; one that
+        # also names a user or email cannot match an org-level question.
+        if rule.user_id is not None or rule.email_pattern is not None:
+            continue
+        if rule.org_id is None or rule.org_id.lower() == org:
+            return False
+    return any(
+        rule.effect == FeatureFlagRuleEffect.INCLUDE.value
+        and _is_org_only_rule(rule)
+        and (rule.org_id or '').lower() == org
+        for rule in rules
+    )
 
 
 def _rule_matches_context(
