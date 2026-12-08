@@ -283,7 +283,9 @@ async def _restore_git_user_settings_after_resume(
     is recreated.
 
     Also re-sends the Codex credential bindings the resumed agent server waits
-    for before it hydrates those conversations.
+    for before it hydrates those conversations, then re-applies the owner's org
+    verification floor. The floor and the Git restore are separate best-effort
+    steps: neither one's failure skips the other.
     """
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
@@ -306,6 +308,11 @@ async def _restore_git_user_settings_after_resume(
             await _reactivate_codex_credential_bindings(
                 sandbox_service, httpx_client, sandbox
             )
+            await _reapply_verification_requirement(
+                sandbox,
+                httpx_client,
+                sandbox_service._get_agent_server_url(sandbox),
+            )
 
             workspace = AsyncRemoteWorkspace(
                 host=sandbox_service._get_agent_server_url(sandbox),
@@ -317,12 +324,7 @@ async def _restore_git_user_settings_after_resume(
                 git_user_name,
                 git_user_email,
             )
-            await _restore_git_credentials(
-                sandbox,
-                workspace,
-                httpx_client=httpx_client,
-                agent_server_url=sandbox_service._get_agent_server_url(sandbox),
-            )
+            await _restore_git_credentials(sandbox, workspace)
     except Exception:
         _logger.warning(
             'Failed to restore Git identity after resuming sandbox %s',
@@ -334,9 +336,6 @@ async def _restore_git_user_settings_after_resume(
 async def _restore_git_credentials(
     sandbox: SandboxInfo,
     workspace: AsyncRemoteWorkspace,
-    *,
-    httpx_client: httpx.AsyncClient | None = None,
-    agent_server_url: str | None = None,
 ) -> None:
     """Re-deliver the owner's git credential helpers to a resumed sandbox.
 
@@ -344,10 +343,6 @@ async def _restore_git_credentials(
     server cannot clone a private auto-load marketplace again after a resume,
     which loses the marketplace's sub-agents and hooks (OHE-3896). Best effort:
     a failure is logged and never undoes the identity restore.
-
-    With ``httpx_client`` and ``agent_server_url`` it also re-applies the
-    owner's org verification floor (see ``_reapply_verification_requirement``),
-    from the same owner context.
     """
     if not sandbox.created_by_user_id:
         return
@@ -360,10 +355,6 @@ async def _restore_git_credentials(
         # SandboxUserContext carries no provider tokens, so no credential-helper
         # JWT could be minted from it.
         user_context = await _get_user_context(sandbox)
-        if httpx_client is not None and agent_server_url is not None:
-            await _reapply_verification_requirement(
-                sandbox, user_context, httpx_client, agent_server_url
-            )
         state = InjectorState()
         setattr(state, USER_CONTEXT_ATTR, user_context)
         async with get_app_conversation_service(state) as service:
@@ -379,19 +370,20 @@ async def _restore_git_credentials(
 
 async def _reapply_verification_requirement(
     sandbox: SandboxInfo,
-    user_context: UserContext,
     httpx_client: httpx.AsyncClient,
     agent_server_url: str,
 ) -> None:
     """Raise the resumed sandbox's conversations to the org's verification floor.
 
     The owner's settings carry the floor while their organization has *Require
-    confirmation* on (see ``verification_resume``). Best effort: a failure is
-    logged and never undoes the rest of the resume.
+    confirmation* on (see ``verification_resume``). Its own step, with its own
+    owner context: best effort, and a failure is logged and never stops the Git
+    restore that follows, nor does a Git failure stop this.
     """
-    if not sandbox.session_api_key:
+    if not sandbox.created_by_user_id or not sandbox.session_api_key:
         return
     try:
+        user_context = await _get_user_context(sandbox)
         user_info = await user_context.get_user_info()
         await reapply_verification_requirement(
             httpx_client,

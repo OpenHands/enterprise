@@ -27,6 +27,8 @@ from openhands.app_server.app_conversation.codex_credential_binding import (
 )
 from openhands.app_server.settings.verification_requirement import (
     OrgVerificationRequirement,
+    build_confirmation_policy,
+    build_security_analyzer,
     policy_strength,
 )
 
@@ -40,21 +42,21 @@ def requirement_policy_payloads(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """The agent-server bodies that set the floor's analyzer and policy.
 
-    Mirrors ``ConversationSettings._build_confirmation_policy`` and
-    ``_build_security_analyzer`` in the SDK.
+    Built by the same mapping launch uses (``build_confirmation_policy``), so a
+    re-applied conversation gets exactly what a new one would.
     """
-    from openhands.sdk.security.confirmation_policy import (
-        AlwaysConfirm,
-        ConfirmRisky,
+    analyzer = build_security_analyzer(requirement.security_analyzer)
+    policy = build_confirmation_policy(
+        requirement.confirmation_mode, requirement.security_analyzer
     )
-    from openhands.sdk.security.llm_analyzer import LLMSecurityAnalyzer
-
-    analyzer: dict[str, Any] | None = None
-    policy: dict[str, Any] = AlwaysConfirm().model_dump(mode='json')
-    if (requirement.security_analyzer or '').lower() == 'llm':
-        analyzer = LLMSecurityAnalyzer().model_dump(mode='json')
-        policy = ConfirmRisky().model_dump(mode='json')
-    return {'security_analyzer': analyzer}, {'policy': policy}
+    return (
+        {
+            'security_analyzer': (
+                analyzer.model_dump(mode='json') if analyzer is not None else None
+            )
+        },
+        {'policy': policy.model_dump(mode='json')},
+    )
 
 
 async def reapply_verification_requirement(

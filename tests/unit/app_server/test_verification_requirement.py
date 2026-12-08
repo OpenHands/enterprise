@@ -4,6 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from openhands.app_server.app_conversation.app_conversation_service_base import (
+    AppConversationServiceBase,
+)
+from openhands.app_server.sandbox.verification_resume import (
+    requirement_policy_payloads,
+)
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.verification_requirement import (
     ALWAYS_CONFIRM,
@@ -12,6 +18,8 @@ from openhands.app_server.settings.verification_requirement import (
     OrgVerificationRequirement,
     VerificationRequirementError,
     assert_request_meets_requirement,
+    build_confirmation_policy,
+    build_security_analyzer,
     clamp_conversation_settings,
     confirmation_strength,
     guard_member_conversation_write,
@@ -53,6 +61,102 @@ def test_confirmation_strength_matches_sdk_policy(mode, analyzer, expected):
         assert policy_strength(built, analyzer if analyzer == 'llm' else None) == (
             expected
         )
+
+
+# --- one settings -> policy mapping: launch, strength, resume ------------------
+
+_MODES = [None, False, True]
+_ANALYZERS = [None, 'none', 'llm', 'LLM', 'Llm', 'unknown']
+
+
+def _launch_policy_and_analyzer(mode, analyzer):
+    """What the shipped launch builds: both the regular and the ACP start path
+    hand the user's ConversationSettings to ``create_request``, which fills the
+    request from ``_start_request_kwargs``."""
+    settings = ConversationSettings.model_construct(
+        confirmation_mode=mode, security_analyzer=analyzer
+    )
+    kwargs = settings._start_request_kwargs(agent=object())
+    return kwargs['confirmation_policy'], kwargs['security_analyzer']
+
+
+@pytest.mark.parametrize('analyzer', _ANALYZERS)
+@pytest.mark.parametrize('mode', _MODES)
+def test_shared_mapping_matches_launch_and_select(mode, analyzer):
+    policy, launch_analyzer = _launch_policy_and_analyzer(mode, analyzer)
+
+    assert build_confirmation_policy(mode, analyzer) == policy
+    assert build_security_analyzer(analyzer) == launch_analyzer
+    assert (
+        AppConversationServiceBase._select_confirmation_policy(
+            None,  # type: ignore[arg-type]
+            mode,
+            analyzer,
+        )
+        == policy
+    )
+    assert confirmation_strength(mode, analyzer) == policy_strength(
+        policy, launch_analyzer
+    )
+
+
+@pytest.mark.parametrize(
+    'mode,analyzer,expected_policy,expected_strength',
+    [
+        (None, 'llm', NeverConfirm(), NEVER_CONFIRM),
+        (False, 'llm', NeverConfirm(), NEVER_CONFIRM),
+        (True, 'LLM', ConfirmRisky(), CONFIRM_RISKY),
+        (True, None, AlwaysConfirm(), ALWAYS_CONFIRM),
+        (True, 'none', AlwaysConfirm(), ALWAYS_CONFIRM),
+    ],
+)
+def test_shared_mapping_semantics(mode, analyzer, expected_policy, expected_strength):
+    assert build_confirmation_policy(mode, analyzer) == expected_policy
+    assert confirmation_strength(mode, analyzer) == expected_strength
+
+
+@pytest.mark.parametrize('mode', [1, 'true', 'yes', [True], object()])
+@pytest.mark.parametrize('analyzer', ['llm', None])
+def test_shared_mapping_treats_truthy_non_bool_mode_as_off(mode, analyzer):
+    """Only a literal True enables confirmation, as before."""
+    assert build_confirmation_policy(mode, analyzer) == NeverConfirm()
+    assert confirmation_strength(mode, analyzer) == NEVER_CONFIRM
+    assert (
+        AppConversationServiceBase._select_confirmation_policy(
+            None,  # type: ignore[arg-type]
+            mode,
+            analyzer,
+        )
+        == NeverConfirm()
+    )
+
+
+@pytest.mark.parametrize('analyzer', [1, True, ['llm'], {'kind': 'llm'}, object()])
+def test_shared_mapping_treats_non_string_analyzer_as_none(analyzer):
+    """Malformed persisted analyzers never reach ``.lower()``: no analyzer, so an
+    enabled mode always confirms."""
+    assert build_security_analyzer(analyzer) is None
+    assert build_confirmation_policy(True, analyzer) == AlwaysConfirm()
+    assert confirmation_strength(True, analyzer) == ALWAYS_CONFIRM
+    assert confirmation_strength(False, analyzer) == NEVER_CONFIRM
+
+
+@pytest.mark.parametrize('analyzer', [None, 'none', 'llm', 'LLM'])
+def test_resume_payloads_are_the_launch_request_json(analyzer):
+    """The resume re-apply sends exactly what launching with the floor would."""
+    policy, launch_analyzer = _launch_policy_and_analyzer(True, analyzer)
+    analyzer_body, policy_body = requirement_policy_payloads(
+        OrgVerificationRequirement(security_analyzer=analyzer)
+    )
+
+    assert policy_body == {'policy': policy.model_dump(mode='json')}
+    assert analyzer_body == {
+        'security_analyzer': (
+            None if launch_analyzer is None else launch_analyzer.model_dump(mode='json')
+        )
+    }
+    # SDK-compatible: the bodies parse back into the SDK's own types.
+    assert type(policy).model_validate(policy_body['policy']) == policy
 
 
 # --- requirement_from_org_settings: disabled/default --------------------------

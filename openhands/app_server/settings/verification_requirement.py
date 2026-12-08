@@ -5,7 +5,11 @@ Defaults > Verification). While it is on, the org's own ``confirmation_mode``
 and ``security_analyzer`` become a floor: a member's settings may be stricter
 than the org's, never weaker.
 
-Strength follows the SDK's ``ConversationSettings._build_confirmation_policy``:
+Strength is ranked on the policy the SDK itself builds at launch
+(``ConversationSettings.create_request`` uses ``_build_confirmation_policy`` and
+``_build_security_analyzer``); :func:`build_confirmation_policy` and
+:func:`build_security_analyzer` call that same mapping, so launch, strength and
+the resume re-apply cannot drift apart:
 
 ====================================  =================  ========
 settings                              policy             strength
@@ -33,6 +37,10 @@ from __future__ import annotations
 from typing import Any
 
 from pydantic import BaseModel
+
+from openhands.sdk.security.analyzer import SecurityAnalyzerBase
+from openhands.sdk.security.confirmation_policy import ConfirmationPolicyBase
+from openhands.sdk.settings import ConversationSettings
 
 #: The conversation-settings keys the requirement governs.
 LOCKED_CONVERSATION_KEYS: tuple[str, ...] = ('confirmation_mode', 'security_analyzer')
@@ -79,13 +87,58 @@ ADMIN_VERIFICATION_REQUIRED_MESSAGE = (
 )
 
 
+def _sdk_conversation_settings(
+    confirmation_mode: Any, security_analyzer: Any
+) -> ConversationSettings:
+    """Normalized settings for the SDK's private launch builders.
+
+    Raw values can come from persisted JSON, so they are normalized first: only
+    a literal ``True`` turns confirmation on, and a non-string analyzer counts
+    as none (the builders call ``.lower()`` on it). ``model_construct``: the
+    builders match the analyzer string case-insensitively, but the field's
+    validator only accepts lower case.
+    """
+    return ConversationSettings.model_construct(
+        confirmation_mode=confirmation_mode is True,
+        security_analyzer=(
+            security_analyzer if isinstance(security_analyzer, str) else None
+        ),
+    )
+
+
+def build_confirmation_policy(
+    confirmation_mode: Any, security_analyzer: Any
+) -> ConfirmationPolicyBase:
+    """The confirmation policy a conversation launched with these settings gets.
+
+    Delegates to the SDK's own launch mapping: off is ``NeverConfirm``; on with
+    the ``llm`` analyzer (any case) is ``ConfirmRisky``; on otherwise, with no
+    analyzer included, is ``AlwaysConfirm``.
+    """
+    return _sdk_conversation_settings(
+        confirmation_mode, security_analyzer
+    )._build_confirmation_policy()
+
+
+def build_security_analyzer(security_analyzer: Any) -> SecurityAnalyzerBase | None:
+    """The security analyzer a conversation launched with this setting gets."""
+    return _sdk_conversation_settings(
+        False, security_analyzer
+    )._build_security_analyzer()
+
+
 def confirmation_strength(confirmation_mode: Any, security_analyzer: Any) -> int:
-    """Rank a (confirmation_mode, security_analyzer) pair; higher is stricter."""
-    if confirmation_mode is not True:
-        return NEVER_CONFIRM
-    if isinstance(security_analyzer, str) and security_analyzer.lower() == 'llm':
-        return CONFIRM_RISKY
-    return ALWAYS_CONFIRM
+    """Rank a (confirmation_mode, security_analyzer) pair; higher is stricter.
+
+    Ranks exactly what launch would build from these settings.
+    """
+    strength = policy_strength(
+        build_confirmation_policy(confirmation_mode, security_analyzer),
+        build_security_analyzer(security_analyzer),
+    )
+    if strength is None:  # The SDK built a policy type this module cannot rank.
+        raise TypeError('Unrecognized confirmation policy from settings')
+    return strength
 
 
 def _strength_of(settings: dict[str, Any]) -> int:
