@@ -1981,6 +1981,131 @@ def test_callback_error_param_400(client, jwt_svc):
     assert response.status_code == 400
 
 
+# ── callback: GitHub App installation redirect (no state) ──────────────────
+
+
+@contextmanager
+def _callback_env(provider, jwt_svc):
+    with (
+        patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
+        patch.object(
+            oauth_v2.AuthProviderStore,
+            'get_by_id',
+            new=AsyncMock(return_value=provider),
+        ),
+        patch.object(oauth_v2, '_exchange_code', new=AsyncMock()) as exchange,
+    ):
+        yield exchange
+
+
+@pytest.mark.parametrize(
+    'params',
+    [
+        {'code': 'c', 'installation_id': '1', 'setup_action': 'install'},
+        {'code': 'c', 'installation_id': '1', 'setup_action': 'update'},
+        {'code': 'c', 'setup_action': 'request'},
+        {'setup_action': 'install'},
+    ],
+)
+def test_callback_github_app_install_without_state_redirects(client, jwt_svc, params):
+    with _callback_env(_fake_provider(), jwt_svc) as exchange:
+        response = client.get(
+            '/oauth/1/callback', params=params, follow_redirects=False
+        )
+    assert response.status_code == 302
+    assert response.headers['location'] == 'https://testserver/settings/integrations'
+    assert 'set-cookie' not in response.headers
+    exchange.assert_not_awaited()
+
+
+def test_callback_github_app_install_ignores_redirect_url_param(client, jwt_svc):
+    with _callback_env(_fake_provider(), jwt_svc):
+        response = client.get(
+            '/oauth/1/callback',
+            params={
+                'code': 'c',
+                'setup_action': 'install',
+                'redirect_url': 'https://evil.example.com',
+                'redirect_uri': 'https://evil.example.com',
+                'next': 'https://evil.example.com',
+            },
+            follow_redirects=False,
+        )
+    assert response.status_code == 302
+    assert response.headers['location'] == 'https://testserver/settings/integrations'
+
+
+@pytest.mark.parametrize(
+    'params',
+    [
+        {},
+        {'code': 'c'},
+        {'installation_id': '1'},
+        {'code': 'c', 'installation_id': '1'},
+        {'code': 'c', 'setup_action': 'unknown'},
+    ],
+)
+def test_callback_without_state_or_setup_action_400(client, jwt_svc, params):
+    with _callback_env(_fake_provider(), jwt_svc) as exchange:
+        response = client.get(
+            '/oauth/1/callback', params=params, follow_redirects=False
+        )
+    assert response.status_code == 400
+    assert response.json()['detail'] == 'Missing code or state in OAuth callback'
+    exchange.assert_not_awaited()
+
+
+def test_callback_with_state_is_not_short_circuited_by_install_params(client, jwt_svc):
+    with _callback_env(_fake_provider(), jwt_svc) as exchange:
+        response = client.get(
+            '/oauth/1/callback',
+            params={
+                'code': 'c',
+                'state': 'garbage',
+                'installation_id': '1',
+                'setup_action': 'install',
+            },
+            follow_redirects=False,
+        )
+    assert response.status_code == 400
+    assert response.json()['detail'] == 'Invalid or tampered OAuth state'
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ('provider_factory', 'provider_id'),
+    [
+        (lambda: _fake_provider(provider_id=1, enabled=False), 1),
+        (lambda: _fake_saml_provider(), 5),
+    ],
+)
+def test_callback_install_params_still_404_for_unusable_provider(
+    client, jwt_svc, provider_factory, provider_id
+):
+    with _callback_env(provider_factory(), jwt_svc):
+        response = client.get(
+            f'/oauth/{provider_id}/callback',
+            params={'code': 'c', 'installation_id': '1', 'setup_action': 'install'},
+            follow_redirects=False,
+        )
+    assert response.status_code == 404
+
+
+def test_callback_install_params_with_error_still_400(client, jwt_svc):
+    with _callback_env(_fake_provider(), jwt_svc):
+        response = client.get(
+            '/oauth/1/callback',
+            params={
+                'error': 'access_denied',
+                'installation_id': '1',
+                'setup_action': 'install',
+            },
+            follow_redirects=False,
+        )
+    assert response.status_code == 400
+    assert 'access_denied' in response.json()['detail']
+
+
 # ── callback: GitLab repo sync ─────────────────────────────────────────────
 
 
