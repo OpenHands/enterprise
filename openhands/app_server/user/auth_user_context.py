@@ -11,6 +11,7 @@ from pydantic import PrivateAttr, SecretStr
 from openhands.app_server.errors import AuthError
 from openhands.app_server.integrations.provider import (
     PROVIDER_TOKEN_TYPE,
+    GitRepositoryAccessError,
     ProviderHandler,
     ProviderType,
     custom_secret_to_static,
@@ -256,12 +257,19 @@ class AuthUserContext(UserContext):
         git_provider_id: int | None = None,
     ) -> str:
         provider_handler = await self.get_provider_handler(git_provider_id)
-        url = await provider_handler.get_authenticated_git_url(
-            repository,
-            is_optional=is_optional,
-            specified_provider=specified_provider,
-        )
-        return url
+        try:
+            return await provider_handler.get_authenticated_git_url(
+                repository,
+                is_optional=is_optional,
+                specified_provider=specified_provider,
+            )
+        except GitRepositoryAccessError as exc:
+            message = await self.user_auth.get_git_access_error(
+                repository, specified_provider
+            )
+            if message is None:
+                raise
+            raise Exception(message) from exc
 
     async def get_latest_token(
         self, provider_type: ProviderType, git_provider_id: int | None = None
@@ -269,6 +277,12 @@ class AuthUserContext(UserContext):
         if self._gitlab_suppressed and provider_type == ProviderType.GITLAB:
             return None
         provider_handler = await self.get_provider_handler(git_provider_id)
+        provider_token = provider_handler.provider_tokens.get(provider_type)
+        if provider_token is None:
+            return None
+        if provider_token.managed:
+            managed_token = provider_token.token
+            return managed_token.get_secret_value() if managed_token else None
         service = provider_handler.get_service(provider_type)
         token = await service.get_latest_token()
         if isinstance(token, SecretStr):

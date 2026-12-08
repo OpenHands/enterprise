@@ -9,7 +9,6 @@ import { DEFAULT_SETTINGS } from "#/services/settings";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { SettingsSwitch } from "#/components/features/settings/settings-switch";
 import { SettingsInput } from "#/components/features/settings/settings-input";
-import { SettingsDropdownInput } from "#/components/features/settings/settings-dropdown-input";
 import { I18nKey } from "#/i18n/declaration";
 import { LanguageInput } from "#/components/features/settings/app-settings/language-input";
 import { handleCaptureConsent } from "#/utils/handle-capture-consent";
@@ -21,10 +20,6 @@ import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message"
 import { AppSettingsInputsSkeleton } from "#/components/features/settings/app-settings/app-settings-inputs-skeleton";
 import { AboutSection } from "#/components/features/settings/app-settings/about-section";
 import { useConfig } from "#/hooks/query/use-config";
-import {
-  SandboxGroupingStrategy,
-  SandboxGroupingStrategyOptions,
-} from "#/types/settings";
 import { createPermissionGuard } from "#/utils/org/permission-guard";
 import { GpgKeyModal } from "#/components/features/settings/git-settings/gpg-key-modal";
 import {
@@ -65,12 +60,6 @@ function AppSettingsScreen() {
     solvabilityAnalysisSwitchHasChanged,
     setSolvabilityAnalysisSwitchHasChanged,
   ] = React.useState(false);
-  const [
-    sandboxGroupingStrategyHasChanged,
-    setSandboxGroupingStrategyHasChanged,
-  ] = React.useState(false);
-  const [selectedSandboxGroupingStrategy, setSelectedSandboxGroupingStrategy] =
-    React.useState<SandboxGroupingStrategy | null>(null);
   const [gitUserNameHasChanged, setGitUserNameHasChanged] =
     React.useState(false);
   const [gitUserEmailHasChanged, setGitUserEmailHasChanged] =
@@ -99,11 +88,6 @@ function AppSettingsScreen() {
     const enableSolvabilityAnalysis =
       formData.get("enable-solvability-analysis-switch")?.toString() === "on";
 
-    const sandboxGroupingStrategy =
-      selectedSandboxGroupingStrategy ||
-      settings?.sandbox_grouping_strategy ||
-      DEFAULT_SETTINGS.sandbox_grouping_strategy;
-
     const gitUserName =
       formData.get("git-user-name-input")?.toString() ||
       DEFAULT_SETTINGS.git_user_name;
@@ -118,7 +102,6 @@ function AppSettingsScreen() {
       enable_sound_notifications: enableSoundNotifications,
       enable_proactive_conversation_starters: enableProactiveConversations,
       enable_solvability_analysis: enableSolvabilityAnalysis,
-      sandbox_grouping_strategy: sandboxGroupingStrategy,
       git_user_name: gitUserName,
       git_user_email: gitUserEmail,
       git_full_clone: gitFullClone,
@@ -141,8 +124,6 @@ function AppSettingsScreen() {
         setAnalyticsSwitchHasChanged(false);
         setSoundNotificationsSwitchHasChanged(false);
         setProactiveConversationsSwitchHasChanged(false);
-        setSandboxGroupingStrategyHasChanged(false);
-        setSelectedSandboxGroupingStrategy(null);
         setGitUserNameHasChanged(false);
         setGitUserEmailHasChanged(false);
         setGitFullCloneHasChanged(false);
@@ -189,15 +170,6 @@ function AppSettingsScreen() {
     );
   };
 
-  const handleSandboxGroupingStrategyChange = (key: React.Key | null) => {
-    const newStrategy = key?.toString() as SandboxGroupingStrategy | undefined;
-    setSelectedSandboxGroupingStrategy(newStrategy || null);
-    const currentStrategy =
-      settings?.sandbox_grouping_strategy ||
-      DEFAULT_SETTINGS.sandbox_grouping_strategy;
-    setSandboxGroupingStrategyHasChanged(newStrategy !== currentStrategy);
-  };
-
   const checkIfGitUserNameHasChanged = (value: string) => {
     const currentValue = settings?.git_user_name;
     setGitUserNameHasChanged(value !== currentValue);
@@ -219,7 +191,6 @@ function AppSettingsScreen() {
     !soundNotificationsSwitchHasChanged &&
     !proactiveConversationsSwitchHasChanged &&
     !solvabilityAnalysisSwitchHasChanged &&
-    !sandboxGroupingStrategyHasChanged &&
     !gitUserNameHasChanged &&
     !gitUserEmailHasChanged &&
     !gitFullCloneHasChanged;
@@ -293,27 +264,6 @@ function AppSettingsScreen() {
                 {t(I18nKey.SETTINGS$SOLVABILITY_ANALYSIS)}
               </SettingsSwitch>
             )}
-
-            <SettingsDropdownInput
-              testId="sandbox-grouping-strategy-input"
-              name="sandbox-grouping-strategy-input"
-              label={t(I18nKey.SETTINGS$SANDBOX_GROUPING_STRATEGY)}
-              items={Object.keys(SandboxGroupingStrategyOptions).map((key) => ({
-                key,
-                label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
-                description: t(
-                  `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION` as I18nKey,
-                ),
-              }))}
-              selectedKey={
-                selectedSandboxGroupingStrategy ||
-                settings.sandbox_grouping_strategy ||
-                DEFAULT_SETTINGS.sandbox_grouping_strategy
-              }
-              isClearable={false}
-              onSelectionChange={handleSandboxGroupingStrategyChange}
-              wrapperClassName="w-full min-w-0"
-            />
 
             <div className="border-t border-[var(--oh-border)] pt-6 mt-2">
               <h3 className="text-lg font-medium mb-2">

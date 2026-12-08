@@ -92,7 +92,12 @@ from openhands.sdk.settings import ACPAgentSettings
 from openhands.sdk.settings.acp_providers import detect_acp_provider_by_command
 from openhands.sdk.tool.builtins import SwitchLLMObservation
 from server.auth.auth_error import AuthError as UserAuthError
-from server.services.secret_lookup_service import is_active_org_member
+from server.services.secret_lookup_service import (
+    CONSUMER_CLAIM,
+    CONSUMER_SANDBOX_CLAIM,
+    automations_service_key_matches,
+    is_active_org_member,
+)
 from storage.mcp_config import serialize_mcp_config
 
 router = APIRouter(prefix='/webhooks', tags=['Webhooks'])
@@ -773,7 +778,90 @@ async def _gitlab_grant_allowed(
     return allowed
 
 
-async def _get_org_secret(payload: dict[str, Any], user_id: str) -> Response:
+async def _sandbox_id_for_session_key(session_api_key: str) -> str | None:
+    """The id of the sandbox a session API key belongs to, or None.
+
+    The lookup ``valid_sandbox`` uses, in the admin context. A failed lookup
+    is None, so the caller refuses.
+    """
+    state = InjectorState()
+    setattr(state, USER_CONTEXT_ATTR, ADMIN)
+    try:
+        async with get_sandbox_service(state) as sandbox_service:
+            record = await sandbox_service.get_sandbox_record_by_session_api_key(
+                session_api_key
+            )
+    except Exception:
+        _logger.warning('webhooks:consumer_session_lookup_failed', exc_info=True)
+        return None
+    return record.id if record is not None else None
+
+
+async def _consumer_binding_allowed(
+    payload: dict[str, Any],
+    user_id: str,
+    org_id: UUID,
+    *,
+    service_api_key: str | None,
+    session_api_key: str | None,
+) -> bool:
+    """Whether the redeemer proves it is the consumer a reference names.
+
+    Only provider-backed GitLab references are signed with a consumer
+    (OHE-4328). ``service``: the request carries the automations service key,
+    and the signed org is not broker-only. ``sandbox``: the request's session
+    key belongs to exactly the signed sandbox, whose persisted row is a direct
+    sandbox of this user with its credentials in the signed org. Other
+    sandboxes of the user, in any org, do not matter. Anything else refuses.
+    """
+    from server.gitlab_relay.policy import (
+        gitlab_bound_sandbox_grant_allowed,
+        gitlab_bound_service_grant_allowed,
+    )
+
+    consumer = payload.get(CONSUMER_CLAIM)
+    allowed = False
+    if 'secret_name' in payload:
+        # Custom secrets are never bound; such a reference was not minted here.
+        allowed = False
+    elif consumer == 'service':
+        allowed = (
+            CONSUMER_SANDBOX_CLAIM not in payload
+            and automations_service_key_matches(service_api_key)
+            and await gitlab_bound_service_grant_allowed(org_id)
+        )
+    elif consumer == 'sandbox':
+        sandbox_id = payload.get(CONSUMER_SANDBOX_CLAIM)
+        allowed = (
+            isinstance(sandbox_id, str)
+            and bool(sandbox_id)
+            and bool(session_api_key)
+            and await _sandbox_id_for_session_key(str(session_api_key)) == sandbox_id
+            and await gitlab_bound_sandbox_grant_allowed(
+                str(user_id), sandbox_id=sandbox_id, org_id=org_id
+            )
+        )
+    if not allowed:
+        _logger.info(
+            'webhooks:consumer_binding_refused',
+            extra={
+                'user_id': user_id,
+                'org_id': str(org_id),
+                'consumer': consumer,
+                'has_service_key': bool(service_api_key),
+                'has_session_key': bool(session_api_key),
+            },
+        )
+    return allowed
+
+
+async def _get_org_secret(
+    payload: dict[str, Any],
+    user_id: str,
+    *,
+    service_api_key: str | None = None,
+    session_api_key: str | None = None,
+) -> Response:
     """Resolve a reference signed for one org by the secret-lookups service route.
 
     It names exactly one secret: a provider type, an OAuth provider row or a
@@ -787,7 +875,19 @@ async def _get_org_secret(payload: dict[str, Any], user_id: str) -> Response:
     except ValueError as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
     user_context = await _resolve_org_user_context(user_id, org_id)
-    if not await _gitlab_grant_allowed(payload, user_id, org_id=org_id):
+    if CONSUMER_CLAIM in payload:
+        # Bound to its redeemer (OHE-4328): judged by the redeemer's proof,
+        # not by the principal's other sandboxes.
+        allowed = await _consumer_binding_allowed(
+            payload,
+            user_id,
+            org_id,
+            service_api_key=service_api_key,
+            session_api_key=session_api_key,
+        )
+    else:
+        allowed = await _gitlab_grant_allowed(payload, user_id, org_id=org_id)
+    if not allowed:
         raise HTTPException(status.HTTP_403_FORBIDDEN)
 
     secret: str | SecretStr | None
@@ -826,6 +926,7 @@ async def _get_org_secret(payload: dict[str, Any], user_id: str) -> Response:
             'org_id': str(org_id),
             'secret_kind': kind,
             'secret_name': name,
+            'consumer': payload.get(CONSUMER_CLAIM),
             'found': secret is not None,
         },
     )
@@ -840,6 +941,12 @@ async def _get_org_secret(payload: dict[str, Any], user_id: str) -> Response:
 async def get_secret(
     access_token: str = Depends(APIKeyHeader(name='X-Access-Token', auto_error=False)),
     jwt_service: JwtService = jwt_dependency,
+    service_api_key: str | None = Depends(
+        APIKeyHeader(name='X-Service-API-Key', auto_error=False)
+    ),
+    session_api_key: str | None = Depends(
+        APIKeyHeader(name='X-Session-API-Key', auto_error=False)
+    ),
 ) -> Response:
     """Given an access token, retrieve a user secret. The access token
     is limited by user and either an OAuth provider row (``oauth_provider_id``)
@@ -850,7 +957,11 @@ async def get_secret(
     (``org_id``): the secret is read as a member of that org, and it can name
     one of that org's custom secrets (``secret_name``). Such a reference must
     carry the ``SECRET_LOOKUP`` audience and an expiry, and it resolves only
-    while its principal is an active member of the org."""
+    while its principal is an active member of the org.
+
+    A GitLab provider reference may also name its redeemer (``consumer``,
+    OHE-4328): the automations service proves itself with
+    ``X-Service-API-Key``, a sandbox with its own ``X-Session-API-Key``."""
     if not access_token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED)
     try:
@@ -868,9 +979,14 @@ async def get_secret(
         if 'org_id' in payload:
             if not _is_scoped_org_reference(payload):
                 raise HTTPException(status.HTTP_401_UNAUTHORIZED)
-            return await _get_org_secret(payload, user_id)
-        if 'secret_name' in payload:
-            # Only org-bound references name a custom secret.
+            return await _get_org_secret(
+                payload,
+                user_id,
+                service_api_key=service_api_key,
+                session_api_key=session_api_key,
+            )
+        if 'secret_name' in payload or CONSUMER_CLAIM in payload:
+            # Only org-bound references name a custom secret or a consumer.
             raise HTTPException(status.HTTP_401_UNAUTHORIZED)
         if not await _gitlab_grant_allowed(payload, user_id):
             raise HTTPException(status.HTTP_403_FORBIDDEN)

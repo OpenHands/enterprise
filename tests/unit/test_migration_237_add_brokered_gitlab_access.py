@@ -1,4 +1,4 @@
-"""Migration 233 (brokered GitLab access, OHE-4328): its place in the chain and
+"""Migration 237 (brokered GitLab access, OHE-4328): its place in the chain and
 its effect on a real database."""
 
 from __future__ import annotations
@@ -25,21 +25,26 @@ def _revisions(path: Path) -> tuple[str, str | None]:
     return values['revision'], values['down_revision']  # type: ignore[return-value]
 
 
-def test_233_follows_mains_232():
-    """The brokered GitLab migration moved off the revision 232 that main's
-    Azure DevOps seed claimed, and now builds on it."""
-    assert _revisions(VERSIONS / '233_add_brokered_gitlab_access.py') == ('233', '232')
-    assert _revisions(VERSIONS / '232_seed_azure_devops_login_idp.py') == ('232', '231')
-    assert not (VERSIONS / '232_add_brokered_gitlab_access.py').exists()
-    assert [p.name for p in VERSIONS.glob('232_*.py')] == [
-        '232_seed_azure_devops_login_idp.py'
+def test_237_follows_mains_236():
+    expected_chain = {
+        '233': ('233_add_slack_conversation_thread_claim.py', '232'),
+        '234': ('234_add_secret_proxy_delivery.py', '233'),
+        '235': ('235_add_service_account_git_connections.py', '234'),
+        '236': ('236_add_org_require_verification_confirmation.py', '235'),
+        '237': ('237_add_brokered_gitlab_access.py', '236'),
+    }
+    for revision, (filename, parent) in expected_chain.items():
+        assert sorted(p.name for p in VERSIONS.glob(f'{revision}_*.py')) == [filename]
+        assert _revisions(VERSIONS / filename) == (revision, parent)
+    assert sorted(p.name for p in VERSIONS.glob('*_add_brokered_gitlab_access.py')) == [
+        '237_add_brokered_gitlab_access.py'
     ]
 
 
 @pytest.fixture
-def at_232(test_database: postgres_testdb.TestDatabase) -> postgres_testdb.TestDatabase:
+def at_236(test_database: postgres_testdb.TestDatabase) -> postgres_testdb.TestDatabase:
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '232'
+        test_database.server, test_database.name, 'downgrade', '236'
     )
     return test_database
 
@@ -48,16 +53,16 @@ def _columns(engine: Engine, table: str) -> set[str]:
     return {column['name'] for column in inspect(engine).get_columns(table)}
 
 
-def test_downgrade_to_232_removes_only_the_brokered_schema(engine: Engine, at_232):
+def test_downgrade_to_236_removes_only_the_brokered_schema(engine: Engine, at_236):
     assert 'gitlab_access' not in _columns(engine, 'v1_remote_sandbox')
     assert not inspect(engine).has_table('gitlab_relay_leases')
-    # 232 itself (the Azure DevOps seed) is still applied.
+    # The organization's verification setting from revision 236 is still applied.
     with engine.connect() as conn:
         version = conn.execute(text('SELECT version_num FROM alembic_version'))
-        assert version.scalar_one() == '232'
+        assert version.scalar_one() == '236'
 
 
-def test_upgrade_to_233_adds_the_immutable_access_mode(engine: Engine, at_232):
+def test_upgrade_to_237_adds_the_immutable_access_mode(engine: Engine, at_236):
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -66,7 +71,7 @@ def test_upgrade_to_233_adds_the_immutable_access_mode(engine: Engine, at_232):
             )
         )
 
-    postgres_testdb.run_alembic(at_232.server, at_232.name, 'upgrade', '233')
+    postgres_testdb.run_alembic(at_236.server, at_236.name, 'upgrade', '237')
 
     assert inspect(engine).has_table('gitlab_relay_leases')
     with engine.connect() as conn:

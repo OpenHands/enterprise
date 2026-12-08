@@ -168,6 +168,53 @@ async def gitlab_grant_allowed(
         return False
 
 
+async def gitlab_bound_service_grant_allowed(org_id: UUID) -> bool:
+    """Whether a GitLab reference bound to the automations service may resolve.
+
+    The caller has verified the service key at redemption, so the token goes
+    to the service's own preflight and to no sandbox: the user's brokered
+    sandboxes do not matter. Only the signed org's policy applies: a
+    broker-only org is refused. Any failure refuses.
+    """
+    try:
+        return not is_broker_enforced_for_org(org_id)
+    except Exception:
+        _logger.warning('gitlab_relay:bound_service_policy_failed', exc_info=True)
+        return False
+
+
+async def gitlab_bound_sandbox_grant_allowed(
+    user_id: str, *, sandbox_id: str, org_id: UUID
+) -> bool:
+    """Whether a GitLab reference bound to one sandbox may resolve (OHE-4328).
+
+    The caller has verified that the request's session key belongs to
+    ``sandbox_id``. That sandbox's persisted row must exist, belong to
+    ``user_id``, hold its credentials in the signed ``org_id`` and be direct;
+    the org must not be broker-only. There is no missing-row fallback, with
+    the deployment switch on or off, and brokered sandboxes of the user in
+    other orgs do not matter: the token reaches only this sandbox. Any
+    failure refuses.
+    """
+    try:
+        from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+        if is_broker_enforced_for_org(org_id):
+            return False
+        record = await GitLabRelayLeaseStore.get_sandbox_record(sandbox_id)
+        if record is None:
+            return False
+        return (
+            record.sandbox_id == sandbox_id
+            and record.created_by_user_id == user_id
+            and record.credential_org_id == org_id
+            and record.gitlab_access == SandboxGitLabAccess.DIRECT.value
+        )
+    except Exception:
+        _logger.warning('gitlab_relay:bound_sandbox_policy_failed', exc_info=True)
+        return False
+
+
 async def is_gitlab_oauth_provider(oauth_provider_id: int) -> bool:
     """Whether a named OAuth secret's provider row is a GitLab provider.
 
