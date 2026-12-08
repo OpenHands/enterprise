@@ -3,8 +3,8 @@
 While on, the org's own confirmation settings are a floor member settings
 cannot weaken.
 
-Revision ID: 234
-Revises: 233
+Revision ID: 236
+Revises: 235
 Create Date: 2026-12-05
 """
 
@@ -13,8 +13,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '234'
-down_revision: str | None = '233'
+revision: str = '236'
+down_revision: str | None = '235'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
