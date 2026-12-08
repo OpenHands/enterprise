@@ -599,6 +599,33 @@ def _compose_system_message_suffix(
     return '\n\n'.join(parts) if parts else None
 
 
+# The first agent-server whose start request carries ``max_budget_per_run`` and
+# enforces it. An older one silently ignores the field, so a capped launch there
+# would run uncapped.
+MAX_BUDGET_PER_RUN_MIN_SDK = Version('1.59.0')
+
+
+def _require_budget_runtime(
+    max_budget_per_run: float | None, sandbox_sdk_version: str | None
+) -> None:
+    """Refuse a capped launch in a sandbox that would ignore the cap."""
+    if max_budget_per_run is None:
+        return
+    try:
+        supported = isinstance(sandbox_sdk_version, str) and (
+            Version(sandbox_sdk_version) >= MAX_BUDGET_PER_RUN_MIN_SDK
+        )
+    except InvalidVersion:
+        supported = False
+    if not supported:
+        raise SandboxError(
+            f'This sandbox requires openhands-sdk >={MAX_BUDGET_PER_RUN_MIN_SDK} '
+            'to enforce max_budget_per_run (it reports '
+            f'{sandbox_sdk_version or "an unknown version"}). Upgrade its image '
+            'and start a new sandbox, or start without max_budget_per_run.'
+        )
+
+
 class SandboxRuntime(NamedTuple):
     """What ``/server_info`` says about the sandbox before a start."""
 
@@ -889,6 +916,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail='client_tools are not supported for ACP agent launches',
             )
+        if (
+            isinstance(agent_settings, ACPAgentSettings)
+            and request.max_budget_per_run is not None
+        ):
+            # The SDK checks the cap after each agent step, and an ACP step is a
+            # whole prompt turn of the external CLI, whose cost reporting depends
+            # on the ACP server. Refuse rather than promise a cap it may not hold.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='max_budget_per_run is not supported for ACP agent launches',
+            )
         if request.llm_profile:
             if not isinstance(agent_settings, OpenHandsAgentSettings):
                 raise HTTPException(
@@ -1073,6 +1111,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             runtime = await self._ensure_profile_runtime(
                 agent_server_url, sandbox.session_api_key, agent_settings
             )
+            _require_budget_runtime(request.max_budget_per_run, runtime.sdk_version)
             browser_available = runtime.browser_available
 
             # Get the working dir
@@ -1166,6 +1205,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     additional_repositories=task._additional_repositories,
                     sandbox_sdk_version=runtime.sdk_version,
                     git_provider_id=request.git_provider_id,
+                    max_budget_per_run=request.max_budget_per_run,
                 )
             )
 
@@ -3651,6 +3691,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         additional_repositories: Sequence[AdditionalRepository] = (),
         sandbox_sdk_version: str | None = None,
         git_provider_id: int | None = None,
+        max_budget_per_run: float | None = None,
     ) -> StartConversationRequest:
         """Build a scoped request for runtime finalization."""
         llm_settings = (
@@ -3700,6 +3741,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             if client_tools:
                 raise ValueError(
                     'client_tools are not supported for ACP agent launches'
+                )
+            if max_budget_per_run is not None:
+                raise ValueError(
+                    'max_budget_per_run is not supported for ACP agent launches'
                 )
             acp_request = await self._build_acp_start_conversation_request(
                 user=user,
@@ -4041,6 +4086,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         }
         if client_tools:
             create_kwargs['client_tools'] = client_tools
+        if max_budget_per_run is not None:
+            create_kwargs['max_budget_per_run'] = max_budget_per_run
         title_llm_profile = _resolve_title_llm_profile(user, llm.model)
         if title_llm_profile:
             create_kwargs['title_llm_profile'] = title_llm_profile

@@ -53,6 +53,7 @@ from openhands.app_server.app_conversation.live_status_app_conversation_service 
     _compose_system_message_suffix,
     _exception_detail,
     _mint_git_credential_access_tokens_for_user,
+    _require_budget_runtime,
     _resolve_title_llm_profile,
     azure_devops_context,
     effective_disabled_skills,
@@ -2290,6 +2291,57 @@ class TestLiveStatusAppConversationService:
         with pytest.raises(ValidationError):
             AppConversationStartRequest(system_prompt='')
 
+    @pytest.mark.parametrize(
+        'value',
+        [
+            0,
+            0.0,
+            -1,
+            -0.01,
+            float('nan'),
+            float('inf'),
+            float('-inf'),
+            'not-a-number',
+        ],
+    )
+    def test_app_conversation_start_request_rejects_invalid_max_budget_per_run(
+        self, value
+    ):
+        # The router validates the body with this model, so these are 422s.
+        with pytest.raises(ValidationError):
+            AppConversationStartRequest(max_budget_per_run=value)
+
+    @pytest.mark.parametrize(
+        'body, expected',
+        [
+            ('{}', None),
+            ('{"max_budget_per_run": null}', None),
+            ('{"max_budget_per_run": 2.5}', 2.5),
+            ('{"max_budget_per_run": 1}', 1.0),
+        ],
+    )
+    def test_app_conversation_start_request_accepts_max_budget_per_run(
+        self, body, expected
+    ):
+        request = AppConversationStartRequest.model_validate(json.loads(body))
+        assert request.max_budget_per_run == expected
+
+    @pytest.mark.parametrize(
+        'budget, sdk_version',
+        [(None, None), (None, '1.50.1'), (1.0, '1.59.0'), (1.0, '1.66.0')],
+    )
+    def test_require_budget_runtime_allows_supported_launches(
+        self, budget, sdk_version
+    ):
+        _require_budget_runtime(budget, sdk_version)
+
+    @pytest.mark.parametrize('sdk_version', [None, '1.58.2', 'not-a-version'])
+    def test_require_budget_runtime_refuses_a_cap_the_sandbox_would_ignore(
+        self, sdk_version
+    ):
+        with pytest.raises(SandboxError, match=r'openhands-sdk >=1\.59\.0'):
+            _require_budget_runtime(1.0, sdk_version)
+
     def test_apply_server_overrides_adds_repo_metadata(self):
         llm = LLM(model='openhands/gpt-4', api_key='k', usage_id='agent')
         agent = Agent(llm=llm, tools=[])
@@ -3401,6 +3453,33 @@ class TestLiveStatusAppConversationService:
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail == (
             'client_tools are not supported for ACP agent launches'
+        )
+        self.service._wait_for_sandbox_start.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_rejects_max_budget_for_acp_agent_before_sandbox(
+        self,
+    ):
+        """An ACP step is a whole prompt turn of the external CLI, so a cap is
+        refused instead of promised."""
+        from openhands.sdk.settings import ACPAgentSettings
+
+        self.mock_user.agent_settings = ACPAgentSettings(
+            acp_server='claude-code',
+            agent_context=None,
+        )
+        self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
+        self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
+        self.service._wait_for_sandbox_start = Mock()
+        request = AppConversationStartRequest(max_budget_per_run=5.0)
+
+        with pytest.raises(HTTPException) as exc_info:
+            async for _ in self.service._start_app_conversation(request):
+                pass
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == (
+            'max_budget_per_run is not supported for ACP agent launches'
         )
         self.service._wait_for_sandbox_start.assert_not_called()
 
@@ -5514,6 +5593,105 @@ class TestLiveStatusAppConversationService:
         assert 'to launch an Agent Profile persona' in tasks[-1].detail
         self.mock_httpx_client.post.assert_not_awaited()
 
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'budget, sandbox_sdk_version',
+        [(2.5, '1.59.0'), (None, '1.54.0')],
+        ids=['capped', 'omitted-on-older-sandbox'],
+    )
+    async def test_start_app_conversation_forwards_max_budget_per_run(
+        self,
+        mock_conversation_info_class,
+        mock_remote_workspace_class,
+        budget,
+        sandbox_sdk_version,
+    ):
+        """The cap reaches the agent-server's start request through the real
+        request builder; without one the body keeps the SDK default (null) and
+        an older sandbox still launches."""
+        conversation_id = uuid4()
+        self._arrange_start_app_conversation(
+            conversation_id, mock_conversation_info_class, mock_remote_workspace_class
+        )
+        real_build = (
+            LiveStatusAppConversationService._build_start_conversation_request_for_user
+        )
+
+        async def build_with_real_builder(*args, **kwargs):
+            # Skills and hooks need a live workspace; the budget does not.
+            return await real_build(
+                self.service, *args, **{**kwargs, 'remote_workspace': None}
+            )
+
+        build = AsyncMock(side_effect=build_with_real_builder)
+        self.service._build_start_conversation_request_for_user = build
+        self.service._setup_secrets_for_git_providers = AsyncMock(return_value={})
+        self.service._configure_llm_and_mcp = AsyncMock(
+            return_value=(LLM(model='gpt-4', api_key=SecretStr('test-key')), {})
+        )
+        self.service._ensure_profile_runtime = AsyncMock(
+            return_value=SandboxRuntime(
+                browser_available=True, sdk_version=sandbox_sdk_version
+            )
+        )
+        self.service._process_pending_messages = AsyncMock()
+        request = AppConversationStartRequest(
+            conversation_id=conversation_id,
+            **({} if budget is None else {'max_budget_per_run': budget}),
+        )
+
+        tasks = [task async for task in self.service._start_app_conversation(request)]
+
+        assert tasks[-1].status == AppConversationStartTaskStatus.READY
+        # The persisted start task carries the request, cap included.
+        assert tasks[0].request.max_budget_per_run == budget
+        assert build.await_args.kwargs['max_budget_per_run'] == budget
+        posts = {
+            call.args[0]: call.kwargs['json']
+            for call in self.mock_httpx_client.post.await_args_list
+        }
+        body = posts['http://agent-server:8000/api/conversations']
+        assert 'max_budget_per_run' in body
+        assert body['max_budget_per_run'] == budget
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_rejects_max_budget_below_its_sdk_floor(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """An agent-server older than openhands-sdk 1.59.0 would ignore the cap,
+        so the start fails instead of running uncapped."""
+        conversation_id = uuid4()
+        self._arrange_start_app_conversation(
+            conversation_id, mock_conversation_info_class, mock_remote_workspace_class
+        )
+        # The shared runtime stub reports openhands-sdk 1.54.0.
+
+        tasks = [
+            task
+            async for task in self.service._start_app_conversation(
+                AppConversationStartRequest(
+                    conversation_id=conversation_id, max_budget_per_run=1.0
+                )
+            )
+        ]
+
+        assert tasks[-1].status == AppConversationStartTaskStatus.ERROR
+        assert 'openhands-sdk >=1.59.0' in tasks[-1].detail
+        self.service._build_start_conversation_request_for_user.assert_not_awaited()
+        self.mock_httpx_client.post.assert_not_awaited()
+
     async def test_start_app_conversation_in_sandbox_whose_image_is_no_longer_advertised(
         self,
     ):
@@ -5641,6 +5819,69 @@ class TestLiveStatusAppConversationService:
         assert tasks[-1].detail == (
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
+
+    @pytest.mark.parametrize('resume', [False, True], ids=['closed', 'resumed'])
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_app_conversation_asks_for_the_conversation_only_when_resumed(
+        self, mock_conversation_info_class, mock_remote_workspace_class, resume
+    ):
+        """The start task is saved and yielded as STARTING_CONVERSATION, with
+        its agent_server_url, before the agent server is asked to create the
+        conversation; a caller that closes the start there asks nothing.
+
+        Slack relies on this to take its thread's permission before a
+        conversation can be created (integrations/slack/slack_view.py).
+        """
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        self.service._process_pending_messages = AsyncMock()
+        saved = []
+
+        async def save(task):
+            saved.append((task.status, task.agent_server_url))
+            return task
+
+        self.mock_app_conversation_start_task_service.save_app_conversation_start_task = AsyncMock(
+            side_effect=save
+        )
+
+        def create_requests():
+            return [
+                call
+                for call in self.mock_httpx_client.post.await_args_list
+                if call.args and str(call.args[0]).endswith('/api/conversations')
+            ]
+
+        starts = self.service.start_app_conversation(
+            AppConversationStartRequest(title='Gated create')
+        )
+        async for task in starts:
+            if task.agent_server_url is not None:
+                break
+        else:  # pragma: no cover
+            pytest.fail('the start never reached STARTING_CONVERSATION')
+
+        assert task.status == AppConversationStartTaskStatus.STARTING_CONVERSATION
+        assert saved[-1] == (
+            AppConversationStartTaskStatus.STARTING_CONVERSATION,
+            task.agent_server_url,
+        )
+        assert all(url is None for _, url in saved[:-1])
+        assert create_requests() == []
+
+        if resume:
+            remaining = [task async for task in starts]
+            assert len(create_requests()) == 1
+            assert remaining[-1].status == AppConversationStartTaskStatus.READY
+        else:
+            await starts.aclose()
+            assert create_requests() == []
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
