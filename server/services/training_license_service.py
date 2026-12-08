@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ ENABLE_TRAINING_LICENSE_OPT_IN = os.getenv(
 ).lower() in ('true', '1')
 TRAINING_LICENSE_CREDITS_USD = float(os.getenv('TRAINING_LICENSE_CREDITS_USD', '100'))
 _FREE_TIER_BUDGET = 0.0
+_NO_BALANCE_USD = 0.01
+_SWEEP_CONCURRENCY = 8
 
 
 def is_training_license_enabled() -> bool:
@@ -26,6 +29,17 @@ def is_training_license_enabled() -> bool:
 
 def _credits_available(used: float) -> float:
     return max(TRAINING_LICENSE_CREDITS_USD - used, 0.0)
+
+
+def _close_grant(user: User, spend: float) -> float:
+    """Count what was spent of the held credits, clear the grant, return the rest."""
+    held = _credits_available(user.training_credits_used)
+    used = min(max(spend - (user.training_credits_spend_at_grant or 0.0), 0.0), held)
+    user.training_credits_granted_at = None
+    user.training_credits_spend_at_grant = None
+    user.training_credits_from_free_tier = None
+    user.training_credits_used += used
+    return held - used
 
 
 @dataclass
@@ -168,19 +182,12 @@ class TrainingLicenseService:
                 max_budget, spend = await TrainingLicenseService._personal_budget(
                     user_id
                 )
-                held = _credits_available(user.training_credits_used)
-                used = min(
-                    max(spend - (user.training_credits_spend_at_grant or 0.0), 0.0),
-                    held,
-                )
-                unused = held - used
+                was_free_tier = user.training_credits_from_free_tier
+                unused = _close_grant(user, spend)
                 new_max_budget = max_budget
                 if max_budget is not None:
                     new_max_budget = max(spend, max_budget - unused)
-                    if (
-                        user.training_credits_from_free_tier
-                        and new_max_budget - spend < 0.01
-                    ):
+                    if was_free_tier and new_max_budget - spend < _NO_BALANCE_USD:
                         new_max_budget = _FREE_TIER_BUDGET
                     if new_max_budget != max_budget:
                         await LiteLlmManager.update_team_and_users_budget(
@@ -192,10 +199,6 @@ class TrainingLicenseService:
                     'training_license:credit_revoke_failed', extra={'user_id': user_id}
                 )
                 return False
-            user.training_credits_granted_at = None
-            user.training_credits_spend_at_grant = None
-            user.training_credits_from_free_tier = None
-            user.training_credits_used += used
             await session.commit()
         logger.info(
             'training_license:credits_revoked',
@@ -205,6 +208,64 @@ class TrainingLicenseService:
                 'previous_max_budget': max_budget,
                 'new_max_budget': new_max_budget,
             },
+        )
+        return True
+
+    @staticmethod
+    async def return_spent_free_tier_users() -> int:
+        """Put free-tier users whose opt-in credits ran out back on the free tier."""
+        async with a_session_maker() as session:
+            user_ids = (
+                await session.scalars(
+                    select(User.id).where(
+                        User.training_credits_granted_at.is_not(None),
+                        User.training_credits_from_free_tier.is_(True),
+                    )
+                )
+            ).all()
+        limit = asyncio.Semaphore(_SWEEP_CONCURRENCY)
+
+        async def check(user_id: UUID) -> bool:
+            async with limit:
+                return await TrainingLicenseService._return_to_free_tier_if_spent(
+                    str(user_id)
+                )
+
+        return sum(await asyncio.gather(*(check(user_id) for user_id in user_ids)))
+
+    @staticmethod
+    async def _return_to_free_tier_if_spent(user_id: str) -> bool:
+        async with a_session_maker() as session:
+            user = await session.scalar(
+                select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
+            )
+            if (
+                user is None
+                or user.training_credits_granted_at is None
+                or not user.training_credits_from_free_tier
+            ):
+                return False
+            try:
+                max_budget, spend = await TrainingLicenseService._personal_budget(
+                    user_id
+                )
+                if max_budget is None or max_budget - spend >= _NO_BALANCE_USD:
+                    await session.rollback()
+                    return False
+                _close_grant(user, spend)
+                await LiteLlmManager.update_team_and_users_budget(
+                    user_id, _FREE_TIER_BUDGET
+                )
+            except Exception:
+                await session.rollback()
+                logger.exception(
+                    'training_license:free_tier_return_failed',
+                    extra={'user_id': user_id},
+                )
+                return False
+            await session.commit()
+        logger.info(
+            'training_license:returned_to_free_tier', extra={'user_id': user_id}
         )
         return True
 
