@@ -37637,6 +37637,23 @@
     "uk": "GitHub",
     "ca": "GitHub"
   },
+  "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE": {
+    "en": "GitHub Enterprise",
+    "ja": "GitHub Enterprise",
+    "zh-CN": "GitHub Enterprise",
+    "zh-TW": "GitHub Enterprise",
+    "ko-KR": "GitHub Enterprise",
+    "no": "GitHub Enterprise",
+    "it": "GitHub Enterprise",
+    "pt": "GitHub Enterprise",
+    "es": "GitHub Enterprise",
+    "ar": "GitHub Enterprise",
+    "fr": "GitHub Enterprise",
+    "tr": "GitHub Enterprise",
+    "de": "GitHub Enterprise",
+    "uk": "GitHub Enterprise",
+    "ca": "GitHub Enterprise"
+  },
   "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITLAB": {
     "en": "GitLab",
     "ja": "GitLab",
