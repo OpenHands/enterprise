@@ -1148,3 +1148,45 @@ def test_compose_gives_the_automation_server_no_analytics_key():
     key = _compose_default('automation-server', 'AUTOMATION_POSTHOG_API_KEY')
 
     assert key == ''
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_aenter_reconciles_login_idps():
+    """Startup creates the login rows the current settings call for."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch('server.app_lifespan.saas_app_lifespan_service.init_analytics_service'),
+        patch(
+            'server.services.login_idp_reconcile.reconcile_login_idps',
+            new_callable=AsyncMock,
+        ) as mock_reconcile,
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    mock_reconcile.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_login_idp_reconcile_failure_does_not_block_startup(no_role_rows):
+    """A failed login row reconciliation is logged; startup continues."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch(
+            'server.app_lifespan.saas_app_lifespan_service.init_analytics_service'
+        ) as mock_init,
+        patch(
+            'server.services.login_idp_reconcile.reconcile_login_idps',
+            new_callable=AsyncMock,
+            side_effect=RuntimeError('database down'),
+        ),
+        patch('server.app_lifespan.saas_app_lifespan_service.logger') as mock_logger,
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    mock_init.assert_called_once()
+    no_role_rows.assert_awaited_once()
+    assert mock_logger.exception.call_args.args == ('login_idp_reconcile_failed',)
