@@ -36,6 +36,10 @@ class UnsupportedStorage(Exception):
     """The store rejects conditional writes."""
 
 
+class SegmentConflict(Exception):
+    """A stored segment holds different rows for the same range."""
+
+
 class _Bucket(Protocol):
     def read(self, key: str) -> tuple[bytes, Any] | None: ...
 
@@ -177,7 +181,7 @@ class CaptureStore:
         existing = bucket.create(key, body)
         if existing is not None and existing != body:
             logger.warning('Trajectory segment %s holds different rows', key)
-            return Ack(False, acked)
+            raise SegmentConflict
         head = json.dumps({'acked_through': last}).encode()
         if bucket.replace(f'{self.prefix}/head.json', head, version):
             return Ack(True, last)

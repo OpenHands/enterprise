@@ -26,6 +26,7 @@ from openhands.app_server.event_callback.webhook_router import (
 )
 from openhands.app_server.trajectory_archive import (
     CaptureStore,
+    SegmentConflict,
     StorageConfig,
     UnsupportedStorage,
     trajectory_capture_enabled,
@@ -134,6 +135,11 @@ async def _read_batch(request: Request) -> bytes:
 async def _store[T](call: Callable[..., T], *args: Any) -> T:
     try:
         return await asyncio.get_running_loop().run_in_executor(_executor, call, *args)
+    except SegmentConflict as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            'Trajectory rows differ from the stored range',
+        ) from exc
     except UnsupportedStorage as exc:
         logger.error('Trajectory storage rejects conditional writes')
         raise _gone('Trajectory storage is unsupported') from exc

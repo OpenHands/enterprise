@@ -329,7 +329,7 @@ async def test_orphan_segment_is_harmless_when_the_retry_is_rebatched(
 
 
 @pytest.mark.parametrize('acked', [0, 2])
-async def test_different_rows_for_a_stored_range_conflict(
+async def test_different_rows_for_a_stored_range_are_refused(
     bucket, client, capture, acked
 ):
     if acked:
@@ -340,7 +340,7 @@ async def test_different_rows_for_a_stored_range_conflict(
 
     response = await post(client, capture, first, rows(first, last))
 
-    assert (response.status_code, response.json()) == (409, {'acked_through': acked})
+    assert response.status_code == 422
     contents = stored(bucket, capture)
     assert contents[segment(first, last)] == other
     assert contents.get('head.json') == (head(acked) if acked else None)

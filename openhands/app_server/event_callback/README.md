@@ -39,10 +39,11 @@ of that sandbox. The receiver treats rows as opaque lines and writes to the
 event-store bucket (GCS or S3), under
 `users/<owner>/trajectories/<conversation_hex>/<capture_hex>/`: a create-only
 `segments/<first>-<last>.ndjson` per batch, then `head.json` by
-compare-and-swap. It answers 410 when capture is off, the event store is neither
-GCS nor S3, the store rejects conditional writes, or the conversation has no
-owner, and 503 with `Retry-After` when storage fails or the conversation is not
-registered yet.
+compare-and-swap. A retry with the same bytes succeeds; different bytes for a
+stored range answer 422. It answers 410 when capture is off, the event store is
+neither GCS nor S3, the store rejects conditional writes, or the conversation
+has no owner, and 503 with `Retry-After` when storage fails or the conversation
+is not registered yet.
 
 Warm runtime configs must carry the same two variables, or warm runtimes stop
 matching start requests.
