@@ -1,6 +1,6 @@
-import uuid
+import asyncio
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import func, select
@@ -10,6 +10,7 @@ from server.services.training_license_service import (
     TrainingLicenseService,
     is_training_license_enabled,
 )
+from storage.training_credit_adjustment import TrainingCreditAdjustment
 from storage.training_license_consent import TrainingLicenseConsent
 
 
@@ -20,6 +21,8 @@ class FakeBudget:
         self.unlimited = False
         self.updates: list[float] = []
         self.fail_next = 0
+        self.entered = asyncio.Event()
+        self.gate: asyncio.Event | None = None
 
     async def is_free_tier_team(self, team_id):
         return self.max_budget is None and not self.unlimited
@@ -31,6 +34,9 @@ class FakeBudget:
         return self.max_budget, self.spend
 
     async def update_team_and_users_budget(self, org_id, max_budget):
+        self.entered.set()
+        if self.gate is not None:
+            await self.gate.wait()
         if self.fail_next:
             self.fail_next -= 1
             raise RuntimeError('LiteLLM down')
@@ -203,15 +209,123 @@ async def test_a_failed_grant_is_retried_on_the_next_opt_in(db, budget, create_u
 
 @pytest.mark.asyncio
 async def test_unknown_budget_grants_nothing(db, budget, create_user):
-    user = create_user()
+    user_id = str(create_user().id)
     with patch.object(
         training_license_service.LiteLlmManager,
         'get_budget_from_team_info',
         lambda *args: None,
     ):
-        assert not await TrainingLicenseService.grant_credits(str(user.id))
+        current = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+
+    assert current.opted_in and not current.credits_granted
     assert budget.updates == []
-    assert not await TrainingLicenseService.grant_credits(str(uuid.uuid4()))
+
+
+async def _adjustments(session_maker, user_id) -> list[tuple[str, str]]:
+    async with session_maker() as session:
+        rows = (
+            await session.scalars(
+                select(TrainingCreditAdjustment)
+                .where(TrainingCreditAdjustment.user_id == user_id)
+                .order_by(TrainingCreditAdjustment.id)
+            )
+        ).all()
+    return [(row.kind, row.status) for row in rows]
+
+
+def _unsaved_finish():
+    return patch.object(
+        TrainingLicenseService,
+        '_finish',
+        AsyncMock(side_effect=RuntimeError('database unavailable')),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_change_applied_but_not_saved_is_not_applied_again(
+    db, budget, create_user
+):
+    user = create_user()
+    user_id = str(user.id)
+    budget.max_budget = 50.0
+
+    with _unsaved_finish():
+        unsaved = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    retried = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+
+    assert not unsaved.credits_granted and retried.credits_granted
+    assert budget.updates == [150.0]
+
+    with _unsaved_finish():
+        await TrainingLicenseService.record_choice(user_id, False, 'settings')
+    retried = await TrainingLicenseService.record_choice(user_id, False, 'settings')
+
+    assert not retried.credits_granted
+    assert budget.updates == [150.0, 50.0]
+    assert budget.max_budget == 50.0
+    assert await _adjustments(db, user.id) == [
+        ('grant', 'applied'),
+        ('revoke', 'applied'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_change_that_never_reached_litellm_is_planned_again(
+    db, budget, create_user
+):
+    user = create_user()
+    budget.fail_next = 1
+
+    await TrainingLicenseService.record_choice(str(user.id), True, 'settings')
+    budget.spend = 10.0
+    retried = await TrainingLicenseService.record_choice(str(user.id), True, 'settings')
+
+    assert retried.credits_granted
+    assert budget.updates == [110.0]
+    assert await _adjustments(db, user.id) == [
+        ('grant', 'not_applied'),
+        ('grant', 'applied'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_unexplained_cap_is_left_for_review(db, budget, create_user):
+    user = create_user()
+    user_id = str(user.id)
+
+    with _unsaved_finish():
+        await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    budget.max_budget += 20.0
+    current = await TrainingLicenseService.record_choice(user_id, True, 'settings')
+    await TrainingLicenseService.record_choice(user_id, False, 'settings')
+
+    assert not current.credits_granted
+    assert budget.updates == [100.0]
+    assert budget.max_budget == 120.0
+    assert await _adjustments(db, user.id) == [('grant', 'needs_review')]
+
+
+@pytest.mark.asyncio
+async def test_a_later_choice_waits_for_the_change_in_progress(db, budget, create_user):
+    user_id = str(create_user().id)
+    budget.gate = asyncio.Event()
+
+    opt_in = asyncio.create_task(
+        TrainingLicenseService.record_choice(user_id, True, 'settings')
+    )
+    await asyncio.wait_for(budget.entered.wait(), 5)
+    opt_out = asyncio.create_task(
+        TrainingLicenseService.record_choice(user_id, False, 'settings')
+    )
+    await asyncio.sleep(0.3)
+    assert not opt_out.done()
+
+    budget.gate.set()
+    await asyncio.gather(opt_in, opt_out)
+
+    current = await TrainingLicenseService.get_status(user_id)
+    assert not current.opted_in and not current.credits_granted
+    assert budget.updates == [100.0, 0.0]
 
 
 @pytest.mark.parametrize(

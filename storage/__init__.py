@@ -46,6 +46,7 @@ from storage.stored_repository import StoredRepository
 from storage.stripe_customer import StripeCustomer
 from storage.subscription_access import SubscriptionAccess
 from storage.subscription_access_status import SubscriptionAccessStatus
+from storage.training_credit_adjustment import TrainingCreditAdjustment
 from storage.training_license_consent import TrainingLicenseConsent
 from storage.user import User
 from storage.user_repo_map import UserRepositoryMap
@@ -101,6 +102,7 @@ __all__ = [
     'StripeCustomer',
     'SubscriptionAccess',
     'SubscriptionAccessStatus',
+    'TrainingCreditAdjustment',
     'TrainingLicenseConsent',
     'User',
     'UserRepositoryMap',

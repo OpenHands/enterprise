@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,6 +24,7 @@ from server.routes.billing import (
     success_callback,
 )
 from storage.billing_session import BillingSession
+from storage.budget_lock import lock_team_budget
 from storage.org import Org
 from storage.user import User
 
@@ -562,6 +564,63 @@ async def test_success_callback_success(
         org_result = await session.execute(select(Org).where(Org.id == test_org.id))
         org = org_result.scalar_one_or_none()
         assert org.byor_export_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_success_callback_waits_for_the_budget_lock(
+    async_session_maker,
+    test_org,
+    test_user,
+    patched_billing_session_maker,
+    mock_callback_request,
+    mock_stripe_session_retrieve,
+):
+    session_id = 'test_locked_session'
+    async with async_session_maker() as session:
+        session.add(
+            BillingSession(
+                id=session_id,
+                user_id=str(test_user.id),
+                org_id=test_org.id,
+                status='in_progress',
+                price=25,
+                price_code='NA',
+            )
+        )
+        await session.commit()
+    mock_stripe_session_retrieve.return_value = MagicMock(
+        status='complete',
+        payment_status='paid',
+        amount_subtotal=2500,
+        customer='mock_customer_id',
+    )
+
+    with (
+        patch(
+            'storage.user_store.UserStore.get_user_by_id',
+            new_callable=AsyncMock,
+            return_value=MagicMock(current_org_id=test_org.id),
+        ),
+        patch(
+            'storage.lite_llm_manager.LiteLlmManager.get_user_team_info',
+            return_value={'spend': 0.0, 'max_budget_in_team': 50.0},
+        ),
+        patch(
+            'storage.lite_llm_manager.LiteLlmManager.update_team_and_users_budget'
+        ) as mock_update_budget,
+    ):
+        async with async_session_maker() as holder:
+            await lock_team_budget(holder, str(test_org.id))
+            callback = asyncio.create_task(
+                success_callback(session_id, mock_callback_request)
+            )
+            await asyncio.sleep(0.3)
+            assert not callback.done()
+            mock_update_budget.assert_not_called()
+        response = await asyncio.wait_for(callback, 5)
+
+    assert response.status_code == 302
+    mock_update_budget.assert_called_once_with(str(test_org.id), 75.0)
 
 
 @pytest.mark.asyncio

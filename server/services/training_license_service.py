@@ -1,14 +1,18 @@
 import os
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.constants import DEPLOYMENT_MODE
 from server.logger import logger
+from storage.budget_lock import lock_team_budget
 from storage.database import a_session_maker
 from storage.lite_llm_manager import LiteLlmManager
+from storage.training_credit_adjustment import TrainingCreditAdjustment
 from storage.training_license_consent import TrainingLicenseConsent
 from storage.user import ACCOUNT_TYPE_HUMAN, User
 
@@ -17,6 +21,11 @@ ENABLE_TRAINING_LICENSE_OPT_IN = os.getenv(
 ).lower() in ('true', '1')
 TRAINING_LICENSE_CREDITS_USD = float(os.getenv('TRAINING_LICENSE_CREDITS_USD', '100'))
 _FREE_TIER_BUDGET = 0.0
+
+PENDING = 'pending'
+APPLIED = 'applied'
+NOT_APPLIED = 'not_applied'
+NEEDS_REVIEW = 'needs_review'
 
 
 def is_training_license_enabled() -> bool:
@@ -27,6 +36,16 @@ def _credits_available(used: float) -> float:
     return max(TRAINING_LICENSE_CREDITS_USD - used, 0.0)
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _same_cap(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return abs(a - b) < 0.005
+
+
 @dataclass
 class TrainingLicenseStatus:
     opted_in: bool
@@ -34,19 +53,107 @@ class TrainingLicenseStatus:
     credit_amount: float
 
 
+async def _latest_choice(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    opted_in = await session.scalar(
+        select(TrainingLicenseConsent.opted_in)
+        .where(TrainingLicenseConsent.user_id == user_id)
+        .order_by(
+            TrainingLicenseConsent.created_at.desc(),
+            TrainingLicenseConsent.id.desc(),
+        )
+        .limit(1)
+    )
+    return bool(opted_in)
+
+
+async def _personal_cap(user_id: str) -> tuple[float | None, float, bool]:
+    """Return the personal cap (0 on the free tier, None if unlimited), spend and free-tier flag."""
+    team_info = await LiteLlmManager.get_user_team_info(user_id, user_id)
+    budget = LiteLlmManager.get_budget_from_team_info(team_info, user_id, user_id)
+    if budget is None:
+        raise RuntimeError('Personal workspace budget is unavailable')
+    max_budget, spend = budget
+    if max_budget is None and await LiteLlmManager.is_free_tier_team(user_id):
+        return _FREE_TIER_BUDGET, spend, True
+    return max_budget, spend, False
+
+
+def _needs_change(user: User, opted_in: bool) -> bool:
+    granted = user.training_credits_granted_at is not None
+    if opted_in:
+        return not granted and _credits_available(user.training_credits_used) > 0
+    return granted
+
+
+def _plan(
+    user: User, opted_in: bool, cap: float | None, spend: float, free_tier: bool
+) -> TrainingCreditAdjustment | None:
+    if opted_in:
+        if cap is None:
+            logger.info(
+                'training_license:unlimited_budget_skipped',
+                extra={'user_id': str(user.id)},
+            )
+            return None
+        return TrainingCreditAdjustment(
+            user_id=user.id,
+            kind='grant',
+            status=PENDING,
+            previous_cap=cap,
+            target_cap=max(spend, cap) + _credits_available(user.training_credits_used),
+            spend=spend,
+            from_free_tier=free_tier,
+        )
+    held = _credits_available(user.training_credits_used)
+    used = min(max(spend - (user.training_credits_spend_at_grant or 0.0), 0.0), held)
+    unused = held - used
+    target = cap
+    if cap is not None and not free_tier:
+        target = max(spend, cap - unused)
+        if (
+            user.training_credits_from_free_tier
+            and unused >= 0.01
+            and target - spend < 0.01
+        ):
+            target = _FREE_TIER_BUDGET
+    return TrainingCreditAdjustment(
+        user_id=user.id,
+        kind='revoke',
+        status=PENDING,
+        previous_cap=cap,
+        target_cap=target,
+        spend=spend,
+        credits_used=used,
+    )
+
+
+def _apply(user: User, adjustment: TrainingCreditAdjustment) -> None:
+    if adjustment.kind == 'grant':
+        user.training_credits_granted_at = _now()
+        user.training_credits_spend_at_grant = adjustment.spend
+        user.training_credits_from_free_tier = adjustment.from_free_tier
+    else:
+        user.training_credits_granted_at = None
+        user.training_credits_spend_at_grant = None
+        user.training_credits_from_free_tier = None
+        user.training_credits_used += adjustment.credits_used or 0.0
+    adjustment.status = APPLIED
+    adjustment.resolved_at = _now()
+
+
+@asynccontextmanager
+async def _personal_budget_lock(user_id: str):
+    async with a_session_maker() as lock_session:
+        await lock_team_budget(lock_session, user_id)
+        yield
+        await lock_session.commit()
+
+
 class TrainingLicenseService:
     @staticmethod
     async def get_status(user_id: str) -> TrainingLicenseStatus:
         async with a_session_maker() as session:
-            opted_in = await session.scalar(
-                select(TrainingLicenseConsent.opted_in)
-                .where(TrainingLicenseConsent.user_id == uuid.UUID(user_id))
-                .order_by(
-                    TrainingLicenseConsent.created_at.desc(),
-                    TrainingLicenseConsent.id.desc(),
-                )
-                .limit(1)
-            )
+            opted_in = await _latest_choice(session, uuid.UUID(user_id))
             credits = (
                 await session.execute(
                     select(
@@ -56,7 +163,7 @@ class TrainingLicenseService:
             ).first()
         granted_at, used = credits if credits else (None, 0.0)
         return TrainingLicenseStatus(
-            opted_in=bool(opted_in),
+            opted_in=opted_in,
             credits_granted=granted_at is not None,
             credit_amount=_credits_available(used or 0.0),
         )
@@ -68,145 +175,126 @@ class TrainingLicenseService:
         source: str,
         recorded_at: datetime | None = None,
     ) -> TrainingLicenseStatus:
-        async with a_session_maker() as session:
-            consent = TrainingLicenseConsent(
-                user_id=uuid.UUID(user_id), opted_in=opted_in, source=source
+        async with _personal_budget_lock(user_id):
+            async with a_session_maker() as session:
+                consent = TrainingLicenseConsent(
+                    user_id=uuid.UUID(user_id), opted_in=opted_in, source=source
+                )
+                consent.created_at = recorded_at or _now()
+                session.add(consent)
+                await session.commit()
+            logger.info(
+                'training_license:choice_recorded',
+                extra={'user_id': user_id, 'opted_in': opted_in, 'source': source},
             )
-            consent.created_at = recorded_at or datetime.now(timezone.utc).replace(
-                tzinfo=None
-            )
-            session.add(consent)
-            await session.commit()
-        logger.info(
-            'training_license:choice_recorded',
-            extra={'user_id': user_id, 'opted_in': opted_in, 'source': source},
-        )
-        return await TrainingLicenseService._sync_credits(user_id)
-
-    @staticmethod
-    async def _sync_credits(user_id: str) -> TrainingLicenseStatus:
-        current = await TrainingLicenseService.get_status(user_id)
-        if current.opted_in and not current.credits_granted:
-            await TrainingLicenseService.grant_credits(user_id)
-        elif not current.opted_in and current.credits_granted:
-            await TrainingLicenseService.revoke_credits(user_id)
-        else:
-            return current
+            await TrainingLicenseService._sync_credits(user_id)
         return await TrainingLicenseService.get_status(user_id)
 
     @staticmethod
-    async def _personal_budget(user_id: str) -> tuple[float | None, float]:
-        team_info = await LiteLlmManager.get_user_team_info(user_id, user_id)
-        budget = LiteLlmManager.get_budget_from_team_info(team_info, user_id, user_id)
-        if budget is None:
-            raise RuntimeError('Personal workspace budget is unavailable')
-        return budget
+    async def _sync_credits(user_id: str) -> None:
+        """Move the credits to match the latest choice; call with the budget lock held."""
+        try:
+            for _ in range(2):
+                if not await TrainingLicenseService._step(user_id):
+                    return
+        except Exception:
+            logger.exception(
+                'training_license:credit_sync_failed', extra={'user_id': user_id}
+            )
 
     @staticmethod
-    async def grant_credits(user_id: str) -> bool:
-        """Add the opt-in credits not yet used to the personal workspace budget."""
+    async def _step(user_id: str) -> bool:
+        """Settle an earlier adjustment or make the next one; return True to continue."""
+        uid = uuid.UUID(user_id)
         async with a_session_maker() as session:
-            user = await session.scalar(
-                select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
+            user = await session.get(User, uid)
+            if user is None:
+                return False
+            earlier = await session.scalar(
+                select(TrainingCreditAdjustment)
+                .where(
+                    TrainingCreditAdjustment.user_id == uid,
+                    TrainingCreditAdjustment.status.in_((PENDING, NEEDS_REVIEW)),
+                )
+                .order_by(TrainingCreditAdjustment.id.desc())
+                .limit(1)
             )
-            if user is None or user.training_credits_granted_at is not None:
+            if earlier is not None and earlier.status == NEEDS_REVIEW:
                 return False
-            amount = _credits_available(user.training_credits_used)
-            if amount <= 0:
+            opted_in = await _latest_choice(session, uid)
+            if earlier is None and not _needs_change(user, opted_in):
                 return False
-            try:
-                max_budget, spend = await TrainingLicenseService._personal_budget(
-                    user_id
-                )
-                was_free_tier = await LiteLlmManager.is_free_tier_team(user_id)
-                if max_budget is None and not was_free_tier:
-                    await session.rollback()
-                    logger.info(
-                        'training_license:unlimited_budget_skipped',
-                        extra={'user_id': user_id},
-                    )
-                    return False
-                baseline = max(spend, max_budget if max_budget is not None else spend)
-                new_max_budget = baseline + amount
-                await LiteLlmManager.update_team_and_users_budget(
-                    user_id, new_max_budget
-                )
-            except Exception:
-                await session.rollback()
-                logger.exception(
-                    'training_license:credit_grant_failed', extra={'user_id': user_id}
-                )
+            cap, spend, free_tier = await _personal_cap(user_id)
+            if earlier is not None:
+                return await TrainingLicenseService._settle(session, user, earlier, cap)
+            adjustment = _plan(user, opted_in, cap, spend, free_tier)
+            if adjustment is None:
                 return False
-            user.training_credits_granted_at = datetime.now(timezone.utc).replace(
-                tzinfo=None
-            )
-            user.training_credits_spend_at_grant = spend
-            user.training_credits_from_free_tier = was_free_tier
+            session.add(adjustment)
+            target = adjustment.target_cap
+            if target is None or _same_cap(adjustment.previous_cap, target):
+                _apply(user, adjustment)
+                await session.commit()
+                return False
             await session.commit()
+            adjustment_id = adjustment.id
+        await LiteLlmManager.update_team_and_users_budget(user_id, target)
+        await TrainingLicenseService._finish(user_id, adjustment_id)
+        return False
+
+    @staticmethod
+    async def _settle(
+        session: AsyncSession,
+        user: User,
+        adjustment: TrainingCreditAdjustment,
+        cap: float | None,
+    ) -> bool:
+        if _same_cap(cap, adjustment.target_cap):
+            _apply(user, adjustment)
+        elif _same_cap(cap, adjustment.previous_cap):
+            adjustment.status = NOT_APPLIED
+            adjustment.resolved_at = _now()
+        else:
+            adjustment.status = NEEDS_REVIEW
+            await session.commit()
+            logger.error(
+                'training_license:adjustment_needs_review',
+                extra={
+                    'user_id': str(user.id),
+                    'adjustment_id': adjustment.id,
+                    'cap': cap,
+                },
+            )
+            return False
+        await session.commit()
         logger.info(
-            'training_license:credits_granted',
+            'training_license:adjustment_settled',
             extra={
-                'user_id': user_id,
-                'amount': amount,
-                'previous_max_budget': max_budget,
-                'new_max_budget': new_max_budget,
+                'user_id': str(user.id),
+                'adjustment_id': adjustment.id,
+                'status': adjustment.status,
             },
         )
         return True
 
     @staticmethod
-    async def revoke_credits(user_id: str) -> bool:
-        """Remove what is left of the opt-in credits, counting them as spent first."""
+    async def _finish(user_id: str, adjustment_id: int) -> None:
         async with a_session_maker() as session:
-            user = await session.scalar(
-                select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
-            )
-            if user is None or user.training_credits_granted_at is None:
-                return False
-            try:
-                max_budget, spend = await TrainingLicenseService._personal_budget(
-                    user_id
-                )
-                held = _credits_available(user.training_credits_used)
-                used = min(
-                    max(spend - (user.training_credits_spend_at_grant or 0.0), 0.0),
-                    held,
-                )
-                unused = held - used
-                new_max_budget = max_budget
-                if max_budget is not None:
-                    new_max_budget = max(spend, max_budget - unused)
-                    if (
-                        user.training_credits_from_free_tier
-                        and unused >= 0.01
-                        and new_max_budget - spend < 0.01
-                    ):
-                        new_max_budget = _FREE_TIER_BUDGET
-                    if new_max_budget != max_budget:
-                        await LiteLlmManager.update_team_and_users_budget(
-                            user_id, new_max_budget
-                        )
-            except Exception:
-                await session.rollback()
-                logger.exception(
-                    'training_license:credit_revoke_failed', extra={'user_id': user_id}
-                )
-                return False
-            user.training_credits_granted_at = None
-            user.training_credits_spend_at_grant = None
-            user.training_credits_from_free_tier = None
-            user.training_credits_used += used
+            adjustment = await session.get(TrainingCreditAdjustment, adjustment_id)
+            user = await session.get(User, uuid.UUID(user_id))
+            if adjustment is None or user is None:
+                return
+            _apply(user, adjustment)
             await session.commit()
         logger.info(
-            'training_license:credits_revoked',
+            'training_license:credits_adjusted',
             extra={
                 'user_id': user_id,
-                'unused': unused,
-                'previous_max_budget': max_budget,
-                'new_max_budget': new_max_budget,
+                'kind': adjustment.kind,
+                'previous_cap': adjustment.previous_cap,
+                'target_cap': adjustment.target_cap,
             },
         )
-        return True
 
     @staticmethod
     async def import_opt_in(
@@ -222,21 +310,27 @@ class TrainingLicenseService:
                     )
                 )
             ).all()
-            if len(user_ids) != 1:
-                return ('no_account' if not user_ids else 'ambiguous'), False
-            user_id = user_ids[0]
-            already_imported = await session.scalar(
-                select(TrainingLicenseConsent.id)
-                .where(
-                    TrainingLicenseConsent.user_id == user_id,
-                    TrainingLicenseConsent.source == source,
+        if len(user_ids) != 1:
+            return ('no_account' if not user_ids else 'ambiguous'), False
+        user_id = str(user_ids[0])
+        async with _personal_budget_lock(user_id):
+            async with a_session_maker() as session:
+                already_imported = await session.scalar(
+                    select(TrainingLicenseConsent.id)
+                    .where(
+                        TrainingLicenseConsent.user_id == user_ids[0],
+                        TrainingLicenseConsent.source == source,
+                    )
+                    .limit(1)
                 )
-                .limit(1)
-            )
-        if already_imported is not None:
-            current = await TrainingLicenseService._sync_credits(str(user_id))
-            return 'already_recorded', current.credits_granted
-        current = await TrainingLicenseService.record_choice(
-            str(user_id), True, source, recorded_at=opted_in_at
-        )
-        return 'recorded', current.credits_granted
+                if already_imported is None:
+                    consent = TrainingLicenseConsent(
+                        user_id=user_ids[0], opted_in=True, source=source
+                    )
+                    consent.created_at = opted_in_at or _now()
+                    session.add(consent)
+                    await session.commit()
+            await TrainingLicenseService._sync_credits(user_id)
+        current = await TrainingLicenseService.get_status(user_id)
+        status = 'recorded' if already_imported is None else 'already_recorded'
+        return status, current.credits_granted
