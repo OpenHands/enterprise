@@ -1,0 +1,119 @@
+import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from uuid import UUID
+
+from sqlalchemy import select
+
+from server.constants import DEPLOYMENT_MODE
+from server.logger import logger
+from storage.database import a_session_maker
+from storage.lite_llm_manager import LiteLlmManager
+from storage.training_license_consent import TrainingLicenseConsent
+from storage.user import User
+
+ENABLE_TRAINING_LICENSE_OPT_IN = os.getenv(
+    'ENABLE_TRAINING_LICENSE_OPT_IN', 'false'
+).lower() in ('true', '1')
+TRAINING_LICENSE_CREDITS_USD = float(os.getenv('TRAINING_LICENSE_CREDITS_USD', '100'))
+
+
+def is_training_license_enabled() -> bool:
+    return DEPLOYMENT_MODE == 'cloud' and ENABLE_TRAINING_LICENSE_OPT_IN
+
+
+@dataclass
+class TrainingLicenseStatus:
+    opted_in: bool
+    credits_granted: bool
+
+
+class TrainingLicenseService:
+    @staticmethod
+    async def get_status(user_id: str) -> TrainingLicenseStatus:
+        async with a_session_maker() as session:
+            opted_in = await session.scalar(
+                select(TrainingLicenseConsent.opted_in)
+                .where(TrainingLicenseConsent.user_id == uuid.UUID(user_id))
+                .order_by(TrainingLicenseConsent.id.desc())
+                .limit(1)
+            )
+            granted_at = await session.scalar(
+                select(User.training_credits_granted_at).where(
+                    User.id == uuid.UUID(user_id)
+                )
+            )
+        return TrainingLicenseStatus(
+            opted_in=bool(opted_in), credits_granted=granted_at is not None
+        )
+
+    @staticmethod
+    async def record_choice(
+        user_id: str, opted_in: bool, source: str
+    ) -> TrainingLicenseStatus:
+        async with a_session_maker() as session:
+            session.add(
+                TrainingLicenseConsent(
+                    user_id=uuid.UUID(user_id), opted_in=opted_in, source=source
+                )
+            )
+            await session.commit()
+        logger.info(
+            'training_license:choice_recorded',
+            extra={'user_id': user_id, 'opted_in': opted_in, 'source': source},
+        )
+        if opted_in:
+            await TrainingLicenseService.grant_credits_once(user_id)
+        return await TrainingLicenseService.get_status(user_id)
+
+    @staticmethod
+    async def grant_credits_once(user_id: str) -> bool:
+        """Add the opt-in credits to the user's personal workspace budget."""
+        amount = TRAINING_LICENSE_CREDITS_USD
+        async with a_session_maker() as session:
+            user = await session.scalar(
+                select(User).where(User.id == uuid.UUID(user_id)).with_for_update()
+            )
+            if user is None or user.training_credits_granted_at is not None:
+                return False
+            try:
+                team_info = await LiteLlmManager.get_user_team_info(user_id, user_id)
+                budget = LiteLlmManager.get_budget_from_team_info(
+                    team_info, user_id, user_id
+                )
+                if budget is None:
+                    raise RuntimeError('Personal workspace budget is unavailable')
+                max_budget, spend = budget
+                baseline = max(spend, max_budget if max_budget is not None else spend)
+                await LiteLlmManager.update_team_and_users_budget(
+                    user_id, baseline + amount
+                )
+            except Exception:
+                await session.rollback()
+                logger.exception(
+                    'training_license:credit_grant_failed', extra={'user_id': user_id}
+                )
+                return False
+            user.training_credits_granted_at = datetime.now(timezone.utc).replace(
+                tzinfo=None
+            )
+            await session.commit()
+        logger.info(
+            'training_license:credits_granted',
+            extra={
+                'user_id': user_id,
+                'amount': amount,
+                'previous_max_budget': max_budget,
+                'new_max_budget': baseline + amount,
+            },
+        )
+        return True
+
+    @staticmethod
+    async def org_received_training_credits(org_id: UUID) -> bool:
+        async with a_session_maker() as session:
+            granted_at = await session.scalar(
+                select(User.training_credits_granted_at).where(User.id == org_id)
+            )
+        return granted_at is not None

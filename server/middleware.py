@@ -217,9 +217,16 @@ class SetAuthCookieMiddleware:
         # Reject only an explicit False (shown the TOS, declined). Users who
         # have not re-logged in since the last TOS change (accepted_tos is
         # None) are not logged out.
-        if accepted_tos is False and request.url.path != '/api/accept_tos':
+        if accepted_tos is False and not self._allowed_before_tos(request):
             logger.warning('User has not accepted the terms of service')
             raise TosNotAcceptedError
+
+    @staticmethod
+    def _allowed_before_tos(request: Request) -> bool:
+        path = request.url.path
+        return path == '/api/accept_tos' or (
+            path == '/api/training-license' and request.method == 'GET'
+        )
 
     def _should_attach(self, request: Request) -> bool:
         if request.method == 'OPTIONS':

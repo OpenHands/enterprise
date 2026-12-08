@@ -51,6 +51,7 @@ from server.auth.cookie_chunking import (
 from server.auth.gitlab_sync import schedule_gitlab_repo_sync
 from server.auth.recaptcha_service import recaptcha_service
 from server.auth.saas_user_auth import SaasUserAuth
+from server.auth.terms_of_service import has_accepted_current_tos
 from server.auth.token_manager import TokenManager
 from server.auth.user.user_authorizer import (
     UserAuthorizer,
@@ -64,6 +65,10 @@ from server.services.org_invitation_service import (
     InvitationInvalidError,
     OrgInvitationService,
     UserAlreadyMemberError,
+)
+from server.services.training_license_service import (
+    TrainingLicenseService,
+    is_training_license_enabled,
 )
 from server.utils.rate_limit_utils import (
     RATE_LIMIT_AUTH_VERIFY_EMAIL_IP_SECONDS,
@@ -441,7 +446,7 @@ async def keycloak_callback(
             keycloak_access_token=keycloak_access_token,
             keycloak_refresh_token=keycloak_refresh_token,
             secure=True if web_url.startswith('https') else False,
-            accepted_tos=user.accepted_tos is not None,
+            accepted_tos=has_accepted_current_tos(user.accepted_tos),
         )
         return response
 
@@ -670,7 +675,7 @@ async def keycloak_callback(
             f'?{param_str}'
         )
 
-    has_accepted_tos = user.accepted_tos is not None
+    has_accepted_tos = has_accepted_current_tos(user.accepted_tos)
 
     # Process invitation token if present (after email verification but before TOS)
     if invitation_token:
@@ -1134,6 +1139,12 @@ async def accept_tos(request: Request):
         await session.commit()
 
         logger.info(f'User {user_id} accepted TOS')
+
+        training_license_opt_in = body.get('training_license_opt_in')
+        if isinstance(training_license_opt_in, bool) and is_training_license_enabled():
+            await TrainingLicenseService.record_choice(
+                user_id, training_license_opt_in, source='terms_of_service'
+            )
 
         if first_acceptance:
             try:

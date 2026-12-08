@@ -930,6 +930,11 @@ class OrgService:
         if org.byor_export_enabled:
             return True
 
+        from server.services.training_license_service import TrainingLicenseService
+
+        if await TrainingLicenseService.org_received_training_credits(org_id):
+            return False
+
         credit_result = await OrgService.get_org_credits(user_id, org_id)
         if (
             not credit_result.available

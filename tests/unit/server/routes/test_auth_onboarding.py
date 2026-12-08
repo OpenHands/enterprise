@@ -89,6 +89,53 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('body_opt_in', 'enabled', 'recorded'),
+    [
+        (True, True, True),
+        (False, True, True),
+        (True, False, False),
+        (None, True, False),
+    ],
+)
+async def test_accept_tos_records_the_training_license_choice(
+    body_opt_in, enabled, recorded, mock_request, create_user, async_session_maker
+):
+    user = create_user(email='member@example.com')
+    body = {'redirect_url': 'https://example.com/'}
+    if body_opt_in is not None:
+        body['training_license_opt_in'] = body_opt_in
+    mock_request.json = AsyncMock(return_value=body)
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.oauth_v2_cookie = True
+    user_auth.get_user_id = AsyncMock(return_value=str(user.id))
+    record_choice = AsyncMock()
+
+    with (
+        patch('server.routes.auth.get_user_auth', AsyncMock(return_value=user_auth)),
+        patch('server.routes.auth.a_session_maker', async_session_maker),
+        patch('server.routes.auth.get_web_url', return_value='https://example.com'),
+        patch('server.routes.auth.get_analytics_service', return_value=MagicMock()),
+        patch(
+            'server.routes.auth._get_post_auth_redirect',
+            AsyncMock(return_value='https://example.com/'),
+        ),
+        patch('server.auth.provider_identity.set_oauth_v2_cookie'),
+        patch('server.routes.auth.is_training_license_enabled', return_value=enabled),
+        patch('server.routes.auth.TrainingLicenseService.record_choice', record_choice),
+    ):
+        response = await accept_tos(mock_request)
+
+    assert response.status_code == 200
+    if recorded:
+        record_choice.assert_awaited_once_with(
+            str(user.id), body_opt_in, source='terms_of_service'
+        )
+    else:
+        record_choice.assert_not_awaited()
+
+
 def _super_admin_role_id(session_maker) -> int:
     """The ``admin`` role row, which doubles as the instance Super Admin role."""
     with session_maker() as session:
