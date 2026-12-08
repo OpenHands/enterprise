@@ -15,7 +15,8 @@ export function InstanceLitellmVerboseLogsSetting() {
   const { data: instanceSettings } = useInstanceSettings();
   const { mutate: updateInstanceSettings } = useUpdateInstanceSettings();
 
-  const isToggled = instanceSettings?.litellm_log_settings?.set_verbose === true;
+  const isToggled =
+    instanceSettings?.litellm_log_settings?.set_verbose === true;
 
   return (
     <SettingsSwitch
