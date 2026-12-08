@@ -109,7 +109,7 @@ def resolve():
     with patch(
         'openhands.app_server.mcp.mcp_test_router._resolve_probe_addresses'
     ) as mock:
-        mock.return_value = [ip_address('203.0.113.10')]
+        mock.return_value = [ip_address('93.184.216.34')]
         yield mock
 
 
@@ -180,9 +180,21 @@ def test_rejects_non_http_urls(probe):
 
 @pytest.mark.parametrize(
     'address',
-    ['127.0.0.1', '169.254.169.254', '::1', '::ffff:169.254.169.254', '0.0.0.0'],
+    [
+        '127.0.0.1',
+        '169.254.169.254',
+        '::1',
+        '::ffff:169.254.169.254',
+        '0.0.0.0',
+        '10.20.30.40',
+        '172.16.0.5',
+        '192.168.1.1',
+        '100.64.0.1',
+        'fd00::1',
+        '64:ff9b::a14:1e28',
+    ],
 )
-def test_rejects_targets_resolving_to_local_addresses(probe, resolve, address):
+def test_rejects_targets_resolving_to_non_public_addresses(probe, resolve, address):
     resolve.return_value = [ip_address(address)]
     client = _client(settings=None)
 
@@ -195,8 +207,8 @@ def test_rejects_targets_resolving_to_local_addresses(probe, resolve, address):
     probe.assert_not_called()
 
 
-def test_allows_private_network_targets(probe, resolve):
-    # Self-hosted deployments point at MCP servers on their internal network.
+def test_allows_private_targets_the_operator_listed(probe, resolve, monkeypatch):
+    monkeypatch.setenv('MCP_PROBE_ALLOWED_CIDRS', '10.20.0.0/16, fd00::/8')
     resolve.return_value = [ip_address('10.20.30.40')]
     client = _client(settings=None)
 
@@ -207,6 +219,34 @@ def test_allows_private_network_targets(probe, resolve):
     assert response.status_code == 200
     assert response.json()['ok'] is True
     resolve.assert_called_once_with('mcp.corp.internal', None)
+
+
+def test_listed_network_does_not_open_other_private_ranges(probe, resolve, monkeypatch):
+    monkeypatch.setenv('MCP_PROBE_ALLOWED_CIDRS', '10.20.0.0/16')
+    resolve.return_value = [ip_address('10.99.0.1')]
+    client = _client(settings=None)
+
+    response = client.post(
+        '/api/v1/mcp/test', json={'server': {'url': 'https://mcp.corp.internal/mcp'}}
+    )
+
+    assert response.status_code == 422
+    probe.assert_not_called()
+
+
+def test_ignores_tool_call_requests(probe):
+    client = _client(settings=None)
+
+    response = client.post(
+        '/api/v1/mcp/test',
+        json={
+            'server': {'url': MCP_URL},
+            'tool_call': {'name': 'whoami', 'arguments': {}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert _probed_request(probe).tool_call is None
 
 
 def test_reports_oauth_servers_as_untestable(probe):

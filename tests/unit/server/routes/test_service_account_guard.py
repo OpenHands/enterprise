@@ -199,7 +199,6 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     ('POST', '/api/v1/skills/marketplace-skills'): 'reads skill metadata for a run',
     ('POST', '/api/v1/skills/marketplace-check'): 'reads skill metadata for a run',
     ('POST', '/api/v1/mcp/test'): 'probes an MCP server; stores nothing on the account',
-    ('POST', '/api/v1/mcp/servers/{server_name}/call-tool'): _RUN_NEEDS,
     (
         'POST',
         '/api/v1/mcp/oauth/start',
