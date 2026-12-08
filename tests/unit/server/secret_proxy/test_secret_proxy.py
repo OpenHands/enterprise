@@ -8,6 +8,7 @@ the beta gate itself is covered in ``test_secret_proxy_beta.py``.
 """
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -31,6 +32,10 @@ SANDBOX_ID = 'sandbox-1'
 CONTROL_TOKEN = 'test-control-token'
 REAL_VALUE = 'real-token-value'
 SYNC_URL = '/api/secret-proxy/api/v1/proxy/sync'
+GITLAB_NAME = 'GITLAB_TOKEN'
+OTHER_NAME = 'OTHER_TOKEN'
+GITLAB_VALUE = 'synthetic-gitlab-value'
+OTHER_VALUE = 'synthetic-other-value'
 
 
 @pytest.fixture
@@ -84,6 +89,60 @@ async def _launch(org_id: UUID, **overrides):
 # ---------------------------------------------------------------------------
 # What a conversation receives
 # ---------------------------------------------------------------------------
+
+
+async def _store_policy_test_tokens(personal_store: SaasSecretsStore) -> None:
+    await personal_store.store(
+        Secrets(
+            custom_secrets={
+                name: CustomSecret(
+                    secret=SecretStr(value),
+                    delivery=SecretDelivery.PROXY,
+                    proxy_hosts=('relay.example.test',),
+                )
+                for name, value in (
+                    (GITLAB_NAME, GITLAB_VALUE),
+                    (OTHER_NAME, OTHER_VALUE),
+                )
+            }
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('suppressed', [False, True], ids=['direct', 'brokered'])
+async def test_launch_gitlab_token_follows_sandbox_policy(
+    personal_store, sandbox, org_id, monkeypatch, suppressed
+):
+    await _store_policy_test_tokens(personal_store)
+    policy = AsyncMock(return_value=suppressed)
+    monkeypatch.setattr(proxy_service, 'gitlab_suppressed_for_sandbox', policy)
+
+    launched = await _launch(org_id)
+
+    assert OTHER_NAME in launched
+    assert (GITLAB_NAME in launched) is not suppressed
+    policy.assert_awaited_once_with(SANDBOX_ID)
+
+
+@pytest.mark.asyncio
+async def test_sync_drops_existing_gitlab_grant_and_keeps_unrelated_grant(
+    personal_store, sandbox, org_id, monkeypatch
+):
+    await _store_policy_test_tokens(personal_store)
+    policy = AsyncMock(return_value=False)
+    monkeypatch.setattr(proxy_service, 'gitlab_suppressed_for_sandbox', policy)
+    launched = await _launch(org_id)
+    assert {GITLAB_NAME, OTHER_NAME} <= set(launched)
+
+    policy.reset_mock()
+    policy.return_value = True
+    config = await proxy_service.sync_config()
+
+    values = {entry['source']['value'] for entry in config['secrets']}
+    assert OTHER_VALUE in values
+    assert GITLAB_VALUE not in values
+    policy.assert_awaited_once_with(SANDBOX_ID)
 
 
 @pytest.mark.asyncio

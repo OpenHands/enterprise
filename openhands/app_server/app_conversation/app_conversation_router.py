@@ -111,6 +111,7 @@ from openhands.app_server.settings.provider_connections import (
 )
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
+from openhands.app_server.user.auth_user_context import is_gitlab_token_secret_name
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user_auth import (
@@ -1152,6 +1153,15 @@ async def add_conversation_secrets(
         sandbox_service=sandbox_service,
         sandbox_spec_service=sandbox_spec_service,
     )
+    requested_names = [*request.secret_names, *request.secrets]
+    if any(is_gitlab_token_secret_name(name) for name in requested_names):
+        from server.gitlab_relay.policy import gitlab_suppressed_for_sandbox
+
+        if await gitlab_suppressed_for_sandbox(ctx.sandbox.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='GitLab credentials cannot be attached to this sandbox.',
+            )
     proxy_secrets: dict[str, StaticSecret] = {}
     if secret_proxy_hooks.enabled():
         get_effective_org_id = getattr(user_context, 'get_effective_org_id', None)

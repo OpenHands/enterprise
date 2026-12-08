@@ -1843,6 +1843,49 @@ class TestConversationScopedConfigurationEndpoints:
             sandbox_service=ANY,
         )
 
+    @pytest.mark.parametrize(
+        'request_kwargs',
+        [
+            {'secret_names': ['GITLAB_TOKEN']},
+            {'secrets': {'GITLAB_TOKEN': 'synthetic-gitlab-value'}},
+        ],
+        ids=['saved', 'inline'],
+    )
+    async def test_add_secrets_returns_403_for_suppressed_gitlab_token(
+        self, request_kwargs
+    ):
+        conv_id = uuid4()
+        client = _make_httpx_client()
+        ctx = _make_agent_server_context(conv_id)
+        policy = AsyncMock(return_value=True)
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            patch(
+                'server.gitlab_relay.policy.gitlab_suppressed_for_sandbox',
+                new=policy,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_secrets(
+                conversation_id=conv_id,
+                request=AddConversationSecretsRequest.model_validate(request_kwargs),
+                user_secrets=Secrets(custom_secrets={}),
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+        assert 'GITLAB_TOKEN' not in exc_info.value.detail
+        assert 'synthetic-gitlab-value' not in exc_info.value.detail
+        policy.assert_awaited_once_with(ctx.sandbox.id)
+        client.post.assert_not_awaited()
+
     async def test_add_secrets_returns_404_for_unknown_saved_secret(self):
         client = _make_httpx_client()
 
