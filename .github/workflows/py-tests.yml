@@ -144,7 +144,7 @@ jobs:
         run: uv sync --locked --all-groups --python 3.12
       - name: Install pinned SDK packages
         run: |
-          uv pip install --python .venv/bin/python --no-deps --no-build-isolation \
+          uv pip install --python .venv/bin/python --no-build-isolation \
             ./.ci-trajectory-sdk/openhands-sdk \
             ./.ci-trajectory-sdk/openhands-tools \
             ./.ci-trajectory-sdk/openhands-agent-server
