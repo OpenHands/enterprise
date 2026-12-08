@@ -1,11 +1,12 @@
 """Agent Canvas Apps approved for an organization, and who enabled them (OHE-3773).
 
 An approved app is stored as the manifest and entrypoint of the exact commit
-that was fetched, so members only ever load that code. Each entrypoint is
-stored once, keyed by its SHA-256, and shared by every organization that
-approved the same code. A member row means that member has the app enabled;
-removing the app removes those rows with it. What an app stores for a member
-or for the organization stays when the app is removed.
+that was fetched, so members only ever load that code. Each entrypoint, and
+the icon if the app has one, is stored once, keyed by its SHA-256, and shared
+by every organization that approved the same file. A member row means that
+member has the app enabled; removing the app removes those rows with it.
+What an app stores for a member or for the organization stays when the app
+is removed.
 """
 
 from datetime import datetime
@@ -43,6 +44,16 @@ class StoredCanvasAppBundle(Base):
     content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
 
 
+class StoredCanvasAppIcon(Base):
+    """An app's SVG icon, stored once like :class:`StoredCanvasAppBundle`."""
+
+    __tablename__ = 'canvas_app_icon'
+
+    # Lowercase hex SHA-256 of ``content``; also the icon's ETag.
+    sha256: Mapped[str] = mapped_column(String, primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+
 class StoredOrgCanvasApp(Base):
     __tablename__ = 'org_canvas_app'
 
@@ -58,6 +69,10 @@ class StoredOrgCanvasApp(Base):
     # The entrypoint file.
     bundle_sha256: Mapped[str] = mapped_column(
         ForeignKey('canvas_app_bundle.sha256'), nullable=False, index=True
+    )
+    # The icon file; None when the app declares none or it could not be read.
+    icon_sha256: Mapped[str | None] = mapped_column(
+        ForeignKey('canvas_app_icon.sha256'), nullable=True, index=True
     )
     installed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False

@@ -1,11 +1,12 @@
 """API routes for the Agent Canvas Apps approved for an organization (OHE-3773).
 
 An instance Super Admin approves an app for an organization from a Git source.
-The server fetches it once and stores the manifest and entrypoint of that exact
-commit, so members only ever load the approved code. Every member can list the
-organization's apps and switch each one on or off for themselves. Removing an
-app also switches it off for every member. An app can store small JSON values
-for each member and for the whole organization; they outlive the app's removal.
+The server fetches it once and stores the manifest, entrypoint and icon of that
+exact commit, so members only ever load the approved code. Every member can
+list the organization's apps and switch each one on or off for themselves.
+Removing an app also switches it off for every member. An app can store small
+JSON values for each member and for the whole organization; they outlive the
+app's removal.
 
 The paths and payloads mirror the agent-server's ``/api/canvas-extensions`` so
 Agent Canvas uses one contract for both backends. An app that declares a
@@ -19,7 +20,7 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
@@ -34,6 +35,7 @@ from openhands.agent_server.canvas_extensions.manifest import (
     MANIFEST_FILENAME,
     CanvasExtensionManifest,
     resolve_entrypoint,
+    resolve_icon,
 )
 from openhands.agent_server.canvas_extensions_router import (
     InstallCanvasExtensionRequest,
@@ -86,6 +88,19 @@ MAX_STORAGE_KEY_LENGTH = 256
 # there, so key 'a.json/b' could not sit next to it.
 MAX_STORAGE_KEY_SEGMENT_LENGTH = 250
 
+# The largest icon stored. Agent Canvas draws it at a few pixels; a larger one
+# is dropped like any other unusable icon.
+MAX_ICON_BYTES = 1024 * 1024
+
+# Served with every icon, as the agent-server does: an SVG opened directly must
+# not run scripts on this origin.
+_ICON_SECURITY_HEADERS = {
+    'Content-Security-Policy': (
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    ),
+    'X-Content-Type-Options': 'nosniff',
+}
+
 # The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
 _ENTITY_TAG_CHARACTERS = re.compile(r'[\x21\x23-\x7e\x80-\xff]*')
 
@@ -115,6 +130,7 @@ org_canvas_apps_router = APIRouter(
 class _FetchedApp:
     manifest: CanvasExtensionManifest
     bundle: bytes
+    icon: bytes | None
     resolved_ref: str
 
 
@@ -124,6 +140,43 @@ def _carries_credentials(source: str) -> bool:
     Every member reads the stored source, so it must not hold one.
     """
     return source.startswith(('http://', 'https://')) and '@' in urlparse(source).netloc
+
+
+def _entrypoint_paths(clone_dir: Path, repo_path: str | None) -> list[str]:
+    """The entrypoint the manifest names, as a path in the repository.
+
+    Empty when the manifest cannot be read: ``_read_package`` then reports why.
+    """
+    package_dir = clone_dir / repo_path if repo_path else clone_dir
+    try:
+        # Not load_from_dir: it requires the entrypoint, which is not fetched yet.
+        manifest = CanvasExtensionManifest.model_validate_json(
+            (package_dir / MANIFEST_FILENAME).read_text()
+        )
+    except (ValidationError, ValueError, OSError):
+        return []
+    entrypoint = PurePosixPath(manifest.entrypoint).as_posix()
+    return ['/'.join(p for p in (repo_path, entrypoint) if p)]
+
+
+async def _fetch_app_source(
+    registration: MarketplaceRegistration, user_context: UserContext
+) -> tuple[Path | None, str]:
+    """Fetch the manifest and the entrypoint it names, and nothing else.
+
+    The repository root comes back, with the commit in its git data: the path
+    is resolved inside it and the commit is read from it.
+    """
+    manifest_path = '/'.join(
+        p for p in (registration.repo_path, MANIFEST_FILENAME) if p
+    )
+    return await _clone_marketplace_repo(
+        registration.model_copy(update={'repo_path': None}),
+        user_context,
+        select=lambda path: path == manifest_path,
+        expand=lambda root: _entrypoint_paths(root, registration.repo_path),
+        max_file_bytes=MAX_BUNDLE_BYTES,
+    )
 
 
 def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
@@ -145,6 +198,21 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
             detail='Apps with a managed backend are not supported on this deployment.',
         )
     entrypoint = resolve_entrypoint(manifest, package_dir)
+    # The clone's git data holds the authenticated remote URL, and every member
+    # can download the bundle.
+    if '.git' in (part.lower() for part in entrypoint.relative_to(root).parts):
+        logger.warning(
+            'Refused canvas app %r: its entrypoint %r points into the git data',
+            manifest.name,
+            manifest.entrypoint,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "The app entrypoint must not point into the repository's "
+                '.git directory.'
+            ),
+        )
     if entrypoint.stat().st_size > MAX_BUNDLE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -161,8 +229,32 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
         timeout=30,
     ).stdout.strip()
     return _FetchedApp(
-        manifest=manifest, bundle=entrypoint.read_bytes(), resolved_ref=resolved_ref
+        manifest=manifest,
+        bundle=entrypoint.read_bytes(),
+        icon=_read_icon(manifest, package_dir),
+        resolved_ref=resolved_ref,
     )
+
+
+def _read_icon(manifest: CanvasExtensionManifest, package_dir: Path) -> bytes | None:
+    """The icon the manifest declares, or None when there is none to serve.
+
+    As on the agent-server, an icon that is missing, resolves outside the
+    package or is not an SVG never blocks the app: it gets the default icon.
+    """
+    try:
+        icon = resolve_icon(manifest, package_dir)
+        if icon is None:
+            return None
+        if icon.stat().st_size > MAX_ICON_BYTES:
+            raise ValueError(f'larger than {MAX_ICON_BYTES} bytes')
+        return icon.read_bytes()
+    except (ValueError, OSError) as exc:
+        logger.warning(
+            'org_canvas_apps:icon_dropped',
+            extra={'app_name': manifest.name, 'reason': str(exc)},
+        )
+        return None
 
 
 def _to_response(
@@ -255,12 +347,16 @@ async def install_org_canvas_app(
             ),
         )
 
-    # Cloned without ``repo_path`` so the clone root comes back: the commit is
-    # read from it, the path is resolved inside it and all of it is removed.
-    clone_dir, _ = await _clone_marketplace_repo(
-        registration.model_copy(update={'repo_path': None}), user_context
-    )
+    clone_dir, clone_error = await _fetch_app_source(registration, user_context)
     if clone_dir is None:
+        if clone_error.startswith('File too large'):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    'The app entrypoint is larger than '
+                    f'{MAX_BUNDLE_BYTES // (1024 * 1024)} MB.'
+                ),
+            )
         # The clone error can quote the authenticated URL, so it is not returned.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -301,7 +397,7 @@ async def install_org_canvas_app(
         installed_at=utc_now(),
     )
     try:
-        await OrgCanvasAppStore(org_id).create(app, fetched.bundle)
+        await OrgCanvasAppStore(org_id).create(app, fetched.bundle, icon=fetched.icon)
     except OrgCanvasAppAlreadyExistsError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -411,7 +507,7 @@ def _skip_whitespace(value: str, position: int) -> int:
     return position
 
 
-def _bundle_cache_headers(sha256: str) -> dict[str, str]:
+def _cache_headers(sha256: str) -> dict[str, str]:
     return {'ETag': f'"{sha256}"', 'Cache-Control': 'private, no-cache'}
 
 
@@ -435,7 +531,7 @@ async def get_org_canvas_app_bundle(
         if if_none_match is not None and _none_match(if_none_match, sha256):
             return Response(
                 status_code=status.HTTP_304_NOT_MODIFIED,
-                headers=_bundle_cache_headers(sha256),
+                headers=_cache_headers(sha256),
             )
         bundle = await store.get_bundle(name)
     if bundle is None:
@@ -448,7 +544,42 @@ async def get_org_canvas_app_bundle(
     return Response(
         content=content,
         media_type='text/javascript',
-        headers=_bundle_cache_headers(sha256),
+        headers=_cache_headers(sha256),
+    )
+
+
+@org_canvas_apps_router.get('/{org_id}/canvas-extensions/installed/{name}/icon')
+async def get_org_canvas_app_icon(
+    org_id: UUID,
+    name: str,
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    if_none_match: str | None = Header(default=None),
+) -> Response:
+    """Serve an approved app's stored SVG icon. Available to all org members.
+
+    404 when the app declares no icon or its icon could not be stored. Cached
+    like the entrypoint: the ETag is the icon's SHA-256.
+    """
+    store = OrgCanvasAppStore(org_id)
+    sha256 = await store.get_icon_sha256(name)
+    icon = None
+    if sha256 is not None:
+        if if_none_match is not None and _none_match(if_none_match, sha256):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers={**_cache_headers(sha256), **_ICON_SECURITY_HEADERS},
+            )
+        icon = await store.get_icon(name)
+    if icon is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Canvas extension '{name}' icon not found",
+        )
+    sha256, content = icon
+    return Response(
+        content=content,
+        media_type='image/svg+xml',
+        headers={**_cache_headers(sha256), **_ICON_SECURITY_HEADERS},
     )
 
 
