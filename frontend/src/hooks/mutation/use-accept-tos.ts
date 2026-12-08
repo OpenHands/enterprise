@@ -20,7 +20,10 @@ export const useAcceptTos = () => {
   const navigate = useNavigate();
 
   return useMutation({
-    mutationFn: async ({ redirectUrl, trainingLicenseOptIn }: AcceptTosVariables) =>
+    mutationFn: async ({
+      redirectUrl,
+      trainingLicenseOptIn,
+    }: AcceptTosVariables) =>
       openHands.post<AcceptTosResponse>("/api/accept_tos", {
         redirect_url: redirectUrl,
         ...(trainingLicenseOptIn !== undefined && {

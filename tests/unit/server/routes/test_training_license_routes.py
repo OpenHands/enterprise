@@ -5,7 +5,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from openhands.app_server.user_auth import get_user_id
+from openhands.app_server.user_auth import get_user_id, reject_service_account
 from server.routes import training_license
 from server.routes.training_license import (
     training_license_admin_router,
@@ -21,6 +21,7 @@ def client():
     app = FastAPI()
     app.include_router(training_license_router)
     app.dependency_overrides[get_user_id] = lambda: USER_ID
+    app.dependency_overrides[reject_service_account] = lambda: None
     return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
 
 

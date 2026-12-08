@@ -3,7 +3,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, EmailStr, Field
 
-from openhands.app_server.user_auth import get_user_id
+from openhands.app_server.user_auth import get_user_id, reject_service_account
 from server.auth.authorization import Permission, require_permission
 from server.auth.terms_of_service import to_naive_utc
 from server.services.training_license_service import (
@@ -45,7 +45,7 @@ async def get_training_license(
     )
 
 
-@training_license_router.post('')
+@training_license_router.post('', dependencies=[Depends(reject_service_account)])
 async def update_training_license(
     body: TrainingLicenseUpdate,
     user_id: str = Depends(get_user_id),

@@ -265,7 +265,7 @@ describe("AcceptTOS", () => {
   });
 
   it.each([
-    ["TRAINING_LICENSE$OPT_IN_BUTTON {\"amount\":100}", true],
+    ['TRAINING_LICENSE$OPT_IN_BUTTON {"amount":100}', true],
     ["TRAINING_LICENSE$DECLINE_BUTTON", false],
   ])(
     "sends the training-license choice made with %s",
