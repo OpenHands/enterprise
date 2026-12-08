@@ -153,6 +153,12 @@ class WebClientFeatureFlags(BaseModel):
     # (SECRET_PROXY_ENABLED with SECRET_PROXY_CONTROL_TOKEN). Shown next to
     # the Instance switch; without it no organization is eligible.
     secret_proxy_transport_configured: bool = False
+    # Audit log (OHE-4287): when true, the settings shell shows Org Owners and
+    # Admins the "Audit log" page and the server serves
+    # /api/organizations/{org_id}/audit-events (403 otherwise). Events are
+    # recorded whether or not this is on. Database-only: resolved per request
+    # from the ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
+    enable_audit_log: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

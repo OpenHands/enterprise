@@ -1,7 +1,7 @@
 """Record training-data licensing choices and the opt-in credit grant.
 
-Revision ID: 237
-Revises: 236
+Revision ID: 238
+Revises: 237
 Create Date: 2026-12-08
 """
 
@@ -10,8 +10,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '237'
-down_revision: str | None = '236'
+revision: str = '238'
+down_revision: str | None = '237'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
