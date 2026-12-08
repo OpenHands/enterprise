@@ -47,9 +47,6 @@ from openhands.app_server.trajectory_archive import (
     trajectory_capture_enabled,
 )
 
-TRAJECTORY_ERROR_HEADER = 'X-OpenHands-Trajectory-Error'
-CAPTURE_DISABLED = 'capture-disabled'
-
 router = APIRouter(prefix='/webhooks/trajectories')
 logger = logging.getLogger(__name__)
 _archive_slots = asyncio.Semaphore(16)
@@ -57,12 +54,9 @@ _GCS_BUDGET = 10.0
 _STORE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
 
 
-def _capture_disabled(detail: str) -> HTTPException:
-    return HTTPException(
-        status.HTTP_404_NOT_FOUND,
-        detail,
-        headers={TRAJECTORY_ERROR_HEADER: CAPTURE_DISABLED},
-    )
+def _gone(detail: str) -> HTTPException:
+    """Tell the sender to stop uploading this capture."""
+    return HTTPException(status.HTTP_410_GONE, detail)
 
 
 def _retryable(detail: str, cause: Exception | None = None) -> HTTPException:
@@ -161,7 +155,7 @@ async def capture_conversation(
     sandbox: Annotated[SandboxRecord, Depends(valid_sandbox)],
 ) -> AppConversationInfo:
     if not trajectory_capture_enabled():
-        raise _capture_disabled('Trajectory capture is disabled in Cloud')
+        raise _gone('Trajectory capture is disabled in Cloud')
     try:
         info = await sandbox_conversation(conversation_id, sandbox, allow_missing=False)
     except HTTPException as exc:
@@ -169,7 +163,7 @@ async def capture_conversation(
             raise _retryable('Trajectory conversation is not registered yet') from exc
         raise
     if not info.created_by_user_id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, 'Trajectory owner is missing')
+        raise _gone('Trajectory owner is missing')
     return info
 
 
@@ -184,7 +178,7 @@ def _root(info: AppConversationInfo) -> str:
 def _store(
     info: AppConversationInfo, capture_id: UUID
 ) -> GoogleCloudArchive | S3Archive:
-    return _configured_store(f'{_root(info)}/{capture_id.hex}/journal')
+    return _configured_store(f'{_root(info)}/{capture_id.hex}')
 
 
 def _configured_store(prefix: str) -> GoogleCloudArchive | S3Archive:
@@ -197,7 +191,7 @@ def _configured_store(prefix: str) -> GoogleCloudArchive | S3Archive:
         return GoogleCloudArchive(
             get_gcs_archive_client().bucket(event_store.bucket_name), prefix
         )
-    raise _capture_disabled('Trajectory storage is disabled')
+    raise _gone('Trajectory storage is disabled')
 
 
 def _check_capture(info: AppConversationInfo, capture_id: UUID, *, claim: bool) -> None:

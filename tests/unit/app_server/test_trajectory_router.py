@@ -115,7 +115,6 @@ async def test_rotated_sandbox_key_is_denied_by_receiver(monkeypatch):
         )
     assert response.status_code == 401
     assert response.json()['detail'] == 'Invalid session API key'
-    assert trajectory_router.TRAJECTORY_ERROR_HEADER not in response.headers
 
 
 @pytest.mark.asyncio
@@ -140,22 +139,21 @@ async def test_trajectory_writes_require_a_sandbox_session_key(
         )
     assert response.status_code == 401
     assert response.json()['detail'] == 'X-Session-API-Key header is required'
-    assert trajectory_router.TRAJECTORY_ERROR_HEADER not in response.headers
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('enabled', 'lookup', 'status', 'marker'),
+    ('enabled', 'lookup', 'status'),
     [
-        ('false', 'owned', 404, 'capture-disabled'),
-        ('true', 'unsupported_store', 404, 'capture-disabled'),
-        ('true', 'missing_owner', 404, None),
-        ('true', 'missing_conversation', 503, None),
-        ('true', 'wrong_sandbox', 401, None),
+        ('false', 'owned', 410),
+        ('true', 'unsupported_store', 410),
+        ('true', 'missing_owner', 410),
+        ('true', 'missing_conversation', 503),
+        ('true', 'wrong_sandbox', 401),
     ],
 )
-async def test_disabled_capture_is_marked_for_the_sender(
-    enabled, lookup, status, marker, monkeypatch
+async def test_unstorable_uploads_tell_the_sender_to_stop(
+    enabled, lookup, status, monkeypatch
 ):
     if lookup == 'unsupported_store':
         pytest.importorskip('openhands.agent_server.persistence.trajectory_batches')
@@ -195,7 +193,6 @@ async def test_disabled_capture_is_marked_for_the_sender(
         )
 
     assert response.status_code == status
-    assert response.headers.get(trajectory_router.TRAJECTORY_ERROR_HEADER) == marker
     assert lookups == ([] if enabled == 'false' else [conversation])
 
 
@@ -433,8 +430,7 @@ async def test_sdk_drains_into_cloud_with_existing_auth_scope(
     async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
         monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', 'false')
         disabled = await client.get(f'{root}/journal')
-        assert disabled.status_code == 404
-        assert publisher.capture_disabled(disabled)
+        assert disabled.status_code == 410
         monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', 'true')
         async with slots:
             busy = await client.get(f'{root}/journal')

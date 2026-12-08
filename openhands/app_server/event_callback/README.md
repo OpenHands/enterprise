@@ -34,8 +34,8 @@ server uploads sealed journal batches to `trajectory_router.py`:
 Requests authenticate with the sandbox session key and must name a conversation
 of that sandbox. Objects go to the configured GCS or S3 event store with
 conditional writes under
-`users/<owner>/trajectories/<conversation_hex>/<capture_hex>/journal/`. The
+`users/<owner>/trajectories/<conversation_hex>/<capture_hex>/`. The
 first write claims `users/<owner>/trajectories/<conversation_hex>/lineage/capture.json`;
-another capture of the same conversation gets HTTP 409. When capture is off or
-the event store is neither GCS nor S3, the receiver answers 404 with
-`X-OpenHands-Trajectory-Error: capture-disabled` so the sender stops.
+another capture of the same conversation gets HTTP 409. When capture is off,
+the event store is neither GCS nor S3, or the conversation has no owner, the
+receiver answers 410 so the sender stops.
