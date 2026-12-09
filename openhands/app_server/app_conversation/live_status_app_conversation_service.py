@@ -175,6 +175,7 @@ from openhands.app_server.settings.provider_connections import (
 )
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
+    canonical_sandbox_grouping_strategy,
     grouped_workspace_dir,
 )
 from openhands.app_server.settings.verification_requirement import (
@@ -723,9 +724,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     export_lock_refresh_interval_seconds: int = 30
     export_lock_required: bool | None = None
     enable_child_conversation_launcher: bool = False
-    # Deployment-configured default grouping strategy, used when the launched
-    # Agent Profile sets no ``sandbox_grouping_strategy``. See
-    # ``_get_sandbox_grouping_strategy``.
+    # Deployment-configured default grouping strategy, used only by a launch
+    # that resolved no Agent Profile. See ``_get_sandbox_grouping_strategy``.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
 
     def _maybe_append_shallow_clone_context(
@@ -811,16 +811,22 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     async def _get_sandbox_grouping_strategy(
         self, profile_sandbox: AgentProfileSandboxSpec | None = None
     ) -> SandboxGroupingStrategy:
-        """Get the effective sandbox grouping strategy.
+        """Get the effective sandbox option, one of the two.
 
-        Precedence: the strategy of the Agent Profile the launch resolved
-        (``profile_sandbox``), else this service's deployment-configured
-        default (``self.sandbox_grouping_strategy``, set via
-        ``LiveStatusAppConversationServiceInjector``), else ``NO_GROUPING``.
+        A launch that resolved an Agent Profile (``profile_sandbox`` carries
+        its id) uses that profile's option, and a profile that has not chosen
+        starts a new sandbox. Only a launch that resolved no profile uses this
+        service's deployment-configured default
+        (``self.sandbox_grouping_strategy``, set via
+        ``LiveStatusAppConversationServiceInjector``). Either way the result is
+        ``NO_GROUPING`` or ``GROUP_BY_NEWEST``.
         """
+        if profile_sandbox is not None and profile_sandbox.profile_id is not None:
+            chosen = profile_sandbox.grouping_strategy
+        else:
+            chosen = self.sandbox_grouping_strategy
         return (
-            (profile_sandbox.grouping_strategy if profile_sandbox else None)
-            or self.sandbox_grouping_strategy
+            canonical_sandbox_grouping_strategy(chosen)
             or SandboxGroupingStrategy.NO_GROUPING
         )
 
@@ -1146,11 +1152,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_grouping_strategy = getattr(
                 user, 'active_agent_profile_sandbox_grouping_strategy', None
             )
+            launched_profile = getattr(user, 'active_agent_profile_id', None)
             profile_sandbox = AgentProfileSandboxSpec(
                 spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None,
                 grouping_strategy=(
                     profile_grouping_strategy
                     if isinstance(profile_grouping_strategy, SandboxGroupingStrategy)
+                    else None
+                ),
+                profile_id=(
+                    launched_profile
+                    if isinstance(launched_profile, str) and launched_profile
                     else None
                 ),
             )
@@ -1777,10 +1789,21 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 result[stored_conversation.sandbox_id].append(stored_conversation.id)
         return result
 
+    async def find_sandbox_to_share(
+        self, profile_sandbox: AgentProfileSandboxSpec
+    ) -> SandboxInfo | None:
+        """The running sandbox a launch with this profile would join, if any.
+
+        For a caller that needs the sandbox before it starts a conversation,
+        such as the sandbox API. None when the profile starts a new sandbox, or
+        when no running sandbox is compatible.
+        """
+        return await self._find_running_sandbox_for_user(profile_sandbox)
+
     async def _find_running_sandbox_for_user(
         self, profile_sandbox: AgentProfileSandboxSpec | None = None
     ) -> SandboxInfo | None:
-        """Find a running sandbox for the current user based on the grouping strategy.
+        """Find the running sandbox a launch joins, when its option is to share.
 
         Args:
             profile_sandbox: The launch's resolved Agent Profile, which may set
@@ -1809,6 +1832,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # client that started it (an automation run, the SDK), which may
             # delete it at any moment, along with any conversation packed into
             # it. Sandboxes that predate ``started_by`` stay eligible.
+            # Only a sandbox started with the same Agent Profile is compatible:
+            # the profile decides the image. A launch without a profile joins
+            # only sandboxes started without one.
+            profile_id = profile_sandbox.profile_id if profile_sandbox else None
             running_sandboxes = []
             page_id = None
             while True:
@@ -1822,6 +1849,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         and sandbox.created_by_user_id == user_id
                         and sandbox.credential_org_id == credential_org_id
                         and sandbox.started_by != SandboxStartedBy.SANDBOX_API
+                        and sandbox.agent_profile_id == profile_id
                     ):
                         running_sandboxes.append(sandbox)
 
@@ -1832,10 +1860,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             if not running_sandboxes:
                 return None
 
-            # Apply the grouping strategy
-            return await self._select_sandbox_by_strategy(
-                running_sandboxes, sandbox_grouping_strategy
-            )
+            return await self._select_newest_usable_sandbox(running_sandboxes)
 
         except Exception as e:
             _logger.warning(
@@ -1843,20 +1868,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
             return None
 
-    async def _select_sandbox_by_strategy(
-        self,
-        running_sandboxes: list[SandboxInfo],
-        sandbox_grouping_strategy: SandboxGroupingStrategy,
+    async def _select_newest_usable_sandbox(
+        self, running_sandboxes: list[SandboxInfo]
     ) -> SandboxInfo | None:
-        """Select a sandbox from the list based on the configured grouping strategy.
+        """Select the newest of the sandboxes a new conversation can still join.
 
         Args:
-            running_sandboxes: List of running sandboxes for the user
-            sandbox_grouping_strategy: The strategy to use for selection
+            running_sandboxes: Running sandboxes the launch is compatible with
 
         Returns:
-            Selected sandbox based on the strategy, or None if no sandbox is available
-            (e.g., all sandboxes have reached max_num_conversations_per_sandbox)
+            The most recently created sandbox with room, or None if no sandbox
+            is available (e.g., all sandboxes have reached
+            max_num_conversations_per_sandbox)
         """
         # Get conversation counts for filtering by max_num_conversations_per_sandbox
         sandbox_conversation_counts = await self._get_conversation_counts_by_sandbox(
@@ -1891,28 +1914,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if current_sandboxes:
             available_sandboxes = current_sandboxes
 
-        if sandbox_grouping_strategy == SandboxGroupingStrategy.ADD_TO_ANY:
-            # Return the first available sandbox
-            return available_sandboxes[0]
-
-        elif sandbox_grouping_strategy == SandboxGroupingStrategy.GROUP_BY_NEWEST:
-            # Return the most recently created sandbox
-            return max(available_sandboxes, key=lambda s: s.created_at)
-
-        elif sandbox_grouping_strategy == SandboxGroupingStrategy.LEAST_RECENTLY_USED:
-            # Return the least recently created sandbox (oldest)
-            return min(available_sandboxes, key=lambda s: s.created_at)
-
-        elif sandbox_grouping_strategy == SandboxGroupingStrategy.FEWEST_CONVERSATIONS:
-            # Return the one with fewest conversations
-            return min(
-                available_sandboxes,
-                key=lambda s: sandbox_conversation_counts.get(s.id, 0),
-            )
-
-        else:
-            # Default fallback - return first sandbox
-            return available_sandboxes[0]
+        return max(available_sandboxes, key=lambda s: s.created_at)
 
     async def _get_conversation_counts_by_sandbox(
         self, sandbox_ids: list[str]
@@ -2029,6 +2031,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 if requested_spec_id is None
                 else None
             )
+            if requested_spec_id is None and (
+                await self._get_sandbox_grouping_strategy(profile_sandbox)
+                != SandboxGroupingStrategy.NO_GROUPING
+            ):
+                # The launch asked to share: say whether it had to start a new
+                # sandbox instead, so the user can be told.
+                task.sandbox_reuse_fallback = sandbox is None
             if sandbox is None:
                 # No running sandbox found, start a new one
 
@@ -5110,9 +5119,10 @@ class LiveStatusAppConversationServiceInjector(AppConversationServiceInjector):
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = Field(
         default=None,
         description=(
-            'Deployment-wide default sandbox grouping strategy, used when the '
-            'launched Agent Profile does not set one. Falls back to '
-            'NO_GROUPING when unset.'
+            'Deployment-wide default sandbox grouping strategy, used by a '
+            'launch that resolves no Agent Profile. Falls back to NO_GROUPING '
+            'when unset. Any strategy other than NO_GROUPING means '
+            'GROUP_BY_NEWEST.'
         ),
     )
 

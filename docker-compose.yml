@@ -92,8 +92,6 @@ services:
       SANDBOX_CONTAINER_URL_PATTERN: ${WEB_URL:-http://localhost:${APP_PORT:-9043}}/runtime/{sandbox_id}/{port}
       # The app reaches sandboxes through the proxy on the Docker network.
       SANDBOX_INTERNAL_URL: http://proxy
-      # New conversations share the running sandbox with the fewest conversations.
-      OH_APP_CONVERSATION_SANDBOX_GROUPING_STRATEGY: ${OH_APP_CONVERSATION_SANDBOX_GROUPING_STRATEGY:-FEWEST_CONVERSATIONS}
       OH_AGENT_SERVER_ENV: '{"AGENT_SERVER_PORT": "8000"}'
       AUTOMATION_SERVICE_URL: http://automation-server:8000/api/automation
       # This value must match AUTOMATION_SERVICE_KEY on automation-server.

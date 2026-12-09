@@ -61,9 +61,14 @@ class AgentProfileSandboxSpec(BaseModel):
 
     ``grouping_strategy`` is that profile's own. The conversation start reads
     it before a sandbox is started; ``start_sandbox`` does not use it.
+
+    ``profile_id`` is the profile itself, None when the launch resolved none.
+    ``start_sandbox`` records it on the sandbox, and a later launch that shares
+    sandboxes joins only one started with the same profile.
     """
 
     model_config = ConfigDict(frozen=True)
 
     spec_id: str | None
     grouping_strategy: SandboxGroupingStrategy | None = None
+    profile_id: str | None = None

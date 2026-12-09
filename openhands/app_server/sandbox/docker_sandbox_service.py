@@ -262,6 +262,7 @@ class DockerSandboxService(ManagedSandboxService):
                 created_by_user_id=stored_sandbox.created_by_user_id,
                 credential_org_id=stored_sandbox.credential_org_id,
                 started_by=sandbox_started_by(stored_sandbox),
+                agent_profile_id=stored_sandbox.agent_profile_id,
                 sandbox_spec_id=stored_sandbox.sandbox_spec_id,
                 status=SandboxStatus.MISSING,
                 session_api_key=None,
@@ -319,6 +320,7 @@ class DockerSandboxService(ManagedSandboxService):
             created_by_user_id=stored_sandbox.created_by_user_id,
             credential_org_id=stored_sandbox.credential_org_id,
             started_by=sandbox_started_by(stored_sandbox),
+            agent_profile_id=stored_sandbox.agent_profile_id,
             sandbox_spec_id=stored_sandbox.sandbox_spec_id,
             status=status,
             session_api_key=session_api_key,
@@ -580,6 +582,7 @@ class DockerSandboxService(ManagedSandboxService):
             created_by_user_id=user_id,
             credential_org_id=credential_org_id,
             started_by=started_by.value,
+            agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
             sandbox_spec_id=sandbox_spec.id,
             session_api_key_hash=hash_session_api_key(session_api_key),
         )

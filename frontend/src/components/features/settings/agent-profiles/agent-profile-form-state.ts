@@ -89,8 +89,29 @@ export interface AgentProfileFormState {
   acpModel: string;
   /** ``sandbox.spec_id``; ``null`` = the deployment default image. */
   sandboxSpecId: string | null;
-  /** ``sandbox_grouping_strategy``; ``null`` = the deployment default. */
-  sandboxGroupingStrategy: SandboxGroupingStrategy | null;
+  /** ``sandbox_grouping_strategy``, as one of the two options offered. */
+  sandboxGroupingStrategy: SandboxOption;
+}
+
+/**
+ * The two sandbox options a profile offers: a new sandbox (the default), or a
+ * new workspace in an existing sandbox.
+ */
+export type SandboxOption = Extract<
+  SandboxGroupingStrategy,
+  "NO_GROUPING" | "GROUP_BY_NEWEST"
+>;
+
+/**
+ * The option a stored strategy means. A profile that has not chosen starts a
+ * new sandbox; any strategy that shared sandboxes is the sharing option.
+ */
+export function sandboxOptionFromStrategy(
+  strategy: SandboxGroupingStrategy | null | undefined,
+): SandboxOption {
+  return strategy && strategy !== "NO_GROUPING"
+    ? "GROUP_BY_NEWEST"
+    : "NO_GROUPING";
 }
 
 export interface AgentProfileFormDeps {
@@ -139,7 +160,7 @@ export function newAgentProfileFormState(
     acpCommandText: "",
     acpModel: "",
     sandboxSpecId: null,
-    sandboxGroupingStrategy: null,
+    sandboxGroupingStrategy: "NO_GROUPING",
   };
 }
 
@@ -175,7 +196,9 @@ export function agentProfileFormStateFromProfile(
     secretsMode: secrets.mode,
     secretsSelected: secrets.selected,
     sandboxSpecId: profile.sandbox?.spec_id ?? null,
-    sandboxGroupingStrategy: profile.sandbox_grouping_strategy ?? null,
+    sandboxGroupingStrategy: sandboxOptionFromStrategy(
+      profile.sandbox_grouping_strategy,
+    ),
   };
 
   if (profile.agent_kind === "acp") {

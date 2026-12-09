@@ -1345,8 +1345,9 @@ class TestPersistedVsResolvedSettingsView:
     async def test_resolved_load_carries_the_profile_grouping_strategy(
         self, async_session_maker, patch_agent_routes
     ):
-        """The launch view carries the active profile's sandbox grouping
-        strategy; the persisted view never does."""
+        """The launch view carries the active profile's sandbox option, a
+        retired sharing strategy as the one sharing option; the persisted view
+        never does."""
         org_id = patch_agent_routes
         await self._setup_active_profile(
             async_session_maker,
@@ -1366,7 +1367,7 @@ class TestPersistedVsResolvedSettingsView:
         assert persisted is not None
         assert (
             resolved.active_agent_profile_sandbox_grouping_strategy
-            == SandboxGroupingStrategy.LEAST_RECENTLY_USED
+            == SandboxGroupingStrategy.GROUP_BY_NEWEST
         )
         assert persisted.active_agent_profile_sandbox_grouping_strategy is None
 
@@ -2583,7 +2584,7 @@ class TestProfileSandboxGroupingStrategy:
     async def test_save_keeps_a_grouping_strategy_without_a_sandbox_spec(
         self, patch_agent_routes, scope
     ):
-        await _save('reviewer', scope=scope, grouping_strategy='FEWEST_CONVERSATIONS')
+        await _save('reviewer', scope=scope, grouping_strategy='GROUP_BY_NEWEST')
 
         detail = await get_agent_profile(
             name='reviewer',
@@ -2592,8 +2593,22 @@ class TestProfileSandboxGroupingStrategy:
             user_id=str(USER_ID),
         )
 
-        assert detail.profile.sandbox_grouping_strategy == 'FEWEST_CONVERSATIONS'
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
         assert detail.profile.sandbox is None
+
+    @pytest.mark.asyncio
+    async def test_save_stores_a_retired_sharing_strategy_as_the_sharing_option(
+        self, patch_agent_routes
+    ):
+        # Arrange / Act: a client that edits an older profile sends its stored
+        # strategy back.
+        await _save('reviewer', grouping_strategy='FEWEST_CONVERSATIONS')
+
+        # Assert
+        detail = await get_agent_profile(
+            name='reviewer', effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
 
     @pytest.mark.asyncio
     async def test_save_rejects_a_grouping_strategy_the_deployment_does_not_know(

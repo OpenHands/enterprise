@@ -74,6 +74,7 @@ class StoredAppConversationStartTask(Base):
     app_conversation_id: Mapped[UUID | None] = mapped_column(nullable=True)
     sandbox_id: Mapped[str | None] = mapped_column(String, nullable=True)
     sandbox_from_warm_pool: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    sandbox_reuse_fallback: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     agent_server_url: Mapped[str | None] = mapped_column(String, nullable=True)
     title_generation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     git_provider_id: Mapped[int | None] = mapped_column(

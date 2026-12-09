@@ -65,6 +65,7 @@ class ProcessInfo(BaseModel):
     created_at: datetime
     sandbox_spec_id: str
     started_by: SandboxStartedBy | None = None
+    agent_profile_id: str | None = None
 
     model_config = ConfigDict(frozen=True)
 
@@ -239,6 +240,7 @@ class ProcessSandboxService(SandboxService):
             id=sandbox_id,
             created_by_user_id=process_info.user_id,
             started_by=process_info.started_by,
+            agent_profile_id=process_info.agent_profile_id,
             sandbox_spec_id=process_info.sandbox_spec_id,
             status=status,
             session_api_key=session_api_key,
@@ -362,6 +364,7 @@ class ProcessSandboxService(SandboxService):
             created_at=utc_now(),
             sandbox_spec_id=sandbox_spec.id,
             started_by=started_by,
+            agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
         )
         _processes[sandbox_id] = process_info
 
