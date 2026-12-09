@@ -1192,6 +1192,62 @@ class TestSandboxLifecycle:
         assert result is False
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('runtime_statuses', 'resume_status', 'expected'),
+        [
+            # Same pod: no /resume call at all.
+            (['running'], None, 'already_active'),
+            (['starting'], None, 'already_active'),
+            # This call moved the runtime: a new pod.
+            (['paused'], 200, 'resumed'),
+            (['error'], 200, 'resumed'),
+            # A concurrent resume won the transition: this call changed nothing.
+            (['paused', 'starting'], 409, 'already_active'),
+            # This call's /resume went through though its response failed.
+            (['paused', 'starting'], 500, 'resumed'),
+            (['stopped'], None, 'not_found'),
+        ],
+    )
+    async def test_resume_reports_whether_it_moved_the_runtime(
+        self, remote_sandbox_service, runtime_statuses, resume_status, expected
+    ):
+        """The outcome comes from the decision point itself (OHE-4328), and the
+        bool API keeps answering as before."""
+        from openhands.app_server.sandbox.sandbox_service import SandboxResumeOutcome
+
+        for call in ('outcome', 'bool'):
+            remote_sandbox_service.httpx_client.request.reset_mock()
+            remote_sandbox_service._get_stored_sandbox = AsyncMock(
+                return_value=create_stored_sandbox(session_api_key_hash='h')
+            )
+            remote_sandbox_service._get_runtime = AsyncMock(
+                side_effect=[create_runtime_data(status=s) for s in runtime_statuses]
+            )
+            remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+            if resume_status == 409:
+                response = _conflict_response(
+                    'Runtime runtime-456 could not resume because status was paused'
+                )
+            else:
+                response = MagicMock()
+                response.status_code = resume_status
+                response.json.return_value = {'session_api_key': 'rotated'}
+            remote_sandbox_service.httpx_client.request.return_value = response
+
+            if call == 'outcome':
+                outcome = await remote_sandbox_service.resume_sandbox_with_outcome(
+                    'test-sandbox-123'
+                )
+                assert outcome == SandboxResumeOutcome(expected)
+            else:
+                assert await remote_sandbox_service.resume_sandbox(
+                    'test-sandbox-123'
+                ) is (expected != 'not_found')
+            if resume_status is None:
+                remote_sandbox_service.httpx_client.request.assert_not_called()
+                remote_sandbox_service.pause_old_sandboxes.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_resume_conflict_raises_structured_409(self, remote_sandbox_service):
         """A genuine runtime conflict surfaces as a structured 409."""
         stored_sandbox = create_stored_sandbox(session_api_key_hash='existing-hash')
