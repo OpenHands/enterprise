@@ -7,7 +7,7 @@ validate keys and values and authorize the member.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
 from sqlalchemy import (
@@ -31,10 +31,10 @@ from storage.org_canvas_app_store import (
 
 # The most an app may store for one member, or for the organization's shared
 # keys: keys, and bytes of compact UTF-8 JSON.
-MAX_STORAGE_KEYS = 1000
-MAX_STORAGE_BYTES = 25 * 1024 * 1024
+MAX_STORAGE_KEYS: Final = 1000
+MAX_STORAGE_BYTES: Final = 25 * 1024 * 1024
 # The most bytes an app may store in one organization, all members together.
-MAX_APP_STORAGE_BYTES = 250 * 1024 * 1024
+MAX_APP_STORAGE_BYTES: Final = 250 * 1024 * 1024
 
 
 class OrgCanvasAppStorageKeyNotFoundError(Exception):

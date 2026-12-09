@@ -23,7 +23,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Final, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
@@ -88,19 +88,19 @@ from storage.org_store import OrgStore
 
 # The largest entrypoint an app may ship. Agent Canvas imports the whole file
 # into the page, and it is stored in the database.
-MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+MAX_BUNDLE_BYTES: Final = 16 * 1024 * 1024
 
 # The largest value an app may store under one key, JSON-encoded as UTF-8.
-MAX_STORAGE_VALUE_BYTES = 1024 * 1024
+MAX_STORAGE_VALUE_BYTES: Final = 1024 * 1024
 
 # A storage key: segments of letters, digits, '.', '_' and '-' joined by '/'.
-_STORAGE_KEY = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
-MAX_STORAGE_KEY_LENGTH = 256
+_STORAGE_KEY: Final = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
+MAX_STORAGE_KEY_LENGTH: Final = 256
 # Agent Canvas's local backend saves a segment as '<segment>.json', which must
 # fit a 255-byte file name, so a key stored here also works there. For the same
 # reason only the last segment may end in '.json': key 'a' is the file 'a.json'
 # there, so key 'a.json/b' could not sit next to it.
-MAX_STORAGE_KEY_SEGMENT_LENGTH = 250
+MAX_STORAGE_KEY_SEGMENT_LENGTH: Final = 250
 
 user_context_dependency = depends_user_context()
 
@@ -154,7 +154,7 @@ def _carries_credentials(source: str) -> bool:
 # the repository's maintainers can push those. A commit SHA is refused: the host
 # serves any commit of the repository's network by SHA, a fork's pull request
 # included. git clone --branch resolves branches and tags only.
-DEFAULT_ALLOWED_APP_SOURCES = 'github.com/OpenHands/extensions'
+DEFAULT_ALLOWED_APP_SOURCES: Final = 'github.com/OpenHands/extensions'
 
 
 def _allowed_app_sources() -> list[str]:
@@ -250,9 +250,7 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
         timeout=30,
     ).stdout.strip()
     return _FetchedApp(
-        manifest=manifest,
-        bundle=entrypoint.read_bytes(),
-        resolved_ref=resolved_ref,
+        manifest=manifest, bundle=entrypoint.read_bytes(), resolved_ref=resolved_ref
     )
 
 
@@ -674,8 +672,9 @@ async def put_org_canvas_app_storage_value(
     admin for ``scope=org``.
 
     422 when the value holds NaN, Infinity or a lone surrogate, which JSON
-    cannot store; 413 when the JSON-encoded value is larger than 1 MiB, 409
-    when the write would take the app past a key or byte limit.
+    cannot store; 413 when the JSON-encoded value is larger than
+    ``MAX_STORAGE_VALUE_BYTES``, 409 when the write would take the app past a
+    key or byte limit.
     """
     _check_storage_key(key)
     try:
@@ -690,7 +689,10 @@ async def put_org_canvas_app_storage_value(
     if len(encoded) > MAX_STORAGE_VALUE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail='The value is larger than 1 MiB.',
+            detail=(
+                'The value is larger than '
+                f'{MAX_STORAGE_VALUE_BYTES // (1024 * 1024)} MiB.'
+            ),
         )
     try:
         await _storage(org_id, name, scope, user_id).put(key, body.value, len(encoded))
