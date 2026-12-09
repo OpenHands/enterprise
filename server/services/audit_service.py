@@ -87,7 +87,8 @@ async def record_audit_event(
 ) -> None:
     """Record one change made by ``user_id`` in ``org_id``.
 
-    ``org_id`` is ``None`` for an instance-wide change by a super admin.
+    ``org_id`` is ``None`` for an instance-wide change by a super admin who is
+    acting in no organization.
 
     Never raises: a failed audit write must not fail the change it describes.
     Pass ``event_id`` when the same change can be reported twice (a retried

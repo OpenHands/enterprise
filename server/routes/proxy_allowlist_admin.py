@@ -7,13 +7,16 @@ connection test, OAuth install flow and call-tool route; MCP servers outside the
 list are still saved and used from sandboxes.
 
 Every endpoint requires ``Permission.MANAGE_PROXY_ALLOWLIST``, granted only to the
-``superadmin`` super role. Each change is recorded in the audit log.
+``superadmin`` super role. Each change is recorded in the audit log, under the
+organization the super admin is acting in (the request's effective org), so it
+shows up in that organization's audit events.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import (
     APIRouter,
@@ -26,7 +29,10 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 
+from openhands.app_server.user_auth import get_user_auth
 from server.auth.authorization import Permission, require_permission
+from server.auth.saas_user_auth import SaasUserAuth
+from server.logger import logger
 from server.routes.admin_pagination import (
     DEFAULT_PAGE_SIZE,
     LimitQuery,
@@ -168,6 +174,20 @@ def _changes(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+async def _acting_org_id(request: Request) -> UUID | None:
+    """The org the super admin is acting in, or ``None`` when there is none.
+
+    Runs after the change is made, so it must not fail the request.
+    """
+    try:
+        user_auth = await get_user_auth(request)
+        if isinstance(user_auth, SaasUserAuth):
+            return await user_auth.get_effective_org_id()
+    except Exception:
+        logger.exception('proxy_allowlist_audit_org_unresolved')
+    return None
+
+
 async def _audit(
     request: Request,
     user_id: str,
@@ -178,7 +198,7 @@ async def _audit(
     await record_audit_event(
         request,
         user_id=user_id,
-        org_id=None,
+        org_id=await _acting_org_id(request),
         action=action,
         category=CATEGORY_PROXY,
         target_type=TARGET_PROXY_ALLOWLIST_ENTRY,

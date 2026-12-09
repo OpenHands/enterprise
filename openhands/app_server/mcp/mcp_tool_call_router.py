@@ -134,16 +134,15 @@ async def call_mcp_tool(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=_unset_secrets_error(expansion.missing),
         )
-    request = (
-        await prepare_probe_request(
-            MCPTestRequestBody(
-                name=server_name,
-                server=expansion.server,
-                timeout=_TOOL_CALL_TIMEOUT_SECONDS,
-            ),
-            settings,
-        )
-    ).model_copy(update={'tool_call': tool_call})
+    request = await prepare_probe_request(
+        MCPTestRequestBody(
+            name=server_name,
+            server=expansion.server,
+            timeout=_TOOL_CALL_TIMEOUT_SECONDS,
+            tool_call=tool_call,
+        ),
+        settings,
+    )
 
     loop = asyncio.get_running_loop()
     response = _scrub_secrets(

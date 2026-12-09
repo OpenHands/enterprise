@@ -43,9 +43,9 @@ route therefore:
   including their IPv4-mapped and NAT64 forms, are refused. Self-hosted
   deployments with MCP servers on an internal network list those networks in
   ``MCP_PROBE_ALLOWED_CIDRS``;
-- performs nothing beyond the MCP handshake and ``tools/list`` and never echoes
-  response bodies: only the SDK's condensed error string, scrubbed of secrets,
-  reaches the client;
+- performs nothing beyond the MCP handshake and ``tools/list`` (plus an optional
+  caller-chosen tool call) and never echoes response bodies: only the SDK's
+  condensed error string, scrubbed of secrets, reaches the client;
 - inherits the app-wide per-client request rate limit (``RateLimitMiddleware``).
 
 ``_check_probe_target`` repeats the address policy before probing only to
@@ -69,6 +69,7 @@ from openhands.agent_server.mcp_router import (
     MCPTestFailure,
     MCPTestRequest,
     MCPTestResponse,
+    MCPToolCallSpec,
     _probe_mcp_server,
 )
 from openhands.app_server.config import depends_user_context
@@ -144,6 +145,13 @@ class MCPTestRequestBody(BaseModel):
         gt=0,
         le=120,
         description='Seconds to wait for connection + tools/list to complete.',
+    )
+    tool_call: MCPToolCallSpec | None = Field(
+        default=None,
+        description=(
+            'Optional read-only tool to invoke after listing succeeds; its '
+            'outcome is reported in `tool_result` without affecting `ok`.'
+        ),
     )
 
 

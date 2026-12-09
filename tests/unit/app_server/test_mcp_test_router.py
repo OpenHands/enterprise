@@ -278,7 +278,7 @@ def test_listed_network_does_not_open_other_private_ranges(probe, resolve, monke
     probe.assert_not_called()
 
 
-def test_ignores_tool_call_requests(probe):
+def test_forwards_tool_call_requests_to_the_probe(probe):
     client = _client(settings=None)
 
     response = client.post(
@@ -290,7 +290,9 @@ def test_ignores_tool_call_requests(probe):
     )
 
     assert response.status_code == 200
-    assert _probed_request(probe).tool_call is None
+    tool_call = _probed_request(probe).tool_call
+    assert tool_call is not None
+    assert tool_call.name == 'whoami'
 
 
 def test_reports_oauth_servers_as_untestable(probe):

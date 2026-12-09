@@ -280,7 +280,21 @@ async def test_delete_removes_the_entry_at_once(client, as_super_admin):
         await ensure_proxy_url_allowed('https://mcp.corp.example/mcp', PURPOSE_MCP)
 
 
-async def test_changes_are_audited_without_an_org(client, as_super_admin, audit):
+@pytest.fixture
+def acting_org(monkeypatch):
+    org_id = uuid.uuid4()
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_effective_org_id = AsyncMock(return_value=org_id)
+    monkeypatch.setattr(
+        'server.routes.proxy_allowlist_admin.get_user_auth',
+        AsyncMock(return_value=user_auth),
+    )
+    return org_id
+
+
+async def test_changes_are_audited_in_the_acting_org(
+    client, as_super_admin, audit, acting_org
+):
     created = (await client.post(BASE, json=ENTRY)).json()
     await client.put(f'{BASE}/{created["id"]}', json={**ENTRY, 'enabled': False})
     await client.delete(f'{BASE}/{created["id"]}')
@@ -290,7 +304,7 @@ async def test_changes_are_audited_without_an_org(client, as_super_admin, audit)
     assert updated_call.kwargs['action'] == 'instance.proxy_allowlist.updated'
     assert deleted_call.kwargs['action'] == 'instance.proxy_allowlist.deleted'
     for call in audit.await_args_list:
-        assert call.kwargs['org_id'] is None
+        assert call.kwargs['org_id'] == acting_org
         assert call.kwargs['user_id'] == ADMIN_ID
         assert call.kwargs['target_id'] == str(created['id'])
         assert call.kwargs['target_name'] == 'https://mcp.corp.example:443/mcp'
@@ -307,6 +321,30 @@ async def test_changes_are_audited_without_an_org(client, as_super_admin, audit)
     }
 
 
+async def test_changes_are_audited_without_an_org_when_none_resolves(
+    client, as_super_admin, audit
+):
+    await client.post(BASE, json=ENTRY)
+
+    assert audit.await_args.kwargs['org_id'] is None
+
+
+async def test_a_failing_org_lookup_does_not_fail_the_change(
+    client, as_super_admin, audit, monkeypatch
+):
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_effective_org_id = AsyncMock(side_effect=RuntimeError('boom'))
+    monkeypatch.setattr(
+        'server.routes.proxy_allowlist_admin.get_user_auth',
+        AsyncMock(return_value=user_auth),
+    )
+
+    response = await client.post(BASE, json=ENTRY)
+
+    assert response.status_code == 201
+    assert audit.await_args.kwargs['org_id'] is None
+
+
 async def test_a_save_that_changes_nothing_is_not_audited(
     client, as_super_admin, audit
 ):
@@ -321,17 +359,22 @@ async def test_a_save_that_changes_nothing_is_not_audited(
 
 
 async def test_the_recorded_event_reaches_the_audit_table(
-    async_session_maker, as_super_admin, monkeypatch
+    async_session_maker, create_org, as_super_admin, monkeypatch
 ):
-    monkeypatch.setattr(
-        'storage.audit_event_store.a_session_maker', async_session_maker
-    )
+    for module in ('audit_event_store', 'org_store', 'org_member_store'):
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    org = create_org()
     user_auth = MagicMock(spec=SaasUserAuth)
     user_auth.get_auth_type.return_value = AuthType.COOKIE
     user_auth.get_user_email = AsyncMock(return_value='root@acme.org')
     user_auth.is_service_account.return_value = False
     monkeypatch.setattr(
         'server.services.audit_service.get_user_auth',
+        AsyncMock(return_value=user_auth),
+    )
+    user_auth.get_effective_org_id = AsyncMock(return_value=org.id)
+    monkeypatch.setattr(
+        'server.routes.proxy_allowlist_admin.get_user_auth',
         AsyncMock(return_value=user_auth),
     )
     invalidate_allowlist_cache()
@@ -345,7 +388,7 @@ async def test_the_recorded_event_reaches_the_audit_table(
     async with async_session_maker() as session:
         [event] = (await session.execute(select(AuditEvent))).scalars().all()
     assert event.action == 'instance.proxy_allowlist.created'
-    assert event.org_id is None
+    assert event.org_id == org.id
     assert str(event.actor_user_id) == ADMIN_ID
     assert event.actor_email == 'root@acme.org'
     assert event.target_id == str(created['id'])

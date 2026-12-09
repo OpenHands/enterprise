@@ -34,9 +34,14 @@ from openhands.app_server.mcp.ssrf_guard import (
     is_address_allowed,
 )
 
+PROXY_ENVS = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')
+
 
 @pytest.fixture(autouse=True)
 def guard(monkeypatch):
+    for name in PROXY_ENVS:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
     monkeypatch.delenv(ALLOW_LOCAL_TARGETS_ENV, raising=False)
     monkeypatch.delenv(ALLOWED_CIDRS_ENV, raising=False)
     install_connect_guard()
@@ -178,6 +183,42 @@ def test_the_development_switch_turns_the_guard_off(mcp_server_port, monkeypatch
     result = _probe(f'http://127.0.0.1:{mcp_server_port}/mcp')
 
     assert isinstance(result, MCPTestSuccess)
+
+
+def test_connects_to_a_configured_proxy_on_a_private_address(listener, monkeypatch):
+    monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{listener.port}')
+
+    stream = asyncio.run(_connect('127.0.0.1', listener.port))
+
+    assert stream is not None
+
+
+def test_a_proxy_setting_does_not_open_other_ports_on_the_proxy_host(
+    listener, monkeypatch
+):
+    monkeypatch.setenv('HTTPS_PROXY', f'http://127.0.0.1:{listener.port + 1}')
+
+    with pytest.raises(httpcore2.ConnectError, match='cannot be probed'):
+        asyncio.run(_connect('127.0.0.1', listener.port))
+
+
+def test_a_proxy_setting_does_not_open_other_hosts(monkeypatch):
+    monkeypatch.setenv('HTTPS_PROXY', 'http://10.20.30.40:3128')
+
+    with pytest.raises(httpcore2.ConnectError, match='cannot be probed'):
+        asyncio.run(_connect('10.20.30.41', 3128))
+
+
+def test_the_mcp_client_connects_to_the_configured_proxy(listener, monkeypatch):
+    # The MCP SDK's own client honours HTTP_PROXY: it connects to the proxy's
+    # private address, which the guard must not mistake for the MCP server's.
+    monkeypatch.setenv('HTTP_PROXY', f'http://127.0.0.1:{listener.port}')
+
+    result = _probe('http://mcp.example.com/mcp')
+
+    assert isinstance(result, MCPTestFailure)
+    assert 'cannot be probed' not in result.error
+    assert listener.connections >= 1
 
 
 @pytest.mark.parametrize(

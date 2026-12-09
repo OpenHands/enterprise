@@ -7,7 +7,8 @@ connections of its own (OAuth discovery, registration and token requests;
 redirects within an origin). So the guard sits where the connection is made.
 
 ``httpx2``, the HTTP client behind ``mcp`` / ``fastmcp``, runs on its own
-``httpcore2``. Nothing else in the app server uses it, so wrapping
+``httpcore2``. Only the MCP client stack uses it (the user-driven probe routes
+and the Tavily MCP proxy, whose host is public), so wrapping
 ``AutoBackend.connect_tcp`` there covers every MCP connection and no other
 traffic. The wrapper resolves the host once, refuses every address that is not
 a public unicast address, and connects to the address it checked. TLS still
@@ -19,6 +20,15 @@ Allowed destinations are public addresses plus the networks listed in
 deployments list the internal networks their MCP servers live on; do not list
 loopback or link-local ranges, which hold node and cloud metadata services.
 ``MCP_TEST_ALLOW_LOCAL_TARGETS=true`` turns the guard off for local development.
+
+An outbound proxy set in the environment (``HTTP_PROXY`` / ``HTTPS_PROXY`` /
+``ALL_PROXY``, which httpx2 honours) is permitted: the client then connects to
+the proxy instead of the MCP server, and the proxy usually has a private
+address. The proxy is operator configuration, so the guard lets connections to
+exactly its host and port through and the proxy resolves the MCP server and
+enforces its own destination policy. The proxy allowlist still applies to the
+MCP server URL. Hosts matched by ``NO_PROXY`` connect directly and are checked
+as usual.
 """
 
 import ipaddress
@@ -26,6 +36,8 @@ import os
 import socket
 from collections.abc import Iterable
 from functools import lru_cache
+from urllib.parse import urlsplit
+from urllib.request import getproxies
 
 import anyio
 import httpcore2
@@ -71,11 +83,31 @@ def is_address_allowed(address: _IPAddress) -> bool:
     return is_ip_allowed(str(candidate))
 
 
+def _configured_proxy_endpoints() -> set[tuple[str, int]]:
+    endpoints: set[tuple[str, int]] = set()
+    for scheme, proxy_url in getproxies().items():
+        if scheme == 'no':
+            continue
+        try:
+            parts = urlsplit(proxy_url if '://' in proxy_url else f'http://{proxy_url}')
+            port = parts.port or (443 if parts.scheme == 'https' else 80)
+        except ValueError:
+            continue
+        if parts.hostname:
+            endpoints.add((parts.hostname.lower(), port))
+    return endpoints
+
+
+def is_configured_proxy(host: str, port: int) -> bool:
+    return (host.lower(), port) in _configured_proxy_endpoints()
+
+
 def blocked_message(host: str, address: _IPAddress) -> str:
     return (
         f'MCP server host {host!r} resolves to {address}, which cannot be '
         'probed from the app server. Only public addresses are allowed unless '
-        f'the operator lists the network in {ALLOWED_CIDRS_ENV}.'
+        f'the operator lists the network in {ALLOWED_CIDRS_ENV}. An outbound '
+        'proxy set in HTTP_PROXY / HTTPS_PROXY is allowed automatically.'
     )
 
 
@@ -102,7 +134,7 @@ async def _guarded_connect_tcp(
     local_address: str | None = None,
     socket_options: Iterable | None = None,
 ) -> AsyncNetworkStream:
-    if guard_disabled():
+    if guard_disabled() or is_configured_proxy(host, port):
         return await _original_connect_tcp(
             self, host, port, timeout, local_address, socket_options
         )
