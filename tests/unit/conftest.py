@@ -252,6 +252,36 @@ def create_user(
 
 
 @pytest.fixture
+def create_org_member(
+    session_maker: sessionmaker, create_user: Callable[..., User]
+) -> Callable[..., OrgMember]:
+    """Factory for ``org_member`` rows: a new user joins ``org_id``.
+
+    The user gets ``user_id`` (or a fresh id) and, unless ``role_id`` is
+    given, a new role of their own.
+    """
+
+    def _create(org_id: UUID, user_id: UUID | None = None, **kwargs) -> OrgMember:
+        user = create_user(id=user_id or uuid.uuid4(), current_org_id=org_id)
+        kwargs.setdefault('llm_api_key', 'k')
+        kwargs.setdefault('status', 'active')
+        with session_maker() as session:
+            if 'role_id' not in kwargs:
+                role = Role(name=f'member-{uuid.uuid4().hex[:8]}', rank=3)
+                session.add(role)
+                session.flush()
+                kwargs['role_id'] = role.id
+            member = OrgMember(org_id=org_id, user_id=user.id, **kwargs)
+            session.add(member)
+            session.commit()
+            session.refresh(member)
+            session.expunge(member)
+        return member
+
+    return _create
+
+
+@pytest.fixture
 def oauth_v2_stores(async_session_maker: async_sessionmaker) -> Iterator[None]:
     """Point the stores behind background git-token reads at the test database."""
     jwt_svc = JwtService(

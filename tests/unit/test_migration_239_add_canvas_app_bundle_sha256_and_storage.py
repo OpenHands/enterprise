@@ -9,8 +9,6 @@ from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
-from storage.org_member import OrgMember
-from storage.role import Role
 from tests import postgres_testdb
 
 BOARD = b'export function activate() {}\n'
@@ -62,25 +60,10 @@ def _alembic(test_database: postgres_testdb.TestDatabase, *args: str) -> None:
 
 
 @pytest.fixture
-def member(session_maker, create_org, create_user):
+def member(create_org, create_org_member):
     """An org and one member of it: ``(org_id, user_id)``."""
     org_id = create_org().id
-    user_id = create_user(current_org_id=org_id).id
-    with session_maker() as session:
-        role = Role(name=f'member-{uuid.uuid4().hex[:8]}', rank=3)
-        session.add(role)
-        session.commit()
-        session.add(
-            OrgMember(
-                org_id=org_id,
-                user_id=user_id,
-                role_id=role.id,
-                llm_api_key='k',
-                status='active',
-            )
-        )
-        session.commit()
-    return org_id, user_id
+    return org_id, create_org_member(org_id).user_id
 
 
 def test_upgrade_records_the_sha256_of_each_existing_entrypoint(

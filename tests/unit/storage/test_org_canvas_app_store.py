@@ -9,7 +9,7 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from unittest.mock import patch
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
 from sqlalchemy import Insert, delete, insert, select, text
@@ -32,7 +32,6 @@ from storage.org_canvas_app_store import (
     canonical_source,
 )
 from storage.org_member import OrgMember
-from storage.role import Role
 
 ORG_ID = UUID('d4444444-4444-4444-4444-444444444444')
 ALICE = UUID('d5555555-5555-5555-5555-555555555555')
@@ -69,26 +68,10 @@ def store(async_session_maker, create_org):
 
 
 @pytest.fixture
-def members(store, session_maker, create_user):
+def members(store, create_org_member):
     """``org_member`` rows for Alice and Bob in ``ORG_ID``."""
-    with session_maker() as session:
-        role = Role(name=f'member-{uuid4().hex[:8]}', rank=3)
-        session.add(role)
-        session.commit()
-        role_id = role.id
     for user_id in (ALICE, BOB):
-        create_user(id=user_id, current_org_id=ORG_ID)
-        with session_maker() as session:
-            session.add(
-                OrgMember(
-                    org_id=ORG_ID,
-                    user_id=user_id,
-                    role_id=role_id,
-                    llm_api_key='k',
-                    status='active',
-                )
-            )
-            session.commit()
+        create_org_member(ORG_ID, user_id)
 
 
 async def _enabled(store: OrgCanvasAppStore, user_id: UUID) -> dict[str, bool]:

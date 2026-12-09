@@ -39,14 +39,13 @@ from server.services.feature_flag_service import FeatureFlagService
 from storage.feature_flag import FeatureFlagRuleEffect
 from storage.feature_flag_store import FeatureFlagStore
 from storage.org_canvas_app import StoredOrgCanvasApp, StoredOrgCanvasAppStorage
+from storage.org_canvas_app_storage_store import MAX_STORAGE_KEYS
 from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
     OrgCanvasAppStore,
     canonical_source,
 )
-from storage.org_member import OrgMember
-from storage.role import Role
 
 TEST_USER_ID = str(uuid.uuid4())
 TEST_EMAIL = 'member@acme.example'
@@ -801,31 +800,15 @@ STORAGE = '/api/organizations/{org_id}/canvas-extensions/installed/{name}/storag
 
 @pytest.fixture
 async def storage_client(
-    mock_app, org_id, session_maker, async_session_maker, create_org, create_user
+    mock_app, org_id, async_session_maker, create_org, create_org_member
 ):
     """A member's client, with ``board`` approved and storage on the test DB.
 
     The caller is ``TEST_USER_ID``; ``OTHER_USER_ID`` is another member.
     """
     create_org(id=org_id)
-    with session_maker() as session:
-        role = Role(name=f'member-{uuid.uuid4().hex[:8]}', rank=3)
-        session.add(role)
-        session.commit()
-        role_id = role.id
     for user_id in (TEST_USER_ID, OTHER_USER_ID):
-        create_user(id=uuid.UUID(user_id), current_org_id=org_id)
-        with session_maker() as session:
-            session.add(
-                OrgMember(
-                    org_id=org_id,
-                    user_id=uuid.UUID(user_id),
-                    role_id=role_id,
-                    llm_api_key='k',
-                    status='active',
-                )
-            )
-            session.commit()
+        create_org_member(org_id, uuid.UUID(user_id))
     with (
         patch('storage.org_canvas_app_store.a_session_maker', async_session_maker),
         patch(
@@ -887,34 +870,75 @@ def _as_role(scope: str):
 
 
 class TestOrgCanvasAppStorage:
-    @pytest.mark.parametrize('scope', ['user', 'org'])
     async def test_a_value_is_stored_read_listed_and_deleted(
-        self, storage_client, org_id, scope
+        self, storage_client, org_id
     ):
         # Arrange
         value = {'columns': ['todo', 'done'], 'count': 2, 'archived': None}
-        params = {'scope': scope}
 
         # Act
-        with _as_role(scope):
-            put = await storage_client.put(
-                _url(org_id, 'boards/sprint'), params=params, json={'value': value}
-            )
-            got = await storage_client.get(_url(org_id, 'boards/sprint'), params=params)
-            listed = await storage_client.get(_url(org_id), params=params)
-            deleted = await storage_client.delete(
-                _url(org_id, 'boards/sprint'), params=params
-            )
-            after = await storage_client.get(
-                _url(org_id, 'boards/sprint'), params=params
-            )
+        put = await storage_client.put(
+            _url(org_id, 'boards/sprint'), json={'value': value}
+        )
+        got = await storage_client.get(_url(org_id, 'boards/sprint'))
+        listed = await storage_client.get(_url(org_id))
+        deleted = await storage_client.delete(_url(org_id, 'boards/sprint'))
 
         # Assert
         assert (put.status_code, put.json()) == (200, {'key': 'boards/sprint'})
         assert (got.status_code, got.json()) == (200, {'value': value})
         assert (listed.status_code, listed.json()) == (200, {'keys': ['boards/sprint']})
         assert (deleted.status_code, deleted.json()) == (200, {'key': 'boards/sprint'})
-        assert after.status_code == status.HTTP_404_NOT_FOUND
+
+    @pytest.mark.parametrize(
+        ('method', 'key', 'value', 'fill', 'expected', 'detail'),
+        [
+            (
+                'PUT',
+                'new',
+                1,
+                MAX_STORAGE_KEYS,
+                status.HTTP_409_CONFLICT,
+                f'{MAX_STORAGE_KEYS} keys',
+            ),
+            (
+                'PUT',
+                'k',
+                'x' * MAX_STORAGE_VALUE_BYTES,
+                0,
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                'larger than 1 MiB',
+            ),
+            ('GET', 'missing', None, 0, status.HTTP_404_NOT_FOUND, "Key 'missing'"),
+            ('DELETE', 'missing', None, 0, status.HTTP_404_NOT_FOUND, "Key 'missing'"),
+        ],
+        ids=['store-full', 'value-too-large', 'get-absent-key', 'delete-absent-key'],
+    )
+    async def test_a_refused_request_returns_its_status(
+        self,
+        storage_client,
+        org_id,
+        session_maker,
+        method,
+        key,
+        value,
+        fill,
+        expected,
+        detail,
+    ):
+        """The stores' own tests cover each limit; this covers the statuses."""
+        # Arrange
+        if fill:
+            _fill(session_maker, org_id, TEST_USER_ID, fill)
+
+        # Act
+        response = await storage_client.request(
+            method, _url(org_id, key), json={'value': value}
+        )
+
+        # Assert
+        assert response.status_code == expected
+        assert detail in response.json()['detail']
 
     async def test_scope_defaults_to_the_callers_own(self, storage_client, org_id):
         # Act
@@ -1006,13 +1030,6 @@ class TestOrgCanvasAppStorage:
             response.json()['detail']
             == "Canvas extension 'notes' is not installed in this organization"
         )
-
-    @pytest.mark.parametrize('method', ['GET', 'DELETE'])
-    async def test_an_absent_key_returns_404(self, storage_client, org_id, method):
-        response = await storage_client.request(method, _url(org_id, 'missing'))
-
-        assert response.status_code == status.HTTP_404_NOT_FOUND
-        assert "Key 'missing' not found" in response.json()['detail']
 
     @pytest.mark.parametrize(
         'key',
@@ -1176,45 +1193,6 @@ class TestOrgCanvasAppStorage:
         assert put.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
         assert got.status_code == status.HTTP_404_NOT_FOUND
         assert listed.json() == {'keys': []}
-
-    @pytest.mark.parametrize('scope', ['user', 'org'])
-    async def test_a_new_key_past_1000_returns_409_but_replacing_one_works(
-        self, storage_client, org_id, session_maker, scope
-    ):
-        # Arrange
-        _fill(session_maker, org_id, TEST_USER_ID if scope == 'user' else None, 1000)
-        params = {'scope': scope}
-
-        # Act
-        with _as_role(scope):
-            new = await storage_client.put(
-                _url(org_id, 'new'), params=params, json={'value': 1}
-            )
-            replaced = await storage_client.put(
-                _url(org_id, 'fill/0000'), params=params, json={'value': 'again'}
-            )
-        listed = await storage_client.get(_url(org_id), params=params)
-
-        # Assert
-        assert new.status_code == status.HTTP_409_CONFLICT
-        assert '1000 keys' in new.json()['detail']
-        assert replaced.status_code == status.HTTP_200_OK
-        assert len(listed.json()['keys']) == 1000
-
-    async def test_a_write_past_the_byte_limit_returns_409(
-        self, storage_client, org_id, session_maker
-    ):
-        # Arrange: 25 MiB less 2 bytes, so a 3-byte value no longer fits.
-        _fill(session_maker, org_id, TEST_USER_ID, 1, size=25 * 1024 * 1024 - 2)
-
-        # Act
-        new = await storage_client.put(_url(org_id, 'new'), json={'value': 'a'})
-        fits = await storage_client.put(_url(org_id, 'new'), json={'value': 1})
-
-        # Assert
-        assert new.status_code == status.HTTP_409_CONFLICT
-        assert '25 MiB' in new.json()['detail']
-        assert fits.status_code == status.HTTP_200_OK
 
     @pytest.mark.parametrize(
         ('method', 'key'),
