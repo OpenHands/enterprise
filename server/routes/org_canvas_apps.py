@@ -99,9 +99,6 @@ MAX_STORAGE_KEY_LENGTH = 256
 # there, so key 'a.json/b' could not sit next to it.
 MAX_STORAGE_KEY_SEGMENT_LENGTH = 250
 
-# The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
-_ENTITY_TAG_CHARACTERS = re.compile(r'[\x21\x23-\x7e\x80-\xff]*')
-
 user_context_dependency = depends_user_context()
 
 
@@ -455,41 +452,13 @@ async def uninstall_org_canvas_app(
 def _none_match(if_none_match: str, etag: str) -> bool:
     """Whether an If-None-Match value names the entity tag ``"<etag>"``.
 
-    Follows RFC 9110 section 13.1.2: ``*`` names any current representation,
-    and tags compare weakly, so ``W/"x"`` names ``"x"`` too. A malformed
-    value names nothing.
+    As Starlette's StaticFiles: ``*`` names anything, and ``W/"x"`` names
+    ``"x"`` too.
     """
-    if if_none_match.strip(' \t') == '*':
+    if if_none_match.strip() == '*':
         return True
-    # One pass over the list, which may hold empty elements (RFC 9110 section
-    # 5.6.1). A regular expression here backtracks badly on long whitespace.
-    end = len(if_none_match)
-    named = False
-    position = _skip_whitespace(if_none_match, 0)
-    while position < end:
-        if if_none_match.startswith('W/', position):
-            position += 2
-            if not if_none_match.startswith('"', position):
-                return False
-        if if_none_match.startswith('"', position):
-            close = if_none_match.find('"', position + 1)
-            if close < 0 or not _ENTITY_TAG_CHARACTERS.fullmatch(
-                if_none_match, position + 1, close
-            ):
-                return False
-            named = named or if_none_match[position + 1 : close] == etag
-            position = _skip_whitespace(if_none_match, close + 1)
-        if position < end:
-            if if_none_match[position] != ',':
-                return False
-            position = _skip_whitespace(if_none_match, position + 1)
-    return named
-
-
-def _skip_whitespace(value: str, position: int) -> int:
-    while position < len(value) and value[position] in ' \t':
-        position += 1
-    return position
+    tags = [tag.strip().removeprefix('W/') for tag in if_none_match.split(',')]
+    return f'"{etag}"' in tags
 
 
 def _cache_headers(sha256: str) -> dict[str, str]:
@@ -693,7 +662,7 @@ async def put_org_canvas_app_storage_value(
             detail='The value is larger than 1 MiB.',
         )
     try:
-        await _storage(org_id, name, scope, user_id).put(key, body.value)
+        await _storage(org_id, name, scope, user_id).put(key, body.value, len(encoded))
     except OrgCanvasAppNotFoundError:
         raise _app_not_installed(name) from None
     except OrgCanvasAppStorageFullError as exc:

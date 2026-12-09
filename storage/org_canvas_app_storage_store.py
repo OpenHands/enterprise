@@ -6,8 +6,6 @@ validate keys and values and authorize the member.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -48,13 +46,6 @@ class OrgCanvasAppStorageFullError(Exception):
     """
 
 
-def _size(value: Any) -> int:
-    """Bytes of ``value`` as compact UTF-8 JSON."""
-    return len(
-        json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    )
-
-
 @dataclass
 class OrgCanvasAppStorageStore:
     """The keys app ``name`` stored for ``user_id``, or for the organization.
@@ -86,13 +77,9 @@ class OrgCanvasAppStorageStore:
             StoredOrgCanvasAppStorage.name == self.name,
         )
 
-    def _lock_key(self) -> int:
-        """A signed 64-bit advisory lock key for this app in this org."""
-        digest = hashlib.blake2b(
-            f'org_canvas_app_storage\0{self.org_id}\0{self.name}'.encode(),
-            digest_size=8,
-        ).digest()
-        return int.from_bytes(digest, 'big', signed=True)
+    def _lock_key(self) -> str:
+        """The advisory lock key of this app in this org, hashed by Postgres."""
+        return f'org_canvas_app_storage:{self.org_id}:{self.name}'
 
     async def _require_app(
         self, session: AsyncSession, *, hold: bool = False
@@ -158,15 +145,17 @@ class OrgCanvasAppStorageStore:
                 raise OrgCanvasAppStorageKeyNotFoundError(key)
             return row.value
 
-    async def put(self, key: str, value: Any) -> None:
+    async def put(self, key: str, value: Any, size: int) -> None:
         """Store ``value`` under ``key``, replacing what was there.
+
+        ``size`` is the bytes of ``value`` as compact UTF-8 JSON, which the
+        caller encoded to validate it.
 
         Raises ``OrgCanvasAppStorageFullError`` for a new key past
         ``MAX_STORAGE_KEYS``, or for a write that grows the owner's bytes past
         ``MAX_STORAGE_BYTES`` or the app's past ``MAX_APP_STORAGE_BYTES``.
         A write that does not grow them always works.
         """
-        size = _size(value)
         async with a_session_maker() as session:
             app = await self._require_app(session, hold=True)
             # Each transaction sees only committed rows, so two writes could
@@ -174,7 +163,7 @@ class OrgCanvasAppStorageStore:
             # the org take this lock first and run one at a time, and each
             # counts after the previous one committed.
             await session.execute(
-                text('SELECT pg_advisory_xact_lock(:lock_key)'),
+                text('SELECT pg_advisory_xact_lock(hashtext(:lock_key))'),
                 {'lock_key': self._lock_key()},
             )
             old_size = (
