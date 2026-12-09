@@ -16,7 +16,6 @@ from server.services.proxy_allowlist import (
 )
 from storage.org_member import OrgMember
 from storage.role import Role
-from storage.user import User
 from storage.user_settings import UserSettings
 from tests import postgres_testdb
 
@@ -118,20 +117,24 @@ def saved_servers(
         org = create_org(mcp_servers=org_listings)
         with session_maker() as session:
             role = Role(name=f'member-{uuid.uuid4().hex[:8]}', rank=2)
-            user = User(id=uuid.uuid4(), current_org_id=org.id)
-            session.add_all([role, user])
+            user_id = uuid.uuid4()
+            session.add(role)
+            session.execute(
+                text('INSERT INTO "user" (id, current_org_id) VALUES (:id, :org_id)'),
+                {'id': user_id, 'org_id': org.id},
+            )
             session.flush()
             session.add(
                 OrgMember(
                     org_id=org.id,
-                    user_id=user.id,
+                    user_id=user_id,
                     role_id=role.id,
                     llm_api_key='key',
                     status='active',
                     mcp_config=member,
                 )
             )
-            session.add(UserSettings(keycloak_user_id=str(user.id), mcp_config=legacy))
+            session.add(UserSettings(keycloak_user_id=str(user_id), mcp_config=legacy))
             session.commit()
         if unreadable_org_listings:
             with engine.begin() as conn:
