@@ -1,4 +1,4 @@
-"""Real-DB test for migration 239: each Agent Canvas App entrypoint stored once,
+"""Real-DB test for migration 239: each Agent Canvas App entrypoint's SHA-256,
 and what Agent Canvas Apps store per member and org."""
 
 import hashlib
@@ -83,7 +83,7 @@ def member(session_maker, create_org, create_user):
     return org_id, user_id
 
 
-def test_upgrade_stores_each_existing_entrypoint_once(
+def test_upgrade_records_the_sha256_of_each_existing_entrypoint(
     engine: Engine, test_database: postgres_testdb.TestDatabase, create_org
 ):
     # Arrange
@@ -99,26 +99,18 @@ def test_upgrade_stores_each_existing_entrypoint_once(
 
     # Assert
     with engine.connect() as conn:
-        bundles = dict(
-            conn.execute(text('SELECT sha256, content FROM canvas_app_bundle')).all()
-        )
-        apps = dict(
-            conn.execute(
-                text(
-                    'SELECT name, bundle_sha256 FROM org_canvas_app WHERE org_id = :o'
-                ),
-                {'o': second},
-            ).all()
-        )
-    assert bundles == {
-        hashlib.sha256(BOARD).hexdigest(): BOARD,
-        hashlib.sha256(NOTES).hexdigest(): NOTES,
-    }
-    assert apps == {
-        'board': hashlib.sha256(BOARD).hexdigest(),
-        'notes': hashlib.sha256(NOTES).hexdigest(),
-    }
-    assert 'bundle' not in _app_columns(engine)
+        apps = conn.execute(
+            text(
+                'SELECT org_id, name, bundle, bundle_sha256 FROM org_canvas_app '
+                'ORDER BY org_id = :first DESC, name'
+            ),
+            {'first': first},
+        ).all()
+    assert [tuple(app) for app in apps] == [
+        (first, 'board', BOARD, hashlib.sha256(BOARD).hexdigest()),
+        (second, 'board', BOARD, hashlib.sha256(BOARD).hexdigest()),
+        (second, 'notes', NOTES, hashlib.sha256(NOTES).hexdigest()),
+    ]
 
 
 def test_upgrade_adds_storage_keyed_per_member_and_per_org(
@@ -163,13 +155,13 @@ def test_removing_the_member_or_the_org_removes_their_rows(engine: Engine, membe
     assert _owners(engine) == []
 
 
-def test_downgrade_puts_each_entrypoint_back_and_upgrade_runs_again(
+def test_downgrade_removes_both_and_upgrade_runs_again(
     engine: Engine, test_database: postgres_testdb.TestDatabase, create_org, member
 ):
     # Arrange
-    first, second = create_org().id, create_org().id
+    first = create_org().id
     _alembic(test_database, 'downgrade', '238')
-    _install_at_238(engine, [(first, 'board', BOARD), (second, 'board', BOARD)])
+    _install_at_238(engine, [(first, 'board', BOARD)])
     _alembic(test_database, 'upgrade', '239')
     org_id, user_id = member
     _store(engine, org_id, user_id, 'k')
@@ -178,16 +170,11 @@ def test_downgrade_puts_each_entrypoint_back_and_upgrade_runs_again(
     _alembic(test_database, 'downgrade', '238')
 
     # Assert
-    tables = inspect(engine).get_table_names()
-    assert 'canvas_app_bundle' not in tables
-    assert STORAGE not in tables
+    assert STORAGE not in inspect(engine).get_table_names()
     assert 'bundle_sha256' not in _app_columns(engine)
     with engine.connect() as conn:
-        restored = conn.execute(text('SELECT bundle FROM org_canvas_app')).scalars()
-        assert list(restored) == [BOARD, BOARD]
+        kept = conn.execute(text('SELECT bundle FROM org_canvas_app')).scalars()
+        assert list(kept) == [BOARD]
     _alembic(test_database, 'upgrade', '239')
-    with engine.connect() as conn:
-        count = conn.execute(text('SELECT count(*) FROM canvas_app_bundle')).scalar()
-    assert count == 1
     _store(engine, org_id, user_id, 'k')
     assert _owners(engine) == [user_id]

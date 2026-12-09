@@ -678,6 +678,7 @@ class TestOrgCanvasAppBundle:
         assert response.headers['etag'] == ETAG
         assert response.headers['cache-control'] == 'private, no-cache'
         assert 'immutable' not in response.headers['cache-control']
+        store.get_bundle_sha256.assert_not_called()
 
     @pytest.mark.parametrize(
         'if_none_match',

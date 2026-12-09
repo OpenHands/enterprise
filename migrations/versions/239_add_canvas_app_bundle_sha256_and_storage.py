@@ -1,7 +1,7 @@
-"""Store each Agent Canvas App entrypoint once, and let Apps store data.
+"""Record each Agent Canvas App entrypoint's SHA-256, and let Apps store data.
 
-Entrypoints are keyed by their SHA-256: organizations that approve the same
-code share one stored copy, and the hash doubles as the file's ETag.
+The SHA-256 is the entrypoint's ETag, so serving it can answer a revalidation
+without reading the file.
 
 A storage key with a ``user_id`` belongs to that member and goes when they
 leave the organization; a key without one is shared with the organization.
@@ -26,16 +26,6 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        'canvas_app_bundle',
-        # Lowercase hex SHA-256 of ``content``.
-        sa.Column('sha256', sa.String(), primary_key=True),
-        sa.Column('content', sa.LargeBinary(), nullable=False),
-    )
-    op.execute(
-        'INSERT INTO canvas_app_bundle (sha256, content) '
-        "SELECT DISTINCT encode(sha256(bundle), 'hex'), bundle FROM org_canvas_app"
-    )
     op.add_column(
         'org_canvas_app', sa.Column('bundle_sha256', sa.String(), nullable=True)
     )
@@ -43,17 +33,6 @@ def upgrade() -> None:
         "UPDATE org_canvas_app SET bundle_sha256 = encode(sha256(bundle), 'hex')"
     )
     op.alter_column('org_canvas_app', 'bundle_sha256', nullable=False)
-    op.create_foreign_key(
-        'org_canvas_app_bundle_sha256_fkey',
-        'org_canvas_app',
-        'canvas_app_bundle',
-        ['bundle_sha256'],
-        ['sha256'],
-    )
-    op.create_index(
-        'ix_org_canvas_app_bundle_sha256', 'org_canvas_app', ['bundle_sha256']
-    )
-    op.drop_column('org_canvas_app', 'bundle')
 
     op.create_table(
         'org_canvas_app_storage',
@@ -95,16 +74,4 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table('org_canvas_app_storage')
-
-    op.add_column(
-        'org_canvas_app', sa.Column('bundle', sa.LargeBinary(), nullable=True)
-    )
-    op.execute(
-        'UPDATE org_canvas_app SET bundle = canvas_app_bundle.content '
-        'FROM canvas_app_bundle '
-        'WHERE canvas_app_bundle.sha256 = org_canvas_app.bundle_sha256'
-    )
-    op.alter_column('org_canvas_app', 'bundle', nullable=False)
-    op.drop_index('ix_org_canvas_app_bundle_sha256', table_name='org_canvas_app')
     op.drop_column('org_canvas_app', 'bundle_sha256')
-    op.drop_table('canvas_app_bundle')

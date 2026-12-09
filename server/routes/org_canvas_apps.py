@@ -534,15 +534,14 @@ async def get_org_canvas_app_bundle(
     revision, so the response is never ``immutable``.
     """
     store = OrgCanvasAppStore(org_id)
-    sha256 = await store.get_bundle_sha256(name)
-    bundle = None
-    if sha256 is not None:
-        if if_none_match is not None and _none_match(if_none_match, sha256):
+    if if_none_match is not None:
+        sha256 = await store.get_bundle_sha256(name)
+        if sha256 is not None and _none_match(if_none_match, sha256):
             return Response(
                 status_code=status.HTTP_304_NOT_MODIFIED,
                 headers=_cache_headers(sha256),
             )
-        bundle = await store.get_bundle(name)
+    bundle = await store.get_bundle(name)
     if bundle is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
