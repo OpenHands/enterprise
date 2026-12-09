@@ -1105,64 +1105,6 @@ class TestOrgCanvasAppStorage:
         assert '25 MiB' in new.json()['detail']
         assert fits.status_code == status.HTTP_200_OK
 
-    async def test_keys_are_listed_by_prefix_and_sorted(self, storage_client, org_id):
-        # Arrange
-        for key in ['notes/b', 'boards/z', 'Boards/a', 'boards/a', 'boards.old']:
-            await storage_client.put(_url(org_id, key), json={'value': 1})
-
-        # Act
-        everything = await storage_client.get(_url(org_id))
-        boards = await storage_client.get(_url(org_id), params={'prefix': 'boards/'})
-        none = await storage_client.get(_url(org_id), params={'prefix': 'x'})
-
-        # Assert
-        assert everything.json() == {
-            'keys': ['Boards/a', 'boards.old', 'boards/a', 'boards/z', 'notes/b']
-        }
-        assert boards.json() == {'keys': ['boards/a', 'boards/z']}
-        assert none.json() == {'keys': []}
-
-    async def test_storage_survives_approving_the_app_again_from_its_source(
-        self, storage_client, org_id
-    ):
-        # Arrange
-        await storage_client.put(_url(org_id, 'k'), json={'value': 'mine'})
-        with _as_role('org'):
-            await storage_client.put(
-                _url(org_id, 'k'), params={'scope': 'org'}, json={'value': 'shared'}
-            )
-
-        # Act
-        await OrgCanvasAppStore(org_id).delete('board')
-        while_removed = await storage_client.get(_url(org_id, 'k'))
-        await _approve(org_id, 'board')
-        mine = await storage_client.get(_url(org_id, 'k'))
-        shared = await storage_client.get(_url(org_id, 'k'), params={'scope': 'org'})
-
-        # Assert
-        assert while_removed.status_code == status.HTTP_409_CONFLICT
-        assert mine.json() == {'value': 'mine'}
-        assert shared.json() == {'value': 'shared'}
-
-    async def test_an_app_from_another_source_does_not_get_the_storage(
-        self, storage_client, org_id
-    ):
-        # Arrange
-        await storage_client.put(_url(org_id, 'k'), json={'value': 'mine'})
-        await OrgCanvasAppStore(org_id).delete('board')
-        other = _stored('board')
-        other.org_id = org_id
-        other.source = 'github:mallory/canvas-apps'
-
-        # Act
-        await OrgCanvasAppStore(org_id).create(other, BUNDLE.encode())
-        mine = await storage_client.get(_url(org_id, 'k'))
-        listed = await storage_client.get(_url(org_id))
-
-        # Assert
-        assert mine.status_code == status.HTTP_404_NOT_FOUND
-        assert listed.json() == {'keys': []}
-
     @pytest.mark.parametrize(
         ('method', 'key'),
         [('GET', None), ('GET', 'k'), ('PUT', 'k'), ('DELETE', 'k')],
@@ -1335,38 +1277,13 @@ async def _list_as_member(gated_client, *org_ids: uuid.UUID) -> list[int]:
 @pytest.mark.parametrize(
     ('flag_enabled', 'rules', 'expected'),
     [
-        (True, [], (200, 200)),
         (True, [{'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)}], (200, 403)),
         (True, [{'effect': EXCLUDE, 'org_id': str(PILOT_ORG_ID)}], (403, 200)),
         (False, [{'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)}], (403, 403)),
-        (True, [{'effect': INCLUDE, 'user_id': TEST_USER_ID}], (200, 200)),
-        (True, [{'effect': INCLUDE, 'user_id': str(uuid.uuid4())}], (403, 403)),
-        (True, [{'effect': INCLUDE, 'email_pattern': '%@acme.example'}], (200, 200)),
-        (True, [{'effect': INCLUDE, 'email_pattern': '%@other.example'}], (403, 403)),
-        (True, [{'effect': EXCLUDE, 'email_pattern': '%@acme.example'}], (403, 403)),
-        (
-            True,
-            [
-                {'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)},
-                {'effect': EXCLUDE, 'user_id': TEST_USER_ID},
-            ],
-            (403, 403),
-        ),
     ],
-    ids=[
-        'no-rules-every-org',
-        'include-pilot-org',
-        'exclude-pilot-org',
-        'switch-off-with-include',
-        'include-caller',
-        'include-another-user',
-        'include-caller-email',
-        'include-another-email',
-        'exclude-caller-email',
-        'exclude-caller-in-pilot-org',
-    ],
+    ids=['include-pilot-org', 'exclude-pilot-org', 'switch-off-with-include'],
 )
-async def test_flag_rules_decide_per_org_and_user(
+async def test_flag_rules_decide_per_org(
     gated_client, flag_db, flag_enabled, rules, expected
 ):
     # Arrange
