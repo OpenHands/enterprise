@@ -95,6 +95,9 @@ from server.routes.org_sandbox_specs import (  # noqa: E402
 )
 from server.routes.org_secrets import org_secrets_router  # noqa: E402
 from server.routes.orgs import org_router  # noqa: E402
+from server.routes.proxy_allowlist_admin import (  # noqa: E402
+    proxy_allowlist_admin_router,
+)
 from server.routes.quota import quota_admin_router, quota_router  # noqa: E402
 from server.routes.readiness import readiness_router  # noqa: E402
 from server.routes.saml import saml_router  # noqa: E402
@@ -275,6 +278,9 @@ base_app.include_router(
 base_app.include_router(
     oauth_provider_admin_router
 )  # Add routes for oauth_providers CRUD (super-admin-only)
+base_app.include_router(
+    proxy_allowlist_admin_router
+)  # Add routes for the proxy allowlist CRUD (super-admin-only)
 base_app.include_router(
     warm_runtime_admin_router
 )  # Add routes for runtime-api warm runtime configs CRUD (super-admin-only)
