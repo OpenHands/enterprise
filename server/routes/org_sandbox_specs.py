@@ -378,7 +378,18 @@ async def delete_org_sandbox_spec(
     user_id: str = Depends(require_permission(Permission.EDIT_ORG_SETTINGS)),
 ) -> Response:
     _reject_personal_workspace(org_id, user_id)
-    await _owned_spec(org_id, name)
+    spec = await _owned_spec(org_id, name)
+    # Only a Super Admin assigns an egress group (PRD-224). Deleting a grouped
+    # spec would free its name for an ungrouped one that the org's Agent
+    # Profiles would then launch, so the group must be removed first. The
+    # group is read from runtime-api's live config, which holds it.
+    group = spec.get('egress_group')
+    if isinstance(group, str) and group:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f'Sandbox spec "{name}" is in egress group "{group}". A Super Admin '
+            'must remove its egress group before it can be deleted.',
+        )
     try:
         await warm_runtime_admin_service.delete_config(name)
     except WarmRuntimeAdminError as exc:

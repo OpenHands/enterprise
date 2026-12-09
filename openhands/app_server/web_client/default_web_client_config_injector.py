@@ -10,6 +10,7 @@ from openhands.app_server.integrations.jira_dc.config import (
 )
 from openhands.app_server.integrations.provider import ProviderHandler
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.slack_config import is_slack_configured
 from openhands.app_server.web_client.email_change_config import (
     is_email_change_enabled,
@@ -466,7 +467,15 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_org_sandbox_specs': await _resolve_flag_or_env(
                     'ENABLE_ORG_SANDBOX_SPECS', False
                 ),
+                'enable_audit_log': await _resolve_flag_or_env(
+                    'ENABLE_AUDIT_LOG', False
+                ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
+                # The Super Admin Instance switch only. Whether the current
+                # organization may use the beta is per org and per request:
+                # GET /api/v1/secrets/proxy-delivery.
+                'enable_secret_proxy': await secret_proxy_hooks.instance_switch_on(),
+                'secret_proxy_transport_configured': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
                 # LiteLLM off means BYOK is the only LLM source; force it on
                 # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.

@@ -7,6 +7,7 @@ import {
   DollarSign,
   LayoutDashboard,
   Route,
+  ScrollText,
   Shield,
   Users,
   Wallet,
@@ -62,6 +63,13 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
     to: "/settings/org-members",
     text: "SETTINGS$NAV_ORG_MEMBERS",
     subtitle: "SETTINGS$PAGE_ORG_MEMBERS_SUBLINE",
+    section: "org",
+  },
+  {
+    icon: <ScrollText className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/audit-log",
+    text: "SETTINGS$NAV_AUDIT_LOG",
+    subtitle: "SETTINGS$PAGE_AUDIT_LOG_SUBLINE",
     section: "org",
   },
   {

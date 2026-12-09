@@ -27,7 +27,8 @@ export function UsageDashboard() {
   const [timeWindow, setTimeWindow] = useState("30d");
   const [modelSearch, setModelSearch] = useState("");
   const [conversationSearch, setConversationSearch] = useState("");
-  const [conversationStatus, setConversationStatus] = useState("running");
+  // All statuses: "running" hid every idle, finished, or errored conversation.
+  const [conversationStatus, setConversationStatus] = useState("");
 
   const [conversationSortBy, setConversationSortBy] = useState("updated_at");
   const [conversationSortOrder, setConversationSortOrder] = useState("desc");

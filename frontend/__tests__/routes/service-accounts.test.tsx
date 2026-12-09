@@ -313,6 +313,50 @@ describe("Service accounts route", () => {
     });
   });
 
+  it("configures and revokes a Git connection without showing its token", async () => {
+    renderPage();
+    const row = await findRow("nightly-report");
+    await userEvent.click(within(row).getByTestId("manage-service-account"));
+
+    expect(
+      await screen.findByTestId("service-account-git-empty"),
+    ).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByTestId("service-account-git-connect-button"),
+    );
+    await userEvent.selectOptions(
+      screen.getByTestId("service-account-git-provider"),
+      "bitbucket_data_center",
+    );
+    await userEvent.type(
+      screen.getByTestId("service-account-git-host"),
+      "bitbucket.example.com",
+    );
+    await userEvent.type(
+      screen.getByTestId("service-account-git-token"),
+      "repository-token",
+    );
+    await userEvent.click(
+      screen.getByTestId("service-account-git-submit-button"),
+    );
+
+    expect(
+      await screen.findByText("bitbucket.example.com"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByDisplayValue("repository-token"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("repository-token")).not.toBeInTheDocument();
+
+    await userEvent.click(
+      screen.getByTestId("service-account-git-disconnect-button"),
+    );
+    await userEvent.click(await screen.findByTestId("confirm-button"));
+    expect(
+      await screen.findByTestId("service-account-git-empty"),
+    ).toBeInTheDocument();
+  });
+
   it("clears a secret's description when the field is emptied in edit mode", async () => {
     const bodies: { description?: string }[] = [];
     server.events.on("request:start", async ({ request }) => {
