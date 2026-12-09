@@ -576,12 +576,14 @@ async def on_event(
     )
     errors = [result for result in results if isinstance(result, BaseException)]
     if errors:
-        _logger.error(
-            'Failed to store %d of %d webhook events',
-            len(errors),
-            len(parsed_events),
-            exc_info=errors[0],
-        )
+        # One traceback per cause: an outage fails every save the same way.
+        for error in {type(error): error for error in errors}.values():
+            _logger.error(
+                'Failed to store %d of %d webhook events',
+                len(errors),
+                len(parsed_events),
+                exc_info=error,
+            )
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, 'Unable to store webhook events'
         )

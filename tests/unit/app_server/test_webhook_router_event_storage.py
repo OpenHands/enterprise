@@ -98,3 +98,32 @@ def test_failure_after_storage_still_acknowledges(conversation_id):
     assert response.status_code == 200
     assert len(store.saved) == 2
     info_service.process_stats_event.assert_awaited_once()
+
+
+class _MixedFailures(_Store):
+    def __init__(self, errors: list[BaseException]):
+        super().__init__()
+        self.errors = errors
+
+    async def save_event(self, conversation_id, event):
+        if self.errors:
+            raise self.errors.pop(0)
+        await super().save_event(conversation_id, event)
+
+
+@pytest.mark.parametrize(
+    'errors, logged',
+    [
+        ([RuntimeError('a'), RuntimeError('b'), RuntimeError('c')], [RuntimeError]),
+        ([RuntimeError('a'), ValueError('b')], [RuntimeError, ValueError]),
+    ],
+)
+def test_logs_one_traceback_per_error_type(conversation_id, errors, logged):
+    client = _client(_MixedFailures(errors), conversation_id)
+    with patch('openhands.app_server.event_callback.webhook_router._logger') as logger:
+        response = client.post(
+            f'/api/v1/webhooks/events/{conversation_id}', json=_events(3)
+        )
+
+    assert response.status_code == 503
+    assert [type(c.kwargs['exc_info']) for c in logger.error.call_args_list] == logged
