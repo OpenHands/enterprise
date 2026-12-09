@@ -1378,7 +1378,6 @@ class TestPersistedVsResolvedSettingsView:
         self, async_session_maker, patch_agent_routes
     ):
         from openhands.sdk.launch import LaunchRuntime, ResolvedLaunch, finalize
-
         from storage.saas_settings_store import SaasSettingsStore
 
         org_id = patch_agent_routes
