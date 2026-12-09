@@ -150,6 +150,7 @@ class E2BSandboxService(ManagedSandboxService):
     """
 
     backend: ClassVar[str] = E2B_BACKEND
+    egress_group_support: ClassVar[bool | None] = False
 
     sandbox_spec_service: SandboxSpecService
     api_key: str
@@ -440,6 +441,7 @@ class E2BSandboxService(ManagedSandboxService):
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                profile_spec_fallback=self.egress_group_support is False,
             )
         )
 

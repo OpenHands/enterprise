@@ -103,6 +103,11 @@ class ScopedSandboxSpecService(SandboxSpecService):
             raise SandboxError('No sandbox specs are available to your organization.')
         return accessible[0]
 
+    async def has_egress_groups(self) -> bool:
+        # Unscoped on purpose: a private grouped spec still makes reuse checks
+        # resolve the caller's effective spec, which is itself scoped.
+        return await self.delegate.has_egress_groups()
+
     async def is_sandbox_spec_accessible(self, sandbox_spec_id: str) -> bool:
         spec = await self.delegate.get_sandbox_spec(sandbox_spec_id)
         return spec is None or await self._is_accessible(spec)
