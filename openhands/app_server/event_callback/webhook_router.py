@@ -328,11 +328,24 @@ async def valid_conversation(
     conversation_id: UUID,
     sandbox_record: SandboxRecord = Depends(valid_sandbox),
 ) -> AppConversationInfo:
+    return await sandbox_conversation(
+        conversation_id, sandbox_record, allow_missing=True
+    )
+
+
+async def sandbox_conversation(
+    conversation_id: UUID,
+    sandbox_record: SandboxRecord,
+    *,
+    allow_missing: bool,
+) -> AppConversationInfo:
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     async with get_app_conversation_info_service(state) as service:
         app_conversation_info = await service.get_app_conversation_info(conversation_id)
     if not app_conversation_info:
+        if not allow_missing:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, 'Conversation not found')
         # Conversation does not yet exist - create a stub
         return AppConversationInfo(
             id=conversation_id,
@@ -577,15 +590,26 @@ async def on_event(
     """Webhook callback for when event stream events occur."""
     parsed_events = [parse_event_payload(event) for event in events]
 
-    try:
-        # Save events...
-        await asyncio.gather(
-            *[
-                event_service.save_event(conversation_id, event)
-                for event in parsed_events
-            ]
+    # Wait for every save so a retried batch never races an earlier attempt.
+    results = await asyncio.gather(
+        *[event_service.save_event(conversation_id, event) for event in parsed_events],
+        return_exceptions=True,
+    )
+    errors = [result for result in results if isinstance(result, BaseException)]
+    if errors:
+        # One traceback per cause: an outage fails every save the same way.
+        for error in {type(error): error for error in errors}.values():
+            _logger.error(
+                'Failed to store %d of %d webhook events',
+                len(errors),
+                len(parsed_events),
+                exc_info=error,
+            )
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, 'Unable to store webhook events'
         )
 
+    try:
         # Process stats events for V1 conversations
         for event in parsed_events:
             if isinstance(event, ConversationStateUpdateEvent) and event.key == 'stats':
