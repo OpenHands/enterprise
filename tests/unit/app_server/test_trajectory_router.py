@@ -38,7 +38,12 @@ ROWS = (
     .splitlines(keepends=True)
 )
 FAKE_GCS_IMAGE = 'fsouza/fake-gcs-server@sha256:d47b4cf8b87006cab8fbbecfa5f06a2a3c5722e464abddc0d107729663d40ec4'
-MINIO_IMAGE = 'cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1'
+# CI pulls this same file once per runner before pytest starts its workers.
+MINIO_IMAGE = (
+    (Path(__file__).parent / 'fixtures' / 'trajectory' / 'minio-image.txt')
+    .read_text()
+    .strip()
+)
 S3_USER = 'trajectory-test'
 S3_SECRET = 'trajectory-test-secret'
 SESSION_KEY = 'sandbox-session-key'

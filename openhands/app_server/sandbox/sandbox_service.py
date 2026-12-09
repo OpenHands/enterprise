@@ -3,6 +3,7 @@ import json
 import logging
 import time
 from abc import ABC, abstractmethod
+from enum import StrEnum
 from typing import ClassVar
 
 import httpx
@@ -206,6 +207,22 @@ def _start_failure_error(sandbox_id: str, detail: str | None) -> SandboxError:
     return SandboxError(f'{message} (reference: {sandbox_id})')
 
 
+class SandboxResumeOutcome(StrEnum):
+    """What a resume request actually did, decided where the runtime state is
+    read (OHE-4328).
+
+    ``ALREADY_ACTIVE``: the runtime was already starting or running (or a
+    concurrent resume won the transition), so this request changed nothing:
+    same pod, same session key. ``RESUMED``: this request moved a paused or
+    errored runtime to starting, so it runs on a new pod. ``NOT_FOUND``: the
+    sandbox or its runtime is gone.
+    """
+
+    NOT_FOUND = 'not_found'
+    ALREADY_ACTIVE = 'already_active'
+    RESUMED = 'resumed'
+
+
 class SandboxService(ABC):
     """Service for accessing sandboxes in which conversations may be run."""
 
@@ -309,6 +326,19 @@ class SandboxService(ABC):
         exists but cannot be resumed from its current state, or 502 when the
         backing runtime API fails.
         """
+
+    async def resume_sandbox_with_outcome(
+        self, sandbox_id: str
+    ) -> SandboxResumeOutcome:
+        """``resume_sandbox``, reporting whether this call changed the runtime.
+
+        Backends that cannot tell a no-op from a real resume report every
+        success as ``RESUMED``, so callers treat it as a pod change (the safe
+        reading). Raises like ``resume_sandbox``.
+        """
+        if await self.resume_sandbox(sandbox_id):
+            return SandboxResumeOutcome.RESUMED
+        return SandboxResumeOutcome.NOT_FOUND
 
     async def wait_for_sandbox_running(
         self,

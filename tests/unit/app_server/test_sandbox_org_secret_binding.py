@@ -7,6 +7,10 @@ from pydantic import SecretStr
 
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
 from openhands.app_server.sandbox.sandbox_router import get_secret_value
+from openhands.app_server.sandbox.sandbox_store import (
+    SandboxGitLabAccess,
+    StoredSandbox,
+)
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.shared import server_config
 from openhands.app_server.utils.encryption_key import EncryptionKey
@@ -259,6 +263,26 @@ async def test_launch_captures_effective_org_instead_of_current_org(
     assert await get_credential_org_id(context) == org_a.id
 
 
+@pytest.fixture
+async def direct_sandbox_lookup(org_lookup, async_session_maker, monkeypatch):
+    sandbox, org_a, _, user = org_lookup
+    monkeypatch.setattr(
+        'storage.gitlab_relay_lease_store.a_session_maker', async_session_maker
+    )
+    async with async_session_maker() as session:
+        session.add(
+            StoredSandbox(
+                id=sandbox.id,
+                created_by_user_id=str(user.id),
+                credential_org_id=org_a.id,
+                sandbox_spec_id='test',
+                gitlab_access=SandboxGitLabAccess.DIRECT.value,
+            )
+        )
+        await session.commit()
+    return org_lookup
+
+
 def conversation_service(context, sandbox, strategy):
     from types import SimpleNamespace
 
@@ -294,11 +318,13 @@ def conversation_service(context, sandbox, strategy):
     ['ADD_TO_ANY', 'GROUP_BY_NEWEST', 'LEAST_RECENTLY_USED', 'FEWEST_CONVERSATIONS'],
 )
 @pytest.mark.parametrize('binding', ['same-org', 'other-org', 'unbound'])
-async def test_grouping_reuses_only_caller_org(org_lookup, strategy, binding):
+async def test_grouping_reuses_only_caller_org(
+    direct_sandbox_lookup, strategy, binding
+):
     from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
     from openhands.app_server.user.auth_user_context import AuthUserContext
 
-    sandbox, org_a, org_b, user = org_lookup
+    sandbox, org_a, org_b, user = direct_sandbox_lookup
     auth = await SaasUserAuth.get_for_user(str(user.id))
     auth.api_key_org_id = org_b.id
     sandbox.credential_org_id = {
@@ -318,7 +344,7 @@ async def test_grouping_reuses_only_caller_org(org_lookup, strategy, binding):
 @pytest.mark.parametrize('paused', [False, True])
 @pytest.mark.parametrize('inherited', [False, True])
 async def test_explicit_sandbox_requires_caller_org(
-    org_lookup, binding, paused, inherited, monkeypatch
+    direct_sandbox_lookup, binding, paused, inherited, monkeypatch
 ):
     from types import SimpleNamespace
     from uuid import uuid4
@@ -326,7 +352,7 @@ async def test_explicit_sandbox_requires_caller_org(
     from openhands.app_server.errors import SandboxError
     from openhands.app_server.user.auth_user_context import AuthUserContext
 
-    sandbox, org_a, org_b, user = org_lookup
+    sandbox, org_a, org_b, user = direct_sandbox_lookup
     auth = await SaasUserAuth.get_for_user(str(user.id))
     auth.api_key_org_id = org_b.id
     sandbox.credential_org_id = {
@@ -377,14 +403,14 @@ async def test_explicit_sandbox_requires_caller_org(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('app_mode', ['saas', 'openhands'])
 async def test_unscoped_context_cannot_reuse_legacy_enterprise_sandbox(
-    org_lookup, app_mode, monkeypatch
+    direct_sandbox_lookup, app_mode, monkeypatch
 ):
     from types import SimpleNamespace
 
     from openhands.app_server.errors import SandboxError
     from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 
-    sandbox, _, _, user = org_lookup
+    sandbox, _, _, user = direct_sandbox_lookup
     sandbox.credential_org_id = None
     if app_mode == 'openhands':
         from openhands.app_server.user.auth_user_context import AuthUserContext
