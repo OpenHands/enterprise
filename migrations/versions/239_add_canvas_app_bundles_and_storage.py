@@ -9,8 +9,8 @@ Keys stay when an app is removed, so there is no foreign key to the app; each
 key records the source of the app that stored it, so an app approved again
 from another source does not get them.
 
-Revision ID: 238
-Revises: 237
+Revision ID: 239
+Revises: 238
 Create Date: 2026-12-09
 """
 
@@ -19,8 +19,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '238'
-down_revision: str | None = '237'
+revision: str = '239'
+down_revision: str | None = '238'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
