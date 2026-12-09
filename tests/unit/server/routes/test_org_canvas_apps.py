@@ -80,9 +80,7 @@ INSTALL_BODY = {
 
 @pytest.fixture(autouse=True)
 def allowed_app_sources(monkeypatch):
-    monkeypatch.setenv(
-        'CANVAS_APPS_ALLOWED_SOURCES', 'github.com/acme/canvas-apps@main'
-    )
+    monkeypatch.setenv('CANVAS_APPS_ALLOWED_SOURCES', 'github.com/acme/canvas-apps')
 
 
 @pytest.fixture
@@ -428,37 +426,41 @@ class TestInstallOrgCanvasApp:
         store.create.assert_not_called()
 
     @pytest.mark.parametrize(
-        'source',
+        ('source', 'ref'),
         [
-            'github:acme/canvas-apps',
-            'https://github.com/acme/canvas-apps.git',
-            'git@github.com:Acme/Canvas-Apps.git',
+            ('github:acme/canvas-apps', 'main'),
+            ('https://github.com/acme/canvas-apps.git', 'maintainer/feature'),
+            ('git@github.com:Acme/Canvas-Apps.git', None),
         ],
     )
-    def test_allowed_source_and_branch_is_fetched(self, mock_app, org_id, source):
+    def test_allowed_repository_is_fetched_at_any_branch(
+        self, mock_app, org_id, source, ref
+    ):
         with (
             _patch_role(None),
             _patch_super_admin(),
             _patch_org(),
             _patch_clone(None) as clone_repo,
         ):
-            _install(mock_app, org_id, {**INSTALL_BODY, 'source': source})
+            _install(mock_app, org_id, {**INSTALL_BODY, 'source': source, 'ref': ref})
 
         clone_repo.assert_called_once()
 
     @pytest.mark.parametrize(
-        ('source', 'ref'),
+        ('source', 'ref', 'detail'),
         [
-            ('github:acme/other-apps', 'main'),
-            ('https://evil.example/github.com/acme/canvas-apps', 'main'),
-            ('github:acme/canvas-apps', 'feature'),
+            ('github:acme/other-apps', 'main', 'github.com/acme/canvas-apps'),
+            (
+                'https://evil.example/github.com/acme/canvas-apps',
+                'main',
+                'github.com/acme/canvas-apps',
+            ),
             # A commit SHA can name a fork's unmerged pull-request commit.
-            ('github:acme/canvas-apps', 'a' * 40),
-            ('github:acme/canvas-apps', None),
+            ('github:acme/canvas-apps', 'a' * 40, 'not a commit'),
         ],
     )
-    def test_source_or_ref_off_the_allowlist_is_refused(
-        self, mock_app, org_id, source, ref
+    def test_other_repository_or_commit_sha_is_refused(
+        self, mock_app, org_id, source, ref, detail
     ):
         # Act
         with (
@@ -473,14 +475,13 @@ class TestInstallOrgCanvasApp:
 
         # Assert
         assert response.status_code == status.HTTP_403_FORBIDDEN
-        assert 'github.com/acme/canvas-apps@main' in response.json()['detail']
+        assert detail in response.json()['detail']
         clone_repo.assert_not_called()
 
-    def test_default_allowlist_is_the_extensions_main_branch(
+    def test_default_allowlist_is_the_extensions_repository(
         self, mock_app, org_id, monkeypatch
     ):
         monkeypatch.delenv('CANVAS_APPS_ALLOWED_SOURCES')
-        body = {**INSTALL_BODY, 'source': 'github:OpenHands/extensions'}
 
         with (
             _patch_role(None),
@@ -488,8 +489,12 @@ class TestInstallOrgCanvasApp:
             _patch_org(),
             _patch_clone(None) as clone_repo,
         ):
-            refused = _install(mock_app, org_id, {**body, 'ref': 'dev'})
-            _install(mock_app, org_id, body)
+            refused = _install(mock_app, org_id)
+            _install(
+                mock_app,
+                org_id,
+                {**INSTALL_BODY, 'source': 'github:OpenHands/extensions'},
+            )
 
         assert refused.status_code == status.HTTP_403_FORBIDDEN
         clone_repo.assert_called_once()

@@ -61,6 +61,7 @@ from openhands.app_server.app_conversation.skill_loader import (
 from openhands.app_server.config import depends_user_context
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.skills_router import (
+    _FULL_SHA_RE,
     _cleanup_clone_dir,
     _clone_marketplace_repo,
 )
@@ -150,11 +151,12 @@ def _carries_credentials(source: str) -> bool:
     return source.startswith(('http://', 'https://')) and '@' in urlparse(source).netloc
 
 
-# An App runs with the session of whoever opens it, so only reviewed code is
-# installed. Each entry is <host>/<owner>/<repo>@<branch>, and the requested ref
-# must be that branch name: a commit SHA can name an unmerged commit, even one
-# from a fork's pull request, which the host serves from the upstream repository.
-DEFAULT_ALLOWED_APP_SOURCES = 'github.com/OpenHands/extensions@main'
+# An App runs with the session of whoever opens it, so it is installed only
+# from a listed <host>/<owner>/<repo>, at one of its branches (or tags): only
+# the repository's maintainers can push those. A commit SHA is refused: the host
+# serves any commit of the repository's network by SHA, a fork's pull request
+# included. git clone --branch resolves branches and tags only.
+DEFAULT_ALLOWED_APP_SOURCES = 'github.com/OpenHands/extensions'
 _SOURCE_PREFIX_HOSTS = {
     'github:': 'github.com',
     'gitlab:': 'gitlab.com',
@@ -178,15 +180,10 @@ def _canonical_source(source: str) -> str | None:
     return f'{host}/{path}'.lower() if path else None
 
 
-def _allowed_app_sources() -> list[tuple[str, str]]:
-    """The (source, branch) pairs Apps may be installed from."""
+def _allowed_app_sources() -> list[str]:
+    """The repositories Apps may be installed from."""
     entries = os.getenv('CANVAS_APPS_ALLOWED_SOURCES', DEFAULT_ALLOWED_APP_SOURCES)
-    allowed = []
-    for entry in entries.split(','):
-        source, _, branch = entry.strip().partition('@')
-        if source and branch:
-            allowed.append((source.lower(), branch))
-    return allowed
+    return [e.strip().lower() for e in entries.split(',') if e.strip()]
 
 
 def _entrypoint_paths(clone_dir: Path, repo_path: str | None) -> list[str]:
@@ -372,15 +369,19 @@ async def install_org_canvas_app(
             ),
         )
     allowed = _allowed_app_sources()
-    if (_canonical_source(registration.source), registration.ref) not in allowed:
+    if _canonical_source(registration.source) not in allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                'Apps can only be installed from an allowed repository and '
-                'branch: '
-                + (', '.join(f'{s}@{b}' for s, b in allowed) or 'none configured')
+                'Apps can only be installed from '
+                + (', '.join(allowed) or 'no repository on this deployment')
                 + '.'
             ),
+        )
+    if registration.ref and _FULL_SHA_RE.fullmatch(registration.ref):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Install from a branch or tag, not a commit.',
         )
 
     clone_dir, clone_error = await _fetch_app_source(registration, user_context)
