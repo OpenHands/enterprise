@@ -10,7 +10,7 @@ changes values. There is no management read operation for raw values.
 from typing import Annotated, Self
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -31,6 +31,14 @@ from openhands.app_server.utils.models import EditResponse
 from server.auth.authorization import Permission, require_permission
 from server.routes.org_secret_validation import OrgSecretValidationRoute
 from server.routes.org_secret_values import org_secret_values_router
+from server.services.audit_service import (
+    CATEGORY_SECRET,
+    ORG_SECRET_CREATED,
+    ORG_SECRET_DELETED,
+    ORG_SECRET_UPDATED,
+    TARGET_ORG_SECRET,
+    record_audit_event,
+)
 from storage.org_secrets_store import (
     OrgSecretAlreadyExistsError,
     OrgSecretConflictError,
@@ -126,6 +134,7 @@ async def list_org_secrets(
     response_model=EditResponse,
 )
 async def create_org_secret(
+    request: Request,
     org_id: UUID,
     body: OrgSecretCreate,
     user_id: str = Depends(require_permission(Permission.MANAGE_ORG_SECRETS)),
@@ -152,6 +161,16 @@ async def create_org_secret(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=ORG_SECRET_CREATED,
+        category=CATEGORY_SECRET,
+        target_type=TARGET_ORG_SECRET,
+        target_id=body.name,
+        target_name=body.name,
+    )
     return EditResponse(message='Org-shared secret created successfully')
 
 
@@ -160,6 +179,7 @@ async def create_org_secret(
     response_model=EditResponse,
 )
 async def update_org_secret(
+    request: Request,
     org_id: UUID,
     secret_name: str,
     body: OrgSecretUpdate,
@@ -171,7 +191,7 @@ async def update_org_secret(
     """
     store = await OrgSecretsStore.get_instance(org_id)
     try:
-        await store.update_shared(
+        changed = await store.update_shared(
             current_name=secret_name,
             new_name=body.name,
             description=body.description,
@@ -188,6 +208,25 @@ async def update_org_secret(
         ) from exc
     except OrgSecretConflictError:
         raise HTTPException(409, detail='Shared secret name is ambiguous') from None
+    # The settings form sends every field on each save; record real edits only.
+    if changed:
+        name = body.name or secret_name
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=org_id,
+            action=ORG_SECRET_UPDATED,
+            category=CATEGORY_SECRET,
+            target_type=TARGET_ORG_SECRET,
+            target_id=name,
+            target_name=name,
+            changes=[
+                {'field': 'name', 'old': secret_name, 'new': name}
+                if field == 'name'
+                else {'field': field}
+                for field in changed
+            ],
+        )
     return EditResponse(message='Org-shared secret updated successfully')
 
 
@@ -249,6 +288,7 @@ async def update_org_secret_delivery(
     response_model=EditResponse,
 )
 async def delete_org_secret(
+    request: Request,
     org_id: UUID,
     secret_name: str,
     user_id: str = Depends(require_permission(Permission.MANAGE_ORG_SECRETS)),
@@ -262,4 +302,14 @@ async def delete_org_secret(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=ORG_SECRET_DELETED,
+        category=CATEGORY_SECRET,
+        target_type=TARGET_ORG_SECRET,
+        target_id=secret_name,
+        target_name=secret_name,
+    )
     return EditResponse(message='Org-shared secret deleted successfully')

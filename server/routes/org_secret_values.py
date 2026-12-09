@@ -6,9 +6,9 @@ replacement is also the only write that adds an approved host to a
 proxy-delivered secret, so a new host gets the value that came with it.
 """
 
-from uuid import UUID
+from uuid import UUID, uuid5
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 
 from openhands.app_server.secrets.secrets_models import (
@@ -18,6 +18,12 @@ from openhands.app_server.secrets.secrets_models import (
 from openhands.app_server.utils import secret_proxy_hooks
 from server.auth.authorization import Permission, require_permission
 from server.routes.org_secret_validation import OrgSecretValidationRoute
+from server.services.audit_service import (
+    CATEGORY_SECRET,
+    ORG_SECRET_VALUE_REPLACED,
+    TARGET_ORG_SECRET,
+    record_audit_event,
+)
 from storage.org_secrets_store import (
     OrgSecretConflictError,
     OrgSecretNotFoundError,
@@ -84,6 +90,7 @@ async def get_org_secret_value_version(
     '/{org_id}/secrets/{secret_name}/value', response_model=OrgSecretValueVersion
 )
 async def replace_org_secret_value(
+    request: Request,
     org_id: UUID,
     secret_name: str,
     body: OrgSecretValueReplacement,
@@ -120,4 +127,24 @@ async def replace_org_secret_value(
             409,
             detail='Secret changed or request conflicts; read the current version and reconcile',
         ) from None
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=ORG_SECRET_VALUE_REPLACED,
+        category=CATEGORY_SECRET,
+        target_type=TARGET_ORG_SECRET,
+        target_id=secret_name,
+        target_name=secret_name,
+        changes=[
+            {
+                'field': 'value_version',
+                'old': str(body.expected_version),
+                'new': str(version),
+            }
+        ],
+        # A retried request returns the version it already wrote, so the
+        # version names the replacement: one event for each.
+        event_id=uuid5(org_id, f'{ORG_SECRET_VALUE_REPLACED}:{version}'),
+    )
     return OrgSecretValueVersion(version=version)

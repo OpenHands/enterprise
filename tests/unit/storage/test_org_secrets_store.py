@@ -104,6 +104,28 @@ class TestOrgSecretsStoreCRUD:
         assert decrypted == 'original_value'
 
     @pytest.mark.asyncio
+    async def test_update_replaces_a_description_it_cannot_decrypt(
+        self, org_secrets_store
+    ):
+        """A description written under a lost key can still be overwritten."""
+        # Arrange
+        await org_secrets_store.create_shared(
+            name='ORG_TOKEN',
+            value='secret_value',
+            description='written under the old key',
+            created_by_user_id='admin-id',
+        )
+        other_key = EncryptionKey(kid='other', key=SecretStr('other'), active=True)
+        store = OrgSecretsStore(org_secrets_store.org_id, JwtService(keys=[other_key]))
+
+        # Act
+        changed = await store.update_shared('ORG_TOKEN', description='rewritten')
+
+        # Assert
+        assert changed == ['description']
+        assert (await store.list_shared())[0].description == 'rewritten'
+
+    @pytest.mark.asyncio
     async def test_update_nonexistent_raises(self, org_secrets_store):
         """Updating a non-existent secret raises OrgSecretNotFoundError."""
         with pytest.raises(OrgSecretNotFoundError):

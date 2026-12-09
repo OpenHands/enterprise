@@ -55,6 +55,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ConversationTrigger,
     PluginSpec,
     SandboxGroupingStrategy,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
     AppConversationService,
@@ -175,6 +176,9 @@ from openhands.app_server.settings.provider_connections import (
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     grouped_workspace_dir,
+)
+from openhands.app_server.settings.verification_requirement import (
+    assert_request_meets_requirement,
 )
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_context import UserContext
@@ -665,6 +669,31 @@ def _sandbox_image(stored_spec_id: str, resolved_spec: SandboxSpecInfo) -> str |
     return None
 
 
+def _inherit_repositories(
+    request: AppConversationStartRequest, info: AppConversationInfo
+) -> None:
+    """Give ``request`` the git parameters of ``info`` that it does not set."""
+    if not request.selected_repository:
+        request.selected_repository = info.selected_repository
+        if request.additional_repositories is None:
+            request.additional_repositories = [
+                AdditionalRepositoryRequest(
+                    repository=repo.repository,
+                    branch=repo.branch,
+                    git_provider=repo.git_provider,
+                    git_provider_id=repo.git_provider_id,
+                )
+                for repo in info.additional_repositories
+                if repo.git_provider is not None
+            ] or None
+    if not request.selected_branch:
+        request.selected_branch = info.selected_branch
+    if not request.git_provider:
+        request.git_provider = info.git_provider
+    if request.git_provider_id is None and request.git_provider == info.git_provider:
+        request.git_provider_id = info.git_provider_id
+
+
 @dataclass
 class LiveStatusAppConversationService(AppConversationServiceBase):
     """AppConversationService which combines live status info from the sandbox with stored data."""
@@ -694,8 +723,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     export_lock_refresh_interval_seconds: int = 30
     export_lock_required: bool | None = None
     enable_child_conversation_launcher: bool = False
-    # Deployment-configured default grouping strategy, used when a user/org
-    # has not set ``sandbox_grouping_strategy`` on their own settings. See
+    # Deployment-configured default grouping strategy, used when the launched
+    # Agent Profile sets no ``sandbox_grouping_strategy``. See
     # ``_get_sandbox_grouping_strategy``.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
 
@@ -779,17 +808,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
         return system_message_suffix
 
-    async def _get_sandbox_grouping_strategy(self) -> SandboxGroupingStrategy:
+    async def _get_sandbox_grouping_strategy(
+        self, profile_sandbox: AgentProfileSandboxSpec | None = None
+    ) -> SandboxGroupingStrategy:
         """Get the effective sandbox grouping strategy.
 
-        Precedence: the user/org-configured value from settings, else this
-        service's deployment-configured default (``self.sandbox_grouping_strategy``,
-        set via ``LiveStatusAppConversationServiceInjector``), else
-        ``NO_GROUPING``.
+        Precedence: the strategy of the Agent Profile the launch resolved
+        (``profile_sandbox``), else this service's deployment-configured
+        default (``self.sandbox_grouping_strategy``, set via
+        ``LiveStatusAppConversationServiceInjector``), else ``NO_GROUPING``.
         """
-        user_info = await self.user_context.get_user_info()
         return (
-            user_info.sandbox_grouping_strategy
+            (profile_sandbox.grouping_strategy if profile_sandbox else None)
             or self.sandbox_grouping_strategy
             or SandboxGroupingStrategy.NO_GROUPING
         )
@@ -899,6 +929,25 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     f'Parent conversation not found: {request.parent_conversation_id}'
                 )
             self._inherit_configuration_from_parent(request, parent_info)
+
+        # A start from an existing conversation uses its sandbox and repositories
+        source_info: AppConversationInfo | None = None
+        if request.source_conversation_id:
+            source_info = (
+                await self.app_conversation_info_service.get_app_conversation_info(
+                    request.source_conversation_id
+                )
+            )
+            if source_info is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        'Source conversation not found: '
+                        f'{request.source_conversation_id}'
+                    ),
+                )
+            request.sandbox_id = source_info.sandbox_id
+            _inherit_repositories(request, source_info)
 
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
@@ -1094,8 +1143,16 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_spec_id = getattr(
                 user, 'active_agent_profile_sandbox_spec_id', None
             )
+            profile_grouping_strategy = getattr(
+                user, 'active_agent_profile_sandbox_grouping_strategy', None
+            )
             profile_sandbox = AgentProfileSandboxSpec(
-                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None
+                spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None,
+                grouping_strategy=(
+                    profile_grouping_strategy
+                    if isinstance(profile_grouping_strategy, SandboxGroupingStrategy)
+                    else None
+                ),
             )
             async for updated_task in self._wait_for_sandbox_start(
                 task, profile_sandbox=profile_sandbox
@@ -1125,12 +1182,28 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             conversation_id = request.conversation_id or uuid4()
 
             # Setup working dir based on grouping
-            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy()
+            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy(
+                profile_sandbox
+            )
             working_dir = grouped_workspace_dir(
                 sandbox_spec.working_dir,
                 sandbox_grouping_strategy,
                 conversation_id.hex,
             )
+            # A start from an existing conversation chooses its folder itself:
+            # one of its own whatever the grouping, or the source's folder.
+            if request.sandbox_workspace == SandboxWorkspace.NEW:
+                working_dir = f'{sandbox_spec.working_dir}/{conversation_id.hex}'
+            elif source_info is not None:
+                source_working_dir = source_info.tags.get(
+                    ARCHIVE_WORKSPACE_PATH_TAG_KEY
+                )
+                if not source_working_dir:
+                    raise SandboxError(
+                        'The workspace folder of the source conversation is not '
+                        'recorded. Start a new workspace in its sandbox instead.'
+                    )
+                working_dir = source_working_dir
 
             # Mint this conversation's Azure DevOps credential-helper token
             # before setup runs (the setup flow writes it to the sandbox and the
@@ -1239,6 +1312,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **request.tags,
                     **start_conversation_request.tags,
                 }
+            # Launch invariant for the org's *Require confirmation*: the request
+            # is about to leave for the agent server, after every builder and
+            # hook has run, so nothing past this point can weaken it.
+            assert_request_meets_requirement(
+                start_conversation_request,
+                getattr(user, 'org_verification_requirement', None),
+            )
             # Start conversation...
             body_json = start_conversation_request.model_dump(
                 mode='json', context={'expose_secrets': True}
@@ -1697,15 +1777,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 result[stored_conversation.sandbox_id].append(stored_conversation.id)
         return result
 
-    async def _find_running_sandbox_for_user(self) -> SandboxInfo | None:
+    async def _find_running_sandbox_for_user(
+        self, profile_sandbox: AgentProfileSandboxSpec | None = None
+    ) -> SandboxInfo | None:
         """Find a running sandbox for the current user based on the grouping strategy.
+
+        Args:
+            profile_sandbox: The launch's resolved Agent Profile, which may set
+                the grouping strategy.
 
         Returns:
             SandboxInfo if a running sandbox is found, None otherwise.
         """
         try:
             user_id = await self.user_context.get_user_id()
-            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy()
+            sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy(
+                profile_sandbox
+            )
 
             # If no grouping, return None to force creation of a new sandbox
             if sandbox_grouping_strategy == SandboxGroupingStrategy.NO_GROUPING:
@@ -1937,7 +2025,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 await self._require_selectable_sandbox_spec(requested_spec_id)
             # An explicit spec never reuses a grouped sandbox.
             sandbox = (
-                await self._find_running_sandbox_for_user()
+                await self._find_running_sandbox_for_user(profile_sandbox)
                 if requested_spec_id is None
                 else None
             )
@@ -2441,28 +2529,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.sandbox_id = parent_info.sandbox_id
 
         # Inherit git parameters from parent if not provided
-        if not request.selected_repository:
-            request.selected_repository = parent_info.selected_repository
-            if request.additional_repositories is None:
-                request.additional_repositories = [
-                    AdditionalRepositoryRequest(
-                        repository=repo.repository,
-                        branch=repo.branch,
-                        git_provider=repo.git_provider,
-                        git_provider_id=repo.git_provider_id,
-                    )
-                    for repo in parent_info.additional_repositories
-                    if repo.git_provider is not None
-                ] or None
-        if not request.selected_branch:
-            request.selected_branch = parent_info.selected_branch
-        if not request.git_provider:
-            request.git_provider = parent_info.git_provider
-        if (
-            request.git_provider_id is None
-            and request.git_provider == parent_info.git_provider
-        ):
-            request.git_provider_id = parent_info.git_provider_id
+        _inherit_repositories(request, parent_info)
 
         # Inherit LLM model from parent if not provided
         if inherit_profile and not request.llm_model and parent_info.llm_model:
@@ -5043,8 +5110,8 @@ class LiveStatusAppConversationServiceInjector(AppConversationServiceInjector):
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = Field(
         default=None,
         description=(
-            'Deployment-wide default sandbox grouping strategy, used when a '
-            'user/org has not explicitly configured one. Falls back to '
+            'Deployment-wide default sandbox grouping strategy, used when the '
+            'launched Agent Profile does not set one. Falls back to '
             'NO_GROUPING when unset.'
         ),
     )
