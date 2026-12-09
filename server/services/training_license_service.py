@@ -7,6 +7,10 @@ from datetime import datetime, timezone
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from server.auth.terms_of_service import (
+    current_terms_in_force,
+    has_accepted_current_tos,
+)
 from server.constants import DEPLOYMENT_MODE
 from server.logger import logger
 from storage.budget_lock import lock_team_budget
@@ -30,6 +34,11 @@ NEEDS_REVIEW = 'needs_review'
 
 def is_training_license_enabled() -> bool:
     return DEPLOYMENT_MODE == 'cloud' and ENABLE_TRAINING_LICENSE_OPT_IN
+
+
+def is_training_license_offered() -> bool:
+    """Whether users can opt in: the program is on and the new terms are in force."""
+    return is_training_license_enabled() and current_terms_in_force() is not None
 
 
 def _credits_available(used: float) -> float:
@@ -188,6 +197,14 @@ class TrainingLicenseService:
             credits_granted=granted_at is not None,
             credit_amount=_credits_available(used or 0.0),
         )
+
+    @staticmethod
+    async def has_accepted_current_terms(user_id: str) -> bool:
+        async with a_session_maker() as session:
+            accepted_tos = await session.scalar(
+                select(User.accepted_tos).where(User.id == uuid.UUID(user_id))
+            )
+        return has_accepted_current_tos(accepted_tos)
 
     @staticmethod
     async def record_choice(

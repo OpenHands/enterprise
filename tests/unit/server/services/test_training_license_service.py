@@ -1,16 +1,18 @@
 import asyncio
 import contextlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import func, select
 
+from server.auth import terms_of_service
 from server.services import training_license_service
 from server.services.training_license_service import (
     CreditSyncError,
     TrainingLicenseService,
     is_training_license_enabled,
+    is_training_license_offered,
 )
 from storage.training_credit_adjustment import TrainingCreditAdjustment
 from storage.training_license_consent import TrainingLicenseConsent
@@ -410,6 +412,50 @@ async def test_imports_for_one_person_wait_for_each_other(db, budget, create_use
     ]
     assert await _consent_rows(db, user.id) == 1
     assert budget.updates == [100.0]
+
+
+LAUNCH = datetime(2026, 12, 15, 14, 0)
+
+
+class _AtLaunch(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return LAUNCH.replace(tzinfo=tz) if tz else LAUNCH
+
+
+@pytest.mark.parametrize(
+    ('effective_at', 'offered'),
+    [
+        (None, False),
+        (LAUNCH + timedelta(seconds=1), False),
+        (LAUNCH, True),
+        (LAUNCH - timedelta(days=1), True),
+    ],
+)
+def test_the_offer_starts_when_the_new_terms_take_effect(
+    enabled, monkeypatch, effective_at, offered
+):
+    monkeypatch.setattr(terms_of_service, 'datetime', _AtLaunch)
+    monkeypatch.setattr(terms_of_service, 'TOS_EFFECTIVE_AT', effective_at)
+
+    assert is_training_license_offered() is offered
+
+
+@pytest.mark.asyncio
+async def test_only_an_acceptance_of_the_current_terms_counts(
+    db, create_user, monkeypatch
+):
+    monkeypatch.setattr(terms_of_service, 'datetime', _AtLaunch)
+    monkeypatch.setattr(
+        terms_of_service, 'TOS_EFFECTIVE_AT', LAUNCH - timedelta(hours=1)
+    )
+    stale = create_user(accepted_tos=LAUNCH - timedelta(days=30))
+    current = create_user(accepted_tos=LAUNCH - timedelta(minutes=5))
+    never = create_user()
+
+    assert not await TrainingLicenseService.has_accepted_current_terms(str(stale.id))
+    assert await TrainingLicenseService.has_accepted_current_terms(str(current.id))
+    assert not await TrainingLicenseService.has_accepted_current_terms(str(never.id))
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ from server.services.training_license_service import (
     CreditSyncError,
     TrainingLicenseService,
     is_training_license_enabled,
+    is_training_license_offered,
 )
 
 training_license_router = APIRouter(
@@ -40,7 +41,9 @@ async def get_training_license(
     if not is_training_license_enabled():
         return TrainingLicenseResponse(enabled=False)
     current = await TrainingLicenseService.get_status(user_id)
-    return TrainingLicenseResponse(enabled=True, **asdict(current))
+    return TrainingLicenseResponse(
+        enabled=is_training_license_offered() or current.opted_in, **asdict(current)
+    )
 
 
 @training_license_router.post('', dependencies=[Depends(reject_service_account)])
@@ -50,6 +53,14 @@ async def update_training_license(
 ) -> TrainingLicenseResponse:
     if not is_training_license_enabled():
         raise HTTPException(status.HTTP_404_NOT_FOUND)
+    if body.opted_in:
+        if not is_training_license_offered():
+            raise HTTPException(status.HTTP_404_NOT_FOUND)
+        if not await TrainingLicenseService.has_accepted_current_terms(user_id):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                detail='Accept the current Terms of Service first',
+            )
     try:
         current = await TrainingLicenseService.record_choice(
             user_id, body.opted_in, source='settings'
@@ -87,7 +98,7 @@ async def import_training_license_opt_ins(
     body: OptInImportRequest,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> OptInImportResponse:
-    if not is_training_license_enabled():
+    if not is_training_license_offered():
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     results = []
     for entry in body.entries:

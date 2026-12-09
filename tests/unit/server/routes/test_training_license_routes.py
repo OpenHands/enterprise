@@ -1,3 +1,4 @@
+import contextlib
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,6 +20,23 @@ from server.services.training_license_service import (
 USER_ID = '12345678-1234-5678-1234-567812345678'
 
 
+@contextlib.contextmanager
+def _program(enabled=True, offered=True, terms_accepted=True):
+    service = training_license.TrainingLicenseService
+    with (
+        patch.object(training_license, 'is_training_license_enabled', lambda: enabled),
+        patch.object(
+            training_license, 'is_training_license_offered', lambda: enabled and offered
+        ),
+        patch.object(
+            service,
+            'has_accepted_current_terms',
+            AsyncMock(return_value=terms_accepted),
+        ),
+    ):
+        yield
+
+
 @pytest.fixture
 def client():
     app = FastAPI()
@@ -30,7 +48,7 @@ def client():
 
 @pytest.mark.asyncio
 async def test_disabled_program_reports_disabled_and_rejects_changes(client):
-    with patch.object(training_license, 'is_training_license_enabled', lambda: False):
+    with _program(enabled=False):
         async with client:
             got = await client.get('/api/training-license')
             posted = await client.post('/api/training-license', json={'opted_in': True})
@@ -44,7 +62,7 @@ async def test_disabled_program_reports_disabled_and_rejects_changes(client):
 async def test_settings_change_records_the_choice(client):
     record = AsyncMock(return_value=TrainingLicenseStatus(True, True, 100.0))
     with (
-        patch.object(training_license, 'is_training_license_enabled', lambda: True),
+        _program(),
         patch.object(training_license.TrainingLicenseService, 'record_choice', record),
     ):
         async with client:
@@ -64,7 +82,7 @@ async def test_settings_change_records_the_choice(client):
 async def test_settings_change_reports_credits_that_could_not_be_updated(client):
     record = AsyncMock(side_effect=CreditSyncError(USER_ID))
     with (
-        patch.object(training_license, 'is_training_license_enabled', lambda: True),
+        _program(),
         patch.object(training_license.TrainingLicenseService, 'record_choice', record),
     ):
         async with client:
@@ -74,9 +92,57 @@ async def test_settings_change_reports_credits_that_could_not_be_updated(client)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('offered', 'opted_in', 'shown'),
+    [(True, False, True), (False, False, False), (False, True, True)],
+)
+async def test_offer_is_shown_once_live_or_to_those_who_can_opt_out(
+    client, offered, opted_in, shown
+):
+    with (
+        _program(offered=offered),
+        patch.object(
+            training_license.TrainingLicenseService,
+            'get_status',
+            AsyncMock(return_value=TrainingLicenseStatus(opted_in, opted_in, 100.0)),
+        ),
+    ):
+        async with client:
+            resp = await client.get('/api/training-license')
+
+    assert resp.json()['enabled'] is shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('offered', 'terms_accepted', 'opted_in', 'expected'),
+    [
+        (False, True, True, 404),
+        (True, False, True, 403),
+        (False, False, False, 200),
+    ],
+)
+async def test_opting_in_needs_the_live_offer_and_current_terms(
+    client, offered, terms_accepted, opted_in, expected
+):
+    record = AsyncMock(return_value=TrainingLicenseStatus(opted_in, False, 100.0))
+    with (
+        _program(offered=offered, terms_accepted=terms_accepted),
+        patch.object(training_license.TrainingLicenseService, 'record_choice', record),
+    ):
+        async with client:
+            resp = await client.post(
+                '/api/training-license', json={'opted_in': opted_in}
+            )
+
+    assert resp.status_code == expected
+    assert record.await_count == (1 if expected == 200 else 0)
+
+
+@pytest.mark.asyncio
 async def test_status_reflects_the_latest_choice(client):
     with (
-        patch.object(training_license, 'is_training_license_enabled', lambda: True),
+        _program(),
         patch.object(
             training_license.TrainingLicenseService,
             'get_status',
@@ -120,7 +186,7 @@ def super_admin():
 async def test_import_records_each_entry(admin_client, super_admin):
     import_opt_in = AsyncMock(side_effect=[('recorded', True), ('no_account', False)])
     with (
-        patch.object(training_license, 'is_training_license_enabled', lambda: True),
+        _program(),
         patch.object(
             training_license.TrainingLicenseService, 'import_opt_in', import_opt_in
         ),
@@ -159,7 +225,7 @@ async def test_import_records_each_entry(admin_client, super_admin):
 @pytest.mark.asyncio
 async def test_import_requires_super_admin(admin_client):
     with (
-        patch.object(training_license, 'is_training_license_enabled', lambda: True),
+        _program(),
         patch(
             'server.auth.authorization.get_user_org_role',
             AsyncMock(return_value=None),
@@ -175,8 +241,11 @@ async def test_import_requires_super_admin(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_import_is_unavailable_when_the_program_is_off(admin_client, super_admin):
-    with patch.object(training_license, 'is_training_license_enabled', lambda: False):
+@pytest.mark.parametrize('program', [{'enabled': False}, {'offered': False}])
+async def test_import_is_unavailable_until_the_offer_is_live(
+    admin_client, super_admin, program
+):
+    with _program(**program):
         async with admin_client:
             resp = await admin_client.post(
                 '/api/admin/training-license/opt-ins',

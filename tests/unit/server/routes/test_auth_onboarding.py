@@ -92,18 +92,21 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ('body_opt_in', 'enabled', 'recorded', 'credits_fail'),
+    ('body_opt_in', 'enabled', 'offered', 'recorded', 'credits_fail'),
     [
-        (True, True, True, False),
-        (False, True, True, False),
-        (True, False, False, False),
-        (None, True, False, False),
-        (True, True, True, True),
+        (True, True, True, True, False),
+        (False, True, True, True, False),
+        (True, False, False, False, False),
+        (None, True, True, False, False),
+        (True, True, True, True, True),
+        (True, True, False, False, False),
+        (False, True, False, True, False),
     ],
 )
 async def test_accept_tos_records_the_training_license_choice(
     body_opt_in,
     enabled,
+    offered,
     recorded,
     credits_fail,
     mock_request,
@@ -133,6 +136,7 @@ async def test_accept_tos_records_the_training_license_choice(
         ),
         patch('server.auth.provider_identity.set_oauth_v2_cookie'),
         patch('server.routes.auth.is_training_license_enabled', return_value=enabled),
+        patch('server.routes.auth.is_training_license_offered', return_value=offered),
         patch('server.routes.auth.TrainingLicenseService.record_choice', record_choice),
     ):
         response = await accept_tos(mock_request)

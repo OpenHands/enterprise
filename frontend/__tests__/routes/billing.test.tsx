@@ -11,6 +11,7 @@ import * as orgStore from "#/stores/selected-organization-store";
 import { organizationService } from "#/api/organization-service/organization-service.api";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { MOCK_ROLE_PERMISSIONS } from "#/mocks/org-handlers";
+import { trainingLicenseService } from "#/api/training-license-service/training-license-service.api";
 
 vi.mock("react-i18next", async () => {
   const actual =
@@ -427,6 +428,36 @@ describe("Billing Route", () => {
       await waitFor(() => {
         expect(mockDisplayErrorToast).toHaveBeenCalledTimes(1);
       });
+    });
+  });
+
+  describe("training-license opt-in", () => {
+    beforeEach(() => {
+      mockUseBalance.mockReturnValue({ data: "100.00", isLoading: false });
+    });
+
+    it("shows the opt-in toggle on the personal billing page", async () => {
+      setupSaasMode();
+      vi.spyOn(trainingLicenseService, "getStatus").mockResolvedValue({
+        enabled: true,
+        opted_in: false,
+        credits_granted: false,
+        credit_amount: 100,
+      });
+
+      render(<BillingSettingsScreen />, {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={mockQueryClient}>
+            <MemoryRouter initialEntries={["/settings/billing"]}>
+              {children}
+            </MemoryRouter>
+          </QueryClientProvider>
+        ),
+      });
+
+      expect(
+        await screen.findByTestId("training-license-toggle"),
+      ).toBeInTheDocument();
     });
   });
 

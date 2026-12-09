@@ -2,6 +2,7 @@ import { redirect, useSearchParams } from "react-router";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { PaymentForm } from "#/components/features/payment/payment-form";
+import { TrainingLicenseSection } from "#/components/features/training-license/training-license-section";
 import {
   displayErrorToast,
   displaySuccessToast,
@@ -76,7 +77,12 @@ function BillingSettingsScreen() {
     }
   }, [checkoutStatus, setSearchParams, t]);
 
-  return <PaymentForm isDisabled={!canAddCredits} />;
+  return (
+    <div className="flex flex-col gap-6">
+      <PaymentForm isDisabled={!canAddCredits} />
+      <TrainingLicenseSection className="w-full max-w-[680px]" />
+    </div>
+  );
 }
 
 export default BillingSettingsScreen;

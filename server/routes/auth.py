@@ -71,6 +71,7 @@ from server.services.training_license_service import (
     CreditSyncError,
     TrainingLicenseService,
     is_training_license_enabled,
+    is_training_license_offered,
 )
 from server.utils.rate_limit_utils import (
     RATE_LIMIT_AUTH_VERIFY_EMAIL_IP_SECONDS,
@@ -1143,7 +1144,12 @@ async def accept_tos(request: Request):
         logger.info(f'User {user_id} accepted TOS')
 
         training_license_opt_in = body.get('training_license_opt_in')
-        if isinstance(training_license_opt_in, bool) and is_training_license_enabled():
+        choice_allowed = (
+            is_training_license_offered()
+            if training_license_opt_in is True
+            else is_training_license_enabled()
+        )
+        if isinstance(training_license_opt_in, bool) and choice_allowed:
             with contextlib.suppress(CreditSyncError):
                 await TrainingLicenseService.record_choice(
                     user_id, training_license_opt_in, source='terms_of_service'
