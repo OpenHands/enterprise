@@ -16,6 +16,10 @@ import pytest
 from fastapi import HTTPException, status
 from fastapi.responses import JSONResponse
 
+from openhands.app_server.app_conversation.additional_repositories import (
+    AdditionalRepository,
+    AdditionalRepositoryStatus,
+)
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
 )
@@ -542,19 +546,41 @@ class TestGetConversationPlan:
 
 @pytest.mark.asyncio
 class TestReadConversationFileDefaultPlan:
-    """With no ``file_path`` the /file endpoint reads the resolved plan artifact."""
+    """The default read uses the plan, and explicit paths can select a repo."""
 
-    async def test_default_file_path_is_resolved_plan(self, tmp_path):
+    @pytest.mark.parametrize(
+        ('repository', 'file_path', 'expected_path'),
+        [
+            (None, '', 'enterprise/agents-tmp-config/PLAN.md'),
+            ('sdk', '', 'enterprise/agents-tmp-config/PLAN.md'),
+            ('sdk', 'README.md', 'sdk/README.md'),
+        ],
+        ids=[
+            'default-plan',
+            'plan-ignores-repository',
+            'explicit-file-uses-repository',
+        ],
+    )
+    async def test_repository_only_applies_to_explicit_file_paths(
+        self, tmp_path, repository, file_path, expected_path
+    ):
         conv_id = uuid4()
         conv = MagicMock()
         conv.id = conv_id
         conv.sandbox_id = 'sandbox-1'
         conv.selected_repository = 'OpenHands/enterprise'
         conv.git_provider = ProviderType.AZURE_DEVOPS
-        conv.tags = {
-            ARCHIVE_WORKSPACE_PATH_TAG_KEY: f'/workspace/project/{conv_id.hex}'
-        }
-        conv.additional_repositories = []
+        working_dir = f'/workspace/project/{conv_id.hex}'
+        conv.tags = {ARCHIVE_WORKSPACE_PATH_TAG_KEY: working_dir}
+        conv.additional_repositories = [
+            AdditionalRepository(
+                repository='OpenHands/sdk',
+                git_provider=ProviderType.GITHUB,
+                folder='sdk',
+                path=f'{working_dir}/sdk',
+                status=AdditionalRepositoryStatus.CLONED,
+            )
+        ]
         sandbox = MagicMock()
         sandbox.status = SandboxStatus.RUNNING
         sandbox.session_api_key = 'sess-key'
@@ -575,10 +601,11 @@ class TestReadConversationFileDefaultPlan:
             return_value=sandbox_spec
         )
 
-        plan_file = tmp_path / 'PLAN.md'
-        plan_file.write_bytes(b'# the plan')
+        contents = '# requested file'
+        downloaded_file = tmp_path / 'downloaded.md'
+        downloaded_file.write_text(contents, encoding='utf-8')
         named_temp = MagicMock()
-        named_temp.__enter__.return_value.name = str(plan_file)
+        named_temp.__enter__.return_value.name = str(downloaded_file)
         named_temp.__exit__.return_value = False
 
         workspace = AsyncMock()
@@ -603,17 +630,17 @@ class TestReadConversationFileDefaultPlan:
         ):
             result = await read_conversation_file(
                 conversation_id=conv_id,
-                file_path='',
+                file_path=file_path,
+                repository=repository,
                 app_conversation_service=app_service,
                 sandbox_service=sb_service,
                 sandbox_spec_service=spec_service,
             )
 
-        assert result == '# the plan'
-        call = workspace.file_download.await_args
-        # Azure DevOps + grouped cwd → agents-tmp-config under the pinned root.
-        assert call.kwargs['source_path'] == (
-            f'/workspace/project/{conv_id.hex}/enterprise/agents-tmp-config/PLAN.md'
+        assert result == contents
+        workspace.file_download.assert_awaited_once_with(
+            source_path=f'{working_dir}/{expected_path}',
+            destination_path=str(downloaded_file),
         )
 
 
@@ -621,11 +648,6 @@ class TestConversationRootsDoc:
     """Sanity checks for the shared roots builder used by the router."""
 
     def test_primary_first_then_cloned_additionals(self):
-        from openhands.app_server.app_conversation.additional_repositories import (
-            AdditionalRepository,
-            AdditionalRepositoryStatus,
-        )
-
         additionals = [
             AdditionalRepository(
                 repository='OpenHands/sdk',
