@@ -1898,8 +1898,7 @@ class TestInstanceFeatureSwitches:
     async def test_canvas_apps_follow_the_switch_whatever_its_rules(
         self, flag_db, row_enabled, effect
     ):
-        """Org-targeted rules do not hide Apps from the instance: the
-        per-organization routes answer 403 to the orgs they leave out."""
+        """Org-targeted rules do not hide Apps; the per-org routes apply them."""
         # Arrange
         import uuid
 

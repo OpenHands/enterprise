@@ -1,13 +1,4 @@
-"""Record each Agent Canvas App entrypoint's SHA-256, and let Apps store data.
-
-The SHA-256 is the entrypoint's ETag, so serving it can answer a revalidation
-without reading the file.
-
-A storage key with a ``user_id`` belongs to that member and goes when they
-leave the organization; a key without one is shared with the organization.
-Keys stay when an app is removed, so there is no foreign key to the app; each
-key records the source of the app that stored it, so an app approved again
-from another source does not get them.
+"""Add the Agent Canvas App entrypoint SHA-256 and the Apps' storage table.
 
 Revision ID: 240
 Revises: 239

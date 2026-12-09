@@ -4,8 +4,7 @@ Verifies who may do what (a Super Admin approves and removes, every member
 lists and switches apps on for themselves), what an approved app must look
 like, that the stored code is the commit that was fetched, the instance switch
 that gates every route, and the store error mapping. The stores themselves are
-covered by ``tests/unit/storage/test_org_canvas_app_store.py``; the storage
-routes here run against the real stores on the test database.
+covered by ``tests/unit/storage/test_org_canvas_app_store.py``.
 """
 
 import hashlib
@@ -456,7 +455,6 @@ class TestInstallOrgCanvasApp:
                 'main',
                 'github.com/acme/canvas-apps',
             ),
-            # A commit SHA can name a fork's unmerged pull-request commit.
             ('github:acme/canvas-apps', 'a' * 40, 'not a commit'),
         ],
     )
@@ -709,8 +707,7 @@ class TestOrgCanvasAppBundle:
     def test_the_deployed_cache_middleware_keeps_the_bundles_cache_headers(
         self, mock_app, org_id
     ):
-        # Arrange: saas_server adds CacheControlMiddleware to the app serving
-        # this router.
+        # Arrange
         mock_app.add_middleware(CacheControlMiddleware)
         store = self._store()
         store.list_for = AsyncMock(return_value=[])
@@ -802,10 +799,7 @@ STORAGE = '/api/organizations/{org_id}/canvas-extensions/installed/{name}/storag
 async def storage_client(
     mock_app, org_id, async_session_maker, create_org, create_org_member
 ):
-    """A member's client, with ``board`` approved and storage on the test DB.
-
-    The caller is ``TEST_USER_ID``; ``OTHER_USER_ID`` is another member.
-    """
+    """``TEST_USER_ID``'s client, with ``board`` approved and storage on the DB."""
     create_org(id=org_id)
     for user_id in (TEST_USER_ID, OTHER_USER_ID):
         create_org_member(org_id, uuid.UUID(user_id))
@@ -865,7 +859,6 @@ def _fill(
 
 
 def _as_role(scope: str):
-    """The role that may write ``scope``: any member its own, an admin the org's."""
     return _patch_role('admin' if scope == 'org' else 'member')
 
 
@@ -926,7 +919,6 @@ class TestOrgCanvasAppStorage:
         expected,
         detail,
     ):
-        """The stores' own tests cover each limit; this covers the statuses."""
         # Arrange
         if fill:
             _fill(session_maker, org_id, TEST_USER_ID, fill)
@@ -1178,8 +1170,7 @@ class TestOrgCanvasAppStorage:
     async def test_a_value_json_cannot_store_returns_422(
         self, storage_client, org_id, body
     ):
-        """JSON.stringify sends a lone surrogate as an escape; NaN and Infinity
-        are not JSON. Neither can be stored, so nothing is."""
+        """JSON.stringify escapes lone surrogates; NaN and Infinity are not JSON."""
         # Act
         put = await storage_client.put(
             _url(org_id, 'k'),

@@ -33,11 +33,7 @@ _SOURCE_PREFIX_HOSTS: Final = {
 
 
 def canonical_source(source: str) -> str | None:
-    """``<host>/<owner>/<repo>`` in lower case, or None for a source with no host.
-
-    ``github:acme/x``, ``https://github.com/acme/x.git`` and
-    ``git@github.com:acme/x.git`` all give ``github.com/acme/x``.
-    """
+    """``<host>/<owner>/<repo>`` in lower case, or None for a source with no host."""
     s = source.strip()
     prefix = next((p for p in _SOURCE_PREFIX_HOSTS if s.startswith(p)), None)
     split = (
@@ -91,12 +87,7 @@ class OrgCanvasAppStore:
             return [(app, app.name in enabled) for app in apps]
 
     async def create(self, app: StoredOrgCanvasApp, bundle: bytes) -> None:
-        """Add the app with ``bundle`` as its entrypoint.
-
-        What an earlier app of that name stored stays only when it came from
-        the same repository and path, however the source spells the
-        repository: that is the same app, updated.
-        """
+        """Add the app; storage under its name survives only from the same source."""
         app.bundle = bundle
         app.bundle_sha256 = hashlib.sha256(bundle).hexdigest()
         async with a_session_maker() as session:
@@ -105,9 +96,8 @@ class OrgCanvasAppStore:
                 await session.flush()
             except IntegrityError as exc:
                 raise OrgCanvasAppAlreadyExistsError(app.name) from exc
-            # No storage write of this name runs meanwhile: each needs the app
-            # row, which other transactions see only once this one commits,
-            # and removing the previous app waited for the writes holding it.
+            # No storage write races this: each needs the app row, unseen until
+            # commit, and removing the previous app waited for those holding it.
             await session.execute(
                 delete(StoredOrgCanvasAppStorage).where(
                     StoredOrgCanvasAppStorage.org_id == self.org_id,
@@ -174,7 +164,6 @@ class OrgCanvasAppStore:
             ).scalar_one_or_none()
 
     async def get_bundle(self, name: str) -> tuple[str, bytes] | None:
-        """The app's entrypoint and its SHA-256."""
         async with a_session_maker() as session:
             row = (
                 await session.execute(

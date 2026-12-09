@@ -1,7 +1,4 @@
-"""Real-DB tests for the stores of Agent Canvas Apps approved for an org.
-
-Covers ``OrgCanvasAppStore`` and ``OrgCanvasAppStorageStore``.
-"""
+"""Real-DB tests for OrgCanvasAppStore and OrgCanvasAppStorageStore."""
 
 import asyncio
 import contextlib
@@ -194,9 +191,6 @@ def other_store(store, create_org) -> OrgCanvasAppStore:
     return OrgCanvasAppStore(create_org().id)
 
 
-# --- What an app stores ---
-
-
 def _storage(user_id: UUID | None, name: str = 'board') -> OrgCanvasAppStorageStore:
     return OrgCanvasAppStorageStore(ORG_ID, name, user_id)
 
@@ -221,10 +215,7 @@ async def board(store, members, async_session_maker):
 def _fill(
     session_maker: sessionmaker, user_id: UUID | None, count: int, size: int = 1
 ) -> None:
-    """Store ``count`` keys for ``board`` without going through the store.
-
-    Each counts as ``size`` bytes, whatever its value.
-    """
+    """Insert ``count`` keys for ``board`` directly, each counted as ``size``."""
     app = _app('board')
     with session_maker() as session:
         session.execute(
@@ -445,7 +436,7 @@ async def test_a_write_that_does_not_grow_the_storage_works_past_the_limit(
 async def test_a_write_past_the_apps_byte_limit_in_the_org_is_refused(
     board, session_maker
 ):
-    # Arrange: Alice's keys (put there directly) leave the app one byte.
+    # Arrange: the app has one byte left in the org.
     _fill(session_maker, ALICE, 1, size=MAX_APP_STORAGE_BYTES - 1)
 
     # Act / Assert
@@ -456,11 +447,7 @@ async def test_a_write_past_the_apps_byte_limit_in_the_org_is_refused(
 
 @pytest.fixture
 def inserts_wait_for_each_other():
-    """Hold each storage INSERT until two are waiting, or for one second.
-
-    Two writes that both counted the keys before either inserted get there
-    together; a write that cannot start until the other commits waits alone.
-    """
+    """Hold each storage INSERT until two wait (or 1 s), so racing writes collide."""
     execute = AsyncSession.execute
     waiting = 0
     both = asyncio.Event()

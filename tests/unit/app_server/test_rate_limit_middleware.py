@@ -43,7 +43,6 @@ def test_fingerprinted_assets_are_exempt(
     'path',
     [
         '/api/v1/conversations',
-        # API paths that merely contain 'assets/' are not static files.
         '/api/organizations/o/canvas-extensions/installed/board/storage/assets/x',
         '/api/v1/assets/x',
     ],

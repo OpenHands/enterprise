@@ -236,9 +236,8 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     enable_org_mcp_servers are re-resolved as well: the value here applies
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
     enable_factories has no env input: only its ENABLE_FACTORIES database
-    flag turns it on. enable_canvas_apps has no env input either: it is on
-    once a Super Admin switches ENABLE_CANVAS_APPS on, even when the flag's
-    rules target some organizations only (see ``_is_flag_switched_on``).
+    flag turns it on. enable_canvas_apps has no env input either: it follows
+    the ENABLE_CANVAS_APPS switch only (see ``_is_flag_switched_on``).
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -341,13 +340,7 @@ async def _resolve_flag_or_env(key: str, env_value: bool) -> bool:
 async def _is_flag_switched_on(key: str) -> bool:
     """Whether a database-only flag's global switch is on, ignoring its rules.
 
-    This endpoint has no organization to evaluate a flag for, so a flag whose
-    include rules target pilot organizations would be off here for everyone.
-    ``FeatureFlagService.is_switched_on`` instead says whether the feature
-    exists on this instance; the feature's own per-organization routes then
-    answer 403 to the organizations it is not on for. Only the switch is
-    revealed, never who the rules target. OSS installs without the enterprise
-    service get False, and so does a failed lookup.
+    There is no organization here; the per-organization routes apply the rules.
     """
     try:
         from server.services.feature_flag_service import feature_flag_service
@@ -451,8 +444,7 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
         # (ENABLE_AGENT_PROFILES, ENABLE_ORG_MCP_SERVERS) once it has a
         # database row; until then each keeps its own env value. Factories and
         # Agent Canvas Apps are database-only: off until a Super Admin sets
-        # ENABLE_FACTORIES or ENABLE_CANVAS_APPS. enable_canvas_apps follows
-        # only the switch, since its rules may target organizations.
+        # ENABLE_FACTORIES or ENABLE_CANVAS_APPS.
         feature_flags = self.feature_flags.model_copy(
             update={
                 'enable_billing': await _resolve_flag(

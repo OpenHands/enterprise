@@ -287,11 +287,7 @@ def create_user(
 def create_org_member(
     session_maker: sessionmaker, create_user: Callable[..., User]
 ) -> Callable[..., OrgMember]:
-    """Factory for ``org_member`` rows: a new user joins ``org_id``.
-
-    The user gets ``user_id`` (or a fresh id) and, unless ``role_id`` is
-    given, a new role of their own.
-    """
+    """Factory for ``org_member`` rows: a new user joins ``org_id``."""
 
     def _create(org_id: UUID, user_id: UUID | None = None, **kwargs) -> OrgMember:
         user = create_user(id=user_id or uuid.uuid4(), current_org_id=org_id)

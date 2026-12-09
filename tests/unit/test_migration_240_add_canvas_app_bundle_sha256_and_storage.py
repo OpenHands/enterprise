@@ -1,5 +1,4 @@
-"""Real-DB test for migration 240: each Agent Canvas App entrypoint's SHA-256,
-and what Agent Canvas Apps store per member and org."""
+"""Real-DB test for migration 240: Canvas App entrypoint SHA-256 and storage."""
 
 import hashlib
 import uuid
@@ -107,13 +106,12 @@ def test_upgrade_adds_storage_keyed_per_member_and_per_org(
     # Act
     _alembic(test_database, 'upgrade', '240')
 
-    # Assert: one row per key for the member and for the org, no app needed.
+    # Assert
     _store(engine, org_id, user_id, 'k')
     _store(engine, org_id, None, 'k')
     for owner in (user_id, None):
         with pytest.raises(DBAPIError, match='uq_org_canvas_app_storage'):
             _store(engine, org_id, owner, 'k')
-    # A user scope row needs the membership.
     with pytest.raises(DBAPIError, match='org_canvas_app_storage_org_id_user_id_fkey'):
         _store(engine, org_id, uuid.uuid4(), 'k')
     assert _owners(engine) == [None, user_id]

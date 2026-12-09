@@ -63,7 +63,6 @@ def test_fingerprinted_assets_are_cached_aggressively(
     [
         '/canvas/index.html',
         '/api/v1/sample',
-        # An app storage key under 'assets/' is private data, not a file.
         '/api/organizations/o/canvas-extensions/installed/board/storage/assets/x',
         '/api/v1/assets/x',
     ],

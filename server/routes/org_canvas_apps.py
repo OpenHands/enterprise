@@ -4,10 +4,8 @@ An instance Super Admin approves an app for an organization from a Git source.
 The server fetches it once and stores the manifest and entrypoint of that exact
 commit, so members only ever load the approved code. Every member can list the
 organization's apps and switch each one on or off for themselves. Removing an
-app also switches it off for every member. An app can store small
-JSON values for each member and for the whole organization; every member reads
-the organization's, only its admins write them. They outlive the app's removal,
-so approving it again from the same source keeps them.
+app also switches it off for every member. An app can store JSON values per
+member and per organization; only org admins write the organization's.
 
 The paths and payloads mirror the agent-server's ``/api/canvas-extensions`` so
 Agent Canvas uses one contract for both backends. An app that declares a
@@ -90,16 +88,13 @@ from storage.org_store import OrgStore
 # into the page, and it is stored in the database.
 MAX_BUNDLE_BYTES: Final = 16 * 1024 * 1024
 
-# The largest value an app may store under one key, JSON-encoded as UTF-8.
+# Measured as compact UTF-8 JSON.
 MAX_STORAGE_VALUE_BYTES: Final = 1024 * 1024
 
-# A storage key: segments of letters, digits, '.', '_' and '-' joined by '/'.
 _STORAGE_KEY: Final = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
 MAX_STORAGE_KEY_LENGTH: Final = 256
-# Agent Canvas's local backend saves a segment as '<segment>.json', which must
-# fit a 255-byte file name, so a key stored here also works there. For the same
-# reason only the last segment may end in '.json': key 'a' is the file 'a.json'
-# there, so key 'a.json/b' could not sit next to it.
+# Agent Canvas's local backend saves '<segment>.json' files (255-byte names);
+# key 'a' is 'a.json' there, so only the last segment may end in '.json'.
 MAX_STORAGE_KEY_SEGMENT_LENGTH: Final = 250
 
 user_context_dependency = depends_user_context()
@@ -108,12 +103,7 @@ user_context_dependency = depends_user_context()
 async def validate_canvas_apps_enabled(
     request: Request, org_id: UUID, user_id: str | None = Depends(get_user_id)
 ) -> None:
-    """Reject every route unless a Super Admin turned Agent Canvas Apps on.
-
-    The ENABLE_CANVAS_APPS flag is evaluated for the path's organization and
-    the caller (id and email), so its include and exclude rules can turn Apps
-    on for some organizations (or users) only.
-    """
+    """Reject every route unless a Super Admin turned Agent Canvas Apps on."""
     email = await (await get_user_auth(request)).get_user_email()
     if not await feature_flag_service.resolve(
         'ENABLE_CANVAS_APPS', user_id=user_id, org_id=str(org_id), email=email
@@ -149,16 +139,12 @@ def _carries_credentials(source: str) -> bool:
     return source.startswith(('http://', 'https://')) and '@' in urlparse(source).netloc
 
 
-# An App runs with the session of whoever opens it, so it is installed only
-# from a listed <host>/<owner>/<repo>, at one of its branches (or tags): only
-# the repository's maintainers can push those. A commit SHA is refused: the host
-# serves any commit of the repository's network by SHA, a fork's pull request
-# included. git clone --branch resolves branches and tags only.
+# Apps run with the opener's session: install only from listed repos at a
+# branch or tag. Hosts serve fork PR commits by SHA, so SHAs are refused.
 DEFAULT_ALLOWED_APP_SOURCES: Final = 'github.com/OpenHands/extensions'
 
 
 def _allowed_app_sources() -> list[str]:
-    """The repositories Apps may be installed from."""
     entries = os.getenv('CANVAS_APPS_ALLOWED_SOURCES', DEFAULT_ALLOWED_APP_SOURCES)
     return [e.strip().lower() for e in entries.split(',') if e.strip()]
 
@@ -480,11 +466,7 @@ async def uninstall_org_canvas_app(
 
 
 def _none_match(if_none_match: str, etag: str) -> bool:
-    """Whether an If-None-Match value names the entity tag ``"<etag>"``.
-
-    As Starlette's StaticFiles: ``*`` names anything, and ``W/"x"`` names
-    ``"x"`` too.
-    """
+    """Whether If-None-Match names ``"<etag>"``; ``*`` and ``W/`` as in StaticFiles."""
     if if_none_match.strip() == '*':
         return True
     tags = [tag.strip().removeprefix('W/') for tag in if_none_match.split(',')]
@@ -504,9 +486,7 @@ async def get_org_canvas_app_bundle(
 ) -> Response:
     """Serve an approved app's stored entrypoint. Available to all org members.
 
-    The ETag is the entrypoint's SHA-256. Browsers revalidate on every load
-    and get 304 Not Modified while the app is unchanged. The URL names no
-    revision, so the response is never ``immutable``.
+    The URL names no revision, so it is revalidated by ETag, never ``immutable``.
     """
     store = OrgCanvasAppStore(org_id)
     if if_none_match is not None:
@@ -549,7 +529,6 @@ class CanvasAppStorageKeyResponse(BaseModel):
 def _storage(
     org_id: UUID, name: str, scope: StorageScope, user_id: str
 ) -> OrgCanvasAppStorageStore:
-    """The caller's own keys of the app, or the organization's."""
     return OrgCanvasAppStorageStore(
         org_id, name, UUID(user_id) if scope == 'user' else None
     )
@@ -617,11 +596,7 @@ async def list_org_canvas_app_storage(
     prefix: str = '',
     user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
 ) -> CanvasAppStorageKeysResponse:
-    """List the app's keys that start with ``prefix``, sorted. Any org member.
-
-    ``scope=user`` lists the caller's own keys, ``scope=org`` the keys every
-    member shares.
-    """
+    """List the app's keys that start with ``prefix``. Any org member."""
     try:
         keys = await _storage(org_id, name, scope, user_id).list_keys(prefix)
     except OrgCanvasAppNotFoundError:
@@ -640,11 +615,7 @@ async def get_org_canvas_app_storage_value(
     scope: StorageScope = 'user',
     user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
 ) -> CanvasAppStorageValue:
-    """Read the value the app stored under ``key``. Any org member.
-
-    404 only when the key is absent; 409 when the organization has not
-    approved the app.
-    """
+    """Read the value the app stored under ``key``. Any org member."""
     _check_storage_key(key)
     try:
         value = await _storage(org_id, name, scope, user_id).get(key)
@@ -668,20 +639,13 @@ async def put_org_canvas_app_storage_value(
     scope: StorageScope = 'user',
     user_id: str = Depends(require_storage_write),
 ) -> CanvasAppStorageKeyResponse:
-    """Store a JSON value under ``key``. Any member for ``scope=user``, an org
-    admin for ``scope=org``.
-
-    422 when the value holds NaN, Infinity or a lone surrogate, which JSON
-    cannot store; 413 when the JSON-encoded value is larger than
-    ``MAX_STORAGE_VALUE_BYTES``, 409 when the write would take the app past a
-    key or byte limit.
-    """
+    """Store a JSON value under ``key``."""
     _check_storage_key(key)
     try:
         encoded = json.dumps(
             body.value, ensure_ascii=False, separators=(',', ':'), allow_nan=False
         ).encode('utf-8')
-    except ValueError:  # NaN or Infinity; UnicodeEncodeError for a lone surrogate
+    except ValueError:  # also UnicodeEncodeError, for a lone surrogate
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail='The value must not hold NaN, Infinity or a lone surrogate.',
@@ -717,8 +681,7 @@ async def delete_org_canvas_app_storage_value(
     scope: StorageScope = 'user',
     user_id: str = Depends(require_storage_write),
 ) -> CanvasAppStorageKeyResponse:
-    """Remove ``key`` from the app's storage. Any member for ``scope=user``, an
-    org admin for ``scope=org``."""
+    """Remove ``key`` from the app's storage."""
     _check_storage_key(key)
     try:
         await _storage(org_id, name, scope, user_id).delete(key)

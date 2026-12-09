@@ -3,10 +3,6 @@
 An approved app is stored as the manifest and entrypoint of the exact commit
 that was fetched, so members only ever load that code. A member row means that
 member has the app enabled; removing the app removes those rows with it.
-What an app stores for a member or for the organization stays when the app
-is removed, so approving it again from the same source (how an app is
-updated) keeps it; an app approved under that name from another source
-starts empty.
 """
 
 from datetime import datetime
@@ -45,7 +41,7 @@ class StoredOrgCanvasApp(Base):
     manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     # The entrypoint file. Deferred so listing the apps does not load it.
     bundle: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, deferred=True)
-    # Lowercase hex SHA-256 of ``bundle``; also its ETag.
+    # Served as the ETag, so revalidating does not load ``bundle``.
     bundle_sha256: Mapped[str] = mapped_column(String, nullable=False)
     installed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
@@ -73,14 +69,9 @@ class StoredOrgMemberCanvasApp(Base):
 
 
 class StoredOrgCanvasAppStorage(Base):
-    """One key an app stored, for a member or for the whole organization.
+    """A key an app stored for a member, or for the org when ``user_id`` is NULL.
 
-    ``user_id`` is the member the key belongs to, or ``NULL`` for a key shared
-    with the organization. There is no foreign key to the app: removing and
-    approving an app again from the same repository and ``repo_path`` (how an
-    app is updated) keeps its keys, and approving another app under that name
-    removes them. Deleting the organization removes them, and removing a
-    member removes theirs.
+    No foreign key to the app: re-approving it from the same source keeps them.
     """
 
     __tablename__ = 'org_canvas_app_storage'
@@ -120,7 +111,6 @@ class StoredOrgCanvasAppStorage(Base):
     value: Mapped[Any] = mapped_column(JSON, nullable=False)
     # Bytes of ``value`` as compact UTF-8 JSON, counted against the quotas.
     size: Mapped[int] = mapped_column(Integer, nullable=False)
-    # The repository of the app that stored the key, as ``canonical_source``
-    # in ``storage.org_canvas_app_store`` gives it.
+    # ``canonical_source`` of the app that stored the key.
     source: Mapped[str] = mapped_column(String, nullable=False)
     repo_path: Mapped[str | None] = mapped_column(String, nullable=True)

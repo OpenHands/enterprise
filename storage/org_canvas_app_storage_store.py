@@ -1,7 +1,6 @@
-"""Store for what an Agent Canvas App saves for a member or for their organization.
+"""Store for what Agent Canvas Apps save per member or per organization.
 
-Only an app the organization approved can read or write its keys. Callers
-validate keys and values and authorize the member.
+Callers validate keys and values and authorize the member.
 """
 
 from __future__ import annotations
@@ -29,11 +28,10 @@ from storage.org_canvas_app_store import (
     canonical_source,
 )
 
-# The most an app may store for one member, or for the organization's shared
-# keys: keys, and bytes of compact UTF-8 JSON.
+# Per owner: one member, or the organization's shared keys.
 MAX_STORAGE_KEYS: Final = 1000
 MAX_STORAGE_BYTES: Final = 25 * 1024 * 1024
-# The most bytes an app may store in one organization, all members together.
+# Per app in one organization, all owners together.
 MAX_APP_STORAGE_BYTES: Final = 250 * 1024 * 1024
 
 
@@ -42,18 +40,12 @@ class OrgCanvasAppStorageKeyNotFoundError(Exception):
 
 
 class OrgCanvasAppStorageFullError(Exception):
-    """Raised when a write would take the app past a storage limit.
-
-    The message says which limit, for the caller to show.
-    """
+    """Raised when a write would pass a storage limit; the message names it."""
 
 
 @dataclass
 class OrgCanvasAppStorageStore:
-    """The keys app ``name`` stored for ``user_id``, or for the organization.
-
-    ``user_id`` is ``None`` for the keys shared with the organization.
-    """
+    """The keys of app ``name`` for ``user_id``, or the org's when ``None``."""
 
     org_id: UUID
     name: str
@@ -82,11 +74,7 @@ class OrgCanvasAppStorageStore:
     async def _require_app(
         self, session: AsyncSession, *, hold: bool = False
     ) -> Row[tuple[str, str | None]]:
-        """The app's source and path; ``OrgCanvasAppNotFoundError`` without one.
-
-        With ``hold``, the app cannot be removed, and no other ``hold`` of it
-        is granted, until the transaction ends.
-        """
+        """The app's source and path; ``OrgCanvasAppNotFoundError`` without one."""
         query = select(StoredOrgCanvasApp.source, StoredOrgCanvasApp.repo_path).where(
             StoredOrgCanvasApp.org_id == self.org_id,
             StoredOrgCanvasApp.name == self.name,
@@ -131,7 +119,6 @@ class OrgCanvasAppStorageStore:
             )
 
     async def get(self, key: str) -> Any:
-        """The value stored under ``key``."""
         async with a_session_maker() as session:
             await self._require_app(session)
             row = (
@@ -146,21 +133,13 @@ class OrgCanvasAppStorageStore:
             return row.value
 
     async def put(self, key: str, value: Any, size: int) -> None:
-        """Store ``value`` under ``key``, replacing what was there.
+        """Store ``value``; ``size`` is its bytes as compact UTF-8 JSON.
 
-        ``size`` is the bytes of ``value`` as compact UTF-8 JSON, which the
-        caller encoded to validate it.
-
-        Raises ``OrgCanvasAppStorageFullError`` for a new key past
-        ``MAX_STORAGE_KEYS``, or for a write that grows the owner's bytes past
-        ``MAX_STORAGE_BYTES`` or the app's past ``MAX_APP_STORAGE_BYTES``.
-        A write that does not grow them always works.
+        A write that does not grow the storage is never refused.
         """
         async with a_session_maker() as session:
-            # Each transaction sees only committed rows, so two writes could
-            # both count 999 keys and both insert. Writes of the same app in
-            # the org hold its row first and run one at a time, and each
-            # counts after the previous one committed.
+            # Serialize writes of the app on its row, or two could each count
+            # 999 keys and both insert.
             app = await self._require_app(session, hold=True)
             old_size = (
                 await session.execute(
@@ -224,7 +203,6 @@ class OrgCanvasAppStorageStore:
             await session.commit()
 
     async def delete(self, key: str) -> None:
-        """Remove ``key``."""
         async with a_session_maker() as session:
             await self._require_app(session)
             result = await session.execute(

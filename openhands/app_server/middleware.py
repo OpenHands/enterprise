@@ -241,9 +241,8 @@ class LocalhostCORSMiddleware(CORSMiddleware):
         return result
 
 
-# Only the two SPAs serve files: '/' and '/canvas'. Anchored, so an API path
-# that merely contains 'assets/' (an app storage key, say) is neither cached
-# publicly nor exempt from rate limiting.
+# Anchored: an API path containing 'assets/' (an app storage key) must be
+# neither cached publicly nor exempt from rate limiting.
 _FINGERPRINTED_ASSET_RE = re.compile(r'^/(?:canvas/)?assets/')
 
 
@@ -263,8 +262,6 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
             # Canvas JS/CSS chunk on each page load.
             response.headers['Cache-Control'] = 'public, max-age=2592000, immutable'
         elif 'Cache-Control' not in response.headers:
-            # A route that set its own policy (an ETag it revalidates, say)
-            # keeps it.
             response.headers['Cache-Control'] = (
                 'no-cache, no-store, must-revalidate, max-age=0'
             )
