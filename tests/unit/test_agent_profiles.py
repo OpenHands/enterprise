@@ -14,16 +14,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI, HTTPException, status
 from fastapi.testclient import TestClient
-from openhands.sdk.mcp.config import MCPServer
-from openhands.sdk.profiles import (
-    SEED_PROFILE_NAME,
-    ACPAgentProfile,
-    AgentProfileStoreProtocol,
-    OpenHandsAgentProfile,
-    cascade_rename,
-    find_referrers,
-    save_profile_preserving_identity,
-)
 from sqlalchemy import select, update
 
 from openhands.app_server.app_conversation.live_status_app_conversation_service import (
@@ -44,6 +34,17 @@ from openhands.app_server.settings.settings_models import (
 )
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth import get_user_id
+from openhands.sdk.llm import LLM
+from openhands.sdk.mcp.config import MCPServer
+from openhands.sdk.profiles import (
+    SEED_PROFILE_NAME,
+    ACPAgentProfile,
+    AgentProfileStoreProtocol,
+    OpenHandsAgentProfile,
+    cascade_rename,
+    find_referrers,
+    save_profile_preserving_identity,
+)
 from storage.org import Org
 from storage.org_mcp_servers import OrgMcpServer, dump_org_mcp_servers
 from storage.org_member import OrgMember
@@ -2296,7 +2297,6 @@ class TestOrgMcpServerListings:
                 await store.store(settings)
 
     @pytest.mark.asyncio
-    @pytest.mark.asyncio
     async def test_launch_options_list_personal_and_org_resources(
         self, async_session_maker, patch_agent_routes, monkeypatch
     ):
@@ -2310,7 +2310,7 @@ class TestOrgMcpServerListings:
             profiles = LLMProfiles()
             profiles.save(
                 'Team Claude',
-                {'model': 'anthropic/claude-sonnet-4', 'api_key': 'sk-org'},
+                LLM(model='anthropic/claude-sonnet-4', api_key='sk-org'),
             )
             org.llm_profiles = profiles.model_dump(
                 mode='json', context={'expose_secrets': True}
@@ -2319,7 +2319,7 @@ class TestOrgMcpServerListings:
 
         settings = Settings()
         settings.llm_profiles.save(
-            'Fast', {'model': 'openai/gpt-4o-mini', 'api_key': 'sk-personal'}
+            'Fast', LLM(model='openai/gpt-4o-mini', api_key='sk-personal')
         )
 
         class PersonalSecrets:

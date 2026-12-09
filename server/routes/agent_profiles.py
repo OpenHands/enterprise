@@ -66,19 +66,6 @@ from fastapi import (
     Request,
     status,
 )
-from openhands.sdk.launch import LaunchRuntime, preview_launch
-from openhands.sdk.profiles import (
-    SEED_PROFILE_NAME,
-    AgentProfile,
-    AgentProfileDiagnostics,
-    ProfileLimitExceeded,
-    build_seed_profile,
-    safe_validation_error_detail,
-    save_profile_preserving_identity,
-    validate_agent_profile,
-)
-from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
-from openhands.sdk.settings import apply_agent_settings_diff
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -100,6 +87,19 @@ from openhands.app_server.user_auth import (
     reject_service_account,
 )
 from openhands.app_server.utils.logger import openhands_logger as logger
+from openhands.sdk.launch import LaunchRuntime, preview_launch
+from openhands.sdk.profiles import (
+    SEED_PROFILE_NAME,
+    AgentProfile,
+    AgentProfileDiagnostics,
+    ProfileLimitExceeded,
+    build_seed_profile,
+    safe_validation_error_detail,
+    save_profile_preserving_identity,
+    validate_agent_profile,
+)
+from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
+from openhands.sdk.settings import apply_agent_settings_diff
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.constants import LITE_LLM_API_URL
@@ -840,6 +840,11 @@ async def get_agent_profile_launch_options(
     tags so inherited resources can be selectable but read-only.
     """
     org, member = await _get_org_and_member(effective_org_id, user_id)
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='Organization member not found',
+        )
 
     llm_profiles: list[LaunchLlmProfileOption] = []
     seen_llm: set[tuple[AgentProfileScope, str]] = set()
@@ -884,14 +889,14 @@ async def get_agent_profile_launch_options(
             UUID(user_id), org_mcp
         )
     for name, entry in org_mcp.items():
-        server = redacted_org_mcp_server(name, entry)
+        redacted_server = redacted_org_mcp_server(name, entry)
         mcp_servers.append(
             LaunchMcpServerOption(
                 id=_scoped_id('org', name),
                 name=name,
                 scope='org',
                 editable=False,
-                type=_mcp_type(server),
+                type=_mcp_type(redacted_server),
                 managed_by=entry.managed_by,
                 connected=(
                     name in connected if takes_member_oauth_state(entry) else None
