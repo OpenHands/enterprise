@@ -1909,7 +1909,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     if selected
                     else 'names no egress group'
                 )
-                + '. Start without sandbox_id to get a new sandbox.',
+                + '. Start in a new sandbox, or choose an Agent Profile '
+                'whose sandbox spec uses the same egress group.',
                 status_code=409,
             )
 

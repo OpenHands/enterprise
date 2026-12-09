@@ -94,12 +94,13 @@ function EgressGroupField({
   error?: string;
 }) {
   const { t } = useTranslation();
-  const { data } = useSuperAdminEgressGroups();
+  const { data, isSuccess } = useSuperAdminEgressGroups();
   const groups = data?.supported ? data.groups : [];
   if (groups.length === 0 && !value) {
     return null;
   }
-  const isUnknown = Boolean(value) && !groups.includes(value);
+  const showCurrentGroup = Boolean(value) && !groups.includes(value);
+  const showNotConfigured = isSuccess && data?.supported === true;
   const labelKey = data?.label_key ?? "sandbox.openhands.dev/egress-group";
 
   return (
@@ -123,11 +124,13 @@ function EgressGroupField({
               {group}
             </option>
           ))}
-          {isUnknown ? (
+          {showCurrentGroup ? (
             <option value={value}>
-              {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_UNKNOWN, {
-                group: value,
-              })}
+              {showNotConfigured
+                ? t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_UNKNOWN, {
+                    group: value,
+                  })
+                : value}
             </option>
           ) : null}
         </select>
