@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import joinedload
 
+from openhands.app_server.settings.agent_profiles import AgentProfiles
 from openhands.app_server.settings.llm_profiles import (
     LLMProfiles,
     detach_provider_connection,
@@ -139,6 +140,10 @@ class ResolvedAgentProfile(NamedTuple):
     secret_refs: list[str] | None
     sandbox_spec_id: str | None
     sandbox_grouping_strategy: SandboxGroupingStrategy | None
+    # The personal-secrets-scope mode (OHE-3842), ``None`` for an org-scoped
+    # profile — that collection's secrets are restricted a different way
+    # (``_launch_custom_secrets``), not by this mode.
+    secrets_mode: str | None = None
 
 
 def managed_llm_key_config_from_model(
@@ -355,9 +360,10 @@ class SaasSettingsStore(SettingsStore):
             return None
         active_id = str(active_id)
         profile = None
-        for envelope, profiles in (
-            (personal_envelope, load_member_agent_profiles(org_member)),
-            (raw_envelope, load_agent_profiles(org)),
+        owning_collection: AgentProfiles | None = None
+        for envelope, profiles, scope in (
+            (personal_envelope, load_member_agent_profiles(org_member), 'personal'),
+            (raw_envelope, load_agent_profiles(org), 'org'),
         ):
             if active_id not in (envelope or {}).get('profiles', {}):
                 continue
@@ -365,6 +371,7 @@ class SaasSettingsStore(SettingsStore):
             if name is None:
                 raise HTTPException(422, detail={'code': 'agent_profile_unreadable'})
             profile = profiles.load(name)
+            owning_collection = profiles if scope == 'personal' else None
             break
         if profile is None:
             raise HTTPException(404, detail={'code': 'agent_profile_not_found'})
@@ -401,6 +408,13 @@ class SaasSettingsStore(SettingsStore):
                 503, detail={'code': 'agent_profile_store_unavailable'}
             ) from exc
         grouping_strategy = profile.sandbox_grouping_strategy
+        secrets_mode = (
+            owning_collection.effective_secrets_mode(
+                str(profile.id), profile.secret_refs
+            ).value
+            if owning_collection is not None
+            else None
+        )
         return ResolvedAgentProfile(
             launched.settings.model_dump(mode='json', context={'expose_secrets': True}),
             str(profile.id),
@@ -412,6 +426,7 @@ class SaasSettingsStore(SettingsStore):
             SandboxGroupingStrategy(grouping_strategy)
             if grouping_strategy in SandboxGroupingStrategy
             else None,
+            secrets_mode,
         )
 
     @staticmethod
@@ -822,6 +837,7 @@ class SaasSettingsStore(SettingsStore):
                 kwargs['active_agent_profile_id'] = resolved_id
                 kwargs['active_agent_profile_revision'] = resolved.revision
                 kwargs['active_agent_profile_secret_refs'] = resolved.secret_refs
+                kwargs['active_agent_profile_secrets_mode'] = resolved.secrets_mode
                 kwargs['active_agent_profile_sandbox_spec_id'] = (
                     resolved.sandbox_spec_id
                 )

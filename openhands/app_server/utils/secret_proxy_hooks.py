@@ -116,6 +116,7 @@ async def launch_secrets(
     taken: Collection[str],
     sandbox_id: str,
     conversation_id: UUID,
+    personal_only: bool = False,
     sandbox_service: Any = None,
     fail_on_egress: bool = False,
 ) -> dict[str, StaticSecret]:
@@ -124,7 +125,8 @@ async def launch_secrets(
     When the deployment requires an egress group, ``sandbox_service`` verifies
     the sandbox first. If it cannot, nothing is minted: a launch goes on
     without placeholders, and an explicit attach (``fail_on_egress``) answers
-    409.
+    409. ``personal_only`` excludes the org's shared proxy-delivered secrets,
+    for a personal profile in ``PERSONAL_ONLY`` secrets mode (OHE-3842).
     """
     svc = _svc()
     if svc is None or user_id is None:
@@ -134,6 +136,7 @@ async def launch_secrets(
             user_id=user_id,
             org_id=org_id,
             org_only=org_only,
+            personal_only=personal_only,
             names=names,
             taken=taken,
             sandbox_id=sandbox_id,

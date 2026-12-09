@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import Enum
 from typing import Any, Final, Self, TypeAlias
 from uuid import UUID
 
@@ -61,6 +62,30 @@ _AgentProfile: TypeAlias = OpenHandsAgentProfile | ACPAgentProfile
 # Bind the builtin here at module scope instead.
 _ProfileNames: TypeAlias = list[str]
 _ProfileSummaries: TypeAlias = list[dict[str, Any]]
+_SecretRefs: TypeAlias = list[str]
+
+
+class PersonalAgentProfileSecretsMode(str, Enum):
+    """How a *personal* Agent Profile restricts which custom secrets its
+    conversations launch with (OHE-3842).
+
+    Independent of the name-based ``AgentProfile.secret_refs`` allow-list:
+    ``secret_refs`` stays ``None`` for ``PERSONAL_ONLY`` and
+    ``PERSONAL_AND_ORGANIZATION`` (the filtering those two modes do is by
+    *scope*, not by name — see ``CustomSecretScope`` — so it keeps tracking
+    whichever personal secrets the member has at launch time, rather than a
+    frozen list), and carries the chosen names for ``CUSTOM``.
+
+    Meaningless for an org-owned profile: that collection already launches
+    with the org-shared secrets only, every one of them or an explicit
+    ``secret_refs`` subset (OHE-3088 / OHE-3935), handled by
+    ``_launch_custom_secrets``. ``AgentProfiles.secrets_modes`` is therefore
+    only ever written for ids in a *member's* collection.
+    """
+
+    PERSONAL_ONLY = 'personal_only'
+    PERSONAL_AND_ORGANIZATION = 'personal_and_organization'
+    CUSTOM = 'custom'
 
 
 class AgentProfiles(BaseModel):
@@ -85,6 +110,15 @@ class AgentProfiles(BaseModel):
     # ``LaunchedAgentProfile.agent_profile_id`` reference.
     profiles: dict[str, _AgentProfile] = Field(default_factory=dict)
     active: str | None = None
+    # Sibling to ``profiles``, keyed the same way (OHE-3842). Lives outside
+    # the SDK ``AgentProfile`` union (which forbids extra fields) rather than
+    # as a field on the profile itself. An id absent here was saved before
+    # this feature existed, or never had an explicit mode recorded; see
+    # ``effective_secrets_mode`` for the fallback that "migrates" it without
+    # an active rewrite.
+    secrets_modes: dict[str, PersonalAgentProfileSecretsMode] = Field(
+        default_factory=dict
+    )
     _unreadable_profiles: dict[str, Any] = PrivateAttr(default_factory=dict)
 
     # ── Validation ─────────────────────────────────────────────────
@@ -151,9 +185,11 @@ class AgentProfiles(BaseModel):
 
     def list_summaries(self) -> _ProfileSummaries:
         """Metadata projection ``{id, name, agent_kind, revision, llm_profile_ref,
-        available_llm_profile_refs, mcp_server_refs}`` per profile — the shape the
-        SDK FK scans and the list endpoint consume. The LLM refs are ``None`` for
-        ACP profiles."""
+        available_llm_profile_refs, mcp_server_refs, secrets_mode}`` per profile —
+        the shape the SDK FK scans and the list endpoint consume. The LLM refs
+        are ``None`` for ACP profiles. ``secrets_mode`` is the effective value
+        from :meth:`effective_secrets_mode`; callers that address the org
+        collection (where the concept is meaningless) ignore it."""
         summaries: list[dict[str, Any]] = []
         for pid, profile in self.profiles.items():
             summaries.append(
@@ -173,9 +209,33 @@ class AgentProfiles(BaseModel):
                         else None
                     ),
                     'mcp_server_refs': profile.mcp_server_refs,
+                    'secrets_mode': self.effective_secrets_mode(
+                        pid, profile.secret_refs
+                    ).value,
                 }
             )
         return summaries
+
+    def effective_secrets_mode(
+        self, profile_id: str, secret_refs: _SecretRefs | None
+    ) -> PersonalAgentProfileSecretsMode:
+        """The personal-secrets-scope mode ``profile_id`` effectively launches
+        with (OHE-3842).
+
+        An explicitly stored mode wins. Otherwise this infers the mode a
+        profile saved before this feature existed has always behaved as: a
+        name list means it was already narrowed (``CUSTOM``), and no list
+        means "every secret the member can see" — relabeled
+        ``PERSONAL_AND_ORGANIZATION`` rather than silently reclassified as the
+        new, narrower ``PERSONAL_ONLY`` default (the ticket's "migrate
+        existing profiles" ask: no launch behavior changes for them).
+        """
+        stored = self.secrets_modes.get(profile_id)
+        if stored is not None:
+            return stored
+        if secret_refs is not None:
+            return PersonalAgentProfileSecretsMode.CUSTOM
+        return PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION
 
     def save(
         self,
@@ -215,6 +275,7 @@ class AgentProfiles(BaseModel):
             return
         pid = entry[0]
         del self.profiles[pid]
+        self.secrets_modes.pop(pid, None)
         if self.active == pid:
             object.__setattr__(self, 'active', None)
 

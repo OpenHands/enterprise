@@ -177,12 +177,25 @@ export function AgentProfileForm({
           .map((name) => ({ name, description: null }))
       : []),
   ];
+  // A personal profile's "standard" (no name list) scope further splits by
+  // *secret* scope (OHE-3842): "personal_only" drops org-shared secrets from
+  // what the agent actually receives, so the picker's read-only display
+  // must drop them too, not just the hint text.
+  const isPersonalOnly =
+    !isOrg && !hasSecretList && state.personalSecretsMode === "personal_only";
+  const secretsDropdownKey = isOrg
+    ? state.secretsMode
+    : hasSecretList
+      ? "custom"
+      : state.personalSecretsMode;
   // "No restriction" on an org profile is every organization-shared secret;
   // a member's personal secrets never reach it either way (OHE-3935).
   let secretsHintKey = isOrg
     ? I18nKey.SETTINGS$AGENT_PROFILE_ORG_SECRETS_ALL_HINT
     : I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_ALL_HINT;
-  if (hasSecretList) {
+  if (isPersonalOnly) {
+    secretsHintKey = I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY_HINT;
+  } else if (hasSecretList) {
     secretsHintKey = isOrg
       ? I18nKey.SETTINGS$AGENT_PROFILE_ORG_SECRETS_HINT
       : I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE_HINT;
@@ -806,33 +819,67 @@ export function AgentProfileForm({
         <SettingsDropdownInput
           testId="agent-profile-secrets-mode"
           name="agent-profile-secrets-mode"
-          items={[
-            {
-              key: "standard",
-              label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_ALL),
-            },
-            {
-              key: "custom",
-              label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE),
-            },
-          ]}
-          selectedKey={state.secretsMode}
+          items={
+            isOrg
+              ? [
+                  {
+                    key: "standard",
+                    label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_ALL),
+                  },
+                  {
+                    key: "custom",
+                    label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE),
+                  },
+                ]
+              : [
+                  {
+                    key: "personal_only",
+                    label: t(
+                      I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY,
+                    ),
+                  },
+                  {
+                    key: "personal_and_organization",
+                    label: t(
+                      I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_AND_ORGANIZATION,
+                    ),
+                  },
+                  {
+                    key: "custom",
+                    label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE),
+                  },
+                ]
+          }
+          selectedKey={secretsDropdownKey}
           isDisabled={isDisabled}
           onSelectionChange={(key) => {
             if (!key) return;
-            const secretsMode = key as ProfileScopeMode;
-            const patch: Partial<AgentProfileFormState> = { secretsMode };
-            // An external agent needs its provider credentials to sign in:
-            // pre-select them when narrowing the scope for an ACP profile.
-            if (secretsMode === "custom" && isAcp) {
-              const providerSecrets = credentialForm.fields.map(
-                ({ name }) => name,
-              );
-              patch.secretsSelected = [
-                ...new Set([...state.secretsSelected, ...providerSecrets]),
-              ];
+            if (key === "custom") {
+              const patch: Partial<AgentProfileFormState> = {
+                secretsMode: "custom",
+              };
+              // An external agent needs its provider credentials to sign in:
+              // pre-select them when narrowing the scope for an ACP profile.
+              if (isAcp) {
+                const providerSecrets = credentialForm.fields.map(
+                  ({ name }) => name,
+                );
+                patch.secretsSelected = [
+                  ...new Set([...state.secretsSelected, ...providerSecrets]),
+                ];
+              }
+              onChange(patch);
+              return;
             }
-            onChange(patch);
+            onChange(
+              isOrg
+                ? { secretsMode: "standard" }
+                : {
+                    secretsMode: "standard",
+                    personalSecretsMode: key as
+                      "personal_only" | "personal_and_organization",
+                  },
+            );
           }}
         />
         {secretCatalog.length > 0 ? (
@@ -842,7 +889,12 @@ export function AgentProfileForm({
             selected={
               hasSecretList
                 ? state.secretsSelected
-                : secretCatalog.map(({ name }) => name)
+                : secretCatalog
+                    .filter(
+                      ({ scope }) =>
+                        !isPersonalOnly || scope !== "organization",
+                    )
+                    .map(({ name }) => name)
             }
             isDisabled={isDisabled || !hasSecretList}
             onToggle={(name, checked) =>

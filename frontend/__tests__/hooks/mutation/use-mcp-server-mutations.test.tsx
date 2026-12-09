@@ -791,6 +791,7 @@ describe("MCP Server Mutation Hooks", () => {
       llm_profile_ref: "default",
       mcp_server_refs: refs,
       scope,
+      secrets_mode: null,
     });
 
     it("points the personal profiles that use the old name at the new one", async () => {
@@ -807,6 +808,7 @@ describe("MCP Server Mutation Hooks", () => {
       vi.spyOn(AgentProfilesService, "getProfile").mockResolvedValue({
         name: "reviewer",
         scope: "personal",
+        secrets_mode: "personal_only",
         profile: {
           id: "reviewer-id",
           name: "reviewer",

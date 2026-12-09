@@ -34,6 +34,9 @@ from pydantic import (
 
 from openhands.app_server.integrations.provider import ProviderToken
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.settings.agent_profiles import (
+    PersonalAgentProfileSecretsMode,
+)
 from openhands.app_server.settings.llm_profiles import LLMProfiles
 from openhands.app_server.settings.verification_requirement import (
     OrgVerificationRequirement,
@@ -799,6 +802,7 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_revision',
         'active_agent_profile_scope',
         'active_agent_profile_secret_refs',
+        'active_agent_profile_secrets_mode',
         'active_agent_profile_sandbox_spec_id',
         'active_agent_profile_sandbox_grouping_strategy',
         'org_user_managed_mcp_server_names',
@@ -880,6 +884,13 @@ class Settings(BaseModel):
     # only (OHE-3088). Same non-persisted contract as the two fields above.
     active_agent_profile_scope: Literal['personal', 'org'] | None = None
     active_agent_profile_secret_refs: list[str] | None = None
+    # How a *personal* profile restricts its secrets, independent of
+    # ``secret_refs`` (OHE-3842): ``personal_only``, ``personal_and_organization``
+    # or ``custom`` (``PersonalAgentProfileSecretsMode``). ``None`` for an
+    # org-scoped profile, or a deployment with Agent Profiles off. Read by
+    # conversation-start's secrets setup alongside ``active_agent_profile_scope``.
+    # Same non-persisted contract as the fields above.
+    active_agent_profile_secrets_mode: PersonalAgentProfileSecretsMode | None = None
     # The launched profile's sandbox spec (``AgentProfile.sandbox.spec_id``),
     # taken from the same snapshot as the id/revision above so the new
     # sandbox's spec matches the recorded provenance. Same non-persisted

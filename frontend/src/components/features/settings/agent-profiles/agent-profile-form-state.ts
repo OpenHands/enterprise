@@ -3,6 +3,7 @@ import type {
   AgentProfile,
   AgentProfileSaveInput,
   AgentProfileScope,
+  PersonalAgentProfileSecretsMode,
 } from "#/api/agent-profiles-service/agent-profiles-service.api";
 import type { ACPProviderConfig } from "#/api/option-service/option.types";
 import type {
@@ -46,6 +47,16 @@ export const AGENT_PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export type ProfileScopeMode = "standard" | "custom";
 
 /**
+ * Sub-choice of a *personal* profile's secrets picker when ``secretsMode`` is
+ * ``"standard"`` (no name list): restrict by scope to the member's own
+ * secrets, or keep the pre-OHE-3842 behavior of every secret the member can
+ * see (their own plus organization-shared). Meaningless for an org profile,
+ * where ``"standard"`` already means "every organization-shared secret"
+ * (OHE-3935) with no personal/organization split to make.
+ */
+export type PersonalSecretsMode = "personal_only" | "personal_and_organization";
+
+/**
  * Read a stored profile's named scope (MCP servers or secrets) into picker
  * state. Tri-state on the wire: `null`/absent = no restriction, an array =
  * only those names (`[]` = none).
@@ -82,6 +93,9 @@ export interface AgentProfileFormState {
   mcpSelected: string[];
   secretsMode: ProfileScopeMode;
   secretsSelected: string[];
+  /** Only meaningful (and only sent to the server) when ``secretsMode ===
+   *  "standard"`` on a personal profile (OHE-3842). */
+  personalSecretsMode: PersonalSecretsMode;
   /** Skill names this profile keeps the agent from loading (``disabled_skills``). */
   disabledSkills: string[];
   /** Shell string shown in the ACP command textarea. */
@@ -135,12 +149,29 @@ export function newAgentProfileFormState(
     mcpSelected: [],
     secretsMode: "standard",
     secretsSelected: [],
+    // The ticket's new default for a brand-new personal profile (OHE-3842);
+    // an org profile ignores the field entirely.
+    personalSecretsMode: "personal_only",
     disabledSkills: [],
     acpCommandText: "",
     acpModel: "",
     sandboxSpecId: null,
     sandboxGroupingStrategy: null,
   };
+}
+
+/**
+ * The ``secrets_mode`` query param a save sends (OHE-3842), or ``null`` to
+ * omit it: an org-scoped save never sends it (the server rejects it
+ * outright), and a custom name list sends ``"custom"`` so the stored mode
+ * stays consistent with ``secret_refs`` rather than inferred after the fact.
+ */
+export function secretsModeForSave(
+  state: AgentProfileFormState,
+  isOrg: boolean,
+): PersonalAgentProfileSecretsMode | null {
+  if (isOrg) return null;
+  return state.secretsMode === "custom" ? "custom" : state.personalSecretsMode;
 }
 
 /** The wire value of a picker: ``null`` (no restriction) or the chosen names. */
@@ -161,10 +192,17 @@ function systemPromptModeFor(
   return "standard";
 }
 
-/** Seed the editor from a stored profile (the inverse of the builder below). */
+/** Seed the editor from a stored profile (the inverse of the builder below).
+ *
+ * ``storedSecretsMode`` is the server's *effective* mode for this profile
+ * (``AgentProfileDetailResponse.secrets_mode``) -- not part of ``AgentProfile``
+ * itself, since it is metadata about a personal profile rather than a field
+ * on it. ``null``/absent (an org profile, or an older backend) leaves the
+ * new-profile default in place, which only an org save ever reads anyway. */
 export function agentProfileFormStateFromProfile(
   profile: AgentProfile,
   deps: AgentProfileFormDeps,
+  storedSecretsMode?: PersonalAgentProfileSecretsMode | null,
 ): AgentProfileFormState {
   const base = newAgentProfileFormState(deps);
   const mcp = readProfileScope(profile.mcp_server_refs);
@@ -174,6 +212,10 @@ export function agentProfileFormStateFromProfile(
     mcpSelected: mcp.selected,
     secretsMode: secrets.mode,
     secretsSelected: secrets.selected,
+    personalSecretsMode:
+      storedSecretsMode === "personal_and_organization"
+        ? ("personal_and_organization" as const)
+        : base.personalSecretsMode,
     sandboxSpecId: profile.sandbox?.spec_id ?? null,
     sandboxGroupingStrategy: profile.sandbox_grouping_strategy ?? null,
   };

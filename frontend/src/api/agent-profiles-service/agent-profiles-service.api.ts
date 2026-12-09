@@ -11,6 +11,18 @@ export type AgentProfileScope = "personal" | "org";
 
 export type AgentKind = "openhands" | "acp";
 
+/**
+ * How a *personal* profile restricts which custom secrets its conversations
+ * launch with, independent of the name-based ``secret_refs`` allow-list
+ * (OHE-3842). ``personal_only`` and ``personal_and_organization`` filter by
+ * secret *scope* at launch time, so they keep tracking whichever secrets the
+ * member currently has rather than a frozen list; ``custom`` means an
+ * explicit ``secret_refs`` list is in play instead. ``null`` for an
+ * org-scoped profile, where the concept does not apply.
+ */
+export type PersonalAgentProfileSecretsMode =
+  "personal_only" | "personal_and_organization" | "custom";
+
 export interface AgentProfileSummary {
   id: string | null;
   name: string;
@@ -19,6 +31,7 @@ export interface AgentProfileSummary {
   llm_profile_ref: string | null;
   mcp_server_refs: string[] | null;
   scope: AgentProfileScope;
+  secrets_mode: PersonalAgentProfileSecretsMode | null;
 }
 
 export interface AgentProfileListResponse {
@@ -100,6 +113,7 @@ export interface AgentProfileDetailResponse {
   name: string;
   profile: AgentProfile;
   scope: AgentProfileScope;
+  secrets_mode: PersonalAgentProfileSecretsMode | null;
 }
 
 const profileUrl = (name: string) =>
@@ -129,8 +143,18 @@ class AgentProfilesService {
     name: string,
     profile: AgentProfileSaveInput,
     scope: AgentProfileScope,
+    secretsMode?: PersonalAgentProfileSecretsMode | null,
   ): Promise<void> {
-    await openHands.post(profileUrl(name), profile, { params: { scope } });
+    await openHands.post(profileUrl(name), profile, {
+      params: {
+        scope,
+        // Omitted (not sent as an explicit null) for an org-scoped save:
+        // the server rejects secrets_mode outright for scope=org.
+        ...(scope === "personal" && secretsMode
+          ? { secrets_mode: secretsMode }
+          : {}),
+      },
+    });
   }
 
   static async deleteProfile(

@@ -241,6 +241,52 @@ describe("AgentProfileForm secrets", () => {
     });
   });
 
+  it("checks only the personal secrets when a personal profile is personal_only (OHE-3842)", () => {
+    renderForm({
+      state: {
+        ...newAgentProfileFormState(deps),
+        personalSecretsMode: "personal_only",
+      },
+      scope: "personal",
+      mcpServers: [],
+      secrets: [
+        { name: "MY_TOKEN", description: null, scope: "personal" },
+        ...ORG_SECRET_ITEMS,
+      ],
+    });
+
+    expect(screen.getByTestId("agent-profile-secret-MY_TOKEN")).toBeChecked();
+    expect(
+      screen.getByTestId("agent-profile-secret-SHARED_DATADOG_KEY"),
+    ).not.toBeChecked();
+    expect(
+      screen.getByText("SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY_HINT"),
+    ).toBeInTheDocument();
+  });
+
+  it("checks every secret when a personal profile is personal_and_organization", () => {
+    renderForm({
+      state: {
+        ...newAgentProfileFormState(deps),
+        personalSecretsMode: "personal_and_organization",
+      },
+      scope: "personal",
+      mcpServers: [],
+      secrets: [
+        { name: "MY_TOKEN", description: null, scope: "personal" },
+        ...ORG_SECRET_ITEMS,
+      ],
+    });
+
+    expect(screen.getByTestId("agent-profile-secret-MY_TOKEN")).toBeChecked();
+    expect(
+      screen.getByTestId("agent-profile-secret-SHARED_DATADOG_KEY"),
+    ).toBeChecked();
+    expect(
+      screen.getByText("SETTINGS$AGENT_PROFILE_SECRETS_ALL_HINT"),
+    ).toBeInTheDocument();
+  });
+
   it("marks the secrets that are delivered through the secret proxy", () => {
     // Arrange
     const secrets: ProfileScopeItem[] = [

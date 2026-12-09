@@ -69,8 +69,10 @@ from openhands.app_server.event_callback.set_title_callback_processor import (
 )
 from openhands.app_server.integrations.provider import (
     CustomSecret,
+    CustomSecretScope,
     ProviderToken,
     ProviderType,
+    secret_scope_fields,
 )
 from openhands.app_server.integrations.service_types import SuggestedTask, TaskType
 from openhands.app_server.sandbox.docker_sandbox_service import DockerSandboxService
@@ -93,6 +95,9 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
 )
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.services.jwt_service import JwtAudience
+from openhands.app_server.settings.agent_profiles import (
+    PersonalAgentProfileSecretsMode,
+)
 from openhands.app_server.settings.llm_profiles import LLMProfiles
 from openhands.app_server.settings.provider_connections import ProviderConnections
 from openhands.app_server.settings.settings_models import (
@@ -3852,6 +3857,117 @@ class TestLiveStatusAppConversationService:
         )
 
         assert set(secrets) == {'PERSONAL_TOKEN', 'OPENHANDS_API_KEY'}
+
+    async def _launch_personal_profile_secrets(self, secrets_mode):
+        """Custom secrets a personal-scoped launch gets: a personal secret
+        and an org-shared one, both merged under ``get_secrets()`` as a
+        real deployment returns them (OHE-3842)."""
+        self.mock_user.active_agent_profile_scope = 'personal'
+        self.mock_user.active_agent_profile_secrets_mode = secrets_mode
+        self.mock_user_context.get_secrets = AsyncMock(
+            return_value={
+                'PERSONAL_TOKEN': StaticSecret(
+                    value=SecretStr('mine'),
+                    **secret_scope_fields(CustomSecretScope.PERSONAL),
+                ),
+                'SHARED_DATADOG_KEY': StaticSecret(
+                    value=SecretStr('dd'),
+                    **secret_scope_fields(CustomSecretScope.ORGANIZATION),
+                ),
+                'OPENHANDS_API_KEY': StaticSecret(
+                    value=SecretStr('oh'),
+                    **secret_scope_fields(CustomSecretScope.PERSONAL),
+                ),
+            }
+        )
+        return await self.service._launch_custom_secrets(self.mock_user)
+
+    @pytest.mark.asyncio
+    async def test_personal_only_mode_drops_the_orgs_shared_secrets(self):
+        secrets = await self._launch_personal_profile_secrets(
+            PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+        )
+
+        assert set(secrets) == {'PERSONAL_TOKEN', 'OPENHANDS_API_KEY'}
+        assert secrets['PERSONAL_TOKEN'].get_value() == 'mine'
+
+    @pytest.mark.asyncio
+    async def test_personal_and_organization_mode_keeps_the_merged_view(self):
+        secrets = await self._launch_personal_profile_secrets(
+            PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION
+        )
+
+        assert set(secrets) == {
+            'PERSONAL_TOKEN',
+            'SHARED_DATADOG_KEY',
+            'OPENHANDS_API_KEY',
+        }
+
+    @pytest.mark.asyncio
+    async def test_no_secrets_mode_keeps_the_merged_view(self):
+        # A deployment with no resolved secrets mode (e.g. no active profile)
+        # must not have its launch narrowed.
+        secrets = await self._launch_personal_profile_secrets(None)
+
+        assert set(secrets) == {
+            'PERSONAL_TOKEN',
+            'SHARED_DATADOG_KEY',
+            'OPENHANDS_API_KEY',
+        }
+
+    @pytest.mark.asyncio
+    async def test_personal_only_mode_is_a_noop_without_a_personal_scope(self):
+        # Only a personal-scoped profile is narrowed by secrets mode; an
+        # org-scoped (or no) profile is unaffected even if the attribute is
+        # somehow set.
+        self.mock_user.active_agent_profile_scope = None
+        self.mock_user.active_agent_profile_secrets_mode = (
+            PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+        )
+        self.mock_user_context.get_secrets = AsyncMock(
+            return_value={
+                'PERSONAL_TOKEN': StaticSecret(
+                    value=SecretStr('mine'),
+                    **secret_scope_fields(CustomSecretScope.PERSONAL),
+                ),
+                'SHARED_DATADOG_KEY': StaticSecret(
+                    value=SecretStr('dd'),
+                    **secret_scope_fields(CustomSecretScope.ORGANIZATION),
+                ),
+            }
+        )
+
+        secrets = await self.service._launch_custom_secrets(self.mock_user)
+
+        assert set(secrets) == {'PERSONAL_TOKEN', 'SHARED_DATADOG_KEY'}
+
+    @pytest.mark.asyncio
+    async def test_personal_only_mode_excludes_org_shared_proxy_secrets(
+        self, monkeypatch
+    ):
+        self.mock_user.active_agent_profile_scope = 'personal'
+        self.mock_user.active_agent_profile_secrets_mode = (
+            PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+        )
+
+        _, asked = await self._launch_with_secret_proxy(monkeypatch)
+
+        assert asked['org_only'] is False
+        assert asked['personal_only'] is True
+
+    @pytest.mark.asyncio
+    async def test_personal_and_organization_mode_asks_for_every_proxy_secret(
+        self, monkeypatch
+    ):
+        self.mock_user.active_agent_profile_scope = 'personal'
+        self.mock_user.active_agent_profile_secrets_mode = (
+            PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION
+        )
+
+        _, asked = await self._launch_with_secret_proxy(monkeypatch)
+
+        assert asked['org_only'] is False
+        assert asked['personal_only'] is False
 
     @pytest.mark.asyncio
     async def test_build_request_without_a_profile_launches_the_default_set(self):

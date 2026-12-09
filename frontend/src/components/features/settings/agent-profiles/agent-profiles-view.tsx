@@ -52,6 +52,7 @@ import {
   buildAgentProfileSaveInput,
   isAgentProfileFormValid,
   newAgentProfileFormState,
+  secretsModeForSave,
 } from "./agent-profile-form-state";
 import { AgentProfilesManager } from "./agent-profiles-manager";
 import { mergeAgentProfileSaveInput } from "./merge-agent-profile-save-input";
@@ -104,14 +105,25 @@ function withOrgScopes(
   };
 }
 
-/** Serialized save body, or ``null`` while the form holds an invalid value. */
+/** Serialized save body, or ``null`` while the form holds an invalid value.
+ *
+ * ``secrets_mode`` rides outside the save body (a query param, not a field
+ * the SDK ``AgentProfile`` schema carries), so it is folded into this
+ * snapshot explicitly -- otherwise toggling only the personal/organization
+ * sub-choice would never mark the form dirty. ``isOrg`` is taken as its own
+ * argument rather than read off ``deps.profileScope``, which the initial-
+ * snapshot caller below deliberately blanks for an unrelated reason. */
 function snapshotInput(
   state: AgentProfileFormState,
   deps: AgentProfileFormDeps,
+  isOrg: boolean,
   stored?: AgentProfile | null,
 ): string | null {
   try {
-    return JSON.stringify(buildAgentProfileSaveInput(state, deps, stored));
+    return JSON.stringify([
+      buildAgentProfileSaveInput(state, deps, stored),
+      secretsModeForSave(state, isOrg),
+    ]);
   } catch {
     return null;
   }
@@ -446,6 +458,7 @@ export function AgentProfilesView() {
         const storedState = agentProfileFormStateFromProfile(
           profile,
           scopedDeps,
+          detail.secrets_mode,
         );
         let state = storedState;
         if (scope === "org") {
@@ -476,6 +489,7 @@ export function AgentProfilesView() {
           snapshotInput(
             storedState,
             { ...scopedDeps, profileScope: undefined },
+            scope === "org",
             profile,
           ),
         );
@@ -549,6 +563,7 @@ export function AgentProfilesView() {
         name: trimmedName,
         profile,
         scope: editingScope,
+        secretsMode: secretsModeForSave(formState, isOrgEditor),
       });
 
       displaySuccessToast(
@@ -582,7 +597,8 @@ export function AgentProfilesView() {
   const nameDirty = viewMode === "edit" && trimmedName !== editingProfile?.name;
   const formDirty =
     viewMode === "edit" &&
-    snapshotInput(formState, deps, editingProfile) !== initialInput;
+    snapshotInput(formState, deps, isOrgEditor, editingProfile) !==
+      initialInput;
   const hasUnsavedChanges =
     viewMode === "create" || nameDirty || formDirty || credentialForm.isDirty;
   // An org profile saved before the org editor existed still lets members

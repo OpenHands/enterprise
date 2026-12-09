@@ -170,6 +170,9 @@ from openhands.app_server.secrets.provider_token_secrets import (
 )
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
+from openhands.app_server.settings.agent_profiles import (
+    PersonalAgentProfileSecretsMode,
+)
 from openhands.app_server.settings.llm_profiles import (
     detach_provider_connection,
     has_real_api_key,
@@ -714,6 +717,47 @@ def _apply_profile_secret_scope(
             extra={'dropped_secret_names': dropped},
         )
     return {name: value for name, value in secrets.items() if name in allowed}
+
+
+def _apply_profile_secrets_mode(
+    secrets: dict[str, Any],
+    user: UserInfo,
+) -> dict[str, Any]:
+    """Drop org-shared secrets from a *personal* profile's ``PERSONAL_ONLY`` launch.
+
+    Complements ``_apply_profile_secret_scope`` (name-based): this filters by
+    a secret's *scope* (``CustomSecretScope``, carried by every ``StaticSecret``/
+    ``LookupSecret`` ``custom_secret_to_static`` builds), the only way to tell
+    a member's own secrets from the organization's shared ones once
+    ``get_secrets()`` has already merged them under their names (OHE-3842).
+
+    A no-op unless the active profile is personal and its resolved mode is
+    ``PERSONAL_ONLY``. An org-scoped profile never reaches here
+    (``_launch_custom_secrets`` excludes a member's secrets for one before
+    this would run, OHE-3088); ``PERSONAL_AND_ORGANIZATION`` and ``CUSTOM``
+    keep today's merged view (a ``CUSTOM`` list is narrowed by name
+    separately, in ``_apply_profile_secret_scope``).
+    """
+    if getattr(user, 'active_agent_profile_scope', None) != 'personal':
+        return secrets
+    mode = getattr(user, 'active_agent_profile_secrets_mode', None)
+    if mode != PersonalAgentProfileSecretsMode.PERSONAL_ONLY:
+        return secrets
+    dropped = sorted(
+        name
+        for name, secret in secrets.items()
+        if getattr(secret, 'scope', None) == CustomSecretScope.ORGANIZATION.value
+    )
+    if dropped:
+        _logger.info(
+            'agent_profile_secrets_mode:filtered_org_shared',
+            extra={'dropped_secret_names': dropped},
+        )
+    return {
+        name: secret
+        for name, secret in secrets.items()
+        if getattr(secret, 'scope', None) != CustomSecretScope.ORGANIZATION.value
+    }
 
 
 def _compose_system_message_suffix(
@@ -3132,15 +3176,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         The member's personal secrets merged with the org's shared ones, as
         ``user_context.get_secrets()`` returns them — unless the launched Agent
-        Profile is org-scoped. An org profile is shared configuration, so it
-        launches with the org-shared secrets only, never with a member's
-        personal secrets (OHE-3088): every shared secret when the profile sets
-        no ``secret_refs`` ("no profile restriction", OHE-3935), otherwise the
-        listed names, resolved against the shared secrets rather than a
-        member's personal secret of the same name; the system-managed
-        ``OPENHANDS_API_KEY`` stays available. Should the effective org be
-        unknown (not a cloud/SaaS context), the org profile gets no custom
-        secrets rather than the member's.
+        Profile is org-scoped, or a personal one in ``PERSONAL_ONLY`` secrets
+        mode (OHE-3842; see ``_apply_profile_secrets_mode``), each of which
+        narrows the merged view further. An org profile is shared
+        configuration, so it launches with the org-shared secrets only, never
+        with a member's personal secrets (OHE-3088): every shared secret when
+        the profile sets no ``secret_refs`` ("no profile restriction",
+        OHE-3935), otherwise the listed names, resolved against the shared
+        secrets rather than a member's personal secret of the same name; the
+        system-managed ``OPENHANDS_API_KEY`` stays available. Should the
+        effective org be unknown (not a cloud/SaaS context), the org profile
+        gets no custom secrets rather than the member's.
 
         The exclusion exists so one member's personal secrets never ride a
         shared profile into another member's launch. A personal workspace org
@@ -3151,7 +3197,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         """
         secrets = await self.user_context.get_secrets()
         if getattr(user, 'active_agent_profile_scope', None) != 'org':
-            return secrets
+            return _apply_profile_secrets_mode(secrets, user)
 
         get_effective_org_id = getattr(self.user_context, 'get_effective_org_id', None)
         org_id = await get_effective_org_id() if get_effective_org_id else None
@@ -3206,22 +3252,30 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         A proxy-delivered secret's value never reaches the sandbox:
         ``get_secrets()`` and ``load_shared_values()`` leave it out, and the
         secret proxy swaps the placeholder for it on requests to the secret's
-        approved hosts. The launched profile's scope applies as it does to
-        delivered secrets, and so does a custom secret's precedence: a name
-        already in ``secrets`` keeps its source. An org-scoped profile gets the
-        org's shared secrets only, as in ``_launch_custom_secrets``.
+        approved hosts. The launched profile's scope and secrets mode apply as
+        they do to delivered secrets, and so does a custom secret's
+        precedence: a name already in ``secrets`` keeps its source. An
+        org-scoped profile gets the org's shared secrets only, as in
+        ``_launch_custom_secrets``; a personal one in ``PERSONAL_ONLY`` mode
+        gets none of the org's (OHE-3842).
         """
         if not secret_proxy_hooks.enabled():
             return
         get_effective_org_id = getattr(self.user_context, 'get_effective_org_id', None)
         org_id = await get_effective_org_id() if get_effective_org_id else None
+        is_org_profile = (
+            getattr(user, 'active_agent_profile_scope', None) == 'org'
+            and str(org_id) != user.id
+        )
         secrets.update(
             await secret_proxy_hooks.launch_secrets(
                 user_id=user.id,
                 org_id=org_id,
-                org_only=(
-                    getattr(user, 'active_agent_profile_scope', None) == 'org'
-                    and str(org_id) != user.id
+                org_only=is_org_profile,
+                personal_only=(
+                    not is_org_profile
+                    and getattr(user, 'active_agent_profile_secrets_mode', None)
+                    == PersonalAgentProfileSecretsMode.PERSONAL_ONLY
                 ),
                 names=getattr(user, 'active_agent_profile_secret_refs', None),
                 taken=set(secrets),

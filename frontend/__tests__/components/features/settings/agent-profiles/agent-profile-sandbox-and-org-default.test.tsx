@@ -287,6 +287,7 @@ function orgProfile(
     llm_profile_ref: "Default",
     mcp_server_refs: [],
     scope: "org",
+    secrets_mode: null,
     ...overrides,
   };
 }

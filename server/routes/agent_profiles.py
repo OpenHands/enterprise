@@ -75,6 +75,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
+    PersonalAgentProfileSecretsMode,
 )
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
@@ -151,6 +152,26 @@ OptionalScopeQuery = Annotated[
         )
     ),
 ]
+# ``secrets_mode`` rides as a query param, like ``scope``, rather than a body
+# field: it is metadata about a *personal* profile's secret restriction, not
+# part of the SDK ``AgentProfile`` schema the body validates against
+# (``extra='forbid'`` would reject it inline). Only meaningful for
+# ``scope='personal'`` (OHE-3842); a save that sends it for ``scope='org'`` is
+# rejected.
+SecretsModeQuery = Annotated[
+    PersonalAgentProfileSecretsMode | None,
+    Query(
+        description=(
+            'How a personal profile restricts its secrets, independent of '
+            "``secret_refs``: 'personal_only', 'personal_and_organization', or "
+            "'custom' (an explicit ``secret_refs`` list). Omitted: a new "
+            "profile with no ``secret_refs`` defaults to 'personal_only'; an "
+            'existing one keeps its stored mode (or, absent one, infers it '
+            "from ``secret_refs``). Rejected for ``scope='org'``, where the "
+            'concept does not apply.'
+        )
+    ),
+]
 
 
 # ── Request/Response Models (mirror the local agent_profiles_router contract) ──
@@ -166,6 +187,9 @@ class AgentProfileInfo(BaseModel):
     llm_profile_ref: str | None = None
     mcp_server_refs: list[str] | None = None
     scope: AgentProfileScope = 'org'
+    # The personal-secrets-scope mode (OHE-3842), or ``None`` for an org
+    # profile (the concept does not apply there).
+    secrets_mode: PersonalAgentProfileSecretsMode | None = None
 
 
 class AgentProfileListResponse(BaseModel):
@@ -185,6 +209,9 @@ class AgentProfileDetailResponse(BaseModel):
     # the ts-client consumes.
     profile: AgentProfile
     scope: AgentProfileScope = 'org'
+    # The personal-secrets-scope mode (OHE-3842), or ``None`` for an org
+    # profile (the concept does not apply there).
+    secrets_mode: PersonalAgentProfileSecretsMode | None = None
 
 
 class AgentProfileMutationResponse(BaseModel):
@@ -456,6 +483,11 @@ def _seed_personal_default_profile(
             return personal.load(SEED_PROFILE_NAME)
         except FileNotFoundError:
             return None
+    # A freshly seeded profile is a new personal profile (OHE-3842): the same
+    # default a member picking "Add profile" gets.
+    personal.secrets_modes[str(saved.id)] = (
+        PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+    )
     logger.info(
         'Seeded personal default agent profile for org %s member %s (id=%s)',
         org.id,
@@ -678,6 +710,54 @@ def _validate_profile_body(name: str, body: dict[str, Any]) -> AgentProfile:
         )
 
 
+def _resolve_personal_secrets_mode(
+    profiles: AgentProfiles,
+    name: str,
+    secret_refs: list[str] | None,
+    requested: PersonalAgentProfileSecretsMode | None,
+) -> PersonalAgentProfileSecretsMode:
+    """The secrets-scope mode a personal save stores for ``name`` (OHE-3842).
+
+    An explicit ``requested`` mode always wins. Otherwise: editing an
+    existing profile keeps its current *effective* mode, so a client that
+    does not know about ``secrets_mode`` cannot silently change it on a plain
+    resave. Creating one defaults to ``PERSONAL_ONLY`` — the ticket's new
+    default — unless the save body already carries an explicit
+    ``secret_refs`` list, in which case an older "choose secrets" client's
+    save still works unmodified (``CUSTOM``).
+    """
+    if requested is not None:
+        return requested
+    try:
+        existing = profiles.load(name)
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        return profiles.effective_secrets_mode(str(existing.id), secret_refs)
+    if secret_refs is not None:
+        return PersonalAgentProfileSecretsMode.CUSTOM
+    return PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+
+
+def _reject_secrets_mode_refs_mismatch(
+    mode: PersonalAgentProfileSecretsMode, secret_refs: list[str] | None
+) -> None:
+    """422 unless a non-``custom`` mode's ``secret_refs`` is omitted.
+
+    ``PERSONAL_ONLY`` and ``PERSONAL_AND_ORGANIZATION`` restrict by *scope*,
+    computed at launch from the member's current secrets, not by a frozen
+    name list — a supplied list under either would be silently ignored at
+    launch, so it is rejected here instead.
+    """
+    if mode != PersonalAgentProfileSecretsMode.CUSTOM and secret_refs is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "secret_refs must be omitted (null) unless secrets_mode is 'custom'"
+            ),
+        )
+
+
 def _save_with_limit(profiles: AgentProfiles, profile: AgentProfile) -> AgentProfile:
     try:
         return save_profile_preserving_identity(
@@ -776,7 +856,15 @@ async def list_agent_profiles(
     return AgentProfileListResponse(
         profiles=[
             *(AgentProfileInfo(**s, scope='personal') for s in personal_summaries),
-            *(AgentProfileInfo(**s, scope='org') for s in org_summaries),
+            # The secrets-scope mode is a personal-profile concept (OHE-3842);
+            # ``list_summaries()`` always fills it in (org profiles never have
+            # a stored entry, so it would read as the ``secret_refs``-inferred
+            # fallback), so it is dropped here rather than surfaced as if it
+            # meant something for an org profile.
+            *(
+                AgentProfileInfo(**{**s, 'secrets_mode': None}, scope='org')
+                for s in org_summaries
+            ),
         ],
         active_agent_profile_id=active_id,
         org_default_agent_profile_id=profiles.active,
@@ -799,7 +887,14 @@ async def get_agent_profile(
     """
     org, member = await _get_org_and_member(effective_org_id, user_id)
     profile, found_scope = _load_named_profile(scope, org, member, name)
-    return AgentProfileDetailResponse(name=name, profile=profile, scope=found_scope)
+    secrets_mode = None
+    if found_scope == 'personal' and member is not None:
+        secrets_mode = load_member_agent_profiles(member).effective_secrets_mode(
+            str(profile.id), profile.secret_refs
+        )
+    return AgentProfileDetailResponse(
+        name=name, profile=profile, scope=found_scope, secrets_mode=secrets_mode
+    )
 
 
 @router.post(
@@ -812,6 +907,7 @@ async def save_agent_profile(
     name: ProfileName,
     body: dict[str, Any],
     scope: ScopeQuery = 'org',
+    secrets_mode: SecretsModeQuery = None,
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
     user_id: str = Depends(require_scoped_write_permission()),
     sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
@@ -826,8 +922,11 @@ async def save_agent_profile(
     profile would exceed ``MAX_AGENT_PROFILES`` (per collection) or when the
     other side already owns ``name`` (the org collection for a personal save; a
     member's personal collection for an org save). 422 when ``sandbox.spec_id``
-    names a sandbox spec this deployment does not offer, or when
-    ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value.
+    names a sandbox spec this deployment does not offer, when
+    ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value,
+    when ``secrets_mode`` is sent for ``scope=org`` (OHE-3842, where the
+    personal/organization split does not apply), or when ``secret_refs`` is
+    sent alongside a non-``custom`` ``secrets_mode``.
     """
     # Validation needs no row lock, and the secret-name lookup opens its own
     # session, so both run before the collection is locked.
@@ -835,6 +934,11 @@ async def save_agent_profile(
     await _reject_unknown_sandbox_spec(profile, sandbox_spec_service)
     _reject_unknown_sandbox_grouping_strategy(profile)
     if scope == 'org':
+        if secrets_mode is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="secrets_mode only applies to scope='personal'",
+            )
         await _enforce_org_profile_constraints(profile, effective_org_id)
     async with _scoped_transaction(scope, effective_org_id, user_id) as (
         session,
@@ -844,9 +948,15 @@ async def save_agent_profile(
     ):
         if scope == 'personal':
             _reject_org_owned_name(org, profiles, name)
+            effective_mode = _resolve_personal_secrets_mode(
+                profiles, name, profile.secret_refs, secrets_mode
+            )
+            _reject_secrets_mode_refs_mismatch(effective_mode, profile.secret_refs)
         elif not _name_exists(profiles, name):
             await _reject_member_owned_name(session, effective_org_id, name)
         saved = _save_with_limit(profiles, profile)
+        if scope == 'personal':
+            profiles.secrets_modes[str(saved.id)] = effective_mode
         # An overwrite keeps the id, so editing the active personal profile can
         # change its kind without touching the pointer. Org profiles are
         # OpenHands-only (``_enforce_org_profile_constraints``), so no org hook.

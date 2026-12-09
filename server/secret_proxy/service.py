@@ -202,6 +202,7 @@ async def launch_secrets(
     user_id: str,
     org_id: UUID | None,
     org_only: bool,
+    personal_only: bool = False,
     names: Collection[str] | None,
     taken: Collection[str],
     sandbox_id: str,
@@ -216,7 +217,9 @@ async def launch_secrets(
     ``SecretProxyEgressError`` and mints nothing.
 
     ``org_only`` limits the secrets to the org's shared ones (an org-scoped
-    Agent Profile). ``names`` is the launched profile's allow-list, ``None``
+    Agent Profile). ``personal_only`` is the opposite exclusion, for a
+    personal profile in ``PERSONAL_ONLY`` secrets mode (OHE-3842): the two are
+    never both true. ``names`` is the launched profile's allow-list, ``None``
     for no restriction. A name in ``taken`` is already supplied by something
     that outranks a custom secret, so it gets no placeholder.
     """
@@ -229,6 +232,8 @@ async def launch_secrets(
     else:
         store = await SaasSecretsStore.get_instance(user_id, effective_org_id=org_id)
         rows = await store.load_proxy_rows()
+        if personal_only:
+            rows = {name: row for name, row in rows.items() if not row.is_org_shared}
     rows = {
         name: row
         for name, row in rows.items()

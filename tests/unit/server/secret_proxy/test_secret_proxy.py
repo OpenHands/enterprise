@@ -226,6 +226,20 @@ async def test_org_scoped_launch_gets_only_the_shared_secrets(
 
 
 @pytest.mark.asyncio
+async def test_personal_only_launch_excludes_the_shared_secrets(
+    personal_store, org_store, sandbox, org_id
+):
+    # A personal profile in PERSONAL_ONLY secrets mode (OHE-3842): the
+    # opposite exclusion from org_only, on the merged (non-org-only) path.
+    # Act
+    secrets = await _launch(org_id, personal_only=True)
+
+    # Assert
+    assert set(secrets) == {'PERSONAL_TOKEN'}
+    assert secrets['PERSONAL_TOKEN'].scope == 'personal'
+
+
+@pytest.mark.asyncio
 async def test_nothing_is_delivered_where_no_secret_proxy_runs(
     personal_store, sandbox, org_id, monkeypatch
 ):

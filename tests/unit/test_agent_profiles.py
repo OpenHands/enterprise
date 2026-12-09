@@ -26,6 +26,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
 from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
+    PersonalAgentProfileSecretsMode,
 )
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
@@ -619,6 +620,229 @@ class TestAgentProfileRouterErrors:
             )
 
 
+class TestPersonalProfileSecretsMode:
+    """Route-level coverage for the ``secrets_mode`` query param (OHE-3842)."""
+
+    @pytest.mark.asyncio
+    async def test_a_new_personal_profile_defaults_to_personal_only(
+        self, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default'},
+            scope='personal',
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        detail = await get_agent_profile(
+            name='mine', effective_org_id=org_id, user_id=uid
+        )
+        assert detail.secrets_mode == PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+        listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
+        assert (
+            _profile_named(listing, 'mine').secrets_mode
+            == PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_new_personal_profile_with_secret_refs_defaults_to_custom(
+        self, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default', 'secret_refs': ['DATADOG_API_KEY']},
+            scope='personal',
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        detail = await get_agent_profile(
+            name='mine', effective_org_id=org_id, user_id=uid
+        )
+        assert detail.secrets_mode == PersonalAgentProfileSecretsMode.CUSTOM
+
+    @pytest.mark.asyncio
+    async def test_an_explicit_secrets_mode_is_stored_verbatim(
+        self, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default'},
+            scope='personal',
+            secrets_mode=PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION,
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        detail = await get_agent_profile(
+            name='mine', effective_org_id=org_id, user_id=uid
+        )
+        assert (
+            detail.secrets_mode
+            == PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION
+        )
+
+    @pytest.mark.asyncio
+    async def test_resaving_without_a_mode_keeps_the_stored_one(
+        self, patch_agent_routes
+    ):
+        """A client unaware of ``secrets_mode`` must not silently reset it to
+        the new-profile default on a plain edit."""
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default'},
+            scope='personal',
+            secrets_mode=PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION,
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default', 'tool_concurrency_limit': 3},
+            scope='personal',
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        detail = await get_agent_profile(
+            name='mine', effective_org_id=org_id, user_id=uid
+        )
+        assert (
+            detail.secrets_mode
+            == PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION
+        )
+
+    @pytest.mark.asyncio
+    async def test_secrets_mode_is_rejected_for_an_org_scoped_save(
+        self, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+
+        with pytest.raises(HTTPException) as exc:
+            await save_agent_profile(
+                name='shared',
+                body={'llm_profile_ref': 'Default'},
+                scope='org',
+                secrets_mode=PersonalAgentProfileSecretsMode.PERSONAL_ONLY,
+                effective_org_id=org_id,
+                user_id=uid,
+            )
+        assert exc.value.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_secret_refs_are_rejected_under_a_non_custom_mode(
+        self, patch_agent_routes
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+
+        with pytest.raises(HTTPException) as exc:
+            await save_agent_profile(
+                name='mine',
+                body={
+                    'llm_profile_ref': 'Default',
+                    'secret_refs': ['DATADOG_API_KEY'],
+                },
+                scope='personal',
+                secrets_mode=PersonalAgentProfileSecretsMode.PERSONAL_ONLY,
+                effective_org_id=org_id,
+                user_id=uid,
+            )
+        assert exc.value.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_org_profiles_report_no_secrets_mode(self, patch_agent_routes):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await save_agent_profile(
+            name='shared',
+            body={'llm_profile_ref': 'Default'},
+            scope='org',
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        detail = await get_agent_profile(
+            name='shared', scope='org', effective_org_id=org_id, user_id=uid
+        )
+        assert detail.secrets_mode is None
+        listing = await list_agent_profiles(effective_org_id=org_id, user_id=uid)
+        assert _profile_named(listing, 'shared').secrets_mode is None
+
+    @pytest.mark.asyncio
+    async def test_deleting_a_profile_forgets_its_stored_mode(self, patch_agent_routes):
+        """A new profile that reuses a deleted one's name must not inherit a
+        stale stored mode keyed on an id that no longer exists."""
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default'},
+            scope='personal',
+            secrets_mode=PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION,
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+        await delete_agent_profile(
+            name='mine', scope='personal', effective_org_id=org_id, user_id=uid
+        )
+
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default'},
+            scope='personal',
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        detail = await get_agent_profile(
+            name='mine', effective_org_id=org_id, user_id=uid
+        )
+        assert detail.secrets_mode == PersonalAgentProfileSecretsMode.PERSONAL_ONLY
+
+
+class TestEffectiveSecretsMode:
+    """Unit coverage for ``AgentProfiles.effective_secrets_mode`` (OHE-3842)."""
+
+    def test_a_stored_mode_wins_over_inference(self):
+        profiles = AgentProfiles()
+        profiles.secrets_modes['pid'] = PersonalAgentProfileSecretsMode.CUSTOM
+        assert (
+            profiles.effective_secrets_mode('pid', None)
+            == PersonalAgentProfileSecretsMode.CUSTOM
+        )
+
+    def test_no_stored_mode_with_refs_infers_custom(self):
+        profiles = AgentProfiles()
+        assert (
+            profiles.effective_secrets_mode('pid', ['DATADOG_API_KEY'])
+            == PersonalAgentProfileSecretsMode.CUSTOM
+        )
+
+    def test_no_stored_mode_without_refs_infers_personal_and_organization(self):
+        """A profile saved before this feature existed behaves exactly as it
+        always did: every available secret, never silently narrowed."""
+        profiles = AgentProfiles()
+        assert (
+            profiles.effective_secrets_mode('pid', None)
+            == PersonalAgentProfileSecretsMode.PERSONAL_AND_ORGANIZATION
+        )
+
+
 class TestListAgentProfiles:
     @pytest.mark.asyncio
     async def test_empty_personal_store_seeds_default_profile(
@@ -908,7 +1132,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        _dump, resolved_id, _revision, _refs, _sandbox, _grouping, _mode = result
         assert resolved_id == pid
 
     def test_stale_pointer_rejects_the_launch(self):
@@ -934,7 +1158,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, resolved_id, revision, _refs, _sandbox, _grouping = result
+        dump, resolved_id, revision, _refs, _sandbox, _grouping, _mode = result
         assert resolved_id == pid
         assert revision == 0
         assert dump['agent_kind'] == 'openhands'
@@ -969,7 +1193,7 @@ class TestResolveActiveAgentProfile:
         )
 
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump, _resolved_id, _revision, _refs, _sandbox, _grouping, _mode = result
         assert set(dump['mcp_config']) == {'shttp'}
         assert dump['mcp_config']['shttp']['auth'] == {
             'strategy': 'bearer',
@@ -1011,7 +1235,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump, _resolved_id, _revision, _refs, _sandbox, _grouping, _mode = result
         assert dump['llm']['model'] == 'openhands/claude-opus-5'
         assert dump['llm'].get('base_url') is None
 
@@ -1028,7 +1252,7 @@ class TestResolveActiveAgentProfile:
             org, member, {}, None, override_agent_profile_id=pid
         )
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        _dump, resolved_id, _revision, _refs, _sandbox, _grouping, _mode = result
         assert resolved_id == pid
 
     def test_skips_a_grouping_strategy_the_deployment_no_longer_knows(self):
@@ -1838,7 +2062,7 @@ class TestProfileSecretScope:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, _id, _revision, refs, _sandbox, _grouping = result
+        _dump, _id, _revision, refs, _sandbox, _grouping, _mode = result
         assert refs == ['DATADOG_API_KEY']
 
 
@@ -1865,7 +2089,7 @@ class TestPersonalProfileLaunch:
         org, member, pid = self._personal()
         result = self._store()._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        settings, resolved_id, revision, refs, _sandbox, _grouping = result
+        settings, resolved_id, revision, refs, _sandbox, _grouping, _mode = result
         assert (resolved_id, revision, refs) == (pid, 0, ['allowed'])
         assert settings['tools'] == []
         assert settings['llm']['model'] == 'gpt-4o'
