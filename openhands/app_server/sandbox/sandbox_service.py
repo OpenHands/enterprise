@@ -4,6 +4,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from enum import StrEnum
+from typing import ClassVar
 
 import httpx
 
@@ -225,6 +226,14 @@ class SandboxResumeOutcome(StrEnum):
 class SandboxService(ABC):
     """Service for accessing sandboxes in which conversations may be run."""
 
+    #: Whether this backend can start a sandbox in an egress group (PRD-224):
+    #: True for runtime-api, False for a backend known not to, None when not
+    #: declared. Only False lets a launch whose Agent Profile names a sandbox
+    #: spec that no longer resolves fall back to the default, as before egress
+    #: groups; True and None refuse it, since the lost spec may have been
+    #: grouped. Explicit sandbox spec ids are never relaxed.
+    egress_group_support: ClassVar[bool | None] = None
+
     @abstractmethod
     async def search_sandboxes(
         self,
@@ -236,6 +245,16 @@ class SandboxService(ABC):
     @abstractmethod
     async def get_sandbox(self, sandbox_id: str) -> SandboxInfo | None:
         """Get a single sandbox. Return None if the sandbox was not found."""
+
+    async def get_verified_egress_group(self, sandbox_id: str) -> str | None:
+        """The egress group the sandbox was created in (PRD-224).
+
+        Read from the backend's own records, never from a caller. Only the
+        runtime-api backend can create a sandbox in a group; every other
+        backend's sandboxes have none. A backend that cannot verify the group
+        raises ``SandboxError`` (409) rather than guess.
+        """
+        return None
 
     @abstractmethod
     async def get_sandbox_by_session_api_key(
