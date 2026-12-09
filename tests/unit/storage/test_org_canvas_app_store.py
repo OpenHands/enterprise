@@ -17,7 +17,6 @@ from sqlalchemy.orm import sessionmaker
 
 from storage.org_canvas_app import (
     StoredCanvasAppBundle,
-    StoredCanvasAppIcon,
     StoredOrgCanvasApp,
     StoredOrgCanvasAppStorage,
 )
@@ -43,9 +42,6 @@ BOB = UUID('d6666666-6666-6666-6666-666666666666')
 BUNDLE = b'export function activate() {}\n'
 BUNDLE_SHA256 = hashlib.sha256(BUNDLE).hexdigest()
 OTHER_BUNDLE = b'export function activate() { return 1 }\n'
-ICON = b'<svg xmlns="http://www.w3.org/2000/svg"/>\n'
-ICON_SHA256 = hashlib.sha256(ICON).hexdigest()
-OTHER_ICON = b'<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>\n'
 
 
 def _app(name: str = 'board', org_id: UUID = ORG_ID) -> StoredOrgCanvasApp:
@@ -785,140 +781,3 @@ async def test_deleting_the_org_takes_its_keys(
     # Assert
     assert _stored_owners(session_maker) == [None]
     assert await _storage(None).get('k') == 'kept'
-
-
-# --- Icons ---
-
-
-def _stored_icons(session_maker: sessionmaker) -> set[str]:
-    with session_maker() as session:
-        return set(session.execute(select(StoredCanvasAppIcon.sha256)).scalars())
-
-
-async def test_the_stored_icon_is_served_until_the_app_is_removed(store, session_maker):
-    # Arrange
-    await store.create(_app('board'), BUNDLE, icon=ICON)
-
-    # Act
-    sha256 = await store.get_icon_sha256('board')
-    stored = await store.get_icon('board')
-    await store.delete('board')
-
-    # Assert
-    assert sha256 == ICON_SHA256
-    assert stored == (ICON_SHA256, ICON)
-    assert await store.get_icon('board') is None
-    assert _stored_icons(session_maker) == set()
-
-
-async def test_an_app_without_an_icon_has_none_and_is_removed_cleanly(
-    store, session_maker
-):
-    # Arrange
-    await store.create(_app('board'), BUNDLE)
-
-    # Act
-    sha256 = await store.get_icon_sha256('board')
-    icon = await store.get_icon('board')
-    removed = await store.delete('board')
-
-    # Assert
-    assert (sha256, icon, removed) == (None, None, True)
-    assert _stored_bundles(session_maker) == set()
-
-
-async def test_another_org_does_not_get_the_icon(store, other_store):
-    # Arrange
-    await store.create(_app('board'), BUNDLE, icon=ICON)
-
-    # Act / Assert
-    assert await other_store.get_icon_sha256('board') is None
-    assert await other_store.get_icon('board') is None
-
-
-async def test_apps_with_the_same_icon_share_one_stored_icon(
-    store, other_store, session_maker
-):
-    # Act: different code, same icon.
-    await store.create(_app('board'), BUNDLE, icon=ICON)
-    await other_store.create(_app('board', other_store.org_id), OTHER_BUNDLE, icon=ICON)
-
-    # Assert
-    assert _stored_icons(session_maker) == {ICON_SHA256}
-    assert await other_store.get_icon('board') == (ICON_SHA256, ICON)
-
-
-async def test_removing_the_last_app_using_an_icon_removes_it(
-    store, other_store, session_maker
-):
-    # Arrange
-    await store.create(_app('board'), BUNDLE, icon=ICON)
-    await other_store.create(_app('board', other_store.org_id), OTHER_BUNDLE, icon=ICON)
-    await store.create(_app('notes'), BUNDLE, icon=OTHER_ICON)
-
-    # Act
-    await store.delete('board')
-    kept_while_the_other_org_uses_it = _stored_icons(session_maker)
-    await other_store.delete('board')
-
-    # Assert
-    other_sha256 = hashlib.sha256(OTHER_ICON).hexdigest()
-    assert kept_while_the_other_org_uses_it == {ICON_SHA256, other_sha256}
-    assert _stored_icons(session_maker) == {other_sha256}
-    assert await store.get_icon('notes') == (other_sha256, OTHER_ICON)
-
-
-async def test_an_install_racing_the_removal_of_its_icon_stores_it_again(
-    store, other_store, async_session_maker, session_maker
-):
-    # Arrange: different code, so only the icon is shared.
-    await store.create(_app('board'), BUNDLE, icon=ICON)
-
-    # Act: a removal of the last app using the icon has deleted it but not
-    # committed yet when another org approves an app with the same icon.
-    async with async_session_maker() as removal:
-        await removal.execute(
-            delete(StoredOrgCanvasApp).where(StoredOrgCanvasApp.org_id == ORG_ID)
-        )
-        await removal.execute(delete(StoredCanvasAppIcon))
-        install = asyncio.create_task(
-            other_store.create(
-                _app('board', other_store.org_id), OTHER_BUNDLE, icon=ICON
-            )
-        )
-        await _until_sessions_wait_on_a_lock(session_maker, 1)
-        await removal.commit()
-    await install
-
-    # Assert
-    assert await other_store.get_icon('board') == (ICON_SHA256, ICON)
-
-
-async def test_a_removal_racing_an_install_of_the_same_icon_keeps_it(
-    store, other_store, async_session_maker, session_maker
-):
-    # Arrange: different code, so only the icon lock orders the two.
-    await store.create(_app('board'), BUNDLE, icon=ICON)
-
-    # Act: hold the other org's row so its install stops after storing the
-    # icon and before adding its app, then remove the last app using it.
-    async with async_session_maker() as blocker:
-        await blocker.execute(
-            text('SELECT 1 FROM org WHERE id = :id FOR UPDATE'),
-            {'id': other_store.org_id},
-        )
-        install = asyncio.create_task(
-            other_store.create(
-                _app('board', other_store.org_id), OTHER_BUNDLE, icon=ICON
-            )
-        )
-        await _until_sessions_wait_on_a_lock(session_maker, 1)
-        removal = asyncio.create_task(store.delete('board'))
-        await _until_sessions_wait_on_a_lock(session_maker, 2)
-        await blocker.rollback()
-    await install
-    removed = await removal
-
-    # Assert
-    assert removed is True
-    assert await other_store.get_icon('board') == (ICON_SHA256, ICON)

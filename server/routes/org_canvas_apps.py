@@ -1,10 +1,10 @@
 """API routes for the Agent Canvas Apps approved for an organization (OHE-3773).
 
 An instance Super Admin approves an app for an organization from a Git source.
-The server fetches it once and stores the manifest, entrypoint and icon of that
-exact commit, so members only ever load the approved code. Every member can
-list the organization's apps and switch each one on or off for themselves.
-Removing an app also switches it off for every member. An app can store small
+The server fetches it once and stores the manifest and entrypoint of that exact
+commit, so members only ever load the approved code. Every member can list the
+organization's apps and switch each one on or off for themselves. Removing an
+app also switches it off for every member. An app can store small
 JSON values for each member and for the whole organization; every member reads
 the organization's, only its admins write them. They outlive the app's removal,
 so approving it again from the same source keeps them.
@@ -44,7 +44,6 @@ from openhands.agent_server.canvas_extensions.manifest import (
     MANIFEST_FILENAME,
     CanvasExtensionManifest,
     resolve_entrypoint,
-    resolve_icon,
 )
 from openhands.agent_server.canvas_extensions_router import (
     InstallCanvasExtensionRequest,
@@ -100,19 +99,6 @@ MAX_STORAGE_KEY_LENGTH = 256
 # there, so key 'a.json/b' could not sit next to it.
 MAX_STORAGE_KEY_SEGMENT_LENGTH = 250
 
-# The largest icon stored. Agent Canvas draws it at a few pixels; a larger one
-# is dropped like any other unusable icon.
-MAX_ICON_BYTES = 1024 * 1024
-
-# Served with every icon, as the agent-server does: an SVG opened directly must
-# not run scripts on this origin.
-_ICON_SECURITY_HEADERS = {
-    'Content-Security-Policy': (
-        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
-    ),
-    'X-Content-Type-Options': 'nosniff',
-}
-
 # The characters of an entity tag's opaque part (RFC 9110 section 8.8.3).
 _ENTITY_TAG_CHARACTERS = re.compile(r'[\x21\x23-\x7e\x80-\xff]*')
 
@@ -152,7 +138,6 @@ org_canvas_apps_router = APIRouter(
 class _FetchedApp:
     manifest: CanvasExtensionManifest
     bundle: bytes
-    icon: bytes | None
     resolved_ref: str
 
 
@@ -253,30 +238,8 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
     return _FetchedApp(
         manifest=manifest,
         bundle=entrypoint.read_bytes(),
-        icon=_read_icon(manifest, package_dir),
         resolved_ref=resolved_ref,
     )
-
-
-def _read_icon(manifest: CanvasExtensionManifest, package_dir: Path) -> bytes | None:
-    """The icon the manifest declares, or None when there is none to serve.
-
-    As on the agent-server, an icon that is missing, resolves outside the
-    package or is not an SVG never blocks the app: it gets the default icon.
-    """
-    try:
-        icon = resolve_icon(manifest, package_dir)
-        if icon is None:
-            return None
-        if icon.stat().st_size > MAX_ICON_BYTES:
-            raise ValueError(f'larger than {MAX_ICON_BYTES} bytes')
-        return icon.read_bytes()
-    except (ValueError, OSError) as exc:
-        logger.warning(
-            'org_canvas_apps:icon_dropped',
-            extra={'app_name': manifest.name, 'reason': str(exc)},
-        )
-        return None
 
 
 def _to_response(
@@ -419,7 +382,7 @@ async def install_org_canvas_app(
         installed_at=utc_now(),
     )
     try:
-        await OrgCanvasAppStore(org_id).create(app, fetched.bundle, icon=fetched.icon)
+        await OrgCanvasAppStore(org_id).create(app, fetched.bundle)
     except OrgCanvasAppAlreadyExistsError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -567,41 +530,6 @@ async def get_org_canvas_app_bundle(
         content=content,
         media_type='text/javascript',
         headers=_cache_headers(sha256),
-    )
-
-
-@org_canvas_apps_router.get('/{org_id}/canvas-extensions/installed/{name}/icon')
-async def get_org_canvas_app_icon(
-    org_id: UUID,
-    name: str,
-    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
-    if_none_match: str | None = Header(default=None),
-) -> Response:
-    """Serve an approved app's stored SVG icon. Available to all org members.
-
-    404 when the app declares no icon or its icon could not be stored. Cached
-    like the entrypoint: the ETag is the icon's SHA-256.
-    """
-    store = OrgCanvasAppStore(org_id)
-    sha256 = await store.get_icon_sha256(name)
-    icon = None
-    if sha256 is not None:
-        if if_none_match is not None and _none_match(if_none_match, sha256):
-            return Response(
-                status_code=status.HTTP_304_NOT_MODIFIED,
-                headers={**_cache_headers(sha256), **_ICON_SECURITY_HEADERS},
-            )
-        icon = await store.get_icon(name)
-    if icon is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Canvas extension '{name}' icon not found",
-        )
-    sha256, content = icon
-    return Response(
-        content=content,
-        media_type='image/svg+xml',
-        headers={**_cache_headers(sha256), **_ICON_SECURITY_HEADERS},
     )
 
 
