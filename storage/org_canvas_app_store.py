@@ -8,18 +8,48 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from typing import Final
 from uuid import UUID
 
 from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
+from openhands.app_server.app_conversation.skill_loader import (
+    _split_git_url_source,
+)
 from storage.database import a_session_maker
 from storage.org_canvas_app import (
     StoredOrgCanvasApp,
     StoredOrgCanvasAppStorage,
     StoredOrgMemberCanvasApp,
 )
+
+_SOURCE_PREFIX_HOSTS: Final = {
+    'github:': 'github.com',
+    'gitlab:': 'gitlab.com',
+    'bitbucket:': 'bitbucket.org',
+}
+
+
+def canonical_source(source: str) -> str | None:
+    """``<host>/<owner>/<repo>`` in lower case, or None for a source with no host.
+
+    ``github:acme/x``, ``https://github.com/acme/x.git`` and
+    ``git@github.com:acme/x.git`` all give ``github.com/acme/x``.
+    """
+    s = source.strip()
+    prefix = next((p for p in _SOURCE_PREFIX_HOSTS if s.startswith(p)), None)
+    split = (
+        (_SOURCE_PREFIX_HOSTS[prefix], s[len(prefix) :])
+        if prefix
+        else _split_git_url_source(s)
+    )
+    if split is None:
+        return None
+    host, path = split
+    path = path.strip('/').removesuffix('.git')
+    return f'{host}/{path}'.lower() if path else None
 
 
 class OrgCanvasAppAlreadyExistsError(Exception):
@@ -64,7 +94,8 @@ class OrgCanvasAppStore:
         """Add the app with ``bundle`` as its entrypoint.
 
         What an earlier app of that name stored stays only when it came from
-        the same source and path: that is the same app, updated.
+        the same repository and path, however the source spells the
+        repository: that is the same app, updated.
         """
         app.bundle = bundle
         app.bundle_sha256 = hashlib.sha256(bundle).hexdigest()
@@ -82,7 +113,8 @@ class OrgCanvasAppStore:
                     StoredOrgCanvasAppStorage.org_id == self.org_id,
                     StoredOrgCanvasAppStorage.name == app.name,
                     or_(
-                        StoredOrgCanvasAppStorage.source != app.source,
+                        StoredOrgCanvasAppStorage.source
+                        != (canonical_source(app.source) or app.source),
                         StoredOrgCanvasAppStorage.repo_path.is_distinct_from(
                             app.repo_path
                         ),

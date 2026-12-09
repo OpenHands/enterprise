@@ -29,6 +29,7 @@ from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
     OrgCanvasAppStore,
+    canonical_source,
 )
 from storage.org_member import OrgMember
 from storage.role import Role
@@ -253,7 +254,7 @@ def _fill(
                     'key': f'fill/{index:04d}',
                     'value': index,
                     'size': size,
-                    'source': app.source,
+                    'source': canonical_source(app.source),
                     'repo_path': app.repo_path,
                 }
                 for index in range(count)
@@ -540,16 +541,30 @@ async def test_two_owners_writing_at_once_cannot_pass_the_apps_byte_limit(
     ]
 
 
-async def test_storage_outlives_removing_and_approving_the_app_again(board, store):
-    # Arrange
+@pytest.mark.parametrize(
+    'source',
+    [
+        'github:acme/canvas-apps',
+        'https://github.com/acme/canvas-apps.git',
+        'git@github.com:acme/canvas-apps.git',
+        'https://github.com/Acme/Canvas-Apps/',
+    ],
+    ids=['same', 'https', 'scp', 'case-and-slash'],
+)
+async def test_storage_outlives_removing_and_approving_the_app_again(
+    board, store, source
+):
+    # Arrange: ``board`` came from ``github:acme/canvas-apps``.
     await _storage(ALICE).put('k', 'alice', _size('alice'))
     await _storage(None).put('k', 'org', _size('org'))
+    again = _app('board')
+    again.source = source
 
     # Act
     await store.delete('board')
     with pytest.raises(OrgCanvasAppNotFoundError):
         await _storage(ALICE).get('k')
-    await store.create(_app('board'), OTHER_BUNDLE)
+    await store.create(again, OTHER_BUNDLE)
 
     # Assert
     assert await _storage(ALICE).get('k') == 'alice'
@@ -560,10 +575,11 @@ async def test_storage_outlives_removing_and_approving_the_app_again(board, stor
     'change',
     [
         {'source': 'github:mallory/canvas-apps'},
+        {'source': 'https://github.com/acme/canvas-apps-fork.git'},
         {'repo_path': 'apps/other'},
         {'repo_path': None},
     ],
-    ids=['source', 'path', 'no-path'],
+    ids=['source', 'other-repo-url', 'path', 'no-path'],
 )
 async def test_an_app_approved_from_elsewhere_under_the_name_starts_empty(
     board, store, session_maker, change

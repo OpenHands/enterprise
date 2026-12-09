@@ -43,6 +43,7 @@ from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
     OrgCanvasAppStore,
+    canonical_source,
 )
 from storage.org_member import OrgMember
 from storage.role import Role
@@ -871,7 +872,7 @@ def _fill(
                     'key': f'fill/{index:04d}',
                     'value': index,
                     'size': size,
-                    'source': app.source,
+                    'source': canonical_source(app.source),
                     'repo_path': app.repo_path,
                 }
                 for index in range(count)

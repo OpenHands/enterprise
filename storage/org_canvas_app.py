@@ -77,7 +77,7 @@ class StoredOrgCanvasAppStorage(Base):
 
     ``user_id`` is the member the key belongs to, or ``NULL`` for a key shared
     with the organization. There is no foreign key to the app: removing and
-    approving an app again from the same ``source`` and ``repo_path`` (how an
+    approving an app again from the same repository and ``repo_path`` (how an
     app is updated) keeps its keys, and approving another app under that name
     removes them. Deleting the organization removes them, and removing a
     member removes theirs.
@@ -120,6 +120,7 @@ class StoredOrgCanvasAppStorage(Base):
     value: Mapped[Any] = mapped_column(JSON, nullable=False)
     # Bytes of ``value`` as compact UTF-8 JSON, counted against the quotas.
     size: Mapped[int] = mapped_column(Integer, nullable=False)
-    # Where the app that stored the key came from.
+    # The repository of the app that stored the key, as ``canonical_source``
+    # in ``storage.org_canvas_app_store`` gives it.
     source: Mapped[str] = mapped_column(String, nullable=False)
     repo_path: Mapped[str | None] = mapped_column(String, nullable=True)

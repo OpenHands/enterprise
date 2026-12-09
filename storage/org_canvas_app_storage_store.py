@@ -25,7 +25,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from storage.database import a_session_maker
 from storage.org_canvas_app import StoredOrgCanvasApp, StoredOrgCanvasAppStorage
-from storage.org_canvas_app_store import OrgCanvasAppNotFoundError
+from storage.org_canvas_app_store import (
+    OrgCanvasAppNotFoundError,
+    canonical_source,
+)
 
 # The most an app may store for one member, or for the organization's shared
 # keys: keys, and bytes of compact UTF-8 JSON.
@@ -215,7 +218,7 @@ class OrgCanvasAppStorageStore:
                         key=key,
                         value=value,
                         size=size,
-                        source=app.source,
+                        source=canonical_source(app.source) or app.source,
                         repo_path=app.repo_path,
                     )
                 )

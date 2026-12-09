@@ -55,9 +55,6 @@ from openhands.agent_server.canvas_extensions_router import (
     UpdateCanvasExtensionStateResponse,
 )
 from openhands.agent_server.utils import utc_now
-from openhands.app_server.app_conversation.skill_loader import (
-    _split_git_url_source,
-)
 from openhands.app_server.config import depends_user_context
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.skills_router import (
@@ -85,6 +82,7 @@ from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
     OrgCanvasAppStore,
+    canonical_source,
 )
 from storage.org_store import OrgStore
 
@@ -157,27 +155,6 @@ def _carries_credentials(source: str) -> bool:
 # serves any commit of the repository's network by SHA, a fork's pull request
 # included. git clone --branch resolves branches and tags only.
 DEFAULT_ALLOWED_APP_SOURCES = 'github.com/OpenHands/extensions'
-_SOURCE_PREFIX_HOSTS = {
-    'github:': 'github.com',
-    'gitlab:': 'gitlab.com',
-    'bitbucket:': 'bitbucket.org',
-}
-
-
-def _canonical_source(source: str) -> str | None:
-    """``<host>/<owner>/<repo>`` in lower case, or None for a source with no host."""
-    s = source.strip()
-    prefix = next((p for p in _SOURCE_PREFIX_HOSTS if s.startswith(p)), None)
-    split = (
-        (_SOURCE_PREFIX_HOSTS[prefix], s[len(prefix) :])
-        if prefix
-        else _split_git_url_source(s)
-    )
-    if split is None:
-        return None
-    host, path = split
-    path = path.strip('/').removesuffix('.git')
-    return f'{host}/{path}'.lower() if path else None
 
 
 def _allowed_app_sources() -> list[str]:
@@ -369,7 +346,7 @@ async def install_org_canvas_app(
             ),
         )
     allowed = _allowed_app_sources()
-    if _canonical_source(registration.source) not in allowed:
+    if canonical_source(registration.source) not in allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
