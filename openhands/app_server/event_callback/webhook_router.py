@@ -582,15 +582,26 @@ async def on_event(
     """Webhook callback for when event stream events occur."""
     parsed_events = [parse_event_payload(event) for event in events]
 
-    try:
-        # Save events...
-        await asyncio.gather(
-            *[
-                event_service.save_event(conversation_id, event)
-                for event in parsed_events
-            ]
+    # Wait for every save so a retried batch never races an earlier attempt.
+    results = await asyncio.gather(
+        *[event_service.save_event(conversation_id, event) for event in parsed_events],
+        return_exceptions=True,
+    )
+    errors = [result for result in results if isinstance(result, BaseException)]
+    if errors:
+        # One traceback per cause: an outage fails every save the same way.
+        for error in {type(error): error for error in errors}.values():
+            _logger.error(
+                'Failed to store %d of %d webhook events',
+                len(errors),
+                len(parsed_events),
+                exc_info=error,
+            )
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, 'Unable to store webhook events'
         )
 
+    try:
         # Process stats events for V1 conversations
         for event in parsed_events:
             if isinstance(event, ConversationStateUpdateEvent) and event.key == 'stats':
