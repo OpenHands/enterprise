@@ -47,3 +47,9 @@ is not registered yet.
 
 Warm runtime configs must carry the same two variables, or warm runtimes stop
 matching start requests.
+
+Known gap: pausing or deleting a sandbox revokes its session key before the pod
+stops, so the agent server's final upload gets 401. A resumed sandbox sends the
+rest. A deleted one, or one paused and never resumed, loses the rows since its
+last upload and `capture_end`, so its capture is exported as open
+(OpenHands/software-agent-sdk#7437).
