@@ -18,7 +18,6 @@ from sqlalchemy import (
     func,
     insert,
     select,
-    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -80,24 +79,22 @@ class OrgCanvasAppStorageStore:
             StoredOrgCanvasAppStorage.name == self.name,
         )
 
-    def _lock_key(self) -> str:
-        """The advisory lock key of this app in this org, hashed by Postgres."""
-        return f'org_canvas_app_storage:{self.org_id}:{self.name}'
-
     async def _require_app(
         self, session: AsyncSession, *, hold: bool = False
     ) -> Row[tuple[str, str | None]]:
         """The app's source and path; ``OrgCanvasAppNotFoundError`` without one.
 
-        With ``hold``, the app cannot be removed until the transaction ends.
+        With ``hold``, the app cannot be removed, and no other ``hold`` of it
+        is granted, until the transaction ends.
         """
         query = select(StoredOrgCanvasApp.source, StoredOrgCanvasApp.repo_path).where(
             StoredOrgCanvasApp.org_id == self.org_id,
             StoredOrgCanvasApp.name == self.name,
         )
         if hold:
-            # FOR KEY SHARE: blocks removing the app, not other writes.
-            query = query.with_for_update(read=True, key_share=True)
+            # FOR NO KEY UPDATE: blocks removing the app and other holds, not
+            # reads or switching the app on.
+            query = query.with_for_update(key_share=True)
         app = (await session.execute(query)).one_or_none()
         if app is None:
             raise OrgCanvasAppNotFoundError(self.name)
@@ -160,15 +157,11 @@ class OrgCanvasAppStorageStore:
         A write that does not grow them always works.
         """
         async with a_session_maker() as session:
-            app = await self._require_app(session, hold=True)
             # Each transaction sees only committed rows, so two writes could
             # both count 999 keys and both insert. Writes of the same app in
-            # the org take this lock first and run one at a time, and each
+            # the org hold its row first and run one at a time, and each
             # counts after the previous one committed.
-            await session.execute(
-                text('SELECT pg_advisory_xact_lock(hashtext(:lock_key))'),
-                {'lock_key': self._lock_key()},
-            )
+            app = await self._require_app(session, hold=True)
             old_size = (
                 await session.execute(
                     select(StoredOrgCanvasAppStorage.size).where(
