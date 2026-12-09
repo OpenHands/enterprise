@@ -230,15 +230,11 @@ def test_rejects_non_http_urls(probe):
         '::1',
         '::ffff:169.254.169.254',
         '0.0.0.0',
-        '10.20.30.40',
-        '172.16.0.5',
-        '192.168.1.1',
-        '100.64.0.1',
-        'fd00::1',
+        '224.0.0.1',
         '64:ff9b::a14:1e28',
     ],
 )
-def test_rejects_targets_resolving_to_non_public_addresses(probe, resolve, address):
+def test_rejects_special_addresses_even_for_allowlisted_hosts(probe, resolve, address):
     resolve.return_value = [ip_address(address)]
     client = _client(settings=None)
 
@@ -251,9 +247,11 @@ def test_rejects_targets_resolving_to_non_public_addresses(probe, resolve, addre
     probe.assert_not_called()
 
 
-def test_allows_private_targets_the_operator_listed(probe, resolve, monkeypatch):
-    monkeypatch.setenv('MCP_PROBE_ALLOWED_CIDRS', '10.20.0.0/16, fd00::/8')
-    resolve.return_value = [ip_address('10.20.30.40')]
+@pytest.mark.parametrize(
+    'address', ['10.20.30.40', '172.16.0.5', '192.168.1.1', '100.64.0.1', 'fd00::1']
+)
+def test_allows_private_addresses_of_allowlisted_hosts(probe, resolve, address):
+    resolve.return_value = [ip_address(address)]
     client = _client(settings=None)
 
     response = client.post(
@@ -263,19 +261,6 @@ def test_allows_private_targets_the_operator_listed(probe, resolve, monkeypatch)
     assert response.status_code == 200
     assert response.json()['ok'] is True
     resolve.assert_called_once_with('mcp.corp.internal', None)
-
-
-def test_listed_network_does_not_open_other_private_ranges(probe, resolve, monkeypatch):
-    monkeypatch.setenv('MCP_PROBE_ALLOWED_CIDRS', '10.20.0.0/16')
-    resolve.return_value = [ip_address('10.99.0.1')]
-    client = _client(settings=None)
-
-    response = client.post(
-        '/api/v1/mcp/test', json={'server': {'url': 'https://mcp.corp.internal/mcp'}}
-    )
-
-    assert response.status_code == 422
-    probe.assert_not_called()
 
 
 def test_forwards_tool_call_requests_to_the_probe(probe):

@@ -225,6 +225,27 @@ async def _enabled_rules(purpose: str) -> tuple[AllowlistRule, ...]:
     return _cache[1].get(purpose, ())
 
 
+def host_is_allowlisted(host: str, port: int, purpose: str) -> bool:
+    """Whether an enabled row for ``purpose`` names this host and port.
+
+    Synchronous and read-only: it uses the last loaded snapshot, however old,
+    and answers ``False`` when there is none. The connection guard calls it from
+    the probe's own event loop, where the database is out of reach; the route
+    has just refreshed the snapshot by running ``ensure_proxy_url_allowed``.
+    The scheme and path are not known at connect time and are not compared.
+    """
+    if _cache is None:
+        return False
+    try:
+        normalized = normalize_host(host)
+    except InvalidProxyUrlError:
+        return False
+    return any(
+        rule.port == port and _host_matches(rule.host_pattern, normalized)
+        for rule in _cache[1].get(purpose, ())
+    )
+
+
 async def ensure_proxy_url_allowed(url: str, purpose: str) -> None:
     """Raise unless ``url`` matches an enabled allowlist row for ``purpose``.
 

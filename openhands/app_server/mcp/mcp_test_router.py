@@ -41,8 +41,10 @@ route therefore:
   same-origin redirects) cannot reach another address. Loopback, link-local
   (cloud metadata), RFC 1918 / ULA, CGNAT, multicast and reserved ranges,
   including their IPv4-mapped and NAT64 forms, are refused. Self-hosted
-  deployments with MCP servers on an internal network list those networks in
-  ``MCP_PROBE_ALLOWED_CIDRS``;
+  deployments with MCP servers on an internal network have a super admin add
+  those hosts to the proxy allowlist, which opens RFC 1918 / ULA / CGNAT
+  addresses for that host only (never loopback or link-local). Operators can
+  also list whole networks in ``MCP_PROBE_ALLOWED_CIDRS``;
 - performs nothing beyond the MCP handshake and ``tools/list`` (plus an optional
   caller-chosen tool call) and never echoes response bodies: only the SDK's
   condensed error string, scrubbed of secrets, reaches the client;
@@ -79,6 +81,7 @@ from openhands.app_server.mcp.ssrf_guard import (
     guard_disabled,
     install_connect_guard,
     is_address_allowed,
+    is_host_approved,
 )
 from openhands.app_server.settings.settings_models import (
     Settings,
@@ -95,16 +98,18 @@ from server.services.proxy_allowlist import (
     InvalidProxyUrlError,
     ProxyUrlNotAllowedError,
     ensure_proxy_url_allowed,
+    host_is_allowlisted,
 )
 
 _DEFAULT_SERVER_NAME = 'test-server'
 # The references a conversation expands in its MCP config (SDK skills.utils).
 _SECRET_REFERENCE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)(:-[^}]*)?\}')
 _ALLOWED_URL_SCHEMES = frozenset({'http', 'https'})
+_DEFAULT_PORTS = {'http': 80, 'https': 443}
 
 # The probe routes (and the OAuth install flow built on them) are the only code
 # that makes the app server connect to user-chosen URLs.
-install_connect_guard()
+install_connect_guard(lambda host, port: host_is_allowlisted(host, port, PURPOSE_MCP))
 
 router = APIRouter(
     prefix='/mcp',
@@ -193,8 +198,9 @@ def _check_probe_target(url: str) -> str | None:
         # An unresolvable host is reported by the probe itself as a
         # connection failure; nothing to protect against here.
         return None
+    host_approved = is_host_approved(host, port or _DEFAULT_PORTS[parts.scheme.lower()])
     for address in addresses:
-        if not is_address_allowed(address):
+        if not is_address_allowed(address, host_approved):
             return blocked_message(host, address)
     return None
 

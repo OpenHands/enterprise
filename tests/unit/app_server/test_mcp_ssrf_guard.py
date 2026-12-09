@@ -221,6 +221,48 @@ def test_the_mcp_client_connects_to_the_configured_proxy(listener, monkeypatch):
     assert listener.connections >= 1
 
 
+@pytest.fixture
+def host_approver(monkeypatch):
+    """Approve the host ``approved.example.com`` the way the allowlist would."""
+    monkeypatch.setattr(
+        ssrf_guard, '_host_approver', lambda host, port: host == 'approved.example.com'
+    )
+
+
+@pytest.mark.parametrize('address', ['10.1.2.3', '172.16.0.5', '100.64.0.1', 'fd00::1'])
+def test_a_host_the_allowlist_approves_may_use_a_private_address(
+    address, host_approver, monkeypatch
+):
+    connected: list[str] = []
+
+    async def record(self, host, port, *args, **kwargs):
+        connected.append(host)
+        return object()
+
+    monkeypatch.setattr(ssrf_guard, '_original_connect_tcp', record)
+    with _rebind_to(address):
+        asyncio.run(_connect('approved.example.com', 443))
+
+    assert connected == [address]
+
+
+def test_an_unapproved_host_may_not_use_a_private_address(host_approver):
+    with _rebind_to('10.1.2.3'):
+        with pytest.raises(httpcore2.ConnectError, match='cannot be probed'):
+            asyncio.run(_connect('other.example.com', 443))
+
+
+@pytest.mark.parametrize(
+    'address', ['127.0.0.1', '169.254.169.254', '::1', '0.0.0.0', '224.0.0.1']
+)
+def test_approval_never_opens_special_addresses(address, host_approver, listener):
+    with _rebind_to(address):
+        with pytest.raises(httpcore2.ConnectError, match='cannot be probed'):
+            asyncio.run(_connect('approved.example.com', listener.port))
+
+    assert listener.connections == 0
+
+
 @pytest.mark.parametrize(
     ('address', 'allowed'),
     [

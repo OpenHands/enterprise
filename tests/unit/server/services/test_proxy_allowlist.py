@@ -14,6 +14,7 @@ from server.services.proxy_allowlist import (
     InvalidProxyUrlError,
     ProxyUrlNotAllowedError,
     ensure_proxy_url_allowed,
+    host_is_allowlisted,
     invalidate_allowlist_cache,
     normalize_host_pattern,
     normalize_path_prefix,
@@ -385,6 +386,41 @@ async def test_a_host_approved_for_another_purpose_is_not_approved_for_mcp(table
 async def test_a_purpose_with_no_rows_allows_nothing(table):
     with pytest.raises(ProxyUrlNotAllowedError):
         await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', 'other_feature')
+
+
+async def test_a_host_is_allowlisted_once_the_snapshot_is_loaded(table):
+    assert not host_is_allowlisted('mcp.linear.app', 443, PURPOSE_MCP)  # no snapshot
+
+    await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', PURPOSE_MCP)
+
+    assert host_is_allowlisted('mcp.linear.app', 443, PURPOSE_MCP)
+    assert host_is_allowlisted('MCP.Linear.App.', 443, PURPOSE_MCP)
+    assert host_is_allowlisted('docs.mcp.cloudflare.com', 443, PURPOSE_MCP)
+
+
+async def test_only_the_host_and_port_of_a_row_are_allowlisted(table):
+    await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', PURPOSE_MCP)
+
+    assert not host_is_allowlisted('mcp.linear.app', 8443, PURPOSE_MCP)
+    assert not host_is_allowlisted('evil.mcp.linear.app', 443, PURPOSE_MCP)
+    assert not host_is_allowlisted('mcp.linear.app.evil.test', 443, PURPOSE_MCP)
+    assert not host_is_allowlisted('mcp.linear.app', 443, 'other_feature')
+    assert not host_is_allowlisted('not a host', 443, PURPOSE_MCP)
+
+
+async def test_a_host_is_not_allowlisted_after_its_row_is_disabled(table):
+    await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', PURPOSE_MCP)
+    [entry] = [
+        e
+        for e in await ProxyAllowlistStore.list_enabled()
+        if e.host_pattern == 'mcp.linear.app'
+    ]
+    await ProxyAllowlistStore.update(entry.id, {'enabled': False}, updated_by='admin')
+    invalidate_allowlist_cache()
+
+    with pytest.raises(ProxyUrlNotAllowedError):
+        await ensure_proxy_url_allowed('https://mcp.linear.app/mcp', PURPOSE_MCP)
+    assert not host_is_allowlisted('mcp.linear.app', 443, PURPOSE_MCP)
 
 
 def test_only_known_purposes_are_accepted():

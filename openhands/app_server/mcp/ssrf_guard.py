@@ -15,10 +15,13 @@ a public unicast address, and connects to the address it checked. TLS still
 verifies the certificate against the original host name: httpcore2 takes the
 server name from the request origin, not from the address it connects to.
 
-Allowed destinations are public addresses plus the networks listed in
-``MCP_PROBE_ALLOWED_CIDRS`` (comma separated, e.g. ``10.20.0.0/16``). Self-hosted
-deployments list the internal networks their MCP servers live on; do not list
-loopback or link-local ranges, which hold node and cloud metadata services.
+Allowed destinations are public addresses plus private-network addresses
+(RFC 1918, CGNAT, ULA) of a host a super admin has put on the proxy allowlist:
+that is how a self-hosted deployment approves an MCP server on its internal
+network. Loopback, link-local (node and cloud metadata services), unspecified,
+multicast and reserved addresses are never allowed that way. Operators can also
+list whole networks in ``MCP_PROBE_ALLOWED_CIDRS`` (comma separated, e.g.
+``10.20.0.0/16``); do not list loopback or link-local ranges there.
 ``MCP_TEST_ALLOW_LOCAL_TARGETS=true`` turns the guard off for local development.
 
 An outbound proxy set in the environment (``HTTP_PROXY`` / ``HTTPS_PROXY`` /
@@ -34,7 +37,7 @@ as usual.
 import ipaddress
 import os
 import socket
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from urllib.parse import urlsplit
 from urllib.request import getproxies
@@ -50,6 +53,22 @@ ALLOW_LOCAL_TARGETS_ENV = 'MCP_TEST_ALLOW_LOCAL_TARGETS'
 
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 _Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+_PRIVATE_NETWORKS: tuple[_Network, ...] = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        '10.0.0.0/8',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '100.64.0.0/10',
+        'fc00::/7',
+    )
+)
+
+# Whether the proxy allowlist approves connecting to this host and port. Set by
+# ``install_connect_guard``; the allowlist lives with the SaaS modules.
+HostApprover = Callable[[str, int], bool]
+_host_approver: HostApprover | None = None
 
 
 def guard_disabled() -> bool:
@@ -69,18 +88,33 @@ def allowed_networks() -> tuple[_Network, ...]:
     return _parse_networks(os.environ.get(ALLOWED_CIDRS_ENV, ''))
 
 
-def is_address_allowed(address: _IPAddress) -> bool:
-    """Whether the app server may connect to ``address`` for an MCP server."""
+def _in_any(address: _IPAddress, networks: Iterable[_Network]) -> bool:
+    return any(
+        address.version == network.version and address in network
+        for network in networks
+    )
+
+
+def is_host_approved(host: str, port: int) -> bool:
+    return _host_approver is not None and _host_approver(host, port)
+
+
+def is_address_allowed(address: _IPAddress, host_approved: bool = False) -> bool:
+    """Whether the app server may connect to ``address`` for an MCP server.
+
+    ``host_approved`` says the host being connected to is on the proxy
+    allowlist, which opens private-network addresses (never loopback,
+    link-local or other special ranges).
+    """
     if guard_disabled():
         return True
     mapped = getattr(address, 'ipv4_mapped', None)
     candidate = mapped or address
-    if any(
-        candidate.version == network.version and candidate in network
-        for network in allowed_networks()
-    ):
+    if _in_any(candidate, allowed_networks()):
         return True
-    return is_ip_allowed(str(candidate))
+    if is_ip_allowed(str(candidate)):
+        return True
+    return host_approved and _in_any(candidate, _PRIVATE_NETWORKS)
 
 
 def _configured_proxy_endpoints() -> set[tuple[str, int]]:
@@ -105,9 +139,10 @@ def is_configured_proxy(host: str, port: int) -> bool:
 def blocked_message(host: str, address: _IPAddress) -> str:
     return (
         f'MCP server host {host!r} resolves to {address}, which cannot be '
-        'probed from the app server. Only public addresses are allowed unless '
-        f'the operator lists the network in {ALLOWED_CIDRS_ENV}. An outbound '
-        'proxy set in HTTP_PROXY / HTTPS_PROXY is allowed automatically.'
+        'probed from the app server. Only public addresses are allowed, unless '
+        'a super admin adds the host to the proxy allowlist (private networks '
+        f'only) or the operator lists the network in {ALLOWED_CIDRS_ENV}. An '
+        'outbound proxy set in HTTP_PROXY / HTTPS_PROXY is allowed automatically.'
     )
 
 
@@ -139,7 +174,10 @@ async def _guarded_connect_tcp(
             self, host, port, timeout, local_address, socket_options
         )
     addresses = await _resolve(host, port)
-    allowed = [address for address in addresses if is_address_allowed(address)]
+    host_approved = is_host_approved(host, port)
+    allowed = [
+        address for address in addresses if is_address_allowed(address, host_approved)
+    ]
     if not allowed:
         raise httpcore2.ConnectError(blocked_message(host, addresses[0]))
 
@@ -166,8 +204,11 @@ async def _guarded_connect_unix_socket(
     raise httpcore2.ConnectError('Unix socket MCP servers are not supported')
 
 
-def install_connect_guard() -> None:
+def install_connect_guard(host_approver: HostApprover | None = None) -> None:
     """Wrap httpcore2's TCP connect with the address check. Safe to call twice."""
+    global _host_approver
+    if host_approver is not None:
+        _host_approver = host_approver
     allowed_networks()  # a malformed MCP_PROBE_ALLOWED_CIDRS fails startup
     if AutoBackend.connect_tcp is _guarded_connect_tcp:
         return
