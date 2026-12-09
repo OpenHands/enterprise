@@ -3,7 +3,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
 import anyio
@@ -43,6 +43,7 @@ from openhands.app_server.sandbox.sandbox_service import (
     LLM_API_KEY_REFRESH_HEADERS_VARIABLE,
     LLM_API_KEY_REFRESH_URL_VARIABLE,
     WEBHOOK_CALLBACK_VARIABLE,
+    SandboxResumeOutcome,
     SandboxService,
     SandboxServiceInjector,
 )
@@ -61,6 +62,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
 )
 from openhands.app_server.sandbox.sandbox_store import (
     REMOTE_BACKEND,
+    SandboxGitLabAccess,
     StoredSandbox,
     get_credential_org_id,
     get_stored_sandbox,
@@ -77,6 +79,7 @@ from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     grouped_workspace_dir,
 )
+from openhands.app_server.trajectory_archive import trajectory_upload_env
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils import customer_gateway_hooks
@@ -308,6 +311,30 @@ class RemoteSandboxService(SandboxService):
         runtime_data = response.json()
         return runtime_data
 
+    async def get_runtime_capabilities(self) -> dict[str, Any] | None:
+        """The Runtime API's declared capabilities (OHE-4328), or None when it
+        declares none (404, as every release predating the endpoint answers).
+        """
+        response = await self._send_runtime_api_request('GET', '/capabilities')
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    async def get_pod_identity(self, sandbox_id: str) -> dict[str, Any] | None:
+        """The Runtime API's live pod-identity answer for a sandbox (OHE-4328).
+
+        None when the session has no pod (404). The caller validates the
+        answer (``server.gitlab_relay.runtime_identity.parse_pod_identity``).
+        """
+        response = await self._send_runtime_api_request(
+            'GET', f'/sessions/{quote(sandbox_id, safe="")}/pod-identity'
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
     async def _get_runtimes_batch(
         self, sandbox_ids: list[str]
     ) -> dict[str, dict[str, Any]]:
@@ -351,6 +378,9 @@ class RemoteSandboxService(SandboxService):
         # If a public facing url is defined, add a callback to the agent server environment.
         if self.web_url:
             environment[WEBHOOK_CALLBACK_VARIABLE] = f'{self.web_url}/api/v1/webhooks'
+            environment.update(
+                trajectory_upload_env(environment[WEBHOOK_CALLBACK_VARIABLE])
+            )
             # We specify CORS settings only if there is a public facing url - otherwise
             # we are probably in local development and the only url in use is localhost
             environment[ALLOW_CORS_ORIGINS_VARIABLE] = self.web_url
@@ -630,8 +660,12 @@ class RemoteSandboxService(SandboxService):
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
         profile_sandbox: AgentProfileSandboxSpec | None = None,
+        gitlab_access: SandboxGitLabAccess = SandboxGitLabAccess.DIRECT,
     ) -> SandboxInfo:
-        """Start a new sandbox by creating a remote runtime."""
+        """Start a new sandbox by creating a remote runtime.
+
+        ``gitlab_access`` is written once, with the row, and never changes.
+        """
         # get user id (also the quota attribution identity)
         user_id = await self.user_context.get_user_id()
         credential_org_id = await get_credential_org_id(self.user_context)
@@ -664,6 +698,7 @@ class RemoteSandboxService(SandboxService):
                     if isinstance(sandbox_spec, RemoteSandboxSpecInfo)
                     else None
                 ),
+                gitlab_access=gitlab_access.value,
                 created_at=utc_now(),
             )
             self.db_session.add(stored_sandbox)
@@ -857,20 +892,38 @@ class RemoteSandboxService(SandboxService):
     async def resume_sandbox(self, sandbox_id: str) -> bool:
         """Resume a paused sandbox, or no-op when its runtime is already active.
 
+        True unless the sandbox is missing; see ``resume_sandbox_with_outcome``.
+        """
+        outcome = await self.resume_sandbox_with_outcome(sandbox_id)
+        return outcome != SandboxResumeOutcome.NOT_FOUND
+
+    async def resume_sandbox_with_outcome(
+        self, sandbox_id: str
+    ) -> SandboxResumeOutcome:
+        """Resume a paused sandbox, or no-op when its runtime is already active,
+        and say which happened.
+
         The runtime state is resolved BEFORE any side effect, so repeated
         requests for an active runtime never trigger sandbox-limit cleanup or a
         runtime API /resume call:
 
-        - no stored record, runtime 404, or runtime ``stopped``/unknown: return
-          False (the router answers 404: the sandbox is missing);
-        - runtime ``starting``/``running``: return True with no side effects;
-          the existing session key is neither returned nor rotated;
-        - runtime ``paused``/``error``: sandbox-limit cleanup, then /resume;
+        - no stored record, runtime 404, or runtime ``stopped``/unknown:
+          ``NOT_FOUND`` (the router answers 404: the sandbox is missing);
+        - runtime ``starting``/``running``: ``ALREADY_ACTIVE`` with no side
+          effects; the existing session key is neither returned nor rotated;
+        - runtime ``paused``/``error``: sandbox-limit cleanup, then /resume:
+          ``RESUMED``;
         - runtime API 409: re-check once (``_resolve_resume_conflict``), then
-          True, False, or a structured 409 ``SandboxError``;
+          ``ALREADY_ACTIVE`` (a concurrent resume won the transition: this
+          call changed nothing), ``NOT_FOUND``, or a structured 409
+          ``SandboxError``;
         - runtime API lookup/resume failure: 502 ``SandboxError``, unless a
-          re-check finds the runtime already ``starting``/``running`` (the
-          /resume response was lost): True.
+          re-check finds the runtime already ``starting``/``running`` (this
+          call's /resume response was lost): ``RESUMED``.
+
+        The outcome is decided from the same runtime read that decides
+        whether to call /resume, so a caller never needs a separate, racy
+        pre-read to tell a no-op from a pod change.
 
         Security: When a sandbox is resumed, the runtime-api generates a new
         session_api_key and returns it. This invalidates any previously leaked
@@ -878,25 +931,25 @@ class RemoteSandboxService(SandboxService):
         """
         stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
         await customer_gateway_hooks.assert_resume_allowed(
             stored_sandbox.credential_org_id, stored_sandbox.created_at
         )
 
         runtime_data = await self._get_runtime_for_resume(sandbox_id)
         if runtime_data is None:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
 
         status = self._get_sandbox_status_from_runtime(runtime_data)
         if status in _ACTIVE_SANDBOX_STATUSES:
             _logger.info(
                 f'Sandbox {sandbox_id} is already {status.value}; resume is a no-op'
             )
-            return True
+            return SandboxResumeOutcome.ALREADY_ACTIVE
         if status not in _RESUMABLE_SANDBOX_STATUSES:
             # stopped / unknown: the runtime is gone, which is distinct from a
             # state conflict.
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
 
         # Enforce sandbox limits only when a real paused-to-starting transition
         # is about to happen (this fetches the runtime API's global /list).
@@ -919,23 +972,25 @@ class RemoteSandboxService(SandboxService):
             )
         except httpx.HTTPError as e:
             if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                return True
+                return SandboxResumeOutcome.RESUMED
             raise SandboxError(
                 status_code=502,
                 detail=f'Runtime API resume failed for sandbox {sandbox_id}',
             ) from e
 
         if response.status_code == 404:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
         if response.status_code == 409:
-            return await self._resolve_resume_conflict(sandbox_id, response)
+            if await self._resolve_resume_conflict(sandbox_id, response):
+                return SandboxResumeOutcome.ALREADY_ACTIVE
+            return SandboxResumeOutcome.NOT_FOUND
         if response.status_code >= 400:
             _logger.warning(
                 f'Runtime API resume failed for sandbox {sandbox_id}: '
                 f'HTTP {response.status_code}'
             )
             if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                return True
+                return SandboxResumeOutcome.RESUMED
             raise SandboxError(
                 status_code=502,
                 detail=(
@@ -956,7 +1011,7 @@ class RemoteSandboxService(SandboxService):
                 f'Updated session_api_key_hash for sandbox {sandbox_id} after resume'
             )
 
-        return True
+        return SandboxResumeOutcome.RESUMED
 
     async def pause_sandbox(self, sandbox_id: str) -> bool:
         """Pause a running sandbox.

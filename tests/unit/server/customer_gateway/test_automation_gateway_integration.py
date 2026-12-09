@@ -142,6 +142,7 @@ def _build_real_service(
             disabled_skills=[],
             git_full_clone=False,
             agent_settings=None,
+            org_verification_requirement=None,
         )
     )
 

@@ -1,4 +1,4 @@
-x-app-image: &app-image ${APP_IMAGE:-ghcr.io/openhands/enterprise-server:1.105.0} # x-release-please-version
+x-app-image: &app-image ${APP_IMAGE:-ghcr.io/openhands/enterprise-server:1.108.0} # x-release-please-version
 
 services:
   db:
@@ -83,8 +83,8 @@ services:
       ENABLE_BILLING: 'false'
       # Rate limiting adds nothing for a single evaluator.
       RATE_LIMITING_ENABLED: ${RATE_LIMITING_ENABLED:-false}
-      ENABLE_POSTHOG_ANALYTICS: ${ENABLE_POSTHOG_ANALYTICS:-true}
-      POSTHOG_CLIENT_KEY: ${POSTHOG_CLIENT_KEY-phc_BgzfxKdgsYMLFTmJqt424ZoyVHvKFfrwttLimzdYTKFK}
+      ENABLE_POSTHOG_ANALYTICS: ${ENABLE_POSTHOG_ANALYTICS:-false}
+      POSTHOG_CLIENT_KEY: ${POSTHOG_CLIENT_KEY:-}
       SANDBOX_HOST_PORT: ${APP_PORT:-9043}
       SANDBOX_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME}_default
       # The app pauses its sandboxes as it stops, so `docker compose down` leaves none running.
@@ -151,8 +151,8 @@ services:
       # The service reaches sandboxes through the proxy on the Docker network.
       AUTOMATION_SANDBOX_INTERNAL_URL: http://proxy
       AUTOMATION_CORS_ORIGINS: ${AUTOMATION_CORS_ORIGINS:-http://localhost:${APP_PORT:-9043}}
-      AUTOMATION_POSTHOG_API_KEY: ${POSTHOG_CLIENT_KEY-phc_BgzfxKdgsYMLFTmJqt424ZoyVHvKFfrwttLimzdYTKFK}
-      AUTOMATION_POSTHOG_ENABLED: ${ENABLE_POSTHOG_ANALYTICS:-true}
+      AUTOMATION_POSTHOG_API_KEY: ${POSTHOG_CLIENT_KEY:-}
+      AUTOMATION_POSTHOG_ENABLED: ${ENABLE_POSTHOG_ANALYTICS:-false}
       AUTOMATION_TELEMETRY_DEPLOYMENT_MODE: self_hosted
     healthcheck:
       test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
@@ -162,7 +162,7 @@ services:
     restart: unless-stopped
 
   canvas-server:
-    image: ${AGENT_CANVAS_IMAGE:-ghcr.io/openhands/agent-canvas:1.47.0}
+    image: ${AGENT_CANVAS_IMAGE:-ghcr.io/openhands/agent-canvas:1.50.0}
     init: true
     # The image includes other servers, but this stack only needs its static file server.
     entrypoint: ['node', '/opt/agent-canvas/static-server.mjs']

@@ -85,6 +85,11 @@ _SKILL_METADATA_NAMES = frozenset(
 # Preview error for a repository a conversation would load nothing from.
 _NOTHING_TO_LOAD = 'no marketplace manifest or skill folders found'
 
+# Preview errors for a URL the server refuses to clone: the user has no
+# connected account on its host, or their account could not resolve it.
+_NO_ACCOUNT_FOR_HOST = 'No connected account for this host'
+_REPOSITORY_NOT_REACHABLE = 'Could not open this repository with your connected account'
+
 # How conversations read a repository: through its marketplace manifest, as a
 # plain folder of skills, or as a plugin without a marketplace manifest, in
 # which case only its skills load.
@@ -481,6 +486,30 @@ def _bearer_auth_git_env(
     }
 
 
+def _url_credentials_git_env(
+    clone_url: str, env: Mapping[str, str] | None
+) -> tuple[str, Mapping[str, str] | None]:
+    """Move the credentials in ``clone_url`` out of the URL git is given.
+
+    Git stores that URL as the clone's ``origin`` remote, so a token in it
+    would sit in ``.git/config`` for every later reader of the clone. Git gets
+    the URL without credentials instead, plus a GIT_CONFIG_*
+    ``url.<clone_url>.insteadOf`` that rewrites it back on each request.
+    """
+    parsed = urlparse(clone_url)
+    if '@' not in parsed.netloc:
+        return clone_url, env
+    remote_url = parsed._replace(netloc=parsed.netloc.rpartition('@')[2]).geturl()
+    base = os.environ if env is None else env
+    n = int(base.get('GIT_CONFIG_COUNT') or 0)
+    return remote_url, {
+        **base,
+        'GIT_CONFIG_COUNT': str(n + 1),
+        f'GIT_CONFIG_KEY_{n}': f'url.{clone_url}.insteadOf',
+        f'GIT_CONFIG_VALUE_{n}': remote_url,
+    }
+
+
 async def _clone_marketplace_repo(
     marketplace: MarketplaceRegistration,
     user_context: UserContext,
@@ -514,6 +543,7 @@ async def _clone_marketplace_repo(
     # credentials. Non-URL owner/repo sources fall through to the public path.
     authenticated_url = None
     bearer_token = None
+    matched = None
     try:
         matched = await _match_url_source_to_provider(marketplace.source, user_context)
         if matched is not None:
@@ -564,7 +594,16 @@ async def _clone_marketplace_repo(
         # attacker-controlled) host (SSRF). Recognized public domains
         # (github.com/gitlab.com/bitbucket.org) reduce to owner/repo above and
         # fall through to the public clone below regardless of login provider.
-        return None, f'Unsupported marketplace host: {marketplace.source}'
+        if matched is not None:
+            return None, (
+                f'{_REPOSITORY_NOT_REACHABLE}: {marketplace.source}. Use the '
+                "repository's clone URL and check that your connected account "
+                'can read it.'
+            )
+        return None, (
+            f'{_NO_ACCOUNT_FOR_HOST}: {marketplace.source}. Connect that git '
+            'provider under Settings > Integrations, then add the marketplace again.'
+        )
     else:
         # Public bare owner/repo, recognized provider prefix, or a recognized
         # public-domain URL: clone from the public domain, no auth needed.
@@ -651,6 +690,7 @@ async def _fetch_marketplace_files(
     ``_MAX_FETCHED_BYTES`` in total. ``select`` and ``expand`` see paths
     relative to ``repo_path``.
     """
+    clone_url, env = _url_credentials_git_env(clone_url, env)
     await clone_tree(
         clone_url,
         dest,
@@ -882,9 +922,8 @@ def _check_failure(error: str) -> MarketplaceCheckResponse:
             'Git clone failed',
             'Invalid repository path',
             'Invalid clone URL',
-            # The host matched a connected provider, but resolving its
-            # authenticated URL failed.
-            'Unsupported marketplace host',
+            _REPOSITORY_NOT_REACHABLE,
+            _NO_ACCOUNT_FOR_HOST,
         )
     ):
         return MarketplaceCheckResponse(status='error', reason='not_found')
