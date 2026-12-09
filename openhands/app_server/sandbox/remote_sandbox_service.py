@@ -78,6 +78,7 @@ from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     grouped_workspace_dir,
 )
+from openhands.app_server.trajectory_archive import trajectory_upload_env
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils import customer_gateway_hooks
@@ -368,6 +369,9 @@ class RemoteSandboxService(SandboxService):
         # If a public facing url is defined, add a callback to the agent server environment.
         if self.web_url:
             environment[WEBHOOK_CALLBACK_VARIABLE] = f'{self.web_url}/api/v1/webhooks'
+            environment.update(
+                trajectory_upload_env(environment[WEBHOOK_CALLBACK_VARIABLE])
+            )
             # We specify CORS settings only if there is a public facing url - otherwise
             # we are probably in local development and the only url in use is localhost
             environment[ALLOW_CORS_ORIGINS_VARIABLE] = self.web_url

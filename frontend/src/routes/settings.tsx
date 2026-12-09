@@ -52,6 +52,7 @@ const SAAS_ONLY_PATHS = [
   "/settings/budgets",
   "/settings/service-accounts",
   "/settings/sandbox-specs",
+  "/settings/audit-log",
   "/settings/your-budget",
 ];
 
@@ -321,8 +322,9 @@ function SettingsScreen() {
   }, [navItems, location.pathname]);
 
   const routeHandle = matches.find((m) => m.pathname === location.pathname)
-    ?.handle as { hideTitle?: boolean } | undefined;
+    ?.handle as { hideTitle?: boolean; wideContent?: boolean } | undefined;
   const shouldHideTitle = routeHandle?.hideTitle === true;
+  const wideContent = routeHandle?.wideContent === true;
 
   return (
     <main
@@ -333,6 +335,7 @@ function SettingsScreen() {
       <div className="min-h-0 flex-1">
         <SettingsLayout
           navigationItems={navItems}
+          wideContent={wideContent}
           topBanner={
             shouldShowOrgWideBadge ? (
               <OrgWideSettingsBadge variant={orgWideBadgeVariant} />
