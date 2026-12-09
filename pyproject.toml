@@ -73,8 +73,8 @@ dependencies = [
   "pexpect==4.9.0",
   "pg8000==1.31.7",
   "pillow==13.0.0",
-  "playwright==1.65.2",
-  "posthog==8.6.0",
+  "playwright==1.65.3",
+  "posthog==8.7.2",
   "procrastinate==3.10.0",
   "prometheus-client==0.26.0",
   "prompt-toolkit==3.0.53",
@@ -99,7 +99,7 @@ dependencies = [
   "pythonnet==3.2.1; sys_platform=='win32'",
   "pyyaml==6.0.4",
   "qtconsole==5.7.2",
-  "rapidfuzz>=3.14.6",
+  "rapidfuzz>=3.14.7",
   "redis==8.2.0",
   "requests==2.34.2",
   "resend==2.56.2",
@@ -150,7 +150,7 @@ test = [
   "pytest-split==0.11.0",
   "pytest-timeout==2.4.0",
   "pytest-xdist==3.8.0",
-  "reportlab==5.1.2",
+  "reportlab==5.1.3",
   "testcontainers==4.15.0",
 ]
 runtime = [
