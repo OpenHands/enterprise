@@ -6,6 +6,7 @@ GitLab grants are judged server-side; the relay is wired for the initial clone.
 import json
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -828,7 +829,7 @@ async def test_planning_reads_nothing_with_the_beta_off(beta_off):
         )
 
 
-# --- a saved secret named GITLAB_TOKEN is withheld with the GitLab token ------
+# --- sandbox access to saved credentials and system-managed user keys ------
 
 SAVED_GITLAB_SECRET = 'glpat-saved-as-a-custom-secret'
 
@@ -844,6 +845,8 @@ def _user_auth_with_saved_secrets():
                 'gitlab_token': CustomSecret(secret=SecretStr(SAVED_GITLAB_SECRET)),
                 'GITLAB_TOKEN_DEPLOY': CustomSecret(secret=SecretStr('deploy')),
                 'MY_API_KEY': CustomSecret(secret=SecretStr('mine')),
+                'OPENHANDS_API_KEY': CustomSecret(secret=SecretStr('synthetic-user')),
+                'mcp_api_key': CustomSecret(secret=SecretStr('synthetic-mcp')),
             }
         )
     )
@@ -880,10 +883,12 @@ async def test_saved_secrets_are_unchanged_for_an_unsuppressed_context(beta_on):
         'gitlab_token',
         'GITLAB_TOKEN_DEPLOY',
         'MY_API_KEY',
+        'OPENHANDS_API_KEY',
+        'mcp_api_key',
     }
 
 
-async def test_a_suppressed_context_withholds_a_saved_gitlab_token(beta_on):
+async def test_a_suppressed_context_withholds_saved_credentials(beta_on):
     context = AuthUserContext(user_auth=_user_auth_with_saved_secrets())
     context.scope_gitlab_credentials('sb-1', suppressed=True)
 
@@ -895,8 +900,10 @@ async def test_a_suppressed_context_withholds_a_saved_gitlab_token(beta_on):
     )
 
 
-@pytest.mark.parametrize('name', ['GITLAB_TOKEN', 'gitlab_token'])
-async def test_the_session_key_cannot_read_a_saved_gitlab_token_when_brokered(
+@pytest.mark.parametrize(
+    'name', ['GITLAB_TOKEN', 'gitlab_token', 'OPENHANDS_API_KEY', 'mcp_api_key']
+)
+async def test_the_session_key_cannot_read_restricted_credentials_when_brokered(
     beta_on, name
 ):
     sandbox_info = SimpleNamespace(id='sb-1', created_by_user_id='user-1')
@@ -921,7 +928,9 @@ async def test_the_session_key_cannot_read_a_saved_gitlab_token_when_brokered(
         )
 
     listed = {item.name for item in names.secrets}
-    assert not any(n.upper() == 'GITLAB_TOKEN' for n in listed)
+    assert not {'GITLAB_TOKEN', 'OPENHANDS_API_KEY', 'MCP_API_KEY'} & {
+        name.upper() for name in listed
+    }
     assert {'GITLAB_TOKEN_DEPLOY', 'MY_API_KEY', 'GITHUB_TOKEN'} <= listed
     assert missing.value.status_code == 404
     assert other.body == b'mine'
@@ -949,29 +958,57 @@ async def test_a_direct_sandbox_still_reads_its_saved_gitlab_token(beta_on):
     assert response.body == SAVED_GITLAB_SECRET.encode()
 
 
-def test_the_launch_drops_any_secret_named_gitlab_token_when_suppressed():
+def test_the_launch_drops_restricted_credentials_when_suppressed():
     from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
-        _without_saved_gitlab_token,
+        _without_broker_withheld_secrets,
     )
 
     launch = {
         'GITLAB_TOKEN': 'org-shared or api-supplied',
         'Gitlab_Token': 'any case',
         'GITLAB_TOKEN_DEPLOY': 'kept',
-        'OPENHANDS_API_KEY': 'kept',
+        'OPENHANDS_API_KEY': 'system-managed',
+        'OpenHands_API_Key': 'alias',
+        'MCP_API_KEY': 'system-managed',
+        'mcp_api_key': 'alias',
+        'MY_MCP_API_KEY': 'kept',
     }
 
-    brokered = _without_saved_gitlab_token(
+    brokered = _without_broker_withheld_secrets(
         launch, SimpleNamespace(gitlab_credentials_suppressed=True)
     )
-    direct = _without_saved_gitlab_token(
+    direct = _without_broker_withheld_secrets(
         launch, SimpleNamespace(gitlab_credentials_suppressed=False)
     )
-    unscoped = _without_saved_gitlab_token(launch, Mock(spec=[]))
+    unscoped = _without_broker_withheld_secrets(launch, Mock(spec=[]))
 
-    assert set(brokered) == {'GITLAB_TOKEN_DEPLOY', 'OPENHANDS_API_KEY'}
+    assert set(brokered) == {'GITLAB_TOKEN_DEPLOY', 'MY_MCP_API_KEY'}
     assert direct is launch
     assert unscoped is launch
+
+
+@pytest.mark.parametrize('suppressed', [False, True], ids=['direct', 'brokered'])
+async def test_default_mcp_server_uses_user_key_only_for_direct_sandboxes(suppressed):
+    user_auth = _user_auth()
+    user_auth.get_mcp_api_key = AsyncMock(return_value='synthetic-mcp-key')
+    context = AuthUserContext(user_auth=user_auth)
+    context.scope_gitlab_credentials('sb-1', suppressed=suppressed)
+    service = SimpleNamespace(web_url='https://app.example.test', user_context=context)
+    servers = {}
+
+    await LiveStatusAppConversationService._add_system_mcp_servers(
+        service, servers, uuid4()
+    )
+
+    if suppressed:
+        assert not servers
+        assert await context.get_mcp_api_key() is None
+        user_auth.get_mcp_api_key.assert_not_awaited()
+    else:
+        assert servers['default'].headers['X-Session-API-Key'].get_secret_value() == (
+            'synthetic-mcp-key'
+        )
+        user_auth.get_mcp_api_key.assert_awaited_once_with()
 
 
 # --- with the beta off, start and resume make exactly the calls they made before

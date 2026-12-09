@@ -50,6 +50,14 @@ def is_gitlab_token_secret_name(name: str) -> bool:
     return name.strip().upper() == gitlab_key
 
 
+def is_broker_withheld_secret_name(name: str) -> bool:
+    """Whether a GitLab-restricted sandbox must withhold this credential."""
+    return is_gitlab_token_secret_name(name) or name.strip().upper() in {
+        'OPENHANDS_API_KEY',
+        'MCP_API_KEY',
+    }
+
+
 @dataclass
 class AuthUserContext(UserContext):
     """Interface to old user settings service. Eventually we want to migrate
@@ -298,18 +306,17 @@ class AuthUserContext(UserContext):
         secrets = await self.user_auth.get_secrets()
         if secrets:
             for name, custom_secret in secrets.custom_secrets.items():
-                if self._gitlab_suppressed and is_gitlab_token_secret_name(name):
-                    # A saved GITLAB_TOKEN would hand a brokered sandbox the
-                    # direct GitLab credential the relay replaces (OHE-4328).
-                    _logger.info('gitlab_relay:saved_gitlab_token_withheld')
+                if self._gitlab_suppressed and is_broker_withheld_secret_name(name):
+                    _logger.info('gitlab_relay:restricted_secret_withheld')
                     continue
                 results[name] = custom_secret_to_static(custom_secret)
 
         return results
 
     async def get_mcp_api_key(self) -> str | None:
-        mcp_api_key = await self.user_auth.get_mcp_api_key()
-        return mcp_api_key
+        if self._gitlab_suppressed:
+            return None
+        return await self.user_auth.get_mcp_api_key()
 
     async def get_user_git_info(self) -> UserGitInfo | None:
         return await self.user_auth.get_user_git_info()

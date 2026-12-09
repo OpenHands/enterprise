@@ -186,7 +186,7 @@ from openhands.app_server.settings.verification_requirement import (
 )
 from openhands.app_server.user.auth_user_context import (
     AuthUserContext,
-    is_gitlab_token_secret_name,
+    is_broker_withheld_secret_name,
 )
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
@@ -399,22 +399,19 @@ def _with_gitlab_relay_lease(
     return {**tokens, GITLAB_RELAY_LEASE_MASK_KEY: lease}
 
 
-def _without_saved_gitlab_token(secrets: dict, user_context: UserContext) -> dict:
-    """``secrets`` without any secret named ``GITLAB_TOKEN`` (any case) when
-    ``user_context`` withholds GitLab credentials (OHE-4328).
+def _without_broker_withheld_secrets(secrets: dict, user_context: UserContext) -> dict:
+    """Keep raw GitLab credentials and full user keys out of restricted sandboxes.
 
-    Applied to the launch's merged secrets: personal and org-shared saved
-    secrets, integration secrets and API-supplied ones alike. A brokered run
-    reaches GitLab only through the relay; every other secret, and every run
-    whose GitLab credentials are not withheld, is unchanged.
+    The merged launch secrets may come from saved settings, integrations or
+    inline API values. Apply this before adding proxy-delivered secrets.
     """
     if getattr(user_context, 'gitlab_credentials_suppressed', False) is not True:
         return secrets
-    withheld = [name for name in secrets if is_gitlab_token_secret_name(name)]
-    if not withheld:
-        return secrets
-    _logger.info('gitlab_relay:saved_gitlab_token_withheld')
-    return {name: source for name, source in secrets.items() if name not in withheld}
+    return {
+        name: source
+        for name, source in secrets.items()
+        if not is_broker_withheld_secret_name(name)
+    }
 
 
 async def _scope_gitlab_credentials(user_context: UserContext, sandbox_id: str) -> None:
@@ -699,8 +696,8 @@ def _apply_profile_secret_scope(
 ) -> dict[str, Any]:
     """Filter secrets by the resolved profile allow-list.
 
-    The system-managed ``OPENHANDS_API_KEY`` is never filtered: the sandbox
-    needs it to call back to OpenHands whatever the profile lists.
+    The profile allow-list preserves ``OPENHANDS_API_KEY`` for OpenHands
+    callbacks. Sandbox credential restrictions are applied separately.
     """
     refs = getattr(user, 'active_agent_profile_secret_refs', None)
     if refs is None:
@@ -3599,7 +3596,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             mcp_servers: Dictionary to add servers to
             conversation_id: Conversation ID forwarded to the OpenHands MCP server
         """
-        if not self.web_url:
+        if (
+            not self.web_url
+            or getattr(self.user_context, 'gitlab_credentials_suppressed', False)
+            is True
+        ):
+            # The built-in server embeds a full user key in its MCP headers.
             return
 
         headers = {'X-OpenHands-ServerConversation-ID': SecretStr(str(conversation_id))}
@@ -4229,8 +4231,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **secret_scope_fields(CustomSecretScope.PERSONAL),
                 )
 
-        secrets = _without_saved_gitlab_token(secrets, self.user_context)
         secrets = _apply_profile_secret_scope(secrets, user)
+        secrets = _without_broker_withheld_secrets(secrets, self.user_context)
         await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
@@ -4652,8 +4654,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **secret_scope_fields(CustomSecretScope.PERSONAL),
                 )
 
-        secrets = _without_saved_gitlab_token(secrets, self.user_context)
         secrets = _apply_profile_secret_scope(secrets, user)
+        secrets = _without_broker_withheld_secrets(secrets, self.user_context)
         await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.

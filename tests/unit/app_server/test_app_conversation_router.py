@@ -1847,11 +1847,13 @@ class TestConversationScopedConfigurationEndpoints:
         'request_kwargs',
         [
             {'secret_names': ['GITLAB_TOKEN']},
-            {'secrets': {'GITLAB_TOKEN': 'synthetic-gitlab-value'}},
+            {'secrets': {'GITLAB_TOKEN': 'synthetic-value'}},
+            {'secret_names': ['OPENHANDS_API_KEY']},
+            {'secrets': {'mcp_api_key': 'synthetic-value'}},
         ],
-        ids=['saved', 'inline'],
+        ids=['saved-gitlab', 'inline-gitlab', 'saved-user-key', 'inline-mcp-key'],
     )
-    async def test_add_secrets_returns_403_for_suppressed_gitlab_token(
+    async def test_add_secrets_returns_403_for_restricted_credentials(
         self, request_kwargs
     ):
         conv_id = uuid4()
@@ -1882,7 +1884,7 @@ class TestConversationScopedConfigurationEndpoints:
 
         assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
         assert 'GITLAB_TOKEN' not in exc_info.value.detail
-        assert 'synthetic-gitlab-value' not in exc_info.value.detail
+        assert 'synthetic-value' not in exc_info.value.detail
         policy.assert_awaited_once_with(ctx.sandbox.id)
         client.post.assert_not_awaited()
 

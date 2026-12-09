@@ -27,7 +27,7 @@ from openhands.app_server.integrations.provider import (
     SecretDelivery,
     secret_scope_fields,
 )
-from openhands.app_server.user.auth_user_context import is_gitlab_token_secret_name
+from openhands.app_server.user.auth_user_context import is_broker_withheld_secret_name
 from openhands.sdk.secret import StaticSecret
 from server.gitlab_relay.policy import gitlab_suppressed_for_sandbox
 from server.secret_proxy.config import get_settings
@@ -234,9 +234,9 @@ async def launch_secrets(
         for name, row in rows.items()
         if name not in taken and (names is None or name in names) and row.proxy_hosts
     }
-    gitlab_names = [name for name in rows if is_gitlab_token_secret_name(name)]
-    if gitlab_names and await gitlab_suppressed_for_sandbox(sandbox_id):
-        for name in gitlab_names:
+    withheld_names = [name for name in rows if is_broker_withheld_secret_name(name)]
+    if withheld_names and await gitlab_suppressed_for_sandbox(sandbox_id):
+        for name in withheld_names:
             del rows[name]
     if not rows:
         return {}
@@ -410,21 +410,21 @@ async def sync_config() -> dict[str, Any]:
             .order_by(grant.id, secret.id)
         )
         rows = list(result.all())
-    return _config_from_rows(await _drop_suppressed_gitlab_rows(rows))
+    return _config_from_rows(await _drop_withheld_credential_rows(rows))
 
 
-async def _drop_suppressed_gitlab_rows(
+async def _drop_withheld_credential_rows(
     rows: Sequence[Any],
 ) -> list[tuple[Any, Any, Any]]:
-    """Filter GitLab-token grants out of proxy config for brokered sandboxes.
+    """Filter restricted credential grants out of proxy config.
 
     The policy is consulted once per sandbox, and only for sandboxes holding a
-    GitLab-named grant. Grant rows are not deleted; they are just not served.
+    withheld credential grant. Existing rows are left in place.
     """
     suppressed: dict[str, bool] = {}
     kept: list[tuple[Any, Any, Any]] = []
     for placeholder, encrypted_value, hosts, sandbox_id, secret_name in rows:
-        if is_gitlab_token_secret_name(secret_name):
+        if is_broker_withheld_secret_name(secret_name):
             if sandbox_id not in suppressed:
                 suppressed[sandbox_id] = await gitlab_suppressed_for_sandbox(sandbox_id)
             if suppressed[sandbox_id]:

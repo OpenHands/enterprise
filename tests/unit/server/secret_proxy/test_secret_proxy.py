@@ -102,6 +102,8 @@ async def _store_policy_test_tokens(personal_store: SaasSecretsStore) -> None:
                 )
                 for name, value in (
                     (GITLAB_NAME, GITLAB_VALUE),
+                    ('openhands_api_key', 'synthetic-user-key'),
+                    ('MCP_API_KEY', 'synthetic-mcp-key'),
                     (OTHER_NAME, OTHER_VALUE),
                 )
             }
@@ -111,7 +113,7 @@ async def _store_policy_test_tokens(personal_store: SaasSecretsStore) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('suppressed', [False, True], ids=['direct', 'brokered'])
-async def test_launch_gitlab_token_follows_sandbox_policy(
+async def test_launch_restricted_credentials_follow_sandbox_policy(
     personal_store, sandbox, org_id, monkeypatch, suppressed
 ):
     await _store_policy_test_tokens(personal_store)
@@ -121,19 +123,22 @@ async def test_launch_gitlab_token_follows_sandbox_policy(
     launched = await _launch(org_id)
 
     assert OTHER_NAME in launched
-    assert (GITLAB_NAME in launched) is not suppressed
+    for name in (GITLAB_NAME, 'openhands_api_key', 'MCP_API_KEY'):
+        assert (name in launched) is not suppressed
     policy.assert_awaited_once_with(SANDBOX_ID)
 
 
 @pytest.mark.asyncio
-async def test_sync_drops_existing_gitlab_grant_and_keeps_unrelated_grant(
+async def test_sync_drops_credential_grants_and_keeps_unrelated_grant(
     personal_store, sandbox, org_id, monkeypatch
 ):
     await _store_policy_test_tokens(personal_store)
     policy = AsyncMock(return_value=False)
     monkeypatch.setattr(proxy_service, 'gitlab_suppressed_for_sandbox', policy)
     launched = await _launch(org_id)
-    assert {GITLAB_NAME, OTHER_NAME} <= set(launched)
+    assert {GITLAB_NAME, OTHER_NAME, 'openhands_api_key', 'MCP_API_KEY'} <= set(
+        launched
+    )
 
     policy.reset_mock()
     policy.return_value = True
@@ -141,7 +146,7 @@ async def test_sync_drops_existing_gitlab_grant_and_keeps_unrelated_grant(
 
     values = {entry['source']['value'] for entry in config['secrets']}
     assert OTHER_VALUE in values
-    assert GITLAB_VALUE not in values
+    assert not {GITLAB_VALUE, 'synthetic-user-key', 'synthetic-mcp-key'} & values
     policy.assert_awaited_once_with(SANDBOX_ID)
 
 
