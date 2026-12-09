@@ -1,0 +1,100 @@
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from openhands.app_server.app_conversation.app_conversation_models import (
+    AppConversationInfo,
+)
+from openhands.app_server.event_callback.webhook_router import (
+    app_conversation_info_service_dependency,
+    event_service_dependency,
+    valid_conversation,
+)
+from openhands.app_server.event_callback.webhook_router import (
+    router as webhook_router,
+)
+from openhands.sdk.event import ConversationStateUpdateEvent
+
+
+class _Store:
+    def __init__(self, failures: int = 0):
+        self.failures = failures
+        self.saved: dict[str, object] = {}
+
+    async def save_event(self, conversation_id, event):
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError('NoSuchBucket')
+        self.saved[event.id] = event
+
+
+@pytest.fixture
+def conversation_id():
+    return uuid4()
+
+
+def _client(store: _Store, conversation_id, info_service=None) -> TestClient:
+    app = FastAPI()
+    app.include_router(webhook_router, prefix='/api/v1')
+    app.dependency_overrides[valid_conversation] = lambda: AppConversationInfo(
+        id=conversation_id, sandbox_id='sandbox', created_by_user_id='user'
+    )
+    app.dependency_overrides[event_service_dependency.dependency] = lambda: store
+    app.dependency_overrides[app_conversation_info_service_dependency.dependency] = (
+        lambda: info_service or AsyncMock()
+    )
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _events(n: int) -> list[dict]:
+    return [
+        ConversationStateUpdateEvent(
+            key='execution_status', value='running'
+        ).model_dump(mode='json')
+        for _ in range(n)
+    ]
+
+
+@pytest.fixture(autouse=True)
+def _no_callbacks():
+    with patch(
+        'openhands.app_server.event_callback.webhook_router._run_callbacks_in_bg_and_close'
+    ) as callbacks:
+        yield callbacks
+
+
+def test_storage_failure_is_retryable_and_retry_stores_the_batch(
+    conversation_id, _no_callbacks
+):
+    store = _Store(failures=1)
+    client = _client(store, conversation_id)
+    batch = _events(3)
+
+    first = client.post(f'/api/v1/webhooks/events/{conversation_id}', json=batch)
+    assert first.status_code == 503
+    assert len(store.saved) == 2
+    _no_callbacks.assert_not_called()
+
+    retry = client.post(f'/api/v1/webhooks/events/{conversation_id}', json=batch)
+    assert retry.status_code == 200
+    assert sorted(store.saved) == sorted(event['id'] for event in batch)
+
+
+def test_failure_after_storage_still_acknowledges(conversation_id):
+    store = _Store()
+    info_service = AsyncMock()
+    info_service.process_stats_event.side_effect = RuntimeError('db down')
+    client = _client(store, conversation_id, info_service)
+    batch = [
+        ConversationStateUpdateEvent(key='stats', value={}).model_dump(mode='json'),
+        *_events(1),
+    ]
+
+    response = client.post(f'/api/v1/webhooks/events/{conversation_id}', json=batch)
+
+    assert response.status_code == 200
+    assert len(store.saved) == 2
+    info_service.process_stats_event.assert_awaited_once()
