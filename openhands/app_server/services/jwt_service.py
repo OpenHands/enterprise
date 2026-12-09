@@ -2,7 +2,7 @@ import binascii
 import hashlib
 import json
 import logging
-from base64 import b64decode, b64encode
+from base64 import b64decode, urlsafe_b64encode
 from datetime import timedelta
 from enum import StrEnum, unique
 from pathlib import Path
@@ -341,8 +341,8 @@ class JwtService:
         """Attempt Fernet decryption using every known key.
 
         The legacy Fernet key is derived as
-        ``b64encode(sha256(secret).digest())``, matching the convention
-        previously used by enterprise code.
+        ``urlsafe_b64encode(sha256(secret).digest())``. This yields the same
+        key bytes as the previously used standard base64 encoding.
 
         Some values were base64 encoded after encryption, and some were not,
         so we accommodate both cases.
@@ -353,7 +353,7 @@ class JwtService:
         for key in self._keys.values():
             try:
                 secret = key.key.get_secret_value()
-                fernet_key = b64encode(hashlib.sha256(secret.encode()).digest())
+                fernet_key = urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
                 f = Fernet(fernet_key)
                 # There are multiple legacy formats - some cases have base64 encoded
                 # after encryption and some have not. We try both

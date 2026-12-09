@@ -1,7 +1,7 @@
 import binascii
 import hashlib
 import json
-from base64 import b64decode, b64encode
+from base64 import b64decode, b64encode, urlsafe_b64encode
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -77,7 +77,7 @@ def get_fernet():
         jwt_svc = get_jwt_service()
         default_key = jwt_svc.get_key(jwt_svc._default_key_id)
         secret = default_key.key.get_secret_value()
-        fernet_key = b64encode(hashlib.sha256(secret.encode()).digest())
+        fernet_key = urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
         _fernet = Fernet(fernet_key)
     return _fernet
 
