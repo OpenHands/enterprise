@@ -208,3 +208,202 @@ def test_repair_with_old_primary_only_rewrites_the_recovery_key(engine):
     assert scan(engine, service, inventory, mode='scan', batch_size=1) == {
         'offline_tokens.offline_token': {'jwe:old': 1, 'jwe:preloaded': 1}
     }
+
+
+def seed_offline_tokens(engine, *names):
+    old = make_key('old')
+    new = make_key('new')
+    source = JwtService([old])
+    ciphertext = {name: source.encrypt_value(name) for name in names}
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                'INSERT INTO offline_tokens (user_id, offline_token) VALUES (:id, :data)'
+            ),
+            [{'id': name, 'data': value} for name, value in ciphertext.items()],
+        )
+    return JwtService([new, old.model_copy(update={'active': False})]), ciphertext
+
+
+def read_offline_tokens(engine):
+    with engine.connect() as connection:
+        return dict(
+            connection.execute(
+                text('SELECT user_id, offline_token FROM offline_tokens')
+            ).all()
+        )
+
+
+def test_canary_scans_backfills_and_verifies_only_selected_rows(engine):
+    service, original = seed_offline_tokens(engine, 'canary', 'other')
+    inventory = {
+        'offline_tokens': [Field('offline_token')],
+        'user_settings': [Field('llm_api_key')],
+    }
+    field = 'offline_tokens.offline_token'
+    scope = {'offline_tokens': [{'user_id': 'canary'}]}
+    options = {'batch_size': 1, 'scope': scope}
+
+    assert scan(engine, service, inventory, mode='scan', **options) == {
+        field: {'jwe:old': 1}
+    }
+    assert read_offline_tokens(engine) == original
+
+    progress = []
+
+    def confirm_committed(batch):
+        assert read_offline_tokens(engine)['canary'] != original['canary']
+        progress.append(batch)
+
+    changed = scan(
+        engine,
+        service,
+        inventory,
+        mode='backfill',
+        on_commit=confirm_committed,
+        **options,
+    )
+    assert changed[field]['rewritten'] == 1
+    assert progress == [{'table': 'offline_tokens', 'rows': 1, 'rewritten': 1}]
+    assert read_offline_tokens(engine)['other'] == original['other']
+    assert scan(engine, service, inventory, mode='verify', **options) == {
+        field: {'jwe:new': 1}
+    }
+
+
+@pytest.mark.parametrize(
+    'scope',
+    [
+        {},
+        {'offline_tokens': []},
+        {'unknown_table': [{'user_id': 'canary'}]},
+        {'offline_tokens': [{'not_the_key': 'canary'}]},
+        {'offline_tokens': [{'user_id': 'canary'}, {'user_id': 'missing'}]},
+    ],
+)
+def test_invalid_canary_scope_fails_before_any_write(engine, scope):
+    service, original = seed_offline_tokens(engine, 'canary', 'other')
+    with pytest.raises(ValueError, match='[Ss]cope'):
+        scan(
+            engine,
+            service,
+            {'offline_tokens': [Field('offline_token')]},
+            mode='backfill',
+            batch_size=1,
+            scope=scope,
+        )
+    assert read_offline_tokens(engine) == original
+
+
+@pytest.mark.parametrize(
+    ('lock_timeout_ms', 'statement_timeout_ms', 'sqlstate'),
+    [(50, 2_000, '55P03'), (2_000, 50, '57014')],
+)
+def test_backfill_times_out_when_a_row_is_locked(
+    engine, lock_timeout_ms, statement_timeout_ms, sqlstate
+):
+    service, original = seed_offline_tokens(engine, 'canary')
+    progress = []
+    with engine.begin() as blocker:
+        blocker.execute(text('SELECT user_id FROM offline_tokens FOR UPDATE'))
+        with pytest.raises(DBAPIError) as blocked:
+            scan(
+                engine,
+                service,
+                {'offline_tokens': [Field('offline_token')]},
+                mode='backfill',
+                batch_size=1,
+                lock_timeout_ms=lock_timeout_ms,
+                statement_timeout_ms=statement_timeout_ms,
+                on_commit=progress.append,
+            )
+        assert blocked.value.orig.args[0]['C'] == sqlstate
+    assert progress == []
+    assert read_offline_tokens(engine) == original
+
+
+@pytest.mark.parametrize('scope_contents', [None, 'null'])
+def test_cli_never_backfills_unscoped_without_explicit_full_run(
+    engine, tmp_path, monkeypatch, scope_contents
+):
+    from openhands.app_server.utils.encryption_key import get_default_encryption_keys
+
+    monkeypatch.setenv('JWT_SECRET', token_urlsafe(48))
+    monkeypatch.setenv('JWT_SECRET_FALLBACKS', token_urlsafe(48))
+    monkeypatch.delenv('JWT_SECRET_RECOVERY_KEYS', raising=False)
+    primary, fallback = get_default_encryption_keys(tmp_path)
+    original = JwtService([fallback.model_copy(update={'active': True})]).encrypt_value(
+        'saved'
+    )
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO offline_tokens (user_id, offline_token) VALUES ('canary', :data)"
+            ),
+            {'data': original},
+        )
+    monkeypatch.setattr('storage.database.get_engine', lambda: engine)
+    inventory = tmp_path / 'inventory.json'
+    inventory.write_text(json.dumps({'offline_tokens': ['offline_token']}))
+    args = [
+        'jwt_data_rotation.py',
+        '--mode',
+        'backfill',
+        '--inventory',
+        str(inventory),
+        '--expect-primary',
+        primary.id,
+        '--expect-database',
+        engine.url.database,
+    ]
+    if scope_contents is not None:
+        scope_file = tmp_path / 'scope.json'
+        scope_file.write_text(scope_contents)
+        args.extend(['--scope-file', str(scope_file)])
+    monkeypatch.setattr('sys.argv', args)
+
+    assert jwt_data_rotation.main() == 2
+    assert read_offline_tokens(engine) == {'canary': original}
+
+
+def test_canary_accepts_a_composite_uuid_primary_key(
+    engine, session_maker, create_org, create_user
+):
+    from storage.org_member import OrgMember
+    from storage.role import Role
+
+    org = create_org()
+    target = create_user(current_org_id=org.id)
+    other = create_user(current_org_id=org.id)
+    old = make_key('old')
+    new = make_key('new')
+    ciphertext = JwtService([old]).encrypt_value('saved')
+    with session_maker() as session:
+        role = Role(name='rotation-test-role', rank=2000)
+        session.add(role)
+        session.flush()
+        for user in (target, other):
+            session.add(
+                OrgMember(
+                    org_id=org.id,
+                    user_id=user.id,
+                    role_id=role.id,
+                    _llm_api_key=ciphertext,
+                )
+            )
+        session.commit()
+
+    service = JwtService([new, old.model_copy(update={'active': False})])
+    inventory = {'org_member': [Field('_llm_api_key')]}
+    scope = {'org_member': [{'user_id': str(target.id), 'org_id': str(org.id)}]}
+    assert scan(
+        engine, service, inventory, mode='backfill', batch_size=1, scope=scope
+    ) == {'org_member._llm_api_key': {'jwe:old': 1, 'rewritten': 1}}
+    with engine.connect() as connection:
+        stored = dict(
+            connection.execute(
+                text('SELECT user_id, _llm_api_key FROM org_member')
+            ).all()
+        )
+    assert JwtService([new]).decrypt_value(stored[target.id]) == 'saved'
+    assert stored[other.id] == ciphertext
