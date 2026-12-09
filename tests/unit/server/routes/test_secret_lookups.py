@@ -135,6 +135,8 @@ async def principal(
         'storage.org_secrets_store',
         'storage.auth_provider_store',
         'storage.oauth_token_store',
+        # The brokered GitLab policy reads sandbox rows on redemption (OHE-4328).
+        'storage.gitlab_relay_lease_store',
     ):
         monkeypatch.setattr(f'{module}.a_session_maker', async_session_maker)
     monkeypatch.setattr('storage.encrypt_utils.get_jwt_service', lambda: JWT)
@@ -323,8 +325,19 @@ async def test_signs_one_reference_per_name_and_lists_the_rest(
     _assert_no_values(response.model_dump_json())
     _assert_no_values(caplog.text)
     signed = [r for r in caplog.records if r.message == 'service:secret_lookups_signed']
-    assert signed[-1].purpose == 'plugin_source'
-    assert signed[-1].missing == response.missing
+    (audit_record,) = signed
+    assert audit_record.secret_count == len(response.secrets)
+    assert audit_record.missing_count == len(response.missing)
+    assert audit_record.bound_count == 0
+    assert audit_record.user_id == str(user.id)
+    assert audit_record.org_id == str(org_a.id)
+    fields = vars(audit_record)
+    assert {'service_id', 'ttl_seconds', 'purpose', 'automation_id'}.isdisjoint(fields)
+    audit_fields = repr(fields)
+    assert 'plugin_source' not in audit_fields
+    for name in [*response.secrets, *response.missing]:
+        assert name not in audit_fields
+    _assert_no_values(audit_fields)
 
 
 @pytest.mark.asyncio
