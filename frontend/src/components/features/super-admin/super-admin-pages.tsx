@@ -56,6 +56,7 @@ import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
 import { OrgSandboxSpecLimitsSetting } from "./org-sandbox-spec-limits-setting";
+import { InstanceGitLabRelaySetting } from "./instance-gitlab-relay-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
 import { CreatePasswordUserModal } from "./create-password-user-modal";
@@ -979,6 +980,7 @@ export function SuperAdminInstance() {
           {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH_HINT)}
         </p>
       </div>
+      <InstanceGitLabRelaySetting />
     </div>
   );
 }
