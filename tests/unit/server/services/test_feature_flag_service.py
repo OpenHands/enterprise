@@ -654,6 +654,118 @@ class TestResolve:
         assert result is True
 
 
+class TestIsSwitchedOn:
+    """``is_switched_on`` reads only the flag's global switch.
+
+    Its rules are ignored, so a flag that targets some organizations is on
+    here although an anonymous ``is_enabled`` call answers False. A missing
+    row is off whatever the env, and a load error reaches the caller.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _seed_enable_billing(self, _isolate_env_flag_defaults):
+        FeatureFlagService.register_env_default(
+            'ENABLE_BILLING', 'ENABLE_BILLING', False
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('key', 'env'),
+        [
+            ('UNREGISTERED', {}),
+            ('ENABLE_BILLING', {}),
+            ('ENABLE_BILLING', {'ENABLE_BILLING': 'true'}),
+        ],
+    )
+    async def test_no_row_is_off_whatever_the_env(self, service, key, env):
+        # Arrange
+        p1, p2 = _patch_store(flag=None, rules=[])
+
+        # Act
+        with p1, p2, patch.dict('os.environ', env):
+            result = await service.is_switched_on(key)
+
+        # Assert
+        assert result is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'rules',
+        [
+            [],
+            [_make_rule(FeatureFlagRuleEffect.INCLUDE, org_id='org1')],
+        ],
+        ids=['no-rules', 'include-rule'],
+    )
+    async def test_disabled_row_is_off_whatever_the_env(self, service, rules):
+        # Arrange
+        p1, p2 = _patch_store(
+            flag=_make_flag('ENABLE_BILLING', enabled=False), rules=rules
+        )
+
+        # Act
+        with p1, p2, patch.dict('os.environ', {'ENABLE_BILLING': 'true'}):
+            result = await service.is_switched_on('ENABLE_BILLING')
+
+        # Assert
+        assert result is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'rules',
+        [
+            [],
+            [_make_rule(FeatureFlagRuleEffect.INCLUDE, org_id='org1')],
+            [
+                _make_rule(FeatureFlagRuleEffect.INCLUDE, org_id='org1', rule_id=1),
+                _make_rule(FeatureFlagRuleEffect.INCLUDE, user_id='u1', rule_id=2),
+            ],
+            [_make_rule(FeatureFlagRuleEffect.EXCLUDE, org_id='org1')],
+        ],
+        ids=['no-rules', 'org-include', 'org-and-user-include', 'org-exclude'],
+    )
+    async def test_enabled_row_is_on_whatever_its_rules(self, service, rules):
+        # Arrange
+        p1, p2 = _patch_store(flag=_make_flag('f', enabled=True), rules=rules)
+
+        # Act
+        with p1, p2:
+            result = await service.is_switched_on('f')
+
+        # Assert
+        assert result is True
+
+    @pytest.mark.asyncio
+    async def test_targeted_flag_is_on_although_off_for_anonymous_callers(
+        self, service
+    ):
+        # Arrange
+        rules = [_make_rule(FeatureFlagRuleEffect.INCLUDE, org_id='org1')]
+        p1, p2 = _patch_store(flag=_make_flag('f', enabled=True), rules=rules)
+
+        # Act
+        with p1, p2:
+            anonymous = await service.resolve('f')
+            switched_on = await service.is_switched_on('f')
+
+        # Assert
+        assert anonymous is False
+        assert switched_on is True
+
+    @pytest.mark.asyncio
+    async def test_load_error_reaches_the_caller(self, service):
+        # Arrange
+        get_flag = patch(
+            'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+            new_callable=AsyncMock,
+            side_effect=RuntimeError('db down'),
+        )
+
+        # Act / Assert
+        with get_flag, pytest.raises(RuntimeError):
+            await service.is_switched_on('ENABLE_BILLING')
+
+
 class TestGetGlobalFlagsEnvFallback:
     """Env-fallback flags with no DB row appear in the global set."""
 
