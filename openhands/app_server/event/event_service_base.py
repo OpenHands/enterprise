@@ -239,12 +239,17 @@ class EventServiceBase(EventService, ABC):
         if await loop.run_in_executor(None, self._index_exists, index_path):
             index = await loop.run_in_executor(None, self._load_index, index_path)
             if index is not None:
-                return index
+                if not any(entry[2] == 'UnparsedEvent' for entry in index):
+                    return index
+                # Built before original kinds were indexed: relabel those entries.
+                return await self._rebuild_index(conversation_path, seed=index)
             # Present but malformed -> treat as missing and rebuild below.
 
         return await self._rebuild_index(conversation_path)
 
-    async def _rebuild_index(self, conversation_path: Path) -> Index:
+    async def _rebuild_index(
+        self, conversation_path: Path, seed: Index | None = None
+    ) -> Index:
         """Rebuild and persist the index.
 
         Seeds from index_stale.json if present, then scans for any event files
@@ -253,13 +258,13 @@ class EventServiceBase(EventService, ABC):
         batch size, not the conversation size. Writes index.json.
         """
         loop = asyncio.get_running_loop()
-        stale_path = self._index_stale_path(conversation_path)
         seeded: dict[str, IndexEntry] = {}
-        if await loop.run_in_executor(None, self._index_exists, stale_path):
-            stale = await loop.run_in_executor(None, self._load_index, stale_path)
-            if stale:
-                for entry in stale:
-                    seeded[entry[0]] = entry
+        if seed is None:
+            stale_path = self._index_stale_path(conversation_path)
+            if await loop.run_in_executor(None, self._index_exists, stale_path):
+                seed = await loop.run_in_executor(None, self._load_index, stale_path)
+        for entry in seed or []:
+            seeded[entry[0]] = entry
 
         # Scan all event files to find ids missing from the seed.
         paths = await loop.run_in_executor(None, self._search_paths, conversation_path)
@@ -292,8 +297,9 @@ class EventServiceBase(EventService, ABC):
             # batch and loaded go out of scope here; event objects are GC-able.
 
         index = list(seeded.values())
-        index_path = self._index_path(conversation_path)
-        await loop.run_in_executor(None, self._store_index, index_path, index)
+        if index != seed:
+            index_path = self._index_path(conversation_path)
+            await loop.run_in_executor(None, self._store_index, index_path, index)
         return index
 
     async def search_events(
