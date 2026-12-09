@@ -272,7 +272,7 @@ class SandboxService(ABC):
         ``profile_sandbox`` is the image of the Agent Profile a conversation
         launch already resolved; ``None`` means no launch did, so the user's
         effective profile is looked up. It ranks below an explicit
-        ``sandbox_spec_id``.
+        ``sandbox_spec_id``. Its ``profile_id`` is recorded on the sandbox.
 
         ``started_by`` is recorded on the sandbox. The public start endpoint
         leaves the default, ``SANDBOX_API``; the app conversation service passes

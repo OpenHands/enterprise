@@ -17,11 +17,18 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openhands.app_server.app_conversation.live_status_app_conversation_service import (
+    LiveStatusAppConversationService,
+)
 from openhands.app_server.middleware import InMemoryRateLimiter, RateLimitMiddleware
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
 )
-from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
+from openhands.app_server.sandbox.sandbox_models import (
+    SandboxInfo,
+    SandboxStartedBy,
+    SandboxStatus,
+)
 from openhands.app_server.sandbox.sandbox_router import (
     router as sandbox_router,
 )
@@ -61,7 +68,9 @@ SPECS = [DEPLOYMENT_DEFAULT, SMALL, ORG_DEFAULT, PERSONAL, RESTRICTED]
 
 
 def _org(
-    profiles: dict[str, str | None], dangling_llm: Collection[str] = ()
+    profiles: dict[str, str | None],
+    dangling_llm: Collection[str] = (),
+    sharing: Collection[str] = (),
 ) -> tuple[MagicMock, dict[str, str]]:
     org = MagicMock(spec=Org)
     org.id = uuid.uuid4()
@@ -72,6 +81,8 @@ def _org(
         body: dict = {'name': name, 'llm_profile_ref': llm}
         if spec_id is not None:
             body['sandbox'] = {'spec_id': spec_id}
+        if name in sharing:
+            body['sandbox_grouping_strategy'] = 'GROUP_BY_NEWEST'
         saved = save_profile_preserving_identity(
             store, OpenHandsAgentProfile.model_validate(body)
         )
@@ -137,6 +148,9 @@ class _LaunchUserContext:
             active_agent_profile_sandbox_spec_id=(
                 resolved.sandbox_spec_id if resolved else None
             ),
+            active_agent_profile_sandbox_grouping_strategy=(
+                resolved.sandbox_grouping_strategy if resolved else None
+            ),
         )
 
 
@@ -173,8 +187,10 @@ def org_a():
             'restricted': RESTRICTED,
             'revoked': 'spec-deleted',
             'dangling': SMALL,
+            'shared': SMALL,
         },
         dangling_llm={'dangling'},
+        sharing={'shared'},
     )
 
 
@@ -189,6 +205,7 @@ def _call(
     params=None,
     org_default=ORG_DEFAULT,
     profiles_enabled=True,
+    sandbox_to_share=None,
 ):
     user_context = _LaunchUserContext(org, PERSONAL, profiles_enabled)
     specs = ScopedSandboxSpecService(
@@ -207,10 +224,22 @@ def _call(
     app.dependency_overrides[sandbox_spec_service_dependency.dependency] = lambda: specs
     app.include_router(sandbox_router, prefix='/api/v1')
     license_check = AsyncMock()
-    with patch('server.licensing.limits.check_can_start_conversation', license_check):
+    conversations = MagicMock(spec=LiveStatusAppConversationService)
+    conversations.find_sandbox_to_share = AsyncMock(return_value=sandbox_to_share)
+    conversation_service = AsyncMock()
+    conversation_service.__aenter__.return_value = conversations
+    with (
+        patch('server.licensing.limits.check_can_start_conversation', license_check),
+        patch(
+            'openhands.app_server.sandbox.sandbox_router.get_app_conversation_service',
+            return_value=conversation_service,
+        ),
+    ):
         response = TestClient(app).post(path, json=json, params=params)
     seen = SimpleNamespace(
-        license_check=license_check, override_calls=user_context.override_calls
+        license_check=license_check,
+        override_calls=user_context.override_calls,
+        find_sandbox_to_share=conversations.find_sandbox_to_share,
     )
     return response, sandbox_service.start_sandbox, seen
 
@@ -290,6 +319,80 @@ def test_profiles_off_starts_as_the_plain_route_with_a_null_echo(org_a):
     assert start.await_args.kwargs == {}
 
 
+def _share(org, profile_id, **kwargs):
+    return _call(
+        org,
+        json={'agent_profile_id': profile_id, 'allow_shared_sandbox': True},
+        **kwargs,
+    )
+
+
+def test_a_sharing_profile_gets_the_running_sandbox_a_launch_would_join(org_a):
+    # Arrange
+    org, ids = org_a
+    running = SandboxInfo(
+        id='sb-running',
+        created_by_user_id='user-1',
+        agent_profile_id=ids['shared'],
+        sandbox_spec_id=SMALL,
+        status=SandboxStatus.RUNNING,
+        session_api_key='session-key',
+    )
+
+    # Act
+    response, start, _seen = _share(org, ids['shared'], sandbox_to_share=running)
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json()['id'] == 'sb-running'
+    assert response.json()['shared'] is True
+    assert response.json()['reused'] is True
+    start.assert_not_awaited()
+
+
+def test_a_sharing_profile_starts_a_sandbox_later_launches_can_join(org_a):
+    # Arrange: no running sandbox was started with the profile.
+    org, ids = org_a
+
+    # Act
+    response, start, _seen = _share(org, ids['shared'])
+
+    # Assert: only a sandbox recorded as conversation-started is joined.
+    assert response.status_code == 200
+    assert response.json()['shared'] is True
+    assert response.json()['reused'] is False
+    assert start.await_args.kwargs['started_by'] is SandboxStartedBy.APP_CONVERSATION
+    assert start.await_args.kwargs['profile_sandbox'].profile_id == ids['shared']
+
+
+@pytest.mark.parametrize(
+    ('profile', 'allow_shared_sandbox'),
+    [('shared', False), ('small', True)],
+    ids=['caller-did-not-allow-it', 'profile-starts-a-new-sandbox'],
+)
+def test_a_sandbox_is_private_unless_both_the_caller_and_the_profile_share(
+    org_a, profile, allow_shared_sandbox
+):
+    # Arrange
+    org, ids = org_a
+
+    # Act
+    response, start, seen = _call(
+        org,
+        json={
+            'agent_profile_id': ids[profile],
+            'allow_shared_sandbox': allow_shared_sandbox,
+        },
+    )
+
+    # Assert: the caller owns it, so no launch may be placed in it.
+    assert response.status_code == 200
+    assert response.json()['shared'] is False
+    assert response.json()['reused'] is False
+    assert start.await_args.kwargs['started_by'] is SandboxStartedBy.SANDBOX_API
+    seen.find_sandbox_to_share.assert_not_awaited()
+
+
 def test_a_request_without_a_profile_is_a_validation_error(org_a):
     org, _ = org_a
     response, start, _seen = _call(org, json={})
@@ -300,7 +403,7 @@ def test_a_request_without_a_profile_is_a_validation_error(org_a):
 
 
 def test_the_plain_route_is_unchanged(org_a):
-    """``POST ''`` keeps its shape: no profile resolution, no echo field."""
+    """``POST ''`` resolves no profile, so the sandbox records none."""
     org, ids = org_a
     response, start, seen = _call(
         org, path='/api/v1/sandboxes', params={'agent_profile_id': ids['small']}
@@ -308,7 +411,7 @@ def test_the_plain_route_is_unchanged(org_a):
 
     assert response.status_code == 200
     assert response.json()['sandbox_spec_id'] == ORG_DEFAULT
-    assert 'agent_profile_id' not in response.json()
+    assert response.json()['agent_profile_id'] is None
     assert seen.override_calls == []
     assert start.await_args.args == (None,)
 

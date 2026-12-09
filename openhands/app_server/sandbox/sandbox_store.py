@@ -84,6 +84,10 @@ class StoredSandbox(Base):
     # What started the sandbox, as ``SandboxStartedBy.value``. NULL for rows
     # older than the column; conversation grouping treats those as before.
     started_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The Agent Profile the sandbox was started with. NULL when the start
+    # resolved no profile, and for rows older than the column. A launch that
+    # shares sandboxes joins only one whose value equals its own.
+    agent_profile_id: Mapped[str | None] = mapped_column(String, nullable=True)
     sandbox_spec_id: Mapped[str] = mapped_column(String, index=True)
     # The image the sandbox was launched with, when the spec ID is not the image
     # (config-name specs keep their ID across an image bump). NULL when the ID is

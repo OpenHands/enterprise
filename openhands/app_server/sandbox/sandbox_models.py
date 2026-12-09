@@ -23,10 +23,15 @@ class SandboxStartedBy(Enum):
     started for a conversation. A sandbox started through the sandbox API
     belongs to the client that started it (an automation run, the SDK),
     which may delete it at any time.
+
+    A client that starts a sandbox to share
+    (``AgentProfileSandboxStartRequest.allow_shared_sandbox``) gives that up:
+    the sandbox is recorded as ``APP_CONVERSATION``, so later launches can
+    join it.
     """
 
     APP_CONVERSATION = 'APP_CONVERSATION'
-    """Started by the app server to run a conversation."""
+    """Started by the app server to run a conversation, or to be shared."""
     SANDBOX_API = 'SANDBOX_API'
     """Started by a client through ``POST /api/v1/sandboxes``."""
 
@@ -80,6 +85,14 @@ class SandboxInfo(BaseModel):
             'What started the sandbox: the app server for a conversation, or a '
             'client through the sandbox API. None for a sandbox that predates '
             'this record.'
+        ),
+    )
+    agent_profile_id: str | None = Field(
+        default=None,
+        description=(
+            'The Agent Profile the sandbox was started with. None when the '
+            'start resolved no profile, or for a sandbox that predates this '
+            'record.'
         ),
     )
     sandbox_spec_id: str
@@ -137,17 +150,39 @@ class AgentProfileSandboxStartRequest(BaseModel):
             "organization's default when the profile names none."
         ),
     )
+    allow_shared_sandbox: bool = Field(
+        default=False,
+        description=(
+            "Follow the profile's sandbox option as a conversation launch "
+            'does. When the profile says "New workspace in an existing '
+            'sandbox", the answer may be a sandbox that is already running '
+            'and that other conversations use. The caller must then never '
+            'pause it, and may delete it only if this call started it and it '
+            'never became ready. False always starts a sandbox of its own.'
+        ),
+    )
 
 
 class StartedSandboxInfo(SandboxInfo):
-    """A sandbox started for an Agent Profile."""
+    """A sandbox started, or chosen, for an Agent Profile.
 
-    agent_profile_id: str | None = Field(
-        default=None,
+    ``agent_profile_id`` is the profile whose sandbox spec rule chose the
+    sandbox spec. It is None when Agent Profiles are off, in which case the
+    sandbox was started on the usual spec.
+    """
+
+    shared: bool = Field(
+        default=False,
         description=(
-            'The Agent Profile whose sandbox spec rule chose the sandbox spec. '
-            'None when Agent Profiles are off, in which case the sandbox was '
-            'started on the usual spec.'
+            'Other conversations may use this sandbox, now or later: the '
+            'request allowed a shared sandbox and the profile asks for one.'
+        ),
+    )
+    reused: bool = Field(
+        default=False,
+        description=(
+            'A sandbox that was already running was returned, rather than a '
+            'new one started. Implies ``shared``.'
         ),
     )
 

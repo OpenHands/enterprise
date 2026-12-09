@@ -682,6 +682,15 @@ class AppConversationStartTask(OpenHandsModel):
             'the provider does not report it.'
         ),
     )
+    sandbox_reuse_fallback: bool | None = Field(
+        default=None,
+        description=(
+            'Set when the launch asked for a new workspace in an existing '
+            'sandbox. True when no running sandbox was compatible and a new '
+            'one was started; False when it joined one. None when the launch '
+            'did not ask to share a sandbox.'
+        ),
+    )
     agent_server_url: str | None = Field(
         default=None, description='The agent server url, if READY'
     )

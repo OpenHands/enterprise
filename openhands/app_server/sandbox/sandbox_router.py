@@ -41,6 +41,7 @@ from openhands.app_server.sandbox.sandbox_models import (
     AgentProfileSandboxStartRequest,
     SandboxInfo,
     SandboxPage,
+    SandboxStartedBy,
     SecretNameItem,
     SecretNamesResponse,
     StartedSandboxInfo,
@@ -48,6 +49,7 @@ from openhands.app_server.sandbox.sandbox_models import (
 from openhands.app_server.sandbox.sandbox_service import (
     SandboxService,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.sandbox.session_auth import validate_session_key
 from openhands.app_server.sandbox.verification_resume import (
@@ -57,6 +59,7 @@ from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_router import _secrets_write_lock
 from openhands.app_server.services.db_session import depends_db_session
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.specifiy_user_context import (
     ADMIN,
@@ -156,6 +159,7 @@ async def start_sandbox(
 )
 async def start_sandbox_with_agent_profile(
     request: AgentProfileSandboxStartRequest,
+    http_request: Request,
     user_context: UserContext = user_context_dependency,
     sandbox_service: SandboxService = sandbox_service_dependency,
     sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
@@ -168,6 +172,13 @@ async def start_sandbox_with_agent_profile(
     spec gets the organization's default, then the deployment's. With Agent
     Profiles off, the sandbox starts as ``POST ''`` would and
     ``agent_profile_id`` is None.
+
+    With ``allow_shared_sandbox`` the profile's sandbox option applies as it
+    does to a conversation launch. A profile set to "New workspace in an
+    existing sandbox" gets the newest running sandbox that was started with
+    it (``reused``), or a new one that later launches may join. Either is
+    ``shared``. Without the flag, or for a "New sandbox" profile, the caller
+    gets a sandbox of its own, as before.
     """
     from server.licensing.limits import require_can_start_conversation
 
@@ -178,7 +189,7 @@ async def start_sandbox_with_agent_profile(
     launched = user.active_agent_profile_id
     if launched is None:
         info = await sandbox_service.start_sandbox()
-        return StartedSandboxInfo(**info.model_dump(), agent_profile_id=None)
+        return StartedSandboxInfo(**info.model_dump())
     spec_id = user.active_agent_profile_sandbox_spec_id
     if spec_id is None:
         spec_id = (await sandbox_spec_service.get_default_sandbox_spec()).id
@@ -193,8 +204,54 @@ async def start_sandbox_with_agent_profile(
                 ),
             },
         )
-    info = await sandbox_service.start_sandbox(spec_id)
-    return StartedSandboxInfo(**info.model_dump(), agent_profile_id=launched)
+    profile_sandbox = AgentProfileSandboxSpec(
+        spec_id=user.active_agent_profile_sandbox_spec_id,
+        grouping_strategy=user.active_agent_profile_sandbox_grouping_strategy,
+        profile_id=launched,
+    )
+    shared = (
+        request.allow_shared_sandbox
+        and profile_sandbox.grouping_strategy == SandboxGroupingStrategy.GROUP_BY_NEWEST
+    )
+    found = (
+        await _find_sandbox_to_share(http_request, profile_sandbox) if shared else None
+    )
+    info = found or await sandbox_service.start_sandbox(
+        spec_id,
+        profile_sandbox=profile_sandbox,
+        # A sandbox started to be shared is joined by later launches, which
+        # skip one that a sandbox API client may delete.
+        started_by=(
+            SandboxStartedBy.APP_CONVERSATION
+            if shared
+            else SandboxStartedBy.SANDBOX_API
+        ),
+    )
+    return StartedSandboxInfo(
+        **{
+            **info.model_dump(),
+            'agent_profile_id': launched,
+            'shared': shared,
+            'reused': found is not None,
+        }
+    )
+
+
+async def _find_sandbox_to_share(
+    http_request: Request, profile_sandbox: AgentProfileSandboxSpec
+) -> SandboxInfo | None:
+    """The running sandbox a conversation launch with this profile would join."""
+    # Imported lazily: see _reactivate_codex_credential_bindings.
+    from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
+        LiveStatusAppConversationService,
+    )
+
+    async with get_app_conversation_service(
+        http_request.state, http_request
+    ) as service:
+        if not isinstance(service, LiveStatusAppConversationService):
+            return None
+        return await service.find_sandbox_to_share(profile_sandbox)
 
 
 @router.post('/{sandbox_id}/pause', responses={404: {'description': 'Item not found'}})

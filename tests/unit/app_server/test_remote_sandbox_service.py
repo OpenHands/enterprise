@@ -44,6 +44,7 @@ from openhands.app_server.sandbox.sandbox_models import (
     SandboxStatus,
 )
 from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
     RemoteSandboxSpecInfo,
     SandboxSpecInfo,
 )
@@ -3898,3 +3899,32 @@ async def test_start_records_what_started_the_sandbox(
         stored = await session.get(StoredSandbox, sandbox.id)
         assert stored.started_by == 'APP_CONVERSATION'
         assert sandbox.started_by is SandboxStartedBy.APP_CONVERSATION
+
+
+@pytest.mark.asyncio
+async def test_start_records_the_agent_profile_the_sandbox_was_started_with(
+    remote_sandbox_service, async_session_maker
+):
+    # Arrange
+    service = remote_sandbox_service
+    response = MagicMock()
+    response.json.return_value = create_runtime_data(status='running')
+    service.httpx_client.request.return_value = response
+    service.pause_old_sandboxes = AsyncMock(return_value=[])
+
+    # Act
+    async with async_session_maker() as session:
+        service.db_session = session
+        sandbox = await service.start_sandbox(
+            sandbox_id='with-profile',
+            profile_sandbox=AgentProfileSandboxSpec(
+                spec_id=None, profile_id='profile-1'
+            ),
+        )
+        await session.commit()
+
+    # Assert: a later launch that shares sandboxes matches on it.
+    async with async_session_maker() as session:
+        stored = await session.get(StoredSandbox, sandbox.id)
+        assert stored.agent_profile_id == 'profile-1'
+        assert sandbox.agent_profile_id == 'profile-1'

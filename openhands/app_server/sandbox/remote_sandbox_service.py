@@ -235,6 +235,7 @@ class RemoteSandboxService(SandboxService):
             created_by_user_id=stored.created_by_user_id,
             credential_org_id=stored.credential_org_id,
             started_by=sandbox_started_by(stored),
+            agent_profile_id=stored.agent_profile_id,
             sandbox_spec_id=sandbox_spec_id,
             sandbox_image=stored.sandbox_image,
             status=status,
@@ -658,6 +659,9 @@ class RemoteSandboxService(SandboxService):
                 created_by_user_id=user_id,
                 credential_org_id=credential_org_id,
                 started_by=started_by.value,
+                agent_profile_id=(
+                    profile_sandbox.profile_id if profile_sandbox else None
+                ),
                 sandbox_spec_id=sandbox_spec.id,
                 sandbox_image=(
                     sandbox_spec.image

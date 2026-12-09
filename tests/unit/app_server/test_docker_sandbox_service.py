@@ -3330,6 +3330,30 @@ async def test_start_records_what_started_the_sandbox(service, db_session):
 
 
 @pytest.mark.asyncio
+async def test_start_records_the_agent_profile_the_sandbox_was_started_with(
+    service, db_session
+):
+    # Arrange
+    with patch.object(service, 'pause_old_sandboxes', return_value=[]):
+        container = service.docker_client.containers.run.return_value
+        container.status = 'running'
+        container.attrs = {'Config': {'Env': []}, 'NetworkSettings': {'Ports': {}}}
+
+        # Act
+        sandbox = await service.start_sandbox(
+            sandbox_id='with-profile',
+            profile_sandbox=AgentProfileSandboxSpec(
+                spec_id=None, profile_id='profile-1'
+            ),
+        )
+
+    # Assert
+    stored = await db_session.get(StoredSandbox, sandbox.id)
+    assert stored.agent_profile_id == 'profile-1'
+    assert sandbox.agent_profile_id == 'profile-1'
+
+
+@pytest.mark.asyncio
 async def test_start_defaults_to_started_through_the_sandbox_api(service, db_session):
     """The public start endpoint passes nothing, so its sandboxes are recorded
     as started through the sandbox API and are never grouped into."""
