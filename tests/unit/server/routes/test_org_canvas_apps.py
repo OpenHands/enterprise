@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import insert
 
+from openhands.app_server.middleware import CacheControlMiddleware
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.user_auth.user_auth import AuthType
 from server.auth.saas_user_auth import SaasUserAuth
@@ -703,6 +704,35 @@ class TestOrgCanvasAppBundle:
         assert response.headers['etag'] == ETAG
         assert response.headers['cache-control'] == 'private, no-cache'
         store.get_bundle.assert_not_called()
+
+    def test_the_deployed_cache_middleware_keeps_the_bundles_cache_headers(
+        self, mock_app, org_id
+    ):
+        # Arrange: saas_server adds CacheControlMiddleware to the app serving
+        # this router.
+        mock_app.add_middleware(CacheControlMiddleware)
+        store = self._store()
+        store.list_for = AsyncMock(return_value=[])
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            loaded = self._get(mock_app, org_id)
+            revalidated = self._get(mock_app, org_id, ETAG)
+            listed = TestClient(mock_app).get(
+                f'/api/organizations/{org_id}/canvas-extensions/installed'
+            )
+
+        # Assert
+        assert loaded.status_code == status.HTTP_200_OK
+        assert loaded.headers['etag'] == ETAG
+        assert loaded.headers['cache-control'] == 'private, no-cache'
+        assert revalidated.status_code == status.HTTP_304_NOT_MODIFIED
+        assert revalidated.headers['cache-control'] == 'private, no-cache'
+        assert listed.status_code == status.HTTP_200_OK
+        assert (
+            listed.headers['cache-control']
+            == 'no-cache, no-store, must-revalidate, max-age=0'
+        )
 
     @pytest.mark.parametrize(
         'if_none_match',

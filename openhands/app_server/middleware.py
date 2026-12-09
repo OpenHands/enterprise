@@ -262,7 +262,9 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
             # would miss the latter and force full re-downloads of every
             # Canvas JS/CSS chunk on each page load.
             response.headers['Cache-Control'] = 'public, max-age=2592000, immutable'
-        else:
+        elif 'Cache-Control' not in response.headers:
+            # A route that set its own policy (an ETag it revalidates, say)
+            # keeps it.
             response.headers['Cache-Control'] = (
                 'no-cache, no-store, must-revalidate, max-age=0'
             )
