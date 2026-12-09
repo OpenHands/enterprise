@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -54,6 +55,9 @@ from openhands.agent_server.canvas_extensions_router import (
     UpdateCanvasExtensionStateResponse,
 )
 from openhands.agent_server.utils import utc_now
+from openhands.app_server.app_conversation.skill_loader import (
+    _split_git_url_source,
+)
 from openhands.app_server.config import depends_user_context
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.skills_router import (
@@ -144,6 +148,45 @@ def _carries_credentials(source: str) -> bool:
     Every member reads the stored source, so it must not hold one.
     """
     return source.startswith(('http://', 'https://')) and '@' in urlparse(source).netloc
+
+
+# An App runs with the session of whoever opens it, so only reviewed code is
+# installed. Each entry is <host>/<owner>/<repo>@<branch>, and the requested ref
+# must be that branch name: a commit SHA can name an unmerged commit, even one
+# from a fork's pull request, which the host serves from the upstream repository.
+DEFAULT_ALLOWED_APP_SOURCES = 'github.com/OpenHands/extensions@main'
+_SOURCE_PREFIX_HOSTS = {
+    'github:': 'github.com',
+    'gitlab:': 'gitlab.com',
+    'bitbucket:': 'bitbucket.org',
+}
+
+
+def _canonical_source(source: str) -> str | None:
+    """``<host>/<owner>/<repo>`` in lower case, or None for a source with no host."""
+    s = source.strip()
+    prefix = next((p for p in _SOURCE_PREFIX_HOSTS if s.startswith(p)), None)
+    split = (
+        (_SOURCE_PREFIX_HOSTS[prefix], s[len(prefix) :])
+        if prefix
+        else _split_git_url_source(s)
+    )
+    if split is None:
+        return None
+    host, path = split
+    path = path.strip('/').removesuffix('.git')
+    return f'{host}/{path}'.lower() if path else None
+
+
+def _allowed_app_sources() -> list[tuple[str, str]]:
+    """The (source, branch) pairs Apps may be installed from."""
+    entries = os.getenv('CANVAS_APPS_ALLOWED_SOURCES', DEFAULT_ALLOWED_APP_SOURCES)
+    allowed = []
+    for entry in entries.split(','):
+        source, _, branch = entry.strip().partition('@')
+        if source and branch:
+            allowed.append((source.lower(), branch))
+    return allowed
 
 
 def _entrypoint_paths(clone_dir: Path, repo_path: str | None) -> list[str]:
@@ -326,6 +369,17 @@ async def install_org_canvas_app(
             detail=(
                 'The source must not contain credentials. Connect the Git '
                 'provider to read a private repository.'
+            ),
+        )
+    allowed = _allowed_app_sources()
+    if (_canonical_source(registration.source), registration.ref) not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                'Apps can only be installed from an allowed repository and '
+                'branch: '
+                + (', '.join(f'{s}@{b}' for s, b in allowed) or 'none configured')
+                + '.'
             ),
         )
 

@@ -78,6 +78,13 @@ INSTALL_BODY = {
 }
 
 
+@pytest.fixture(autouse=True)
+def allowed_app_sources(monkeypatch):
+    monkeypatch.setenv(
+        'CANVAS_APPS_ALLOWED_SOURCES', 'github.com/acme/canvas-apps@main'
+    )
+
+
 @pytest.fixture
 def org_id():
     return uuid.uuid4()
@@ -419,6 +426,73 @@ class TestInstallOrgCanvasApp:
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
         assert '.git directory' in response.json()['detail']
         store.create.assert_not_called()
+
+    @pytest.mark.parametrize(
+        'source',
+        [
+            'github:acme/canvas-apps',
+            'https://github.com/acme/canvas-apps.git',
+            'git@github.com:Acme/Canvas-Apps.git',
+        ],
+    )
+    def test_allowed_source_and_branch_is_fetched(self, mock_app, org_id, source):
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            _install(mock_app, org_id, {**INSTALL_BODY, 'source': source})
+
+        clone_repo.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ('source', 'ref'),
+        [
+            ('github:acme/other-apps', 'main'),
+            ('https://evil.example/github.com/acme/canvas-apps', 'main'),
+            ('github:acme/canvas-apps', 'feature'),
+            # A commit SHA can name a fork's unmerged pull-request commit.
+            ('github:acme/canvas-apps', 'a' * 40),
+            ('github:acme/canvas-apps', None),
+        ],
+    )
+    def test_source_or_ref_off_the_allowlist_is_refused(
+        self, mock_app, org_id, source, ref
+    ):
+        # Act
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            response = _install(
+                mock_app, org_id, {**INSTALL_BODY, 'source': source, 'ref': ref}
+            )
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert 'github.com/acme/canvas-apps@main' in response.json()['detail']
+        clone_repo.assert_not_called()
+
+    def test_default_allowlist_is_the_extensions_main_branch(
+        self, mock_app, org_id, monkeypatch
+    ):
+        monkeypatch.delenv('CANVAS_APPS_ALLOWED_SOURCES')
+        body = {**INSTALL_BODY, 'source': 'github:OpenHands/extensions'}
+
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            refused = _install(mock_app, org_id, {**body, 'ref': 'dev'})
+            _install(mock_app, org_id, body)
+
+        assert refused.status_code == status.HTTP_403_FORBIDDEN
+        clone_repo.assert_called_once()
 
     def test_source_with_embedded_credentials_is_refused(self, mock_app, org_id):
         # Arrange
