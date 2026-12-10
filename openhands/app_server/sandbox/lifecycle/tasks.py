@@ -26,6 +26,7 @@ from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.lifecycle.rules import (
     Action,
     Decision,
+    Reason,
     decide,
     max_session_due,
 )
@@ -223,9 +224,9 @@ async def _conversations_for_sandbox(
 
 
 async def _captured_when_paused(
-    sandbox_id: str, conversation_id: str, paused_at: datetime
+    sandbox_id: str, conversation_id: str, window: tuple[datetime, datetime]
 ) -> bool:
-    """Whether the pausing check captured this conversation in full."""
+    """Whether the newest capture of every format started inside ``window``."""
     try:
         captured_at = await asyncio.to_thread(
             workspace_archive.latest_complete_capture_at, sandbox_id, conversation_id
@@ -236,12 +237,21 @@ async def _captured_when_paused(
             extra={'sandbox_id': sandbox_id, 'conversation_id': conversation_id},
         )
         return False
-    if captured_at is None:
-        return False
-    # A check runs for at most CHECK_TIMEOUT_SECONDS, so the pausing check's
-    # capture started no earlier than that before the pause.
-    earliest = paused_at - timedelta(seconds=CHECK_TIMEOUT_SECONDS)
-    return earliest <= captured_at <= paused_at
+    earliest, latest = window
+    return captured_at is not None and earliest <= captured_at <= latest
+
+
+def _pause_capture_window(row: StoredSandbox) -> tuple[datetime, datetime] | None:
+    """When a capture must have started to hold the workspace as it was paused."""
+    if row.lifecycle_state != LifecycleState.PAUSED:
+        return None
+    # The pausing check ran for at most CHECK_TIMEOUT_SECONDS, and a capture
+    # from before the sandbox last ran misses what it did since.
+    earliest = max(
+        row.state_changed_at - timedelta(seconds=CHECK_TIMEOUT_SECONDS),
+        row.last_active_at,
+    )
+    return earliest, row.state_changed_at
 
 
 async def _archive_conversations_for_sandbox(
@@ -249,7 +259,7 @@ async def _archive_conversations_for_sandbox(
     conversation_info_service: AppConversationInfoService,
     sandbox_id: str,
     *,
-    paused_at: datetime | None = None,
+    pause_window: tuple[datetime, datetime] | None = None,
 ) -> bool:
     """Archive every conversation workspace tied to the sandbox before it is torn down.
 
@@ -264,8 +274,8 @@ async def _archive_conversations_for_sandbox(
     could not confirm a capture returns False so the caller leaves the sandbox
     (and its runtime) for the next sweep to retry — the durability backstop.
     Missing conversations, disabled archiving, or best-effort failures return
-    True. With ``paused_at``, conversations the pausing check already captured
-    in full are skipped, so a delete does not restart a stopped container to
+    True. With ``pause_window``, conversations whose newest full capture started
+    inside it are skipped, so a delete does not restart a stopped container to
     capture the same files again. Each capture (and the step as a whole) is
     bounded by a time budget so a slow capture never wedges the pause/delete
     inside the check job's timeout. Never raises.
@@ -292,8 +302,8 @@ async def _archive_conversations_for_sandbox(
     try:
         async with asyncio.timeout(ARCHIVE_STEP_BUDGET_SECONDS):
             for info in conversations:
-                if paused_at is not None and await _captured_when_paused(
-                    sandbox_id, info.id.hex, paused_at
+                if pause_window is not None and await _captured_when_paused(
+                    sandbox_id, info.id.hex, pause_window
                 ):
                     _logger.info(
                         'sandbox_lifecycle.archive_already_captured',
@@ -439,6 +449,12 @@ async def check_sandbox(
         await _archive_conversations_for_sandbox(
             sandbox_service, conversation_info_service, sandbox_id
         )
+        if (
+            decision.reason == Reason.MAX_SESSION
+            and workspace_archive.archive_enabled()
+        ):
+            # The agent may still be working, so the capture above is not final.
+            row.last_active_at = datetime.now(UTC)
         # pause_sandbox updates this same row, through the session's identity
         # map, and leaves it running when the provider skips the pause.
         if not await sandbox_service.pause_sandbox(sandbox_id):
@@ -451,16 +467,11 @@ async def check_sandbox(
         # The last step before teardown: capture every conversation's workspace
         # so the delete does not lose work. A REQUIRED failure keeps the sandbox
         # + runtime for the next sweep to retry, instead of tearing it down.
-        paused_at = (
-            row.state_changed_at
-            if row.lifecycle_state == LifecycleState.PAUSED
-            else None
-        )
         if not await _archive_conversations_for_sandbox(
             sandbox_service,
             conversation_info_service,
             sandbox_id,
-            paused_at=paused_at,
+            pause_window=_pause_capture_window(row),
         ):
             _logger.info(
                 'sandbox_lifecycle.delete_deferred_for_archive',
