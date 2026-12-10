@@ -16,6 +16,9 @@ from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.customer_gateway import routes, service
 from server.customer_gateway.relay import InferenceRelay, RelayConfig
 from server.customer_gateway.tokens import mint_inference_token
+from server.llm_gateway import registry
+from server.llm_gateway.contract import GatewayModel, MemberNotRegistered
+from server.llm_gateway.openai_compatible import OpenAICompatibleGatewayClient
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
     MemberResolution,
@@ -71,14 +74,20 @@ def _token(**kw):
     return mint_inference_token(JWT, **a)
 
 
-def _client(upstream_seen, sandbox=SB, gw=GW, resolve=None, get_sandbox=None):
+def _ok(req):
+    return httpx.Response(
+        200,
+        stream=httpx.ByteStream(b'{"ok":true}'),
+        headers={'content-type': 'application/json'},
+    )
+
+
+def _client(
+    upstream_seen, sandbox=SB, gw=GW, resolve=None, get_sandbox=None, respond=_ok
+):
     def upstream(req):
         upstream_seen.append(req)
-        return httpx.Response(
-            200,
-            stream=httpx.ByteStream(b'{"ok":true}'),
-            headers={'content-type': 'application/json'},
-        )
+        return respond(req)
 
     relay = InferenceRelay(
         RelayConfig(),
@@ -260,6 +269,89 @@ async def test_models_lists_catalog_models_granted_to_the_member():
     assert r.json() == {
         'object': 'list',
         'data': [{'id': 'deepseek', 'object': 'model'}],
+    }
+
+
+class _CatalogueDriver(OpenAICompatibleGatewayClient):
+    kind = 'catalogue_test'
+
+    async def list_catalogue(self, ctx):
+        assert ctx.member_credential() is RES
+        return [GatewayModel(id='from-gateway', upstream_name='up/from-gateway')]
+
+
+class _UnregisteredDriver(OpenAICompatibleGatewayClient):
+    kind = 'unregistered_test'
+
+    async def list_catalogue(self, ctx):
+        raise MemberNotRegistered()
+
+
+@pytest.mark.parametrize(
+    'driver, status, body',
+    [
+        (
+            _CatalogueDriver,
+            200,
+            {'object': 'list', 'data': [{'id': 'from-gateway', 'object': 'model'}]},
+        ),
+        (_UnregisteredDriver, 403, None),
+    ],
+)
+async def test_models_come_from_the_gateway_catalogue_when_offered(
+    monkeypatch, driver, status, body
+):
+    monkeypatch.setitem(registry.DRIVERS, driver.kind, driver)
+    gw = OrgGateway(ORG, 'gw', GW.config, kind=driver.kind)
+    c, patches = _client([], gw=gw)
+    try:
+        r = await c.get(
+            '/api/customer-gateway/v1/models',
+            headers={'Authorization': f'Bearer {_token()}'},
+        )
+    finally:
+        for p in patches:
+            p.stop()
+    assert r.status_code == status
+    if body is None:
+        assert r.json()['error']['code'] == 'not_registered'
+    else:
+        assert r.json() == body
+
+
+class _OrgKeyDriver(OpenAICompatibleGatewayClient):
+    kind = 'org_key_test'
+
+    def _credential_headers(self, key):
+        return {**super()._credential_headers(key), 'x-org-key': 'org-secret-4242'}
+
+
+async def test_upstream_error_redacts_every_credential_header(monkeypatch):
+    monkeypatch.setitem(registry.DRIVERS, _OrgKeyDriver.kind, _OrgKeyDriver)
+
+    def echo_credentials(req):
+        return httpx.Response(
+            400,
+            json={
+                'error': f'bad org key {req.headers["x-org-key"]}',
+                'auth': req.headers['authorization'],
+                'key': KEY,
+            },
+        )
+
+    seen = []
+    r = await _post(
+        seen,
+        {'Authorization': f'Bearer {_token()}'},
+        gw=OrgGateway(ORG, 'gw', GW.config, kind=_OrgKeyDriver.kind),
+        respond=echo_credentials,
+    )
+    assert r.status_code == 400 and seen
+    assert 'org-secret-4242' not in r.text and KEY not in r.text
+    assert r.json() == {
+        'error': 'bad org key [redacted]',
+        'auth': '[redacted]',
+        'key': '[redacted]',
     }
 
 

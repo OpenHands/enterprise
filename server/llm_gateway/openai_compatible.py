@@ -161,6 +161,8 @@ class OpenAICompatibleGatewayClient:
     async def resolve_call_target(
         self, *, member_id: UUID, org_id: UUID, model: str, ctx: CallContext
     ) -> ResolvedCallTarget:
+        if org_id != self.org_id:
+            raise CustomerGatewayDenied('org_mismatch')
         if model not in self.config.models:
             raise CustomerGatewayDenied('model_not_in_catalog')
         credential = ctx.member_credential()

@@ -7,7 +7,8 @@ for orgs without an enabled gateway, so managed and BYOK launches are unchanged.
 from __future__ import annotations
 
 import json
-from typing import Any
+from datetime import datetime
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 from fastapi import HTTPException, status
@@ -32,12 +33,12 @@ from server.customer_gateway.tokens import (
     verify_inference_token,
 )
 from server.llm_gateway.contract import GatewayClient
-from server.llm_gateway.openai_compatible import OpenAICompatibleConfig
 from server.llm_gateway.registry import get_gateway
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
     CustomerGatewayStore,
     MemberResolution,
+    OrgGateway,
 )
 
 REFRESH_URL_ENV = 'OH_LLM_API_KEY_REFRESH_URL'
@@ -88,17 +89,30 @@ async def get_sandbox(sandbox_id: str) -> SandboxInfo | None:
         return await sandbox_service.get_sandbox(sandbox_id)
 
 
+async def _enabled_row(org_id: UUID | None) -> OrgGateway | None:
+    if get_settings() is None or org_id is None:
+        return None
+    return await CustomerGatewayStore.get_enabled_org_gateway(org_id)
+
+
+async def org_gateway_enabled(org_id: UUID | None) -> bool:
+    """Whether the org's gateway is on, from its row alone: true for any kind or delivery,
+    so gates on platform keys and exports never depend on the driver loading."""
+    return await _enabled_row(org_id) is not None
+
+
 async def org_gateway(org_id: UUID | None) -> GatewayClient | None:
-    """The org's enabled gateway. None, before any database access, while the relay
-    switch is off.
+    """The org's enabled gateway, for binding a launch. None, before any database access,
+    while the relay switch is off.
 
     Launches are bound by the driver's ``delivery``. Only "relay" exists until a
     direct-delivered driver ships (LegacyLiteLlmGatewayClient); any other delivery is
     refused rather than launched unbound.
     """
-    if get_settings() is None or org_id is None:
+    settings = get_settings()
+    if settings is None or org_id is None:
         return None
-    gateway = await get_gateway(org_id)
+    gateway = await get_gateway(org_id, allow_http=settings.allow_http)
     if gateway is not None and gateway.delivery != 'relay':
         raise CustomerGatewayLaunchError(
             f'{gateway.kind!r} gateways deliver credentials {gateway.delivery!r}, '
@@ -108,16 +122,28 @@ async def org_gateway(org_id: UUID | None) -> GatewayClient | None:
 
 
 async def org_gateway_for_sandbox(sandbox: SandboxInfo) -> GatewayClient | None:
+    # Before reading the sandbox: with the switch off, hooks must not touch it.
     if get_settings() is None:
         return None
     return await org_gateway(sandbox.credential_org_id)
 
 
-def catalog(gateway: GatewayClient) -> OpenAICompatibleConfig:
+@runtime_checkable
+class ConfiguredCatalog(Protocol):
+    """A driver configuration that carries its own model map."""
+
+    @property
+    def models(self) -> dict[str, str]: ...  # catalog alias -> upstream model name
+
+    @property
+    def default_alias(self) -> str | None: ...
+
+
+def catalog(gateway: GatewayClient) -> ConfiguredCatalog:
     """Until the catalogue is read from the gateway (milestone 3), the models a launch
-    may bind are the model map in the generic driver's configuration."""
+    may bind are the model map in the driver's configuration."""
     config = gateway.config
-    if not isinstance(config, OpenAICompatibleConfig):
+    if not isinstance(config, ConfiguredCatalog):
         raise CustomerGatewayLaunchError(
             f'{gateway.kind!r} gateways have no model catalog'
         )
@@ -151,7 +177,8 @@ async def mint_for_sandbox(sandbox: SandboxInfo, gw: GatewayClient) -> str:
 async def authorize_inference(
     request: Request,
 ) -> tuple[InferencePrincipal, GatewayClient, MemberResolution]:
-    if get_settings() is None:
+    settings = get_settings()
+    if settings is None:
         raise CustomerGatewayDenied('relay_disabled')
     auth = request.headers.get('authorization', '')
     token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
@@ -162,13 +189,11 @@ async def authorize_inference(
         org_id, user_id = UUID(p.org_id), UUID(p.user_id)
     except ValueError as exc:
         raise InvalidInferenceToken('claim format') from exc
-    gateway = await get_gateway(org_id)
-    if (
-        gateway is None
-        or gateway.delivery != 'relay'
-        or gateway.gateway_id != p.gateway_id
-    ):
+    gateway = await get_gateway(org_id, allow_http=settings.allow_http)
+    if gateway is None or gateway.gateway_id != p.gateway_id:
         raise CustomerGatewayDenied('gateway_disabled')
+    if gateway.delivery != 'relay':
+        raise CustomerGatewayDenied('gateway_not_relayed')
     sandbox = await get_sandbox(p.session_id)
     if (
         sandbox is None
@@ -181,7 +206,7 @@ async def authorize_inference(
     return p, gateway, res
 
 
-def catalog_alias(config: OpenAICompatibleConfig, model: str) -> str | None:
+def catalog_alias(config: ConfiguredCatalog, model: str) -> str | None:
     if model in config.models:
         return model
     tail = model.split('/', 1)[-1]
@@ -223,9 +248,7 @@ _BIND_LLM_ALLOWED_TUNING_FIELDS = (
 )
 
 
-def bind_llm(
-    llm: LLM, config: OpenAICompatibleConfig, relay_url: str, token: str
-) -> LLM:
+def bind_llm(llm: LLM, config: ConfiguredCatalog, relay_url: str, token: str) -> LLM:
     # The relay serves Chat Completions only; Responses-mode LLMs are refused, not re-routed.
     if llm.api_mode == 'responses':
         raise CustomerGatewayLaunchError(
@@ -372,7 +395,7 @@ async def bind_start_request(
             f'{trigger} launches are not supported while the customer gateway is on'
         )
     _assert_supported_runtime()
-    _assert_born_after_enable(gw, sandbox.created_at)
+    _assert_born_after_enable(gw.enabled_since, sandbox.created_at)
     agent = request.agent
     if not isinstance(agent, Agent):
         raise CustomerGatewayLaunchError(
@@ -429,7 +452,7 @@ async def bind_profile_llm(llm: LLM, sandbox: SandboxInfo) -> LLM:
     settings = get_settings()
     assert settings is not None
     _assert_supported_runtime()
-    _assert_born_after_enable(gw, sandbox.created_at)
+    _assert_born_after_enable(gw.enabled_since, sandbox.created_at)
     token = await mint_for_sandbox(sandbox, gw)
     bound = bind_llm(llm, catalog(gw), settings.relay_url, token)
     assert_all_llms_bound(bound, settings.relay_url)
@@ -488,7 +511,7 @@ async def sanitize_sandbox_user_export(
     sandbox_org = sandbox.credential_org_id
     payload_org = _org_uuid(payload.get('org_id'))
     orgs = {o for o in (sandbox_org, payload_org) if o is not None}
-    enabled = [o for o in orgs if await org_gateway(o)]
+    enabled = [o for o in orgs if await org_gateway_enabled(o)]
     if not enabled:
         return payload
     if payload_org is not None and payload_org != sandbox_org:
@@ -522,11 +545,11 @@ async def sanitize_sandbox_user_export(
     return payload
 
 
-def _assert_born_after_enable(gw: GatewayClient, created_at: Any) -> None:
+def _assert_born_after_enable(enabled_since: datetime | None, created_at: Any) -> None:
     """A sandbox created before the org's gateway was switched on carries the managed
     refresh env and possibly persisted platform credentials: never start, bind or resume
     a conversation in it while ON. Operators stop the org's running sandboxes on enabling."""
-    if gw.enabled_since is None or created_at is None or created_at <= gw.enabled_since:
+    if enabled_since is None or created_at is None or created_at <= enabled_since:
         raise CustomerGatewayLaunchError(
             'this sandbox predates the customer gateway; start a new conversation'
         )
@@ -535,9 +558,9 @@ def _assert_born_after_enable(gw: GatewayClient, created_at: Any) -> None:
 async def assert_resume_allowed(
     credential_org_id: UUID | None, created_at: Any
 ) -> None:
-    gw = await org_gateway(credential_org_id)
-    if gw is not None:
-        _assert_born_after_enable(gw, created_at)
+    row = await _enabled_row(credential_org_id)
+    if row is not None:
+        _assert_born_after_enable(row.enabled_since, created_at)
 
 
 async def sandbox_env_overrides(

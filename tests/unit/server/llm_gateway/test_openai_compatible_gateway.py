@@ -114,6 +114,16 @@ async def test_catalog_model_not_granted_to_member_denied():
         await _resolve(_driver(), 'sonnet')
 
 
+async def test_call_for_another_org_denied():
+    with pytest.raises(CustomerGatewayDenied, match='org_mismatch'):
+        await _driver().resolve_call_target(
+            member_id=USER,
+            org_id=uuid4(),
+            model='deepseek',
+            ctx=CallContext('rid', RES),
+        )
+
+
 async def test_missing_member_credential_never_falls_back():
     with pytest.raises(MemberCredentialMissing) as exc:
         await _resolve(_driver(), 'deepseek', credential=None)

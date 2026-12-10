@@ -87,7 +87,7 @@ def deployment_switch_on() -> bool:
 
 async def gateway_enabled_for_org(credential_org_id: UUID | None) -> bool:
     svc = _svc()
-    return svc is not None and await svc.org_gateway(credential_org_id) is not None
+    return svc is not None and await svc.org_gateway_enabled(credential_org_id)
 
 
 def is_gateway_error(exc: BaseException) -> bool:

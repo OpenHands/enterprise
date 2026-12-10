@@ -17,7 +17,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 from uuid import UUID
 
 import anyio
@@ -26,13 +26,21 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from server.customer_gateway.service import CustomerGatewaySandboxLookupUnavailable
+from server.customer_gateway.service import (
+    CustomerGatewaySandboxLookupUnavailable,
+    catalog,
+)
 from server.customer_gateway.tokens import (
     InferencePrincipal,
     InvalidInferenceToken,
     MissingInferenceToken,
 )
-from server.llm_gateway.contract import CallContext, GatewayClient, ResolvedCallTarget
+from server.llm_gateway.contract import (
+    CallContext,
+    GatewayClient,
+    ResolvedCallTarget,
+    SupportsCatalogue,
+)
 from storage.customer_gateway_store import CustomerGatewayDenied as Denied
 from storage.customer_gateway_store import MemberResolution
 
@@ -132,21 +140,6 @@ def _sandbox_status_unknown() -> JSONResponse:
     )
 
 
-async def _call_target(
-    rid: str,
-    principal: InferencePrincipal,
-    gateway: GatewayClient,
-    res: MemberResolution,
-    model: str,
-) -> ResolvedCallTarget:
-    return await gateway.resolve_call_target(
-        member_id=UUID(principal.user_id),
-        org_id=gateway.org_id,
-        model=model,
-        ctx=CallContext(request_id=rid, credential=res),
-    )
-
-
 class InferenceRelay:
     def __init__(
         self,
@@ -204,12 +197,16 @@ class InferenceRelay:
         res: MemberResolution,
         alias: str,
         body: dict[str, Any],
-    ) -> Response | tuple[httpx.Request, str]:
+    ) -> Response | tuple[httpx.Request, ResolvedCallTarget]:
         """Re-run on fresh (gateway, res) after a capacity wait, so a stale
-        catalog/policy/key resolved before the wait never reaches upstream.
-        Returns the request and the credential it carries."""
+        catalog/policy/key resolved before the wait never reaches upstream."""
         try:
-            target = await _call_target(rid, principal, gateway, res, alias)
+            target = await gateway.resolve_call_target(
+                member_id=UUID(principal.user_id),
+                org_id=UUID(principal.org_id),
+                model=alias,
+                ctx=CallContext(request_id=rid, credential=res),
+            )
         except Denied as d:
             return _deny(403, d.reason)
         if body.get('stream') and 'stream' not in target.capabilities:
@@ -232,7 +229,7 @@ class InferenceRelay:
                 'Accept-Encoding': 'identity',
                 'X-OpenHands-Request-Id': rid,
             },
-        ), target.credential
+        ), target
 
     async def _authorize_or_deny(
         self, request: Request, rid: str, *, timeout: float | None = None
@@ -293,7 +290,7 @@ class InferenceRelay:
 
     async def models(self, request: Request) -> Response:
         try:
-            principal, gateway, res = await self._authorize(request)
+            _, gateway, res = await self._authorize(request)
         except MissingInferenceToken:
             return JSONResponse(
                 {
@@ -313,15 +310,14 @@ class InferenceRelay:
             # Retryable: the sandbox's live status is unknown right now (e.g. a
             # transient runtime-API error), not confirmed inactive.
             return _sandbox_status_unknown()
-        # A model is listed exactly when chat_completions would forward it.
-        rid = uuid.uuid4().hex
-        ids = []
-        for model in sorted(res.allowed_models):
+        if isinstance(gateway, SupportsCatalogue):
+            ctx = CallContext(request_id=uuid.uuid4().hex, credential=res)
             try:
-                await _call_target(rid, principal, gateway, res, model)
-            except Denied:
-                continue
-            ids.append(model)
+                ids = sorted(m.id for m in await gateway.list_catalogue(ctx))
+            except Denied as d:
+                return _deny(403, d.reason)
+        else:
+            ids = sorted(m for m in catalog(gateway).models if m in res.allowed_models)
         return JSONResponse(
             {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in ids]}
         )
@@ -425,7 +421,7 @@ class InferenceRelay:
         if isinstance(result, Response):
             release()
             return result
-        upstream, credential = result
+        upstream, target = result
 
         audit = {
             'rid': rid,
@@ -463,7 +459,9 @@ class InferenceRelay:
             return _deny(424, 'customer_gateway_key_rejected')
         if not resp.is_success:
             try:
-                return await _guarded_error(resp, credential, rid)
+                return await _guarded_error(
+                    resp, (target.credential, *target.headers.values()), rid
+                )
             finally:
                 release()
         headers = {h: resp.headers[h] for h in PASSBACK_HEADERS if h in resp.headers}
@@ -495,8 +493,11 @@ class OwnedStreamingResponse(StreamingResponse):
                 self.on_close()
 
 
-async def _guarded_error(resp: httpx.Response, key: str, rid: str) -> Response:
-    """Preserve bounded errors while removing exact key material; successful output is trusted."""
+async def _guarded_error(
+    resp: httpx.Response, secrets: Iterable[str], rid: str
+) -> Response:
+    """Preserve bounded errors while removing exact credential material (the key and every
+    credential header value); successful output is trusted."""
     body = bytearray()
     oversized = False
     try:
@@ -528,8 +529,11 @@ async def _guarded_error(resp: httpx.Response, key: str, rid: str) -> Response:
         normalized = json.dumps(json.loads(body)).encode()
     except (ValueError, RecursionError):
         normalized = bytes(body)
+    # Longest first, so a header value ("Bearer <key>") is redacted whole.
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        normalized = normalized.replace(secret.encode(), b'[redacted]')
     return Response(
-        normalized.replace(key.encode(), b'[redacted]'),
+        normalized,
         status_code=resp.status_code,
         headers=headers,
     )

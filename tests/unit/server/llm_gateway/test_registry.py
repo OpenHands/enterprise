@@ -56,7 +56,7 @@ def _add_row(session_maker, **kw):
 
 async def test_enabled_row_builds_its_driver(db, session_maker):
     _add_row(session_maker)
-    gateway = await get_gateway(ORG_ID)
+    gateway = await get_gateway(ORG_ID, allow_http=False)
     assert isinstance(gateway, OpenAICompatibleGatewayClient)
     assert isinstance(gateway, GatewayClient)
     assert (gateway.org_id, gateway.gateway_id, gateway.delivery) == (
@@ -79,28 +79,27 @@ async def test_enabled_row_builds_its_driver(db, session_maker):
 
 
 async def test_no_row_or_disabled_row_is_none(db):
-    assert await get_gateway(ORG_ID) is None
+    assert await get_gateway(ORG_ID, allow_http=False) is None
     await CustomerGatewayStore.set_org_gateway(ORG_ID, 'gw-1', CONFIG, False, 'op')
-    assert await get_gateway(ORG_ID) is None
+    assert await get_gateway(ORG_ID, allow_http=False) is None
     await CustomerGatewayStore.set_org_gateway(ORG_ID, 'gw-1', CONFIG, True, 'op')
-    assert await get_gateway(ORG_ID) is not None
+    assert await get_gateway(ORG_ID, allow_http=False) is not None
 
 
 async def test_deployment_default_row_is_not_read_yet(db, session_maker):
     _add_row(session_maker, org_id=None)
-    assert await get_gateway(ORG_ID) is None
+    assert await get_gateway(ORG_ID, allow_http=False) is None
 
 
 async def test_unknown_kind_fails_closed(db, session_maker):
     _add_row(session_maker, kind='bifrost_vk_broker')
     with pytest.raises(GatewayConfigError, match='bifrost_vk_broker'):
-        await get_gateway(ORG_ID)
+        await get_gateway(ORG_ID, allow_http=False)
 
 
-async def test_http_base_url_needs_the_test_only_flag(db, session_maker, monkeypatch):
+async def test_http_base_url_needs_allow_http(db, session_maker):
     _add_row(session_maker, config={**CONFIG, 'base_url': 'http://gw:4000/v1'})
-    monkeypatch.delenv('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY', raising=False)
     with pytest.raises(GatewayConfigError, match='https'):
-        (await get_gateway(ORG_ID)).config
-    monkeypatch.setenv('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY', 'true')
-    assert (await get_gateway(ORG_ID)).config.base_url == 'http://gw:4000/v1'
+        (await get_gateway(ORG_ID, allow_http=False)).config
+    gateway = await get_gateway(ORG_ID, allow_http=True)
+    assert gateway.config.base_url == 'http://gw:4000/v1'

@@ -1,4 +1,5 @@
-"""The hooks act on the driver's delivery, found through get_gateway (DB-free).
+"""The bind hooks act on the driver's delivery, found through get_gateway (DB-free);
+the "is the gateway on" checks read the row alone, whatever its kind or delivery.
 
 Only relay delivery has a driver today. ``_DirectDriver`` stands in for the first
 direct-delivered one, so the refusal path runs through the real registry and hooks.
@@ -88,10 +89,24 @@ async def test_hooks_refuse_a_delivery_they_cannot_bind():
             lambda: service.bind_start_request(_request(), sb, 'gui'),
             lambda: service.bind_profile_llm(LLM(model='deepseek', usage_id='x'), sb),
             lambda: service.sandbox_env_overrides(org, dict(MANAGED_ENV)),
-            lambda: service.assert_resume_allowed(org, sb.created_at),
         ):
             with pytest.raises(service.CustomerGatewayLaunchError, match="'direct'"):
                 await call()
+
+
+@pytest.mark.usefixtures('on')
+@pytest.mark.parametrize('kind', [_DirectDriver.kind, 'not_a_known_kind'])
+async def test_gateway_on_checks_read_the_row_whatever_its_driver(kind):
+    sb = _sandbox()
+    org = sb.credential_org_id
+    payload = {'org_id': str(org), 'llm_api_key': 'sk-managed-canary'}
+    with _store_returns(_stored(org, kind)):
+        assert await customer_gateway_hooks.gateway_enabled_for_org(org) is True
+        exported = await service.sanitize_sandbox_user_export(payload, sb)
+        await service.assert_resume_allowed(org, sb.created_at)
+        with pytest.raises(service.CustomerGatewayLaunchError, match='predates'):
+            await service.assert_resume_allowed(org, datetime(2026, 11, 1, tzinfo=UTC))
+    assert exported['llm_api_key'] == service.UNSUPPORTED_EXPORT_PLACEHOLDER
 
 
 @pytest.mark.usefixtures('on')
@@ -107,6 +122,6 @@ async def test_relay_refuses_a_gateway_it_does_not_deliver():
     with (
         _store_returns(_stored(sb.credential_org_id, _DirectDriver.kind)),
         patch.object(service, '_jwt', return_value=JWT),
-        pytest.raises(CustomerGatewayDenied, match='gateway_disabled'),
+        pytest.raises(CustomerGatewayDenied, match='gateway_not_relayed'),
     ):
         await service.authorize_inference(request)
