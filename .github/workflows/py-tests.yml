@@ -78,6 +78,10 @@ jobs:
       - name: Install workspace dependency for gateway automation tests
         if: matrix.group == 1
         run: uv pip install --python .venv/bin/python --target "$RUNNER_TEMP/gateway-test-deps" --no-deps openhands-workspace==1.62.0
+      # Pull once here, before the xdist workers start, so a registry failure
+      # shows its own error instead of a later "No such image".
+      - name: Pull MinIO test image
+        run: docker pull "$(cat tests/unit/app_server/fixtures/trajectory/minio-image.txt)"
       - name: Run Unit Tests
         # Coverage sources (openhands/ plus the SaaS modules) come from
         # [tool.coverage.run] in pyproject.toml. The coverage gate runs on the
@@ -165,7 +169,7 @@ jobs:
 
       - name: Coverage comment
         id: coverage_comment
-        uses: py-cov-action/python-coverage-comment-action@727d363352adcd4441c210d18b315e90c2b68b07 # v3
+        uses: py-cov-action/python-coverage-comment-action@b95bd8a2e0ec68efe129e04dba7ff4ba4a16640e # v3
         with:
           GITHUB_TOKEN: ${{ github.token }}
           MERGE_COVERAGE_FILES: true
