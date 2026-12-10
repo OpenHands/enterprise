@@ -10982,10 +10982,7 @@
     "ca": "Posa en pausa la tasca actual"
   },
   "TOS$ACKNOWLEDGE": {
-    "en": "I acknowledge the"
-  },
-  "TOS$DECLINE_EXPORT": {
-    "en": "If you decline, you cannot continue. To request an export of your existing account data, email"
+    "en": "and acknowledge the"
   },
   "TOS$ACCEPT": {
     "en": "I accept the",

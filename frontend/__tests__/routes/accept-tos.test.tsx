@@ -93,11 +93,14 @@ describe("AcceptTOS", () => {
     const checkbox = screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ });
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
 
+    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    expect(checkbox).toBeRequired();
+    expect(checkbox).toHaveAccessibleName(/COMMON\$PRIVACY_POLICY/);
     expect(checkbox).not.toBeChecked();
     expect(continueButton).toBeDisabled();
   });
 
-  it("should enable the continue button only after both boxes are checked", async () => {
+  it("should enable the continue button only while the acceptance checkbox is checked", async () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
@@ -107,12 +110,10 @@ describe("AcceptTOS", () => {
     expect(continueButton).toBeDisabled();
 
     await user.click(checkbox);
-    expect(screen.getByRole("button", { name: "TOS$CONTINUE" })).toBeDisabled();
-    await user.click(
-      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
-    );
 
     expect(continueButton).not.toBeDisabled();
+    await user.click(checkbox);
+    expect(continueButton).toBeDisabled();
   });
 
   it("should set user analytics consent to true when the user accepts TOS", async () => {
@@ -130,10 +131,6 @@ describe("AcceptTOS", () => {
 
     const checkbox = screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ });
     await user.click(checkbox);
-    expect(screen.getByRole("button", { name: "TOS$CONTINUE" })).toBeDisabled();
-    await user.click(
-      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
-    );
 
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
     await user.click(continueButton);
@@ -162,9 +159,6 @@ describe("AcceptTOS", () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
     await user.click(screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ }));
-    await user.click(
-      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
-    );
     await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
 
     await new Promise(process.nextTick);
@@ -190,10 +184,6 @@ describe("AcceptTOS", () => {
 
     const checkbox = screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ });
     await user.click(checkbox);
-    expect(screen.getByRole("button", { name: "TOS$CONTINUE" })).toBeDisabled();
-    await user.click(
-      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
-    );
 
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
     await user.click(continueButton);
@@ -214,9 +204,6 @@ describe("AcceptTOS", () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
     await user.click(screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ }));
-    await user.click(
-      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
-    );
     await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
     await new Promise(process.nextTick);
 
