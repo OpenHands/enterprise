@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator, Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from procrastinate import Blueprint, JobContext
 from procrastinate.exceptions import AlreadyEnqueued
@@ -20,11 +20,13 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    AppConversationInfo,
 )
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.lifecycle.rules import (
     Action,
     Decision,
+    Reason,
     decide,
     max_session_due,
 )
@@ -59,10 +61,11 @@ CHECK_TIMEOUT_SECONDS = 120
 # agent-server git build on large repos), but that is for the *delete
 # finalizer's* detached capture. The idle-reap path runs inside the check
 # timeout, so bound each capture well under it; a timeout is treated as a
-# best-effort failure (proceed) unless archiving is REQUIRED (defer for retry).
+# best-effort failure (proceed) unless archiving is REQUIRED and the sandbox is
+# being deleted (defer for retry).
 ARCHIVE_CAPTURE_TIMEOUT_SECONDS = 60
 # Overall budget for the archive step across every conversation on a sandbox. A
-# grouped sandbox can reference up to 100 conversations, so a per-capture bound
+# grouped sandbox can reference many conversations, so a per-capture bound
 # alone does not keep the step under the check timeout. This budget sits between
 # the per-capture timeout and CHECK_TIMEOUT_SECONDS so the step gives up (and
 # proceeds/defers per REQUIRED) before the outer timeout cancels it.
@@ -202,10 +205,61 @@ async def check(sandbox_id: str) -> None:
         )
 
 
+async def _conversations_for_sandbox(
+    conversation_info_service: AppConversationInfoService, sandbox_id: str
+) -> list[AppConversationInfo]:
+    conversations: list[AppConversationInfo] = []
+    page_id = None
+    while True:
+        page = await conversation_info_service.search_app_conversation_info(
+            sandbox_id__eq=sandbox_id,
+            page_id=page_id,
+            limit=100,
+            include_sub_conversations=True,
+        )
+        conversations.extend(page.items)
+        page_id = page.next_page_id
+        if not page_id:
+            return conversations
+
+
+async def _captured_when_paused(
+    sandbox_id: str, conversation_id: str, window: tuple[datetime, datetime]
+) -> bool:
+    """Whether the newest capture of every format started inside ``window``."""
+    try:
+        captured_at = await asyncio.to_thread(
+            workspace_archive.latest_complete_capture_at, sandbox_id, conversation_id
+        )
+    except Exception:
+        _logger.exception(
+            'sandbox_lifecycle.archive_listing_failed',
+            extra={'sandbox_id': sandbox_id, 'conversation_id': conversation_id},
+        )
+        return False
+    earliest, latest = window
+    return captured_at is not None and earliest <= captured_at <= latest
+
+
+def _pause_capture_window(row: StoredSandbox) -> tuple[datetime, datetime] | None:
+    """When a capture must have started to hold the workspace as it was paused."""
+    if row.lifecycle_state != LifecycleState.PAUSED:
+        return None
+    # The pausing check ran for at most CHECK_TIMEOUT_SECONDS, and a capture
+    # from before the sandbox last ran misses what it did since.
+    earliest = max(
+        row.state_changed_at - timedelta(seconds=CHECK_TIMEOUT_SECONDS),
+        row.last_active_at,
+    )
+    return earliest, row.state_changed_at
+
+
 async def _archive_conversations_for_sandbox(
     sandbox_service: ManagedSandboxService,
     conversation_info_service: AppConversationInfoService,
     sandbox_id: str,
+    *,
+    pause_window: tuple[datetime, datetime] | None = None,
 ) -> bool:
     """Archive every conversation workspace tied to the sandbox before it is torn down.
 
@@ -216,19 +270,21 @@ async def _archive_conversations_for_sandbox(
     conversation still referencing the sandbox, using the workspace path pinned
     at creation (read from the conversation's tags).
 
-    Returns whether the sandbox is safe to pause or delete. A REQUIRED archive
-    that could not confirm a capture returns False so the caller leaves the
-    sandbox (and its runtime) for the next sweep to retry — the durability
-    backstop. Missing conversations, disabled archiving, or best-effort failures
-    return True. Each capture (and the step as a whole) is bounded by a time
-    budget so a slow capture never wedges the pause/delete inside the check
-    job's timeout. Never raises.
+    Returns whether the sandbox is safe to delete. A REQUIRED archive that
+    could not confirm a capture returns False so the caller leaves the sandbox
+    (and its runtime) for the next sweep to retry — the durability backstop.
+    Missing conversations, disabled archiving, or best-effort failures return
+    True. With ``pause_window``, conversations whose newest full capture started
+    inside it are skipped, so a delete does not restart a stopped container to
+    capture the same files again. Each capture (and the step as a whole) is
+    bounded by a time budget so a slow capture never wedges the pause/delete
+    inside the check job's timeout. Never raises.
     """
     if not workspace_archive.archive_enabled():
         return True
     try:
-        page = await conversation_info_service.search_app_conversation_info(
-            sandbox_id__eq=sandbox_id, limit=100, include_sub_conversations=True
+        conversations = await _conversations_for_sandbox(
+            conversation_info_service, sandbox_id
         )
     except Exception:
         _logger.exception(
@@ -238,14 +294,25 @@ async def _archive_conversations_for_sandbox(
         # Could not read who to capture: keep the sandbox for a retry rather
         # than risk tearing it down with uncaptured work.
         return not workspace_archive.archive_required()
-    if not page.items:
+    if not conversations:
         # No conversation references it (or all were already deleted): nothing
         # to capture, proceed.
         return True
     safe_to_reap = True
     try:
         async with asyncio.timeout(ARCHIVE_STEP_BUDGET_SECONDS):
-            for info in page.items:
+            for info in conversations:
+                if pause_window is not None and await _captured_when_paused(
+                    sandbox_id, info.id.hex, pause_window
+                ):
+                    _logger.info(
+                        'sandbox_lifecycle.archive_already_captured',
+                        extra={
+                            'sandbox_id': sandbox_id,
+                            'conversation_id': str(info.id),
+                        },
+                    )
+                    continue
                 workspace_path = info.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY)
                 archived = await _capture_with_timeout(
                     sandbox_service,
@@ -264,11 +331,12 @@ async def _archive_conversations_for_sandbox(
                     )
     except TimeoutError:
         # The whole archive step ran out of budget (many conversations, or a
-        # few slow ones). A grouped sandbox can reference up to 100
+        # few slow ones). A grouped sandbox can reference many
         # conversations; without this bound the outer check timeout would
         # cancel the capture mid-flight and wedge the reap. Treat the budget
         # running out as a capture failure for the conversations not yet
-        # captured: best-effort proceeds, REQUIRED defers for the next sweep.
+        # captured: best-effort proceeds, a REQUIRED delete waits for the next
+        # sweep.
         _logger.warning(
             'sandbox_lifecycle.archive_step_timed_out',
             extra={
@@ -301,7 +369,7 @@ async def _capture_with_timeout(
     Bound each capture well under the archive-step budget. A timeout is a
     capture failure: in best-effort mode the reap proceeds (the workspace stays
     in the container, and the runtime-api idle capture covers Helm-remote); in
-    REQUIRED mode the sandbox is left for the next sweep to retry. Never raises.
+    REQUIRED mode a delete is left for the next sweep to retry. Never raises.
     """
     try:
         async with asyncio.timeout(ARCHIVE_CAPTURE_TIMEOUT_SECONDS):
@@ -376,17 +444,17 @@ async def check_sandbox(
         'state_changed_at': row.state_changed_at.isoformat(),
     }
     if decision.action == Action.PAUSE:
-        # Capture every conversation's workspace before the runtime is stopped,
-        # so an idle/max-session pause does not lose work on self-hosted installs
-        # where the runtime's own idle reap does not run.
-        if not await _archive_conversations_for_sandbox(
+        # Capture while the runtime is up. Pausing keeps the workspace, so even a
+        # REQUIRED capture failure does not hold the pause; the delete retries it.
+        await _archive_conversations_for_sandbox(
             sandbox_service, conversation_info_service, sandbox_id
+        )
+        if (
+            decision.reason == Reason.MAX_SESSION
+            and workspace_archive.archive_enabled()
         ):
-            _logger.info(
-                'sandbox_lifecycle.pause_deferred_for_archive',
-                extra=log_extra,
-            )
-            return decision
+            # The agent may still be working, so the capture above is not final.
+            row.last_active_at = datetime.now(UTC)
         # pause_sandbox updates this same row, through the session's identity
         # map, and leaves it running when the provider skips the pause.
         if not await sandbox_service.pause_sandbox(sandbox_id):
@@ -400,7 +468,10 @@ async def check_sandbox(
         # so the delete does not lose work. A REQUIRED failure keeps the sandbox
         # + runtime for the next sweep to retry, instead of tearing it down.
         if not await _archive_conversations_for_sandbox(
-            sandbox_service, conversation_info_service, sandbox_id
+            sandbox_service,
+            conversation_info_service,
+            sandbox_id,
+            pause_window=_pause_capture_window(row),
         ):
             _logger.info(
                 'sandbox_lifecycle.delete_deferred_for_archive',

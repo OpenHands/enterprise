@@ -10,7 +10,7 @@ import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -24,6 +24,10 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
 )
+from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
+    SQLAppConversationInfoService,
+)
+from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.docker_sandbox_service import (
     DockerSandboxServiceInjector,
 )
@@ -41,6 +45,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     LifecycleState,
     StoredSandbox,
 )
+from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.worker.app import app
 from tests.unit.app_server.test_sandbox_lifecycle_contract import (
     OWNER_ID,
@@ -128,7 +133,9 @@ def _no_conversations_info_service() -> AsyncMock:
     delete proceeds exactly as before.
     """
     service = AsyncMock()
-    service.search_app_conversation_info.return_value = SimpleNamespace(items=[])
+    service.search_app_conversation_info.return_value = SimpleNamespace(
+        items=[], next_page_id=None
+    )
     return service
 
 
@@ -140,6 +147,7 @@ async def _check(
     conversation_info_service: AppConversationInfoService | None = None,
     *,
     sandbox_service: ManagedSandboxService | None = None,
+    now: datetime | None = None,
     **service_fields,
 ):
     row = harness.row()
@@ -156,7 +164,7 @@ async def _check(
         conversation_info_service=(
             conversation_info_service or _no_conversations_info_service()
         ),
-        now=datetime.now(UTC),
+        now=now or datetime.now(UTC),
     )
 
 
@@ -392,7 +400,7 @@ def _conversations_info_service(conversations: list[AppConversationInfo]) -> Asy
     """A conversation info service whose search returns ``conversations``."""
     service = AsyncMock()
     service.search_app_conversation_info.return_value = SimpleNamespace(
-        items=list(conversations)
+        items=list(conversations), next_page_id=None
     )
     return service
 
@@ -486,7 +494,7 @@ class TestCheckArchivesBeforeReap:
         assert captured == [conv.id.hex]
         assert await _reload(db_session, harness.sandbox_id) is None
 
-    async def test_required_archive_failure_defers_the_pause(
+    async def test_required_archive_failure_still_pauses(
         self, harness, db_session, add_sandbox, monkeypatch
     ):
         monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
@@ -512,10 +520,10 @@ class TestCheckArchivesBeforeReap:
         )
 
         assert decision.action == Action.PAUSE
-        # Sandbox + runtime left intact for the next sweep to retry.
+        # Pausing keeps the workspace; only the delete waits for a capture.
         row = await _reload(db_session, harness.sandbox_id)
-        assert row.lifecycle_state == LifecycleState.RUNNING
-        assert await _live_status(harness, db_session) == SandboxStatus.RUNNING
+        assert row.lifecycle_state == LifecycleState.PAUSED
+        assert await _live_status(harness, db_session) == SandboxStatus.PAUSED
 
     async def test_required_archive_failure_defers_the_delete(
         self, harness, db_session, add_sandbox, monkeypatch
@@ -701,13 +709,9 @@ class TestCheckArchivesBeforeReap:
         # Best-effort timeout -> the pause proceeded instead of wedging.
         assert await _live_status(harness, db_session) == SandboxStatus.PAUSED
 
-    async def test_slow_required_capture_defers_the_pause(
+    async def test_slow_required_capture_still_pauses(
         self, harness, db_session, add_sandbox, monkeypatch
     ):
-        # REQUIRED mode: a capture that blows the per-capture budget is a
-        # capture failure, so the sandbox is left for the next sweep to retry —
-        # not torn down with uncaptured work, and not wedged inside the check
-        # timeout.
         monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
         monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_REQUIRED', 'true')
         await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
@@ -738,10 +742,9 @@ class TestCheckArchivesBeforeReap:
             )
 
         assert decision.action == Action.PAUSE
-        # REQUIRED + timeout: defer for the next sweep, runtime left RUNNING.
         row = await _reload(db_session, harness.sandbox_id)
-        assert row.lifecycle_state == LifecycleState.RUNNING
-        assert await _live_status(harness, db_session) == SandboxStatus.RUNNING
+        assert row.lifecycle_state == LifecycleState.PAUSED
+        assert await _live_status(harness, db_session) == SandboxStatus.PAUSED
 
     async def test_step_budget_bounds_many_slow_captures(
         self, harness, db_session, add_sandbox, monkeypatch
@@ -783,6 +786,462 @@ class TestCheckArchivesBeforeReap:
         assert decision.action == Action.PAUSE
         # Step budget fired -> best-effort proceeds to pause (no wedge).
         assert await _live_status(harness, db_session) == SandboxStatus.PAUSED
+
+
+def _write_capture(
+    root, sandbox_id: str, conversation_id: str, started: datetime, formats
+) -> None:
+    stamp = started.strftime('%Y%m%dT%H%M%SZ')
+    folder = root / 'workspace-archives' / sandbox_id / conversation_id
+    folder.mkdir(parents=True, exist_ok=True)
+    for suffix in formats:
+        (folder / f'{stamp}.{suffix}').write_bytes(b'archive')
+        (folder / f'{stamp}.{suffix}.manifest.json').write_text('{}')
+
+
+@pytest.fixture
+def archive_root(tmp_path, monkeypatch):
+    monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
+    monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_REQUIRED', 'true')
+    monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_STORE_TYPE', 'local')
+    monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_BUCKET', str(tmp_path))
+    return tmp_path
+
+
+async def _idle_paused_row(add_sandbox, db_session, *, active_before_pause=HOUR):
+    row = await add_sandbox(LifecycleState.PAUSED, live_paused=True, ago=10 * DAY)
+    row.last_active_at = row.state_changed_at - active_before_pause
+    await db_session.commit()
+    return row
+
+
+class TestDeleteReusesThePauseCapture:
+    """A delete skips conversations the pausing check already captured in full."""
+
+    async def _delete(self, harness, db_session, conversations):
+        captured: list[str] = []
+
+        async def _archive(sandbox_id, *, conversation_id=None, workspace_path=None):
+            captured.append(conversation_id)
+            return True
+
+        service = harness.service(db_session)
+        service.httpx_client = FakeAgentServer()  # type: ignore[assignment]
+        service.archive_conversation_workspace = _archive  # type: ignore[assignment]
+        decision = await _check(
+            harness,
+            db_session,
+            service.httpx_client,
+            sandbox_service=service,
+            conversation_info_service=_conversations_info_service(conversations),
+        )
+        assert decision.action == Action.DELETE
+        assert await _reload(db_session, harness.sandbox_id) is None
+        return captured
+
+    async def test_skips_conversations_captured_by_the_pause(
+        self, harness, db_session, add_sandbox, archive_root
+    ):
+        row = await _idle_paused_row(add_sandbox, db_session)
+        captured_at_pause = _conversation(harness.sandbox_id, workspace_path='/w/a')
+        not_captured = _conversation(harness.sandbox_id, workspace_path='/w/b')
+        _write_capture(
+            archive_root,
+            harness.sandbox_id,
+            captured_at_pause.id.hex,
+            row.state_changed_at - timedelta(seconds=30),
+            ['patch', 'tar.gz'],
+        )
+
+        captured = await self._delete(
+            harness, db_session, [captured_at_pause, not_captured]
+        )
+
+        assert captured == [not_captured.id.hex]
+
+    @pytest.mark.parametrize(
+        'capture_offset, active_before_pause',
+        [
+            (-HOUR, HOUR),
+            (timedelta(seconds=30), HOUR),
+            (-timedelta(seconds=30), timedelta(seconds=10)),
+        ],
+        ids=['predates-the-pausing-check', 'after-the-pause', 'before-it-last-ran'],
+    )
+    async def test_recaptures_when_the_capture_is_not_the_pausing_one(
+        self,
+        harness,
+        db_session,
+        add_sandbox,
+        archive_root,
+        capture_offset,
+        active_before_pause,
+    ):
+        row = await _idle_paused_row(
+            add_sandbox, db_session, active_before_pause=active_before_pause
+        )
+        conv = _conversation(harness.sandbox_id, workspace_path='/w/a')
+        _write_capture(
+            archive_root,
+            harness.sandbox_id,
+            conv.id.hex,
+            row.state_changed_at + capture_offset,
+            ['patch', 'tar.gz'],
+        )
+
+        assert await self._delete(harness, db_session, [conv]) == [conv.id.hex]
+
+    async def test_recaptures_when_a_format_is_missing(
+        self, harness, db_session, add_sandbox, archive_root
+    ):
+        row = await _idle_paused_row(add_sandbox, db_session)
+        conv = _conversation(harness.sandbox_id, workspace_path='/w/a')
+        _write_capture(
+            archive_root,
+            harness.sandbox_id,
+            conv.id.hex,
+            row.state_changed_at - timedelta(seconds=30),
+            ['patch'],
+        )
+
+        assert await self._delete(harness, db_session, [conv]) == [conv.id.hex]
+
+    async def test_recaptures_when_the_store_cannot_be_listed(
+        self, harness, db_session, add_sandbox, archive_root, monkeypatch
+    ):
+        row = await _idle_paused_row(add_sandbox, db_session)
+        conv = _conversation(harness.sandbox_id, workspace_path='/w/a')
+        _write_capture(
+            archive_root,
+            harness.sandbox_id,
+            conv.id.hex,
+            row.state_changed_at - timedelta(seconds=30),
+            ['patch', 'tar.gz'],
+        )
+        monkeypatch.setattr(
+            workspace_archive,
+            'latest_complete_capture_at',
+            Mock(side_effect=OSError('store unreachable')),
+        )
+
+        assert await self._delete(harness, db_session, [conv]) == [conv.id.hex]
+
+
+class TestPauseThenDelete:
+    """A delete reuses the pausing check's capture only while it is final."""
+
+    async def _run(self, harness, db_session, archive_root, conv, *, now):
+        captured: list[str] = []
+
+        async def _archive(sandbox_id, *, conversation_id=None, workspace_path=None):
+            captured.append(conversation_id)
+            _write_capture(
+                archive_root,
+                sandbox_id,
+                conversation_id,
+                datetime.now(UTC),
+                ['patch', 'tar.gz'],
+            )
+            return True
+
+        service = harness.service(db_session)
+        service.archive_conversation_workspace = _archive  # type: ignore[assignment]
+        decision = await _check(
+            harness,
+            db_session,
+            FakeAgentServer(idle_time=30 * 60),
+            sandbox_service=service,
+            conversation_info_service=_conversations_info_service([conv]),
+            now=now,
+        )
+        await db_session.commit()
+        return decision, captured
+
+    async def test_reuses_the_capture_of_an_idle_pause(
+        self, harness, db_session, add_sandbox, archive_root
+    ):
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
+        conv = _conversation(harness.sandbox_id, workspace_path='/w/a')
+
+        paused, at_pause = await self._run(
+            harness, db_session, archive_root, conv, now=datetime.now(UTC)
+        )
+        deleted, at_delete = await self._run(
+            harness, db_session, archive_root, conv, now=datetime.now(UTC) + 11 * DAY
+        )
+
+        assert (paused.action, paused.reason) == (Action.PAUSE, Reason.IDLE)
+        assert at_pause == [conv.id.hex]
+        assert deleted.action == Action.DELETE
+        assert at_delete == []
+
+    async def test_recaptures_after_a_resume_and_a_pause_that_did_not_capture(
+        self, harness, db_session, add_sandbox, archive_root
+    ):
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
+        conv = _conversation(harness.sandbox_id, workspace_path='/w/a')
+        await self._run(harness, db_session, archive_root, conv, now=datetime.now(UTC))
+        service = harness.service(db_session)
+        assert await service.resume_sandbox(harness.sandbox_id)
+        await db_session.commit()
+        assert await service.pause_sandbox(harness.sandbox_id)
+        await db_session.commit()
+
+        deleted, at_delete = await self._run(
+            harness, db_session, archive_root, conv, now=datetime.now(UTC) + 11 * DAY
+        )
+
+        assert deleted.action == Action.DELETE
+        assert at_delete == [conv.id.hex]
+
+    async def test_recaptures_after_a_max_session_pause(
+        self, harness, db_session, add_sandbox, archive_root
+    ):
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=13 * HOUR)
+        conv = _conversation(harness.sandbox_id, workspace_path='/w/a')
+
+        paused, at_pause = await self._run(
+            harness, db_session, archive_root, conv, now=datetime.now(UTC)
+        )
+        deleted, at_delete = await self._run(
+            harness, db_session, archive_root, conv, now=datetime.now(UTC) + 11 * DAY
+        )
+
+        assert (paused.action, paused.reason) == (Action.PAUSE, Reason.MAX_SESSION)
+        assert at_pause == [conv.id.hex]
+        assert deleted.action == Action.DELETE
+        assert at_delete == [conv.id.hex]
+
+
+class TestArchivingDisabled:
+    @pytest.mark.parametrize(
+        'state, live_paused, ago, action',
+        [
+            (LifecycleState.RUNNING, False, 2 * HOUR, Action.PAUSE),
+            (LifecycleState.RUNNING, False, 13 * HOUR, Action.PAUSE),
+            (LifecycleState.PAUSED, True, 10 * DAY, Action.DELETE),
+        ],
+        ids=['idle-pause', 'max-session-pause', 'delete'],
+    )
+    async def test_reads_no_conversation_and_no_store(
+        self,
+        harness,
+        db_session,
+        add_sandbox,
+        monkeypatch,
+        state,
+        live_paused,
+        ago,
+        action,
+    ):
+        monkeypatch.delenv('RUNTIME_FILE_ARCHIVE_ENABLED', raising=False)
+        row = await add_sandbox(state, live_paused=live_paused, ago=ago)
+        last_active_at = row.last_active_at
+        info_service = _conversations_info_service(
+            [_conversation(harness.sandbox_id, workspace_path='/w/a')]
+        )
+        listing = Mock(side_effect=AssertionError('listed the archive store'))
+        monkeypatch.setattr(
+            workspace_archive, 'latest_complete_capture_at', listing, raising=False
+        )
+        service = harness.service(db_session)
+        service.archive_conversation_workspace = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+        decision = await _check(
+            harness,
+            db_session,
+            FakeAgentServer(idle_time=30 * 60),
+            sandbox_service=service,
+            conversation_info_service=info_service,
+        )
+
+        assert decision.action == action
+        info_service.search_app_conversation_info.assert_not_awaited()
+        service.archive_conversation_workspace.assert_not_awaited()
+        listing.assert_not_called()
+        row = await _reload(db_session, harness.sandbox_id)
+        if action == Action.PAUSE:
+            assert row.last_active_at == last_active_at
+
+
+class _ListingStore:
+    def __init__(self, names: list[str]):
+        self.names = names
+        self.paths: list[str] = []
+
+    def list(self, path: str) -> list[str]:
+        self.paths.append(path)
+        return self.names
+
+
+class TestLatestCompleteCapture:
+    @pytest.mark.parametrize(
+        'archive_format, leaves, expected',
+        [
+            (
+                'both',
+                [
+                    '20261201T100000Z.patch',
+                    '20261201T100000Z.patch.manifest.json',
+                    '20261201T100000Z.tar.gz',
+                    '20261201T100000Z.tar.gz.manifest.json',
+                    '20261202T100000Z.patch',
+                    '20261202T100000Z.patch.manifest.json',
+                    '20261202T100000Z.tar.gz',
+                ],
+                datetime(2026, 12, 1, 10, tzinfo=UTC),
+            ),
+            (
+                'both',
+                [
+                    '20261203T100000Z.patch.manifest.json',
+                    '20261203T100000Z.tar.gz.manifest.json',
+                    '20261201T100000Z.patch.manifest.json',
+                    '20261201T100000Z.tar.gz.manifest.json',
+                ],
+                datetime(2026, 12, 3, 10, tzinfo=UTC),
+            ),
+            (
+                'git-delta',
+                [
+                    '20261201T100000Z.patch.manifest.json',
+                    '20261202T100000Z.patch.manifest.json',
+                ],
+                datetime(2026, 12, 2, 10, tzinfo=UTC),
+            ),
+            (
+                'both',
+                ['latest.patch.manifest.json', 'latest.tar.gz.manifest.json', 'old/'],
+                None,
+            ),
+            ('both', [], None),
+            ('zip', ['20261201T100000Z.patch.manifest.json'], None),
+        ],
+        ids=[
+            'newest-is-partial',
+            'newest-complete-wins',
+            'one-format',
+            'unparseable',
+            'empty',
+            'unsupported-format',
+        ],
+    )
+    def test_finds_the_newest_capture_of_every_format(
+        self, monkeypatch, archive_format, leaves, expected
+    ):
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_BUCKET', 'bucket')
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_FORMAT', archive_format)
+        prefix = 'workspace-archives/sandbox/conversation'
+        store = _ListingStore([f'{prefix}/{leaf}' for leaf in leaves])
+        monkeypatch.setattr(workspace_archive, '_get_archive_file_store', lambda: store)
+
+        assert (
+            workspace_archive.latest_complete_capture_at('sandbox', 'conversation')
+            == expected
+        )
+        if archive_format != 'zip':
+            assert store.paths == [prefix]
+
+    async def test_reads_back_what_the_archive_writes(self, archive_root, monkeypatch):
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENRICH', 'false')
+
+        class _ArchiveEndpoint:
+            @contextlib.asynccontextmanager
+            async def stream(self, method, url, **kwargs):
+                async def _body():
+                    yield b'archive'
+
+                yield SimpleNamespace(status_code=200, headers={}, aiter_bytes=_body)
+
+        before = datetime.now(UTC).replace(microsecond=0)
+        assert await workspace_archive.archive_workspace(
+            _ArchiveEndpoint(),  # type: ignore[arg-type]
+            {'url': 'http://agent-server', 'session_api_key': 'key'},
+            'sandbox',
+            archive_path='/workspace',
+            conversation_id='conversation',
+        )
+
+        captured_at = workspace_archive.latest_complete_capture_at(
+            'sandbox', 'conversation'
+        )
+        assert captured_at is not None
+        assert before <= captured_at <= datetime.now(UTC)
+
+
+class TestArchiveLooksPastTheFirstPage:
+    @pytest.mark.parametrize('harness', ['docker'], indirect=True)
+    async def test_captures_conversations_on_every_page(
+        self, harness, db_session, add_sandbox, monkeypatch
+    ):
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
+        first = _conversation(harness.sandbox_id, workspace_path='/w/a')
+        second = _conversation(harness.sandbox_id, workspace_path='/w/b')
+        info_service = AsyncMock()
+        info_service.search_app_conversation_info.side_effect = [
+            SimpleNamespace(items=[first], next_page_id='next'),
+            SimpleNamespace(items=[second], next_page_id=None),
+        ]
+        captured: list[str] = []
+
+        async def _archive(sandbox_id, *, conversation_id=None, workspace_path=None):
+            captured.append(conversation_id)
+            return True
+
+        service = harness.service(db_session)
+        service.httpx_client = FakeAgentServer(idle_time=30 * 60)  # type: ignore[assignment]
+        service.archive_conversation_workspace = _archive  # type: ignore[assignment]
+
+        await _check(
+            harness,
+            db_session,
+            service.httpx_client,
+            sandbox_service=service,
+            conversation_info_service=info_service,
+        )
+
+        assert captured == [first.id.hex, second.id.hex]
+        pages = [
+            call.kwargs['page_id']
+            for call in info_service.search_app_conversation_info.call_args_list
+        ]
+        assert pages == [None, 'next']
+
+    @pytest.mark.parametrize('harness', ['docker'], indirect=True)
+    @pytest.mark.parametrize('count', [0, 1, 100, 101, 250])
+    async def test_captures_every_stored_conversation_once(
+        self, harness, db_session, add_sandbox, monkeypatch, count
+    ):
+        monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
+        await add_sandbox(LifecycleState.RUNNING, live_paused=False, ago=2 * HOUR)
+        info_service = SQLAppConversationInfoService(
+            db_session=db_session, user_context=ADMIN
+        )
+        stored = [
+            _conversation(harness.sandbox_id, workspace_path='/w') for _ in range(count)
+        ]
+        for conv in stored:
+            await info_service.save_app_conversation_info(conv)
+        captured: list[str] = []
+
+        async def _archive(sandbox_id, *, conversation_id=None, workspace_path=None):
+            captured.append(conversation_id)
+            return True
+
+        service = harness.service(db_session)
+        service.archive_conversation_workspace = _archive  # type: ignore[assignment]
+
+        decision = await _check(
+            harness,
+            db_session,
+            FakeAgentServer(idle_time=30 * 60),
+            sandbox_service=service,
+            conversation_info_service=info_service,
+        )
+
+        assert decision.action == Action.PAUSE
+        assert sorted(captured) == sorted(conv.id.hex for conv in stored)
 
 
 class TestSweep:
