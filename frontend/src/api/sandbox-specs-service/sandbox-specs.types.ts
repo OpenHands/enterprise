@@ -26,6 +26,11 @@ export interface SandboxSpecFields {
   fuse_s3_mount: boolean | null;
   /** Names of image pull secrets in the sandbox namespace. */
   image_pull_secrets?: string[] | null;
+  /**
+   * A named egress group from runtime-api's catalog. Sandboxes of a grouped
+   * spec always start on a fresh pod labelled with it, so `count` must be 0.
+   */
+  egress_group?: string | null;
 }
 
 /** `db` was saved through runtime-api's API; `file` comes from its ConfigMap. */
@@ -56,6 +61,15 @@ export interface UpdateSandboxSpecAccessParams {
 
 export interface SandboxSpecList {
   configs: SandboxSpec[];
+}
+
+/** The egress groups a deployment admin configured on runtime-api. */
+export interface SandboxSpecEgressGroups {
+  /** False when runtime-api cannot label sandboxes by group. */
+  supported: boolean;
+  groups: string[];
+  /** The pod label a grouped sandbox carries. */
+  label_key: string;
 }
 
 export type CreateSandboxSpecParams = SandboxSpecFields & { name: string };

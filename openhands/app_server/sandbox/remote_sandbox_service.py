@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, ClassVar
 from urllib.parse import quote, urlparse
 from uuid import UUID
 
@@ -54,6 +54,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     RemoteSandboxSpecInfo,
     SandboxSpecInfo,
+    spec_egress_group,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
@@ -128,6 +129,19 @@ def _runtime_api_error_detail(response: httpx.Response) -> str | None:
     return None
 
 
+def _runtime_api_error_message(response: httpx.Response) -> str:
+    """runtime-api's own error text: its handlers answer ``{"error": ...}``."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        for key in ('error', 'detail'):
+            if isinstance(data.get(key), str):
+                return data[key]
+    return response.text[:200]
+
+
 @dataclass
 class RemoteSandboxService(SandboxService):
     """Sandbox service that uses HTTP to communicate with a remote runtime API.
@@ -140,6 +154,8 @@ class RemoteSandboxService(SandboxService):
     sandbox table (see ``sandbox_store``). The runtime API is the source of
     truth for what is running now.
     """
+
+    egress_group_support: ClassVar[bool | None] = True
 
     sandbox_spec_service: SandboxSpecService
     api_url: str
@@ -247,6 +263,7 @@ class RemoteSandboxService(SandboxService):
             status_detail=runtime.get('status_detail') if runtime else None,
             last_termination=runtime.get('last_termination') if runtime else None,
             from_warm_pool=runtime.get('from_warm_pool') if runtime else None,
+            egress_group=(runtime.get('egress_group') or None) if runtime else None,
         )
 
     def _sync_session_api_key_hash(
@@ -446,6 +463,43 @@ class RemoteSandboxService(SandboxService):
             )
 
         return self._to_sandbox_info(stored_sandbox, runtime)
+
+    async def get_verified_egress_group(self, sandbox_id: str) -> str | None:
+        """The egress group runtime-api records for the sandbox's runtime.
+
+        runtime-api sets the group from the runtime's config when it creates
+        the runtime, and reports it (``null`` when ungrouped) on every
+        ``/sessions`` answer. An answer without the field comes from a
+        runtime-api that does not know groups, and a failed lookup proves
+        nothing: both are refused instead of read as "no group".
+        """
+        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        if stored_sandbox is None:
+            raise SandboxError(f'Sandbox not found: {sandbox_id}')
+        try:
+            runtime = await self._get_runtime(stored_sandbox.id)
+        except Exception as exc:
+            _logger.warning(
+                f'Could not verify the egress group of sandbox {sandbox_id}: '
+                f'{exc.__class__.__name__}'
+            )
+            raise SandboxError(
+                f'Could not verify the egress group of sandbox {sandbox_id!r} '
+                'with the runtime API',
+                status_code=409,
+            ) from exc
+        group = runtime.get('egress_group') if isinstance(runtime, dict) else None
+        if (
+            not isinstance(runtime, dict)
+            or 'egress_group' not in runtime
+            or not (group is None or isinstance(group, str))
+        ):
+            raise SandboxError(
+                f'The runtime API does not report the egress group of sandbox '
+                f'{sandbox_id!r}, so it cannot be verified',
+                status_code=409,
+            )
+        return group or None
 
     async def get_sandbox_or_raise(self, sandbox_id: str) -> SandboxInfo | None:
         """Like ``get_sandbox``, but raises ``SandboxRuntimeLookupError`` instead of
@@ -680,7 +734,13 @@ class RemoteSandboxService(SandboxService):
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                supports_egress_groups=True,
             )
+            # PRD-224: runtime-api applies the group from the named spec. Check
+            # it can, before anything is stored or allocated.
+            egress_group = spec_egress_group(sandbox_spec)
+            if egress_group:
+                await self._require_egress_group_support(sandbox_spec, egress_group)
 
             if sandbox_id is None:
                 sandbox_id = base62.encodebytes(os.urandom(16))
@@ -722,8 +782,22 @@ class RemoteSandboxService(SandboxService):
                 '/start',
                 json=start_request,
             )
+            if egress_group and response.status_code == 400:
+                # runtime-api refuses an unusable group before allocating.
+                # Nothing was started: drop the pending row so the caller's
+                # commit (e.g. the start task's save) cannot persist it.
+                self.db_session.expunge(stored_sandbox)
+                raise SandboxError(
+                    'Runtime API refused to start a sandbox in egress group '
+                    f'{egress_group!r}: {_runtime_api_error_message(response)}',
+                    status_code=409,
+                )
             response.raise_for_status()
             runtime_data = response.json()
+            if egress_group:
+                await self._verify_fresh_grouped_runtime(
+                    stored_sandbox, runtime_data, egress_group
+                )
 
             # Store the session_api_key hash for efficient lookups
             session_api_key = runtime_data.get('session_api_key')
@@ -757,6 +831,86 @@ class RemoteSandboxService(SandboxService):
             if quota_reserved:
                 await self._release_daily_sandbox_quota(user_id)
             raise
+
+    async def _require_egress_group_support(
+        self, sandbox_spec: SandboxSpecInfo, egress_group: str
+    ) -> None:
+        """Refuse a grouped start this runtime-api cannot honor (PRD-224).
+
+        runtime-api resolves the group from the named warm runtime config, so a
+        spec without one cannot be grouped. A runtime-api that does not list
+        the group, or has no egress group endpoint at all (an older version
+        that would silently ignore the group), is refused here, before
+        anything is stored or allocated.
+        """
+        if not getattr(sandbox_spec, 'warm_runtime_config_name', None):
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec.id!r} names egress group '
+                f'{egress_group!r} but no runtime-api config to resolve it from',
+                status_code=409,
+            )
+        try:
+            response = await self._send_runtime_api_request('GET', '/api/egress-groups')
+        except httpx.HTTPError as e:
+            raise SandboxError(
+                'Could not check egress groups with the runtime API', status_code=502
+            ) from e
+        if response.status_code == 404:
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec.id!r} names egress group '
+                f'{egress_group!r}, but this runtime API does not support egress '
+                'groups',
+                status_code=409,
+            )
+        if response.status_code >= 400:
+            raise SandboxError(
+                'Runtime API could not list egress groups '
+                f'({response.status_code}): {_runtime_api_error_message(response)}',
+                status_code=502,
+            )
+        groups = response.json().get('groups') or []
+        if egress_group not in groups:
+            raise SandboxError(
+                f'Egress group {egress_group!r} of sandbox spec {sandbox_spec.id!r} '
+                'is not configured on the runtime API',
+                status_code=409,
+            )
+
+    async def _verify_fresh_grouped_runtime(
+        self,
+        stored_sandbox: StoredSandbox,
+        runtime_data: dict[str, Any],
+        egress_group: str,
+    ) -> None:
+        """Never hand out a sandbox outside the group that was selected.
+
+        runtime-api always starts a grouped sandbox on a fresh pod labelled
+        with the group, and reports both. If it reports anything else (another
+        or no group, a warm pod, an existing runtime), the runtime is stopped,
+        the sandbox is not recorded, and the start fails.
+        """
+        reported = runtime_data.get('egress_group') or None
+        if reported == egress_group and runtime_data.get('from_warm_pool') is False:
+            return
+        runtime_id = runtime_data.get('runtime_id')
+        _logger.error(
+            f'Runtime API answered a start in egress group {egress_group!r} with '
+            f'runtime {runtime_id} (egress_group={reported!r}, '
+            f'from_warm_pool={runtime_data.get("from_warm_pool")!r}); stopping it'
+        )
+        if runtime_id:
+            try:
+                await self._send_runtime_api_request(
+                    'POST', '/stop', json={'runtime_id': runtime_id}
+                )
+            except httpx.HTTPError:
+                _logger.exception(f'Failed to stop runtime {runtime_id}')
+        self.db_session.expunge(stored_sandbox)
+        raise SandboxError(
+            f'Runtime API did not start a fresh sandbox in egress group '
+            f'{egress_group!r}',
+            status_code=502,
+        )
 
     async def build_sandbox_start_request(
         self,

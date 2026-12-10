@@ -49,7 +49,10 @@ from openhands.app_server.sandbox.sandbox_service import (
     SandboxResumeOutcome,
     SandboxService,
 )
-from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
+from openhands.app_server.sandbox.sandbox_spec_service import (
+    SandboxSpecService,
+    agent_profile_spec_unavailable,
+)
 from openhands.app_server.sandbox.session_auth import validate_session_key
 from openhands.app_server.sandbox.verification_resume import (
     reapply_verification_requirement,
@@ -208,16 +211,8 @@ async def start_sandbox_with_agent_profile(
     if spec_id is None:
         spec_id = (await sandbox_spec_service.get_default_sandbox_spec()).id
     elif await sandbox_spec_service.get_sandbox_spec(spec_id) is None:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                'code': 'agent_profile_sandbox_spec_unavailable',
-                'message': (
-                    f'Sandbox spec {spec_id!r} of the selected Agent Profile '
-                    'is not available. Choose another sandbox spec for the profile.'
-                ),
-            },
-        )
+        # The same refusal every other launch path gives (PRD-224).
+        raise agent_profile_spec_unavailable(spec_id)
     info = _for_caller(
         await sandbox_service.start_sandbox(spec_id), sandbox_credentials_allowed
     )
