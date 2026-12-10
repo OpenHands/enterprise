@@ -119,6 +119,12 @@ async def get_current_user_saas(
     - role: User's role in the organization
     - permissions: List of permission strings for the role
     """
+    if expose_secrets and not _allows_sandbox_credentials(user_context):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail='This API key cannot read secret values',
+        )
+
     # Get base user info from the context
     base_user_info = await user_context.get_user_info()
     if base_user_info is None:
@@ -227,6 +233,14 @@ async def disconnect_git_provider(
 
     await token_manager.unlink_idp(user_id, provider)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _allows_sandbox_credentials(user_context: UserContext) -> bool:
+    """Whether the caller may hold a sandbox session key, which is what
+    ``expose_secrets`` asks for; see ``UserAuth.allows_sandbox_credentials``."""
+    if isinstance(user_context, AuthUserContext):
+        return user_context.user_auth.allows_sandbox_credentials()
+    return True
 
 
 async def _get_org_info_from_context(user_context: UserContext) -> dict | None:

@@ -327,6 +327,64 @@ async def test_update_app_conversation_returns_400_for_an_invalid_repository():
     assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
 
 
+class TestSandboxCredentials:
+    """An API key without sandbox access must not receive the session key."""
+
+    async def test_search_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = _make_mock_service(
+            search_return=AppConversationPage(items=[conversation])
+        )
+
+        # Act
+        result = await search_app_conversations(
+            app_conversation_service=service, sandbox_credentials_allowed=False
+        )
+
+        # Assert
+        assert result.items[0].id == conversation.id
+        assert result.items[0].session_api_key is None
+
+    async def test_batch_get_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = _make_mock_service(batch_get_return=[conversation, None])
+
+        # Act
+        result = await batch_get_app_conversations(
+            ids=[str(conversation.id), str(uuid4())],
+            app_conversation_service=service,
+            sandbox_credentials_allowed=False,
+        )
+
+        # Assert
+        assert result[0].id == conversation.id
+        assert result[0].session_api_key is None
+        assert result[1] is None
+
+    async def test_update_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = MagicMock()
+        service.update_app_conversation = AsyncMock(return_value=conversation)
+
+        # Act
+        result = await update_app_conversation(
+            str(conversation.id),
+            AppConversationUpdateRequest(title='Renamed'),
+            app_conversation_service=service,
+            sandbox_credentials_allowed=False,
+        )
+
+        # Assert
+        assert result.id == conversation.id
+        assert result.session_api_key is None
+
+
 class _ServiceContext:
     def __init__(self, service):
         self.service = service
