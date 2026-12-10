@@ -46,6 +46,7 @@ from server.routes.org_models import OrgNotFoundError
 from storage.agent_profile_resolution import (
     load_llm_profiles,
     load_provider_connections,
+    org_default_provider_connection_id,
 )
 from storage.database import a_session_maker
 from storage.org import Org
@@ -170,6 +171,26 @@ def _referencing_profiles(org: Org, connection_id: str) -> list[str]:
         for name, llm in profiles.profiles.items()
         if getattr(llm, 'provider_connection_id', None) == connection_id
     )
+
+
+def _org_default_references(org: Org, connection_id: str) -> bool:
+    """Whether the org's default LLM (``org.agent_settings``) links to it."""
+    return org_default_provider_connection_id(org.agent_settings) == connection_id
+
+
+def _in_use_detail(connection_id: str, referrers: list[str], org_default: bool) -> str:
+    """The 409 detail naming every remaining reference and how to clear it."""
+    parts: list[str] = []
+    if referrers:
+        parts.append(str(ProviderConnectionInUseError(connection_id, referrers)))
+    if org_default:
+        parts.append(
+            f"Provider connection '{connection_id}' is still used by the "
+            "organization's default LLM. Unlink it from the organization "
+            'default LLM settings, or switch the default to another provider '
+            'connection or model, then delete the connection again.'
+        )
+    return ' '.join(parts)
 
 
 async def _get_org(org_id: UUID, user_id: str) -> Org:
@@ -330,10 +351,12 @@ async def delete_provider_connection(
 ) -> ProviderConnectionResponse:
     """Delete a provider connection.
 
-    Blocked with 409 if any LLM profile still references it by
-    ``provider_connection_id``. Both collections live on the same org row, so
-    the ``SELECT ... FOR UPDATE`` lock makes the referrer check and the delete
-    atomic (no TOCTOU window).
+    Blocked with 409 if any LLM profile, or the organization's default LLM
+    (``org.agent_settings``), still references it by
+    ``provider_connection_id``. All of them live on the same org row, so the
+    ``SELECT ... FOR UPDATE`` lock makes the referrer check and the delete
+    atomic (no TOCTOU window). References are never cleared here: the caller
+    unlinks or replaces them first.
     """
     async with _org_connections_transaction(org_id, user_id) as (
         _session,
@@ -347,10 +370,11 @@ async def delete_provider_connection(
                 detail=f"Provider connection '{connection_id}' not found",
             )
         referrers = _referencing_profiles(org, connection_id)
-        if referrers:
+        org_default = _org_default_references(org, connection_id)
+        if referrers or org_default:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=str(ProviderConnectionInUseError(connection_id, referrers)),
+                detail=_in_use_detail(connection_id, referrers, org_default),
             )
         connections.delete(connection_id)
 

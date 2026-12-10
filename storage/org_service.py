@@ -7,6 +7,9 @@ from typing import NoReturn
 from uuid import UUID, uuid4
 from uuid import UUID as parse_uuid
 
+from openhands.app_server.settings.provider_connections import (
+    ProviderConnectionNotFoundError,
+)
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.verification_requirement import (
     VerificationRequirementError,
@@ -620,7 +623,7 @@ class OrgService:
 
             return updated_org
 
-        except VerificationRequirementError:
+        except (VerificationRequirementError, ProviderConnectionNotFoundError):
             # A validation refusal, not a database failure: the route maps it
             # to 422.
             raise

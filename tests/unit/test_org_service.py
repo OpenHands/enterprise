@@ -1270,6 +1270,44 @@ async def test_delete_org_with_cleanup_unexpected_none_result(
 
 
 @pytest.mark.asyncio
+async def test_update_org_with_permissions_reraises_missing_provider_connection():
+    """A default LLM linked to a missing provider connection is a validation
+    refusal the route maps to 422, not a database failure (500)."""
+    from openhands.app_server.settings.provider_connections import (
+        ProviderConnectionNotFoundError,
+    )
+    from server.routes.org_models import OrgUpdate
+
+    org_id = uuid.uuid4()
+    with (
+        patch(
+            'storage.org_service.OrgStore.get_org_by_id',
+            AsyncMock(return_value=MagicMock(spec=Org)),
+        ),
+        patch(
+            'storage.org_service.OrgService.is_org_member',
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            'storage.org_service.OrgService.has_admin_or_owner_role',
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            'storage.org_service.OrgStore.update_org',
+            AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+        ),
+    ):
+        with pytest.raises(ProviderConnectionNotFoundError):
+            await OrgService.update_org_with_permissions(
+                org_id=org_id,
+                update_data=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=str(uuid.uuid4()),
+            )
+
+
+@pytest.mark.asyncio
 async def test_update_org_with_permissions_success_non_llm_fields(
     async_session_maker, session_maker
 ):
