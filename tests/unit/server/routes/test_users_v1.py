@@ -383,6 +383,36 @@ class TestSdkCompatFields:
         assert data['llm_base_url'] == 'https://test.com'
 
     @pytest.mark.asyncio
+    async def test_expose_secrets_is_refused_without_sandbox_access(self):
+        """An API key whose access level has no sandbox access gets no secrets."""
+        from fastapi import HTTPException
+        from pydantic import SecretStr
+
+        from openhands.app_server.user.auth_user_context import AuthUserContext
+        from server.auth.saas_user_auth import SaasUserAuth
+        from server.routes.users_v1 import get_current_user_saas
+
+        # Arrange
+        user_context = AuthUserContext(
+            user_auth=SaasUserAuth(
+                user_id='user-123',
+                refresh_token=SecretStr(''),
+                api_key_token_role='read_only',
+            )
+        )
+
+        # Act
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user_saas(
+                user_context=user_context,
+                expose_secrets=True,
+                x_session_api_key='session-key',
+            )
+
+        # Assert
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
     async def test_expose_secrets_resolves_keyless_profile_with_effective_key(
         self, mock_user_context
     ):
