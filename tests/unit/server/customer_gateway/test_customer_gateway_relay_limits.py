@@ -23,7 +23,7 @@ from .test_customer_gateway_relay import GW, RES, SB, _token, on  # noqa: F401
 
 BODY = {'model': 'deepseek', 'messages': [{'role': 'user', 'content': 'hi'}]}
 STREAM_GW = type(GW)(
-    GW.org_id, GW.gateway_id, {**GW.profile, 'capabilities': ['stream']}, kind=GW.kind
+    GW.org_id, GW.gateway_id, {**GW.config, 'capabilities': ['stream']}, kind=GW.kind
 )
 
 

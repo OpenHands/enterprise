@@ -8,7 +8,8 @@ can therefore never manage customer mappings. Keys are read from stdin, never ar
   python -m server.customer_gateway.cli disable|enable --org ORG --user USER
   python -m server.customer_gateway.cli status --org ORG
 
-The profile JSON may name an optional "default_alias" (one of its "models" keys) for
+--profile-file holds the gateway configuration JSON (the flag keeps its documented
+name). It may name an optional "default_alias" (one of its "models" keys) for
 member launches that select no model; members still need a key granting that alias.
 """
 
@@ -21,7 +22,7 @@ import sys
 from uuid import UUID
 
 from server.customer_gateway.config import env_flag
-from server.customer_gateway.profile import parse_profile
+from server.llm_gateway.openai_compatible import parse_config
 from storage.customer_gateway_store import CustomerGatewayStore
 
 
@@ -53,10 +54,7 @@ async def main(argv: list[str]) -> int:
     if a.cmd == 'set-org':
         with open(a.profile_file) as f:
             raw = json.load(f)
-        parse_profile(
-            raw,
-            allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY'),
-        )
+        parse_config(raw, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY'))
         await CustomerGatewayStore.set_org_gateway(
             a.org, a.gateway_id, raw, not a.disable, _actor()
         )
@@ -72,14 +70,14 @@ async def main(argv: list[str]) -> int:
         gw = await CustomerGatewayStore.get_org_gateway(a.org)
         if gw is None:
             raise SystemExit(f'no gateway config found for org {a.org}')
-        profile = parse_profile(
-            gw.profile, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
+        config = parse_config(
+            gw.config, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
         )
-        unknown = [m for m in models if m not in profile.models]
+        unknown = [m for m in models if m not in config.models]
         if unknown:
             raise SystemExit(
                 f'--models has aliases not in the org catalog: {unknown}; '
-                f'known aliases: {sorted(profile.models)}'
+                f'known aliases: {sorted(config.models)}'
             )
         v = await CustomerGatewayStore.set_member_credential(
             a.org, a.user, key, models, _actor()

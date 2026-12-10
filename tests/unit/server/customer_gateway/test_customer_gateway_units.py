@@ -1,4 +1,4 @@
-"""DB-free tests: feature-off identity, token contract, LLM binding, profile validation, env wiring."""
+"""DB-free tests: feature-off identity, token contract, LLM binding, config validation, env wiring."""
 
 import json
 from datetime import UTC, datetime, timedelta
@@ -28,17 +28,19 @@ from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.sdk.workspace import LocalWorkspace
 from server.customer_gateway import config, service
 from server.customer_gateway.config import get_settings
-from server.customer_gateway.profile import ProfileError, parse_profile
 from server.customer_gateway.tokens import (
     InvalidInferenceToken,
     mint_inference_token,
     verify_inference_token,
 )
+from server.llm_gateway.contract import GatewayConfigError
+from server.llm_gateway.openai_compatible import parse_config
+from storage.customer_gateway_store import OrgGateway
 
 JWT = JwtService(
     keys=[EncryptionKey(kid='test', key=SecretStr('test_secret'), active=True)]
 )
-PROFILE = parse_profile(
+CONFIG = parse_config(
     {
         'base_url': 'https://gw.customer.example/v1',
         'models': {
@@ -207,7 +209,7 @@ def test_bind_llm_maps_catalog_and_hides_managed_key():
         litellm_extra_body={'metadata': {'x': 1}},
         usage_id='agent',
     )
-    bound = service.bind_llm(llm, PROFILE, RELAY, 'inference-token')
+    bound = service.bind_llm(llm, CONFIG, RELAY, 'inference-token')
     assert (bound.model, bound.base_url, bound.api_key.get_secret_value()) == (
         'openai/claude-sonnet',
         RELAY,
@@ -217,7 +219,7 @@ def test_bind_llm_maps_catalog_and_hides_managed_key():
     with pytest.raises(service.CustomerGatewayLaunchError):
         service.bind_llm(
             llm.model_copy(update={'model': 'anthropic/claude-opus'}),
-            PROFILE,
+            CONFIG,
             RELAY,
             't',
         )
@@ -259,7 +261,7 @@ async def test_on_env_rewires_refresh_only_for_gateway_org(monkeypatch):
     for k, v in ON_ENV.items():
         monkeypatch.setenv(k, v)
     org = uuid4()
-    gw = service.OrgGateway(org, 'gw', {}, kind='openai_compatible')
+    gw = OrgGateway(org, 'gw', {}, kind='openai_compatible')
     with patch.object(
         service.CustomerGatewayStore,
         'get_enabled_org_gateway',
@@ -293,15 +295,15 @@ async def test_on_env_rewires_refresh_only_for_gateway_org(monkeypatch):
         {'default_alias': ['a']},
     ],
 )
-def test_profile_rejects(bad):
-    with pytest.raises(ProfileError):
-        parse_profile({'base_url': 'https://gw/v1', 'models': {'a': 'b'}, **bad})
+def test_config_rejects(bad):
+    with pytest.raises(GatewayConfigError):
+        parse_config({'base_url': 'https://gw/v1', 'models': {'a': 'b'}, **bad})
 
 
-def test_profile_default_alias_is_optional():
+def test_config_default_alias_is_optional():
     raw = {'base_url': 'https://gw/v1', 'models': {'a': 'b'}}
-    assert parse_profile(raw).default_alias is None
-    assert parse_profile({**raw, 'default_alias': 'a'}).default_alias == 'a'
+    assert parse_config(raw).default_alias is None
+    assert parse_config({**raw, 'default_alias': 'a'}).default_alias == 'a'
 
 
 def _on(monkeypatch):
@@ -310,10 +312,10 @@ def _on(monkeypatch):
 
 
 def _gw(org):
-    return service.OrgGateway(
+    return OrgGateway(
         org,
         'gw',
-        {'base_url': PROFILE.base_url, 'models': PROFILE.models},
+        {'base_url': CONFIG.base_url, 'models': CONFIG.models},
         datetime(2026, 11, 14, tzinfo=UTC),
         kind='openai_compatible',
     )
@@ -406,13 +408,13 @@ def test_get_settings_accepts_max_ttl_boundary(monkeypatch):
 def test_bound_llm_has_no_sdk_retries_and_off_keeps_default():
     llm = LLM(model='litellm_proxy/deepseek', usage_id='agent')
     assert llm.num_retries > 0
-    assert service.bind_llm(llm, PROFILE, RELAY, 't').num_retries == 0
+    assert service.bind_llm(llm, CONFIG, RELAY, 't').num_retries == 0
 
 
 def test_responses_api_llm_refused():
     llm = LLM(model='litellm_proxy/deepseek', usage_id='agent', api_mode='responses')
     with pytest.raises(service.CustomerGatewayLaunchError):
-        service.bind_llm(llm, PROFILE, RELAY, 't')
+        service.bind_llm(llm, CONFIG, RELAY, 't')
 
 
 @pytest.mark.usefixtures('remote_runtime')
@@ -422,7 +424,7 @@ async def test_invariant_rejects_any_unbound_llm(monkeypatch):
     half = req.model_copy(
         update={
             'agent': req.agent.model_copy(
-                update={'llm': service.bind_llm(req.agent.llm, PROFILE, RELAY, _mint())}
+                update={'llm': service.bind_llm(req.agent.llm, CONFIG, RELAY, _mint())}
             )
         }
     )
@@ -430,7 +432,7 @@ async def test_invariant_rejects_any_unbound_llm(monkeypatch):
         with pytest.raises(service.CustomerGatewayLaunchError, match='condenser'):
             service.assert_all_llms_bound(half, RELAY)
         forged = service.bind_llm(
-            req.agent.llm, PROFILE, RELAY, 'not-an-inference-token'
+            req.agent.llm, CONFIG, RELAY, 'not-an-inference-token'
         )
         with pytest.raises(service.CustomerGatewayLaunchError, match='non-inference'):
             service.assert_all_llms_bound(forged, RELAY)
@@ -696,10 +698,10 @@ async def test_refresh_hook_registered_for_bound_and_switched_llms_only(monkeypa
         )
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    bound = service.bind_llm(_request().agent.llm, PROFILE, RELAY, 't')
+    bound = service.bind_llm(_request().agent.llm, CONFIG, RELAY, 't')
     assert register_managed_llm_key_refresh(Agent(llm=bound)) == 1
     switched = service.bind_llm(
-        LLM(model='litellm_proxy/deepseek', usage_id='switched'), PROFILE, RELAY, 't'
+        LLM(model='litellm_proxy/deepseek', usage_id='switched'), CONFIG, RELAY, 't'
     )
     assert register_managed_llm_key_refresh(Agent(llm=switched)) == 1
     managed = _request().agent.model_copy(update={'condenser': None})

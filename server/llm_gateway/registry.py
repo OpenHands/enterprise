@@ -22,7 +22,7 @@ def build_gateway(stored: OrgGateway) -> GatewayClient:
         org_id=stored.org_id,
         gateway_id=stored.gateway_id,
         enabled_since=stored.enabled_since,
-        raw_config=stored.profile,
+        raw_config=stored.config,
         allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY'),
     )
 

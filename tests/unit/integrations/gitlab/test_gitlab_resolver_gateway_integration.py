@@ -45,6 +45,7 @@ from openhands.sdk import LLM, Agent
 from openhands.sdk.workspace import LocalWorkspace
 from server.customer_gateway import service as gw_service
 from server.customer_gateway.tokens import verify_inference_token
+from storage.customer_gateway_store import OrgGateway
 
 RELAY = 'https://app.example/api/customer-gateway/v1'
 ON_ENV = {
@@ -231,7 +232,7 @@ def _get_service_for(svc, expected_resolver_org_id):
 
 
 def _gw(org_id):
-    return gw_service.OrgGateway(
+    return OrgGateway(
         org_id,
         'gw',
         {

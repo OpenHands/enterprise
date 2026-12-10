@@ -33,7 +33,7 @@ class CustomerGatewayDenied(Exception):
 class OrgGateway:
     org_id: UUID
     gateway_id: str
-    profile: dict[str, Any]
+    config: dict[str, Any]
     enabled_since: datetime | None = None
     kind: str = field(kw_only=True)
 
@@ -101,7 +101,7 @@ class CustomerGatewayStore:
     async def set_org_gateway(
         org_id: UUID,
         gateway_id: str,
-        profile: dict[str, Any],
+        config: dict[str, Any],
         enabled: bool,
         actor: str,
     ) -> None:
@@ -109,7 +109,7 @@ class CustomerGatewayStore:
             org_id=org_id,
             kind='openai_compatible',
             gateway_id=gateway_id,
-            config=profile,
+            config=config,
             enabled=enabled,
             updated_by=actor,
         )

@@ -23,8 +23,7 @@ from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStat
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 from openhands.sdk import LLM, Agent
-from server.customer_gateway.config import CustomerGatewaySettings, get_settings
-from server.customer_gateway.profile import GatewayProfile, parse_profile
+from server.customer_gateway.config import get_settings
 from server.customer_gateway.tokens import (
     InferencePrincipal,
     InvalidInferenceToken,
@@ -33,12 +32,12 @@ from server.customer_gateway.tokens import (
     verify_inference_token,
 )
 from server.llm_gateway.contract import GatewayClient
+from server.llm_gateway.openai_compatible import OpenAICompatibleConfig
 from server.llm_gateway.registry import get_gateway
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
     CustomerGatewayStore,
     MemberResolution,
-    OrgGateway,
 )
 
 REFRESH_URL_ENV = 'OH_LLM_API_KEY_REFRESH_URL'
@@ -66,10 +65,6 @@ def _jwt():
     return injector.get_jwt_service()
 
 
-def _profile(gw: OrgGateway, settings: CustomerGatewaySettings) -> GatewayProfile:
-    return parse_profile(gw.profile, allow_http=settings.allow_http)
-
-
 async def get_sandbox(sandbox_id: str) -> SandboxInfo | None:
     state = InjectorState()
     setattr(
@@ -93,13 +88,43 @@ async def get_sandbox(sandbox_id: str) -> SandboxInfo | None:
         return await sandbox_service.get_sandbox(sandbox_id)
 
 
-async def org_gateway_for_sandbox(sandbox: SandboxInfo) -> OrgGateway | None:
-    if get_settings() is None or sandbox.credential_org_id is None:
+async def org_gateway(org_id: UUID | None) -> GatewayClient | None:
+    """The org's enabled gateway. None, before any database access, while the relay
+    switch is off.
+
+    Launches are bound by the driver's ``delivery``. Only "relay" exists until a
+    direct-delivered driver ships (LegacyLiteLlmGatewayClient); any other delivery is
+    refused rather than launched unbound.
+    """
+    if get_settings() is None or org_id is None:
         return None
-    return await CustomerGatewayStore.get_enabled_org_gateway(sandbox.credential_org_id)
+    gateway = await get_gateway(org_id)
+    if gateway is not None and gateway.delivery != 'relay':
+        raise CustomerGatewayLaunchError(
+            f'{gateway.kind!r} gateways deliver credentials {gateway.delivery!r}, '
+            'which this deployment cannot bind'
+        )
+    return gateway
 
 
-async def mint_for_sandbox(sandbox: SandboxInfo, gw: OrgGateway) -> str:
+async def org_gateway_for_sandbox(sandbox: SandboxInfo) -> GatewayClient | None:
+    if get_settings() is None:
+        return None
+    return await org_gateway(sandbox.credential_org_id)
+
+
+def catalog(gateway: GatewayClient) -> OpenAICompatibleConfig:
+    """Until the catalogue is read from the gateway (milestone 3), the models a launch
+    may bind are the model map in the generic driver's configuration."""
+    config = gateway.config
+    if not isinstance(config, OpenAICompatibleConfig):
+        raise CustomerGatewayLaunchError(
+            f'{gateway.kind!r} gateways have no model catalog'
+        )
+    return config
+
+
+async def mint_for_sandbox(sandbox: SandboxInfo, gw: GatewayClient) -> str:
     """Owner/org come only from the persisted sandbox record, never from the caller."""
     settings = get_settings()
     assert settings is not None
@@ -156,11 +181,11 @@ async def authorize_inference(
     return p, gateway, res
 
 
-def catalog_alias(profile: GatewayProfile, model: str) -> str | None:
-    if model in profile.models:
+def catalog_alias(config: OpenAICompatibleConfig, model: str) -> str | None:
+    if model in config.models:
         return model
     tail = model.split('/', 1)[-1]
-    return tail if tail in profile.models else None
+    return tail if tail in config.models else None
 
 
 # Explicit allowlist of non-secret, non-routing tuning knobs carried over from the
@@ -198,13 +223,15 @@ _BIND_LLM_ALLOWED_TUNING_FIELDS = (
 )
 
 
-def bind_llm(llm: LLM, profile: GatewayProfile, relay_url: str, token: str) -> LLM:
+def bind_llm(
+    llm: LLM, config: OpenAICompatibleConfig, relay_url: str, token: str
+) -> LLM:
     # The relay serves Chat Completions only; Responses-mode LLMs are refused, not re-routed.
     if llm.api_mode == 'responses':
         raise CustomerGatewayLaunchError(
             'Responses API LLMs are not supported through the customer gateway'
         )
-    alias = catalog_alias(profile, llm.model)
+    alias = catalog_alias(config, llm.model)
     if alias is None:
         raise CustomerGatewayLaunchError(
             f'model {llm.model!r} is not in the customer gateway catalog'
@@ -357,14 +384,14 @@ async def bind_start_request(
         raise CustomerGatewayLaunchError(
             f'customer gateway access denied: {exc.reason}'
         ) from exc
-    profile = _profile(gw, settings)
+    config = catalog(gw)
     updates: dict[str, Any] = {
-        'llm': bind_llm(agent.llm, profile, settings.relay_url, token)
+        'llm': bind_llm(agent.llm, config, settings.relay_url, token)
     }
     condenser = getattr(agent, 'condenser', None)
     if condenser is not None and getattr(condenser, 'llm', None) is not None:
         updates['condenser'] = condenser.model_copy(
-            update={'llm': bind_llm(condenser.llm, profile, settings.relay_url, token)}
+            update={'llm': bind_llm(condenser.llm, config, settings.relay_url, token)}
         )
     definitions = []
     for d in getattr(request, 'agent_definitions', None) or []:
@@ -379,7 +406,7 @@ async def bind_start_request(
                     'condenser': d.condenser.model_copy(
                         update={
                             'llm': bind_llm(
-                                d.condenser.llm, profile, settings.relay_url, token
+                                d.condenser.llm, config, settings.relay_url, token
                             )
                         }
                     )
@@ -404,7 +431,7 @@ async def bind_profile_llm(llm: LLM, sandbox: SandboxInfo) -> LLM:
     _assert_supported_runtime()
     _assert_born_after_enable(gw, sandbox.created_at)
     token = await mint_for_sandbox(sandbox, gw)
-    bound = bind_llm(llm, _profile(gw, settings), settings.relay_url, token)
+    bound = bind_llm(llm, catalog(gw), settings.relay_url, token)
     assert_all_llms_bound(bound, settings.relay_url)
     return bound
 
@@ -461,7 +488,7 @@ async def sanitize_sandbox_user_export(
     sandbox_org = sandbox.credential_org_id
     payload_org = _org_uuid(payload.get('org_id'))
     orgs = {o for o in (sandbox_org, payload_org) if o is not None}
-    enabled = [o for o in orgs if await CustomerGatewayStore.get_enabled_org_gateway(o)]
+    enabled = [o for o in orgs if await org_gateway(o)]
     if not enabled:
         return payload
     if payload_org is not None and payload_org != sandbox_org:
@@ -495,7 +522,7 @@ async def sanitize_sandbox_user_export(
     return payload
 
 
-def _assert_born_after_enable(gw: OrgGateway, created_at: Any) -> None:
+def _assert_born_after_enable(gw: GatewayClient, created_at: Any) -> None:
     """A sandbox created before the org's gateway was switched on carries the managed
     refresh env and possibly persisted platform credentials: never start, bind or resume
     a conversation in it while ON. Operators stop the org's running sandboxes on enabling."""
@@ -508,9 +535,7 @@ def _assert_born_after_enable(gw: OrgGateway, created_at: Any) -> None:
 async def assert_resume_allowed(
     credential_org_id: UUID | None, created_at: Any
 ) -> None:
-    if get_settings() is None or credential_org_id is None:
-        return
-    gw = await CustomerGatewayStore.get_enabled_org_gateway(credential_org_id)
+    gw = await org_gateway(credential_org_id)
     if gw is not None:
         _assert_born_after_enable(gw, created_at)
 
@@ -521,9 +546,7 @@ async def sandbox_env_overrides(
     """Point the stock agent-server refresh-on-401 hook at the inference-token endpoint,
     scoped to the relay base URL only. Managed/BYOK sandboxes keep their env byte-identical."""
     settings = get_settings()
-    if settings is None or credential_org_id is None:
-        return environment
-    if await CustomerGatewayStore.get_enabled_org_gateway(credential_org_id) is None:
+    if settings is None or await org_gateway(credential_org_id) is None:
         return environment
     headers = environment.get(REFRESH_HEADERS_ENV)
     if not headers or 'X-Session-API-Key' not in json.loads(headers):
