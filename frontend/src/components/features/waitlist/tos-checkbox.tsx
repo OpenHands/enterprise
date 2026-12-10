@@ -1,6 +1,5 @@
 import { useTranslation } from "react-i18next";
 import { I18nKey } from "#/i18n/declaration";
-import { PRIVACY_POLICY_URL } from "#/constants/legal-links";
 
 interface TOSCheckboxProps {
   termsUrl: string;
@@ -21,15 +20,6 @@ export function TOSCheckbox({ termsUrl, onChange }: TOSCheckboxProps) {
           className="underline underline-offset-2 text-blue-500 hover:text-blue-700"
         >
           {t(I18nKey.TOS$TERMS)}
-        </a>{" "}
-        {t(I18nKey.TOS$ACKNOWLEDGE)}{" "}
-        <a
-          href={PRIVACY_POLICY_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline underline-offset-2 text-blue-500 hover:text-blue-700"
-        >
-          {t(I18nKey.COMMON$PRIVACY_POLICY)}
         </a>
       </span>
     </label>
