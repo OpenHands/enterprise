@@ -29,6 +29,8 @@ from openhands.app_server.utils.dependencies import check_session_api_key
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.secret import StaticSecret
 
+pytestmark = pytest.mark.usefixtures('approved_mcp_hosts')
+
 MCP_URL = 'https://mcp-jira.example.com/mcp'
 STORED_TOKEN = 'Bearer stored-secret-token'
 REDACTED = '**********'
@@ -109,7 +111,7 @@ def resolve():
     with patch(
         'openhands.app_server.mcp.mcp_test_router._resolve_probe_addresses'
     ) as mock:
-        mock.return_value = [ip_address('203.0.113.10')]
+        mock.return_value = [ip_address('93.184.216.34')]
         yield mock
 
 
@@ -166,6 +168,48 @@ def test_rejects_stdio_servers(probe):
     probe.assert_not_called()
 
 
+def test_rejects_servers_that_are_not_on_the_allowlist(probe, resolve):
+    client = _client(settings=None)
+
+    response = client.post(
+        '/api/v1/mcp/test', json={'server': {'url': 'https://unlisted.example.org/mcp'}}
+    )
+
+    assert response.status_code == 403
+    assert response.json()['detail'] == (
+        "The app server may not connect to 'unlisted.example.org': it is not on "
+        "the proxy allowlist for 'mcp'. Ask a super admin to add it."
+    )
+    probe.assert_not_called()
+    resolve.assert_not_called()
+
+
+def test_checks_the_allowlist_after_secret_references_are_expanded(probe):
+    client = _client(
+        settings=None,
+        user_context=_user_context({'MCP_HOST': 'internal.example.org'}),
+    )
+
+    response = client.post(
+        '/api/v1/mcp/test', json={'server': {'url': 'https://${MCP_HOST}/mcp'}}
+    )
+
+    assert response.status_code == 403
+    probe.assert_not_called()
+
+
+def test_rejects_urls_with_user_info_that_hide_the_real_host(probe):
+    client = _client(settings=None)
+
+    response = client.post(
+        '/api/v1/mcp/test',
+        json={'server': {'url': 'https://mcp-jira.example.com@evil.example.org/mcp'}},
+    )
+
+    assert response.status_code == 422
+    probe.assert_not_called()
+
+
 def test_rejects_non_http_urls(probe):
     client = _client(settings=None)
 
@@ -180,9 +224,17 @@ def test_rejects_non_http_urls(probe):
 
 @pytest.mark.parametrize(
     'address',
-    ['127.0.0.1', '169.254.169.254', '::1', '::ffff:169.254.169.254', '0.0.0.0'],
+    [
+        '127.0.0.1',
+        '169.254.169.254',
+        '::1',
+        '::ffff:169.254.169.254',
+        '0.0.0.0',
+        '224.0.0.1',
+        '64:ff9b::a14:1e28',
+    ],
 )
-def test_rejects_targets_resolving_to_local_addresses(probe, resolve, address):
+def test_rejects_special_addresses_even_for_allowlisted_hosts(probe, resolve, address):
     resolve.return_value = [ip_address(address)]
     client = _client(settings=None)
 
@@ -195,9 +247,11 @@ def test_rejects_targets_resolving_to_local_addresses(probe, resolve, address):
     probe.assert_not_called()
 
 
-def test_allows_private_network_targets(probe, resolve):
-    # Self-hosted deployments point at MCP servers on their internal network.
-    resolve.return_value = [ip_address('10.20.30.40')]
+@pytest.mark.parametrize(
+    'address', ['10.20.30.40', '172.16.0.5', '192.168.1.1', '100.64.0.1', 'fd00::1']
+)
+def test_allows_private_addresses_of_allowlisted_hosts(probe, resolve, address):
+    resolve.return_value = [ip_address(address)]
     client = _client(settings=None)
 
     response = client.post(
@@ -207,6 +261,23 @@ def test_allows_private_network_targets(probe, resolve):
     assert response.status_code == 200
     assert response.json()['ok'] is True
     resolve.assert_called_once_with('mcp.corp.internal', None)
+
+
+def test_forwards_tool_call_requests_to_the_probe(probe):
+    client = _client(settings=None)
+
+    response = client.post(
+        '/api/v1/mcp/test',
+        json={
+            'server': {'url': MCP_URL},
+            'tool_call': {'name': 'whoami', 'arguments': {}},
+        },
+    )
+
+    assert response.status_code == 200
+    tool_call = _probed_request(probe).tool_call
+    assert tool_call is not None
+    assert tool_call.name == 'whoami'
 
 
 def test_reports_oauth_servers_as_untestable(probe):

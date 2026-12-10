@@ -327,6 +327,64 @@ async def test_update_app_conversation_returns_400_for_an_invalid_repository():
     assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
 
 
+class TestSandboxCredentials:
+    """An API key without sandbox access must not receive the session key."""
+
+    async def test_search_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = _make_mock_service(
+            search_return=AppConversationPage(items=[conversation])
+        )
+
+        # Act
+        result = await search_app_conversations(
+            app_conversation_service=service, sandbox_credentials_allowed=False
+        )
+
+        # Assert
+        assert result.items[0].id == conversation.id
+        assert result.items[0].session_api_key is None
+
+    async def test_batch_get_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = _make_mock_service(batch_get_return=[conversation, None])
+
+        # Act
+        result = await batch_get_app_conversations(
+            ids=[str(conversation.id), str(uuid4())],
+            app_conversation_service=service,
+            sandbox_credentials_allowed=False,
+        )
+
+        # Assert
+        assert result[0].id == conversation.id
+        assert result[0].session_api_key is None
+        assert result[1] is None
+
+    async def test_update_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = MagicMock()
+        service.update_app_conversation = AsyncMock(return_value=conversation)
+
+        # Act
+        result = await update_app_conversation(
+            str(conversation.id),
+            AppConversationUpdateRequest(title='Renamed'),
+            app_conversation_service=service,
+            sandbox_credentials_allowed=False,
+        )
+
+        # Assert
+        assert result.id == conversation.id
+        assert result.session_api_key is None
+
+
 class _ServiceContext:
     def __init__(self, service):
         self.service = service
@@ -1842,6 +1900,51 @@ class TestConversationScopedConfigurationEndpoints:
             conversation_id=conv_id,
             sandbox_service=ANY,
         )
+
+    @pytest.mark.parametrize(
+        'request_kwargs',
+        [
+            {'secret_names': ['GITLAB_TOKEN']},
+            {'secrets': {'GITLAB_TOKEN': 'synthetic-value'}},
+            {'secret_names': ['OPENHANDS_API_KEY']},
+            {'secrets': {'mcp_api_key': 'synthetic-value'}},
+        ],
+        ids=['saved-gitlab', 'inline-gitlab', 'saved-user-key', 'inline-mcp-key'],
+    )
+    async def test_add_secrets_returns_403_for_restricted_credentials(
+        self, request_kwargs
+    ):
+        conv_id = uuid4()
+        client = _make_httpx_client()
+        ctx = _make_agent_server_context(conv_id)
+        policy = AsyncMock(return_value=True)
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            patch(
+                'server.gitlab_relay.policy.gitlab_suppressed_for_sandbox',
+                new=policy,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_secrets(
+                conversation_id=conv_id,
+                request=AddConversationSecretsRequest.model_validate(request_kwargs),
+                user_secrets=Secrets(custom_secrets={}),
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+        assert 'GITLAB_TOKEN' not in exc_info.value.detail
+        assert 'synthetic-value' not in exc_info.value.detail
+        policy.assert_awaited_once_with(ctx.sandbox.id)
+        client.post.assert_not_awaited()
 
     async def test_add_secrets_returns_404_for_unknown_saved_secret(self):
         client = _make_httpx_client()

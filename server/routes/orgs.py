@@ -2056,7 +2056,8 @@ async def list_org_conversations(
         str,
         Query(
             title='Field to sort by',
-            description='Options: created_at, updated_at, llm_model, accumulated_cost, title',
+            description='Options: created_at, updated_at, llm_model, accumulated_cost, '
+            'title, user_email, total_tokens, duration, agent, trigger',
         ),
     ] = 'updated_at',
     sort_order: Annotated[
@@ -2126,7 +2127,8 @@ async def list_org_conversations(
     Args:
         org_id: Organization UUID
         search: Search text matching conversation name, creator name, email, or sandbox ID
-        sort_by: Field to sort by (created_at, updated_at, llm_model, accumulated_cost, title)
+        sort_by: Field to sort by (created_at, updated_at, llm_model, accumulated_cost,
+            title, user_email, total_tokens, duration, agent, trigger)
         sort_order: Sort order (desc or asc)
         execution_status: Filter by execution status (idle, running, paused, finished, error, stuck)
         sandbox_status: Filter by sandbox status (STARTING, RUNNING, PAUSED, ERROR, MISSING)
