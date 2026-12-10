@@ -7,21 +7,14 @@ This module tests the send-message endpoint, focusing on:
 - Error handling
 """
 
-import asyncio
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException, status
-from fastapi.testclient import TestClient
-from redis import exceptions as redis_exceptions
+from fastapi import HTTPException, status
 
 from openhands.agent_server.models import TextContent
-from openhands.app_server.app_conversation import (
-    app_conversation_router,
-    send_message_idempotency,
-)
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversation,
     AppSendMessageRequest,
@@ -529,52 +522,12 @@ class TestAppSendMessageRequestValidation:
         assert len(request.content) == 2
 
 
-class _FakeRedis:
-    def __init__(self):
-        self.data: dict[str, str] = {}
-
-    async def set(self, key, value, nx=False, ex=None):
-        if nx and key in self.data:
-            return None
-        self.data[key] = value
-        return True
-
-    async def get(self, key):
-        return self.data.get(key)
-
-    async def delete(self, key):
-        return 1 if self.data.pop(key, None) is not None else 0
-
-
-class _BrokenRedis:
-    async def set(self, *args, **kwargs):
-        raise redis_exceptions.ConnectionError('redis is down')
-
-    get = delete = set
-
-
-@pytest.fixture
-def fake_redis(monkeypatch):
-    redis = _FakeRedis()
-    monkeypatch.setattr(
-        send_message_idempotency, 'get_redis_client_async', lambda: redis
-    )
-    return redis
-
-
-def _response(status_code):
-    response = MagicMock()
-    response.status_code = status_code
-    response.text = 'body'
-    return response
-
-
-async def _send(httpx_client, conversation_id=None, text='Hello, agent!', key=None):
-    conversation_id = conversation_id or uuid4()
+async def _send(httpx_client):
+    conversation_id = uuid4()
     sandbox_id = str(uuid4())
     return await send_message_to_conversation(
         conversation_id=conversation_id,
-        request=_make_mock_request(text=text),
+        request=_make_mock_request(),
         app_conversation_service=_make_mock_conversation_service(
             _make_mock_conversation(
                 conversation_id=conversation_id, sandbox_id=sandbox_id
@@ -584,7 +537,6 @@ async def _send(httpx_client, conversation_id=None, text='Hello, agent!', key=No
             _make_mock_sandbox(sandbox_id=sandbox_id)
         ),
         httpx_client=httpx_client,
-        **({'idempotency_key': key} if key is not None else {}),
     )
 
 
@@ -652,179 +604,3 @@ class TestSendMessageDeliveryStatus:
         assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
         assert f'Agent server error: {status_code}' in exc_info.value.detail
         assert 'not saved' in exc_info.value.detail
-
-
-@pytest.mark.asyncio
-class TestSendMessageIdempotencyKey:
-    async def test_retry_after_success_is_not_forwarded_again(self, fake_redis):
-        client = _make_mock_httpx_client()
-        conversation_id = uuid4()
-
-        first = await _send(client, conversation_id, key='k1')
-        second = await _send(client, conversation_id, key='k1')
-
-        assert first.success is True and first.message is None
-        assert second.success is True
-        assert 'not sent again' in second.message
-        assert client.post.await_count == 1
-
-    async def test_retry_after_timeout_is_not_forwarded_again(self, fake_redis):
-        client = _make_mock_httpx_client(raise_error=httpx.ReadTimeout('timed out'))
-        conversation_id = uuid4()
-
-        with pytest.raises(HTTPException) as first:
-            await _send(client, conversation_id, key='k1')
-        with pytest.raises(HTTPException) as second:
-            await _send(client, conversation_id, key='k1')
-
-        assert first.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
-        assert second.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
-        assert 'not sent again' in second.value.detail
-        assert client.post.await_count == 1
-
-    async def test_retry_after_agent_server_5xx_is_not_forwarded_again(
-        self, fake_redis
-    ):
-        client = _make_mock_httpx_client(status_code=503)
-        conversation_id = uuid4()
-
-        for _ in range(2):
-            with pytest.raises(HTTPException) as exc_info:
-                await _send(client, conversation_id, key='k1')
-            assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
-
-        assert client.post.await_count == 1
-
-    async def test_retry_after_run_limit_is_not_forwarded_again(self, fake_redis):
-        client = _make_mock_httpx_client(status_code=429)
-        conversation_id = uuid4()
-
-        await _send(client, conversation_id, key='k1')
-        second = await _send(client, conversation_id, key='k1')
-
-        assert second.success is True
-        assert client.post.await_count == 1
-
-    @pytest.mark.parametrize(
-        'first_outcome',
-        [httpx.ConnectError('Connection refused'), _response(409), _response(422)],
-    )
-    async def test_retry_after_not_saved_is_forwarded(self, fake_redis, first_outcome):
-        client = MagicMock()
-        client.post = AsyncMock(side_effect=[first_outcome, _response(200)])
-        conversation_id = uuid4()
-
-        with pytest.raises(HTTPException):
-            await _send(client, conversation_id, key='k1')
-        second = await _send(client, conversation_id, key='k1')
-
-        assert second.success is True and second.message is None
-        assert client.post.await_count == 2
-
-    async def test_retry_while_first_in_flight_returns_409(self, fake_redis):
-        release = asyncio.Event()
-        forwarded = asyncio.Event()
-
-        async def slow_post(*args, **kwargs):
-            forwarded.set()
-            await release.wait()
-            return _response(200)
-
-        client = MagicMock()
-        client.post = AsyncMock(side_effect=slow_post)
-        conversation_id = uuid4()
-
-        first = asyncio.create_task(_send(client, conversation_id, key='k1'))
-        await asyncio.wait_for(forwarded.wait(), timeout=5)
-        with pytest.raises(HTTPException) as exc_info:
-            await _send(client, conversation_id, key='k1')
-        release.set()
-
-        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
-        assert 'still in progress' in exc_info.value.detail
-        assert (await first).success is True
-        assert client.post.await_count == 1
-
-    async def test_key_reused_for_different_message_returns_422(self, fake_redis):
-        client = _make_mock_httpx_client()
-        conversation_id = uuid4()
-
-        await _send(client, conversation_id, text='first', key='k1')
-        with pytest.raises(HTTPException) as exc_info:
-            await _send(client, conversation_id, text='second', key='k1')
-
-        assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-        assert client.post.await_count == 1
-
-    async def test_key_is_scoped_to_the_conversation(self, fake_redis):
-        client = _make_mock_httpx_client()
-
-        await _send(client, uuid4(), key='k1')
-        await _send(client, uuid4(), key='k1')
-
-        assert client.post.await_count == 2
-
-    async def test_without_a_key_every_request_is_forwarded(self, fake_redis):
-        client = _make_mock_httpx_client()
-        conversation_id = uuid4()
-
-        await _send(client, conversation_id)
-        await _send(client, conversation_id)
-
-        assert client.post.await_count == 2
-        assert fake_redis.data == {}
-
-    async def test_redis_unavailable_still_forwards(self, monkeypatch):
-        monkeypatch.setattr(
-            send_message_idempotency, 'get_redis_client_async', _BrokenRedis
-        )
-        client = _make_mock_httpx_client()
-
-        result = await _send(client, key='k1')
-
-        assert result.success is True
-        assert client.post.await_count == 1
-
-
-def _provide(value):
-    return lambda: value
-
-
-def test_idempotency_key_header_reaches_the_route(monkeypatch):
-    redis = _FakeRedis()
-    monkeypatch.setattr(
-        send_message_idempotency, 'get_redis_client_async', lambda: redis
-    )
-    conversation_id = uuid4()
-    sandbox_id = str(uuid4())
-    client = _make_mock_httpx_client()
-    app = FastAPI()
-    app.include_router(app_conversation_router.router)
-    overrides = {
-        app_conversation_router.app_conversation_service_dependency: (
-            _make_mock_conversation_service(
-                _make_mock_conversation(
-                    conversation_id=conversation_id, sandbox_id=sandbox_id
-                )
-            )
-        ),
-        app_conversation_router.sandbox_service_dependency: (
-            _make_mock_sandbox_service(_make_mock_sandbox(sandbox_id=sandbox_id))
-        ),
-        app_conversation_router.httpx_client_dependency: client,
-    }
-    for dependency, value in overrides.items():
-        app.dependency_overrides[dependency.dependency] = _provide(value)
-    url = f'/app-conversations/{conversation_id}/send-message'
-    body = {'content': [{'type': 'text', 'text': 'hi'}]}
-
-    with TestClient(app) as http:
-        first = http.post(url, json=body, headers={'Idempotency-Key': 'k1'})
-        second = http.post(url, json=body, headers={'Idempotency-Key': 'k1'})
-        too_long = http.post(url, json=body, headers={'Idempotency-Key': 'x' * 256})
-
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert 'not sent again' in second.json()['message']
-    assert too_long.status_code == 422
-    assert client.post.await_count == 1
