@@ -16,6 +16,10 @@ from openhands.app_server.secrets.secrets_store import SecretsStore
 from openhands.app_server.settings.file_settings_store import FileSettingsStore
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    MEMBER_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.user_auth.user_auth import UserAuth
 from openhands.sdk.llm import LLM
 from openhands.sdk.settings import (
@@ -274,6 +278,30 @@ async def test_store_settings_rejects_legacy_nested_payload_keys(test_client):
     }
 
 
+def test_store_settings_verification_refusal_returns_static_public_error(
+    test_client,
+):
+    """A member save below the org's Require-confirmation floor is a 403 with
+    the stable code and fixed public copy; the exception text never leaks."""
+    internal_detail = 'internal: org 7f3c member diff {"confirmation_mode": false}'
+    with patch.object(
+        FileSettingsStore,
+        'store',
+        AsyncMock(side_effect=VerificationRequirementError(internal_detail)),
+    ):
+        response = test_client.post(
+            '/api/v1/settings',
+            json={'conversation_settings_diff': {'confirmation_mode': False}},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {
+        'error': MEMBER_VERIFICATION_REQUIRED_MESSAGE,
+        'code': 'org_verification_required',
+    }
+    assert 'internal' not in response.text
+
+
 @pytest.mark.asyncio
 async def test_saving_settings_with_frozen_secrets_store(test_client):
     """Regression: POSTing settings must not fail with `secrets_store`.
@@ -479,3 +507,66 @@ async def test_delete_mcp_server_with_null_entry(test_client):
         'strategy': 'bearer',
         'value': '**********',
     }
+
+
+@pytest.fixture
+def compose_install(monkeypatch):
+    """Stock self-hosted Compose install: no gateway and no install default."""
+    from openhands.app_server.settings import settings_router
+    from server import constants
+
+    monkeypatch.setattr(settings_router.server_config, 'app_mode', AppMode.SAAS)
+    monkeypatch.setattr(constants, 'DEPLOYMENT_MODE', 'self_hosted')
+    monkeypatch.setattr(constants, 'ENABLE_LEGACY_LITELLM', False)
+    monkeypatch.setattr(constants, 'OPENHANDS_LLM_PROVIDER_ROUTE', None)
+
+
+@pytest.mark.parametrize(
+    ('agent_settings_diff', 'expected'),
+    [
+        ({}, True),
+        ({'llm': {'model': 'openai/gpt-5.6', 'api_key': 'sk-own'}}, False),
+        ({'agent_kind': 'acp', 'acp_server': 'claude-code'}, False),
+    ],
+    ids=['unset-placeholder', 'saved-model', 'acp'],
+)
+def test_get_settings_reports_no_default_model_like_the_launch_guard(
+    test_client, compose_install, agent_settings_diff, expected
+):
+    response = test_client.post(
+        '/api/v1/settings',
+        json={'language': 'en', 'agent_settings_diff': agent_settings_diff},
+    )
+    assert response.status_code == 200
+
+    response = test_client.get('/api/v1/settings')
+
+    assert response.status_code == 200
+    assert response.json()['no_default_model'] is expected
+
+
+def test_get_settings_no_default_model_is_false_with_install_default(
+    test_client, compose_install, monkeypatch
+):
+    from server import constants
+
+    monkeypatch.setattr(constants, 'OPENHANDS_LLM_PROVIDER_ROUTE', 'direct')
+    monkeypatch.setattr(constants, 'OPENHANDS_DEFAULT_LLM_MODEL', 'openai/gpt-5.6')
+    test_client.post('/api/v1/settings', json={'language': 'en'})
+
+    response = test_client.get('/api/v1/settings')
+
+    assert response.json()['no_default_model'] is False
+
+
+def test_get_settings_no_default_model_is_false_on_the_oss_server(
+    test_client, compose_install, monkeypatch
+):
+    from openhands.app_server.settings import settings_router
+
+    monkeypatch.setattr(settings_router.server_config, 'app_mode', AppMode.OPENHANDS)
+    test_client.post('/api/v1/settings', json={'language': 'en'})
+
+    response = test_client.get('/api/v1/settings')
+
+    assert response.json()['no_default_model'] is False

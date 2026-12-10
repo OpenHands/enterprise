@@ -16,6 +16,10 @@ from openhands.app_server.settings.settings_models import (
     _load_persisted_conversation_settings,
     agent_llm,
 )
+from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.utils.jsonpatch_compat import deep_merge
 from openhands.app_server.utils.llm import is_openhands_model
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -36,6 +40,7 @@ from server.constants import (
     get_default_llm_api_key,
     get_default_llm_base_url,
     get_default_llm_model,
+    has_install_default_llm_model,
     is_in_cluster_url,
 )
 from server.routes.org_models import OrgUpdate, OrphanedUserError
@@ -459,14 +464,18 @@ class OrgStore:
     async def _validate_org_version(org: Org | None) -> Org | None:
         """Check if we need to update org version."""
         gateway_enabled = await is_litellm_enabled()
-        if org and (
-            org.org_version < ORG_SETTINGS_VERSION
-            or (not gateway_enabled and OrgStore._needs_gateway_off_repair(org))
-        ):
+        gateway_off_repair = not gateway_enabled and bool(
+            org and OrgStore._needs_gateway_off_repair(org)
+        )
+        if org and (org.org_version < ORG_SETTINGS_VERSION or gateway_off_repair):
             org_kwargs: dict[str, Any] = {'org_version': ORG_SETTINGS_VERSION}
             # Only rewrite the default LLM config for orgs still on the managed
             # default; BYOK orgs keep their custom model/base_url on upgrade.
-            if OrgStore._uses_managed_default_llm(org):
+            # Without an install default a version bump keeps the stored model:
+            # it may be a deliberate pick, and there is nothing to move it to.
+            if OrgStore._uses_managed_default_llm(org) and (
+                gateway_off_repair or has_install_default_llm_model()
+            ):
                 llm, shared_key = OrgStore._deployment_default_llm(gateway_enabled)
                 org_kwargs['agent_settings_diff'] = {'llm': llm}
                 # The org key outranks members' dead LiteLLM keys.
@@ -590,6 +599,35 @@ class OrgStore:
         return ConversationSettings.model_validate(merged_settings)
 
     @staticmethod
+    def _check_verification_transition(org: Org, update_data: OrgUpdate) -> None:
+        """Refuse an admin update that leaves "Require confirmation" locking nothing.
+
+        The requirement uses the org's own ``confirmation_mode`` and
+        ``security_analyzer`` as the floor, so it needs confirmation on. Only an
+        admin update that *asserts* the switch on, or that sets
+        ``confirmation_mode``, is checked, after both are applied to ``org`` (one
+        PATCH may turn both on together). Version upgrades, repairs and other
+        internal writes never pass through here.
+
+        A row already inconsistent (switch on, confirmation off, e.g. written
+        directly) imposes no floor on readers (``requirement_from_org_settings``
+        returns None) and stays writable: updates that touch neither key go
+        through, and turning the switch off is always allowed.
+        """
+        if org.require_verification_confirmation is not True:
+            return
+        diff = update_data.conversation_settings_diff or {}
+        asserts_switch = update_data.require_verification_confirmation is True
+        sets_confirmation = 'confirmation_mode' in diff
+        if not (asserts_switch or sets_confirmation):
+            return
+        conversation = _load_persisted_conversation_settings(
+            dict(org.conversation_settings or {})
+        )
+        if conversation.confirmation_mode is not True:
+            raise VerificationRequirementError(ADMIN_VERIFICATION_REQUIRED_MESSAGE)
+
+    @staticmethod
     async def update_org(
         org_id: UUID,
         update_data: OrgUpdate,
@@ -656,6 +694,9 @@ class OrgStore:
                     conversation_settings_diff,
                     ConversationSettings,
                 ).model_dump(mode='json', exclude_unset=True)
+
+            if update_data is not None:
+                OrgStore._check_verification_transition(org, update_data)
 
             if update_data is not None and update_data.touches_org_defaults():
                 if user_id is None:

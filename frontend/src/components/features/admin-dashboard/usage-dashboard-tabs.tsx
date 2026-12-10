@@ -1,6 +1,7 @@
 /* eslint-disable i18next/no-literal-string */
 import React from "react";
 import { useTranslation } from "react-i18next";
+import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import { ConfirmationModal } from "#/components/shared/modals/confirmation-modal";
 import {
   ExportIcon,
@@ -28,7 +29,11 @@ import {
   formatMergedStatus,
   formatPrLabel,
   formatTokens,
+  nextSortState,
   rowsToCsv,
+  sortRows,
+  type SortOrder,
+  userUsageSortValue,
 } from "./usage-dashboard-utils";
 import { cn, constructPullRequestUrl, downloadBlob } from "#/utils/utils";
 import {
@@ -78,10 +83,72 @@ const usageTableEmptyCellClassName = cn(
   settingsListTableCellClassName,
   "h-auto py-8 text-center text-muted",
 );
-const DEFAULT_CONVERSATION_STATUS = "running";
+const DEFAULT_CONVERSATION_STATUS = "";
 const DEFAULT_CONVERSATION_SORT_BY = "updated_at";
 const DEFAULT_CONVERSATION_SORT_ORDER = "desc";
 const DEFAULT_CONVERSATION_SANDBOX_STATUS = "";
+
+function SortableHeaderCell({
+  label,
+  sortKey,
+  sortBy,
+  sortOrder,
+  onSort,
+  alignRight = false,
+}: {
+  label: string;
+  sortKey: string;
+  sortBy: string | null;
+  sortOrder: SortOrder;
+  onSort: (sortKey: string) => void;
+  alignRight?: boolean;
+}) {
+  const isActive = sortBy === sortKey;
+  let ariaSort: "ascending" | "descending" | "none" = "none";
+  if (isActive) ariaSort = sortOrder === "asc" ? "ascending" : "descending";
+  let icon = <ArrowUpDown className="size-3 opacity-50" aria-hidden />;
+  if (isActive) {
+    icon =
+      sortOrder === "asc" ? (
+        <ArrowUp className="size-3" aria-hidden />
+      ) : (
+        <ArrowDown className="size-3" aria-hidden />
+      );
+  }
+
+  return (
+    <th
+      aria-sort={ariaSort}
+      className={
+        alignRight
+          ? usageTableHeaderCellRightClassName
+          : usageTableHeaderCellClassName
+      }
+    >
+      <button
+        type="button"
+        onClick={() => onSort(sortKey)}
+        className={cn(
+          "inline-flex cursor-pointer items-center gap-1 whitespace-nowrap transition-colors hover:text-foreground",
+          isActive && "text-foreground",
+        )}
+      >
+        {label}
+        {icon}
+      </button>
+    </th>
+  );
+}
+
+function useClientSort() {
+  const [sort, setSort] = React.useState<{
+    sortBy: string | null;
+    sortOrder: SortOrder;
+  }>({ sortBy: null, sortOrder: "desc" });
+  const onSort = (key: string) =>
+    setSort((current) => nextSortState(current, key));
+  return { ...sort, onSort };
+}
 
 function countActiveConversationFilters({
   conversationStatus,
@@ -461,6 +528,21 @@ export function ConversationsTab({
   const showOrgColumn =
     conversationsData?.items.some((row) => Boolean(row.org_name)) === true;
   const conversationColumnCount = showOrgColumn ? 12 : 11;
+  const conversationSortOrderValue: SortOrder =
+    conversationSortOrder === "asc" ? "asc" : "desc";
+  const handleConversationSort = (key: string) => {
+    const next = nextSortState(
+      { sortBy: conversationSortBy, sortOrder: conversationSortOrderValue },
+      key,
+    );
+    onSortByChange(next.sortBy);
+    onSortOrderChange(next.sortOrder);
+  };
+  const conversationSortProps = {
+    sortBy: conversationSortBy,
+    sortOrder: conversationSortOrderValue,
+    onSort: handleConversationSort,
+  };
 
   return (
     <div className="space-y-4">
@@ -524,6 +606,9 @@ export function ConversationsTab({
                     <option value="running">Running</option>
                     <option value="idle">Idle</option>
                     <option value="paused">Paused</option>
+                    <option value="waiting_for_confirmation">
+                      Waiting for confirmation
+                    </option>
                     <option value="finished">Finished</option>
                     <option value="error">Error</option>
                     <option value="stuck">Stuck</option>
@@ -542,8 +627,13 @@ export function ConversationsTab({
                     <option value="updated_at">Last updated</option>
                     <option value="created_at">Created</option>
                     <option value="title">Title</option>
+                    <option value="user_email">User</option>
                     <option value="llm_model">Model</option>
+                    <option value="agent">Agent</option>
+                    <option value="trigger">Source</option>
                     <option value="accumulated_cost">Cost</option>
+                    <option value="total_tokens">Tokens</option>
+                    <option value="duration">Duration</option>
                   </select>
                 </label>
 
@@ -612,21 +702,57 @@ export function ConversationsTab({
           <table className="w-full min-w-max">
             <thead className={settingsListTableHeadClassName}>
               <tr>
-                <th className={usageTableHeaderCellClassName}>User</th>
+                <SortableHeaderCell
+                  label="User"
+                  sortKey="user_email"
+                  {...conversationSortProps}
+                />
                 {showOrgColumn && (
-                  <th className={usageTableHeaderCellClassName}>
-                    Organization
-                  </th>
+                  <SortableHeaderCell
+                    label="Organization"
+                    sortKey="org_name"
+                    {...conversationSortProps}
+                  />
                 )}
-                <th className={usageTableHeaderCellRightClassName}>Tokens</th>
-                <th className={usageTableHeaderCellRightClassName}>Spend</th>
-                <th className={usageTableHeaderCellClassName}>Duration</th>
-                <th className={usageTableHeaderCellClassName}>Started</th>
-                <th className={usageTableHeaderCellClassName}>Last update</th>
+                <SortableHeaderCell
+                  label="Tokens"
+                  sortKey="total_tokens"
+                  alignRight
+                  {...conversationSortProps}
+                />
+                <SortableHeaderCell
+                  label="Spend"
+                  sortKey="accumulated_cost"
+                  alignRight
+                  {...conversationSortProps}
+                />
+                <SortableHeaderCell
+                  label="Duration"
+                  sortKey="duration"
+                  {...conversationSortProps}
+                />
+                <SortableHeaderCell
+                  label="Started"
+                  sortKey="created_at"
+                  {...conversationSortProps}
+                />
+                <SortableHeaderCell
+                  label="Last update"
+                  sortKey="updated_at"
+                  {...conversationSortProps}
+                />
                 <th className={usageTableHeaderCellClassName}>Associated PR</th>
                 <th className={usageTableHeaderCellClassName}>Merged?</th>
-                <th className={usageTableHeaderCellClassName}>Agent</th>
-                <th className={usageTableHeaderCellClassName}>Source</th>
+                <SortableHeaderCell
+                  label="Agent"
+                  sortKey="agent"
+                  {...conversationSortProps}
+                />
+                <SortableHeaderCell
+                  label="Source"
+                  sortKey="trigger"
+                  {...conversationSortProps}
+                />
                 <th className={usageTableHeaderCellRightClassName}>Stop</th>
               </tr>
             </thead>
@@ -849,6 +975,17 @@ export function UsersTab({
   const showOrgColumn =
     userUsage?.items.some((user) => Boolean(user.org_name)) === true;
   const userColumnCount = showOrgColumn ? 12 : 11;
+  const userSort = useClientSort();
+  const { sortBy: userSortBy, sortOrder: userSortOrder } = userSort;
+  const users = React.useMemo(() => {
+    const items = userUsage?.items ?? [];
+    if (!userSortBy) return items;
+    return sortRows(
+      items,
+      (user) => userUsageSortValue(user, userSortBy),
+      userSortOrder,
+    );
+  }, [userUsage?.items, userSortBy, userSortOrder]);
 
   return (
     <div className="space-y-4">
@@ -857,28 +994,69 @@ export function UsersTab({
           <table className="w-full min-w-max">
             <thead className={settingsListTableHeadClassName}>
               <tr>
-                <th className={usageTableHeaderCellClassName}>User</th>
+                <SortableHeaderCell label="User" sortKey="user" {...userSort} />
                 {showOrgColumn && (
-                  <th className={usageTableHeaderCellClassName}>
-                    Organization
-                  </th>
+                  <SortableHeaderCell
+                    label="Organization"
+                    sortKey="org_name"
+                    {...userSort}
+                  />
                 )}
-                <th className={usageTableHeaderCellRightClassName}>Convos</th>
-                <th className={usageTableHeaderCellClassName}>First convo</th>
-                <th className={usageTableHeaderCellClassName}>Last convo</th>
-                <th className={usageTableHeaderCellClassName}>First login</th>
-                <th className={usageTableHeaderCellClassName}>Last login</th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  Spend MTD
-                </th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  Spend YTD
-                </th>
-                <th className={usageTableHeaderCellRightClassName}>Lifetime</th>
-                <th className={usageTableHeaderCellClassName}>Budget</th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  PRs merged
-                </th>
+                <SortableHeaderCell
+                  label="Convos"
+                  sortKey="conversation_count"
+                  alignRight
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="First convo"
+                  sortKey="first_conversation_at"
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="Last convo"
+                  sortKey="last_conversation_at"
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="First login"
+                  sortKey="first_login_at"
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="Last login"
+                  sortKey="last_login_at"
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="Spend MTD"
+                  sortKey="spend_mtd"
+                  alignRight
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="Spend YTD"
+                  sortKey="spend_ytd"
+                  alignRight
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="Lifetime"
+                  sortKey="spend_lifetime"
+                  alignRight
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="Budget"
+                  sortKey="budget"
+                  {...userSort}
+                />
+                <SortableHeaderCell
+                  label="PRs merged"
+                  sortKey="prs_merged"
+                  alignRight
+                  {...userSort}
+                />
               </tr>
             </thead>
             <tbody>
@@ -902,7 +1080,7 @@ export function UsersTab({
                   </td>
                 </tr>
               )}
-              {userUsage?.items.map((user) => (
+              {users.map((user) => (
                 <tr
                   key={user.user_id}
                   className={settingsListTableRowClassName}
@@ -1004,6 +1182,17 @@ export function ModelsTab({
   onModelSearchChange: (value: string) => void;
   filteredModels: ModelUsageRow[];
 }) {
+  const modelSort = useClientSort();
+  const { sortBy: modelSortBy, sortOrder: modelSortOrder } = modelSort;
+  const models = React.useMemo(() => {
+    if (!modelSortBy) return filteredModels;
+    return sortRows(
+      filteredModels,
+      (model) => model[modelSortBy as keyof ModelUsageRow],
+      modelSortOrder,
+    );
+  }, [filteredModels, modelSortBy, modelSortOrder]);
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
@@ -1061,26 +1250,45 @@ export function ModelsTab({
           <table className="w-full min-w-max">
             <thead className={settingsListTableHeadClassName}>
               <tr>
-                <th className={usageTableHeaderCellClassName}>Model</th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  Conversations
-                </th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  Tokens Used
-                </th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  Avg Tokens / Convo
-                </th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  Avg Cost / Convo
-                </th>
-                <th className={usageTableHeaderCellRightClassName}>
-                  Total Cost
-                </th>
+                <SortableHeaderCell
+                  label="Model"
+                  sortKey="model_name"
+                  {...modelSort}
+                />
+                <SortableHeaderCell
+                  label="Conversations"
+                  sortKey="conversation_count"
+                  alignRight
+                  {...modelSort}
+                />
+                <SortableHeaderCell
+                  label="Tokens Used"
+                  sortKey="total_tokens"
+                  alignRight
+                  {...modelSort}
+                />
+                <SortableHeaderCell
+                  label="Avg Tokens / Convo"
+                  sortKey="avgTokens"
+                  alignRight
+                  {...modelSort}
+                />
+                <SortableHeaderCell
+                  label="Avg Cost / Convo"
+                  sortKey="avgCost"
+                  alignRight
+                  {...modelSort}
+                />
+                <SortableHeaderCell
+                  label="Total Cost"
+                  sortKey="total_cost"
+                  alignRight
+                  {...modelSort}
+                />
               </tr>
             </thead>
             <tbody>
-              {filteredModels.map((model) => (
+              {models.map((model) => (
                 <tr
                   key={model.model_name}
                   className={settingsListTableRowClassName}

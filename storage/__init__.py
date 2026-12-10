@@ -6,6 +6,7 @@ from storage.conversation_work import ConversationWork
 from storage.daily_sandbox_usage import DailySandboxUsage
 from storage.feedback import ConversationFeedback, Feedback
 from storage.github_app_installation import GithubAppInstallation
+from storage.gitlab_relay_lease import GitLabRelayLease
 from storage.gitlab_webhook import GitlabWebhook, WebhookStatus
 from storage.jira_conversation import JiraConversation
 from storage.jira_dc_conversation import JiraDcConversation
@@ -30,6 +31,10 @@ from storage.proactive_convos import ProactiveConversation
 from storage.quota_increase_request import QuotaIncreaseRequest
 from storage.resend_synced_user import ResendSyncedUser
 from storage.role import Role
+from storage.sandbox_spec_access import (
+    StoredSandboxSpecAccess,
+    StoredSandboxSpecOrgGrant,
+)
 from storage.slack_conversation import SlackConversation
 from storage.slack_team import SlackTeam
 from storage.slack_user import SlackUser
@@ -59,6 +64,7 @@ __all__ = [
     'QuotaIncreaseRequest',
     'Feedback',
     'GithubAppInstallation',
+    'GitLabRelayLease',
     'GitlabWebhook',
     'JiraConversation',
     'JiraDcConversation',
@@ -83,6 +89,8 @@ __all__ = [
     'ProactiveConversation',
     'ResendSyncedUser',
     'Role',
+    'StoredSandboxSpecAccess',
+    'StoredSandboxSpecOrgGrant',
     'SlackConversation',
     'SlackTeam',
     'SlackUser',

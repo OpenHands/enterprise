@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from enum import Enum
 from types import MappingProxyType
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 from urllib.parse import quote
 
 from pydantic import (
@@ -47,10 +47,18 @@ from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk.secret import StaticSecret
 
 
+class GitRepositoryAccessError(Exception):
+    """The repository could not be resolved with the available provider tokens."""
+
+
 class ProviderToken(BaseModel):
     token: SecretStr | None = Field(default=None)
     user_id: str | None = Field(default=None)
     host: str | None = Field(default=None)
+    # Resolved fresh by the app server on each request (a service account's
+    # admin-managed connection): never embedded in a Git URL, and never refreshed
+    # through the linked-account token stores, which hold nothing for it.
+    managed: bool = Field(default=False, exclude=True)
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -86,6 +94,18 @@ class CustomSecretScope(str, Enum):
 
     PERSONAL = 'personal'
     ORGANIZATION = 'organization'
+
+
+class SecretDelivery(str, Enum):
+    """How a custom secret reaches a sandbox.
+
+    ``DIRECT``: the value is delivered to the sandbox. ``PROXY``: the sandbox
+    gets a placeholder, and the secret proxy swaps it for the value on requests
+    to the secret's approved hosts.
+    """
+
+    DIRECT = 'direct'
+    PROXY = 'proxy'
 
 
 # Guidance surfaced to the agent above each scope group in ``<CUSTOM_SECRETS>``
@@ -161,6 +181,11 @@ class CustomSecret(BaseModel):
     # ``is_org_shared`` when secrets are loaded, never persisted back (the
     # store serializer reads only ``secret`` and ``description``).
     scope: CustomSecretScope = CustomSecretScope.PERSONAL
+    # How the secret reaches a sandbox and, for ``PROXY``, the hosts the secret
+    # proxy may send the value to. Like ``scope``, not part of the serialized
+    # secret: only the SaaS secrets store reads and writes them.
+    delivery: SecretDelivery = SecretDelivery.DIRECT
+    proxy_hosts: tuple[str, ...] = ()
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -168,7 +193,7 @@ class CustomSecret(BaseModel):
     )
 
     @classmethod
-    def from_value(cls, secret_value: CustomSecret | dict[str, str]) -> CustomSecret:
+    def from_value(cls, secret_value: CustomSecret | dict[str, Any]) -> CustomSecret:
         """Factory method to create a ProviderToken from various input types"""
         if isinstance(secret_value, CustomSecret):
             return secret_value
@@ -181,7 +206,15 @@ class CustomSecret(BaseModel):
                 if scope_value
                 else CustomSecretScope.PERSONAL
             )
-            return cls(secret=SecretStr(secret), description=description, scope=scope)
+            return cls(
+                secret=SecretStr(secret),
+                description=description,
+                scope=scope,
+                delivery=SecretDelivery(
+                    secret_value.get('delivery') or SecretDelivery.DIRECT
+                ),
+                proxy_hosts=tuple(secret_value.get('proxy_hosts') or ()),
+            )
 
         else:
             raise ValueError('Unsupport Provider token type')
@@ -647,7 +680,7 @@ class ProviderHandler:
                     repo_name
                 )
             except Exception:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
         else:
@@ -656,7 +689,7 @@ class ProviderHandler:
                     repo_name, is_optional=is_optional
                 )
             except AuthenticationError:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
 
@@ -667,9 +700,24 @@ class ProviderHandler:
 
         # Try to use token if available, otherwise use public URL
         if self.provider_tokens and provider in self.provider_tokens:
-            git_token = self.provider_tokens[provider].token
+            provider_token = self.provider_tokens[provider]
+            git_token = provider_token.token
             if git_token:
                 token_value = git_token.get_secret_value()
+                if provider_token.managed:
+                    if provider == ProviderType.GITHUB:
+                        return f'{protocol}://{domain}/{repo_name}.git'
+                    if provider == ProviderType.BITBUCKET_DATA_CENTER:
+                        project, repo_slug = (
+                            repo_name.split('/', 1)
+                            if '/' in repo_name
+                            else (repo_name, repo_name)
+                        )
+                        scm_path = f'scm/{project.lower()}/{repo_slug}.git'
+                        return f'{protocol}://{domain}/{scm_path}'
+                    raise ValueError(
+                        f'Credential-free Git URLs are unsupported for {provider.value}'
+                    )
                 if provider == ProviderType.GITLAB:
                     remote_url = (
                         f'{protocol}://oauth2:{token_value}@{domain}/{repo_name}.git'

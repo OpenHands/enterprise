@@ -13,6 +13,10 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
 
+from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.user_auth import get_user_id
 from openhands.sdk.settings import ConversationSettings, OpenHandsAgentSettings
 from server.licensing.limits import OrgLimitReachedError
@@ -47,10 +51,13 @@ from server.routes.orgs import (
     org_conversation_service_dependency,
     org_router,
     remove_org_member,
+    update_org,
     update_org_defaults_settings,
     update_org_member,
 )
 from storage.org import Org
+from storage.org_member import OrgMember
+from storage.role import Role
 
 # Test user ID constant (must be a valid UUID string)
 TEST_USER_ID = str(uuid.uuid4())
@@ -354,6 +361,43 @@ async def test_create_org_invalid_email(mock_app, grant_create_organization):
 
     # Assert
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('contact_email', [None, ''], ids=['null', 'empty'])
+async def test_create_org_still_requires_contact_email(
+    mock_app, grant_create_organization, contact_email
+):
+    """
+    GIVEN: A create request whose contact_email is null or empty
+    WHEN: POST /api/organizations is called
+    THEN: 422 and no org is created; organization responses may carry a null
+        contact_email, but creating one still requires an address
+    """
+    # Arrange
+    request_data = {
+        'name': 'Test Organization',
+        'contact_name': 'John Doe',
+        'contact_email': contact_email,
+    }
+
+    with patch(
+        'server.routes.orgs.OrgService.create_org_with_owner',
+        AsyncMock(),
+    ) as create_org_mock:
+        client = TestClient(mock_app)
+
+        # Act
+        response = client.post('/api/organizations', json=request_data)
+        missing_response = client.post(
+            '/api/organizations',
+            json={'name': 'Test Organization', 'contact_name': 'John Doe'},
+        )
+
+    # Assert
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert missing_response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    create_org_mock.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1718,6 +1762,77 @@ async def test_list_user_orgs_all_fields_present(mock_app_list):
         assert org_data['credits'] is None
 
 
+@pytest.mark.asyncio
+async def test_list_user_orgs_with_null_contact_email_returns_all_workspaces(
+    mock_app_list, session_maker, async_session_maker, create_org, create_user
+):
+    """
+    GIVEN: A user with a personal workspace whose contact_email is NULL in the
+        database, and a shared workspace that is the selected org
+    WHEN: GET /api/organizations is called against the real route, service and
+        store
+    THEN: 200 with both workspaces, and the missing email is returned as null
+        rather than failing the whole list
+    """
+    # Arrange: rows in the real database, as on an install where the personal
+    # workspace's contact email was never set.
+    user_id = uuid.UUID(mock_app_list.state.test_user_id)
+    personal_org = create_org(
+        id=user_id,
+        name='personal-workspace',
+        contact_name='Personal User',
+        contact_email=None,
+    )
+    shared_org = create_org(
+        name='shared-workspace',
+        contact_name='Shared Contact',
+        contact_email='shared@example.com',
+    )
+    create_user(id=user_id, current_org_id=shared_org.id)
+    with session_maker() as session:
+        owner_role = Role(name='owner', rank=10)
+        session.add(owner_role)
+        session.flush()
+        for org in (personal_org, shared_org):
+            session.add(
+                OrgMember(
+                    org_id=org.id,
+                    user_id=user_id,
+                    role_id=owner_role.id,
+                    status='active',
+                    llm_api_key='synthetic-test-key',
+                )
+            )
+        session.commit()
+
+    with (
+        patch('storage.user_store.a_session_maker', async_session_maker),
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch('server.routes.orgs._hide_personal_workspaces', return_value=False),
+    ):
+        client = TestClient(mock_app_list)
+
+        # Act
+        response = client.get('/api/organizations')
+
+    # Assert
+    assert response.status_code == status.HTTP_200_OK, response.text
+    response_data = response.json()
+    assert response_data['current_org_id'] == str(shared_org.id)
+    items_by_id = {item['id']: item for item in response_data['items']}
+    assert set(items_by_id) == {str(personal_org.id), str(shared_org.id)}
+
+    personal = items_by_id[str(personal_org.id)]
+    assert personal['is_personal'] is True
+    assert 'contact_email' in personal
+    assert personal['contact_email'] is None
+    assert personal['contact_name'] == 'Personal User'
+
+    shared = items_by_id[str(shared_org.id)]
+    assert shared['is_personal'] is False
+    assert shared['contact_email'] == 'shared@example.com'
+
+
 @pytest.fixture
 def mock_app_with_get_user_id(app_db_session):
     """Create a test FastAPI app with organization routes and mocked get_user_id auth."""
@@ -1892,6 +2007,50 @@ async def test_update_org_defaults_settings_forwards_through_org_service():
         user_id=TEST_USER_ID,
     )
     assert response.agent_settings.llm.model == 'openhands/claude-3.5-sonnet'
+
+
+_SYNTHETIC_INTERNAL_DETAIL = 'internal: org 7f3c row conversation_settings={...}'
+
+
+@pytest.mark.asyncio
+async def test_update_org_defaults_settings_verification_refusal_uses_static_detail():
+    """A Require-confirmation refusal returns 422 with fixed admin copy, never
+    the exception's own text."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_defaults_settings(
+                org_id=uuid.uuid4(),
+                settings=OrgUpdate(require_verification_confirmation=True),
+                user_id=TEST_USER_ID,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_update_org_verification_refusal_uses_static_detail():
+    """Same boundary on PATCH /api/organizations/{org_id}: 422, fixed copy, not
+    the 404 not-found mapping the ValueError base class would get."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org(
+                org_id=uuid.uuid4(),
+                update_data=OrgUpdate(
+                    conversation_settings_diff={'confirmation_mode': False}
+                ),
+                user_id=TEST_USER_ID,
+                settings_store=None,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
 
 
 @pytest.mark.asyncio

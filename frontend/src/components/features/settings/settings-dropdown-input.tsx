@@ -9,7 +9,7 @@ import { heroUiAutocompleteSelectorButtonClassName } from "#/ui/combobox-caret";
 interface SettingsDropdownInputProps {
   testId: string;
   name: string;
-  items: { key: React.Key; label: string }[];
+  items: { key: React.Key; label: string; description?: string }[];
   label?: ReactNode;
   wrapperClassName?: string;
   placeholder?: string;
@@ -97,7 +97,13 @@ export function SettingsDropdownInput({
         startContent={startContent || null}
       >
         {(item) => (
-          <AutocompleteItem key={item.key}>{item.label}</AutocompleteItem>
+          <AutocompleteItem
+            key={item.key}
+            description={item.description}
+            classNames={{ description: "whitespace-normal text-muted" }}
+          >
+            {item.label}
+          </AutocompleteItem>
         )}
       </Autocomplete>
     </label>

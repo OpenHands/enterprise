@@ -3,6 +3,8 @@ import json
 import logging
 import time
 from abc import ABC, abstractmethod
+from enum import StrEnum
+from typing import ClassVar
 
 import httpx
 
@@ -15,6 +17,7 @@ from openhands.app_server.sandbox.sandbox_models import (
     SandboxStartedBy,
     SandboxStatus,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
 from openhands.app_server.services.injector import Injector
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
@@ -204,8 +207,32 @@ def _start_failure_error(sandbox_id: str, detail: str | None) -> SandboxError:
     return SandboxError(f'{message} (reference: {sandbox_id})')
 
 
+class SandboxResumeOutcome(StrEnum):
+    """What a resume request actually did, decided where the runtime state is
+    read (OHE-4328).
+
+    ``ALREADY_ACTIVE``: the runtime was already starting or running (or a
+    concurrent resume won the transition), so this request changed nothing:
+    same pod, same session key. ``RESUMED``: this request moved a paused or
+    errored runtime to starting, so it runs on a new pod. ``NOT_FOUND``: the
+    sandbox or its runtime is gone.
+    """
+
+    NOT_FOUND = 'not_found'
+    ALREADY_ACTIVE = 'already_active'
+    RESUMED = 'resumed'
+
+
 class SandboxService(ABC):
     """Service for accessing sandboxes in which conversations may be run."""
+
+    #: Whether this backend can start a sandbox in an egress group (PRD-224):
+    #: True for runtime-api, False for a backend known not to, None when not
+    #: declared. Only False lets a launch whose Agent Profile names a sandbox
+    #: spec that no longer resolves fall back to the default, as before egress
+    #: groups; True and None refuse it, since the lost spec may have been
+    #: grouped. Explicit sandbox spec ids are never relaxed.
+    egress_group_support: ClassVar[bool | None] = None
 
     @abstractmethod
     async def search_sandboxes(
@@ -218,6 +245,16 @@ class SandboxService(ABC):
     @abstractmethod
     async def get_sandbox(self, sandbox_id: str) -> SandboxInfo | None:
         """Get a single sandbox. Return None if the sandbox was not found."""
+
+    async def get_verified_egress_group(self, sandbox_id: str) -> str | None:
+        """The egress group the sandbox was created in (PRD-224).
+
+        Read from the backend's own records, never from a caller. Only the
+        runtime-api backend can create a sandbox in a group; every other
+        backend's sandboxes have none. A backend that cannot verify the group
+        raises ``SandboxError`` (409) rather than guess.
+        """
+        return None
 
     @abstractmethod
     async def get_sandbox_by_session_api_key(
@@ -255,6 +292,7 @@ class SandboxService(ABC):
         sandbox_id: str | None = None,
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> SandboxInfo:
         """Begin the process of starting a sandbox.
 
@@ -266,6 +304,11 @@ class SandboxService(ABC):
         top of the spec's ``initial_env``. It is for internal callers only (the
         public start endpoint never passes it); values take precedence over the
         spec's defaults for the same key.
+
+        ``profile_sandbox`` is the image of the Agent Profile a conversation
+        launch already resolved; ``None`` means no launch did, so the user's
+        effective profile is looked up. It ranks below an explicit
+        ``sandbox_spec_id``.
 
         ``started_by`` is recorded on the sandbox. The public start endpoint
         leaves the default, ``SANDBOX_API``; the app conversation service passes
@@ -283,6 +326,19 @@ class SandboxService(ABC):
         exists but cannot be resumed from its current state, or 502 when the
         backing runtime API fails.
         """
+
+    async def resume_sandbox_with_outcome(
+        self, sandbox_id: str
+    ) -> SandboxResumeOutcome:
+        """``resume_sandbox``, reporting whether this call changed the runtime.
+
+        Backends that cannot tell a no-op from a real resume report every
+        success as ``RESUMED``, so callers treat it as a pod change (the safe
+        reading). Raises like ``resume_sandbox``.
+        """
+        if await self.resume_sandbox(sandbox_id):
+            return SandboxResumeOutcome.RESUMED
+        return SandboxResumeOutcome.NOT_FOUND
 
     async def wait_for_sandbox_running(
         self,

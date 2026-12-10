@@ -11,6 +11,10 @@ from sqlalchemy.exc import IntegrityError
 from openhands.analytics import get_analytics_service
 from openhands.app_server.settings.settings_models import agent_llm
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.user_auth import get_user_id, get_user_settings_store
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import (
@@ -28,6 +32,7 @@ from server.routes.org_models import (
     GitOrgClaimResponse,
     InsufficientPermissionError,
     InvalidRoleError,
+    InvalidSandboxSpecError,
     LastOwnerError,
     LiteLLMIntegrationError,
     MemberUpdateError,
@@ -420,6 +425,7 @@ async def update_org_defaults_settings(
             'conversation_settings_diff',
             'search_api_key',
             'llm_api_key',
+            'require_verification_confirmation',
         }
         invalid_fields = settings.updated_fields() - allowed_fields
         if invalid_fields:
@@ -450,6 +456,11 @@ async def update_org_defaults_settings(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(e),
+        ) from e
+    except VerificationRequirementError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=ADMIN_VERIFICATION_REQUIRED_MESSAGE,
         ) from e
     except OrgDatabaseError:
         logger.exception(
@@ -945,6 +956,12 @@ async def update_org(
 
         return OrgResponse.from_org(updated_org, credits=credits, user_id=user_id)
 
+    except VerificationRequirementError as e:
+        # A ValueError subclass: handled before the not-found mapping below.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+        ) from e
     except ValueError as e:
         # Organization not found
         raise HTTPException(
@@ -954,6 +971,11 @@ async def update_org(
     except OrgNameExistsError as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(e),
+        ) from e
+    except InvalidSandboxSpecError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(e),
         ) from e
     except PermissionError as e:
@@ -2034,7 +2056,8 @@ async def list_org_conversations(
         str,
         Query(
             title='Field to sort by',
-            description='Options: created_at, updated_at, llm_model, accumulated_cost, title',
+            description='Options: created_at, updated_at, llm_model, accumulated_cost, '
+            'title, user_email, total_tokens, duration, agent, trigger',
         ),
     ] = 'updated_at',
     sort_order: Annotated[
@@ -2104,7 +2127,8 @@ async def list_org_conversations(
     Args:
         org_id: Organization UUID
         search: Search text matching conversation name, creator name, email, or sandbox ID
-        sort_by: Field to sort by (created_at, updated_at, llm_model, accumulated_cost, title)
+        sort_by: Field to sort by (created_at, updated_at, llm_model, accumulated_cost,
+            title, user_email, total_tokens, duration, agent, trigger)
         sort_order: Sort order (desc or asc)
         execution_status: Filter by execution status (idle, running, paused, finished, error, stuck)
         sandbox_status: Filter by sandbox status (STARTING, RUNNING, PAUSED, ERROR, MISSING)
