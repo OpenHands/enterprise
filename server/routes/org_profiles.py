@@ -121,6 +121,13 @@ class SaveProfileRequest(BaseModel):
     # Set when the caller has no new key (UI key field left blank), so an
     # existing profile's stored key survives instead of the snapshotted one.
     preserve_existing_api_key: bool = False
+    # Set by the org Settings → LLM edit form, which cannot show object fields
+    # and so omits ``llm`` (the profile is snapshotted from the org defaults it
+    # just patched). With ``llm`` omitted and the profile already stored, keeps
+    # its own ``extra_headers`` instead of the org defaults' while its
+    # destination (provider, base URL, connection) is unchanged. Ignored when
+    # ``llm`` is given: an explicit body is authoritative.
+    preserve_existing_extra_headers: bool = False
 
 
 class RenameProfileRequest(BaseModel):
@@ -179,6 +186,14 @@ def _resolve_provider_connection(org: Org, llm: LLM) -> LLM:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.profile_detail,
         ) from exc
+
+
+def _llm_destination(llm: LLM) -> tuple[str, str | None, str | None]:
+    """Where ``llm``'s requests (and so its ``extra_headers``) are sent:
+    the model's provider prefix, the base URL and the provider connection."""
+    provider = llm.model.split('/', 1)[0] if '/' in llm.model else ''
+    base_url = (llm.base_url or '').strip().rstrip('/') or None
+    return provider, base_url, llm.provider_connection_id or None
 
 
 def _load_profiles(org: Org) -> LLMProfiles:
@@ -354,6 +369,17 @@ async def save_profile(
         ):
             # An explicit save is a concrete choice, even when Canvas omits the URL.
             llm = llm.model_copy(update={'base_url': constants.LITE_LLM_API_URL})
+        if (
+            request.preserve_existing_extra_headers
+            and request.llm is None
+            and existing is not None
+            and _llm_destination(existing) == _llm_destination(llm)
+        ):
+            # Keep only this profile's own stored headers (even "none"), and
+            # only while requests still go where they went: headers can carry
+            # gateway credentials, so a provider/base URL/connection change
+            # falls back to the snapshot. An explicit ``llm`` is authoritative.
+            llm = llm.model_copy(update={'extra_headers': existing.extra_headers})
         include_secrets = request.include_secrets and (
             managed_llm_key_config_from_model(
                 llm.model, llm.base_url, getattr(llm, 'provider_connection_id', None)

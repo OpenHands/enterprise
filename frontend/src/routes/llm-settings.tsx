@@ -168,6 +168,10 @@ export function LlmSettingsScreen({
   // Whether the user typed a new API key this save — drives the backend's
   // preserve_existing_api_key so a blank key field keeps the profile's key.
   const lastSavedApiKeyTypedRef = React.useRef(false);
+  // Whether this save edited an existing org profile. The org form can't
+  // show object fields (e.g. extra_headers), so the backend must keep the
+  // edited profile's own values instead of snapshotting the org defaults'.
+  const lastSaveWasOrgProfileEditRef = React.useRef(false);
 
   const saveProfile = useSaveLlmProfile();
   const activateProfile = useActivateLlmProfile();
@@ -803,6 +807,8 @@ export function LlmSettingsScreen({
           : "";
       lastSavedApiKeyTypedRef.current =
         !shouldUseOpenHandsKey && typedApiKey.length > 0;
+      lastSaveWasOrgProfileEditRef.current =
+        scope === "org" && profileFormMode === "edit";
 
       return { agent_settings_diff: agentSettings };
     },
@@ -867,7 +873,14 @@ export function LlmSettingsScreen({
           preserve_existing_api_key: !lastSavedApiKeyTypedRef.current,
         };
         if (useOrgHooks) {
-          await saveOrgProfile.mutateAsync({ name, request });
+          await saveOrgProfile.mutateAsync({
+            name,
+            // Editing keeps the profile's own object fields (extra_headers),
+            // which the org form can't show and so never puts in the defaults.
+            request: lastSaveWasOrgProfileEditRef.current
+              ? { ...request, preserve_existing_extra_headers: true }
+              : request,
+          });
           await activateOrgProfile.mutateAsync(name);
           notifySuperAdminSetupStep("add-llm");
         } else {

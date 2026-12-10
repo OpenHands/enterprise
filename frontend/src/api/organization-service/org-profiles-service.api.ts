@@ -19,6 +19,10 @@ export interface SaveOrgLlmProfileRequest {
   // True when the user typed no new key, so the backend keeps the profile's
   // stored key instead of snapshotting the active settings' key.
   preserve_existing_api_key?: boolean;
+  // True when editing an existing profile from the org LLM form, which can't
+  // show object fields: with `llm` omitted, the backend keeps the profile's
+  // own extra_headers (not the org defaults') if its destination is unchanged.
+  preserve_existing_extra_headers?: boolean;
   llm?: {
     model: string;
     base_url?: string | null;
