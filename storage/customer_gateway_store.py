@@ -13,7 +13,10 @@ from uuid import UUID
 from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from storage.customer_gateway import CustomerGatewayMemberCredential
+from storage.customer_gateway import (
+    CustomerGatewayMemberCredential,
+    CustomerGatewayOrgConfig,
+)
 from storage.database import a_session_maker
 from storage.encrypt_utils import decrypt_value, encrypt_value
 from storage.gateway_config import StoredGatewayConfig
@@ -114,7 +117,7 @@ class CustomerGatewayStore:
         stmt = insert(table).values(
             **values, enabled_since=func.now() if enabled else None
         )
-        stmt = stmt.on_conflict_do_update(
+        upsert = stmt.on_conflict_do_update(
             index_elements=['org_id'],
             set_={
                 **{k: v for k, v in values.items() if k != 'org_id'},
@@ -125,9 +128,31 @@ class CustomerGatewayStore:
                     else_=table.enabled_since,
                 ),
             },
+        ).returning(table.enabled_since)
+        # Code from before migration 241 reads only the legacy table, so it must stay
+        # identical until dropped; otherwise a rollback re-enables a disabled gateway.
+        legacy = CustomerGatewayOrgConfig
+        legacy_values = dict(
+            gateway_id=gateway_id,
+            profile=profile,
+            enabled=enabled,
+            updated_by=actor,
         )
         async with a_session_maker() as session:
-            await session.execute(stmt)
+            enabled_since = (await session.execute(upsert)).scalar_one()
+            legacy_stmt = insert(legacy).values(
+                org_id=org_id, enabled_since=enabled_since, **legacy_values
+            )
+            await session.execute(
+                legacy_stmt.on_conflict_do_update(
+                    index_elements=['org_id'],
+                    set_={
+                        **legacy_values,
+                        'enabled_since': enabled_since,
+                        'updated_at': func.now(),
+                    },
+                )
+            )
             await session.commit()
         _audit(
             'org_gateway_set',
