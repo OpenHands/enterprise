@@ -10,7 +10,7 @@ This module tests the JWT service functionality including:
 
 import hashlib
 import json
-from base64 import b64encode
+from base64 import urlsafe_b64encode
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
@@ -713,7 +713,7 @@ class TestEncryptDecryptValue:
     def test_decrypt_legacy_fernet_value(self, jwt_service, sample_keys):
         """decrypt_value handles data encrypted with the legacy Fernet scheme."""
         secret = sample_keys[1].key.get_secret_value()  # key2 (default)
-        fernet_key = b64encode(hashlib.sha256(secret.encode()).digest())
+        fernet_key = urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
         f = Fernet(fernet_key)
         plaintext = 'legacy-encrypted-token'
         # Fernet.encrypt() returns base64-encoded bytes, decode to string
@@ -725,7 +725,7 @@ class TestEncryptDecryptValue:
     def test_decrypt_legacy_fernet_non_default_key(self, jwt_service, sample_keys):
         """decrypt_value falls through to a non-default key for Fernet."""
         secret = sample_keys[0].key.get_secret_value()  # key1 (not default)
-        fernet_key = b64encode(hashlib.sha256(secret.encode()).digest())
+        fernet_key = urlsafe_b64encode(hashlib.sha256(secret.encode()).digest())
         f = Fernet(fernet_key)
         plaintext = 'old-key-data'
         # Fernet.encrypt() returns base64-encoded bytes, decode to string
