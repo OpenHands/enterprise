@@ -104,6 +104,15 @@ def mock_final_metrics_persistence():
         yield snapshot
 
 
+@pytest.fixture(autouse=True)
+def mock_unload():
+    with patch(
+        'openhands.app_server.sandbox.remote_sandbox_service.unload_sandbox_conversations',
+        new_callable=AsyncMock,
+    ) as unload:
+        yield unload
+
+
 @pytest.fixture
 def remote_sandbox_service(
     mock_sandbox_spec_service, mock_user_context, mock_httpx_client, mock_db_session
@@ -126,7 +135,7 @@ def remote_sandbox_service(
 
 @pytest.mark.asyncio
 async def test_delete_preserves_known_cost_before_stopping_runtime(
-    remote_sandbox_service, mock_final_metrics_persistence
+    remote_sandbox_service, mock_final_metrics_persistence, mock_unload
 ):
     stored = create_stored_sandbox(session_api_key_hash='live-key-hash')
     runtime = create_runtime_data()
@@ -145,11 +154,15 @@ async def test_delete_preserves_known_cost_before_stopping_runtime(
         persisted['cost'] = 0.04
         order.append('cost-committed')
 
+    async def unload(*_):
+        assert stored.session_api_key_hash == 'live-key-hash'
+        order.append('conversations-unloaded')
+
     async def stop(*_, **__):
         # Observable regression: once stopped, only the persisted total remains.
         assert persisted['cost'] == 0.04
         assert stored.session_api_key_hash is None
-        assert order == ['cost-committed', 'key-revoked']
+        assert order == ['cost-committed', 'conversations-unloaded', 'key-revoked']
         order.append('runtime-stopped')
         return httpx.Response(
             200, request=httpx.Request('POST', 'https://runtime.test/stop')
@@ -157,9 +170,77 @@ async def test_delete_preserves_known_cost_before_stopping_runtime(
 
     remote_sandbox_service.db_session.commit.side_effect = revoke
     mock_final_metrics_persistence.side_effect = snapshot
+    mock_unload.side_effect = unload
     remote_sandbox_service.httpx_client.request.side_effect = stop
     assert await remote_sandbox_service.delete_sandbox('test-sandbox-123')
-    assert order == ['cost-committed', 'key-revoked', 'runtime-stopped']
+    assert order == [
+        'cost-committed',
+        'conversations-unloaded',
+        'key-revoked',
+        'runtime-stopped',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pause_unloads_conversations_before_revoking_the_key(
+    remote_sandbox_service, mock_unload
+):
+    stored = create_stored_sandbox(session_api_key_hash='live-key-hash')
+    runtime = create_runtime_data()
+    remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+    remote_sandbox_service._get_runtime = AsyncMock(return_value=runtime)
+    order = []
+
+    async def unload(*_):
+        assert stored.session_api_key_hash == 'live-key-hash'
+        order.append('conversations-unloaded')
+
+    async def pause(*_, **__):
+        assert stored.session_api_key_hash is None
+        order.append('runtime-paused')
+        return httpx.Response(
+            200, request=httpx.Request('POST', 'https://runtime.test/pause')
+        )
+
+    mock_unload.side_effect = unload
+    remote_sandbox_service.httpx_client.request.side_effect = pause
+    assert await remote_sandbox_service.pause_sandbox('test-sandbox-123')
+    assert order == ['conversations-unloaded', 'runtime-paused']
+    mock_unload.assert_awaited_once_with(
+        'test-sandbox-123', runtime, remote_sandbox_service.httpx_client
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['paused', 'stopped', 'error'])
+async def test_pause_skips_unload_for_a_runtime_that_is_not_running(
+    remote_sandbox_service, mock_unload, status
+):
+    remote_sandbox_service._get_stored_sandbox = AsyncMock(
+        return_value=create_stored_sandbox()
+    )
+    remote_sandbox_service._get_runtime = AsyncMock(
+        return_value=create_runtime_data(status=status)
+    )
+    remote_sandbox_service.httpx_client.request.return_value = httpx.Response(
+        200, request=httpx.Request('POST', 'https://runtime.test/pause')
+    )
+    await remote_sandbox_service.pause_sandbox('test-sandbox-123')
+    mock_unload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pause_revokes_the_key_when_the_runtime_lookup_fails(
+    remote_sandbox_service, mock_unload
+):
+    stored = create_stored_sandbox(session_api_key_hash='live-key-hash')
+    remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+    remote_sandbox_service._get_runtime = AsyncMock(
+        side_effect=httpx.HTTPError('runtime api down')
+    )
+    assert not await remote_sandbox_service.pause_sandbox('test-sandbox-123')
+    assert stored.session_api_key_hash is None
+    mock_unload.assert_not_awaited()
 
 
 @pytest.mark.asyncio
