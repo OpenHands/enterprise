@@ -1,4 +1,4 @@
-"""Real-DB test for migration 232: the access level of an API key."""
+"""Real-DB test for migration 240: the access level of an API key."""
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
@@ -15,7 +15,7 @@ def test_upgrade_leaves_existing_keys_without_an_access_level(
 ):
     # Arrange
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '239'
     )
     with engine.begin() as conn:
         conn.execute(
@@ -28,7 +28,7 @@ def test_upgrade_leaves_existing_keys_without_an_access_level(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '232'
+        test_database.server, test_database.name, 'upgrade', '240'
     )
 
     # Assert: no level means full access, so the key behaves as before
@@ -42,7 +42,7 @@ def test_downgrade_drops_the_access_level_column(
 ):
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '231'
+        test_database.server, test_database.name, 'downgrade', '239'
     )
 
     # Assert

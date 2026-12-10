@@ -4,8 +4,8 @@
 ``server/auth/access_levels.py``). Existing rows stay NULL, which means full
 access, so behaviour is unchanged for every key created before this migration.
 
-Revision ID: 232
-Revises: 231
+Revision ID: 240
+Revises: 239
 Create Date: 2026-12-05
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '232'
-down_revision: str | None = '231'
+revision: str = '240'
+down_revision: str | None = '239'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
