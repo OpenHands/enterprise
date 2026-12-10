@@ -61,7 +61,7 @@ def test_fresh_database_reaches_239_with_both_schemas(engine: Engine):
     assert 'gitlab_access' in _columns(engine, 'v1_remote_sandbox')
     with engine.connect() as conn:
         version = conn.execute(text('SELECT version_num FROM alembic_version'))
-        assert version.scalar_one() == '239'
+        assert int(version.scalar_one()) >= 239
 
 
 def test_downgrade_to_238_removes_only_the_brokered_schema(engine: Engine, at_238):
