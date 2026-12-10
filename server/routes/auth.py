@@ -1,5 +1,4 @@
 import base64
-import contextlib
 import json
 import re
 import uuid
@@ -52,7 +51,10 @@ from server.auth.cookie_chunking import (
 from server.auth.gitlab_sync import schedule_gitlab_repo_sync
 from server.auth.recaptcha_service import recaptcha_service
 from server.auth.saas_user_auth import SaasUserAuth
-from server.auth.terms_of_service import has_accepted_current_tos
+from server.auth.terms_of_service import (
+    current_terms_in_force,
+    has_accepted_current_tos,
+)
 from server.auth.token_manager import TokenManager
 from server.auth.user.user_authorizer import (
     UserAuthorizer,
@@ -67,12 +69,6 @@ from server.services.org_invitation_service import (
     OrgInvitationService,
     UserAlreadyMemberError,
 )
-from server.services.training_license_service import (
-    CreditSyncError,
-    TrainingLicenseService,
-    is_training_license_enabled,
-    is_training_license_offered,
-)
 from server.utils.rate_limit_utils import (
     RATE_LIMIT_AUTH_VERIFY_EMAIL_IP_SECONDS,
     RATE_LIMIT_AUTH_VERIFY_EMAIL_USER_SECONDS,
@@ -84,6 +80,7 @@ from storage.database import a_session_maker
 from storage.default_org_service import DefaultOrgBootstrapService
 from storage.instance_settings import InstanceSettings
 from storage.role import Role
+from storage.terms_acceptance import TermsAcceptance
 from storage.user import User
 from storage.user_store import UserStore
 
@@ -1118,6 +1115,12 @@ async def accept_tos(request: Request):
 
     # Get redirect URL from request body
     body = await request.json()
+    if not isinstance(body, dict) or not all(
+        body.get(field) is True for field in ('accepted_terms', 'acknowledged_privacy')
+    ):
+        return JSONResponse(
+            status_code=400, content={'error': 'Both acknowledgments are required'}
+        )
     web_url = get_web_url(request)
     redirect_url = body.get('redirect_url', str(web_url))
 
@@ -1136,24 +1139,23 @@ async def accept_tos(request: Request):
                 content={'error': 'User does not exist'},
             )
         first_acceptance = user.accepted_tos is None
+        # The rollout timestamp identifies the published Terms/Privacy pair.
+        version = current_terms_in_force()
+        session.add(
+            TermsAcceptance(
+                user_id=uuid.UUID(user_id),
+                accepted_at=accepted_tos,
+                document_version=version.isoformat() + 'Z'
+                if version
+                else 'pre-rollout',
+            )
+        )
         user.accepted_tos = accepted_tos
         # SaaS users consent to analytics via Terms of Service acceptance
         user.user_consents_to_analytics = True
         await session.commit()
 
         logger.info(f'User {user_id} accepted TOS')
-
-        training_license_opt_in = body.get('training_license_opt_in')
-        choice_allowed = (
-            is_training_license_offered()
-            if training_license_opt_in is True
-            else is_training_license_enabled()
-        )
-        if isinstance(training_license_opt_in, bool) and choice_allowed:
-            with contextlib.suppress(CreditSyncError):
-                await TrainingLicenseService.record_choice(
-                    user_id, training_license_opt_in, source='terms_of_service'
-                )
 
         if first_acceptance:
             try:

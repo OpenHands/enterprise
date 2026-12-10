@@ -20,9 +20,9 @@ from server.routes.auth import (
     _get_post_auth_redirect,
     accept_tos,
 )
-from server.services.training_license_service import CreditSyncError
 from storage.instance_settings import InstanceSettings
 from storage.role import Role
+from storage.terms_acceptance import TermsAcceptance
 from storage.user import User
 
 # --- Fixtures ---
@@ -56,7 +56,13 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
     email, mock_request, create_user, async_session_maker
 ):
     user = create_user(email=email)
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'https://example.com/'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'accepted_terms': True,
+            'acknowledged_privacy': True,
+            'redirect_url': 'https://example.com/',
+        }
+    )
     user_auth = MagicMock(spec=SaasUserAuth)
     user_auth.oauth_v2_cookie = True
     user_auth.get_user_id = AsyncMock(return_value=str(user.id))
@@ -76,6 +82,15 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
         response = await accept_tos(mock_request)
 
     assert response.status_code == 200
+    async with async_session_maker() as session:
+        record = (
+            await session.scalars(
+                select(TermsAcceptance).where(TermsAcceptance.user_id == user.id)
+            )
+        ).one()
+        stored_user = await session.get(User, user.id)
+        assert record.accepted_at == stored_user.accepted_tos
+        assert record.document_version
     analytics.track_user_signed_up.assert_called_once()
     analytics.set_person_properties.assert_called_once()
     properties = analytics.set_person_properties.call_args.kwargs['properties']
@@ -88,66 +103,6 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
         datetime.fromisoformat(properties['signed_up_at']).date()
         == datetime.now(timezone.utc).date()
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('body_opt_in', 'enabled', 'offered', 'recorded', 'credits_fail'),
-    [
-        (True, True, True, True, False),
-        (False, True, True, True, False),
-        (True, False, False, False, False),
-        (None, True, True, False, False),
-        (True, True, True, True, True),
-        (True, True, False, False, False),
-        (False, True, False, True, False),
-    ],
-)
-async def test_accept_tos_records_the_training_license_choice(
-    body_opt_in,
-    enabled,
-    offered,
-    recorded,
-    credits_fail,
-    mock_request,
-    create_user,
-    async_session_maker,
-):
-    user = create_user(email='member@example.com')
-    body = {'redirect_url': 'https://example.com/'}
-    if body_opt_in is not None:
-        body['training_license_opt_in'] = body_opt_in
-    mock_request.json = AsyncMock(return_value=body)
-    user_auth = MagicMock(spec=SaasUserAuth)
-    user_auth.oauth_v2_cookie = True
-    user_auth.get_user_id = AsyncMock(return_value=str(user.id))
-    record_choice = AsyncMock(
-        side_effect=CreditSyncError(str(user.id)) if credits_fail else None
-    )
-
-    with (
-        patch('server.routes.auth.get_user_auth', AsyncMock(return_value=user_auth)),
-        patch('server.routes.auth.a_session_maker', async_session_maker),
-        patch('server.routes.auth.get_web_url', return_value='https://example.com'),
-        patch('server.routes.auth.get_analytics_service', return_value=MagicMock()),
-        patch(
-            'server.routes.auth._get_post_auth_redirect',
-            AsyncMock(return_value='https://example.com/'),
-        ),
-        patch('server.auth.provider_identity.set_oauth_v2_cookie'),
-        patch('server.routes.auth.is_training_license_enabled', return_value=enabled),
-        patch('server.routes.auth.is_training_license_offered', return_value=offered),
-        patch('server.routes.auth.TrainingLicenseService.record_choice', record_choice),
-    ):
-        response = await accept_tos(mock_request)
-
-    assert response.status_code == 200
-    if recorded:
-        record_choice.assert_awaited_once_with(
-            str(user.id), body_opt_in, source='terms_of_service'
-        )
-    else:
-        record_choice.assert_not_awaited()
 
 
 def _super_admin_role_id(session_maker) -> int:
@@ -175,7 +130,13 @@ async def test_accept_tos_marks_the_first_super_admin_on_the_signup_event(
     )
     if first_super_admin:
         await _record_first_super_admin(async_session_maker, str(user.id))
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'https://example.com/'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'accepted_terms': True,
+            'acknowledged_privacy': True,
+            'redirect_url': 'https://example.com/',
+        }
+    )
     user_auth = MagicMock(spec=SaasUserAuth)
     user_auth.oauth_v2_cookie = True
     user_auth.get_user_id = AsyncMock(return_value=str(user.id))
@@ -410,3 +371,27 @@ class TestBuildCrossAppRedirectUrl:
         assert result == (
             'https://example.com/login?redirect=%2F%2Fevil.example.com%2Fautomations'
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'body',
+    [
+        {},
+        {'accepted_terms': True},
+        {'acknowledged_privacy': True},
+        {'accepted_terms': True, 'acknowledged_privacy': 'true'},
+    ],
+)
+async def test_incomplete_acceptance_does_not_write(mock_request, body):
+    auth = MagicMock(spec=SaasUserAuth)
+    auth.oauth_v2_cookie = True
+    auth.get_user_id = AsyncMock(return_value=str(uuid.uuid4()))
+    mock_request.json = AsyncMock(return_value=body)
+    with (
+        patch('server.routes.auth.get_user_auth', AsyncMock(return_value=auth)),
+        patch('server.routes.auth.a_session_maker') as sessions,
+    ):
+        response = await accept_tos(mock_request)
+    assert response.status_code == 400
+    sessions.assert_not_called()

@@ -29,19 +29,9 @@ vi.mock("react-router", async (importOriginal) => ({
 
 vi.mock("#/api/open-hands-axios", () => ({
   openHands: {
-    get: vi.fn(),
     post: vi.fn(),
   },
 }));
-
-const trainingLicenseStatus = (enabled: boolean) => ({
-  data: {
-    enabled,
-    opted_in: false,
-    credits_granted: false,
-    credit_amount: 100,
-  },
-});
 
 // The global mock of `t` drops interpolation values. Keep them, so a test can
 // check which product the heading names.
@@ -90,7 +80,6 @@ describe("AcceptTOS", () => {
     sessionStorage.clear();
     useSelectedOrganizationStore.setState({ organizationId: "test-org-id" });
     vi.stubGlobal("location", { href: "" });
-    vi.mocked(openHands.get).mockResolvedValue(trainingLicenseStatus(false));
   });
 
   afterEach(() => {
@@ -101,23 +90,27 @@ describe("AcceptTOS", () => {
   it("should render a TOS checkbox that is unchecked by default", () => {
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ });
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
 
     expect(checkbox).not.toBeChecked();
     expect(continueButton).toBeDisabled();
   });
 
-  it("should enable the continue button when the TOS checkbox is checked", async () => {
+  it("should enable the continue button only after both boxes are checked", async () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ });
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
 
     expect(continueButton).toBeDisabled();
 
     await user.click(checkbox);
+    expect(screen.getByRole("button", { name: "TOS$CONTINUE" })).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
+    );
 
     expect(continueButton).not.toBeDisabled();
   });
@@ -135,8 +128,12 @@ describe("AcceptTOS", () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ });
     await user.click(checkbox);
+    expect(screen.getByRole("button", { name: "TOS$CONTINUE" })).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
+    );
 
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
     await user.click(continueButton);
@@ -149,6 +146,8 @@ describe("AcceptTOS", () => {
     );
     expect(openHands.post).toHaveBeenCalledWith("/api/accept_tos", {
       redirect_url: "/dashboard",
+      accepted_terms: true,
+      acknowledged_privacy: true,
     });
   });
 
@@ -162,12 +161,17 @@ describe("AcceptTOS", () => {
     });
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
-    await user.click(screen.getByRole("checkbox"));
+    await user.click(screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ }));
+    await user.click(
+      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
+    );
     await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
 
     await new Promise(process.nextTick);
     expect(openHands.post).toHaveBeenCalledWith("/api/accept_tos", {
       redirect_url: "/dashboard",
+      accepted_terms: true,
+      acknowledged_privacy: true,
       signup_entry_source: "marketing_website",
       utm_source: "newsletter",
       utm_campaign: "launch",
@@ -184,8 +188,12 @@ describe("AcceptTOS", () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ });
     await user.click(checkbox);
+    expect(screen.getByRole("button", { name: "TOS$CONTINUE" })).toBeDisabled();
+    await user.click(
+      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
+    );
 
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
     await user.click(continueButton);
@@ -205,7 +213,10 @@ describe("AcceptTOS", () => {
 
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
-    await user.click(screen.getByRole("checkbox"));
+    await user.click(screen.getByRole("checkbox", { name: /TOS\$ACCEPT/ }));
+    await user.click(
+      screen.getByRole("checkbox", { name: /TOS\$ACKNOWLEDGE/ }),
+    );
     await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
     await new Promise(process.nextTick);
 
@@ -263,40 +274,4 @@ describe("AcceptTOS", () => {
       "https://www.openhands.dev/tos",
     );
   });
-
-  it.each([
-    [true, true],
-    [false, false],
-  ])(
-    "sends the training-license choice (checked: %s)",
-    async (check, optedIn) => {
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createSaasConfig("cloud"),
-      );
-      vi.mocked(openHands.get).mockResolvedValue(trainingLicenseStatus(true));
-      vi.mocked(openHands.post).mockResolvedValue({
-        data: { redirect_url: "/dashboard" },
-      });
-      const user = userEvent.setup();
-      render(<AcceptTOS />, { wrapper: createWrapper() });
-
-      const optIn = await screen.findByTestId("training-license-checkbox");
-      expect(optIn).not.toBeChecked();
-      if (check) {
-        await user.click(optIn);
-      }
-      const [tosCheckbox] = screen
-        .getAllByRole("checkbox")
-        .filter((box) => box !== optIn);
-      await user.click(tosCheckbox);
-      await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
-      await new Promise(process.nextTick);
-
-      expect(openHands.get).toHaveBeenCalledWith("/api/training-license");
-      expect(openHands.post).toHaveBeenCalledWith("/api/accept_tos", {
-        redirect_url: "/dashboard",
-        training_license_opt_in: optedIn,
-      });
-    },
-  );
 });

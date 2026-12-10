@@ -910,16 +910,6 @@ class LiteLlmManager:
                 )
 
     @staticmethod
-    async def is_free_tier_team(team_id: str) -> bool:
-        team = await LiteLlmManager.get_team(team_id)
-        if not team:
-            return False
-        free_models = await LiteLlmManager._resolve_free_llm_models()
-        return LiteLlmManager._is_free_tier_team_info(
-            team.get('team_info', {}), free_models
-        )
-
-    @staticmethod
     async def ensure_free_team_models(org_id: str) -> bool:
         """Repair a free-tier team whose ``models`` allowlist is missing the
         current $0-cost set (e.g. after ``deepseek-v4-flash`` joined

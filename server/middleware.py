@@ -23,6 +23,7 @@ from server.auth.saas_user_auth import (
     decode_oauth_v2_cookie,
     token_manager,
 )
+from server.auth.terms_of_service import session_predates_current_tos
 from server.constants import REQUIRE_VERIFIED_EMAILS
 from server.routes.auth import set_response_cookie
 from server.routes.oauth_v2 import _set_oauth_v2_cookie
@@ -209,24 +210,18 @@ class SetAuthCookieMiddleware:
             except Exception as e:
                 logger.warning(f'JWT decode error: {str(e)}')
                 raise AuthError('Invalid authentication token') from e
+            if session_predates_current_tos(decoded.get('iat')):
+                raise AuthError('The terms of service changed; sign in again')
         else:
-            # Don't fail an API call if the TOS has not been accepted.
-            # The user will accept the TOS the next time they login.
+            # Bearer authentication checks the account's persisted acceptance.
             accepted_tos = True
 
         # Reject only an explicit False (shown the TOS, declined). Users who
         # have not re-logged in since the last TOS change (accepted_tos is
         # None) are not logged out.
-        if accepted_tos is False and not self._allowed_before_tos(request):
+        if accepted_tos is False and request.url.path != '/api/accept_tos':
             logger.warning('User has not accepted the terms of service')
             raise TosNotAcceptedError
-
-    @staticmethod
-    def _allowed_before_tos(request: Request) -> bool:
-        path = request.url.path
-        return path == '/api/accept_tos' or (
-            path == '/api/training-license' and request.method == 'GET'
-        )
 
     def _should_attach(self, request: Request) -> bool:
         if request.method == 'OPTIONS':

@@ -114,10 +114,6 @@ from server.routes.super_admins import (  # noqa: E402
     super_admin_router,
 )
 from server.routes.tool_catalog import router as tool_catalog_router  # noqa: E402
-from server.routes.training_license import (  # noqa: E402
-    training_license_admin_router,
-    training_license_router,
-)
 from server.routes.user_app_settings import user_app_settings_router  # noqa: E402
 from server.routes.user_provisioning import (  # noqa: E402
     user_provisioning_router,
@@ -197,8 +193,6 @@ base_app.include_router(idp_invite_router)  # Super-admin-issued, expiring sign-
 base_app.include_router(oauth_v2_router)  # Phase 1 OAuth v2 routes (additive)
 base_app.include_router(saml_router)  # SAML SP login/ACS/metadata routes
 base_app.include_router(user_app_settings_router)  # Add routes for user app settings
-base_app.include_router(training_license_router)
-base_app.include_router(training_license_admin_router)
 base_app.include_router(
     billing_router
 )  # Add routes for credit management and Stripe payment integration

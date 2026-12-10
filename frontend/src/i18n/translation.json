@@ -10981,6 +10981,12 @@
     "uk": "Призупинити поточне завдання",
     "ca": "Posa en pausa la tasca actual"
   },
+  "TOS$ACKNOWLEDGE": {
+    "en": "I acknowledge the"
+  },
+  "TOS$DECLINE_EXPORT": {
+    "en": "If you decline, you cannot continue. To request an export of your existing account data, email"
+  },
   "TOS$ACCEPT": {
     "en": "I accept the",
     "ja": "私は",
@@ -45303,57 +45309,6 @@
     "de": "Org Owners and Admins get an Audit Log page under Settings. Events are recorded whether or not this is on.",
     "uk": "Org Owners and Admins get an Audit Log page under Settings. Events are recorded whether or not this is on.",
     "ca": "Org Owners and Admins get an Audit Log page under Settings. Events are recorded whether or not this is on."
-  },
-  "TRAINING_LICENSE$CHECKBOX_LABEL": {
-    "en": "Get ${{amount}} free credits and contribute to model training",
-    "ja": "${{amount}} の無料クレジットを受け取り、モデルのトレーニングに協力する",
-    "zh-CN": "获得 ${{amount}} 免费积分并为模型训练做出贡献",
-    "zh-TW": "獲得 ${{amount}} 免費點數並為模型訓練做出貢獻",
-    "ko-KR": "${{amount}} 무료 크레딧을 받고 모델 학습에 기여하기",
-    "no": "Få ${{amount}} i gratis kreditter og bidra til modelltrening",
-    "ar": "احصل على ${{amount}} من الأرصدة المجانية وساهم في تدريب النماذج",
-    "de": "${{amount}} Gratisguthaben erhalten und zum Modelltraining beitragen",
-    "fr": "Obtenir ${{amount}} de crédits gratuits et contribuer à l'entraînement des modèles",
-    "it": "Ottieni ${{amount}} di crediti gratuiti e contribuisci all'addestramento dei modelli",
-    "pt": "Ganhe ${{amount}} em créditos gratuitos e contribua com o treinamento de modelos",
-    "es": "Obtén ${{amount}} en créditos gratuitos y contribuye al entrenamiento de modelos",
-    "ca": "Obtén ${{amount}} en crèdits gratuïts i contribueix a l'entrenament de models",
-    "tr": "${{amount}} ücretsiz kredi kazanın ve model eğitimine katkıda bulunun",
-    "uk": "Отримати ${{amount}} безкоштовних кредитів і зробити внесок у навчання моделей"
-  },
-  "TRAINING_LICENSE$SETTINGS_DESCRIPTION": {
-    "en": "Turning this on adds ${{amount}} in promotional credits to your account; turning it off subtracts the promotional credits and stops data licensing for future content.",
-    "ja": "オンにすると ${{amount}} のプロモーションクレジットがアカウントに追加されます。オフにするとプロモーションクレジットが差し引かれ、今後のコンテンツのデータライセンスが停止されます。",
-    "zh-CN": "开启后将向您的账户添加 ${{amount}} 促销积分；关闭后将扣除促销积分，并停止对未来内容的数据授权。",
-    "zh-TW": "開啟後將向您的帳戶新增 ${{amount}} 促銷點數；關閉後將扣除促銷點數，並停止對未來內容的資料授權。",
-    "ko-KR": "켜면 계정에 ${{amount}} 프로모션 크레딧이 추가되고, 끄면 프로모션 크레딧이 차감되며 이후 콘텐츠에 대한 데이터 라이선스가 중단됩니다.",
-    "no": "Når dette slås på, legges ${{amount}} i kampanjekreditter til kontoen din; når det slås av, trekkes kampanjekredittene fra og datalisensiering stoppes for fremtidig innhold.",
-    "ar": "يؤدي تشغيل هذا الخيار إلى إضافة ${{amount}} من الأرصدة الترويجية إلى حسابك؛ ويؤدي إيقافه إلى خصم الأرصدة الترويجية وإيقاف ترخيص البيانات للمحتوى المستقبلي.",
-    "de": "Beim Einschalten werden deinem Konto ${{amount}} Aktionsguthaben gutgeschrieben; beim Ausschalten wird das Aktionsguthaben abgezogen und die Datenlizenzierung für künftige Inhalte beendet.",
-    "fr": "L'activer ajoute ${{amount}} de crédits promotionnels à votre compte ; le désactiver retire les crédits promotionnels et met fin à la licence des données pour les contenus futurs.",
-    "it": "Attivandolo vengono aggiunti ${{amount}} di crediti promozionali al tuo account; disattivandolo i crediti promozionali vengono sottratti e la licenza dei dati per i contenuti futuri viene interrotta.",
-    "pt": "Ativar adiciona ${{amount}} em créditos promocionais à sua conta; desativar subtrai os créditos promocionais e interrompe o licenciamento de dados para conteúdos futuros.",
-    "es": "Activarlo añade ${{amount}} en créditos promocionales a tu cuenta; desactivarlo resta los créditos promocionales y detiene la licencia de datos para el contenido futuro.",
-    "ca": "Activar-ho afegeix ${{amount}} en crèdits promocionals al teu compte; desactivar-ho resta els crèdits promocionals i atura la llicència de dades per al contingut futur.",
-    "tr": "Bunu açmak hesabınıza ${{amount}} promosyon kredisi ekler; kapatmak promosyon kredilerini düşer ve gelecekteki içerik için veri lisanslamasını durdurur.",
-    "uk": "Увімкнення додає ${{amount}} промокредитів на ваш рахунок; вимкнення списує промокредити та припиняє ліцензування даних для майбутнього контенту."
-  },
-  "TRAINING_LICENSE$SETTINGS_TITLE": {
-    "en": "Allow model training and receive ${{amount}} free credits",
-    "ja": "モデルのトレーニングを許可して ${{amount}} の無料クレジットを受け取る",
-    "zh-CN": "允许模型训练并获得 ${{amount}} 免费积分",
-    "zh-TW": "允許模型訓練並獲得 ${{amount}} 免費點數",
-    "ko-KR": "모델 학습을 허용하고 ${{amount}} 무료 크레딧 받기",
-    "no": "Tillat modelltrening og motta ${{amount}} i gratis kreditter",
-    "ar": "السماح بتدريب النماذج والحصول على ${{amount}} من الأرصدة المجانية",
-    "de": "Modelltraining erlauben und ${{amount}} Gratisguthaben erhalten",
-    "fr": "Autoriser l'entraînement des modèles et recevoir ${{amount}} de crédits gratuits",
-    "it": "Consenti l'addestramento dei modelli e ricevi ${{amount}} di crediti gratuiti",
-    "pt": "Permitir o treinamento de modelos e receber ${{amount}} em créditos gratuitos",
-    "es": "Permitir el entrenamiento de modelos y recibir ${{amount}} en créditos gratuitos",
-    "ca": "Permetre l'entrenament de models i rebre ${{amount}} en crèdits gratuïts",
-    "tr": "Model eğitimine izin verin ve ${{amount}} ücretsiz kredi alın",
-    "uk": "Дозволити навчання моделей і отримати ${{amount}} безкоштовних кредитів"
   },
   "SUPER_ADMIN$NAV_PROXY_ALLOWLIST": {
     "en": "Proxy allowlist",

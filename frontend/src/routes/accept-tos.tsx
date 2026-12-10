@@ -8,12 +8,13 @@ import { BrandButton } from "#/components/features/settings/brand-button";
 import { ModalBackdrop } from "#/components/shared/modals/modal-backdrop";
 import {
   ENTERPRISE_TERMS_OF_SERVICE_URL,
+  PRIVACY_POLICY_URL,
   TERMS_OF_SERVICE_URL,
 } from "#/constants/legal-links";
 import { useAcceptTos } from "#/hooks/mutation/use-accept-tos";
 import { useAppMode } from "#/hooks/use-app-mode";
-import { useTrainingLicense } from "#/hooks/query/use-training-license";
 
+const SUPPORT_EMAIL = "contact@all-hands.dev";
 const CLOUD_PRODUCT_NAME = "OpenHands Cloud";
 const ENTERPRISE_PRODUCT_NAME = "OpenHands Enterprise";
 
@@ -21,12 +22,13 @@ export default function AcceptTOS() {
   const { t } = useTranslation();
   const [searchParams] = useSearchParams();
   const [isTosAccepted, setIsTosAccepted] = React.useState(false);
+  const [privacyAcknowledged, setPrivacyAcknowledged] = React.useState(false);
   const { isEnterpriseCloud, isEnterpriseSelfHosted } = useAppMode();
 
   const redirectUrl = searchParams.get("redirect_url") || "/";
 
   const { mutate: acceptTOS, isPending: isSubmitting } = useAcceptTos();
-  const { data: trainingLicense } = useTrainingLicense();
+  const canContinue = isTosAccepted && privacyAcknowledged && !isSubmitting;
 
   // Name the product the terms cover. Until the web-client config is in the
   // cache (or on a backend that reports no deployment_mode) keep the generic
@@ -41,21 +43,9 @@ export default function AcceptTOS() {
     ? ENTERPRISE_TERMS_OF_SERVICE_URL
     : TERMS_OF_SERVICE_URL;
 
-  const offersTrainingLicense =
-    !!trainingLicense?.enabled &&
-    !trainingLicense.opted_in &&
-    trainingLicense.credit_amount > 0;
-  const [isTrainingLicenseChecked, setIsTrainingLicenseChecked] =
-    React.useState(false);
-
   const handleAcceptTOS = () => {
-    if (isTosAccepted && !isSubmitting) {
-      acceptTOS({
-        redirectUrl,
-        trainingLicenseOptIn: offersTrainingLicense
-          ? isTrainingLicenseChecked
-          : undefined,
-      });
+    if (canContinue) {
+      acceptTOS({ redirectUrl });
     }
   };
 
@@ -82,34 +72,33 @@ export default function AcceptTOS() {
           onChange={() => setIsTosAccepted((prev) => !prev)}
         />
 
-        {offersTrainingLicense && (
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              data-testid="training-license-checkbox"
-              checked={isTrainingLicenseChecked}
-              onChange={() => setIsTrainingLicenseChecked((prev) => !prev)}
-            />
-            <span>
-              {t(I18nKey.TRAINING_LICENSE$CHECKBOX_LABEL, {
-                amount: trainingLicense.credit_amount,
-              })}{" "}
-              (
-              <a
-                href={TERMS_OF_SERVICE_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline underline-offset-2 text-blue-500 hover:text-blue-700"
-              >
-                {t(I18nKey.CTA$LEARN_MORE)}
-              </a>
-              )
-            </span>
-          </label>
-        )}
-
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={privacyAcknowledged}
+            onChange={(event) => setPrivacyAcknowledged(event.target.checked)}
+          />
+          <span>
+            {t(I18nKey.TOS$ACKNOWLEDGE)}{" "}
+            <a
+              href={PRIVACY_POLICY_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline underline-offset-2 text-blue-500 hover:text-blue-700"
+            >
+              {t(I18nKey.COMMON$PRIVACY_POLICY)}
+            </a>
+          </span>
+        </label>
+        <p className="text-sm">
+          {t(I18nKey.TOS$DECLINE_EXPORT)}{" "}
+          <a className="underline" href={`mailto:${SUPPORT_EMAIL}`}>
+            {SUPPORT_EMAIL}
+          </a>
+          .
+        </p>
         <BrandButton
-          isDisabled={!isTosAccepted || isSubmitting}
+          isDisabled={!canContinue}
           type="button"
           variant="primary"
           onClick={handleAcceptTOS}

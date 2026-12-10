@@ -46,14 +46,6 @@ class User(Base):
         DateTime(timezone=True), nullable=True
     )
     accepted_tos: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    training_credits_granted_at: Mapped[datetime | None] = mapped_column(
-        DateTime, nullable=True
-    )
-    training_credits_spend_at_grant: Mapped[float | None] = mapped_column(nullable=True)
-    training_credits_used: Mapped[float] = mapped_column(
-        nullable=False, default=0.0, server_default='0'
-    )
-    training_credits_from_free_tier: Mapped[bool | None] = mapped_column(nullable=True)
     first_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     enable_sound_notifications: Mapped[bool | None] = mapped_column(nullable=True)

@@ -51,7 +51,11 @@ from server.auth.constants import (
     is_oauth_v2_login_enabled,
 )
 from server.auth.cookie_chunking import read_chunked_cookie
-from server.auth.terms_of_service import session_predates_current_tos
+from server.auth.terms_of_service import (
+    current_terms_in_force,
+    has_accepted_current_tos,
+    session_predates_current_tos,
+)
 from server.auth.token_manager import TokenManager
 from server.logger import logger
 from server.rate_limit import RateLimiter, create_redis_rate_limiter
@@ -1628,6 +1632,12 @@ async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
         if not validation_result:
             return None
         user = await _require_active_user(validation_result.user_id)
+        if (
+            user.account_type != ACCOUNT_TYPE_SERVICE
+            and current_terms_in_force() is not None
+            and not has_accepted_current_tos(user.accepted_tos)
+        ):
+            raise AuthError('Sign in to accept the updated terms before using API keys')
         # A key bound to an org the user is not a member of (e.g. removed
         # since the key was minted) does not authenticate. Super roles are
         # exempt: they may bind keys to orgs they have not joined (see

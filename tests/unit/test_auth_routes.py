@@ -2963,6 +2963,8 @@ async def test_accept_tos_tracks_only_first_signup_with_validated_entry(mock_req
     auth.idp_refresh_token_expires_at = None
     mock_request.json = AsyncMock(
         return_value={
+            'accepted_terms': True,
+            'acknowledged_privacy': True,
             'redirect_url': '/offline',
             'signup_entry_source': 'local_canvas',
             'utm_source': 'newsletter',
@@ -3024,7 +3026,13 @@ async def test_accept_tos_stores_timezone_naive_datetime(mock_request):
     mock_user_auth.refresh_token = SecretStr('test_refresh_token')
     mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'http://example.com'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'accepted_terms': True,
+            'acknowledged_privacy': True,
+            'redirect_url': 'http://example.com',
+        }
+    )
 
     with (
         patch(
@@ -3077,7 +3085,13 @@ async def test_accept_tos_preserves_offline_flow_redirect(mock_request):
     mock_user_auth.refresh_token = SecretStr('test_refresh_token')
     mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': offline_redirect_url})
+    mock_request.json = AsyncMock(
+        return_value={
+            'accepted_terms': True,
+            'acknowledged_privacy': True,
+            'redirect_url': offline_redirect_url,
+        }
+    )
 
     mock_get_post_auth_redirect = AsyncMock(return_value='http://example.com/install')
 
@@ -3146,7 +3160,13 @@ async def test_accept_tos_succeeds_for_oauth_v2_cookie_session_without_tokens(
     mock_user_auth.access_token_expires_at = None
     mock_user_auth.idp_refresh_token_expires_at = None
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'http://example.com'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'accepted_terms': True,
+            'acknowledged_privacy': True,
+            'redirect_url': 'http://example.com',
+        }
+    )
 
     with (
         patch(

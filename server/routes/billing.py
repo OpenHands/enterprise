@@ -20,7 +20,6 @@ from server.logger import logger
 from server.services.feature_flag_service import feature_flag_service
 from server.utils.url_utils import get_web_url
 from storage.billing_session import BillingSession
-from storage.budget_lock import lock_team_budget
 from storage.database import a_session_maker
 from storage.lite_llm_manager import LiteLlmManager
 from storage.org import Org
@@ -294,7 +293,6 @@ async def success_callback(session_id: str, request: Request):
         user = await UserStore.get_user_by_id(billing_session.user_id)
         if user is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, detail='User not found')
-        await lock_team_budget(session, str(user.current_org_id))
         user_team_info = await LiteLlmManager.get_user_team_info(
             billing_session.user_id, str(user.current_org_id)
         )

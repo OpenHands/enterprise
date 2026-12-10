@@ -273,34 +273,6 @@ async def test_check_tos_v2_cookie_declined_raises(middleware, mock_request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ('path', 'method', 'allowed'),
-    [
-        ('/api/accept_tos', 'POST', True),
-        ('/api/training-license', 'GET', True),
-        ('/api/training-license', 'POST', False),
-    ],
-)
-async def test_check_tos_paths_open_before_acceptance(
-    middleware, mock_request, mock_response, path, method, allowed
-):
-    mock_request.cookies = {OAUTH_V2_COOKIE_NAME: 'v2-signed'}
-    mock_request.url = MagicMock()
-    mock_request.url.hostname = 'localhost'
-    mock_request.url.path = path
-    mock_request.method = method
-    mock_request.headers = {}
-
-    with _mock_jwt_decode(accepted_tos=False):
-        result = await middleware(mock_request, AsyncMock(return_value=mock_response))
-
-    if allowed:
-        assert result == mock_response
-    else:
-        assert result.status_code == status.HTTP_401_UNAUTHORIZED
-
-
-@pytest.mark.asyncio
 async def test_no_credentials_when_no_cookie_and_no_api_key(middleware, mock_request):
     mock_request.cookies = {}
     mock_request.url = MagicMock()
