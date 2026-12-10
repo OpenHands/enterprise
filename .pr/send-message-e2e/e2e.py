@@ -23,9 +23,7 @@ import argparse
 import json
 import os
 import signal
-import socket
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -60,7 +58,17 @@ class StubLLM:
                 stub.requests += 1
                 if stub.log:
                     with open(stub.log, 'a') as f:
-                        f.write(json.dumps({'path': self.path, 'keys': sorted(body), 'stream': body.get('stream'), 'model': body.get('model')}) + '\n')
+                        f.write(
+                            json.dumps(
+                                {
+                                    'path': self.path,
+                                    'keys': sorted(body),
+                                    'stream': body.get('stream'),
+                                    'model': body.get('model'),
+                                }
+                            )
+                            + '\n'
+                        )
                 msg = {'role': 'assistant', 'content': 'Title'}
                 if body.get('tools'):
                     last = [m for m in body['messages'] if m['role'] != 'system'][-1]
@@ -69,7 +77,12 @@ class StubLLM:
                         text = ''.join(p.get('text', '') for p in text)
                     if last['role'] == 'user' and text.startswith('start-'):
                         secs = int(text.split()[0].split('-')[1])
-                        call = ('terminal', {'command': f'for i in $(seq {secs}); do echo tick $i; sleep 1; done'})
+                        call = (
+                            'terminal',
+                            {
+                                'command': f'for i in $(seq {secs}); do echo tick $i; sleep 1; done'
+                            },
+                        )
                     else:
                         call = ('finish', {'message': 'ok'})
                     msg = {
@@ -87,18 +100,46 @@ class StubLLM:
                         ],
                     }
                 if body.get('stream'):
-                    base = {'id': f'c{stub.requests}', 'object': 'chat.completion.chunk', 'created': int(time.time()), 'model': 'gpt-4o-mini'}
+                    base = {
+                        'id': f'c{stub.requests}',
+                        'object': 'chat.completion.chunk',
+                        'created': int(time.time()),
+                        'model': 'gpt-4o-mini',
+                    }
                     delta = {'role': 'assistant', 'content': msg.get('content') or ''}
                     finish = 'stop'
                     if msg.get('tool_calls'):
-                        delta['tool_calls'] = [{**tc, 'index': i} for i, tc in enumerate(msg['tool_calls'])]
+                        delta['tool_calls'] = [
+                            {**tc, 'index': i} for i, tc in enumerate(msg['tool_calls'])
+                        ]
                         finish = 'tool_calls'
                     chunks = [
-                        {**base, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]},
-                        {**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}]},
-                        {**base, 'choices': [], 'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}},
+                        {
+                            **base,
+                            'choices': [
+                                {'index': 0, 'delta': delta, 'finish_reason': None}
+                            ],
+                        },
+                        {
+                            **base,
+                            'choices': [
+                                {'index': 0, 'delta': {}, 'finish_reason': finish}
+                            ],
+                        },
+                        {
+                            **base,
+                            'choices': [],
+                            'usage': {
+                                'prompt_tokens': 10,
+                                'completion_tokens': 5,
+                                'total_tokens': 15,
+                            },
+                        },
                     ]
-                    out = (''.join(f'data: {json.dumps(c)}\n\n' for c in chunks) + 'data: [DONE]\n\n').encode()
+                    out = (
+                        ''.join(f'data: {json.dumps(c)}\n\n' for c in chunks)
+                        + 'data: [DONE]\n\n'
+                    ).encode()
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
                     self.send_header('Content-Length', str(len(out)))
@@ -111,8 +152,14 @@ class StubLLM:
                         'object': 'chat.completion',
                         'created': int(time.time()),
                         'model': 'gpt-4o-mini',
-                        'choices': [{'index': 0, 'message': msg, 'finish_reason': 'stop'}],
-                        'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15},
+                        'choices': [
+                            {'index': 0, 'message': msg, 'finish_reason': 'stop'}
+                        ],
+                        'usage': {
+                            'prompt_tokens': 10,
+                            'completion_tokens': 5,
+                            'total_tokens': 15,
+                        },
                     }
                 ).encode()
                 self.send_response(200)
@@ -125,9 +172,13 @@ class StubLLM:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-def start_app(tree: str, agent: str, run_dir: Path, extra_env: dict) -> subprocess.Popen:
+def start_app(
+    tree: str, agent: str, run_dir: Path, extra_env: dict
+) -> subprocess.Popen:
     agent_python = (
-        ROOT / 'as167/bin/python' if agent == '167' else ROOT / tree / '.venv/bin/python'
+        ROOT / 'as167/bin/python'
+        if agent == '167'
+        else ROOT / tree / '.venv/bin/python'
     )
     env = {
         **os.environ,
@@ -150,8 +201,14 @@ def start_app(tree: str, agent: str, run_dir: Path, extra_env: dict) -> subproce
     env.pop('SESSION_API_KEY', None)
     (run_dir / 'sandboxes').mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
-        [str(ROOT / tree / '.venv/bin/uvicorn'), 'openhands.server.listen:app',
-         '--host', '127.0.0.1', '--port', str(APP_PORT)],
+        [
+            str(ROOT / tree / '.venv/bin/uvicorn'),
+            'openhands.server.listen:app',
+            '--host',
+            '127.0.0.1',
+            '--port',
+            str(APP_PORT),
+        ],
         cwd=ROOT / tree,
         env=env,
         stdout=open(run_dir / 'app-server.log', 'w'),
@@ -201,7 +258,9 @@ def text_msg(text: str, run: bool = True) -> dict:
     return {'role': 'user', 'content': [{'type': 'text', 'text': text}], 'run': run}
 
 
-def start_conversation(http: httpx.Client, text: str, sandbox_id: str | None = None) -> dict:
+def start_conversation(
+    http: httpx.Client, text: str, sandbox_id: str | None = None
+) -> dict:
     body = {'initial_message': text_msg(text)}
     if sandbox_id:
         body['sandbox_id'] = sandbox_id
@@ -210,9 +269,13 @@ def start_conversation(http: httpx.Client, text: str, sandbox_id: str | None = N
     task = r.json()
     end = time.time() + 240
     while time.time() < end:
-        t = http.get('/api/v1/app-conversations/start-tasks', params={'ids': task['id']}).json()[0]
+        t = http.get(
+            '/api/v1/app-conversations/start-tasks', params={'ids': task['id']}
+        ).json()[0]
         if t and t['status'] == 'READY':
-            conv = http.get('/api/v1/app-conversations', params={'ids': t['app_conversation_id']}).json()[0]
+            conv = http.get(
+                '/api/v1/app-conversations', params={'ids': t['app_conversation_id']}
+            ).json()[0]
             return conv
         if t and t['status'] == 'ERROR':
             raise RuntimeError(f'start failed: {t.get("detail")}')
@@ -225,7 +288,11 @@ class Agent:
 
     def __init__(self, conv: dict):
         self.url = conv['conversation_url']
-        self.headers = {'X-Session-API-Key': conv['session_api_key']} if conv.get('session_api_key') else {}
+        self.headers = (
+            {'X-Session-API-Key': conv['session_api_key']}
+            if conv.get('session_api_key')
+            else {}
+        )
 
     def events(self) -> list[dict]:
         items, page = [], None
@@ -233,7 +300,12 @@ class Agent:
             params = {'limit': 100}
             if page:
                 params['page_id'] = page
-            r = httpx.get(f'{self.url}/events/search', params=params, headers=self.headers, timeout=30)
+            r = httpx.get(
+                f'{self.url}/events/search',
+                params=params,
+                headers=self.headers,
+                timeout=30,
+            )
             r.raise_for_status()
             data = r.json()
             items += data['items']
@@ -242,7 +314,9 @@ class Agent:
                 return items
 
     def status(self) -> str:
-        return httpx.get(self.url, headers=self.headers, timeout=30).json()['execution_status']
+        return httpx.get(self.url, headers=self.headers, timeout=30).json()[
+            'execution_status'
+        ]
 
     def wait_tool_running(self, timeout=120):
         end = time.time() + timeout
@@ -277,7 +351,7 @@ def layout(events: list[dict]) -> list[str]:
     for e in events:
         k = e['kind']
         if k == 'MessageEvent':
-            k = f"{e['source']}-msg({e['llm_message']['content'][0].get('text', '')[:14]})"
+            k = f'{e["source"]}-msg({e["llm_message"]["content"][0].get("text", "")[:14]})'
         if not k.startswith('ConversationState'):
             out.append(k.replace('Event', ''))
     return out
@@ -287,7 +361,12 @@ def send(http: httpx.Client, conv_id: str, text: str, key: str | None = None) ->
     headers = {'Idempotency-Key': key} if key else {}
     t0 = time.time()
     try:
-        r = http.post(f'/api/v1/app-conversations/{conv_id}/send-message', json=text_msg(text), headers=headers, timeout=900)
+        r = http.post(
+            f'/api/v1/app-conversations/{conv_id}/send-message',
+            json=text_msg(text),
+            headers=headers,
+            timeout=900,
+        )
         body = r.json()
         detail = body.get('detail') if isinstance(body, dict) else body
         if r.status_code == 200:
@@ -301,7 +380,9 @@ def retrying_send(http, conv_id, text, key=None, attempts=4) -> list:
     log = []
     for attempt in range(attempts):
         status, secs, detail = send(http, conv_id, text, key)
-        log.append({'attempt': attempt + 1, 'status': status, 'secs': secs, 'detail': detail})
+        log.append(
+            {'attempt': attempt + 1, 'status': status, 'secs': secs, 'detail': detail}
+        )
         if isinstance(status, int) and status < 500:
             break
         if attempt < attempts - 1:
@@ -317,12 +398,20 @@ def main():
     ap.add_argument('--sleep', type=int, default=60)
     args = ap.parse_args()
 
-    run_dir = ROOT / 'runs' / f'{args.scenario}-{args.tree}-as{args.agent}-{time.strftime("%H%M%S")}'
+    run_dir = (
+        ROOT
+        / 'runs'
+        / f'{args.scenario}-{args.tree}-as{args.agent}-{time.strftime("%H%M%S")}'
+    )
     run_dir.mkdir(parents=True)
     extra_env = {'OH_MAX_CONCURRENT_RUNS': '1'} if args.scenario == 'run-limit' else {}
     llm = StubLLM(run_dir / 'llm.log')
     app = start_app(args.tree, args.agent, run_dir, extra_env)
-    result: dict = {'tree': args.tree, 'agent_server': args.agent, 'scenario': args.scenario}
+    result: dict = {
+        'tree': args.tree,
+        'agent_server': args.agent,
+        'scenario': args.scenario,
+    }
     http = httpx.Client(base_url=APP, timeout=60)
     try:
         configure_llm(http)
@@ -344,7 +433,11 @@ def main():
             conv_b = start_conversation(http, 'hello')
             agent_b = Agent(conv_b)
             agent_b.wait_idle()
-            conv_a = start_conversation(http, f'start-{args.sleep} run the sleep', sandbox_id=conv_b['sandbox_id'])
+            conv_a = start_conversation(
+                http,
+                f'start-{args.sleep} run the sleep',
+                sandbox_id=conv_b['sandbox_id'],
+            )
             agent_a = Agent(conv_a)
             agent_a.wait_tool_running()
             result['same_sandbox'] = conv_a['sandbox_id'] == conv_b['sandbox_id']
@@ -373,7 +466,9 @@ def main():
             conv = start_conversation(http, 'hello')
             agent = Agent(conv)
             agent.wait_idle()
-            subprocess.run(['docker', 'stop', 'ent-sendmsg-redis'], check=True, capture_output=True)
+            subprocess.run(
+                ['docker', 'stop', 'ent-sendmsg-redis'], check=True, capture_output=True
+            )
             try:
                 text = f'FOLLOWUP-{tag}'
                 result['send_with_key'] = send(http, conv['id'], text, f'key-{tag}')
@@ -381,14 +476,27 @@ def main():
                 time.sleep(2)
                 result['followup_copies_saved'] = agent.copies(text)
             finally:
-                subprocess.run(['docker', 'start', 'ent-sendmsg-redis'], check=True, capture_output=True)
+                subprocess.run(
+                    ['docker', 'start', 'ent-sendmsg-redis'],
+                    check=True,
+                    capture_output=True,
+                )
         else:
             raise SystemExit(f'unknown scenario {args.scenario}')
         result['llm_requests'] = llm.requests
     finally:
         http.close()
         stop_app(app)
-        subprocess.run(['pkill', '-u', str(os.getuid()), '-f', f'{ROOT}/.*python -m openhands.agent_server'], capture_output=True)
+        subprocess.run(
+            [
+                'pkill',
+                '-u',
+                str(os.getuid()),
+                '-f',
+                f'{ROOT}/.*python -m openhands.agent_server',
+            ],
+            capture_output=True,
+        )
         llm.server.shutdown()
     (run_dir / 'result.json').write_text(json.dumps(result, indent=1))
     print(json.dumps(result, indent=1))
