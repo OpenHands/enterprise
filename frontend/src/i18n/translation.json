@@ -42975,6 +42975,23 @@
     "tr": "Bu, kuruluş varsayılanıdır. Silmek varsayılanı kaldırır; kendi varsayılan profili olmayan üyeler yeni konuşmaları profilsiz başlatır.",
     "uk": "Це типовий профіль організації. Видалення скине типовий, тож учасники без власного типового профілю почнуть нові розмови без профілю."
   },
+  "SETTINGS$ORG_LLM_PROFILE_DELETE_WARNING": {
+    "en": "Personal agent profiles that use this profile will switch to the organization's default LLM profile.",
+    "ja": "このプロファイルを使用している個人のエージェントプロファイルは、組織のデフォルトLLMプロファイルに切り替わります。",
+    "zh-CN": "使用此配置文件的个人代理配置文件将切换到组织的默认 LLM 配置文件。",
+    "zh-TW": "使用此設定檔的個人代理設定檔將切換到組織的預設 LLM 設定檔。",
+    "ko-KR": "이 프로필을 사용하는 개인 에이전트 프로필은 조직의 기본 LLM 프로필로 전환됩니다.",
+    "no": "Personlige agentprofiler som bruker denne profilen, bytter til organisasjonens standard LLM-profil.",
+    "ar": "ملفات تعريف الوكيل الشخصية التي تستخدم هذا الملف ستنتقل إلى ملف تعريف LLM الافتراضي للمؤسسة.",
+    "de": "Persönliche Agentenprofile, die dieses Profil verwenden, wechseln zum Standard-LLM-Profil der Organisation.",
+    "fr": "Les profils d'agent personnels qui utilisent ce profil basculeront vers le profil LLM par défaut de l'organisation.",
+    "it": "I profili agente personali che usano questo profilo passeranno al profilo LLM predefinito dell'organizzazione.",
+    "pt": "Os perfis de agente pessoais que usam este perfil passarão a usar o perfil de LLM padrão da organização.",
+    "es": "Los perfiles de agente personales que usan este perfil pasarán al perfil de LLM predeterminado de la organización.",
+    "ca": "Els perfils d'agent personals que utilitzen aquest perfil passaran al perfil LLM predeterminat de l'organització.",
+    "tr": "Bu profili kullanan kişisel ajan profilleri, kuruluşun varsayılan LLM profiline geçer.",
+    "uk": "Особисті профілі агента, які використовують цей профіль, перейдуть на типовий профіль LLM організації."
+  },
   "SUPER_ADMIN$PASSWORD_USER_CREATE": {
     "en": "Create password user",
     "ja": "Create password user",
