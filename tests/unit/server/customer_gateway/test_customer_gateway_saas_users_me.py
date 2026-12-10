@@ -54,7 +54,7 @@ SCRIPT = textwrap.dedent(
     sb_org = ORG if MODE != 'cross_org' else UUID(int=7)
     sb = SimpleNamespace(id='sb1', created_by_user_id='u1', credential_org_id=sb_org,
                          status=service.SandboxStatus.RUNNING)
-    gw = service.OrgGateway(ORG, 'gw', {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}})
+    gw = service.OrgGateway(ORG, 'gw', {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}}, kind='openai_compatible')
     saas_server.app.dependency_overrides[users_v1.user_dependency.dependency] = lambda: ctx
 
     async def main():

@@ -394,7 +394,9 @@ async def test_reads_a_row_as_migration_238_leaves_it(store, session_maker):
             )
         )
         s.commit()
-    expected = OrgGateway(ORG_ID, 'gw-legacy', PROFILE, enabled_since)
+    expected = OrgGateway(
+        ORG_ID, 'gw-legacy', PROFILE, enabled_since, kind='openai_compatible'
+    )
     assert await store.get_enabled_org_gateway(ORG_ID) == expected
     assert await store.get_org_gateway(ORG_ID) == expected
 

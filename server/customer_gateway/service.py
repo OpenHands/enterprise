@@ -32,6 +32,8 @@ from server.customer_gateway.tokens import (
     mint_inference_token,
     verify_inference_token,
 )
+from server.llm_gateway.contract import GatewayClient
+from server.llm_gateway.registry import get_gateway
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
     CustomerGatewayStore,
@@ -123,9 +125,8 @@ async def mint_for_sandbox(sandbox: SandboxInfo, gw: OrgGateway) -> str:
 
 async def authorize_inference(
     request: Request,
-) -> tuple[InferencePrincipal, GatewayProfile, MemberResolution]:
-    settings = get_settings()
-    if settings is None:
+) -> tuple[InferencePrincipal, GatewayClient, MemberResolution]:
+    if get_settings() is None:
         raise CustomerGatewayDenied('relay_disabled')
     auth = request.headers.get('authorization', '')
     token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
@@ -136,8 +137,12 @@ async def authorize_inference(
         org_id, user_id = UUID(p.org_id), UUID(p.user_id)
     except ValueError as exc:
         raise InvalidInferenceToken('claim format') from exc
-    gw = await CustomerGatewayStore.get_enabled_org_gateway(org_id)
-    if gw is None or gw.gateway_id != p.gateway_id:
+    gateway = await get_gateway(org_id)
+    if (
+        gateway is None
+        or gateway.delivery != 'relay'
+        or gateway.gateway_id != p.gateway_id
+    ):
         raise CustomerGatewayDenied('gateway_disabled')
     sandbox = await get_sandbox(p.session_id)
     if (
@@ -148,7 +153,7 @@ async def authorize_inference(
     ):
         raise CustomerGatewayDenied('session_inactive')
     res = await CustomerGatewayStore.resolve(org_id, user_id, p.policy_version)
-    return p, _profile(gw, settings), res
+    return p, gateway, res
 
 
 def catalog_alias(profile: GatewayProfile, model: str) -> str | None:

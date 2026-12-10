@@ -34,6 +34,7 @@ GW = OrgGateway(
         'base_url': 'https://gw.customer.example/v1',
         'models': {'deepseek': 'deepseek/chat', 'sonnet': 'anthropic/sonnet'},
     },
+    kind='openai_compatible',
 )
 RES = MemberResolution(KEY, 'fp', 2, 5, frozenset({'deepseek'}))
 SB = dict(
@@ -242,6 +243,24 @@ async def test_models_sandbox_lookup_failure_is_retryable_not_denied():
             p.stop()
     assert r.status_code == 503
     assert r.json()['error']['code'] == 'sandbox_status_unknown'
+
+
+async def test_models_lists_catalog_models_granted_to_the_member():
+    res = MemberResolution(KEY, 'fp', 2, 5, frozenset({'deepseek', 'retired'}))
+    c, patches = _client([], resolve=AsyncMock(return_value=res))
+    try:
+        r = await c.get(
+            '/api/customer-gateway/v1/models',
+            headers={'Authorization': f'Bearer {_token()}'},
+        )
+    finally:
+        for p in patches:
+            p.stop()
+    assert r.status_code == 200
+    assert r.json() == {
+        'object': 'list',
+        'data': [{'id': 'deepseek', 'object': 'model'}],
+    }
 
 
 async def test_model_not_permitted_for_member():

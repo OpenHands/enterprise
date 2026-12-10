@@ -35,6 +35,7 @@ class OrgGateway:
     gateway_id: str
     profile: dict[str, Any]
     enabled_since: datetime | None = None
+    kind: str = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,9 @@ async def _org_row(org_id: UUID) -> StoredGatewayConfig | None:
 
 
 def _org_gateway(org_id: UUID, row: StoredGatewayConfig) -> OrgGateway:
-    return OrgGateway(org_id, row.gateway_id, dict(row.config), row.enabled_since)
+    return OrgGateway(
+        org_id, row.gateway_id, dict(row.config), row.enabled_since, kind=row.kind
+    )
 
 
 class CustomerGatewayStore:

@@ -28,7 +28,10 @@ SB = SimpleNamespace(
     status=service.SandboxStatus.RUNNING,
 )
 GW = service.OrgGateway(
-    ORG, 'gw', {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}}
+    ORG,
+    'gw',
+    {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}},
+    kind='openai_compatible',
 )
 
 

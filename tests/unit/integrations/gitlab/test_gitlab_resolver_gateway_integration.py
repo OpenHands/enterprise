@@ -239,6 +239,7 @@ def _gw(org_id):
             'models': {'claude-sonnet': 'anthropic/claude-sonnet'},
         },
         datetime(2026, 11, 14, tzinfo=UTC),
+        kind='openai_compatible',
     )
 
 
