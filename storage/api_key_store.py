@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import String, and_, cast, or_, select, update
 
+from openhands.app_server.utils.llm import OPENHANDS_API_KEY_PREFIX
 from openhands.app_server.utils.logger import openhands_logger as logger
 from storage.api_key import ApiKey
 from storage.database import a_session_maker
@@ -59,7 +60,7 @@ def _as_utc_aware(value: datetime | None) -> datetime | None:
 
 @dataclass
 class ApiKeyStore:
-    API_KEY_PREFIX = 'sk-oh-'
+    API_KEY_PREFIX = OPENHANDS_API_KEY_PREFIX
     # Prefix for system keys created by internal services (e.g., automations)
     # Keys with this prefix are hidden from users and cannot be deleted by users
     SYSTEM_KEY_NAME_PREFIX = '__SYSTEM__:'

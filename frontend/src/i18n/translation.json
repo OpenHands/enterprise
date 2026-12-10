@@ -12427,7 +12427,7 @@
     "ca": "Podeu trobar la vostra clau d'API d'OpenHands a la pestanya <a>Claus d'API</a> d'OpenHands Cloud."
   },
   "SETTINGS$OPENHANDS_API_KEY_HELP_TEXT": {
-    "en": "You can find your OpenHands API Key in the",
+    "en": "You can find your OpenHands LLM API Key in the",
     "ja": "OpenHands APIキーは",
     "zh-CN": "您可以在",
     "zh-TW": "您可以在",
