@@ -45,7 +45,6 @@ _READ_ONLY = frozenset(
         'identity:read',
         'org:read',
         'conversations:read',
-        'conversations:workspace:read',
         'sandboxes:read',
         'settings:read',
         'secrets:read',
@@ -152,14 +151,13 @@ _SCOPE_ROUTES: dict[str, tuple[str, ...]] = {
         'GET /api/v1/app-conversations/count',
         'GET /api/v1/app-conversations/search',
         'GET /api/v1/app-conversations/start-tasks/count',
+        # The trajectory export: the same events as the routes below, zipped.
+        'GET /api/v1/app-conversations/{conversation_id}/download',
         'GET /api/v1/app-conversations/{conversation_id}/hooks',
         'GET /api/v1/app-conversations/{conversation_id}/skills',
         'GET /api/v1/conversation/{conversation_id}/events',
         'GET /api/v1/conversation/{conversation_id}/events/count',
         'GET /api/v1/conversation/{conversation_id}/events/search',
-    ),
-    'conversations:workspace:read': (
-        'GET /api/v1/app-conversations/{conversation_id}/download',
     ),
     'sandboxes:read': (
         'GET /api/v1/sandboxes',

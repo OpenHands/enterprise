@@ -4,6 +4,10 @@
 ``server/auth/access_levels.py``). Existing rows stay NULL, which means full
 access, so behaviour is unchanged for every key created before this migration.
 
+Only a build that reads the column enforces a level. The downgrade therefore
+expires the keys that have one before it drops the column: without it they
+would turn into full-access keys.
+
 Revision ID: 240
 Revises: 239
 Create Date: 2026-12-05
@@ -25,4 +29,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # ``expires_at`` is stored as naive UTC, and every build rejects a key
+    # past it.
+    op.execute(
+        "UPDATE api_keys SET expires_at = timezone('utc', now()) "
+        'WHERE token_role IS NOT NULL '
+        "AND (expires_at IS NULL OR expires_at > timezone('utc', now()))"
+    )
     op.drop_column('api_keys', 'token_role')
