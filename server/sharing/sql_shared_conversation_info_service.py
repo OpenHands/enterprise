@@ -118,7 +118,9 @@ class SQLSharedConversationInfoService(SharedConversationInfoService):
             rows = rows[:limit]
 
         items = [
-            self._to_shared_conversation(stored, saas_metadata=saas_metadata)
+            self._to_shared_conversation(
+                stored, saas_metadata=saas_metadata, tags=stored.tags or {}
+            )
             for stored, saas_metadata in rows
         ]
 
@@ -199,6 +201,7 @@ class SQLSharedConversationInfoService(SharedConversationInfoService):
         stored: StoredConversationMetadata,
         saas_metadata: StoredConversationMetadataSaas | None = None,
         sub_conversation_ids: list[UUID] | None = None,
+        tags: dict[str, str] | None = None,
     ) -> SharedConversation:
         """Convert StoredConversationMetadata to SharedConversation.
 
@@ -206,6 +209,9 @@ class SQLSharedConversationInfoService(SharedConversationInfoService):
             stored: The base conversation metadata from conversation_metadata table.
             saas_metadata: Optional SAAS metadata containing user_id and org_id.
             sub_conversation_ids: Optional list of sub-conversation IDs.
+            tags: Optional tags of the conversation. Only the org listing
+                passes them, so a lookup by id, which an anonymous viewer of a
+                public link can make, never returns them.
         """
         # V1 conversations should always have a sandbox_id
         sandbox_id = stored.sandbox_id
@@ -258,6 +264,7 @@ class SQLSharedConversationInfoService(SharedConversationInfoService):
                 else None
             ),
             sub_conversation_ids=sub_conversation_ids or [],
+            tags=tags,
             created_at=created_at,
             updated_at=updated_at,
         )

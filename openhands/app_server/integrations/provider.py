@@ -47,10 +47,18 @@ from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk.secret import StaticSecret
 
 
+class GitRepositoryAccessError(Exception):
+    """The repository could not be resolved with the available provider tokens."""
+
+
 class ProviderToken(BaseModel):
     token: SecretStr | None = Field(default=None)
     user_id: str | None = Field(default=None)
     host: str | None = Field(default=None)
+    # Resolved fresh by the app server on each request (a service account's
+    # admin-managed connection): never embedded in a Git URL, and never refreshed
+    # through the linked-account token stores, which hold nothing for it.
+    managed: bool = Field(default=False, exclude=True)
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -672,7 +680,7 @@ class ProviderHandler:
                     repo_name
                 )
             except Exception:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
         else:
@@ -681,7 +689,7 @@ class ProviderHandler:
                     repo_name, is_optional=is_optional
                 )
             except AuthenticationError:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
 
@@ -702,9 +710,24 @@ class ProviderHandler:
 
         # Try to use token if available, otherwise use public URL
         if self.provider_tokens and provider in self.provider_tokens:
-            git_token = self.provider_tokens[provider].token
+            provider_token = self.provider_tokens[provider]
+            git_token = provider_token.token
             if git_token:
                 token_value = git_token.get_secret_value()
+                if provider_token.managed:
+                    if provider == ProviderType.GITHUB:
+                        return f'{protocol}://{domain}/{repo_name}.git'
+                    if provider == ProviderType.BITBUCKET_DATA_CENTER:
+                        project, repo_slug = (
+                            repo_name.split('/', 1)
+                            if '/' in repo_name
+                            else (repo_name, repo_name)
+                        )
+                        scm_path = f'scm/{project.lower()}/{repo_slug}.git'
+                        return f'{protocol}://{domain}/{scm_path}'
+                    raise ValueError(
+                        f'Credential-free Git URLs are unsupported for {provider.value}'
+                    )
                 if provider == ProviderType.GITLAB:
                     remote_url = (
                         f'{protocol}://oauth2:{token_value}@{domain}/{repo_name}.git'

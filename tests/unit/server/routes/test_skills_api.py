@@ -596,9 +596,18 @@ class TestMarketplaceSkillsCloneFailures:
     )
     async def test_clone_bbdc_browser_url_resolves_the_repository(self, source, repo):
         """A BBDC browser URL resolves to the same repository as its clone URL."""
-        handler = AsyncMock()
         dc_url = 'https://user:pat@bitbucket.dc.example.com/scm/acme/marketplace.git'
-        handler.get_authenticated_git_url.return_value = dc_url
+        repository = Repository(
+            id='1',
+            full_name=repo,
+            git_provider=ProviderType.BITBUCKET_DATA_CENTER,
+            is_public=False,
+        )
+        service = AsyncMock()
+        service.get_repository_details_from_repo_name.return_value = repository
+        handler = AsyncMock()
+        handler.get_service = MagicMock(return_value=service)
+        handler.get_authenticated_git_url_for_repository.return_value = dc_url
 
         mock_user_context = MagicMock()
         mock_user_context.get_provider_tokens = AsyncMock(
@@ -617,16 +626,24 @@ class TestMarketplaceSkillsCloneFailures:
             with patch('tempfile.mkdtemp', return_value=Path('/tmp/test_clone')):
                 await _clone_marketplace_repo(marketplace, mock_user_context)
 
-        handler.get_authenticated_git_url.assert_awaited_once_with(
-            repo, specified_provider=ProviderType.BITBUCKET_DATA_CENTER
+        # Resolved only against the host-matched provider, and the clone URL is
+        # built for the repository that resolution returned.
+        handler.get_service.assert_called_once_with(ProviderType.BITBUCKET_DATA_CENTER)
+        service.get_repository_details_from_repo_name.assert_awaited_once_with(repo)
+        handler.get_authenticated_git_url_for_repository.assert_awaited_once_with(
+            repository
         )
         assert _clone_url(mock_fetch) == dc_url
 
     @pytest.mark.asyncio
     async def test_clone_reports_unreachable_repository_on_connected_host(self):
         """A connected host whose repository cannot be resolved is not called unsupported."""
+        service = AsyncMock()
+        service.get_repository_details_from_repo_name.side_effect = Exception(
+            'not found'
+        )
         handler = AsyncMock()
-        handler.get_authenticated_git_url.side_effect = Exception('not found')
+        handler.get_service = MagicMock(return_value=service)
 
         mock_user_context = MagicMock()
         mock_user_context.get_provider_tokens = AsyncMock(
@@ -650,6 +667,10 @@ class TestMarketplaceSkillsCloneFailures:
         assert result[0] is None
         assert 'Could not open this repository with your connected account' in result[1]
         assert 'No connected account' not in result[1]
+        service.get_repository_details_from_repo_name.assert_awaited_once_with(
+            'acme/missing'
+        )
+        handler.get_authenticated_git_url_for_repository.assert_not_awaited()
         mock_fetch.assert_not_called()
 
     @pytest.mark.asyncio

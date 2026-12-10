@@ -306,6 +306,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
     """
 
     backend: ClassVar[str] = K8S_AGENT_SANDBOX_BACKEND
+    egress_group_support: ClassVar[bool | None] = False
 
     sandbox_spec_service: SandboxSpecService
     k8s: AgentSandboxClient
@@ -531,6 +532,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                profile_spec_fallback=self.egress_group_support is False,
             )
         )
         # Checked before the claim: without the key the handshake cannot

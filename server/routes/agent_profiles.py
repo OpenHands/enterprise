@@ -77,6 +77,7 @@ from openhands.app_server.settings.agent_profiles import (
     AgentProfiles,
 )
 from openhands.app_server.settings.settings_models import (
+    SandboxGroupingStrategy,
     normalize_member_agent_settings_diff,
 )
 from openhands.app_server.user_auth import get_user_id, reject_service_account
@@ -631,8 +632,14 @@ async def _reject_unknown_sandbox_spec(
 ) -> None:
     """422 unless the profile's sandbox spec is one this deployment offers.
 
-    A spec retired after the save is tolerated at launch (it falls through to
-    the next spec source); only a new save must name a current one.
+    Only a save is checked here. A spec that stops resolving after the save
+    is refused at conversation launch (422
+    ``agent_profile_sandbox_spec_unavailable``) unless the sandbox backend is
+    known unable to apply egress groups (``SandboxService.egress_group_support
+    is False``), which keeps the earlier warning and fallback to the default;
+    see ``resolve_sandbox_spec``. ``POST
+    /api/v1/sandboxes/start-with-agent-profile`` refuses it with that 422 on
+    every backend, as it always has.
     """
     if profile.sandbox is None:
         return
@@ -641,6 +648,16 @@ async def _reject_unknown_sandbox_spec(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Sandbox spec '{spec_id}' is not available on this deployment",
+        )
+
+
+def _reject_unknown_sandbox_grouping_strategy(profile: AgentProfile) -> None:
+    """422 unless the profile's grouping strategy is one this deployment knows."""
+    strategy = profile.sandbox_grouping_strategy
+    if strategy is not None and strategy not in SandboxGroupingStrategy:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Sandbox grouping strategy '{strategy}' is not supported",
         )
 
 
@@ -809,12 +826,14 @@ async def save_agent_profile(
     profile would exceed ``MAX_AGENT_PROFILES`` (per collection) or when the
     other side already owns ``name`` (the org collection for a personal save; a
     member's personal collection for an org save). 422 when ``sandbox.spec_id``
-    names a sandbox spec this deployment does not offer.
+    names a sandbox spec this deployment does not offer, or when
+    ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value.
     """
     # Validation needs no row lock, and the secret-name lookup opens its own
     # session, so both run before the collection is locked.
     profile = _validate_profile_body(name, body)
     await _reject_unknown_sandbox_spec(profile, sandbox_spec_service)
+    _reject_unknown_sandbox_grouping_strategy(profile)
     if scope == 'org':
         await _enforce_org_profile_constraints(profile, effective_org_id)
     async with _scoped_transaction(scope, effective_org_id, user_id) as (

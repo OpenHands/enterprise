@@ -142,6 +142,7 @@ class DockerSandboxService(ManagedSandboxService):
     """
 
     backend: ClassVar[str] = DOCKER_BACKEND
+    egress_group_support: ClassVar[bool | None] = False
 
     sandbox_spec_service: SandboxSpecService
     container_name_prefix: str
@@ -481,6 +482,7 @@ class DockerSandboxService(ManagedSandboxService):
             self.sandbox_spec_service,
             _logger,
             agent_profile_spec_lookup(self.user_context, profile_sandbox),
+            profile_spec_fallback=self.egress_group_support is False,
         )
 
         # Generate a sandbox id if none was provided

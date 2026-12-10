@@ -467,6 +467,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_org_sandbox_specs': await _resolve_flag_or_env(
                     'ENABLE_ORG_SANDBOX_SPECS', False
                 ),
+                'enable_audit_log': await _resolve_flag_or_env(
+                    'ENABLE_AUDIT_LOG', False
+                ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
                 # The Super Admin Instance switch only. Whether the current
                 # organization may use the beta is per org and per request:

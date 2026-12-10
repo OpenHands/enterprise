@@ -22,6 +22,11 @@ def create_fake_runtime_api() -> FastAPI:
     app.state.configs = {}
     app.state.overridden_file_configs = {}
     app.state.runtimes = {}
+    # The SANDBOX_EGRESS_GROUPS catalog (PRD-224). None answers 404, as a
+    # runtime-api without egress group support does.
+    app.state.egress_groups = None
+    # Set to mimic a runtime-api that does not keep a config's egress group.
+    app.state.drop_egress_group = False
 
     def require_api_key(x_api_key: str | None):
         if x_api_key != API_KEY:
@@ -50,11 +55,23 @@ def create_fake_runtime_api() -> FastAPI:
                 422,
                 [{'loc': ['body', 'idle_seconds'], 'msg': 'must be greater than 0'}],
             )
+        if request.app.state.drop_egress_group:
+            body.pop('egress_group', None)
         existing = request.app.state.configs.get(name)
         if existing and existing.get('source') == 'file':
             request.app.state.overridden_file_configs[name] = existing
         request.app.state.configs[name] = {**body, 'source': 'db'}
         return {'name': name, **request.app.state.configs[name]}
+
+    @app.get('/api/egress-groups')
+    def egress_groups(request: Request, x_api_key: str | None = Header(None)):
+        require_api_key(x_api_key)
+        if request.app.state.egress_groups is None:
+            raise HTTPException(404, 'Not Found')
+        return {
+            'groups': list(request.app.state.egress_groups),
+            'label_key': 'sandbox.openhands.dev/egress-group',
+        }
 
     @app.delete('/api/admin/warm-runtime-configs/{name}')
     def delete(name: str, request: Request, x_api_key: str | None = Header(None)):

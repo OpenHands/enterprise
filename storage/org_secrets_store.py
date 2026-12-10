@@ -141,8 +141,11 @@ class OrgSecretsStore:
         description: str | None = None,
         delivery: SecretDelivery | None = None,
         proxy_hosts: list[str] | None = None,
-    ) -> None:
+    ) -> list[str]:
         """Change metadata under the same row lock used for value replacement.
+
+        Returns which of ``name`` and ``description`` changed, so a caller can
+        tell an edit from a save that changed nothing.
 
         Never merge a detached row: its old encrypted value could overwrite a
         replacement committed after the metadata read. ``delivery=None`` keeps
@@ -156,6 +159,7 @@ class OrgSecretsStore:
         checked under its lock, so a request that read it earlier cannot undo
         a change committed since.
         """
+        changed: list[str] = []
         async with a_session_maker() as session:
             async with session.begin():
                 result = await session.execute(
@@ -191,7 +195,10 @@ class OrgSecretsStore:
                             f'Org-shared secret {new_name!r} already exists'
                         )
                     row.secret_name = new_name
+                    changed.append('name')
                 if description is not None:
+                    if self._description_differs(row.description, description):
+                        changed.append('description')
                     row.description = (
                         self._jwt_svc.encrypt_value(description)
                         if description
@@ -208,6 +215,15 @@ class OrgSecretsStore:
                         )
                     row.delivery = delivery.value
                     row.proxy_hosts = proxy_hosts or None
+        return changed
+
+    def _description_differs(self, stored: str | None, description: str) -> bool:
+        try:
+            current = self._jwt_svc.decrypt_value(stored) if stored else ''
+        except ValueError:
+            # An unreadable description is being replaced.
+            return True
+        return description != current
 
     async def get_value_version(self, name: str) -> UUID:
         """Return an opaque revision, never a secret value or value-derived hash."""

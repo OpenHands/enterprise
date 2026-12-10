@@ -29,6 +29,8 @@ class ApiKeyValidationResult:
     # True when an ``org_member`` row exists for (org_id, user_id). Always
     # False for unbound keys. Bearer auth rejects a bound key without one.
     org_member_exists: bool
+    # Access level of the key; None means full access.
+    token_role: str | None = None
 
 
 def _as_naive(value: datetime | None) -> datetime | None:
@@ -95,6 +97,7 @@ class ApiKeyStore:
         org_id: UUID | None = None,
         *,
         use_current_org_fallback: bool = True,
+        token_role: str | None = None,
     ) -> str:
         """Create a new API key for a user.
 
@@ -117,6 +120,7 @@ class ApiKeyStore:
                 so an explicit ``None`` is stored verbatim.
             use_current_org_fallback: See ``org_id``. Defaults to ``True``
                 for backward compatibility.
+            token_role: Access level of the key. ``None`` means full access.
 
         Returns:
             The generated API key
@@ -140,6 +144,7 @@ class ApiKeyStore:
                 name=name,
                 not_before=not_before,
                 expires_at=expires_at,
+                token_role=token_role,
             )
             session.add(key_record)
             await session.commit()
@@ -335,6 +340,7 @@ class ApiKeyStore:
                 key_id=key_record.id,
                 key_name=key_record.name,
                 org_member_exists=member_org_id is not None,
+                token_role=key_record.token_role,
             )
 
     async def delete_api_key(self, api_key: str) -> bool:

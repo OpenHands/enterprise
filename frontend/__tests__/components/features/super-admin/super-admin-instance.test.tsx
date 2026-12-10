@@ -594,6 +594,14 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_secret_proxy",
     },
     {
+      label: "Enable Audit Log (beta)",
+      description: "Show Org Owners and Admins the Audit Log",
+      testId: "super-admin-instance-enable-audit-log",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG",
+      flagKey: "ENABLE_AUDIT_LOG",
+      configFlag: "enable_audit_log",
+    },
+    {
       label:
         "Limit GitHub repository search to organizations with the App installed",
       description:
