@@ -5,7 +5,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import boto3
 import httpx
@@ -37,6 +37,9 @@ ROWS = (
     .read_bytes()
     .splitlines(keepends=True)
 )
+START = json.loads(ROWS[0])['data']
+CONVERSATION = UUID(START['conversation_id'])
+CAPTURE = UUID(START['capture_id'])
 FAKE_GCS_IMAGE = 'fsouza/fake-gcs-server@sha256:d47b4cf8b87006cab8fbbecfa5f06a2a3c5722e464abddc0d107729663d40ec4'
 # CI pulls this same file once per runner before pytest starts its workers.
 MINIO_IMAGE = (
@@ -59,7 +62,15 @@ def segment(first: int, last: int) -> str:
 
 
 def large_row(size: int) -> bytes:
-    return b'{"v":1,"seq":1,"data":{"blob":"' + b'x' * size + b'"}}\n'
+    return ROWS[0].replace(
+        b'"payloads":{}', b'"payloads":{"blob":"%s"}' % (b'x' * size)
+    )
+
+
+def row(seq: int, /, **fields) -> bytes:
+    found = json.loads(ROWS[seq - 1])
+    found.update(fields)
+    return json.dumps(found, separators=(',', ':')).encode() + b'\n'
 
 
 @pytest.fixture(scope='module')
@@ -175,6 +186,7 @@ def world(monkeypatch):
             SESSION_KEY: SimpleNamespace(id='sandbox', created_by_user_id=OWNER)
         },
         conversations={},
+        deleted=set(),
         lookups=[],
     )
 
@@ -192,7 +204,13 @@ def world(monkeypatch):
             world.lookups.append('conversation')
             return world.conversations.get(conversation_id)
 
-        yield SimpleNamespace(get_app_conversation_info=get)
+        async def deleted(conversation_id):
+            world.lookups.append('deleted')
+            return conversation_id in world.deleted
+
+        yield SimpleNamespace(
+            get_app_conversation_info=get, is_app_conversation_deleted=deleted
+        )
 
     monkeypatch.setattr(webhook_router, 'get_sandbox_service', sandbox_service)
     monkeypatch.setattr(
@@ -203,14 +221,13 @@ def world(monkeypatch):
 
 @pytest.fixture
 def capture(world):
-    conversation, capture_id = uuid4(), uuid4()
-    world.conversations[conversation] = AppConversationInfo(
-        id=conversation, sandbox_id='sandbox', created_by_user_id=OWNER
+    world.conversations[CONVERSATION] = AppConversationInfo(
+        id=CONVERSATION, sandbox_id='sandbox', created_by_user_id=OWNER
     )
     return SimpleNamespace(
-        url=f'/webhooks/trajectories/{conversation}/{capture_id}',
-        prefix=f'users/{OWNER}/trajectories/{conversation.hex}/{capture_id.hex}',
-        conversation=conversation,
+        url=f'/webhooks/trajectories/{CONVERSATION}/{CAPTURE}',
+        prefix=f'users/{OWNER}/trajectories/{CONVERSATION.hex}/{CAPTURE.hex}',
+        conversation=CONVERSATION,
     )
 
 
@@ -405,6 +422,92 @@ async def test_malformed_or_oversized_batches_are_refused(
     assert stored(bucket, capture) == {}
 
 
+NESTED = b'"data":{"x":' + b'[' * 100_000 + b']' * 100_000 + b'}'
+
+
+@pytest.mark.parametrize(
+    ('first', 'body'),
+    [
+        pytest.param(1, b'junk\n' * 1000, id='junk'),
+        pytest.param(1, b'[1]\n', id='array'),
+        pytest.param(1, b'"row"\n', id='string'),
+        pytest.param(2, row(2)[:-5] + b'\n', id='truncated'),
+        pytest.param(2, row(2).replace(b'"data":{}', b'"data":{"c":NaN}'), id='nan'),
+        pytest.param(2, row(2).replace(b'"data":{}', NESTED), id='too-deep'),
+        pytest.param(2, row(2, v=2), id='v2'),
+        pytest.param(2, row(2, v='1'), id='v-text'),
+        pytest.param(2, row(2, v=True), id='v-bool'),
+        pytest.param(2, row(2, seq=3), id='seq-skips'),
+        pytest.param(2, row(2, seq=2.0), id='seq-float'),
+        pytest.param(2, row(2, seq='2'), id='seq-text'),
+        pytest.param(2, row(2).replace(b',"payloads":{}', b''), id='key-missing'),
+        pytest.param(2, row(2, extra=1), id='key-extra'),
+        pytest.param(2, row(2, id=''), id='id-empty'),
+        pytest.param(2, row(2, kind=7), id='kind-number'),
+        pytest.param(2, row(2, kind=''), id='kind-empty'),
+        pytest.param(2, row(2, time=None), id='time-null'),
+        pytest.param(2, row(2, run_id=5), id='run-id-number'),
+        pytest.param(2, row(2, data=[]), id='data-list'),
+        pytest.param(2, row(2, data=None), id='data-null'),
+        pytest.param(2, row(2, payloads=[]), id='payloads-list'),
+        pytest.param(2, row(2) + row(3, seq=5), id='second-row-seq'),
+        pytest.param(2, row(1, seq=2), id='late-capture-start'),
+        pytest.param(1, row(2, seq=1), id='no-capture-start'),
+        pytest.param(1, row(1, data={}), id='capture-start-empty'),
+        pytest.param(
+            1, row(1, data={**START, 'capture_id': uuid4().hex}), id='other-capture'
+        ),
+        pytest.param(
+            1,
+            row(1, data={**START, 'conversation_id': uuid4().hex}),
+            id='other-conversation',
+        ),
+    ],
+)
+async def test_rows_that_are_not_journal_rows_are_refused(
+    bucket, client, capture, first, body
+):
+    if first == 2:
+        assert (await post(client, capture, 1, rows(1, 1))).status_code == 200
+    before = stored(bucket, capture)
+
+    response = await post(client, capture, first, body)
+
+    assert response.status_code == 422
+    assert stored(bucket, capture) == before
+
+
+async def test_well_formed_rows_are_stored_whatever_their_content(
+    bucket, client, capture
+):
+    body = (
+        rows(1, 1)
+        + row(2, kind='future_kind', data={'text': '\udce9'})
+        + row(3, id='poison', kind='event', run_id=None, data={}, payloads={})
+    )
+
+    response = await post(client, capture, 1, body)
+
+    assert (response.status_code, response.json()) == (200, {'acked_through': 3})
+    assert stored(bucket, capture)[segment(1, 3)] == body
+
+
+async def test_rows_are_checked_on_the_receiver_pool(
+    stub_store, client, capture, monkeypatch
+):
+    check = trajectory_router._row_error
+    threads = []
+
+    def record(*args):
+        threads.append(threading.current_thread().name)
+        return check(*args)
+
+    monkeypatch.setattr(trajectory_router, '_row_error', record)
+
+    assert (await post(client, capture, 1, b'junk\n')).status_code == 422
+    assert threads and threads[0].startswith('trajectory-store')
+
+
 @pytest.mark.parametrize('params', [{'first': 0}, {'first': 'x'}, {}])
 async def test_batch_needs_a_positive_first_row(client, capture, params):
     response = await client.post(capture.url, params=params, content=rows(1, 1))
@@ -412,12 +515,14 @@ async def test_batch_needs_a_positive_first_row(client, capture, params):
 
 
 async def test_captures_of_one_conversation_are_independent(bucket, client, capture):
+    other_id = uuid4()
     other = SimpleNamespace(
-        url=f'/webhooks/trajectories/{capture.conversation}/{uuid4()}'
+        url=f'/webhooks/trajectories/{capture.conversation}/{other_id}'
     )
+    other_rows = rows(1, 3).replace(CAPTURE.hex.encode(), other_id.hex.encode())
 
     assert (await post(client, capture, 1, rows(1, 2))).status_code == 200
-    assert (await post(client, other, 1, rows(1, 3))).status_code == 200
+    assert (await post(client, other, 1, other_rows)).status_code == 200
     assert (await client.get(capture.url)).json() == {'acked_through': 2}
     assert (await client.get(other.url)).json() == {'acked_through': 3}
 
@@ -638,3 +743,56 @@ async def test_sandbox_must_own_the_conversation(
         assert response.status_code == status
         if status == 503:
             assert response.headers['Retry-After'] == '5'
+
+
+def no_storage(monkeypatch) -> None:
+    monkeypatch.setattr(
+        trajectory_archive, '_bucket', lambda _: pytest.fail('storage was used')
+    )
+
+
+async def test_deleted_conversation_answers_410(stub_store, client, world, monkeypatch):
+    no_storage(monkeypatch)
+    conversation = uuid4()
+    world.deleted.add(conversation)
+    url = f'/webhooks/trajectories/{conversation}/{uuid4()}'
+
+    for response in (
+        await client.get(url),
+        await client.post(url, params={'first': 1}, content=rows(1, 1)),
+    ):
+        assert response.status_code == 410
+
+
+async def test_conversation_that_never_registers_answers_410(
+    stub_store, client, monkeypatch
+):
+    no_storage(monkeypatch)
+    now = [0.0]
+    monkeypatch.setattr(trajectory_router, 'monotonic', lambda: now[0])
+    url = f'/webhooks/trajectories/{uuid4()}/{uuid4()}'
+
+    assert (await client.get(url)).status_code == 503
+    now[0] = trajectory_router._UNREGISTERED_SECONDS - 1
+    assert (await client.get(url)).status_code == 503
+    now[0] = trajectory_router._UNREGISTERED_SECONDS
+    for response in (
+        await client.get(url),
+        await client.post(url, params={'first': 1}, content=rows(1, 1)),
+    ):
+        assert response.status_code == 410
+
+
+async def test_conversation_registered_after_its_first_rows_is_stored(
+    bucket, client, world
+):
+    url = f'/webhooks/trajectories/{CONVERSATION}/{CAPTURE}'
+
+    early = await client.post(url, params={'first': 1}, content=rows(1, 1))
+    world.conversations[CONVERSATION] = AppConversationInfo(
+        id=CONVERSATION, sandbox_id='sandbox', created_by_user_id=OWNER
+    )
+    late = await client.post(url, params={'first': 1}, content=rows(1, 1))
+
+    assert (early.status_code, early.headers['Retry-After']) == (503, '5')
+    assert (late.status_code, late.json()) == (200, {'acked_through': 1})
