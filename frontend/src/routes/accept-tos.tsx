@@ -4,13 +4,15 @@ import { useSearchParams } from "react-router";
 import { I18nKey } from "#/i18n/declaration";
 import OpenHandsLogoWhite from "#/assets/branding/openhands-logo-white.svg?react";
 import { TOSCheckbox } from "#/components/features/waitlist/tos-checkbox";
+import { CloudTermsCheckbox } from "#/components/features/waitlist/cloud-terms-checkbox";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { ModalBackdrop } from "#/components/shared/modals/modal-backdrop";
 import {
+  CLOUD_LEGAL_DOCUMENTS,
   ENTERPRISE_TERMS_OF_SERVICE_URL,
-  TERMS_OF_SERVICE_URL,
 } from "#/constants/legal-links";
 import { useAcceptTos } from "#/hooks/mutation/use-accept-tos";
+import { useConfig } from "#/hooks/query/use-config";
 import { useAppMode } from "#/hooks/use-app-mode";
 
 const CLOUD_PRODUCT_NAME = "OpenHands Cloud";
@@ -21,6 +23,9 @@ export default function AcceptTOS() {
   const [searchParams] = useSearchParams();
   const [isTosAccepted, setIsTosAccepted] = React.useState(false);
   const { isEnterpriseCloud, isEnterpriseSelfHosted } = useAppMode();
+  // Wait for the deployment mode so a self-hosted install never shows the
+  // cloud terms.
+  const { isLoading: isConfigLoading } = useConfig({ enabled: true });
 
   const redirectUrl = searchParams.get("redirect_url") || "/";
 
@@ -35,13 +40,16 @@ export default function AcceptTOS() {
   } else if (isEnterpriseCloud) {
     product = CLOUD_PRODUCT_NAME;
   }
-  const termsUrl = isEnterpriseSelfHosted
-    ? ENTERPRISE_TERMS_OF_SERVICE_URL
-    : TERMS_OF_SERVICE_URL;
+  const toggleTosAccepted = () => setIsTosAccepted((prev) => !prev);
 
   const handleAcceptTOS = () => {
     if (isTosAccepted && !isSubmitting) {
-      acceptTOS({ redirectUrl });
+      acceptTOS({
+        redirectUrl,
+        acceptedDocuments: isEnterpriseSelfHosted
+          ? undefined
+          : CLOUD_LEGAL_DOCUMENTS,
+      });
     }
   };
 
@@ -63,10 +71,15 @@ export default function AcceptTOS() {
           </p>
         </div>
 
-        <TOSCheckbox
-          termsUrl={termsUrl}
-          onChange={() => setIsTosAccepted((prev) => !prev)}
-        />
+        {!isConfigLoading &&
+          (isEnterpriseSelfHosted ? (
+            <TOSCheckbox
+              termsUrl={ENTERPRISE_TERMS_OF_SERVICE_URL}
+              onChange={toggleTosAccepted}
+            />
+          ) : (
+            <CloudTermsCheckbox onChange={toggleTosAccepted} />
+          ))}
 
         <BrandButton
           isDisabled={!isTosAccepted || isSubmitting}

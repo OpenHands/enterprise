@@ -57,6 +57,7 @@ from server.auth.constants import (
     is_oauth_v2_login_enabled,
 )
 from server.auth.cookie_chunking import read_chunked_cookie
+from server.auth.terms_of_service import session_predates_current_tos
 from server.auth.token_manager import TokenManager
 from server.logger import logger
 from server.rate_limit import RateLimiter, create_redis_rate_limiter
@@ -1601,6 +1602,8 @@ async def _require_active_user(
             or issued_at <= user.credentials_revoked_at.timestamp()
         ):
             raise AuthError('Session has been revoked; sign in again')
+    if cookie and session_predates_current_tos(issued_at):
+        raise AuthError('The terms of service changed; sign in again')
     return user
 
 
