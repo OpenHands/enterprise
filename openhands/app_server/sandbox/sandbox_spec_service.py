@@ -7,8 +7,6 @@ from functools import cache
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 from openhands.agent_server import env_parser
-from openhands.sdk.utils.models import DiscriminatedUnionMixin
-
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
@@ -17,6 +15,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     spec_egress_group,
 )
 from openhands.app_server.services.injector import Injector
+from openhands.sdk.utils.models import DiscriminatedUnionMixin
 
 if TYPE_CHECKING:
     from openhands.app_server.user.user_context import UserContext
