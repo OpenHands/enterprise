@@ -1,4 +1,4 @@
-"""Real-DB test for migration 240: Canvas App entrypoint SHA-256 and storage."""
+"""Real-DB test for migration 241: Canvas App entrypoint SHA-256 and storage."""
 
 import hashlib
 import uuid
@@ -19,7 +19,7 @@ def _app_columns(engine: Engine) -> set[str]:
     return {c['name'] for c in inspect(engine).get_columns('org_canvas_app')}
 
 
-def _install_at_239(engine: Engine, apps: list[tuple]) -> None:
+def _install_at_240(engine: Engine, apps: list[tuple]) -> None:
     with engine.begin() as conn:
         for org_id, name, bundle in apps:
             conn.execute(
@@ -70,14 +70,14 @@ def test_upgrade_records_the_sha256_of_each_existing_entrypoint(
 ):
     # Arrange
     first, second = create_org().id, create_org().id
-    _alembic(test_database, 'downgrade', '239')
-    _install_at_239(
+    _alembic(test_database, 'downgrade', '240')
+    _install_at_240(
         engine,
         [(first, 'board', BOARD), (second, 'board', BOARD), (second, 'notes', NOTES)],
     )
 
     # Act
-    _alembic(test_database, 'upgrade', '240')
+    _alembic(test_database, 'upgrade', '241')
 
     # Assert
     with engine.connect() as conn:
@@ -100,11 +100,11 @@ def test_upgrade_adds_storage_keyed_per_member_and_per_org(
 ):
     # Arrange
     org_id, user_id = member
-    _alembic(test_database, 'downgrade', '239')
+    _alembic(test_database, 'downgrade', '240')
     assert STORAGE not in inspect(engine).get_table_names()
 
     # Act
-    _alembic(test_database, 'upgrade', '240')
+    _alembic(test_database, 'upgrade', '241')
 
     # Assert
     _store(engine, org_id, user_id, 'k')
@@ -141,14 +141,14 @@ def test_downgrade_removes_both_and_upgrade_runs_again(
 ):
     # Arrange
     first = create_org().id
-    _alembic(test_database, 'downgrade', '239')
-    _install_at_239(engine, [(first, 'board', BOARD)])
-    _alembic(test_database, 'upgrade', '240')
+    _alembic(test_database, 'downgrade', '240')
+    _install_at_240(engine, [(first, 'board', BOARD)])
+    _alembic(test_database, 'upgrade', '241')
     org_id, user_id = member
     _store(engine, org_id, user_id, 'k')
 
     # Act
-    _alembic(test_database, 'downgrade', '239')
+    _alembic(test_database, 'downgrade', '240')
 
     # Assert
     assert STORAGE not in inspect(engine).get_table_names()
@@ -156,6 +156,6 @@ def test_downgrade_removes_both_and_upgrade_runs_again(
     with engine.connect() as conn:
         kept = conn.execute(text('SELECT bundle FROM org_canvas_app')).scalars()
         assert list(kept) == [BOARD]
-    _alembic(test_database, 'upgrade', '240')
+    _alembic(test_database, 'upgrade', '241')
     _store(engine, org_id, user_id, 'k')
     assert _owners(engine) == [user_id]

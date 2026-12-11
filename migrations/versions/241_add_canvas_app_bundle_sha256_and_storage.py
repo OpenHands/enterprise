@@ -1,7 +1,7 @@
 """Add the Agent Canvas App entrypoint SHA-256 and the Apps' storage table.
 
-Revision ID: 240
-Revises: 239
+Revision ID: 241
+Revises: 240
 Create Date: 2026-12-09
 """
 
@@ -10,8 +10,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '240'
-down_revision: str | None = '239'
+revision: str = '241'
+down_revision: str | None = '240'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
