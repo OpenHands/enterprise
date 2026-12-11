@@ -97,6 +97,8 @@ def _warn_unresolved_marketplace_sources(
 
 PRE_COMMIT_HOOK = '.git/hooks/pre-commit'
 PRE_COMMIT_LOCAL = '.git/hooks/pre-commit.local'
+SETUP_SCRIPT = '.openhands/setup.sh'
+SETUP_SCRIPT_TIMEOUT_SECONDS = 600
 
 # Secret names that carry a user-configured GPG signing key (case-insensitive).
 # The secret value is the ASCII-armored private key (optionally base64-encoded)
@@ -1599,16 +1601,37 @@ class AppConversationServiceBase(AppConversationService, ABC):
     ):
         """Run .openhands/setup.sh if it exists in the project root.
 
+        The agent server runs commands with /bin/sh, so the script is run by
+        bash explicitly (it may use bash syntax and need not be executable).
+        A repository without the script is a no-op.
+
         Args:
             workspace: Remote workspace for command execution.
             project_dir: Project root directory (repo root when a repo is selected).
-        """
-        setup_script = project_dir + '/.openhands/setup.sh'
 
-        await workspace.execute_command(
-            f'chmod +x {setup_script} && source {setup_script}',
+        Raises:
+            RuntimeError: The script failed or timed out. The message names only
+                the script and its exit code, never its output.
+        """
+        setup_script = shlex.quote(f'{project_dir}/{SETUP_SCRIPT}')
+
+        result = await workspace.execute_command(
+            f'if [ -f {setup_script} ]; then bash {setup_script}; fi',
             cwd=project_dir,
-            timeout=600,
+            timeout=SETUP_SCRIPT_TIMEOUT_SECONDS,
+        )
+        if result.timeout_occurred:
+            message = (
+                f'{SETUP_SCRIPT} timed out after '
+                f'{SETUP_SCRIPT_TIMEOUT_SECONDS} seconds.'
+            )
+        elif result.exit_code:
+            message = f'{SETUP_SCRIPT} failed with exit code {result.exit_code}.'
+        else:
+            return
+        _logger.warning(f'Repository setup script failed: {message}')
+        raise RuntimeError(
+            f'{message} Fix the repository setup script and start a new conversation.'
         )
 
     async def maybe_setup_git_hooks(

@@ -6166,6 +6166,67 @@ class TestLiveStatusAppConversationService:
         self.service._build_start_conversation_request_for_user.assert_not_called()
         self.mock_httpx_client.post.assert_not_called()
 
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_app_conversation_reports_failed_setup_script(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """A failing .openhands/setup.sh fails the start task with its exit code
+        only, instead of starting a conversation that looks set up."""
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        del self.service.run_setup_scripts
+        for name in (
+            '_configure_git_credential_helpers',
+            '_configure_azure_devops_git_credentials',
+            'clone_or_init_git_repo',
+            'maybe_setup_git_hooks',
+            'maybe_inject_memory_context',
+        ):
+            setattr(self.service, name, AsyncMock())
+        self.service.clone_additional_repositories = AsyncMock(return_value=[])
+
+        workspace = mock_remote_workspace_class.return_value
+        workspace.working_dir = '/test/workspace'
+        setup_commands = []
+
+        async def execute_command(command, cwd=None, timeout=None):
+            if '.openhands/setup.sh' not in command:
+                return Mock(exit_code=0, stdout='', stderr='', timeout_occurred=False)
+            setup_commands.append(command)
+            return Mock(
+                exit_code=127,
+                stdout='token=sk-setup-secret',
+                stderr='setup.sh: line 1: npm: not found',
+                timeout_occurred=False,
+            )
+
+        workspace.execute_command = AsyncMock(side_effect=execute_command)
+
+        statuses = []
+        async for task in self.service._start_app_conversation(
+            AppConversationStartRequest()
+        ):
+            statuses.append(task.status)
+
+        assert AppConversationStartTaskStatus.RUNNING_SETUP_SCRIPT in statuses
+        assert AppConversationStartTaskStatus.READY not in statuses
+        assert statuses[-1] == AppConversationStartTaskStatus.ERROR
+        assert task.detail == (
+            '.openhands/setup.sh failed with exit code 127. Fix the repository '
+            'setup script and start a new conversation.'
+        )
+        assert len(setup_commands) == 1
+        assert 'bash ' in setup_commands[0] and 'source ' not in setup_commands[0]
+        self.service.maybe_setup_git_hooks.assert_not_called()
+        self.service._build_start_conversation_request_for_user.assert_not_called()
+        self.mock_httpx_client.post.assert_not_called()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize('selected_repository', [None, 'owner/repo'])
     @patch(

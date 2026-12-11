@@ -69,10 +69,12 @@ class MockCommandResult:
         exit_code: int = 0,
         stderr: str = '',
         stdout: str = '',
+        timeout_occurred: bool = False,
     ):
         self.exit_code = exit_code
         self.stderr = stderr
         self.stdout = stdout
+        self.timeout_occurred = timeout_occurred
 
 
 async def _upload_ok(source, destination):
@@ -3437,3 +3439,103 @@ async def test_setting_up_git_hooks_twice_keeps_the_openhands_hook(
     assert 'This hook was installed by OpenHands' in hook.read_text()
     assert not (repo / '.git' / 'hooks' / 'pre-commit.local').exists()
     assert list(hook_workspace.server_dir.iterdir()) == []
+
+
+# =============================================================================
+# Tests for maybe_run_setup_script
+# =============================================================================
+
+
+class ShWorkspace:
+    """Run commands with /bin/sh, as the agent-server does."""
+
+    def __init__(self):
+        self.execute_command = AsyncMock(side_effect=self._execute_command)
+
+    async def _execute_command(self, command, cwd=None, timeout=None):
+        result = subprocess.run(
+            ['/bin/sh', '-c', command], cwd=cwd, capture_output=True, text=True
+        )
+        return MockCommandResult(result.returncode, result.stderr, result.stdout)
+
+
+def _setup_script_service():
+    service, _ = _create_service_with_mock_user_context(
+        MockUserInfo(), bind_methods=('maybe_run_setup_script',)
+    )
+    return service
+
+
+def _write_setup_script(repo: Path, body: str) -> None:
+    (repo / '.openhands').mkdir(parents=True)
+    # Not executable: bash runs it all the same.
+    (repo / '.openhands' / 'setup.sh').write_text(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which('bash') is None, reason='bash not available')
+async def test_setup_script_with_bash_syntax_runs_from_sh(tmp_path):
+    repo = tmp_path / "repo with 'quotes'"
+    _write_setup_script(
+        repo,
+        'tools=(a b)\n'
+        'if [[ ${#tools[@]} -eq 2 ]]; then echo "$BASH_VERSION" > setup-ran; fi\n',
+    )
+    workspace = ShWorkspace()
+
+    await _setup_script_service().maybe_run_setup_script(workspace, str(repo))
+
+    assert (repo / 'setup-ran').read_text().strip()
+    assert workspace.execute_command.call_args.kwargs == {
+        'cwd': str(repo),
+        'timeout': 600,
+    }
+
+
+@pytest.mark.asyncio
+async def test_missing_setup_script_is_a_no_op(tmp_path):
+    workspace = ShWorkspace()
+
+    await _setup_script_service().maybe_run_setup_script(workspace, str(tmp_path))
+
+    workspace.execute_command.assert_awaited_once()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which('bash') is None, reason='bash not available')
+async def test_failed_setup_script_reports_only_its_exit_code(tmp_path):
+    _write_setup_script(
+        tmp_path, 'echo "token=$SETUP_SECRET"; echo oops-stderr >&2; exit 7\n'
+    )
+
+    with (
+        patch.dict(os.environ, {'SETUP_SECRET': 'sk-setup-secret'}),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        await _setup_script_service().maybe_run_setup_script(
+            ShWorkspace(), str(tmp_path)
+        )
+
+    assert str(exc_info.value) == (
+        '.openhands/setup.sh failed with exit code 7. Fix the repository setup '
+        'script and start a new conversation.'
+    )
+
+
+@pytest.mark.asyncio
+async def test_timed_out_setup_script_is_reported():
+    workspace = MockWorkspace()
+    workspace.execute_command.return_value = MockCommandResult(
+        exit_code=-1,
+        stderr='partial output\nCommand timed out after 600 seconds',
+        timeout_occurred=True,
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await _setup_script_service().maybe_run_setup_script(workspace, '/workspace')
+
+    assert str(exc_info.value) == (
+        '.openhands/setup.sh timed out after 600 seconds. Fix the repository '
+        'setup script and start a new conversation.'
+    )
