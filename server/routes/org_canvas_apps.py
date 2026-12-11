@@ -146,7 +146,13 @@ DEFAULT_ALLOWED_APP_SOURCES: Final = 'github.com/OpenHands/extensions'
 
 def _allowed_app_sources() -> list[str]:
     entries = os.getenv('CANVAS_APPS_ALLOWED_SOURCES', DEFAULT_ALLOWED_APP_SOURCES)
-    return [e.strip().lower() for e in entries.split(',') if e.strip()]
+    # Entries take any spelling an install takes, bare host/owner/repo included.
+    canonical = (
+        canonical_source(e) or canonical_source(f'https://{e.strip()}')
+        for e in entries.split(',')
+        if e.strip()
+    )
+    return [c for c in canonical if c]
 
 
 def _entrypoint_paths(clone_dir: Path, repo_path: str | None) -> list[str]:

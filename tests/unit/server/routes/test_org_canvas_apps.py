@@ -477,6 +477,29 @@ class TestInstallOrgCanvasApp:
         assert detail in response.json()['detail']
         clone_repo.assert_not_called()
 
+    @pytest.mark.parametrize(
+        'entry',
+        [
+            'https://github.com/acme/canvas-apps.git',
+            'github:acme/canvas-apps',
+            'GitHub.com/Acme/Canvas-Apps/',
+        ],
+    )
+    def test_allowlist_entries_take_any_source_spelling(
+        self, mock_app, org_id, monkeypatch, entry
+    ):
+        monkeypatch.setenv('CANVAS_APPS_ALLOWED_SOURCES', f'other.org/x/y, {entry}')
+
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            _install(mock_app, org_id)
+
+        clone_repo.assert_called_once()
+
     def test_default_allowlist_is_the_extensions_repository(
         self, mock_app, org_id, monkeypatch
     ):
