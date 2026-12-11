@@ -239,9 +239,6 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
     allow_user_llm_configuration is re-resolved the same way against the
     ALLOW_USER_LLM_CONFIGURATION database flag (see ``_resolve_flag_or_env``).
-    allow_self_service_org_creation has no input here: it is resolved with
-    the route's own fail-closed helper (see
-    ``_resolve_self_service_org_creation``).
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -339,22 +336,6 @@ async def _resolve_flag_or_env(key: str, env_value: bool) -> bool:
     except Exception:
         return env_value
     return await feature_flag_service.resolve(key, default=env_value)
-
-
-async def _resolve_self_service_org_creation() -> bool:
-    """The switch value ``POST /api/organizations`` enforces.
-
-    Uses the same helper as the route, so a database error is off here too
-    (not the env value ``_resolve_flag`` would fall back to). OSS installs
-    without the enterprise service are off.
-    """
-    try:
-        from server.services.feature_flag_service import (
-            is_self_service_org_creation_enabled,
-        )
-    except Exception:
-        return False
-    return await is_self_service_org_creation_enabled()
 
 
 async def _resolve_enable_integrated_idp() -> bool:
@@ -490,9 +471,6 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 ),
                 'enable_audit_log': await _resolve_flag_or_env(
                     'ENABLE_AUDIT_LOG', False
-                ),
-                'allow_self_service_org_creation': (
-                    await _resolve_self_service_org_creation()
                 ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
                 # The Super Admin Instance switch only. Whether the current

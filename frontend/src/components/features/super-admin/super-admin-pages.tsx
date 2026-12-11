@@ -22,7 +22,6 @@ import {
   useSetOrgMcpServersEnabled,
   useSetOrgSandboxSpecsEnabled,
   useSetSecretProxyEnabled,
-  useSetSelfServiceOrgCreationEnabled,
   useSetServiceAccountsEnabled,
   useSetUserLlmConfigurationAllowed,
   useUpdateSetupState,
@@ -854,10 +853,6 @@ export function SuperAdminInstance() {
   const { mutate: updateSetupState } = useUpdateSetupState();
   const hasGuide = Boolean(setupState?.guide_org_id);
   const {
-    mutate: setSelfServiceOrgCreationEnabled,
-    isPending: isSettingSelfServiceOrgCreation,
-  } = useSetSelfServiceOrgCreationEnabled();
-  const {
     mutate: setUserLlmConfigurationAllowed,
     isPending: isSettingUserLlmConfiguration,
   } = useSetUserLlmConfigurationAllowed();
@@ -926,23 +921,6 @@ export function SuperAdminInstance() {
           </SettingsSwitch>
           <p className="text-xs text-[var(--oh-muted)]">
             {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG_HINT)}
-          </p>
-        </div>
-        <div className="flex flex-col gap-1">
-          <SettingsSwitch
-            testId="super-admin-instance-allow-self-service-org-creation"
-            isToggled={
-              config?.feature_flags?.allow_self_service_org_creation === true
-            }
-            isDisabled={isSettingSelfServiceOrgCreation}
-            onToggle={(enabled) => setSelfServiceOrgCreationEnabled(enabled)}
-          >
-            {t(I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_SELF_SERVICE_ORG_CREATION)}
-          </SettingsSwitch>
-          <p className="text-xs text-[var(--oh-muted)]">
-            {t(
-              I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_SELF_SERVICE_ORG_CREATION_HINT,
-            )}
           </p>
         </div>
         <SettingsSwitch

@@ -1,6 +1,6 @@
 import { screen, render, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach } from "vitest";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
 import { OrgSelector } from "#/components/features/org/org-selector";
 import { organizationService } from "#/api/organization-service/organization-service.api";
@@ -24,12 +24,8 @@ vi.mock("#/hooks/query/use-is-authed", () => ({
 }));
 
 // Mock useConfig to return SaaS mode (organizations are a SaaS-only feature)
-const SAAS_CONFIG = { app_mode: "saas" };
-const mockConfig = vi.hoisted(() => ({
-  current: { app_mode: "saas" } as Record<string, unknown>,
-}));
 vi.mock("#/hooks/query/use-config", () => ({
-  useConfig: () => ({ data: mockConfig.current }),
+  useConfig: () => ({ data: { app_mode: "saas" } }),
 }));
 
 vi.mock("react-i18next", async () => {
@@ -66,10 +62,6 @@ const renderOrgSelector = () =>
   });
 
 describe("OrgSelector", () => {
-  afterEach(() => {
-    mockConfig.current = { ...SAAS_CONFIG };
-  });
-
   beforeEach(() => {
     useSelectedOrganizationStore.setState({ organizationId: null });
   });
@@ -400,85 +392,5 @@ describe("OrgSelector", () => {
     expect(
       await screen.findByTestId("create-organization-form"),
     ).toBeInTheDocument();
-  });
-
-  it("should show create organization without the permission when self-service creation is on", async () => {
-    const user = userEvent.setup();
-    mockConfig.current = {
-      ...SAAS_CONFIG,
-      feature_flags: { allow_self_service_org_creation: true },
-    };
-    useSelectedOrganizationStore.setState({
-      organizationId: MOCK_TEAM_ORG_ACME.id,
-    });
-    vi.spyOn(organizationService, "getOrganizations").mockResolvedValue({
-      items: [MOCK_PERSONAL_ORG, MOCK_TEAM_ORG_ACME],
-      currentOrgId: MOCK_TEAM_ORG_ACME.id,
-    });
-    vi.spyOn(organizationService, "getMe").mockResolvedValue({
-      org_id: MOCK_TEAM_ORG_ACME.id,
-      user_id: "99",
-      email: "me@acme.org",
-      role: "member",
-      llm_api_key: "**********",
-      max_iterations: 20,
-      llm_model: "gpt-4",
-      llm_base_url: "https://api.openai.com",
-      status: "active",
-      permissions: [],
-    });
-
-    renderOrgSelector();
-
-    await waitFor(() => {
-      expect(screen.getByRole("combobox")).toHaveValue("Acme Corp");
-    });
-
-    await user.click(screen.getByTestId("dropdown-trigger"));
-    await screen.findByRole("listbox");
-
-    expect(
-      await screen.findByTestId("org-selector-create"),
-    ).toBeInTheDocument();
-  });
-
-  it("should hide create organization when self-service creation is explicitly off", async () => {
-    const user = userEvent.setup();
-    mockConfig.current = {
-      ...SAAS_CONFIG,
-      feature_flags: { allow_self_service_org_creation: false },
-    };
-    useSelectedOrganizationStore.setState({
-      organizationId: MOCK_TEAM_ORG_ACME.id,
-    });
-    vi.spyOn(organizationService, "getOrganizations").mockResolvedValue({
-      items: [MOCK_PERSONAL_ORG, MOCK_TEAM_ORG_ACME],
-      currentOrgId: MOCK_TEAM_ORG_ACME.id,
-    });
-    vi.spyOn(organizationService, "getMe").mockResolvedValue({
-      org_id: MOCK_TEAM_ORG_ACME.id,
-      user_id: "99",
-      email: "me@acme.org",
-      role: "member",
-      llm_api_key: "**********",
-      max_iterations: 20,
-      llm_model: "gpt-4",
-      llm_base_url: "https://api.openai.com",
-      status: "active",
-      permissions: [],
-    });
-
-    renderOrgSelector();
-
-    await waitFor(() => {
-      expect(screen.getByRole("combobox")).toHaveValue("Acme Corp");
-    });
-
-    await user.click(screen.getByTestId("dropdown-trigger"));
-    await screen.findByRole("listbox");
-
-    expect(
-      screen.queryByTestId("org-selector-create"),
-    ).not.toBeInTheDocument();
   });
 });

@@ -37,17 +37,3 @@ def _default_org_not_suspended():
         AsyncMock(return_value=False),
     ):
         yield
-
-
-@pytest.fixture(autouse=True)
-def _default_self_service_org_creation_off():
-    """Default the self-service organization creation switch to off.
-
-    ``POST /api/organizations`` reads it only after ``CREATE_ORGANIZATION`` is
-    refused. Tests of the switch stack their own ``patch`` over this one.
-    """
-    with patch(
-        'server.auth.authorization.is_self_service_org_creation_enabled',
-        AsyncMock(return_value=False),
-    ):
-        yield

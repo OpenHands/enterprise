@@ -43,12 +43,8 @@ export function OrgSelector({
     React.useState(false);
   const guardOrgLimit = useLicenseLimitGuard("orgs");
 
-  // Super Admins hold create_organization; anyone else may create (and own)
-  // an organization when self-service creation is on for the instance. The
-  // server enforces the same rule.
   const canCreateOrganization =
-    me?.permissions?.includes("create_organization") === true ||
-    config?.feature_flags?.allow_self_service_org_creation === true;
+    me?.permissions?.includes("create_organization") === true;
   const showSuperAdmin = canAccessSuperAdminDashboard(
     config?.feature_flags,
     me?.permissions,

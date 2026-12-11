@@ -33,11 +33,6 @@ class WebClientFeatureFlags(BaseModel):
     # existing installs are unaffected. UI-level only — previously saved BYOK
     # settings keep working at runtime.
     allow_user_llm_configuration: bool = True
-    # Whether any signed-in user may create an organization (POST
-    # /api/organizations enforces the same value). Resolved per request from
-    # the OPEN_ORG_CREATION_ENABLED database flag a Super Admin sets, with the
-    # OPEN_ORG_CREATION_ENABLED env var as its fallback. Default False.
-    allow_self_service_org_creation: bool = False
     # Defaults to True so the ACP agent configuration UI (Settings > Agent) is
     # visible on SaaS and existing installs, matching Agent Canvas. Set
     # ENABLE_ACP=false to hide it. UI-level only.

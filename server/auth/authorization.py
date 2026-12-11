@@ -31,7 +31,6 @@ Usage:
         ...
 """
 
-from dataclasses import dataclass
 from enum import Enum
 from uuid import UUID
 
@@ -41,7 +40,6 @@ from openhands.app_server.user_auth import get_user_auth, get_user_id
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.constants import ENABLE_SUPER_ADMIN
 from server.email_validation import ADMIN_EMAIL_DOMAINS
-from server.services.feature_flag_service import is_self_service_org_creation_enabled
 from storage.org_member_store import OrgMemberStore
 from storage.role import Role
 from storage.role_store import RoleStore
@@ -725,79 +723,6 @@ def require_permission(permission: Permission):
         )
 
     return permission_checker
-
-
-@dataclass(frozen=True)
-class OrgCreator:
-    """Who may create an organization, and on whose behalf.
-
-    ``can_create_for_others`` is True when the caller holds
-    ``CREATE_ORGANIZATION`` (a Super Admin), who may make another user the
-    owner or create an organization with no owner. A self-service creator
-    (the instance switch is on, the permission is not held) may only create an
-    organization that they own.
-    """
-
-    user_id: str
-    can_create_for_others: bool
-
-
-_create_organization_checker = require_permission(Permission.CREATE_ORGANIZATION)
-
-
-async def require_org_creator(
-    request: Request,
-    user_id: str | None = Depends(get_user_id),
-) -> OrgCreator:
-    """Authorization dependency for ``POST /api/organizations``.
-
-    A Super Admin, and every caller while self-service organization creation
-    is off, goes through the existing ``CREATE_ORGANIZATION`` check unchanged,
-    with all of its denials. Only a caller whose super role lacks the
-    permission, while the switch is on, takes the self-service path, which
-    has its own explicit checks:
-
-    * an API key bound to an organization may not create another one;
-    * the request's target organization is resolved as for any permission
-      check, so the API-key/``X-Org-Id`` conflict denials still apply;
-    * a suspended target organization denies, as ``require_permission`` does
-      for its members.
-
-    No org-scoped role carries ``CREATE_ORGANIZATION``, so the super role is
-    the only way to hold it.
-    """
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='User not authenticated',
-        )
-
-    super_role = await get_user_super_role(user_id)
-    holds_permission = bool(
-        super_role
-        and has_permission(super_role, Permission.CREATE_ORGANIZATION, is_super=True)
-    )
-    if holds_permission or not await is_self_service_org_creation_enabled():
-        await _create_organization_checker(
-            request=request, org_id=None, user_id=user_id
-        )
-        return OrgCreator(user_id=user_id, can_create_for_others=True)
-
-    if await get_api_key_org_id_from_request(request) is not None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail='An organization-bound API key cannot create organizations',
-        )
-    # Local import to avoid circular import via saas_user_auth.
-    from server.auth.org_context import resolve_target_org_id_for_permission_check
-
-    org_id = await resolve_target_org_id_for_permission_check(request)
-    if ENABLE_SUPER_ADMIN and await is_org_suspended(org_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail='Organization is suspended',
-        )
-    return OrgCreator(user_id=user_id, can_create_for_others=False)
 
 
 async def require_financial_data_access(

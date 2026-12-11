@@ -2179,57 +2179,6 @@ async def _config_with_flag_row(
         FeatureFlagService._global_cache.clear()
 
 
-class TestAllowSelfServiceOrgCreation:
-    """allow_self_service_org_creation follows the OPEN_ORG_CREATION_ENABLED
-    database flag (the Super Admin switch) once saved, and the env var of the
-    same name before that. POST /api/organizations reads the same value.
-    """
-
-    _KEY = 'OPEN_ORG_CREATION_ENABLED'
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('env_value', 'expected'),
-        [(None, False), ('false', False), ('0', False), ('true', True), ('1', True)],
-    )
-    async def test_env_var_when_no_row(self, env_value, expected):
-        env = {} if env_value is None else {self._KEY: env_value}
-        config = await _config_with_flag_row(
-            self._KEY, None, env, unset=(self._KEY,) if env_value is None else ()
-        )
-        assert config.feature_flags.allow_self_service_org_creation is expected
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('row_enabled', 'env_value'),
-        [(True, 'false'), (True, None), (False, 'true'), (False, None)],
-    )
-    async def test_database_row_wins(self, row_enabled, env_value):
-        env = {} if env_value is None else {self._KEY: env_value}
-        config = await _config_with_flag_row(
-            self._KEY,
-            row_enabled,
-            env,
-            unset=(self._KEY,) if env_value is None else (),
-        )
-        assert config.feature_flags.allow_self_service_org_creation is row_enabled
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('env_value', [None, 'true'])
-    async def test_database_error_is_off(self, env_value):
-        """Matches POST /api/organizations, which fails closed: a read error
-        never shows the env value, which a saved false may have replaced."""
-        env = {} if env_value is None else {self._KEY: env_value}
-        config = await _config_with_flag_row(
-            self._KEY,
-            None,
-            env,
-            unset=(self._KEY,) if env_value is None else (),
-            read_error=RuntimeError('database unavailable'),
-        )
-        assert config.feature_flags.allow_self_service_org_creation is False
-
-
 class TestAllowUserLlmConfigurationSwitch:
     """allow_user_llm_configuration follows the ALLOW_USER_LLM_CONFIGURATION
     database flag (the Super Admin switch) once saved, and

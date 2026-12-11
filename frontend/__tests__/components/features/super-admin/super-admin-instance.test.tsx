@@ -547,14 +547,6 @@ describe("Super Admin Instance page", () => {
 
   describe.each([
     {
-      label: "Allow self-service organization creation",
-      description: "Allow self-service organization creation",
-      testId: "super-admin-instance-allow-self-service-org-creation",
-      labelKey: "SUPER_ADMIN$INSTANCE_ALLOW_SELF_SERVICE_ORG_CREATION",
-      flagKey: "OPEN_ORG_CREATION_ENABLED",
-      configFlag: "allow_self_service_org_creation",
-    },
-    {
       label: "Allow users to edit personal model settings",
       description: "Allow users to edit personal model settings",
       testId: "super-admin-instance-allow-user-llm-configuration",
@@ -762,7 +754,6 @@ describe("Super Admin Instance page", () => {
         "super-admin-instance-section-people-access",
         "SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS",
         [
-          "super-admin-instance-allow-self-service-org-creation",
           "super-admin-instance-enable-service-accounts",
           "super-admin-instance-enable-audit-log",
         ],
@@ -830,92 +821,6 @@ describe("Super Admin Instance page", () => {
       expect(translations.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS.en).toBe(
         "Models & Agent Defaults",
       );
-    });
-  });
-
-  describe("Allow self-service organization creation switch", () => {
-    it("is off when the config has no allow_self_service_org_creation", async () => {
-      // Arrange
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createMockWebClientConfig(),
-      );
-
-      // Act
-      await renderInstancePage();
-
-      // Assert
-      expect(
-        screen.getByTestId(
-          "super-admin-instance-allow-self-service-org-creation",
-        ),
-      ).not.toBeChecked();
-    });
-
-    it("writes the saved value into allow_self_service_org_creation", async () => {
-      // Arrange
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createMockWebClientConfig(),
-      );
-      server.use(
-        http.patch("/api/admin/feature-flags/:key", ({ params }) =>
-          HttpResponse.json({
-            key: params.key,
-            description: null,
-            enabled: true,
-          }),
-        ),
-      );
-      const user = userEvent.setup();
-      const queryClient = await renderInstancePage();
-
-      // Act
-      await user.click(
-        screen.getByTestId(
-          "super-admin-instance-allow-self-service-org-creation",
-        ),
-      );
-
-      // Assert
-      await waitFor(() =>
-        expect(
-          queryClient.getQueryData<WebClientConfig>(
-            QUERY_KEYS.WEB_CLIENT_CONFIG,
-          )?.feature_flags.allow_self_service_org_creation,
-        ).toBe(true),
-      );
-    });
-
-    it("shows the server error and keeps the switch unchanged when the save fails", async () => {
-      // Arrange
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createMockWebClientConfig(),
-      );
-      server.use(
-        http.patch("/api/admin/feature-flags/:key", () =>
-          HttpResponse.json(
-            { detail: "Missing required permission: manage_feature_flags" },
-            { status: 403 },
-          ),
-        ),
-      );
-      const errorToast = vi.spyOn(ToastHandlers, "displayErrorToast");
-      const user = userEvent.setup();
-      await renderInstancePage();
-      const toggle = screen.getByTestId(
-        "super-admin-instance-allow-self-service-org-creation",
-      );
-
-      // Act
-      await user.click(toggle);
-
-      // Assert
-      await waitFor(() =>
-        expect(errorToast).toHaveBeenCalledWith(
-          "Missing required permission: manage_feature_flags",
-        ),
-      );
-      await waitFor(() => expect(toggle).toBeEnabled());
-      expect(toggle).not.toBeChecked();
     });
   });
 

@@ -21,11 +21,9 @@ from openhands.app_server.settings.verification_requirement import (
 from openhands.app_server.user_auth import get_user_id, get_user_settings_store
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import (
-    OrgCreator,
     Permission,
     authorize_permission,
     require_financial_data_access,
-    require_org_creator,
     require_permission,
 )
 from server.auth.org_context import EFFECTIVE_ORG_ID, REJECT_X_ORG_ID_PATH_MISMATCH
@@ -283,7 +281,7 @@ async def list_user_orgs(
 @org_router.post('', response_model=OrgResponse, status_code=status.HTTP_201_CREATED)
 async def create_org(
     org_data: OrgCreate,
-    creator: OrgCreator = Depends(require_org_creator),
+    user_id: str = Depends(require_permission(Permission.CREATE_ORGANIZATION)),
 ) -> OrgResponse:
     """Create a new organization.
 
@@ -296,53 +294,31 @@ async def create_org(
     Otherwise the creator is not automatically added as a member; a
     superadmin can provision the initial org users separately.
 
-    When a Super Admin turns on self-service organization creation (or the
-    ``OPEN_ORG_CREATION_ENABLED`` env var is set and the switch was never
-    saved), any authenticated user may create an organization. A
-    self-service creator always becomes its owner and may not name another
-    owner.
-
     Args:
         org_data: Organization creation data
-        creator: The authorized caller (injected by ``require_org_creator``)
+        user_id: Authenticated user ID (injected by ``require_permission``)
 
     Returns:
         OrgResponse: The created organization details
 
     Raises:
         HTTPException: 401 if the user is not authenticated
-        HTTPException: 403 if the user lacks ``CREATE_ORGANIZATION`` and
-            self-service organization creation is off
-        HTTPException: 403 if a self-service creator names another owner
+        HTTPException: 403 if the user lacks ``CREATE_ORGANIZATION``
         HTTPException: 403 if the install has reached its licensed number of
             organizations
         HTTPException: 404 if ``owner_user_id`` does not match an existing user
         HTTPException: 409 if organization name already exists
         HTTPException: 500 if creation fails
     """
-    user_id = creator.user_id
     logger.info(
         'Creating new organization',
         extra={
             'user_id': user_id,
             'org_name': org_data.name,
-            'self_service': not creator.can_create_for_others,
         },
     )
 
     owner_user_id = org_data.owner_user_id
-    if not creator.can_create_for_others:
-        # Self-service: the caller owns what they create, and nobody else.
-        self_owner = UUID(user_id)
-        if owner_user_id is not None and owner_user_id != self_owner:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=(
-                    f'Missing required permission: '
-                    f'{Permission.CREATE_ORGANIZATION.value}'
-                ),
-            )
-        owner_user_id = self_owner
     if owner_user_id is not None:
         owner = await UserStore.get_user_by_id(str(owner_user_id))
         if owner is None:
