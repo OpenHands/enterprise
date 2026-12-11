@@ -1,7 +1,7 @@
 import asyncio
 import os
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import and_, or_, select
@@ -157,9 +157,9 @@ class PromotionalCreditsService:
             async with a_session_maker() as session:
                 row = (
                     await session.execute(
-                        select(User.email, User.promotional_credits_spend_at_grant).where(
-                            User.id == uuid.UUID(user_id)
-                        )
+                        select(
+                            User.email, User.promotional_credits_spend_at_grant
+                        ).where(User.id == uuid.UUID(user_id))
                     )
                 ).first()
             if not row or not row[0]:
@@ -197,8 +197,7 @@ class PromotionalCreditsService:
                             and_(
                                 User.accepted_tos.is_not(None),
                                 User.promotional_credits_granted_at.is_(None),
-                                User.promotional_credits_used
-                                < PROMOTIONAL_CREDITS_USD,
+                                User.promotional_credits_used < PROMOTIONAL_CREDITS_USD,
                             ),
                         ),
                         User.id.not_in(blocked),
@@ -210,10 +209,14 @@ class PromotionalCreditsService:
         synced = 0
         for user_id in user_ids:
             try:
-                granted_before = await PromotionalCreditsService._granted_at(str(user_id))
+                granted_before = await PromotionalCreditsService._granted_at(
+                    str(user_id)
+                )
                 async with _personal_budget_lock(str(user_id)):
                     await PromotionalCreditsService._sync_credits(str(user_id))
-                granted_after = await PromotionalCreditsService._granted_at(str(user_id))
+                granted_after = await PromotionalCreditsService._granted_at(
+                    str(user_id)
+                )
                 if granted_before is None and granted_after is not None:
                     await PromotionalCreditsService._send_grant_email(str(user_id))
                 synced += 1
@@ -259,7 +262,9 @@ class PromotionalCreditsService:
                 return False
             cap, spend, free_tier = await _personal_cap(user_id)
             if earlier is not None:
-                return await PromotionalCreditsService._settle(session, user, earlier, cap)
+                return await PromotionalCreditsService._settle(
+                    session, user, earlier, cap
+                )
             adjustment = _plan(user, cap, spend, free_tier)
             if adjustment is None:
                 return False

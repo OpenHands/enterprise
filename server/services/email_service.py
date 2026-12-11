@@ -261,4 +261,3 @@ class EmailService:
                 extra={'email': to_email, 'amount': amount},
                 stack_info=True,
             )
-

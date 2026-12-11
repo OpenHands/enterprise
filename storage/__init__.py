@@ -15,7 +15,6 @@ from storage.jira_dc_workspace import JiraDcWorkspace
 from storage.jira_user import JiraUser
 from storage.jira_workspace import JiraWorkspace
 from storage.legal_document_acceptance import LegalDocumentAcceptance
-from storage.promotional_credit_adjustment import PromotionalCreditAdjustment
 from storage.linear_conversation import LinearConversation
 from storage.linear_user import LinearUser
 from storage.linear_workspace import LinearWorkspace
@@ -30,6 +29,7 @@ from storage.org_invitation import OrgInvitation
 from storage.org_member import OrgMember
 from storage.org_user_budget_override import OrgUserBudgetOverride
 from storage.proactive_convos import ProactiveConversation
+from storage.promotional_credit_adjustment import PromotionalCreditAdjustment
 from storage.quota_increase_request import QuotaIncreaseRequest
 from storage.resend_synced_user import ResendSyncedUser
 from storage.role import Role
