@@ -29,7 +29,8 @@ from storage.org_invitation import OrgInvitation
 from storage.org_member import OrgMember
 from storage.org_user_budget_override import OrgUserBudgetOverride
 from storage.proactive_convos import ProactiveConversation
-from storage.promotional_credit_adjustment import PromotionalCreditAdjustment
+from storage.promotional_campaign import PromotionalCampaign
+from storage.promotional_credit_grant import PromotionalCreditGrant
 from storage.quota_increase_request import QuotaIncreaseRequest
 from storage.resend_synced_user import ResendSyncedUser
 from storage.role import Role
@@ -90,7 +91,8 @@ __all__ = [
     'OrgMember',
     'OrgUserBudgetOverride',
     'ProactiveConversation',
-    'PromotionalCreditAdjustment',
+    'PromotionalCampaign',
+    'PromotionalCreditGrant',
     'ResendSyncedUser',
     'Role',
     'StoredSandboxSpecAccess',

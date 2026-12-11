@@ -812,6 +812,11 @@ async def keycloak_callback(
                 redirect_url = f'{redirect_url}?invitation_success=true'
         redirect_url = _build_cross_app_redirect_url(redirect_url, web_url)
         response = RedirectResponse(redirect_url, status_code=302)
+        # Lazy backfill: a user who accepted terms before the promotional
+        # credits program shipped gets their eligible grant applied here on
+        # next login. Failures are suppressed inside the service so a mail
+        # or LiteLLM outage never blocks login.
+        await PromotionalCreditsService.process_pending_grants(user_id)
 
     set_response_cookie(
         request=request,

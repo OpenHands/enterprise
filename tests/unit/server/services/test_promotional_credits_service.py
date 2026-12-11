@@ -14,7 +14,13 @@ from server.services.promotional_credits_service import (
     is_promotional_credits_enabled,
     is_promotional_credits_offered,
 )
-from storage.promotional_credit_adjustment import PromotionalCreditAdjustment
+from storage.promotional_campaign import PromotionalCampaign
+from storage.promotional_credit_grant import (
+    APPLIED,
+    NEEDS_REVIEW,
+    PENDING,
+    PromotionalCreditGrant,
+)
 
 LAUNCH = datetime(2026, 12, 15, 14, 0)
 
@@ -84,73 +90,81 @@ def enabled():
         yield
 
 
-async def _granted_at(session_maker, user_id) -> datetime | None:
-    async with session_maker() as session:
+async def _grant(db, email) -> PromotionalCreditGrant | None:
+    async with db() as session:
         return await session.scalar(
-            select(
-                promotional_credits_service.User.promotional_credits_granted_at
-            ).where(promotional_credits_service.User.id == user_id)
+            select(PromotionalCreditGrant).where(PromotionalCreditGrant.email == email)
         )
 
 
-async def _adjustments(session_maker, user_id):
-    async with session_maker() as session:
-        rows = (
-            await session.scalars(
-                select(PromotionalCreditAdjustment)
-                .where(PromotionalCreditAdjustment.user_id == user_id)
-                .order_by(PromotionalCreditAdjustment.id)
+async def _granted_at(db, email) -> datetime | None:
+    grant = await _grant(db, email)
+    return grant.granted_at if grant else None
+
+
+async def _campaign(db) -> PromotionalCampaign:
+    async with db() as session:
+        campaign = await session.scalar(select(PromotionalCampaign))
+        if campaign is None:
+            campaign = PromotionalCampaign(
+                name='cloud_terms_100', amount_usd=100.0, active=True
             )
-        ).all()
-    return [(row.kind, row.status) for row in rows]
+            session.add(campaign)
+            await session.commit()
+            await session.refresh(campaign)
+        return campaign
 
 
 @pytest.mark.asyncio
 async def test_acceptance_grants_credits(db, budget, create_user, enabled):
-    user = create_user()
+    user = create_user(email='member@example.com')
     budget.spend = 2.5
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is not None
+    assert await _granted_at(db, 'member@example.com') is not None
     assert budget.updates == [102.5]
+    grant = await _grant(db, 'member@example.com')
+    assert grant.status == APPLIED
+    assert grant.user_id == user.id
 
 
 @pytest.mark.asyncio
 async def test_grant_is_idempotent(db, budget, create_user, enabled):
-    user = create_user()
+    user = create_user(email='member@example.com')
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
     assert budget.updates == [100.0]
-    assert await _adjustments(db, user.id) == [('grant', 'applied')]
+    grant = await _grant(db, 'member@example.com')
+    assert grant.status == APPLIED
 
 
 @pytest.mark.asyncio
 async def test_an_unlimited_workspace_gets_no_grant(db, budget, create_user, enabled):
-    user = create_user()
+    user = create_user(email='member@example.com')
     budget.unlimited = True
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is None
+    assert await _granted_at(db, 'member@example.com') is None
     assert budget.updates == []
 
 
 @pytest.mark.asyncio
 async def test_a_failed_grant_is_retried(db, budget, create_user, enabled):
-    user = create_user()
+    user = create_user(email='member@example.com')
     budget.fail_next = 1
 
     with pytest.raises(CreditSyncError):
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
-    assert await _granted_at(db, user.id) is None
+    assert await _granted_at(db, 'member@example.com') is None
 
     budget.fail_next = 0
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is not None
+    assert await _granted_at(db, 'member@example.com') is not None
     assert budget.updates == [100.0]
 
 
@@ -158,7 +172,7 @@ async def test_a_failed_grant_is_retried(db, budget, create_user, enabled):
 async def test_unknown_budget_raises_credit_sync_error(
     db, budget, create_user, enabled
 ):
-    user = create_user()
+    user = create_user(email='member@example.com')
     with patch.object(
         promotional_credits_service.LiteLlmManager,
         'get_budget_from_team_info',
@@ -167,7 +181,7 @@ async def test_unknown_budget_raises_credit_sync_error(
         with pytest.raises(CreditSyncError):
             await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is None
+    assert await _granted_at(db, 'member@example.com') is None
     assert budget.updates == []
 
 
@@ -188,25 +202,26 @@ async def _unsaved_finish():
 async def test_a_grant_applied_but_not_saved_is_not_applied_again(
     db, budget, create_user, enabled
 ):
-    user = create_user()
+    user = create_user(email='member@example.com')
     budget.max_budget = 50.0
 
     async with _unsaved_finish():
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
-    assert await _granted_at(db, user.id) is None
+    assert await _granted_at(db, 'member@example.com') is None
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is not None
+    assert await _granted_at(db, 'member@example.com') is not None
     assert budget.updates == [150.0]
-    assert await _adjustments(db, user.id) == [('grant', 'applied')]
+    grant = await _grant(db, 'member@example.com')
+    assert grant.status == APPLIED
 
 
 @pytest.mark.asyncio
 async def test_a_grant_that_never_reached_litellm_is_planned_again(
     db, budget, create_user, enabled
 ):
-    user = create_user()
+    user = create_user(email='member@example.com')
     budget.fail_next = 1
 
     with pytest.raises(CreditSyncError):
@@ -216,17 +231,15 @@ async def test_a_grant_that_never_reached_litellm_is_planned_again(
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is not None
+    assert await _granted_at(db, 'member@example.com') is not None
     assert budget.updates == [110.0]
-    assert await _adjustments(db, user.id) == [
-        ('grant', 'not_applied'),
-        ('grant', 'applied'),
-    ]
+    grant = await _grant(db, 'member@example.com')
+    assert grant.status == APPLIED
 
 
 @pytest.mark.asyncio
 async def test_an_unexplained_cap_is_left_for_review(db, budget, create_user, enabled):
-    user = create_user()
+    user = create_user(email='member@example.com')
 
     async with _unsaved_finish():
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
@@ -235,19 +248,20 @@ async def test_an_unexplained_cap_is_left_for_review(db, budget, create_user, en
     with pytest.raises(CreditSyncError):
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is None
+    assert await _granted_at(db, 'member@example.com') is None
     assert budget.updates == [100.0]
     assert budget.max_budget == 120.0
-    assert await _adjustments(db, user.id) == [('grant', 'needs_review')]
+    grant = await _grant(db, 'member@example.com')
+    assert grant.status == NEEDS_REVIEW
 
 
 @pytest.mark.asyncio
 async def test_the_budget_job_retries_grants_that_did_not_apply(
     db, budget, create_user, enabled
 ):
-    failed = create_user()
-    settled = create_user()
-    reviewed = create_user()
+    failed = create_user(email='failed@example.com')
+    settled = create_user(email='settled@example.com')
+    reviewed = create_user(email='reviewed@example.com')
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(settled.id))
     async with _unsaved_finish():
@@ -263,23 +277,21 @@ async def test_the_budget_job_retries_grants_that_did_not_apply(
 
     assert await PromotionalCreditsService.sync_unsettled_users() == 1
 
-    assert await _granted_at(db, failed.id) is not None
+    assert await _granted_at(db, 'failed@example.com') is not None
     assert budget.updates == updates_before + [100.0]
     assert await PromotionalCreditsService.sync_unsettled_users() == 0
 
 
 @pytest.mark.asyncio
 async def test_sync_unsettled_does_nothing_when_disabled(db, budget, create_user):
-    user = create_user()
+    user = create_user(email='member@example.com')
     budget.fail_next = 1
     with patch.object(promotional_credits_service, 'ENABLE_PROMOTIONAL_CREDITS', False):
-        # Grant is a no-op when the program is disabled, so nothing is left
-        # for the budget job to retry.
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
         assert await PromotionalCreditsService.sync_unsettled_users() == 0
     assert budget.updates == []
-    assert await _granted_at(db, user.id) is None
+    assert await _granted_at(db, 'member@example.com') is None
 
 
 @pytest.mark.asyncio
@@ -320,10 +332,96 @@ async def test_email_failure_does_not_raise(db, budget, create_user, enabled):
         'send_promotional_credits_email',
         side_effect=RuntimeError('Resend down'),
     ):
-        # The grant still succeeds; the email failure is only logged.
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
-    assert await _granted_at(db, user.id) is not None
+    assert await _granted_at(db, 'member@example.com') is not None
+
+
+@pytest.mark.asyncio
+async def test_login_backfill_grants_credits_to_existing_acceptor(
+    db, budget, create_user, enabled
+):
+    """A user who accepted terms before the program shipped gets credits on next login."""
+    user = create_user(email='existing@example.com')
+
+    await PromotionalCreditsService.process_pending_grants(str(user.id))
+
+    assert await _granted_at(db, 'existing@example.com') is not None
+    assert budget.updates == [100.0]
+
+
+@pytest.mark.asyncio
+async def test_login_backfill_failure_is_suppressed(db, budget, create_user, enabled):
+    """A LiteLLM outage during login backfill must not raise."""
+    user = create_user(email='existing@example.com')
+    budget.fail_next = 1
+
+    # No exception: process_pending_grants suppresses CreditSyncError.
+    await PromotionalCreditsService.process_pending_grants(str(user.id))
+
+    assert await _granted_at(db, 'existing@example.com') is None
+
+
+@pytest.mark.asyncio
+async def test_a_pre_seeded_eligible_email_gets_granted_on_login(
+    db, budget, create_user, enabled
+):
+    """Eligibility seeded by email before account exists is granted when the user logs in."""
+    campaign = await _campaign(db)
+    async with db() as session:
+        session.add(
+            PromotionalCreditGrant(
+                campaign_id=campaign.id,
+                email='waitlist@example.com',
+                eligible=True,
+                status=PENDING,
+            )
+        )
+        await session.commit()
+
+    user = create_user(email='waitlist@example.com')
+
+    await PromotionalCreditsService.process_pending_grants(str(user.id))
+
+    grant = await _grant(db, 'waitlist@example.com')
+    assert grant.status == APPLIED
+    assert grant.granted_at is not None
+    assert grant.user_id == user.id
+    assert budget.updates == [100.0]
+
+
+@pytest.mark.asyncio
+async def test_an_ineligible_email_is_not_granted(db, budget, create_user, enabled):
+    campaign = await _campaign(db)
+    async with db() as session:
+        session.add(
+            PromotionalCreditGrant(
+                campaign_id=campaign.id,
+                email='blocked@example.com',
+                eligible=False,
+                status=PENDING,
+            )
+        )
+        await session.commit()
+
+    create_user(email='blocked@example.com')
+
+    await PromotionalCreditsService.process_pending_grants(
+        str(create_user(email='blocked@example.com').id)
+    )
+
+    grant = await _grant(db, 'blocked@example.com')
+    assert grant.granted_at is None
+    assert budget.updates == []
+
+
+@pytest.mark.asyncio
+async def test_a_user_with_no_email_is_skipped(db, budget, create_user, enabled):
+    user = create_user(email=None)
+
+    await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
+
+    assert budget.updates == []
 
 
 @pytest.mark.parametrize(

@@ -1,10 +1,11 @@
-"""Add promotional credit grant columns and adjustment ledger.
+"""Add promotional credit campaign and grant tables.
 
-Cloud users who accept the promotional terms receive a one-time $100 credit
-allowance on their personal workspace. The user table records that a grant has
-been applied (so the accept_tos path is idempotent), and a separate ledger
-row is written before the LiteLLM cap is changed, so a crash between the DB
-write and the LiteLLM write can be reconciled by the budget maintenance job.
+Cloud users who accept the promotional terms receive a one-time credit
+allowance on their personal workspace. A ``promotional_campaign`` row defines
+a campaign (amount, name), and ``promotional_credit_grant`` records, per
+(user email, campaign), whether the user is eligible and whether the grant
+has been applied. Eligibility can be seeded by email before a user account
+exists; the grant is applied lazily on terms acceptance or next login.
 
 Revision ID: 243
 Revises: 242
@@ -24,57 +25,58 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     op.create_table(
-        'promotional_credit_adjustment',
+        'promotional_campaign',
         sa.Column('id', sa.Integer, primary_key=True, autoincrement=True),
-        sa.Column(
-            'user_id',
-            sa.UUID,
-            sa.ForeignKey('user.id', ondelete='CASCADE'),
-            nullable=False,
-            index=True,
-        ),
-        sa.Column('kind', sa.String(length=16), nullable=False),
-        sa.Column('status', sa.String(length=16), nullable=False),
-        sa.Column('previous_cap', sa.Float, nullable=True),
-        sa.Column('target_cap', sa.Float, nullable=True),
-        sa.Column('spend', sa.Float, nullable=False, server_default='0'),
-        sa.Column('from_free_tier', sa.Boolean, nullable=True),
-        sa.Column('credits_used', sa.Float, nullable=True),
+        sa.Column('name', sa.String(length=128), nullable=False, unique=True),
+        sa.Column('amount_usd', sa.Float, nullable=False),
+        sa.Column('active', sa.Boolean, nullable=False, server_default=sa.true()),
         sa.Column(
             'created_at',
             sa.DateTime,
             nullable=False,
             server_default=sa.func.now(),
         ),
-        sa.Column('resolved_at', sa.DateTime, nullable=True),
     )
 
-    op.add_column(
-        'user',
-        sa.Column('promotional_credits_granted_at', sa.DateTime, nullable=True),
-    )
-    op.add_column(
-        'user',
-        sa.Column('promotional_credits_spend_at_grant', sa.Float, nullable=True),
-    )
-    op.add_column(
-        'user',
+    op.create_table(
+        'promotional_credit_grant',
+        sa.Column('id', sa.Integer, primary_key=True, autoincrement=True),
         sa.Column(
-            'promotional_credits_used',
-            sa.Float,
+            'campaign_id',
+            sa.Integer,
+            sa.ForeignKey('promotional_campaign.id', ondelete='CASCADE'),
             nullable=False,
-            server_default='0',
+            index=True,
         ),
-    )
-    op.add_column(
-        'user',
-        sa.Column('promotional_credits_from_free_tier', sa.Boolean, nullable=True),
+        sa.Column('email', sa.String(length=255), nullable=False, index=True),
+        sa.Column('eligible', sa.Boolean, nullable=False, server_default=sa.true()),
+        sa.Column(
+            'status', sa.String(length=16), nullable=False, server_default='pending'
+        ),
+        sa.Column('granted_at', sa.DateTime, nullable=True),
+        sa.Column('previous_cap', sa.Float, nullable=True),
+        sa.Column('target_cap', sa.Float, nullable=True),
+        sa.Column('spend_at_grant', sa.Float, nullable=True),
+        sa.Column('from_free_tier', sa.Boolean, nullable=True),
+        sa.Column(
+            'user_id',
+            sa.UUID,
+            sa.ForeignKey('user.id', ondelete='SET NULL'),
+            nullable=True,
+            index=True,
+        ),
+        sa.Column(
+            'created_at',
+            sa.DateTime,
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
+        sa.UniqueConstraint(
+            'campaign_id', 'email', name='uq_promotional_grant_campaign_email'
+        ),
     )
 
 
 def downgrade() -> None:
-    op.drop_column('user', 'promotional_credits_from_free_tier')
-    op.drop_column('user', 'promotional_credits_used')
-    op.drop_column('user', 'promotional_credits_spend_at_grant')
-    op.drop_column('user', 'promotional_credits_granted_at')
-    op.drop_table('promotional_credit_adjustment')
+    op.drop_table('promotional_credit_grant')
+    op.drop_table('promotional_campaign')
