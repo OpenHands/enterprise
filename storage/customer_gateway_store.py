@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -13,22 +13,18 @@ from uuid import UUID
 from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from server.llm_gateway.contract import CustomerGatewayDenied, MemberResolution
 from storage.customer_gateway import (
     CustomerGatewayMemberCredential,
     CustomerGatewayOrgConfig,
 )
 from storage.database import a_session_maker
 from storage.encrypt_utils import decrypt_value, encrypt_value
+from storage.gateway_config import StoredGatewayConfig
 from storage.org_member import OrgMember
 from storage.user import ACCOUNT_TYPE_HUMAN, User
 
 audit_logger = logging.getLogger('customer_gateway.audit')
-
-
-class CustomerGatewayDenied(Exception):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -37,15 +33,6 @@ class OrgGateway:
     gateway_id: str
     profile: dict[str, Any]
     enabled_since: datetime | None = None
-
-
-@dataclass(frozen=True)
-class MemberResolution:
-    upstream_key: str = field(repr=False)
-    fingerprint: str
-    credential_version: int
-    policy_version: int
-    allowed_models: frozenset[str]
 
 
 def fingerprint(key: str) -> str:
@@ -70,29 +57,31 @@ def _require_active_user(is_disabled: bool, deletion_pending: bool) -> None:
         raise CustomerGatewayDenied('user_inactive')
 
 
+async def _org_row(org_id: UUID) -> StoredGatewayConfig | None:
+    table = StoredGatewayConfig
+    async with a_session_maker() as session:
+        return (
+            await session.execute(select(table).where(table.org_id == org_id))
+        ).scalar_one_or_none()
+
+
+def _org_gateway(org_id: UUID, row: StoredGatewayConfig) -> OrgGateway:
+    return OrgGateway(org_id, row.gateway_id, dict(row.config), row.enabled_since)
+
+
 class CustomerGatewayStore:
     @staticmethod
     async def get_org_gateway(org_id: UUID) -> OrgGateway | None:
         """The org's stored config regardless of ``enabled``, for operator tooling
         (e.g. validating ``set-key --models`` against the catalog) that must work
         whether or not the gateway is currently on."""
-        async with a_session_maker() as session:
-            row = await session.get(CustomerGatewayOrgConfig, org_id)
-        if row is None:
-            return None
-        return OrgGateway(
-            row.org_id, row.gateway_id, dict(row.profile), row.enabled_since
-        )
+        row = await _org_row(org_id)
+        return None if row is None else _org_gateway(org_id, row)
 
     @staticmethod
     async def get_enabled_org_gateway(org_id: UUID) -> OrgGateway | None:
-        async with a_session_maker() as session:
-            row = await session.get(CustomerGatewayOrgConfig, org_id)
-        if row is None or not row.enabled:
-            return None
-        return OrgGateway(
-            row.org_id, row.gateway_id, dict(row.profile), row.enabled_since
-        )
+        row = await _org_row(org_id)
+        return None if row is None or not row.enabled else _org_gateway(org_id, row)
 
     @staticmethod
     async def set_org_gateway(
@@ -104,16 +93,17 @@ class CustomerGatewayStore:
     ) -> None:
         values = dict(
             org_id=org_id,
+            kind='openai_compatible',
             gateway_id=gateway_id,
-            profile=profile,
+            config=profile,
             enabled=enabled,
             updated_by=actor,
         )
-        table = CustomerGatewayOrgConfig
+        table = StoredGatewayConfig
         stmt = insert(table).values(
             **values, enabled_since=func.now() if enabled else None
         )
-        stmt = stmt.on_conflict_do_update(
+        upsert = stmt.on_conflict_do_update(
             index_elements=['org_id'],
             set_={
                 **{k: v for k, v in values.items() if k != 'org_id'},
@@ -124,9 +114,31 @@ class CustomerGatewayStore:
                     else_=table.enabled_since,
                 ),
             },
+        ).returning(table.enabled_since)
+        # Code from before migration 241 reads only the legacy table, so it must stay
+        # identical until dropped; otherwise a rollback re-enables a disabled gateway.
+        legacy = CustomerGatewayOrgConfig
+        legacy_values = dict(
+            gateway_id=gateway_id,
+            profile=profile,
+            enabled=enabled,
+            updated_by=actor,
         )
         async with a_session_maker() as session:
-            await session.execute(stmt)
+            enabled_since = (await session.execute(upsert)).scalar_one()
+            legacy_stmt = insert(legacy).values(
+                org_id=org_id, enabled_since=enabled_since, **legacy_values
+            )
+            await session.execute(
+                legacy_stmt.on_conflict_do_update(
+                    index_elements=['org_id'],
+                    set_={
+                        **legacy_values,
+                        'enabled_since': enabled_since,
+                        'updated_at': func.now(),
+                    },
+                )
+            )
             await session.commit()
         _audit(
             'org_gateway_set',
