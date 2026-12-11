@@ -107,6 +107,25 @@ async def _user_email(session: AsyncSession, user_id: uuid.UUID) -> str | None:
     return await session.scalar(select(User.email).where(User.id == user_id))
 
 
+async def _grant_amount(grant_id: int) -> float:
+    """The amount to grant for a campaign, from the campaign row.
+
+    Falls back to the env default if the campaign is missing (shouldn't
+    happen, but keeps a grant settleable if a campaign row is deleted
+    out from under a grant).
+    """
+    async with a_session_maker() as session:
+        amount = await session.scalar(
+            select(PromotionalCampaign.amount_usd)
+            .join(
+                PromotionalCreditGrant,
+                PromotionalCreditGrant.campaign_id == PromotionalCampaign.id,
+            )
+            .where(PromotionalCreditGrant.id == grant_id)
+        )
+    return amount if amount is not None else PROMOTIONAL_CREDITS_USD
+
+
 class PromotionalCreditsService:
     @staticmethod
     async def grant_credits_for_acceptance(user_id: str) -> None:
@@ -150,49 +169,70 @@ class PromotionalCreditsService:
             campaign = await _ensure_default_campaign(session)
             if campaign is None:
                 return
-            grant = await session.scalar(
+            # Lazy backfill: a user who accepted terms before this code
+            # shipped has no default-campaign grant yet, so create one.
+            default_grant = await session.scalar(
                 select(PromotionalCreditGrant).where(
                     PromotionalCreditGrant.campaign_id == campaign.id,
                     PromotionalCreditGrant.email == email,
                 )
             )
-            if grant is None:
-                # A user who accepted terms before this code shipped: create
-                # the eligibility row now so the grant applies lazily.
-                grant = PromotionalCreditGrant(
-                    campaign_id=campaign.id,
-                    email=email,
-                    eligible=True,
-                    status=PENDING,
+            if default_grant is None:
+                session.add(
+                    PromotionalCreditGrant(
+                        campaign_id=campaign.id,
+                        email=email,
+                        eligible=True,
+                        status=PENDING,
+                    )
                 )
-                session.add(grant)
                 await session.flush()
-            if not grant.eligible or grant.granted_at is not None:
-                await session.commit()
-                return
-            granted_before = grant.granted_at is not None
+            # All eligible, ungranted campaigns for this email (default +
+            # any pre-seeded ones, e.g. the $17 test campaign).
+            grant_ids = (
+                await session.scalars(
+                    select(PromotionalCreditGrant.id)
+                    .where(
+                        PromotionalCreditGrant.email == email,
+                        PromotionalCreditGrant.eligible.is_(True),
+                        PromotionalCreditGrant.granted_at.is_(None),
+                        PromotionalCreditGrant.status != NEEDS_REVIEW,
+                    )
+                    .order_by(PromotionalCreditGrant.id)
+                )
+            ).all()
             await session.commit()
 
-        if granted_before:
-            return
-        async with _personal_budget_lock(user_id):
-            await PromotionalCreditsService._sync_grant(user_id)
-        async with a_session_maker() as session:
-            granted_after = await session.scalar(
-                select(PromotionalCreditGrant.granted_at).where(
-                    PromotionalCreditGrant.id == grant.id
+        for grant_id in grant_ids:
+            amount = await _grant_amount(grant_id)
+            async with a_session_maker() as session:
+                granted_before = await session.scalar(
+                    select(PromotionalCreditGrant.granted_at).where(
+                        PromotionalCreditGrant.id == grant_id
+                    )
                 )
-            )
-        if not granted_before and granted_after is not None:
-            await PromotionalCreditsService._send_grant_email(user_id, email)
+            if granted_before is not None:
+                continue
+            async with _personal_budget_lock(user_id):
+                await PromotionalCreditsService._sync_grant(user_id, grant_id, amount)
+            async with a_session_maker() as session:
+                granted_after = await session.scalar(
+                    select(PromotionalCreditGrant.granted_at).where(
+                        PromotionalCreditGrant.id == grant_id
+                    )
+                )
+            if granted_after is not None:
+                await PromotionalCreditsService._send_grant_email(
+                    user_id, email, amount
+                )
 
     @staticmethod
-    async def _send_grant_email(user_id: str, email: str) -> None:
+    async def _send_grant_email(user_id: str, email: str, amount_usd: float) -> None:
         try:
             await asyncio.to_thread(
                 EmailService.send_promotional_credits_email,
                 email,
-                PROMOTIONAL_CREDITS_USD,
+                amount_usd,
             )
         except Exception:
             logger.exception(
@@ -226,29 +266,41 @@ class PromotionalCreditsService:
                     if grant is None or grant.user_id is None:
                         continue
                     user_id = str(grant.user_id)
-                granted_before = grant.granted_at is not None
+                async with a_session_maker() as session:
+                    granted_before = await session.scalar(
+                        select(PromotionalCreditGrant.granted_at).where(
+                            PromotionalCreditGrant.id == grant_id
+                        )
+                    )
+                amount = await _grant_amount(grant_id)
                 async with _personal_budget_lock(user_id):
-                    await PromotionalCreditsService._sync_grant(user_id)
+                    await PromotionalCreditsService._sync_grant(
+                        user_id, grant_id, amount
+                    )
                 async with a_session_maker() as session:
                     granted_after = await session.scalar(
                         select(PromotionalCreditGrant.granted_at).where(
                             PromotionalCreditGrant.id == grant_id
                         )
                     )
-                if not granted_before and granted_after is not None:
+                if granted_before is None and granted_after is not None:
                     email = grant.email
-                    await PromotionalCreditsService._send_grant_email(user_id, email)
+                    await PromotionalCreditsService._send_grant_email(
+                        user_id, email, amount
+                    )
                 synced += 1
             except CreditSyncError:
                 continue
         return synced
 
     @staticmethod
-    async def _sync_grant(user_id: str) -> None:
+    async def _sync_grant(user_id: str, grant_id: int, amount_usd: float) -> None:
         """Move the credits to match an accepted grant; call with the lock held."""
         try:
             for _ in range(2):
-                if not await PromotionalCreditsService._step(user_id):
+                if not await PromotionalCreditsService._step(
+                    user_id, grant_id, amount_usd
+                ):
                     return
         except _NeedsReview as exc:
             raise CreditSyncError(user_id) from exc
@@ -259,25 +311,14 @@ class PromotionalCreditsService:
             raise CreditSyncError(user_id) from exc
 
     @staticmethod
-    async def _step(user_id: str) -> bool:
+    async def _step(user_id: str, grant_id: int, amount_usd: float) -> bool:
         """Settle an earlier grant or make the next one; return True to continue."""
         uid = uuid.UUID(user_id)
         async with a_session_maker() as session:
-            email = await _user_email(session, uid)
-            if not email:
-                return False
-            grant = await session.scalar(
-                select(PromotionalCreditGrant)
-                .where(
-                    PromotionalCreditGrant.email == email,
-                    PromotionalCreditGrant.eligible.is_(True),
-                )
-                .order_by(PromotionalCreditGrant.id.desc())
-                .limit(1)
-            )
+            grant = await session.get(PromotionalCreditGrant, grant_id)
             if grant is None:
                 return False
-            if grant.status == NEEDS_REVIEW:
+            if not grant.eligible or grant.status == NEEDS_REVIEW:
                 raise _NeedsReview()
             if grant.granted_at is not None:
                 return False
@@ -291,7 +332,7 @@ class PromotionalCreditsService:
                 )
                 return False
             grant.previous_cap = cap
-            grant.target_cap = max(spend, cap) + PROMOTIONAL_CREDITS_USD
+            grant.target_cap = max(spend, cap) + amount_usd
             grant.spend_at_grant = spend
             grant.from_free_tier = free_tier
             grant.user_id = uid
@@ -301,7 +342,6 @@ class PromotionalCreditsService:
                 await session.commit()
                 return False
             await session.commit()
-            grant_id = grant.id
         await LiteLlmManager.update_team_and_users_budget(user_id, target)
         await PromotionalCreditsService._finish(user_id, grant_id)
         return False
