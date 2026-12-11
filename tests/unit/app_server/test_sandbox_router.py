@@ -33,8 +33,8 @@ def _build_app(sandbox_service: AsyncMock) -> FastAPI:
     """Mount the real sandbox router with the auth and service layers mocked."""
     app = FastAPI()
     app.dependency_overrides[check_session_api_key] = lambda: None
-    app.dependency_overrides[sandbox_service_dependency.dependency] = (
-        lambda: sandbox_service
+    app.dependency_overrides[sandbox_service_dependency.dependency] = lambda: (
+        sandbox_service
     )
     app.include_router(sandbox_router, prefix='/api/v1')
     return app
@@ -70,11 +70,13 @@ class TestStartSandbox:
         user_context = AsyncMock()
         user_context.get_user_id.return_value = 'user-123'
         app = _build_app(sandbox_service)
-        app.dependency_overrides[user_context_dependency.dependency] = (
-            lambda: user_context
+        app.dependency_overrides[user_context_dependency.dependency] = lambda: (
+            user_context
         )
 
-        with patch('server.licensing.limits.require_can_start_conversation', AsyncMock()):
+        with patch(
+            'server.licensing.limits.require_can_start_conversation', AsyncMock()
+        ):
             response = TestClient(app).post(
                 '/api/v1/sandboxes', params={'sandbox_spec_id': 'excluded'}
             )
@@ -93,8 +95,8 @@ class TestStartSandbox:
         user_context = AsyncMock()
         user_context.get_user_id.return_value = 'user-123'
         app = _build_app(sandbox_service)
-        app.dependency_overrides[user_context_dependency.dependency] = (
-            lambda: user_context
+        app.dependency_overrides[user_context_dependency.dependency] = lambda: (
+            user_context
         )
         check = AsyncMock(side_effect=FirstSuperAdminOnlyError())
 
@@ -167,8 +169,8 @@ class TestSandboxCredentials:
         user_context = AsyncMock()
         user_context.get_user_id.return_value = 'user-123'
         app = _build_app(sandbox_service)
-        app.dependency_overrides[user_context_dependency.dependency] = (
-            lambda: user_context
+        app.dependency_overrides[user_context_dependency.dependency] = lambda: (
+            user_context
         )
         app.dependency_overrides[allows_sandbox_credentials] = lambda: False
 

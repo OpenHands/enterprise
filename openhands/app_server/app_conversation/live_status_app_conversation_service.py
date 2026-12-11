@@ -156,11 +156,11 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
     agent_profile_spec_lookup,
     agent_profile_spec_unavailable,
-    sandbox_spec_unavailable,
     is_custom_sandbox_spec,
     looks_like_image_reference,
     resolve_sandbox_spec,
     sandbox_selector_enabled,
+    sandbox_spec_unavailable,
 )
 from openhands.app_server.sandbox.sandbox_store import (
     SandboxGitLabAccess,

@@ -84,8 +84,7 @@ export default function OrgSandboxAccessScreen() {
   const defaultMissing =
     !!current &&
     (current.defaultName === null || !current.allowed.has(current.defaultName));
-  const canSave =
-    isDirty && !noneAllowed && !defaultMissing && !save.isPending;
+  const canSave = isDirty && !noneAllowed && !defaultMissing && !save.isPending;
 
   const toggle = (id: string) =>
     setDraft((prev) => {
@@ -165,7 +164,10 @@ export default function OrgSandboxAccessScreen() {
                   >
                     {t(I18nKey.ORG_SANDBOX_ACCESS$COLUMN_ALLOWED)}
                   </th>
-                  <th scope="col" className={settingsListTableHeaderCellClassName}>
+                  <th
+                    scope="col"
+                    className={settingsListTableHeaderCellClassName}
+                  >
                     {t(I18nKey.ORG_SANDBOX_ACCESS$COLUMN_SPEC)}
                   </th>
                   <th
