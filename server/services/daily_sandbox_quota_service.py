@@ -34,6 +34,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from storage.daily_sandbox_usage import DailySandboxUsage
+from storage.instance_operational_settings import read_operational_settings
 from storage.org import Org
 from storage.user import User
 
@@ -153,7 +154,10 @@ class DailySandboxQuotaService:
                     if org.daily_sandbox_limit == EXEMPT_LIMIT
                     else org.daily_sandbox_limit
                 )
-        return configured_daily_limit()
+        override = (await read_operational_settings(self.db_session)).get(
+            'daily_sandbox_quota'
+        )
+        return configured_daily_limit() if override is None else override or None
 
     async def reserve(self, user_id: str, org_id: UUID | None = None) -> bool:
         """Atomically increment today's usage, raising HTTP 429 at the limit."""

@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from storage.base import Base
@@ -57,6 +58,10 @@ class InstanceSettings(Base):
     # saved them. See ``server.routes.org_sandbox_specs.OrgSandboxSpecLimits``.
     org_sandbox_spec_limits: Mapped[dict[str, Any] | None] = mapped_column(
         JSON, nullable=True
+    )
+    # Sparse overrides. Missing keys inherit the owning service's configuration.
+    operational_settings: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

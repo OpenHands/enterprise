@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { Plus } from "lucide-react";
@@ -22,7 +22,9 @@ import {
   useSetOrgMcpServersEnabled,
   useSetOrgSandboxSpecsEnabled,
   useSetSecretProxyEnabled,
+  useSetSelfServiceOrgCreationEnabled,
   useSetServiceAccountsEnabled,
+  useSetUserLlmConfigurationAllowed,
   useUpdateSetupState,
 } from "#/hooks/mutation/use-super-admin-mutations";
 import {
@@ -51,6 +53,7 @@ import {
   SuperAdminUserMemberships,
   USER_TABLE_CELL_CLASS_NAME,
 } from "./super-admin-chrome";
+import { OperationalSettingsForm } from "./operational-settings-form";
 import { SuperAdminDashboard } from "./super-admin-dashboard";
 import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
@@ -817,6 +820,31 @@ export function SuperAdminLicense() {
   );
 }
 
+/** One titled group of controls on the Super Admin Instance page. */
+function InstanceSettingsSection({
+  testId,
+  title,
+  children,
+}: {
+  testId: string;
+  title: string;
+  children: ReactNode;
+}) {
+  const headingId = `${testId}-heading`;
+  return (
+    <section
+      data-testid={testId}
+      aria-labelledby={headingId}
+      className="flex flex-col gap-6"
+    >
+      <h2 id={headingId} className="text-base font-semibold text-white">
+        {title}
+      </h2>
+      {children}
+    </section>
+  );
+}
+
 export function SuperAdminInstance() {
   const { t } = useTranslation();
   const { data: config } = useConfig();
@@ -825,6 +853,17 @@ export function SuperAdminInstance() {
   const { data: setupState } = useSetupState();
   const { mutate: updateSetupState } = useUpdateSetupState();
   const hasGuide = Boolean(setupState?.guide_org_id);
+  const {
+    mutate: setSelfServiceOrgCreationEnabled,
+    isPending: isSettingSelfServiceOrgCreation,
+  } = useSetSelfServiceOrgCreationEnabled();
+  const {
+    mutate: setUserLlmConfigurationAllowed,
+    isPending: isSettingUserLlmConfiguration,
+  } = useSetUserLlmConfigurationAllowed();
+  // Without the managed LLM proxy, personal model settings are the only
+  // model source, so the server keeps them allowed whatever is saved.
+  const litellmOff = config?.feature_flags?.enable_litellm === false;
   const {
     mutate: setServiceAccountsEnabled,
     isPending: isSettingServiceAccounts,
@@ -855,132 +894,195 @@ export function SuperAdminInstance() {
   } = useSetGithubRepoSearchScopedToInstallations();
 
   return (
-    <div className="flex flex-col gap-6" data-testid="super-admin-instance">
-      <InstanceLogoSetting />
-      <InstanceCompanyNameSetting />
-      <InstanceOfflineLicense />
-      <div className="flex flex-col gap-1">
+    <div className="flex flex-col gap-10" data-testid="super-admin-instance">
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-general"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_GENERAL)}
+      >
+        <InstanceLogoSetting />
+        <InstanceCompanyNameSetting />
+        <InstanceOfflineLicense />
+        {/* Only the first Super Admin has a guide to show or hide. */}
         <SettingsSwitch
-          isToggled={!personalWorkspacesHidden}
-          isDisabled
-          onToggle={() => undefined}
+          testId="super-admin-instance-setup-guide"
+          isToggled={hasGuide && !setupState?.guide_dismissed}
+          isDisabled={!hasGuide}
+          onToggle={(show) => updateSetupState({ guide_dismissed: !show })}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_SETUP_GUIDE)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG_HINT)}
-        </p>
-      </div>
-      {/* Only the first Super Admin has a guide to show or hide. */}
-      <SettingsSwitch
-        testId="super-admin-instance-setup-guide"
-        isToggled={hasGuide && !setupState?.guide_dismissed}
-        isDisabled={!hasGuide}
-        onToggle={(show) => updateSetupState({ guide_dismissed: !show })}
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-people-access"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS)}
       >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_SETUP_GUIDE)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-service-accounts"
-        isToggled={config?.feature_flags?.enable_service_accounts === true}
-        isDisabled={isSettingServiceAccounts}
-        onToggle={(enabled) => setServiceAccountsEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SERVICE_ACCOUNTS)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-agent-profiles"
-        isToggled={config?.feature_flags?.enable_agent_profiles_page === true}
-        isDisabled={isSettingAgentProfiles}
-        onToggle={(enabled) => setAgentProfilesEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AGENT_PROFILES)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-org-mcp-servers"
-        isToggled={config?.feature_flags?.enable_org_mcp_servers === true}
-        isDisabled={isSettingOrgMcpServers}
-        onToggle={(enabled) => setOrgMcpServersEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-factories"
-        isToggled={config?.feature_flags?.enable_factories === true}
-        isDisabled={isSettingFactories}
-        onToggle={(enabled) => setFactoriesEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-canvas-apps"
-        isToggled={config?.feature_flags?.enable_canvas_apps === true}
-        isDisabled={isSettingCanvasApps}
-        onToggle={(enabled) => setCanvasAppsEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_CANVAS_APPS)}
-      </SettingsSwitch>
-      <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            isToggled={!personalWorkspacesHidden}
+            isDisabled
+            onToggle={() => undefined}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG_HINT)}
+          </p>
+        </div>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-allow-self-service-org-creation"
+            isToggled={
+              config?.feature_flags?.allow_self_service_org_creation === true
+            }
+            isDisabled={isSettingSelfServiceOrgCreation}
+            onToggle={(enabled) => setSelfServiceOrgCreationEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_SELF_SERVICE_ORG_CREATION)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(
+              I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_SELF_SERVICE_ORG_CREATION_HINT,
+            )}
+          </p>
+        </div>
         <SettingsSwitch
-          testId="super-admin-instance-enable-org-sandbox-specs"
-          isToggled={orgSandboxSpecsEnabled}
-          isDisabled={isSettingOrgSandboxSpecs}
-          onToggle={(enabled) => setOrgSandboxSpecsEnabled(enabled)}
+          testId="super-admin-instance-enable-service-accounts"
+          isToggled={config?.feature_flags?.enable_service_accounts === true}
+          isDisabled={isSettingServiceAccounts}
+          onToggle={(enabled) => setServiceAccountsEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SERVICE_ACCOUNTS)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT)}
-        </p>
-      </div>
-      {orgSandboxSpecsEnabled ? <OrgSandboxSpecLimitsSetting /> : null}
-      <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-audit-log"
+            isToggled={config?.feature_flags?.enable_audit_log === true}
+            isDisabled={isSettingAuditLog}
+            onToggle={(enabled) => setAuditLogEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG_HINT)}
+          </p>
+        </div>
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-models-agents"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS)}
+      >
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-allow-user-llm-configuration"
+            // Absent means allowed, matching the LLM settings page.
+            isToggled={
+              config?.feature_flags?.allow_user_llm_configuration !== false
+            }
+            isDisabled={isSettingUserLlmConfiguration || litellmOff}
+            onToggle={(enabled) => setUserLlmConfigurationAllowed(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(
+              litellmOff
+                ? I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_LITELLM_OFF
+                : I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_HINT,
+            )}
+          </p>
+        </div>
         <SettingsSwitch
-          testId="super-admin-instance-enable-secret-proxy"
-          isToggled={config?.feature_flags?.enable_secret_proxy === true}
-          isDisabled={isSettingSecretProxy}
-          onToggle={(enabled) => setSecretProxyEnabled(enabled)}
+          testId="super-admin-instance-enable-agent-profiles"
+          isToggled={config?.feature_flags?.enable_agent_profiles_page === true}
+          isDisabled={isSettingAgentProfiles}
+          onToggle={(enabled) => setAgentProfilesEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AGENT_PROFILES)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(
-            secretProxyTransportConfigured
-              ? I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY_HINT
-              : I18nKey.SUPER_ADMIN$INSTANCE_SECRET_PROXY_NOT_CONFIGURED,
-          )}
-        </p>
-      </div>
-      <div className="flex flex-col gap-1">
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-skills"
+        title={t(I18nKey.SUPER_ADMIN$POLICY_SKILLS)}
+      >
+        <OperationalSettingsForm category="skills" />
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-features-integrations"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_FEATURES_INTEGRATIONS)}
+      >
         <SettingsSwitch
-          testId="super-admin-instance-enable-audit-log"
-          isToggled={config?.feature_flags?.enable_audit_log === true}
-          isDisabled={isSettingAuditLog}
-          onToggle={(enabled) => setAuditLogEnabled(enabled)}
+          testId="super-admin-instance-enable-org-mcp-servers"
+          isToggled={config?.feature_flags?.enable_org_mcp_servers === true}
+          isDisabled={isSettingOrgMcpServers}
+          onToggle={(enabled) => setOrgMcpServersEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG_HINT)}
-        </p>
-      </div>
-      <div className="flex flex-col gap-1">
         <SettingsSwitch
-          testId="super-admin-instance-scope-github-repo-search"
-          isToggled={
-            config?.feature_flags?.github_scope_repo_search_to_installations ===
-            true
-          }
-          isDisabled={isSettingGithubRepoSearchScope}
-          onToggle={(enabled) => setGithubRepoSearchScoped(enabled)}
+          testId="super-admin-instance-enable-factories"
+          isToggled={config?.feature_flags?.enable_factories === true}
+          isDisabled={isSettingFactories}
+          onToggle={(enabled) => setFactoriesEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH_HINT)}
-        </p>
-      </div>
-      <InstanceGitLabRelaySetting />
+        <SettingsSwitch
+          testId="super-admin-instance-enable-canvas-apps"
+          isToggled={config?.feature_flags?.enable_canvas_apps === true}
+          isDisabled={isSettingCanvasApps}
+          onToggle={(enabled) => setCanvasAppsEnabled(enabled)}
+        >
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_CANVAS_APPS)}
+        </SettingsSwitch>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-org-sandbox-specs"
+            isToggled={orgSandboxSpecsEnabled}
+            isDisabled={isSettingOrgSandboxSpecs}
+            onToggle={(enabled) => setOrgSandboxSpecsEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT)}
+          </p>
+        </div>
+        {orgSandboxSpecsEnabled ? <OrgSandboxSpecLimitsSetting /> : null}
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-secret-proxy"
+            isToggled={config?.feature_flags?.enable_secret_proxy === true}
+            isDisabled={isSettingSecretProxy}
+            onToggle={(enabled) => setSecretProxyEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(
+              secretProxyTransportConfigured
+                ? I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY_HINT
+                : I18nKey.SUPER_ADMIN$INSTANCE_SECRET_PROXY_NOT_CONFIGURED,
+            )}
+          </p>
+        </div>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-scope-github-repo-search"
+            isToggled={
+              config?.feature_flags
+                ?.github_scope_repo_search_to_installations === true
+            }
+            isDisabled={isSettingGithubRepoSearchScope}
+            onToggle={(enabled) => setGithubRepoSearchScoped(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH_HINT)}
+          </p>
+        </div>
+        <InstanceGitLabRelaySetting />
+      </InstanceSettingsSection>
     </div>
   );
 }

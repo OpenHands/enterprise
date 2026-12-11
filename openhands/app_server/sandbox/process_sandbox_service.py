@@ -50,6 +50,7 @@ from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.utils.docker_utils import (
     replace_localhost_hostname_for_docker,
 )
+from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
 
@@ -134,6 +135,7 @@ class ProcessSandboxService(SandboxService):
         env.update(sandbox_spec.initial_env)
         if extra_env:
             env.update(extra_env)
+        await apply_public_skill_policy(env)
         env['SESSION_API_KEY'] = session_api_key
 
         # Prepare command arguments

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoutesStub } from "react-router";
@@ -13,6 +13,7 @@ import translations from "#/i18n/translation.json";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { readImageFileAsDataUrl } from "#/utils/org/instance-logo";
 import { server } from "#/mocks/node";
+import * as ToastHandlers from "#/utils/custom-toast-handlers";
 
 // jsdom cannot decode images, so resizing the picked file is stubbed.
 vi.mock("#/utils/org/instance-logo", () => ({
@@ -546,6 +547,22 @@ describe("Super Admin Instance page", () => {
 
   describe.each([
     {
+      label: "Allow self-service organization creation",
+      description: "Allow self-service organization creation",
+      testId: "super-admin-instance-allow-self-service-org-creation",
+      labelKey: "SUPER_ADMIN$INSTANCE_ALLOW_SELF_SERVICE_ORG_CREATION",
+      flagKey: "OPEN_ORG_CREATION_ENABLED",
+      configFlag: "allow_self_service_org_creation",
+    },
+    {
+      label: "Allow users to edit personal model settings",
+      description: "Allow users to edit personal model settings",
+      testId: "super-admin-instance-allow-user-llm-configuration",
+      labelKey: "SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION",
+      flagKey: "ALLOW_USER_LLM_CONFIGURATION",
+      configFlag: "allow_user_llm_configuration",
+    },
+    {
       label: "Enable Agent Profiles (beta)",
       description: "Enable Agent Profiles",
       testId: "super-admin-instance-enable-agent-profiles",
@@ -733,6 +750,263 @@ describe("Super Admin Instance page", () => {
       });
     },
   );
+
+  describe("categorized sections", () => {
+    it.each([
+      [
+        "super-admin-instance-section-general",
+        "SUPER_ADMIN$INSTANCE_SECTION_GENERAL",
+        ["super-admin-instance-setup-guide"],
+      ],
+      [
+        "super-admin-instance-section-people-access",
+        "SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS",
+        [
+          "super-admin-instance-allow-self-service-org-creation",
+          "super-admin-instance-enable-service-accounts",
+          "super-admin-instance-enable-audit-log",
+        ],
+      ],
+      [
+        "super-admin-instance-section-models-agents",
+        "SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS",
+        [
+          "super-admin-instance-allow-user-llm-configuration",
+          "super-admin-instance-enable-agent-profiles",
+        ],
+      ],
+      [
+        "super-admin-instance-section-features-integrations",
+        "SUPER_ADMIN$INSTANCE_SECTION_FEATURES_INTEGRATIONS",
+        [
+          "super-admin-instance-enable-org-mcp-servers",
+          "super-admin-instance-enable-factories",
+          "super-admin-instance-enable-canvas-apps",
+          "super-admin-instance-enable-org-sandbox-specs",
+          "super-admin-instance-enable-secret-proxy",
+          "super-admin-instance-scope-github-repo-search",
+        ],
+      ],
+    ])(
+      "shows the %s heading over its controls",
+      async (sectionTestId, headingKey, controlTestIds) => {
+        // Arrange
+        vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+          createMockWebClientConfig(),
+        );
+
+        // Act
+        await renderInstancePage();
+
+        // Assert
+        const section = screen.getByRole("region", { name: headingKey });
+        expect(section).toHaveAttribute("data-testid", sectionTestId);
+        controlTestIds.forEach((controlTestId) =>
+          expect(
+            within(section).getByTestId(controlTestId),
+          ).toBeInTheDocument(),
+        );
+      },
+    );
+
+    it("puts the personal workspace switch under People & Access", async () => {
+      // Arrange
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        within(
+          screen.getByTestId("super-admin-instance-section-people-access"),
+        ).getByLabelText("SUPER_ADMIN$INSTANCE_AUTO_ORG"),
+      ).toBeInTheDocument();
+      expect(translations.SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS.en).toBe(
+        "People & Access",
+      );
+      expect(translations.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS.en).toBe(
+        "Models & Agent Defaults",
+      );
+    });
+  });
+
+  describe("Allow self-service organization creation switch", () => {
+    it("is off when the config has no allow_self_service_org_creation", async () => {
+      // Arrange
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        screen.getByTestId(
+          "super-admin-instance-allow-self-service-org-creation",
+        ),
+      ).not.toBeChecked();
+    });
+
+    it("writes the saved value into allow_self_service_org_creation", async () => {
+      // Arrange
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+      server.use(
+        http.patch("/api/admin/feature-flags/:key", ({ params }) =>
+          HttpResponse.json({
+            key: params.key,
+            description: null,
+            enabled: true,
+          }),
+        ),
+      );
+      const user = userEvent.setup();
+      const queryClient = await renderInstancePage();
+
+      // Act
+      await user.click(
+        screen.getByTestId(
+          "super-admin-instance-allow-self-service-org-creation",
+        ),
+      );
+
+      // Assert
+      await waitFor(() =>
+        expect(
+          queryClient.getQueryData<WebClientConfig>(
+            QUERY_KEYS.WEB_CLIENT_CONFIG,
+          )?.feature_flags.allow_self_service_org_creation,
+        ).toBe(true),
+      );
+    });
+
+    it("shows the server error and keeps the switch unchanged when the save fails", async () => {
+      // Arrange
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+      server.use(
+        http.patch("/api/admin/feature-flags/:key", () =>
+          HttpResponse.json(
+            { detail: "Missing required permission: manage_feature_flags" },
+            { status: 403 },
+          ),
+        ),
+      );
+      const errorToast = vi.spyOn(ToastHandlers, "displayErrorToast");
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const toggle = screen.getByTestId(
+        "super-admin-instance-allow-self-service-org-creation",
+      );
+
+      // Act
+      await user.click(toggle);
+
+      // Assert
+      await waitFor(() =>
+        expect(errorToast).toHaveBeenCalledWith(
+          "Missing required permission: manage_feature_flags",
+        ),
+      );
+      await waitFor(() => expect(toggle).toBeEnabled());
+      expect(toggle).not.toBeChecked();
+    });
+  });
+
+  describe("Allow users to edit personal model settings switch", () => {
+    const TEST_ID = "super-admin-instance-allow-user-llm-configuration";
+
+    it("is on when the config has no allow_user_llm_configuration", async () => {
+      // Arrange — absent means allowed, as on the LLM settings page.
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      const toggle = screen.getByTestId(TEST_ID);
+      expect(toggle).toBeChecked();
+      expect(toggle).toBeEnabled();
+      expect(
+        screen.getByText(
+          "SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_HINT",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it("is off when the config resolves it to false", async () => {
+      // Arrange
+      const config = createMockWebClientConfig();
+      config.feature_flags.allow_user_llm_configuration = false;
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(screen.getByTestId(TEST_ID)).not.toBeChecked();
+    });
+
+    it("is locked on and says why when the managed LLM proxy is off", async () => {
+      // Arrange
+      const config = createMockWebClientConfig();
+      config.feature_flags.enable_litellm = false;
+      config.feature_flags.allow_user_llm_configuration = true;
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      const toggle = screen.getByTestId(TEST_ID);
+      expect(toggle).toBeChecked();
+      expect(toggle).toBeDisabled();
+      expect(
+        screen.getByText(
+          "SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_LITELLM_OFF",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    it("writes an explicit false into allow_user_llm_configuration", async () => {
+      // Arrange
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+      server.use(
+        http.patch("/api/admin/feature-flags/:key", ({ params }) =>
+          HttpResponse.json({
+            key: params.key,
+            description: null,
+            enabled: false,
+          }),
+        ),
+      );
+      const user = userEvent.setup();
+      const queryClient = await renderInstancePage();
+
+      // Act
+      await user.click(screen.getByTestId(TEST_ID));
+
+      // Assert
+      await waitFor(() =>
+        expect(
+          queryClient.getQueryData<WebClientConfig>(
+            QUERY_KEYS.WEB_CLIENT_CONFIG,
+          )?.feature_flags.allow_user_llm_configuration,
+        ).toBe(false),
+      );
+      expect(screen.getByTestId(TEST_ID)).not.toBeChecked();
+    });
+  });
 
   it("turns on every Agent Profiles config flag when its switch is saved", async () => {
     // Arrange

@@ -47,6 +47,7 @@ async def test_get_status_unlimited():
     session.scalar.side_effect = [
         SimpleNamespace(daily_sandbox_limit=None),  # user: no override
         SimpleNamespace(daily_sandbox_limit=None),  # org: no override
+        None,  # no instance override
         None,  # no usage record for today
     ]
 

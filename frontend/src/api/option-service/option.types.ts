@@ -63,6 +63,11 @@ export interface WebClientFeatureFlags {
    *  Defaults to true (absent ⇒ allowed) so SaaS/existing installs are
    *  unaffected. Saved BYOK settings keep working at runtime either way. */
   allow_user_llm_configuration?: boolean;
+  /** Whether any signed-in user may create an organization (and own it).
+   *  Resolved from the OPEN_ORG_CREATION_ENABLED database flag a Super Admin
+   *  sets, falling back to the env var of the same name; off by default. The
+   *  server enforces the same value on POST /api/organizations. */
+  allow_self_service_org_creation?: boolean;
   enable_acp?: boolean;
   deployment_mode?: DeploymentMode;
   enable_automations?: boolean;

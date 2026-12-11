@@ -19,6 +19,7 @@ from openhands.agent_server.utils import utc_now
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.docker_sandbox_spec_service import get_docker_client
+from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
     ManagedSandboxServiceInjector,
@@ -69,6 +70,7 @@ from openhands.app_server.settings.settings_models import (
 )
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.docker_utils import sandbox_url_for_app_server
+from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
 STARTUP_GRACE_SECONDS = 15
@@ -465,8 +467,9 @@ class DockerSandboxService(ManagedSandboxService):
         user_id = await require_user_id(self.user_context)
         credential_org_id = await get_credential_org_id(self.user_context)
 
+        limit = await instance_sandbox_limit(self.max_num_sandboxes, self.db_session)
         # Warn about port collision risk when using host network mode with multiple sandboxes
-        if self.use_host_network and self.max_num_sandboxes > 1:
+        if self.use_host_network and limit > 1:
             _logger.warning(
                 'Host network mode is enabled with max_num_sandboxes > 1. '
                 'Multiple sandboxes will attempt to bind to the same ports, '
@@ -475,7 +478,7 @@ class DockerSandboxService(ManagedSandboxService):
             )
 
         # Enforce sandbox limits by cleaning up old sandboxes
-        await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
+        await self.pause_old_sandboxes(limit - 1)
 
         sandbox_spec = await resolve_sandbox_spec(
             sandbox_spec_id,
@@ -497,6 +500,7 @@ class DockerSandboxService(ManagedSandboxService):
         env_vars = sandbox_spec.initial_env.copy()
         if extra_env:
             env_vars.update(extra_env)
+        await apply_public_skill_policy(env_vars, self.db_session)
         env_vars[SESSION_API_KEY_VARIABLE] = session_api_key
         app_url = (self.sandbox_web_url or '').rstrip('/') or (
             f'http://host.docker.internal:{self.host_port}'

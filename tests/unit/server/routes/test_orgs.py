@@ -5,6 +5,7 @@ Tests the POST /api/organizations endpoint with various scenarios.
 """
 
 import uuid
+from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -794,6 +795,261 @@ async def test_create_org_allowed_for_superadmin():
         response = client.post('/api/organizations', json=request_data)
 
     assert response.status_code == status.HTTP_201_CREATED
+
+
+_CREATE_ORG_REQUEST = {
+    'name': 'Test Organization',
+    'contact_name': 'John Doe',
+    'contact_email': 'john@example.com',
+}
+
+
+def _post_create_org(
+    json: dict,
+    *,
+    switch: object,
+    super_role_name: str | None = None,
+    user_id: str | None = TEST_USER_ID,
+    patches: tuple = (),
+) -> tuple[httpx.Response, AsyncMock]:
+    """POST /api/organizations with the switch and the caller's super role set.
+
+    ``switch`` replaces ``is_self_service_org_creation_enabled``: a mock, or
+    the real helper. Returns the response and the ``create_org_with_owner``
+    mock. The org-role lookup is None (no org-scoped role carries
+    CREATE_ORGANIZATION); the routes conftest defaults suspension to off.
+    """
+    app = FastAPI()
+    app.include_router(org_router)
+    app.dependency_overrides[get_user_id] = lambda: user_id
+    super_role = None
+    if super_role_name is not None:
+        super_role = MagicMock()
+        super_role.name = super_role_name
+    create_mock = AsyncMock(
+        return_value=Org(
+            id=uuid.uuid4(),
+            name='Test Organization',
+            contact_name='John Doe',
+            contact_email='john@example.com',
+            org_version=5,
+        )
+    )
+    with ExitStack() as stack:
+        for target, value in (
+            (
+                'server.auth.authorization.get_user_org_role',
+                AsyncMock(return_value=None),
+            ),
+            (
+                'server.auth.authorization.get_user_super_role',
+                AsyncMock(return_value=super_role),
+            ),
+            ('server.auth.authorization.is_self_service_org_creation_enabled', switch),
+            (
+                'server.routes.orgs.UserStore.get_user_by_id',
+                AsyncMock(return_value=MagicMock()),
+            ),
+            ('server.routes.orgs.OrgService.create_org_with_owner', create_mock),
+            (
+                'server.routes.orgs.OrgService.get_org_credits',
+                AsyncMock(return_value=0.0),
+            ),
+            *patches,
+        ):
+            stack.enter_context(patch(target, value))
+        response = TestClient(app).post('/api/organizations', json=json)
+    return response, create_mock
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_on_admits_user_as_owner():
+    """
+    GIVEN: A user with no CREATE_ORGANIZATION and self-service creation on
+    WHEN: POST /api/organizations is called without an owner
+    THEN: 201 Created, and the caller becomes the organization's owner
+    """
+    response, create_mock = _post_create_org(
+        _CREATE_ORG_REQUEST, switch=AsyncMock(return_value=True)
+    )
+
+    assert response.status_code == status.HTTP_201_CREATED
+    kwargs = create_mock.await_args.kwargs
+    assert kwargs['user_id'] == TEST_USER_ID
+    assert kwargs['add_creator_as_owner'] is True
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_on_refuses_other_owner():
+    """A self-service creator cannot make someone else the owner."""
+    response, create_mock = _post_create_org(
+        {**_CREATE_ORG_REQUEST, 'owner_user_id': str(uuid.uuid4())},
+        switch=AsyncMock(return_value=True),
+    )
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    create_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_off_keeps_permission_check():
+    """
+    GIVEN: A user with no CREATE_ORGANIZATION and self-service creation off
+    WHEN: POST /api/organizations is called
+    THEN: 403 Forbidden with the original require_permission refusal
+    """
+    switch = AsyncMock(return_value=False)
+    response, create_mock = _post_create_org(_CREATE_ORG_REQUEST, switch=switch)
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert 'not a member' in response.json()['detail'].lower()
+    switch.assert_awaited_once()
+    create_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_refuses_org_bound_api_key():
+    """An API key bound to one organization cannot create another one."""
+    response, create_mock = _post_create_org(
+        _CREATE_ORG_REQUEST,
+        switch=AsyncMock(return_value=True),
+        patches=(
+            (
+                'server.auth.authorization.get_api_key_org_id_from_request',
+                AsyncMock(return_value=uuid.uuid4()),
+            ),
+        ),
+    )
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert 'api key' in response.json()['detail'].lower()
+    create_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_keeps_target_org_context_denial():
+    """A denial from resolving the request's target organization (e.g. an
+    X-Org-Id the API key does not allow) is raised, not overridden."""
+    response, create_mock = _post_create_org(
+        _CREATE_ORG_REQUEST,
+        switch=AsyncMock(return_value=True),
+        patches=(
+            (
+                'server.auth.org_context.resolve_target_org_id_for_permission_check',
+                AsyncMock(
+                    side_effect=HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail='X-Org-Id conflicts with the API key',
+                    )
+                ),
+            ),
+        ),
+    )
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json()['detail'] == 'X-Org-Id conflicts with the API key'
+    create_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_refuses_suspended_target_org():
+    """A caller acting in a suspended organization is refused, as
+    require_permission refuses that organization's members."""
+    response, create_mock = _post_create_org(
+        _CREATE_ORG_REQUEST,
+        switch=AsyncMock(return_value=True),
+        patches=(
+            ('server.auth.authorization.ENABLE_SUPER_ADMIN', True),
+            (
+                'server.auth.authorization.is_org_suspended',
+                AsyncMock(return_value=True),
+            ),
+        ),
+    )
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json()['detail'] == 'Organization is suspended'
+    create_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_fails_closed_on_flag_db_error(monkeypatch):
+    """With the real switch helper: env true, flag read fails -> refused."""
+    from server.services.feature_flag_service import (
+        FeatureFlagService,
+        is_self_service_org_creation_enabled,
+    )
+
+    monkeypatch.setenv('OPEN_ORG_CREATION_ENABLED', 'true')
+    FeatureFlagService._cache.clear()
+    try:
+        response, create_mock = _post_create_org(
+            _CREATE_ORG_REQUEST,
+            switch=is_self_service_org_creation_enabled,
+            patches=(
+                (
+                    'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+                    AsyncMock(side_effect=RuntimeError('database unavailable')),
+                ),
+            ),
+        )
+    finally:
+        FeatureFlagService._cache.clear()
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert 'not a member' in response.json()['detail'].lower()
+    create_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('switch_on', [False, True])
+async def test_create_org_superadmin_skips_switch_and_may_set_owner(switch_on):
+    """
+    GIVEN: A superadmin, with self-service creation off or on
+    WHEN: POST /api/organizations names another user as the owner
+    THEN: 201 Created for that owner; the switch is never read
+    """
+    other_owner = uuid.uuid4()
+    switch = AsyncMock(return_value=switch_on)
+    response, create_mock = _post_create_org(
+        {**_CREATE_ORG_REQUEST, 'owner_user_id': str(other_owner)},
+        switch=switch,
+        super_role_name='admin',
+    )
+
+    assert response.status_code == status.HTTP_201_CREATED
+    assert create_mock.await_args.kwargs['user_id'] == str(other_owner)
+    switch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_org_superadmin_keeps_existing_suspension_rule():
+    """A Super Admin acting in a suspended org is still admitted, as before,
+    because the existing check (not the self-service path) decides."""
+    response, _ = _post_create_org(
+        _CREATE_ORG_REQUEST,
+        switch=AsyncMock(return_value=True),
+        super_role_name='admin',
+        patches=(
+            ('server.auth.authorization.ENABLE_SUPER_ADMIN', True),
+            (
+                'server.auth.authorization.is_org_suspended',
+                AsyncMock(return_value=True),
+            ),
+        ),
+    )
+
+    assert response.status_code == status.HTTP_201_CREATED
+
+
+@pytest.mark.asyncio
+async def test_create_org_self_service_unauthenticated_is_401():
+    """Self-service creation on does not admit an unauthenticated caller."""
+    switch = AsyncMock(return_value=True)
+    response, _ = _post_create_org(_CREATE_ORG_REQUEST, switch=switch, user_id=None)
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    switch.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -4837,8 +5093,8 @@ def own_budget_api(mock_app):
     budget_service.get_my_budget.return_value = {'enabled': True, 'monthly_limit': 50.0}
     usage_service = AsyncMock()
     usage_service.get_my_usage_stats.return_value = OrgMyUsageStats(total_spend=3.0)
-    mock_app.dependency_overrides[org_budget_service_dependency.dependency] = (
-        lambda: budget_service
+    mock_app.dependency_overrides[org_budget_service_dependency.dependency] = lambda: (
+        budget_service
     )
     mock_app.dependency_overrides[org_conversation_service_dependency.dependency] = (
         lambda: usage_service

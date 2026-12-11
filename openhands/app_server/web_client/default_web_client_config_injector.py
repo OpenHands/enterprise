@@ -237,6 +237,11 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
     enable_factories has no env input: only its ENABLE_FACTORIES database
     flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
+    allow_user_llm_configuration is re-resolved the same way against the
+    ALLOW_USER_LLM_CONFIGURATION database flag (see ``_resolve_flag_or_env``).
+    allow_self_service_org_creation has no input here: it is resolved with
+    the route's own fail-closed helper (see
+    ``_resolve_self_service_org_creation``).
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -334,6 +339,22 @@ async def _resolve_flag_or_env(key: str, env_value: bool) -> bool:
     except Exception:
         return env_value
     return await feature_flag_service.resolve(key, default=env_value)
+
+
+async def _resolve_self_service_org_creation() -> bool:
+    """The switch value ``POST /api/organizations`` enforces.
+
+    Uses the same helper as the route, so a database error is off here too
+    (not the env value ``_resolve_flag`` would fall back to). OSS installs
+    without the enterprise service are off.
+    """
+    try:
+        from server.services.feature_flag_service import (
+            is_self_service_org_creation_enabled,
+        )
+    except Exception:
+        return False
+    return await is_self_service_org_creation_enabled()
 
 
 async def _resolve_enable_integrated_idp() -> bool:
@@ -470,6 +491,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_audit_log': await _resolve_flag_or_env(
                     'ENABLE_AUDIT_LOG', False
                 ),
+                'allow_self_service_org_creation': (
+                    await _resolve_self_service_org_creation()
+                ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
                 # The Super Admin Instance switch only. Whether the current
                 # organization may use the beta is per org and per request:
@@ -477,10 +501,15 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_secret_proxy': await secret_proxy_hooks.instance_switch_on(),
                 'secret_proxy_transport_configured': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
-                # LiteLLM off means BYOK is the only LLM source; force it on
-                # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.
+                # The Super Admin switch (ALLOW_USER_LLM_CONFIGURATION) wins
+                # once saved; until then OH_ALLOW_USER_LLM_CONFIGURATION (or its
+                # OH_WEB_CLIENT_FEATURE_FLAGS_* form) applies. LiteLLM off
+                # means BYOK is the only LLM source; force it on regardless.
                 'allow_user_llm_configuration': (
-                    self.feature_flags.allow_user_llm_configuration
+                    await _resolve_flag_or_env(
+                        'ALLOW_USER_LLM_CONFIGURATION',
+                        self.feature_flags.allow_user_llm_configuration,
+                    )
                     or not enable_litellm
                 ),
             }

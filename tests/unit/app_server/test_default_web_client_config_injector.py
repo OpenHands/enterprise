@@ -2117,3 +2117,219 @@ class TestGetProviderDefaultHosts:
             result = _get_provider_default_hosts()
 
         assert 'bitbucket_data_center' not in result
+
+
+async def _config_with_flag_row(
+    key: str,
+    row_enabled: bool | None,
+    env: dict[str, str],
+    unset: tuple[str, ...] = (),
+    read_error: Exception | None = None,
+):
+    """Build the web-client config with ``key``'s database row stubbed.
+
+    ``row_enabled`` None means the Super Admin never saved the switch (no
+    row). Every other flag has no row. ``read_error`` makes reading ``key``
+    fail. The feature flag service runs for real.
+    """
+    from openhands.app_server.types import AppMode
+    from openhands.app_server.web_client import (
+        default_web_client_config_injector as mod,
+    )
+    from server.services.feature_flag_service import FeatureFlagService
+    from storage.feature_flag import FeatureFlag
+
+    class _FakeGlobalConfig:
+        app_mode = AppMode.SAAS
+
+    async def _get_flag(flag_key, session=None):
+        if flag_key == key and read_error is not None:
+            raise read_error
+        if flag_key != key or row_enabled is None:
+            return None
+        return FeatureFlag(key=key, enabled=row_enabled, description=None)
+
+    FeatureFlagService._cache.clear()
+    FeatureFlagService._global_cache.clear()
+    try:
+        with (
+            patch(
+                'openhands.app_server.config.get_global_config',
+                return_value=_FakeGlobalConfig(),
+            ),
+            patch.object(mod, '_resolve_enable_integrated_idp', return_value=False),
+            patch.object(mod, '_get_db_feature_flags', return_value={}),
+            patch(
+                'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+                side_effect=_get_flag,
+            ),
+            patch(
+                'server.services.feature_flag_service.FeatureFlagStore.list_rules',
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+            patch.dict(os.environ, env),
+        ):
+            for name in unset:
+                os.environ.pop(name, None)
+            injector = mod.DefaultWebClientConfigInjector()
+            return await injector.get_web_client_config()
+    finally:
+        FeatureFlagService._cache.clear()
+        FeatureFlagService._global_cache.clear()
+
+
+class TestAllowSelfServiceOrgCreation:
+    """allow_self_service_org_creation follows the OPEN_ORG_CREATION_ENABLED
+    database flag (the Super Admin switch) once saved, and the env var of the
+    same name before that. POST /api/organizations reads the same value.
+    """
+
+    _KEY = 'OPEN_ORG_CREATION_ENABLED'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('env_value', 'expected'),
+        [(None, False), ('false', False), ('0', False), ('true', True), ('1', True)],
+    )
+    async def test_env_var_when_no_row(self, env_value, expected):
+        env = {} if env_value is None else {self._KEY: env_value}
+        config = await _config_with_flag_row(
+            self._KEY, None, env, unset=(self._KEY,) if env_value is None else ()
+        )
+        assert config.feature_flags.allow_self_service_org_creation is expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('row_enabled', 'env_value'),
+        [(True, 'false'), (True, None), (False, 'true'), (False, None)],
+    )
+    async def test_database_row_wins(self, row_enabled, env_value):
+        env = {} if env_value is None else {self._KEY: env_value}
+        config = await _config_with_flag_row(
+            self._KEY,
+            row_enabled,
+            env,
+            unset=(self._KEY,) if env_value is None else (),
+        )
+        assert config.feature_flags.allow_self_service_org_creation is row_enabled
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('env_value', [None, 'true'])
+    async def test_database_error_is_off(self, env_value):
+        """Matches POST /api/organizations, which fails closed: a read error
+        never shows the env value, which a saved false may have replaced."""
+        env = {} if env_value is None else {self._KEY: env_value}
+        config = await _config_with_flag_row(
+            self._KEY,
+            None,
+            env,
+            unset=(self._KEY,) if env_value is None else (),
+            read_error=RuntimeError('database unavailable'),
+        )
+        assert config.feature_flags.allow_self_service_org_creation is False
+
+
+class TestAllowUserLlmConfigurationSwitch:
+    """allow_user_llm_configuration follows the ALLOW_USER_LLM_CONFIGURATION
+    database flag (the Super Admin switch) once saved, and
+    OH_ALLOW_USER_LLM_CONFIGURATION (default true) before that. LiteLLM off
+    still forces it on.
+    """
+
+    _KEY = 'ALLOW_USER_LLM_CONFIGURATION'
+    _ENV = 'OH_ALLOW_USER_LLM_CONFIGURATION'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('env_value', 'expected'), [(None, True), ('true', True), ('false', False)]
+    )
+    async def test_env_var_when_no_row(self, env_value, expected):
+        env = {'ENABLE_LEGACY_LITELLM': 'true'}
+        if env_value is not None:
+            env[self._ENV] = env_value
+        config = await _config_with_flag_row(
+            self._KEY, None, env, unset=(self._ENV,) if env_value is None else ()
+        )
+        assert config.feature_flags.allow_user_llm_configuration is expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('row_enabled', 'env_value'),
+        [(True, 'false'), (False, 'true'), (False, None)],
+    )
+    async def test_database_row_wins(self, row_enabled, env_value):
+        env = {'ENABLE_LEGACY_LITELLM': 'true'}
+        if env_value is not None:
+            env[self._ENV] = env_value
+        config = await _config_with_flag_row(
+            self._KEY,
+            row_enabled,
+            env,
+            unset=(self._ENV,) if env_value is None else (),
+        )
+        assert config.feature_flags.allow_user_llm_configuration is row_enabled
+
+    @pytest.mark.asyncio
+    async def test_database_row_wins_over_structured_env(self):
+        """The saved switch also overrides the OH_WEB_CLIENT_FEATURE_FLAGS_*
+        form of the env var."""
+        from openhands.agent_server.env_parser import from_env
+        from openhands.app_server.types import AppMode
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+        from server.services.feature_flag_service import FeatureFlagService
+        from storage.feature_flag import FeatureFlag
+
+        class _FakeGlobalConfig:
+            app_mode = AppMode.SAAS
+
+        async def _get_flag(flag_key, session=None):
+            if flag_key != self._KEY:
+                return None
+            return FeatureFlag(key=self._KEY, enabled=False, description=None)
+
+        FeatureFlagService._cache.clear()
+        FeatureFlagService._global_cache.clear()
+        try:
+            with (
+                patch(
+                    'openhands.app_server.config.get_global_config',
+                    return_value=_FakeGlobalConfig(),
+                ),
+                patch.object(mod, '_resolve_enable_integrated_idp', return_value=False),
+                patch.object(mod, '_get_db_feature_flags', return_value={}),
+                patch(
+                    'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+                    side_effect=_get_flag,
+                ),
+                patch(
+                    'server.services.feature_flag_service.FeatureFlagStore.list_rules',
+                    new_callable=AsyncMock,
+                    return_value=[],
+                ),
+                patch.dict(
+                    os.environ,
+                    {
+                        'ENABLE_LEGACY_LITELLM': 'true',
+                        'OH_WEB_CLIENT_FEATURE_FLAGS_ALLOW_USER_LLM_CONFIGURATION': (
+                            'true'
+                        ),
+                    },
+                ),
+            ):
+                injector = from_env(mod.DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
+                config = await injector.get_web_client_config()
+        finally:
+            FeatureFlagService._cache.clear()
+            FeatureFlagService._global_cache.clear()
+        assert config.feature_flags.allow_user_llm_configuration is False
+
+    @pytest.mark.asyncio
+    async def test_litellm_off_still_forces_on(self):
+        """A saved false does not remove the only LLM source."""
+        config = await _config_with_flag_row(
+            self._KEY, False, {'ENABLE_LEGACY_LITELLM': 'false'}
+        )
+        assert config.feature_flags.allow_user_llm_configuration is True

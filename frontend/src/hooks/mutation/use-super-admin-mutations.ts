@@ -369,3 +369,28 @@ export const useSetAuditLogEnabled = () =>
     description: "Show Org Owners and Admins the Audit Log",
     configFlags: ["enable_audit_log"],
   });
+
+/**
+ * Writes the ``OPEN_ORG_CREATION_ENABLED`` database flag: whether any signed-in
+ * user may create an organization. Until it is saved the env var of the same
+ * name applies. POST /api/organizations enforces the saved value.
+ */
+export const useSetSelfServiceOrgCreationEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "OPEN_ORG_CREATION_ENABLED",
+    description: "Allow self-service organization creation",
+    configFlags: ["allow_self_service_org_creation"],
+  });
+
+/**
+ * Writes the ``ALLOW_USER_LLM_CONFIGURATION`` database flag, which overrides
+ * OH_ALLOW_USER_LLM_CONFIGURATION once saved. Off hides the personal model,
+ * base URL and API key inputs and the provider catalogue; saved settings keep
+ * working.
+ */
+export const useSetUserLlmConfigurationAllowed = () =>
+  useSetInstanceFeatureFlag({
+    key: "ALLOW_USER_LLM_CONFIGURATION",
+    description: "Allow users to edit personal model settings",
+    configFlags: ["allow_user_llm_configuration"],
+  });

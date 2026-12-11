@@ -132,8 +132,12 @@ export function SuperAdminLayout() {
   const currentItem = useMemo(() => {
     const pages = [SUPER_ADMIN_SETUP_ITEM, ...SUPER_ADMIN_NAV_ITEMS];
     return (
-      pages.find((item) => item.to === location.pathname) ??
-      SUPER_ADMIN_NAV_ITEMS[0]
+      pages.find(
+        (item) =>
+          item.to === location.pathname ||
+          (item.includeDescendants &&
+            location.pathname.startsWith(`${item.to}/`)),
+      ) ?? SUPER_ADMIN_NAV_ITEMS[0]
     );
   }, [location.pathname]);
 

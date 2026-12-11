@@ -73,6 +73,10 @@ _ENV_FLAG_DEFAULTS: dict[str, _EnvFlagDefault] = {
         'GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS', False
     ),
     'ENABLE_EXTERNAL_MCP': _EnvFlagDefault('ENABLE_EXTERNAL_MCP', False),
+    # Super Admin Instance > People & Access > "Allow self-service organization
+    # creation". The env var keeps working until a Super Admin saves the switch.
+    'OPEN_ORG_CREATION_ENABLED': _EnvFlagDefault('OPEN_ORG_CREATION_ENABLED', False),
+    # Read through ``is_self_service_org_creation_enabled``, which fails closed.
 }
 
 
@@ -471,3 +475,27 @@ def _in_percentage_bucket(flag_key: str, user_id: str, percentage: float) -> boo
 
 # Module-level singleton for convenience.
 feature_flag_service = FeatureFlagService()
+
+# Super Admin Instance > People & Access > "Allow self-service organization
+# creation". Registered in ``_ENV_FLAG_DEFAULTS`` with the env var of the same
+# name as its default.
+OPEN_ORG_CREATION_FLAG = 'OPEN_ORG_CREATION_ENABLED'
+
+
+async def is_self_service_org_creation_enabled() -> bool:
+    """Whether a caller without ``CREATE_ORGANIZATION`` may create an org.
+
+    The single answer for ``POST /api/organizations`` and the web-client
+    config. A saved switch wins, true or false; with no row the
+    OPEN_ORG_CREATION_ENABLED env var applies (off when unset). It fails
+    closed: unlike ``resolve``, a database error is off, never the env value,
+    so an outage cannot re-open creation that a Super Admin turned off.
+    """
+    try:
+        return await feature_flag_service.is_enabled(OPEN_ORG_CREATION_FLAG)
+    except Exception:
+        logger.exception(
+            'Failed to evaluate %r; self-service organization creation is off',
+            OPEN_ORG_CREATION_FLAG,
+        )
+        return False

@@ -1,5 +1,7 @@
 """App-server switch for default public OpenHands skills."""
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from openhands.app_server.sandbox.sandbox_spec_service import get_agent_server_env
@@ -52,6 +54,10 @@ def test_agent_server_policy_arrives_through_explicit_env(monkeypatch):
 
 
 async def test_global_skill_listing_respects_switch(monkeypatch):
+    monkeypatch.setattr(
+        'storage.instance_operational_settings.read_operational_settings',
+        AsyncMock(return_value={}),
+    )
     called = False
 
     def _load():

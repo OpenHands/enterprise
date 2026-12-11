@@ -1,13 +1,10 @@
-"""App-server discovery switch for the default OpenHands public skills.
-
-This only stops the app server from requesting public skills. Agent-server
-loading and catalog fetching are governed by the agent-server's own
-environment (delivered through ``OH_AGENT_SERVER_ENV``), not by this value.
-"""
+"""Deployment default and installation override for first-party public skills."""
 
 import os
 
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.utils.logger import openhands_logger as logger
 
@@ -29,3 +26,30 @@ def public_skills_enabled() -> bool:
             raw,
         )
         return True
+
+
+async def public_skill_override(session: AsyncSession | None = None) -> bool | None:
+    from storage.instance_operational_settings import read_operational_settings
+
+    try:
+        return (await read_operational_settings(session)).get('allow_public_skills')
+    except (SQLAlchemyError, OSError, RuntimeError):
+        logger.exception('Could not read the public skills policy')
+        return False
+
+
+async def instance_public_skills_enabled() -> bool:
+    override = await public_skill_override()
+    return public_skills_enabled() if override is None else override
+
+
+async def apply_public_skill_policy(
+    environment: dict[str, str], session: AsyncSession | None = None
+) -> None:
+    """Apply a saved policy after explicit launch env and before sandbox start."""
+    override = await public_skill_override(session)
+    if override is None:
+        return
+    value = 'true' if override else 'false'
+    environment[PUBLIC_SKILLS_ENABLED_ENV] = value
+    environment['OH_PUBLIC_CATALOG_ENABLED'] = value

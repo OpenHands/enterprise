@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal, cast, get_args
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from openhands.app_server.app_conversation.live_status_app_conversation_service import (
@@ -39,6 +39,10 @@ from server.services.secret_lookup_service import (
     user_auth_for_org,
 )
 from storage.api_key_store import ApiKeyStore
+from storage.instance_operational_settings import (
+    AutomationPolicy,
+    read_operational_settings,
+)
 from storage.org_member_store import OrgMemberStore
 from storage.role_store import RoleStore
 from storage.user_store import UserStore
@@ -153,6 +157,19 @@ async def validate_service_api_key(
         )
 
     return 'automations-service'
+
+
+@service_router.get(
+    '/automation/runtime-policy',
+    response_model=AutomationPolicy,
+    response_model_exclude_none=True,
+    dependencies=[Depends(validate_service_api_key)],
+)
+async def get_automation_runtime_policy() -> AutomationPolicy:
+    settings = await read_operational_settings()
+    return AutomationPolicy.model_validate(
+        {key: settings[key] for key in AutomationPolicy.model_fields if key in settings}
+    )
 
 
 @service_router.get('/health')

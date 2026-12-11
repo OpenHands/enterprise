@@ -59,7 +59,9 @@ from openhands.app_server.utils.git import (
     configure_git_user_settings,
     ensure_valid_git_branch_name,
 )
-from openhands.app_server.utils.public_extension_policy import public_skills_enabled
+from openhands.app_server.utils.public_extension_policy import (
+    instance_public_skills_enabled,
+)
 from openhands.sdk import Agent, LLMSummarizingCondenser
 from openhands.sdk.context import AgentContext
 from openhands.sdk.llm import LLM
@@ -456,7 +458,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 project_dir=project_dir,
                 org_configs=org_configs,
                 sandbox_config=sandbox_config,
-                load_public=public_skills_enabled(),
+                load_public=await instance_public_skills_enabled(),
                 load_user=True,
                 # Without a primary the project folder is the parent of the
                 # clones; their skills load per repository below instead.
@@ -597,7 +599,19 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         # Update agent with skills
         agent = self._create_agent_with_skills(agent, all_skills)
-
+        # A new conversation may re-use a sandbox from before the policy changed.
+        # Suppress SDK discovery there as well as in our app-server skills request.
+        if (
+            agent.agent_context is not None
+            and not await instance_public_skills_enabled()
+        ):
+            agent = agent.model_copy(
+                update={
+                    'agent_context': agent.agent_context.model_copy(
+                        update={'load_public_skills': False}
+                    )
+                }
+            )
         return agent
 
     async def run_setup_scripts(

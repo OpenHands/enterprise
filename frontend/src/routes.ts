@@ -76,6 +76,7 @@ export default [
       route("admins", "routes/super-admin-admins.tsx"),
       route("usage", "routes/super-admin-usage.tsx"),
       route("instance", "routes/super-admin-instance.tsx"),
+      route("automations", "routes/super-admin-automation-policy.tsx"),
       route("auth-providers", "routes/super-admin-auth-providers.tsx"),
       route(
         "auth-providers/:providerId",
@@ -86,7 +87,10 @@ export default [
         "routes/super-admin-auth-provider-users.tsx",
       ),
       route("proxy-allowlist", "routes/super-admin-proxy-allowlist.tsx"),
-      route("sandbox-specs", "routes/super-admin-sandbox-specs.tsx"),
+      route("sandbox-specs", "routes/super-admin-sandboxes.tsx", [
+        index("routes/super-admin-sandbox-specs.tsx"),
+        route("quotas", "routes/super-admin-sandbox-quotas.tsx"),
+      ]),
       route("sandbox-specs/new", "routes/super-admin-sandbox-spec-edit.tsx", {
         id: "super-admin-sandbox-spec-new",
       }),
