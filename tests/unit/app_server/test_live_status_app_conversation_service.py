@@ -6172,11 +6172,13 @@ class TestLiveStatusAppConversationService:
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
     )
-    async def test_start_app_conversation_reports_failed_setup_script(
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_continues_after_failed_setup_script(
         self, mock_conversation_info_class, mock_remote_workspace_class
     ):
-        """A failing .openhands/setup.sh fails the start task with its exit code
-        only, instead of starting a conversation that looks set up."""
+        """A failing .openhands/setup.sh does not stop a default start: the
+        conversation starts, the task detail keeps the clone diagnostics and adds
+        one sanitized setup warning, and the agent is told."""
         self._arrange_start_app_conversation(
             uuid4(), mock_conversation_info_class, mock_remote_workspace_class
         )
@@ -6189,43 +6191,54 @@ class TestLiveStatusAppConversationService:
             'maybe_inject_memory_context',
         ):
             setattr(self.service, name, AsyncMock())
-        self.service.clone_additional_repositories = AsyncMock(return_value=[])
+        self.service._process_pending_messages = AsyncMock()
+        self.service.clone_additional_repositories = AsyncMock(
+            return_value=[
+                AdditionalRepository(
+                    repository='org/lib',
+                    folder='lib',
+                    path='/test/workspace/lib',
+                    status=AdditionalRepositoryStatus.FAILED,
+                )
+            ]
+        )
 
         workspace = mock_remote_workspace_class.return_value
         workspace.working_dir = '/test/workspace'
-        setup_commands = []
-
-        async def execute_command(command, cwd=None, timeout=None):
-            if '.openhands/setup.sh' not in command:
-                return Mock(exit_code=0, stdout='', stderr='', timeout_occurred=False)
-            setup_commands.append(command)
-            return Mock(
-                exit_code=127,
-                stdout='token=sk-setup-secret',
-                stderr='setup.sh: line 1: npm: not found',
-                timeout_occurred=False,
-            )
-
-        workspace.execute_command = AsyncMock(side_effect=execute_command)
+        workspace.start_command = AsyncMock(return_value='setup-command')
+        workspace.get_command_output = AsyncMock(
+            return_value={
+                'exit_code': 7,
+                'stdout': 'token=sk-setup-secret',
+                'stderr': 'npm: not found',
+            }
+        )
+        workspace.stop_command = AsyncMock()
 
         statuses = []
         async for task in self.service._start_app_conversation(
-            AppConversationStartRequest()
+            AppConversationStartRequest(system_message_suffix='Be brief.')
         ):
             statuses.append(task.status)
 
-        assert AppConversationStartTaskStatus.RUNNING_SETUP_SCRIPT in statuses
-        assert AppConversationStartTaskStatus.READY not in statuses
-        assert statuses[-1] == AppConversationStartTaskStatus.ERROR
-        assert task.detail == (
-            '.openhands/setup.sh failed with exit code 127. Fix the repository '
-            'setup script and start a new conversation.'
+        warning = (
+            'Repository setup did not complete: .openhands/setup.sh exited with code 7.'
         )
-        assert len(setup_commands) == 1
-        assert 'bash ' in setup_commands[0] and 'source ' not in setup_commands[0]
-        self.service.maybe_setup_git_hooks.assert_not_called()
-        self.service._build_start_conversation_request_for_user.assert_not_called()
-        self.mock_httpx_client.post.assert_not_called()
+        assert statuses[-1] == AppConversationStartTaskStatus.READY, task.detail
+        assert AppConversationStartTaskStatus.ERROR not in statuses
+        assert task.detail == (
+            f'Could not clone additional repositories: org/lib\n{warning}'
+        )
+        workspace.start_command.assert_awaited_once()
+        assert 'bash ' in workspace.start_command.call_args.args[0]
+        workspace.stop_command.assert_not_awaited()
+        suffix = self.service._build_start_conversation_request_for_user.call_args.args[
+            4
+        ]
+        assert suffix.startswith('Be brief.\n\n<REPOSITORY_SETUP>\n' + warning)
+        assert 'sk-setup-secret' not in suffix
+        self.service.maybe_setup_git_hooks.assert_awaited()
+        self.mock_httpx_client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('selected_repository', [None, 'owner/repo'])
@@ -6250,11 +6263,11 @@ class TestLiveStatusAppConversationService:
             '_configure_git_credential_helpers',
             '_configure_azure_devops_git_credentials',
             'clone_or_init_git_repo',
-            'maybe_run_setup_script',
             'maybe_setup_git_hooks',
             'maybe_inject_memory_context',
         ):
             setattr(self.service, name, AsyncMock())
+        self.service.maybe_run_setup_script = AsyncMock(return_value=None)
         self.service._process_pending_messages = AsyncMock()
         self.service._seed_sandbox_profiles = AsyncMock()
         self.service._mint_azure_devops_access_token = AsyncMock()

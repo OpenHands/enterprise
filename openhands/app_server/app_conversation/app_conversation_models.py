@@ -750,6 +750,8 @@ class AppConversationStartTask(OpenHandsModel):
     _additional_repositories: list[AdditionalRepository] = PrivateAttr(
         default_factory=list
     )
+    # Why the repository's setup script did not complete, given to the agent.
+    _setup_script_warning: str | None = PrivateAttr(default=None)
 
 
 class AppConversationStartTaskPage(OpenHandsModel):

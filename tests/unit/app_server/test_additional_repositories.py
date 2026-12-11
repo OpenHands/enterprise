@@ -344,12 +344,12 @@ async def test_setup_records_failures_in_the_start_task_detail():
         'clone_or_init_git_repo',
         '_configure_azure_devops_git_credentials',
         '_configure_git_credential_helpers',
-        'maybe_run_setup_script',
         'maybe_setup_git_hooks',
         'maybe_inject_memory_context',
         'load_and_merge_all_skills',
     ):
         setattr(service, name, AsyncMock())
+    service.maybe_run_setup_script = AsyncMock(return_value=None)
     service.clone_additional_repositories = AsyncMock(
         return_value=[
             _repo('org2/p/lib', 'lib'),
@@ -739,12 +739,12 @@ def _setup_service(clone_results):
         'clone_or_init_git_repo',
         '_configure_azure_devops_git_credentials',
         '_configure_git_credential_helpers',
-        'maybe_run_setup_script',
         'maybe_setup_git_hooks',
         'maybe_inject_memory_context',
         'load_and_merge_all_skills',
     ):
         setattr(service, name, AsyncMock())
+    service.maybe_run_setup_script = AsyncMock(return_value=None)
     service.clone_additional_repositories = AsyncMock(return_value=clone_results)
     return service
 
