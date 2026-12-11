@@ -22,10 +22,6 @@ down_revision: str | None = '242'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-_TEST_CAMPAIGN_NAME = 'cloud_test_17'
-_TEST_CAMPAIGN_AMOUNT = 17.0
-_TEST_EMAILS = ('neubig@gmail.com', 'juan@juan.com.uy')
-
 
 def upgrade() -> None:
     op.create_table(
@@ -79,37 +75,6 @@ def upgrade() -> None:
             'campaign_id', 'email', name='uq_promotional_grant_campaign_email'
         ),
     )
-
-    # Seed a $17 test campaign + two eligible grants so we can verify
-    # end-to-end that the granted amount comes from the campaign row.
-    bind = op.get_bind()
-    bind.execute(
-        sa.text(
-            f"""
-            INSERT INTO promotional_campaign (name, amount_usd, active)
-            VALUES ('{_TEST_CAMPAIGN_NAME}', {_TEST_CAMPAIGN_AMOUNT}, true)
-            ON CONFLICT (name) DO NOTHING
-            """
-        )
-    )
-    row = bind.execute(
-        sa.text(
-            f"SELECT id FROM promotional_campaign WHERE name = '{_TEST_CAMPAIGN_NAME}'"
-        )
-    ).fetchone()
-    if row is not None:
-        campaign_id = row[0]
-        bind.execute(
-            sa.text(
-                """
-                INSERT INTO promotional_credit_grant
-                    (campaign_id, email, eligible, status)
-                VALUES (:campaign_id, :email, true, 'pending')
-                ON CONFLICT (campaign_id, email) DO NOTHING
-                """
-            ),
-            [{'campaign_id': campaign_id, 'email': email} for email in _TEST_EMAILS],
-        )
 
 
 def downgrade() -> None:
