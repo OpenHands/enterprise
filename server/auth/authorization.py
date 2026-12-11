@@ -126,6 +126,11 @@ class Permission(str, Enum):
     # Read the organization's audit log (Admin/Owner only)
     VIEW_AUDIT_LOG = 'view_audit_log'
 
+    # The org's LLM gateway configuration and member gateway keys (Admin/Owner
+    # only). Not granted to any super role. The admin API also refuses
+    # credentials an agent could hold; see server.llm_gateway.admin_access.
+    MANAGE_LLM_GATEWAY = 'manage_llm_gateway'
+
     # Instance-level super-role administration: grant/revoke the super-admin
     # role (``user.role_id``) on other users. This is deliberately a distinct,
     # explicit permission -- it is NOT implied by any org-scoped role and is
@@ -247,6 +252,8 @@ ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.MANAGE_INTEGRATION_PROVIDERS,
             # Audit log (Admin/Owner only)
             Permission.VIEW_AUDIT_LOG,
+            # LLM gateway administration (Admin/Owner only)
+            Permission.MANAGE_LLM_GATEWAY,
         ]
     ),
     RoleName.ADMIN: frozenset(
@@ -286,6 +293,8 @@ ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.MANAGE_INTEGRATION_PROVIDERS,
             # Audit log (Admin/Owner only)
             Permission.VIEW_AUDIT_LOG,
+            # LLM gateway administration (Admin/Owner only)
+            Permission.MANAGE_LLM_GATEWAY,
         ]
     ),
     RoleName.MEMBER: frozenset(

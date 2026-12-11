@@ -1,7 +1,8 @@
-"""Operator-only administration (run inside the app image with its DB/encryption config).
+"""Operator CLI for the LLM gateway (run inside the app image with its DB/encryption config).
 
-No HTTP route exists for key writes: sandbox-held session keys and full-user API keys
-can therefore never manage customer mappings. Keys are read from stdin, never argv.
+The admin API at /api/organizations/{org_id}/llm-gateway is the supported path. This
+CLI calls the same service (server.llm_gateway.admin_service) and is kept for
+operators. Keys are read from stdin, never argv.
 
   python -m server.customer_gateway.cli set-org --org ORG --gateway-id ID --profile-file F [--disable]
   python -m server.customer_gateway.cli set-key --org ORG --user USER --models a,b  < key
@@ -21,9 +22,13 @@ import os
 import sys
 from uuid import UUID
 
-from server.customer_gateway.config import env_flag
-from server.llm_gateway.openai_compatible import parse_config
-from storage.customer_gateway_store import CustomerGatewayStore
+from server.llm_gateway import admin_service
+from server.llm_gateway.admin_service import GatewayAdminError
+
+NOTICE = (
+    'Notice: the LLM gateway admin API, /api/organizations/{org_id}/llm-gateway, '
+    'is the supported way to manage the gateway. This CLI calls the same service.'
+)
 
 
 def _actor() -> str:
@@ -33,7 +38,7 @@ def _actor() -> str:
 
 
 async def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog='customer_gateway')
+    ap = argparse.ArgumentParser(prog='customer_gateway', epilog=NOTICE)
     sub = ap.add_subparsers(dest='cmd', required=True)
     o = sub.add_parser('set-org')
     o.add_argument('--org', type=UUID, required=True)
@@ -51,45 +56,31 @@ async def main(argv: list[str]) -> int:
     st = sub.add_parser('status')
     st.add_argument('--org', type=UUID, required=True)
     a = ap.parse_args(argv)
-    if a.cmd == 'set-org':
-        with open(a.profile_file) as f:
-            raw = json.load(f)
-        parse_config(raw, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY'))
-        await CustomerGatewayStore.set_org_gateway(
-            a.org, a.gateway_id, raw, not a.disable, _actor()
-        )
-        print(json.dumps({'org': str(a.org), 'enabled': not a.disable}))
-    elif a.cmd == 'set-key':
-        key = sys.stdin.readline().strip()
-        models = [m.strip() for m in a.models.split(',')]
-        if not models or any(not m for m in models):
-            raise SystemExit(
-                f'--models {a.models!r} has an empty entry; '
-                'use a comma-separated list of non-empty catalog aliases'
+    print(NOTICE, file=sys.stderr)
+    try:
+        if a.cmd == 'set-org':
+            with open(a.profile_file) as f:
+                raw = json.load(f)
+            await admin_service.set_org_gateway(
+                a.org, a.gateway_id, raw, enabled=not a.disable, actor=_actor()
             )
-        gw = await CustomerGatewayStore.get_org_gateway(a.org)
-        if gw is None:
-            raise SystemExit(f'no gateway config found for org {a.org}')
-        config = parse_config(
-            gw.config, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
-        )
-        unknown = [m for m in models if m not in config.models]
-        if unknown:
-            raise SystemExit(
-                f'--models has aliases not in the org catalog: {unknown}; '
-                f'known aliases: {sorted(config.models)}'
+            print(json.dumps({'org': str(a.org), 'enabled': not a.disable}))
+        elif a.cmd == 'set-key':
+            key = sys.stdin.readline().strip()
+            v = await admin_service.set_member_key(
+                a.org, a.user, key, a.models.split(','), actor=_actor()
             )
-        v = await CustomerGatewayStore.set_member_credential(
-            a.org, a.user, key, models, _actor()
-        )
-        print(json.dumps({'user': str(a.user), 'credential_version': v}))
-    elif a.cmd in ('disable', 'enable'):
-        v = await CustomerGatewayStore.set_member_enabled(
-            a.org, a.user, a.cmd == 'enable', _actor()
-        )
-        print(json.dumps({'user': str(a.user), 'policy_version': v}))
-    else:
-        print(json.dumps(await CustomerGatewayStore.masked_status(a.org), default=str))
+            print(json.dumps({'user': str(a.user), 'credential_version': v}))
+        elif a.cmd in ('disable', 'enable'):
+            v = await admin_service.set_member_enabled(
+                a.org, a.user, a.cmd == 'enable', actor=_actor()
+            )
+            print(json.dumps({'user': str(a.user), 'policy_version': v}))
+        else:
+            status = await admin_service.member_status(a.org)
+            print(json.dumps(status, default=str))
+    except GatewayAdminError as exc:
+        raise SystemExit(str(exc)) from None
     return 0
 
 
