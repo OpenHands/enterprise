@@ -424,6 +424,58 @@ async def test_a_user_with_no_email_is_skipped(db, budget, create_user, enabled)
     assert budget.updates == []
 
 
+@pytest.mark.asyncio
+async def test_the_granted_amount_comes_from_the_campaign_not_the_global(
+    db, budget, create_user, enabled
+):
+    """A $17 campaign grants $17, not the $100 global default."""
+    campaign = await _campaign(db)  # default $100 campaign exists
+    async with db() as session:
+        seventeen = PromotionalCampaign(
+            name='cloud_test_17', amount_usd=17.0, active=True
+        )
+        session.add(seventeen)
+        await session.flush()
+        session.add(
+            PromotionalCreditGrant(
+                campaign_id=seventeen.id,
+                email='tester@example.com',
+                eligible=True,
+                status=PENDING,
+            )
+        )
+        await session.commit()
+    user = create_user(email='tester@example.com')
+
+    with patch(
+        'server.services.promotional_credits_service.EmailService.'
+        'send_promotional_credits_email'
+    ) as send:
+        await PromotionalCreditsService.process_pending_grants(str(user.id))
+
+    # Both campaigns apply: $17 (seeded, lower id) then $100 (default, created
+    # lazily). The $17 proves amount_usd is read from the campaign row, not
+    # the global default; the $100 proves the default campaign still applies.
+    assert budget.updates == [17.0, 117.0]
+    assert send.call_count == 2
+    send.assert_any_call('tester@example.com', 17.0)
+    send.assert_any_call('tester@example.com', 100.0)
+    grant = await _grant(db, 'tester@example.com')
+    assert grant.status == APPLIED
+    assert grant.target_cap == 17.0
+    # The default $100 campaign grant was also created and applied.
+    async with db() as session:
+        default_grant = await session.scalar(
+            select(PromotionalCreditGrant).where(
+                PromotionalCreditGrant.email == 'tester@example.com',
+                PromotionalCreditGrant.campaign_id == campaign.id,
+            )
+        )
+    assert default_grant is not None
+    assert default_grant.status == APPLIED
+    assert default_grant.target_cap == 117.0
+
+
 @pytest.mark.parametrize(
     ('mode', 'flag', 'expected'),
     [('cloud', True, True), ('cloud', False, False), ('self_hosted', True, False)],
