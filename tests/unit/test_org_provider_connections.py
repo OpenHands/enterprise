@@ -571,8 +571,14 @@ class TestDeleteBlockedByOrgDefault:
                 user_id=str(ADMIN_USER_ID),
             )
         assert exc.value.status_code == 409
-        assert 'profile(s): linked' in exc.value.detail
-        assert "organization's default LLM" in exc.value.detail
+        assert exc.value.detail == (
+            f"Provider connection '{created.id}' is still referenced by "
+            'profile(s): linked. '
+            f"Provider connection '{created.id}' is still used by the "
+            "organization's default LLM. Unlink it from the organization "
+            'default LLM settings, or switch the default to another provider '
+            'connection or model, then delete the connection again.'
+        )
 
 
 class TestResolutionAtActivation:
@@ -672,7 +678,38 @@ class TestSaveRejectsUnknownConnection:
                 user_id=str(ADMIN_USER_ID),
             )
         assert exc.value.status_code == 422
-        assert "provider connection 'corp-prox'" in exc.value.detail
+        assert exc.value.detail == (
+            "Profile references provider connection 'corp-prox', "
+            'which does not exist. Update the profile or recreate the connection.'
+        )
+
+    @pytest.mark.asyncio
+    async def test_snapshot_with_unknown_default_connection_returns_422(
+        self, patch_route_db, async_session_maker
+    ):
+        await _set_org_agent_settings(
+            async_session_maker,
+            patch_route_db,
+            {
+                'llm': {
+                    'model': 'anthropic/claude-3-5-sonnet',
+                    'provider_connection_id': 'gone',
+                }
+            },
+        )
+        with pytest.raises(HTTPException) as exc:
+            await save_profile(
+                org_id=patch_route_db,
+                name='snapshot',
+                request=SaveProfileRequest(),
+                user_id=str(ADMIN_USER_ID),
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.detail == (
+            "The organization's default LLM references provider connection "
+            "'gone', which does not exist. Choose an existing provider connection "
+            'or remove the link.'
+        )
 
     @pytest.mark.asyncio
     async def test_editing_a_profile_keeps_its_orphaned_link(

@@ -190,7 +190,7 @@ def _in_use_detail(connection_id: str, referrers: list[str], org_default: bool) 
             'default LLM settings, or switch the default to another provider '
             'connection or model, then delete the connection again.'
         )
-    return ' '.join(parts)
+    return '. '.join(parts)
 
 
 async def _get_org(org_id: UUID, user_id: str) -> Org:

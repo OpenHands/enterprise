@@ -333,11 +333,14 @@ async def save_profile(
                 existing.provider_connection_id != llm.provider_connection_id
             )
             if relinked and not _load_connections(org).has(llm.provider_connection_id):
+                error = ProviderConnectionNotFoundError(llm.provider_connection_id)
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=ProviderConnectionNotFoundError(
-                        llm.provider_connection_id
-                    ).profile_detail,
+                    detail=(
+                        error.org_default_detail
+                        if request.llm is None
+                        else error.profile_detail
+                    ),
                 )
             # A linked profile reads its credentials from the connection at
             # activation/load time. Never keep an inline key or base_url
