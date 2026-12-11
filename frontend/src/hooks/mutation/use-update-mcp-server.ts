@@ -6,6 +6,7 @@ import AgentProfilesService, {
 } from "#/api/agent-profiles-service/agent-profiles-service.api";
 import SettingsService from "#/api/settings-service/settings-service.api";
 import {
+  MCPAuthCredential,
   MCPSHTTPServer,
   MCPConfig,
   MCPSSEServer,
@@ -25,10 +26,23 @@ interface MCPServerConfig {
   name?: string;
   url?: string;
   api_key?: string;
+  auth?: MCPAuthCredential;
   timeout?: number;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+}
+
+/**
+ * Whether an edit removes the stored credential: the form chose "None", or
+ * sent no key for a server that had one.
+ */
+export function remoteCredentialRemoved(
+  previous: MCPSSEServer | MCPSHTTPServer | undefined,
+  server: MCPServerConfig,
+): boolean {
+  if (server.auth) return server.auth.strategy === "none";
+  return previous?.api_key !== undefined && !server.api_key;
 }
 
 export function withExplicitMcpAuthClear(
@@ -73,8 +87,15 @@ export function updatedRemoteServer(
   }
   if (server.api_key) {
     updated.api_key = server.api_key;
+    // The form edits header authentication as its own method, so a key sent
+    // for such a server replaces the credential instead of rewriting its
+    // Authorization header.
+    if (updated.auth?.strategy === "header") delete updated.auth;
   } else {
     delete updated.api_key;
+  }
+  if (server.auth) {
+    updated.auth = server.auth;
   }
   return updated;
 }
@@ -181,9 +202,11 @@ export function useUpdateMcpServer() {
       }
 
       let serialized = toSdkMcpConfig(newConfig);
-      const remoteApiKeyRemoved =
-        previousRemote?.api_key !== undefined && !server.api_key;
-      if (remoteApiKeyRemoved && serialized && updatedRemote) {
+      if (
+        remoteCredentialRemoved(previousRemote, server) &&
+        serialized &&
+        updatedRemote
+      ) {
         serialized = withExplicitMcpAuthClear(serialized, updatedRemote);
       }
       const payload = {

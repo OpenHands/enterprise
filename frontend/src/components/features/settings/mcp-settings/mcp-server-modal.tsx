@@ -1,6 +1,13 @@
+import React from "react";
+import { AxiosError } from "axios";
 import { useTranslation } from "react-i18next";
 import { I18nKey } from "#/i18n/declaration";
 import { ModalBackdrop } from "#/components/shared/modals/modal-backdrop";
+import { toSdkMcpServer } from "#/hooks/mutation/use-install-mcp-server";
+import type { MCPAuthCredential } from "#/types/settings";
+import { makeMcpTestErrorMessage } from "#/utils/mcp-library";
+import { authorizeMcpOAuth } from "#/utils/mcp-oauth-flow";
+import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message";
 import { MCPServerForm, type TestMessage } from "./mcp-server-form";
 
 type MCPServerType = "sse" | "stdio" | "shttp";
@@ -11,6 +18,7 @@ interface MCPServerConfig {
   name?: string;
   url?: string;
   api_key?: string;
+  auth?: MCPAuthCredential;
   timeout?: number;
   command?: string;
   args?: string[];
@@ -41,6 +49,77 @@ export function MCPServerModal({
   testMessage,
 }: MCPServerModalProps) {
   const { t } = useTranslation();
+  const [isAuthorizing, setIsAuthorizing] = React.useState(false);
+  const [oauthError, setOAuthError] = React.useState<string | null>(null);
+  // A sign-in can outlive the modal; its result is then dropped.
+  const isOpen = React.useRef(true);
+  React.useEffect(() => {
+    isOpen.current = true;
+    return () => {
+      isOpen.current = false;
+    };
+  }, []);
+
+  /**
+   * An OAuth server is saved with the tokens its sign-in returns. The sign-in
+   * window has to open inside the click, so nothing is awaited before
+   * `authorizeMcpOAuth`.
+   */
+  const handleSubmit = async (config: MCPServerConfig) => {
+    const { auth } = config;
+    if (config.type === "stdio" || auth?.strategy !== "oauth2") {
+      onSubmit(config);
+      return;
+    }
+
+    setOAuthError(null);
+    setIsAuthorizing(true);
+    try {
+      // The stored name lets the backend restore an unchanged client secret
+      // and reuse the server's tokens.
+      const name = server?.name ?? config.name ?? config.type;
+      const result = await authorizeMcpOAuth({
+        name,
+        server: toSdkMcpServer({
+          type: config.type,
+          name,
+          url: config.url ?? "",
+          auth,
+        }),
+      });
+      if (!isOpen.current) return;
+      if (!result.ok) {
+        setOAuthError(
+          makeMcpTestErrorMessage(
+            t,
+            result.errorKind,
+            result.error,
+            config.type,
+          ),
+        );
+        return;
+      }
+      onSubmit(
+        result.oauthState
+          ? { ...config, auth: { ...auth, state: result.oauthState } }
+          : config,
+      );
+    } catch (error) {
+      setOAuthError(
+        retrieveAxiosErrorMessage(error as AxiosError) ||
+          t(I18nKey.ERROR$GENERIC),
+      );
+    } finally {
+      setIsAuthorizing(false);
+    }
+  };
+
+  const handleTest =
+    onTest &&
+    ((config: MCPServerConfig) => {
+      setOAuthError(null);
+      onTest(config);
+    });
 
   return (
     <ModalBackdrop
@@ -67,11 +146,13 @@ export function MCPServerModal({
           server={server}
           existingServers={existingServers}
           reservedNames={reservedNames}
-          onSubmit={onSubmit}
+          onSubmit={handleSubmit}
           onCancel={onClose}
-          onTest={onTest}
-          isTestPending={isTestPending}
-          testMessage={testMessage}
+          onTest={handleTest}
+          isTestPending={isTestPending || isAuthorizing}
+          testMessage={
+            oauthError ? { ok: false, text: oauthError } : testMessage
+          }
         />
       </div>
     </ModalBackdrop>
