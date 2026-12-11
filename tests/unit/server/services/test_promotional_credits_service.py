@@ -225,9 +225,7 @@ async def test_a_grant_that_never_reached_litellm_is_planned_again(
 
 
 @pytest.mark.asyncio
-async def test_an_unexplained_cap_is_left_for_review(
-    db, budget, create_user, enabled
-):
+async def test_an_unexplained_cap_is_left_for_review(db, budget, create_user, enabled):
     user = create_user()
 
     async with _unsaved_finish():
@@ -274,9 +272,7 @@ async def test_the_budget_job_retries_grants_that_did_not_apply(
 async def test_sync_unsettled_does_nothing_when_disabled(db, budget, create_user):
     user = create_user()
     budget.fail_next = 1
-    with patch.object(
-        promotional_credits_service, 'ENABLE_PROMOTIONAL_CREDITS', False
-    ):
+    with patch.object(promotional_credits_service, 'ENABLE_PROMOTIONAL_CREDITS', False):
         # Grant is a no-op when the program is disabled, so nothing is left
         # for the budget job to retry.
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
@@ -337,9 +333,7 @@ async def test_email_failure_does_not_raise(db, budget, create_user, enabled):
 def test_enabled_only_on_cloud_with_the_flag(mode, flag, expected):
     with (
         patch.object(promotional_credits_service, 'DEPLOYMENT_MODE', mode),
-        patch.object(
-            promotional_credits_service, 'ENABLE_PROMOTIONAL_CREDITS', flag
-        ),
+        patch.object(promotional_credits_service, 'ENABLE_PROMOTIONAL_CREDITS', flag),
     ):
         assert is_promotional_credits_enabled() is expected
 
