@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -13,6 +13,7 @@ from uuid import UUID
 from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from server.llm_gateway.contract import CustomerGatewayDenied, MemberResolution
 from storage.customer_gateway import (
     CustomerGatewayMemberCredential,
     CustomerGatewayOrgConfig,
@@ -25,27 +26,12 @@ from storage.user import ACCOUNT_TYPE_HUMAN, User
 audit_logger = logging.getLogger('customer_gateway.audit')
 
 
-class CustomerGatewayDenied(Exception):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
 @dataclass(frozen=True)
 class OrgGateway:
     org_id: UUID
     gateway_id: str
     profile: dict[str, Any]
     enabled_since: datetime | None = None
-
-
-@dataclass(frozen=True)
-class MemberResolution:
-    upstream_key: str = field(repr=False)
-    fingerprint: str
-    credential_version: int
-    policy_version: int
-    allowed_models: frozenset[str]
 
 
 def fingerprint(key: str) -> str:
