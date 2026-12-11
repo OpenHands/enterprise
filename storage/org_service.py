@@ -601,7 +601,9 @@ class OrgService:
         spec_name = update_data.default_sandbox_spec_name
         if spec_name:
             async with a_session_maker() as session:
-                accessible = await sandbox_spec_access_store.filter_accessible(
+                # The org's allowlist too (OHE-4441): this route must not
+                # set a default the Sandbox Access page excluded.
+                accessible = await sandbox_spec_access_store.filter_allowed(
                     session, [spec_name], org_id
                 )
             if spec_name not in accessible:

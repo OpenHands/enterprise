@@ -95,9 +95,9 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
   },
   {
     icon: <Cpu className="size-4" strokeWidth={2} aria-hidden />,
-    to: "/settings/sandbox-specs",
-    text: "SETTINGS$NAV_SANDBOX_SPECS",
-    subtitle: "SETTINGS$PAGE_SANDBOX_SPECS_SUBLINE",
+    to: "/settings/sandbox-access",
+    text: "SETTINGS$NAV_SANDBOX_ACCESS",
+    subtitle: "SETTINGS$PAGE_SANDBOX_ACCESS_SUBLINE",
     section: "org",
   },
   {

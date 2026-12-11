@@ -53,8 +53,9 @@ class InstanceSettings(Base):
     # in the environment is used instead. See ``storage.instance_settings_store``.
     license_key: Mapped[str | None] = mapped_column(String, nullable=True)
     offline_license: Mapped[str | None] = mapped_column(String, nullable=True)
-    # The limits on sandbox specs that Org Admins create, as a Super Admin
-    # saved them. See ``server.routes.org_sandbox_specs.OrgSandboxSpecLimits``.
+    # Limits a Super Admin set on the org-created sandbox specs of OHE-4265.
+    # Unused since OHE-4441 took those specs from Org Admins; kept, not
+    # dropped, so a rollback to the earlier release finds them.
     org_sandbox_spec_limits: Mapped[dict[str, Any] | None] = mapped_column(
         JSON, nullable=True
     )

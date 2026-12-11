@@ -342,11 +342,14 @@ export const useSetSecretProxyEnabled = () =>
     configFlags: ["enable_secret_proxy"],
   });
 
-/** Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag. */
+/**
+ * Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag, which shows Org Admins
+ * Organization > Sandbox Access (OHE-4441).
+ */
 export const useSetOrgSandboxSpecsEnabled = () =>
   useSetInstanceFeatureFlag({
     key: "ENABLE_ORG_SANDBOX_SPECS",
-    description: "Let Org Admins manage Sandbox Specs",
+    description: "Let Org Admins choose sandbox access",
     configFlags: ["enable_org_sandbox_specs"],
   });
 

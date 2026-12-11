@@ -55,17 +55,3 @@ async def test_racing_replicas_all_get_the_first_id(store_db):
         settings = await session.get(InstanceSettings, 1)
     assert settings is not None
     assert settings.instance_id == ids[0]
-
-
-async def test_saving_sandbox_spec_limits_leaves_the_other_settings_alone(store_db):
-    async with store_db() as session:
-        session.add(InstanceSettings(id=1, company_name='Example Co'))
-        await session.commit()
-
-    await InstanceSettingsStore.save_org_sandbox_spec_limits({'max_specs': 2})
-
-    async with store_db() as session:
-        settings = await session.get(InstanceSettings, 1)
-    assert settings is not None
-    assert settings.org_sandbox_spec_limits == {'max_specs': 2}
-    assert settings.company_name == 'Example Co'

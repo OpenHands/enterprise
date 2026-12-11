@@ -69,8 +69,8 @@ describe("isSettingsPageHidden - service accounts", () => {
   });
 });
 
-describe("isSettingsPageHidden - org sandbox specs", () => {
-  const path = "/settings/sandbox-specs";
+describe("isSettingsPageHidden - org sandbox access", () => {
+  const path = "/settings/sandbox-access";
 
   it("hides the page until enable_org_sandbox_specs is on", () => {
     expect(isSettingsPageHidden(path, undefined)).toBe(true);

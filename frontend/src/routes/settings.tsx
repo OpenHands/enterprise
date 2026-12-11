@@ -51,7 +51,7 @@ const SAAS_ONLY_PATHS = [
   "/settings/usage-monitoring",
   "/settings/budgets",
   "/settings/service-accounts",
-  "/settings/sandbox-specs",
+  "/settings/sandbox-access",
   "/settings/audit-log",
   "/settings/your-budget",
 ];

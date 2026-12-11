@@ -2784,3 +2784,34 @@ async def test_default_sandbox_spec_rejects_a_private_spec_the_org_was_not_grant
             await sandbox_spec_access_store.get_org_default_spec_name(session, org_id)
             is None
         )
+
+
+@pytest.mark.asyncio
+async def test_default_sandbox_spec_rejects_a_spec_the_org_allowlist_excludes(
+    async_session_maker, org_with_admin
+):
+    # OHE-4441: the older org PATCH must not set a default that Organization >
+    # Sandbox Access excluded.
+    from server.routes.org_models import InvalidSandboxSpecError
+    from storage import sandbox_spec_access_store
+
+    org_id, user_id = org_with_admin
+    async with async_session_maker() as session:
+        await sandbox_spec_access_store.save_org_spec_policy(
+            session,
+            org_id,
+            ['standard', 'build-tools'],
+            'standard',
+            offered=['standard', 'build-tools', 'data-science'],
+        )
+        await session.commit()
+
+    with pytest.raises(InvalidSandboxSpecError):
+        await _update_default_sandbox_spec(
+            async_session_maker, org_id, user_id, 'data-science'
+        )
+    allowed = await _update_default_sandbox_spec(
+        async_session_maker, org_id, user_id, 'build-tools'
+    )
+
+    assert allowed.default_sandbox_spec_name == 'build-tools'

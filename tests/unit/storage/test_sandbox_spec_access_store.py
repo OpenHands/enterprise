@@ -7,7 +7,10 @@ from sqlalchemy import select
 
 from storage import sandbox_spec_access_store as store
 from storage.org import Org
-from storage.sandbox_spec_access import StoredSandboxSpecOrgGrant
+from storage.sandbox_spec_access import (
+    StoredSandboxSpecAccess,
+    StoredSandboxSpecOrgGrant,
+)
 
 
 @pytest.fixture
@@ -140,9 +143,16 @@ async def test_deleting_an_org_removes_its_grants(
 async def test_deleting_an_org_keeps_the_spec_it_owned_private(
     async_session_maker, session_maker, orgs
 ):
+    # A spec an org created under OHE-4265; no API creates one any more.
     owner, other, _ = orgs
     async with async_session_maker() as session:
-        await store.add_owned_rule(session, 'owned', owner.id)
+        session.add(
+            StoredSandboxSpecAccess(
+                sandbox_name='owned', is_private=True, owner_org_id=owner.id
+            )
+        )
+        await session.flush()
+        session.add(StoredSandboxSpecOrgGrant(sandbox_name='owned', org_id=owner.id))
         await session.commit()
 
     with session_maker() as session:
@@ -151,3 +161,144 @@ async def test_deleting_an_org_keeps_the_spec_it_owned_private(
 
     async with async_session_maker() as session:
         assert await store.filter_accessible(session, ['owned'], other.id) == set()
+
+
+# Org allowlist and default (OHE-4441).
+
+OFFERED = ['standard', 'build-tools', 'data-science', 'theirs']
+
+
+async def _save(async_session_maker, org_id, allowed, default, offered=OFFERED):
+    async with async_session_maker() as session:
+        policy = await store.save_org_spec_policy(
+            session, org_id, allowed, default, offered
+        )
+        await session.commit()
+        return policy
+
+
+async def _policy(async_session_maker, org_id):
+    async with async_session_maker() as session:
+        return await store.get_org_spec_policy(session, org_id)
+
+
+async def _allowed(async_session_maker, names, org_id):
+    async with async_session_maker() as session:
+        return await store.filter_allowed(session, names, org_id)
+
+
+async def test_an_org_without_a_saved_allowlist_may_use_every_granted_spec(
+    async_session_maker, orgs
+):
+    mine, theirs, _ = orgs
+    await store_grant(async_session_maker, 'theirs', theirs.id)
+
+    policy = await _policy(async_session_maker, mine.id)
+    allowed = await _allowed(async_session_maker, OFFERED, mine.id)
+
+    assert policy == store.OrgSandboxSpecPolicy(allowed=None, default=None)
+    assert allowed == {'standard', 'build-tools', 'data-science'}
+
+
+async def test_saved_allowlist_narrows_the_granted_specs(async_session_maker, orgs):
+    mine, _, _ = orgs
+
+    await _save(async_session_maker, mine.id, ['standard', 'build-tools'], 'standard')
+
+    assert await _allowed(async_session_maker, OFFERED, mine.id) == {
+        'standard',
+        'build-tools',
+    }
+    assert await _policy(async_session_maker, mine.id) == store.OrgSandboxSpecPolicy(
+        allowed=frozenset({'standard', 'build-tools'}), default='standard'
+    )
+
+
+async def test_allowlist_never_reaches_a_spec_the_org_lost_its_grant_to(
+    async_session_maker, orgs
+):
+    mine, _, _ = orgs
+    await store_grant(async_session_maker, 'build-tools', mine.id)
+    await _save(async_session_maker, mine.id, ['standard', 'build-tools'], 'standard')
+
+    await store_grant(async_session_maker, 'build-tools')  # revoked
+
+    assert await _allowed(async_session_maker, OFFERED, mine.id) == {'standard'}
+
+
+async def test_revoking_the_default_clears_it_but_keeps_the_allowlist(
+    async_session_maker, orgs
+):
+    mine, _, _ = orgs
+    await store_grant(async_session_maker, 'build-tools', mine.id)
+    await _save(
+        async_session_maker, mine.id, ['standard', 'build-tools'], 'build-tools'
+    )
+
+    await store_grant(async_session_maker, 'build-tools')  # revoked
+
+    policy = await _policy(async_session_maker, mine.id)
+    assert policy.default is None
+    assert policy.allowed == {'standard', 'build-tools'}
+
+
+@pytest.mark.parametrize(
+    'allowed,default,message',
+    [
+        ([], None, 'at least one'),
+        (['standard'], None, 'Choose a default'),
+        (['standard'], 'build-tools', 'must be allowed'),
+        (['standard', 'theirs'], 'standard', 'theirs'),
+        (['standard', 'unknown'], 'standard', 'unknown'),
+        (None, 'theirs', 'theirs'),
+    ],
+)
+async def test_invalid_policies_are_refused_and_nothing_is_saved(
+    async_session_maker, orgs, allowed, default, message
+):
+    mine, theirs, _ = orgs
+    await store_grant(async_session_maker, 'theirs', theirs.id)
+    await _save(async_session_maker, mine.id, ['standard'], 'standard')
+
+    with pytest.raises(store.SandboxSpecPolicyError, match=message):
+        await _save(async_session_maker, mine.id, allowed, default)
+
+    assert await _policy(async_session_maker, mine.id) == store.OrgSandboxSpecPolicy(
+        allowed=frozenset({'standard'}), default='standard'
+    )
+
+
+async def test_removing_the_allowlist_restores_unrestricted_use(
+    async_session_maker, orgs
+):
+    mine, _, _ = orgs
+    await _save(async_session_maker, mine.id, ['standard'], 'standard')
+
+    await _save(async_session_maker, mine.id, None, None)
+
+    assert await _policy(async_session_maker, mine.id) == store.OrgSandboxSpecPolicy(
+        allowed=None, default=None
+    )
+    assert 'data-science' in await _allowed(async_session_maker, OFFERED, mine.id)
+
+
+@pytest.mark.parametrize('saved_then_removed', [False, True])
+async def test_unrestricted_is_stored_as_sql_null(
+    async_session_maker, session_maker, orgs, saved_then_removed
+):
+    mine, _, _ = orgs
+    if saved_then_removed:
+        await _save(async_session_maker, mine.id, ['standard'], 'standard')
+        await _save(async_session_maker, mine.id, None, None)
+    with session_maker() as session:
+        is_null = session.execute(
+            select(Org.allowed_sandbox_spec_names.is_(None)).where(Org.id == mine.id)
+        ).scalar_one()
+    assert is_null
+
+
+async def store_grant(async_session_maker, name, *org_ids):
+    """Make ``name`` private to ``org_ids``; with none, private to nobody."""
+    async with async_session_maker() as session:
+        await store.set_rule(session, name, True, org_ids)
+        await session.commit()

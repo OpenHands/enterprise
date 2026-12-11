@@ -4785,10 +4785,12 @@ class TestLiveStatusAppConversationService:
             request=AppConversationStartRequest(sandbox_spec_id='private'),
         )
 
-        with pytest.raises(SandboxError, match="'private' is not available"):
+        with pytest.raises(SandboxError, match="'private' is not available") as exc:
             async for _ in self.service._wait_for_sandbox_start(task):
                 pass
 
+        assert exc.value.status_code == 422
+        assert exc.value.detail['code'] == 'sandbox_spec_unavailable'
         self.mock_sandbox_service.start_sandbox.assert_not_awaited()
 
     @pytest.mark.asyncio

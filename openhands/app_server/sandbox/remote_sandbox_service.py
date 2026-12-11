@@ -724,19 +724,17 @@ class RemoteSandboxService(SandboxService):
         # get user id (also the quota attribution identity)
         user_id = await self.user_context.get_user_id()
         credential_org_id = await get_credential_org_id(self.user_context)
+        sandbox_spec = await resolve_sandbox_spec(
+            sandbox_spec_id,
+            self.sandbox_spec_service,
+            _logger,
+            agent_profile_spec_lookup(self.user_context, profile_sandbox),
+            supports_egress_groups=True,
+        )
         quota_reserved = await self._reserve_daily_sandbox_quota(user_id)
         try:
             # Enforce sandbox limits by cleaning up old sandboxes
             await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
-
-            # Get sandbox spec
-            sandbox_spec = await resolve_sandbox_spec(
-                sandbox_spec_id,
-                self.sandbox_spec_service,
-                _logger,
-                agent_profile_spec_lookup(self.user_context, profile_sandbox),
-                supports_egress_groups=True,
-            )
             # PRD-224: runtime-api applies the group from the named spec. Check
             # it can, before anything is stored or allocated.
             egress_group = spec_egress_group(sandbox_spec)

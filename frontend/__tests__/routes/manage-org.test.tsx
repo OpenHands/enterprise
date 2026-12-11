@@ -354,7 +354,10 @@ describe("Manage Org Route", () => {
     });
 
     describe("default sandbox", () => {
-      const enableSandboxSelector = (enabled: boolean) => {
+      const enableSandboxSelector = (
+        enabled: boolean,
+        sandboxAccessPage = false,
+      ) => {
         vi.spyOn(OptionService, "getConfig").mockResolvedValue(
           createMockWebClientConfig({
             app_mode: "saas",
@@ -368,6 +371,7 @@ describe("Manage Org Route", () => {
               hide_billing_page: false,
               hide_integrations_page: false,
               enable_sandbox_selector: enabled,
+              enable_org_sandbox_specs: sandboxAccessPage,
             },
           }),
         );
@@ -424,6 +428,23 @@ describe("Manage Org Route", () => {
             default_sandbox_spec_name: "large",
           }),
         );
+      });
+
+      it("should leave the default sandbox to the Sandbox Access page while it is on", async () => {
+        // Arrange: OHE-4441 sets the default with the allowed specs there.
+        enableSandboxSelector(true, true);
+        setupUserMock(TEST_USERS.ADMIN);
+        renderManageOrg();
+        await screen.findByTestId("manage-org-screen");
+
+        // Act
+        await selectOrganization({ orgIndex: 3 });
+
+        // Assert
+        await screen.findByTestId("discover-shared-conversations-switch");
+        expect(
+          screen.queryByTestId("org-default-sandbox-spec-input"),
+        ).not.toBeInTheDocument();
       });
 
       it("should not offer the default sandbox while the sandbox selector is off", async () => {

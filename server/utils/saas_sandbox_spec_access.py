@@ -29,15 +29,23 @@ class SaasSandboxSpecAccess(SandboxSpecAccess):
     user_context: UserContext
 
     async def filter_accessible(self, spec_ids: Iterable[str]) -> set[str]:
+        """The specs the org is granted, narrowed by its saved allowlist.
+
+        Search, explicit and Agent Profile specs, API starts and the reuse of
+        grouped sandboxes all go through this one check (OHE-4441).
+        """
         spec_ids = set(spec_ids)
         if self.user_context == ADMIN:
             return spec_ids
         org_id = await get_credential_org_id(self.user_context)
-        return await sandbox_spec_access_store.filter_accessible(
+        return await sandbox_spec_access_store.filter_allowed(
             self.db_session, spec_ids, org_id
         )
 
     async def get_default_spec_id(self) -> str | None:
+        """The org's saved default. ``ScopedSandboxSpecService`` checks it with
+        ``filter_accessible`` before use, so a default that lost its grant or
+        left the allowlist is skipped, never launched."""
         if self.user_context == ADMIN:
             return None
         org_id = await get_credential_org_id(self.user_context)

@@ -1,0 +1,349 @@
+"""Route-level tests for Organization > Sandbox Access (OHE-4441).
+
+Authorization runs through the real ``require_permission``; grants and the
+org's allowlist go to the test database. The spec catalog is a preset spec
+service, wrapped the way the app wraps it, and CPU/memory come from an
+in-process fake runtime-api reached through the real ``WarmRuntimeAdminService``.
+"""
+
+import uuid
+from contextlib import contextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from openhands.app_server.sandbox.preset_sandbox_spec_service import (
+    PresetSandboxSpecService,
+)
+from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
+from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
+    SandboxSpecAccess,
+    ScopedSandboxSpecService,
+)
+from openhands.app_server.user_auth import get_user_id
+from server.routes.org_sandbox_access import (
+    org_sandbox_access_router,
+    sandbox_spec_service_dependency,
+    validate_org_sandbox_access_enabled,
+)
+from server.services.warm_runtime_admin_service import WarmRuntimeAdminService
+from storage import sandbox_spec_access_store as store
+from storage.org import Org
+from tests.unit.fake_runtime_api import API_KEY, create_fake_runtime_api
+
+USER_ID = str(uuid.uuid4())
+CATALOG = ['standard', 'build-tools', 'data-science', 'theirs']
+RESOURCES = {
+    'standard': {'limits': {'cpu': '2', 'memory': '4Gi'}},
+    'build-tools': {'requests': {'cpu': '4', 'memory': '8Gi'}},
+}
+
+
+def url(org_id) -> str:
+    return f'/api/organizations/{org_id}/sandbox-access'
+
+
+@contextmanager
+def acting_as(org_role: str | None = None):
+    role = None
+    if org_role is not None:
+        role = MagicMock()
+        role.name = org_role
+    with (
+        patch(
+            'server.auth.authorization.get_user_org_role',
+            AsyncMock(return_value=role),
+        ),
+        patch(
+            'server.auth.authorization.get_user_super_role',
+            AsyncMock(return_value=None),
+        ),
+    ):
+        yield
+
+
+class _CallerOrgOnly(SandboxSpecAccess):
+    """The request's own scoping: here it hides everything but ``standard``,
+    to show the page reads the path org's grants, not the caller's view."""
+
+    async def filter_accessible(self, spec_ids):
+        return {spec_id for spec_id in spec_ids if spec_id == 'standard'}
+
+
+@pytest.fixture
+def runtime_api(monkeypatch, async_session_maker):
+    monkeypatch.setenv('SANDBOX_REMOTE_RUNTIME_API_URL', 'http://runtime-api')
+    monkeypatch.setenv('SANDBOX_API_KEY', API_KEY)
+    app = create_fake_runtime_api()
+    for name in CATALOG:
+        app.state.configs[name] = {
+            'image': f'ghcr.io/acme/{name}:1',
+            'working_dir': '/w',
+            'environment': {},
+            'resources': RESOURCES.get(name),
+        }
+    service = WarmRuntimeAdminService(transport=httpx.ASGITransport(app=app))
+    with (
+        patch('server.routes.org_sandbox_access.warm_runtime_admin_service', service),
+        patch('server.routes.org_sandbox_access.a_session_maker', async_session_maker),
+    ):
+        yield app
+
+
+def make_client(flag_on: bool = True) -> AsyncClient:
+    app = FastAPI()
+    app.include_router(org_sandbox_access_router)
+    app.dependency_overrides[get_user_id] = lambda: USER_ID
+    app.dependency_overrides[sandbox_spec_service_dependency.dependency] = (
+        lambda: ScopedSandboxSpecService(
+            delegate=PresetSandboxSpecService(
+                specs=[
+                    SandboxSpecInfo(id=name, name=name, command=None)
+                    for name in CATALOG
+                ]
+            ),
+            access=_CallerOrgOnly(),
+        )
+    )
+    if flag_on:
+        app.dependency_overrides[validate_org_sandbox_access_enabled] = lambda: None
+    return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
+
+
+@pytest.fixture
+def client(runtime_api):
+    return make_client()
+
+
+@pytest.fixture
+async def org(create_org, async_session_maker):
+    """The org; another org owns the private spec ``theirs``."""
+    mine, theirs = create_org(), create_org()
+    async with async_session_maker() as session:
+        await store.set_rule(session, 'theirs', True, [theirs.id])
+        await session.commit()
+    return mine
+
+
+def _policy(session_maker, org_id):
+    with session_maker() as session:
+        row = session.get(Org, org_id)
+        assert row is not None
+        return row.allowed_sandbox_spec_names, row.default_sandbox_spec_name
+
+
+async def test_unsaved_policy_lists_every_granted_spec_as_allowed(client, org):
+    with acting_as('admin'):
+        resp = await client.get(url(org.id))
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body['restricted'] is False
+    assert body['default_sandbox_spec_name'] is None
+    assert body['specs'] == [
+        {
+            'id': 'build-tools',
+            'display_name': 'build-tools',
+            'cpu': '4',
+            'memory': '8Gi',
+            'allowed': True,
+            'is_default': False,
+        },
+        {
+            'id': 'data-science',
+            'display_name': 'data-science',
+            'cpu': None,
+            'memory': None,
+            'allowed': True,
+            'is_default': False,
+        },
+        {
+            'id': 'standard',
+            'display_name': 'standard',
+            'cpu': '2',
+            'memory': '4Gi',
+            'allowed': True,
+            'is_default': False,
+        },
+    ]
+
+
+async def test_save_stores_allowlist_and_default_together(client, org, session_maker):
+    with acting_as('admin'):
+        resp = await client.put(
+            url(org.id),
+            json={
+                'allowed_sandbox_spec_names': ['standard', 'build-tools'],
+                'default_sandbox_spec_name': 'standard',
+            },
+        )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body['restricted'] is True
+    assert body['default_sandbox_spec_name'] == 'standard'
+    assert {s['id']: (s['allowed'], s['is_default']) for s in body['specs']} == {
+        'build-tools': (True, False),
+        'data-science': (False, False),
+        'standard': (True, True),
+    }
+    assert _policy(session_maker, org.id) == (['build-tools', 'standard'], 'standard')
+
+
+@pytest.mark.parametrize(
+    'body',
+    [
+        # Another org's private spec.
+        {'allowed_sandbox_spec_names': ['standard', 'theirs'],
+         'default_sandbox_spec_name': 'standard'},
+        {'allowed_sandbox_spec_names': None, 'default_sandbox_spec_name': 'theirs'},
+        # Not offered by the deployment.
+        {'allowed_sandbox_spec_names': ['standard', 'gone'],
+         'default_sandbox_spec_name': 'standard'},
+        # Default outside the allowlist, or missing.
+        {'allowed_sandbox_spec_names': ['standard'],
+         'default_sandbox_spec_name': 'data-science'},
+        {'allowed_sandbox_spec_names': ['standard'],
+         'default_sandbox_spec_name': None},
+        {'allowed_sandbox_spec_names': [], 'default_sandbox_spec_name': None},
+    ],
+)  # fmt: skip
+async def test_invalid_choices_are_refused_and_nothing_changes(
+    client, org, session_maker, body
+):
+    with acting_as('admin'):
+        saved = await client.put(
+            url(org.id),
+            json={
+                'allowed_sandbox_spec_names': ['standard', 'build-tools'],
+                'default_sandbox_spec_name': 'build-tools',
+            },
+        )
+        assert saved.status_code == 200, saved.text
+
+        resp = await client.put(url(org.id), json=body)
+
+    assert resp.status_code == 422, resp.text
+    assert _policy(session_maker, org.id) == (
+        ['build-tools', 'standard'],
+        'build-tools',
+    )
+
+
+async def test_allowlist_is_required_in_the_body(client, org):
+    with acting_as('admin'):
+        resp = await client.put(
+            url(org.id), json={'default_sandbox_spec_name': 'standard'}
+        )
+
+    assert resp.status_code == 422
+
+
+async def test_null_allowlist_restores_unrestricted_use(client, org, session_maker):
+    with acting_as('admin'):
+        await client.put(
+            url(org.id),
+            json={
+                'allowed_sandbox_spec_names': ['standard'],
+                'default_sandbox_spec_name': 'standard',
+            },
+        )
+        resp = await client.put(
+            url(org.id),
+            json={
+                'allowed_sandbox_spec_names': None,
+                'default_sandbox_spec_name': 'data-science',
+            },
+        )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()['restricted'] is False
+    assert _policy(session_maker, org.id) == (None, 'data-science')
+
+
+async def test_default_that_lost_its_grant_is_not_shown_as_chosen(
+    client, org, async_session_maker
+):
+    async with async_session_maker() as session:
+        await store.set_rule(session, 'build-tools', True, [org.id])
+        await session.commit()
+    with acting_as('admin'):
+        await client.put(
+            url(org.id),
+            json={
+                'allowed_sandbox_spec_names': ['standard', 'build-tools'],
+                'default_sandbox_spec_name': 'build-tools',
+            },
+        )
+    async with async_session_maker() as session:
+        await store.set_rule(session, 'build-tools', True, [])  # revoked
+        await session.commit()
+
+    with acting_as('admin'):
+        resp = await client.get(url(org.id))
+
+    body = resp.json()
+    assert body['default_sandbox_spec_name'] is None
+    assert [s['id'] for s in body['specs']] == ['data-science', 'standard']
+
+
+@pytest.mark.parametrize('method', ['get', 'put'])
+async def test_members_are_forbidden(client, org, session_maker, method):
+    kwargs = (
+        {
+            'json': {
+                'allowed_sandbox_spec_names': ['standard'],
+                'default_sandbox_spec_name': 'standard',
+            }
+        }
+        if method == 'put'
+        else {}
+    )
+    with acting_as('member'):
+        resp = await getattr(client, method)(url(org.id), **kwargs)
+
+    assert resp.status_code == 403
+    assert _policy(session_maker, org.id) == (None, None)
+
+
+async def test_personal_workspace_is_refused(client):
+    # A personal workspace shares its id with the user who owns it.
+    with acting_as('owner'):
+        resp = await client.get(url(USER_ID))
+
+    assert resp.status_code == 403
+    assert 'team organization' in resp.json()['detail']
+
+
+async def test_page_is_off_while_the_flag_is_off(runtime_api, org):
+    client = make_client(flag_on=False)
+    with (
+        acting_as('admin'),
+        patch(
+            'server.routes.org_sandbox_access.feature_flag_service.resolve',
+            AsyncMock(return_value=False),
+        ) as resolve,
+    ):
+        resp = await client.get(url(org.id))
+
+    assert resp.status_code == 403
+    assert 'turned off' in resp.json()['detail']
+    resolve.assert_awaited_once_with('ENABLE_ORG_SANDBOX_SPECS')
+
+
+async def test_specs_without_runtime_api_have_no_resources(
+    monkeypatch, async_session_maker, org
+):
+    # Compose: no runtime-api, so the page shows names only.
+    monkeypatch.delenv('SANDBOX_REMOTE_RUNTIME_API_URL', raising=False)
+    with (
+        patch('server.routes.org_sandbox_access.a_session_maker', async_session_maker),
+        acting_as('admin'),
+    ):
+        resp = await make_client().get(url(org.id))
+
+    assert resp.status_code == 200, resp.text
+    assert {(s['cpu'], s['memory']) for s in resp.json()['specs']} == {(None, None)}
