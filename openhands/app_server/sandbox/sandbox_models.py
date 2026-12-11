@@ -127,6 +127,14 @@ class SandboxInfo(BaseModel):
             'when the provider reports it.'
         ),
     )
+    egress_group: str | None = Field(
+        default=None,
+        description=(
+            'Named egress group the provider labelled this sandbox with when it '
+            'was created (see RemoteSandboxSpecInfo.egress_group). None for an '
+            'ungrouped sandbox and for providers that do not report one.'
+        ),
+    )
 
 
 class AgentProfileSandboxStartRequest(BaseModel):

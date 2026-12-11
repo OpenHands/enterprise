@@ -34,6 +34,8 @@ export interface SandboxSpecFormState {
   runAsGroup: string;
   fsGroup: string;
   fuseS3Mount: boolean;
+  /** Empty for no egress group. */
+  egressGroup: string;
 }
 
 export type SandboxSpecFormErrorKey =
@@ -45,10 +47,14 @@ export type SandboxSpecFormErrorKey =
   | "count"
   | "runAsUser"
   | "runAsGroup"
-  | "fsGroup";
+  | "fsGroup"
+  | "egressGroup";
 
 export type SandboxSpecFormErrors = Partial<
-  Record<SandboxSpecFormErrorKey, "required" | "invalid" | "integer">
+  Record<
+    SandboxSpecFormErrorKey,
+    "required" | "invalid" | "integer" | "warm" | "fuse"
+  >
 > & { environmentLine?: number };
 
 export const EMPTY_SANDBOX_SPEC_FORM: SandboxSpecFormState = {
@@ -72,6 +78,7 @@ export const EMPTY_SANDBOX_SPEC_FORM: SandboxSpecFormState = {
   runAsGroup: "",
   fsGroup: "",
   fuseS3Mount: false,
+  egressGroup: "",
 };
 
 const fromLines = (text: string) =>
@@ -109,6 +116,7 @@ export const toFormState = (runtime: SandboxSpec): SandboxSpecFormState => ({
   runAsGroup: toNumberString(runtime.run_as_group),
   fsGroup: toNumberString(runtime.fs_group),
   fuseS3Mount: runtime.fuse_s3_mount ?? false,
+  egressGroup: runtime.egress_group ?? "",
 });
 
 /** Returns the 1-based number of the first line that is not `KEY=value`. */
@@ -168,6 +176,15 @@ export const validateSandboxSpecForm = (
   errors.runAsUser = integerError(form.runAsUser, 0);
   errors.runAsGroup = integerError(form.runAsGroup, 0);
   errors.fsGroup = integerError(form.fsGroup, 0);
+  // A grouped spec never keeps warm instances or a fuse mount: its sandboxes
+  // always start on a fresh pod that carries the group's label.
+  if (form.egressGroup) {
+    if (form.fuseS3Mount) {
+      errors.egressGroup = "fuse";
+    } else if (!errors.count && Number(form.count.trim() || "0") > 0) {
+      errors.egressGroup = "warm";
+    }
+  }
   return Object.fromEntries(
     Object.entries(errors).filter(([, value]) => value !== undefined),
   );
@@ -233,6 +250,8 @@ export const buildSandboxSpecPayload = (
   fuse_s3_mount: form.fuseS3Mount || null,
   // Left out of the request when empty: a save replaces the whole spec.
   image_pull_secrets: toOptionalLines(form.imagePullSecrets),
+  // Left out when empty, which saves the spec without a group.
+  egress_group: form.egressGroup || undefined,
 });
 
 /** "2 · 4Gi" (CPU · memory) from a runtime's limits, falling back to requests. */

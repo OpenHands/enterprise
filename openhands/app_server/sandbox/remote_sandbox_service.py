@@ -2,8 +2,8 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator
-from urllib.parse import urlparse
+from typing import Any, AsyncGenerator, ClassVar
+from urllib.parse import quote, urlparse
 from uuid import UUID
 
 import anyio
@@ -43,6 +43,7 @@ from openhands.app_server.sandbox.sandbox_service import (
     LLM_API_KEY_REFRESH_HEADERS_VARIABLE,
     LLM_API_KEY_REFRESH_URL_VARIABLE,
     WEBHOOK_CALLBACK_VARIABLE,
+    SandboxResumeOutcome,
     SandboxService,
     SandboxServiceInjector,
 )
@@ -53,6 +54,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     RemoteSandboxSpecInfo,
     SandboxSpecInfo,
+    spec_egress_group,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
@@ -61,6 +63,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
 )
 from openhands.app_server.sandbox.sandbox_store import (
     REMOTE_BACKEND,
+    SandboxGitLabAccess,
     StoredSandbox,
     get_credential_org_id,
     get_stored_sandbox,
@@ -72,11 +75,13 @@ from openhands.app_server.sandbox.sandbox_store import (
 from openhands.app_server.sandbox.sandbox_store import (
     hash_session_api_key as _hash_session_api_key,
 )
+from openhands.app_server.sandbox.unload import unload_sandbox_conversations
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     grouped_workspace_dir,
 )
+from openhands.app_server.trajectory_archive import trajectory_upload_env
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils import customer_gateway_hooks
@@ -125,6 +130,19 @@ def _runtime_api_error_detail(response: httpx.Response) -> str | None:
     return None
 
 
+def _runtime_api_error_message(response: httpx.Response) -> str:
+    """runtime-api's own error text: its handlers answer ``{"error": ...}``."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        for key in ('error', 'detail'):
+            if isinstance(data.get(key), str):
+                return data[key]
+    return response.text[:200]
+
+
 @dataclass
 class RemoteSandboxService(SandboxService):
     """Sandbox service that uses HTTP to communicate with a remote runtime API.
@@ -137,6 +155,8 @@ class RemoteSandboxService(SandboxService):
     sandbox table (see ``sandbox_store``). The runtime API is the source of
     truth for what is running now.
     """
+
+    egress_group_support: ClassVar[bool | None] = True
 
     sandbox_spec_service: SandboxSpecService
     api_url: str
@@ -244,6 +264,7 @@ class RemoteSandboxService(SandboxService):
             status_detail=runtime.get('status_detail') if runtime else None,
             last_termination=runtime.get('last_termination') if runtime else None,
             from_warm_pool=runtime.get('from_warm_pool') if runtime else None,
+            egress_group=(runtime.get('egress_group') or None) if runtime else None,
         )
 
     def _sync_session_api_key_hash(
@@ -308,6 +329,30 @@ class RemoteSandboxService(SandboxService):
         runtime_data = response.json()
         return runtime_data
 
+    async def get_runtime_capabilities(self) -> dict[str, Any] | None:
+        """The Runtime API's declared capabilities (OHE-4328), or None when it
+        declares none (404, as every release predating the endpoint answers).
+        """
+        response = await self._send_runtime_api_request('GET', '/capabilities')
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    async def get_pod_identity(self, sandbox_id: str) -> dict[str, Any] | None:
+        """The Runtime API's live pod-identity answer for a sandbox (OHE-4328).
+
+        None when the session has no pod (404). The caller validates the
+        answer (``server.gitlab_relay.runtime_identity.parse_pod_identity``).
+        """
+        response = await self._send_runtime_api_request(
+            'GET', f'/sessions/{quote(sandbox_id, safe="")}/pod-identity'
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
     async def _get_runtimes_batch(
         self, sandbox_ids: list[str]
     ) -> dict[str, dict[str, Any]]:
@@ -351,6 +396,9 @@ class RemoteSandboxService(SandboxService):
         # If a public facing url is defined, add a callback to the agent server environment.
         if self.web_url:
             environment[WEBHOOK_CALLBACK_VARIABLE] = f'{self.web_url}/api/v1/webhooks'
+            environment.update(
+                trajectory_upload_env(environment[WEBHOOK_CALLBACK_VARIABLE])
+            )
             # We specify CORS settings only if there is a public facing url - otherwise
             # we are probably in local development and the only url in use is localhost
             environment[ALLOW_CORS_ORIGINS_VARIABLE] = self.web_url
@@ -416,6 +464,43 @@ class RemoteSandboxService(SandboxService):
             )
 
         return self._to_sandbox_info(stored_sandbox, runtime)
+
+    async def get_verified_egress_group(self, sandbox_id: str) -> str | None:
+        """The egress group runtime-api records for the sandbox's runtime.
+
+        runtime-api sets the group from the runtime's config when it creates
+        the runtime, and reports it (``null`` when ungrouped) on every
+        ``/sessions`` answer. An answer without the field comes from a
+        runtime-api that does not know groups, and a failed lookup proves
+        nothing: both are refused instead of read as "no group".
+        """
+        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        if stored_sandbox is None:
+            raise SandboxError(f'Sandbox not found: {sandbox_id}')
+        try:
+            runtime = await self._get_runtime(stored_sandbox.id)
+        except Exception as exc:
+            _logger.warning(
+                f'Could not verify the egress group of sandbox {sandbox_id}: '
+                f'{exc.__class__.__name__}'
+            )
+            raise SandboxError(
+                f'Could not verify the egress group of sandbox {sandbox_id!r} '
+                'with the runtime API',
+                status_code=409,
+            ) from exc
+        group = runtime.get('egress_group') if isinstance(runtime, dict) else None
+        if (
+            not isinstance(runtime, dict)
+            or 'egress_group' not in runtime
+            or not (group is None or isinstance(group, str))
+        ):
+            raise SandboxError(
+                f'The runtime API does not report the egress group of sandbox '
+                f'{sandbox_id!r}, so it cannot be verified',
+                status_code=409,
+            )
+        return group or None
 
     async def get_sandbox_or_raise(self, sandbox_id: str) -> SandboxInfo | None:
         """Like ``get_sandbox``, but raises ``SandboxRuntimeLookupError`` instead of
@@ -630,8 +715,12 @@ class RemoteSandboxService(SandboxService):
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
         profile_sandbox: AgentProfileSandboxSpec | None = None,
+        gitlab_access: SandboxGitLabAccess = SandboxGitLabAccess.DIRECT,
     ) -> SandboxInfo:
-        """Start a new sandbox by creating a remote runtime."""
+        """Start a new sandbox by creating a remote runtime.
+
+        ``gitlab_access`` is written once, with the row, and never changes.
+        """
         # get user id (also the quota attribution identity)
         user_id = await self.user_context.get_user_id()
         credential_org_id = await get_credential_org_id(self.user_context)
@@ -646,7 +735,13 @@ class RemoteSandboxService(SandboxService):
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                supports_egress_groups=True,
             )
+            # PRD-224: runtime-api applies the group from the named spec. Check
+            # it can, before anything is stored or allocated.
+            egress_group = spec_egress_group(sandbox_spec)
+            if egress_group:
+                await self._require_egress_group_support(sandbox_spec, egress_group)
 
             if sandbox_id is None:
                 sandbox_id = base62.encodebytes(os.urandom(16))
@@ -664,6 +759,7 @@ class RemoteSandboxService(SandboxService):
                     if isinstance(sandbox_spec, RemoteSandboxSpecInfo)
                     else None
                 ),
+                gitlab_access=gitlab_access.value,
                 created_at=utc_now(),
             )
             self.db_session.add(stored_sandbox)
@@ -687,8 +783,22 @@ class RemoteSandboxService(SandboxService):
                 '/start',
                 json=start_request,
             )
+            if egress_group and response.status_code == 400:
+                # runtime-api refuses an unusable group before allocating.
+                # Nothing was started: drop the pending row so the caller's
+                # commit (e.g. the start task's save) cannot persist it.
+                self.db_session.expunge(stored_sandbox)
+                raise SandboxError(
+                    'Runtime API refused to start a sandbox in egress group '
+                    f'{egress_group!r}: {_runtime_api_error_message(response)}',
+                    status_code=409,
+                )
             response.raise_for_status()
             runtime_data = response.json()
+            if egress_group:
+                await self._verify_fresh_grouped_runtime(
+                    stored_sandbox, runtime_data, egress_group
+                )
 
             # Store the session_api_key hash for efficient lookups
             session_api_key = runtime_data.get('session_api_key')
@@ -722,6 +832,86 @@ class RemoteSandboxService(SandboxService):
             if quota_reserved:
                 await self._release_daily_sandbox_quota(user_id)
             raise
+
+    async def _require_egress_group_support(
+        self, sandbox_spec: SandboxSpecInfo, egress_group: str
+    ) -> None:
+        """Refuse a grouped start this runtime-api cannot honor (PRD-224).
+
+        runtime-api resolves the group from the named warm runtime config, so a
+        spec without one cannot be grouped. A runtime-api that does not list
+        the group, or has no egress group endpoint at all (an older version
+        that would silently ignore the group), is refused here, before
+        anything is stored or allocated.
+        """
+        if not getattr(sandbox_spec, 'warm_runtime_config_name', None):
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec.id!r} names egress group '
+                f'{egress_group!r} but no runtime-api config to resolve it from',
+                status_code=409,
+            )
+        try:
+            response = await self._send_runtime_api_request('GET', '/api/egress-groups')
+        except httpx.HTTPError as e:
+            raise SandboxError(
+                'Could not check egress groups with the runtime API', status_code=502
+            ) from e
+        if response.status_code == 404:
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec.id!r} names egress group '
+                f'{egress_group!r}, but this runtime API does not support egress '
+                'groups',
+                status_code=409,
+            )
+        if response.status_code >= 400:
+            raise SandboxError(
+                'Runtime API could not list egress groups '
+                f'({response.status_code}): {_runtime_api_error_message(response)}',
+                status_code=502,
+            )
+        groups = response.json().get('groups') or []
+        if egress_group not in groups:
+            raise SandboxError(
+                f'Egress group {egress_group!r} of sandbox spec {sandbox_spec.id!r} '
+                'is not configured on the runtime API',
+                status_code=409,
+            )
+
+    async def _verify_fresh_grouped_runtime(
+        self,
+        stored_sandbox: StoredSandbox,
+        runtime_data: dict[str, Any],
+        egress_group: str,
+    ) -> None:
+        """Never hand out a sandbox outside the group that was selected.
+
+        runtime-api always starts a grouped sandbox on a fresh pod labelled
+        with the group, and reports both. If it reports anything else (another
+        or no group, a warm pod, an existing runtime), the runtime is stopped,
+        the sandbox is not recorded, and the start fails.
+        """
+        reported = runtime_data.get('egress_group') or None
+        if reported == egress_group and runtime_data.get('from_warm_pool') is False:
+            return
+        runtime_id = runtime_data.get('runtime_id')
+        _logger.error(
+            f'Runtime API answered a start in egress group {egress_group!r} with '
+            f'runtime {runtime_id} (egress_group={reported!r}, '
+            f'from_warm_pool={runtime_data.get("from_warm_pool")!r}); stopping it'
+        )
+        if runtime_id:
+            try:
+                await self._send_runtime_api_request(
+                    'POST', '/stop', json={'runtime_id': runtime_id}
+                )
+            except httpx.HTTPError:
+                _logger.exception(f'Failed to stop runtime {runtime_id}')
+        self.db_session.expunge(stored_sandbox)
+        raise SandboxError(
+            f'Runtime API did not start a fresh sandbox in egress group '
+            f'{egress_group!r}',
+            status_code=502,
+        )
 
     async def build_sandbox_start_request(
         self,
@@ -857,20 +1047,38 @@ class RemoteSandboxService(SandboxService):
     async def resume_sandbox(self, sandbox_id: str) -> bool:
         """Resume a paused sandbox, or no-op when its runtime is already active.
 
+        True unless the sandbox is missing; see ``resume_sandbox_with_outcome``.
+        """
+        outcome = await self.resume_sandbox_with_outcome(sandbox_id)
+        return outcome != SandboxResumeOutcome.NOT_FOUND
+
+    async def resume_sandbox_with_outcome(
+        self, sandbox_id: str
+    ) -> SandboxResumeOutcome:
+        """Resume a paused sandbox, or no-op when its runtime is already active,
+        and say which happened.
+
         The runtime state is resolved BEFORE any side effect, so repeated
         requests for an active runtime never trigger sandbox-limit cleanup or a
         runtime API /resume call:
 
-        - no stored record, runtime 404, or runtime ``stopped``/unknown: return
-          False (the router answers 404: the sandbox is missing);
-        - runtime ``starting``/``running``: return True with no side effects;
-          the existing session key is neither returned nor rotated;
-        - runtime ``paused``/``error``: sandbox-limit cleanup, then /resume;
+        - no stored record, runtime 404, or runtime ``stopped``/unknown:
+          ``NOT_FOUND`` (the router answers 404: the sandbox is missing);
+        - runtime ``starting``/``running``: ``ALREADY_ACTIVE`` with no side
+          effects; the existing session key is neither returned nor rotated;
+        - runtime ``paused``/``error``: sandbox-limit cleanup, then /resume:
+          ``RESUMED``;
         - runtime API 409: re-check once (``_resolve_resume_conflict``), then
-          True, False, or a structured 409 ``SandboxError``;
+          ``ALREADY_ACTIVE`` (a concurrent resume won the transition: this
+          call changed nothing), ``NOT_FOUND``, or a structured 409
+          ``SandboxError``;
         - runtime API lookup/resume failure: 502 ``SandboxError``, unless a
-          re-check finds the runtime already ``starting``/``running`` (the
-          /resume response was lost): True.
+          re-check finds the runtime already ``starting``/``running`` (this
+          call's /resume response was lost): ``RESUMED``.
+
+        The outcome is decided from the same runtime read that decides
+        whether to call /resume, so a caller never needs a separate, racy
+        pre-read to tell a no-op from a pod change.
 
         Security: When a sandbox is resumed, the runtime-api generates a new
         session_api_key and returns it. This invalidates any previously leaked
@@ -878,25 +1086,25 @@ class RemoteSandboxService(SandboxService):
         """
         stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
         await customer_gateway_hooks.assert_resume_allowed(
             stored_sandbox.credential_org_id, stored_sandbox.created_at
         )
 
         runtime_data = await self._get_runtime_for_resume(sandbox_id)
         if runtime_data is None:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
 
         status = self._get_sandbox_status_from_runtime(runtime_data)
         if status in _ACTIVE_SANDBOX_STATUSES:
             _logger.info(
                 f'Sandbox {sandbox_id} is already {status.value}; resume is a no-op'
             )
-            return True
+            return SandboxResumeOutcome.ALREADY_ACTIVE
         if status not in _RESUMABLE_SANDBOX_STATUSES:
             # stopped / unknown: the runtime is gone, which is distinct from a
             # state conflict.
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
 
         # Enforce sandbox limits only when a real paused-to-starting transition
         # is about to happen (this fetches the runtime API's global /list).
@@ -919,23 +1127,25 @@ class RemoteSandboxService(SandboxService):
             )
         except httpx.HTTPError as e:
             if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                return True
+                return SandboxResumeOutcome.RESUMED
             raise SandboxError(
                 status_code=502,
                 detail=f'Runtime API resume failed for sandbox {sandbox_id}',
             ) from e
 
         if response.status_code == 404:
-            return False
+            return SandboxResumeOutcome.NOT_FOUND
         if response.status_code == 409:
-            return await self._resolve_resume_conflict(sandbox_id, response)
+            if await self._resolve_resume_conflict(sandbox_id, response):
+                return SandboxResumeOutcome.ALREADY_ACTIVE
+            return SandboxResumeOutcome.NOT_FOUND
         if response.status_code >= 400:
             _logger.warning(
                 f'Runtime API resume failed for sandbox {sandbox_id}: '
                 f'HTTP {response.status_code}'
             )
             if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                return True
+                return SandboxResumeOutcome.RESUMED
             raise SandboxError(
                 status_code=502,
                 detail=(
@@ -956,7 +1166,7 @@ class RemoteSandboxService(SandboxService):
                 f'Updated session_api_key_hash for sandbox {sandbox_id} after resume'
             )
 
-        return True
+        return SandboxResumeOutcome.RESUMED
 
     async def pause_sandbox(self, sandbox_id: str) -> bool:
         """Pause a running sandbox.
@@ -969,11 +1179,20 @@ class RemoteSandboxService(SandboxService):
             if not stored_sandbox:
                 return False
 
-            # Security: Invalidate the session API key hash to prevent
-            # leaked keys from being used while the sandbox is paused.
-            stored_sandbox.session_api_key_hash = None
+            try:
+                runtime_data = await self._get_runtime(sandbox_id)
+                if (
+                    self._get_sandbox_status_from_runtime(runtime_data)
+                    == SandboxStatus.RUNNING
+                ):
+                    await unload_sandbox_conversations(
+                        sandbox_id, runtime_data, self.httpx_client
+                    )
+            finally:
+                # Security: Invalidate the session API key hash to prevent
+                # leaked keys from being used while the sandbox is paused.
+                stored_sandbox.session_api_key_hash = None
 
-            runtime_data = await self._get_runtime(sandbox_id)
             response = await self._send_runtime_api_request(
                 'POST',
                 '/pause',
@@ -1006,7 +1225,8 @@ class RemoteSandboxService(SandboxService):
         is never reported as 404.
 
         Keep the session key valid while taking the bounded final-statistics
-        snapshot so buffered webhooks can still arrive. Commit its revocation
+        snapshot and unloading conversations, so buffered webhooks and trajectory
+        journals can still arrive. Commit its revocation
         immediately before stopping the runtime. On a runtime lookup/stop failure,
         commit revocation before raising so the caller's rollback cannot restore
         a revoked key; keep the sandbox row for retry.
@@ -1037,6 +1257,9 @@ class RemoteSandboxService(SandboxService):
             ):
                 await persist_sandbox_final_metrics(
                     sandbox_id, runtime_data, self.user_context, self.httpx_client
+                )
+                await unload_sandbox_conversations(
+                    sandbox_id, runtime_data, self.httpx_client
                 )
             if stored_sandbox.session_api_key_hash is not None:
                 stored_sandbox.session_api_key_hash = None

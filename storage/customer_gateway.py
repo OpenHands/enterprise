@@ -11,8 +11,9 @@ from storage.base import Base
 
 
 class CustomerGatewayOrgConfig(Base):
-    """Superseded by ``gateway_config`` (migration 238), which copies these rows. The
-    table is kept so a rollback finds it; the application no longer reads it."""
+    """Superseded by ``gateway_config`` (migration 241), which copies these rows. The
+    application no longer reads this table, but still writes it so a rollback finds
+    current settings."""
 
     __tablename__ = 'customer_gateway_org_config'
 

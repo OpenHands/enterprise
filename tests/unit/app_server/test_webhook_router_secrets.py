@@ -5,7 +5,7 @@ The user context is a stub: resolving a real one needs the SaaS auth stack,
 and what is under test here is which lookup a token's payload routes to.
 """
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -65,9 +65,17 @@ def _get_with_token(token: str | None, context: _StubUserContext | None = None):
     headers = {}
     if token is not None:
         headers['X-Access-Token'] = token
-    with patch(
-        'openhands.app_server.event_callback.webhook_router._resolve_user_context',
-        return_value=context or _StubUserContext(),
+    with (
+        patch(
+            'openhands.app_server.event_callback.webhook_router._resolve_user_context',
+            return_value=context or _StubUserContext(),
+        ),
+        # The stub's OAuth provider rows are not GitLab ones; the brokered
+        # GitLab policy has its own tests (test_gitlab_broker_credentials.py).
+        patch(
+            'server.gitlab_relay.policy.is_gitlab_oauth_provider',
+            new=AsyncMock(return_value=False),
+        ),
     ):
         return TestClient(app).get('/api/v1/webhooks/secrets', headers=headers)
 

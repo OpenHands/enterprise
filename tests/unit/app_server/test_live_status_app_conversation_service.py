@@ -386,6 +386,8 @@ class TestLiveStatusAppConversationService:
         self.mock_sandbox_spec_service.is_sandbox_spec_accessible = AsyncMock(
             return_value=True
         )
+        # A deployment whose specs name no egress group (PRD-224).
+        self.mock_sandbox_spec_service.has_egress_groups = AsyncMock(return_value=False)
         self.mock_app_conversation_info_service = Mock()
         self.mock_app_conversation_start_task_service = Mock()
         self.mock_event_callback_service = Mock()
@@ -4633,6 +4635,10 @@ class TestLiveStatusAppConversationService:
         self,
     ):
         running = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        # The profile's spec still resolves.
+        self.mock_sandbox_spec_service.get_sandbox_spec = AsyncMock(
+            return_value=Mock(spec=SandboxSpecInfo)
+        )
         self.service._find_running_sandbox_for_user = AsyncMock(return_value=None)
         self.mock_sandbox_service.start_sandbox = AsyncMock(return_value=running)
         self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(
@@ -4656,6 +4662,10 @@ class TestLiveStatusAppConversationService:
         """A running sandbox picked by grouping keeps its image: the profile's
         image applies to new sandboxes only."""
         running = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        # The profile's spec still resolves.
+        self.mock_sandbox_spec_service.get_sandbox_spec = AsyncMock(
+            return_value=Mock(spec=SandboxSpecInfo)
+        )
         self.service._find_running_sandbox_for_user = AsyncMock(return_value=running)
         self.mock_sandbox_service.start_sandbox = AsyncMock()
         self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(

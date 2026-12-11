@@ -40,6 +40,14 @@ export const SANDBOX_SPECS_HANDLERS = [
     HttpResponse.json({ configs: sandboxSpecs }),
   ),
 
+  http.get("/api/admin/warm-runtimes/egress-groups", () =>
+    HttpResponse.json({
+      supported: true,
+      groups: ["restricted", "partner-apis"],
+      label_key: "sandbox.openhands.dev/egress-group",
+    }),
+  ),
+
   http.post("/api/admin/warm-runtimes", async ({ request }) => {
     const body = (await request.json()) as CreateSandboxSpecParams;
     if (sandboxSpecs.some((runtime) => runtime.name === body.name)) {
