@@ -1610,8 +1610,8 @@ class AppConversationServiceBase(AppConversationService, ABC):
             project_dir: Project root directory (repo root when a repo is selected).
 
         Raises:
-            RuntimeError: The script failed or timed out. The message names only
-                the script and its exit code, never its output.
+            RuntimeError: The script failed or timed out, or its result could not
+                be read. The message never includes the script's output.
         """
         setup_script = shlex.quote(f'{project_dir}/{SETUP_SCRIPT}')
 
@@ -1623,16 +1623,25 @@ class AppConversationServiceBase(AppConversationService, ABC):
         if result.timeout_occurred:
             message = (
                 f'{SETUP_SCRIPT} timed out after '
-                f'{SETUP_SCRIPT_TIMEOUT_SECONDS} seconds.'
+                f'{SETUP_SCRIPT_TIMEOUT_SECONDS} seconds. Fix the repository '
+                'setup script and start a new conversation.'
+            )
+        elif result.exit_code < 0:
+            # Not a shell exit status: the SDK reports -1 for an agent-server
+            # timeout, an agent-server error and a lost connection alike.
+            message = (
+                f'Could not get a result from {SETUP_SCRIPT}: running it in the '
+                'sandbox timed out or failed. Start a new conversation to try again.'
             )
         elif result.exit_code:
-            message = f'{SETUP_SCRIPT} failed with exit code {result.exit_code}.'
+            message = (
+                f'{SETUP_SCRIPT} failed with exit code {result.exit_code}. Fix the '
+                'repository setup script and start a new conversation.'
+            )
         else:
             return
-        _logger.warning(f'Repository setup script failed: {message}')
-        raise RuntimeError(
-            f'{message} Fix the repository setup script and start a new conversation.'
-        )
+        _logger.warning(f'Repository setup script did not complete: {message}')
+        raise RuntimeError(message)
 
     async def maybe_setup_git_hooks(
         self,

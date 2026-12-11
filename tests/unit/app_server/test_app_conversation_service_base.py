@@ -44,7 +44,7 @@ from openhands.app_server.settings.settings_models import MarketplaceRegistratio
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_context import UserContext
 from openhands.sdk.skills import Skill
-from openhands.sdk.workspace.models import FileOperationResult
+from openhands.sdk.workspace.models import CommandResult, FileOperationResult
 
 
 class MockUserInfo:
@@ -3538,4 +3538,35 @@ async def test_timed_out_setup_script_is_reported():
     assert str(exc_info.value) == (
         '.openhands/setup.sh timed out after 600 seconds. Fix the repository '
         'setup script and start a new conversation.'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'stderr',
+    [
+        # The client lost the agent server (HTTP error, read timeout, ...).
+        'Remote execution error: ReadTimeout: timed out reading https://sandbox',
+        # The agent server stopped the command at its own timeout.
+        'token=sk-setup-secret\n',
+    ],
+)
+async def test_setup_script_without_an_exit_status_is_not_blamed_on_it(stderr):
+    """The SDK answers -1 without timeout_occurred when it cannot tell a
+    timeout from a failure to run the command; that is not a script exit code."""
+    workspace = MockWorkspace()
+    workspace.execute_command.return_value = CommandResult(
+        command='bash .openhands/setup.sh',
+        exit_code=-1,
+        stdout='token=sk-setup-secret',
+        stderr=stderr,
+        timeout_occurred=False,
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await _setup_script_service().maybe_run_setup_script(workspace, '/workspace')
+
+    assert str(exc_info.value) == (
+        'Could not get a result from .openhands/setup.sh: running it in the '
+        'sandbox timed out or failed. Start a new conversation to try again.'
     )
