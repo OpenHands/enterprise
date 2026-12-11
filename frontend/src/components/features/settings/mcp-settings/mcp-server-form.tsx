@@ -212,20 +212,22 @@ export function MCPServerForm({
   };
 
   /**
-   * The headers typed in the form. Header names are case-insensitive, so one
-   * the server already has keeps its stored spelling: a save matches headers
-   * by exact name and would otherwise store both spellings.
+   * The headers typed in the form. Header names are case-insensitive, so a
+   * name that differs only in case from one the server already has is saved
+   * under the stored spelling: a save matches headers by exact name and would
+   * otherwise store both spellings.
    */
   const parseHeaders = (headerString: string): Record<string, string> => {
     const storedNames = Object.keys(storedHeaders ?? {});
+    const storedSpelling = (name: string) =>
+      storedNames.includes(name)
+        ? name
+        : (storedNames.find(
+            (stored) => stored.toLowerCase() === name.toLowerCase(),
+          ) ?? name);
     return Object.fromEntries(
       Object.entries(parseEnvironmentVariables(headerString)).map(
-        ([name, value]) => [
-          storedNames.find(
-            (stored) => stored.toLowerCase() === name.toLowerCase(),
-          ) ?? name,
-          value,
-        ],
+        ([name, value]) => [storedSpelling(name), value],
       ),
     );
   };

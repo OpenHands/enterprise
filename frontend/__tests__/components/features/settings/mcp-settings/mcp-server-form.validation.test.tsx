@@ -574,6 +574,22 @@ describe("MCPServerForm validation", () => {
       );
     });
 
+    it("keeps a header the server stores under two spellings", () => {
+      // Arrange
+      const headers = { "x-api-key": REDACTED, "X-API-Key": REDACTED };
+      const onSubmit = renderEditForm({
+        auth: { strategy: "header", headers },
+      });
+
+      // Act
+      fireEvent.click(screen.getByTestId("submit-button"));
+
+      // Assert
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({ auth: { strategy: "header", headers } }),
+      );
+    });
+
     it("submits the OAuth client settings, with the empty ones as null", async () => {
       // Arrange
       const onSubmit = renderAddForm();
