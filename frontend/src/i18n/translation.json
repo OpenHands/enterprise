@@ -17526,6 +17526,23 @@
     "tr": "Devam Et",
     "ca": "Continua"
   },
+  "TOS$ACCEPT_CLOUD_TERMS": {
+    "en": "I accept the OpenHands <tos>Terms of Service</tos> and <promotion>Free Credits Promotional Terms</promotion> and have read the <privacy>Privacy Policy</privacy>",
+    "ja": "OpenHands の<tos>利用規約</tos>および<promotion>無料クレジットプロモーション規約</promotion>に同意し、<privacy>プライバシーポリシー</privacy>を読みました",
+    "zh-CN": "我接受 OpenHands <tos>服务条款</tos>和<promotion>免费额度促销条款</promotion>，并已阅读<privacy>隐私政策</privacy>",
+    "zh-TW": "我接受 OpenHands <tos>服務條款</tos>及<promotion>免費額度促銷條款</promotion>，並已閱讀<privacy>隱私權政策</privacy>",
+    "ko-KR": "OpenHands <tos>서비스 약관</tos> 및 <promotion>무료 크레딧 프로모션 약관</promotion>에 동의하며 <privacy>개인정보 처리방침</privacy>을 읽었습니다",
+    "fr": "J'accepte les <tos>Conditions d'utilisation</tos> et les <promotion>Conditions de la promotion de crédits gratuits</promotion> d'OpenHands, et j'ai lu la <privacy>Politique de confidentialité</privacy>",
+    "es": "Acepto los <tos>Términos de servicio</tos> y los <promotion>Términos de la promoción de créditos gratuitos</promotion> de OpenHands, y he leído la <privacy>Política de privacidad</privacy>",
+    "de": "Ich akzeptiere die <tos>Nutzungsbedingungen</tos> und die <promotion>Bedingungen der Gratis-Guthaben-Aktion</promotion> von OpenHands und habe die <privacy>Datenschutzerklärung</privacy> gelesen",
+    "it": "Accetto i <tos>Termini di servizio</tos> e i <promotion>Termini della promozione dei crediti gratuiti</promotion> di OpenHands e ho letto l'<privacy>Informativa sulla privacy</privacy>",
+    "pt": "Aceito os <tos>Termos de Serviço</tos> e os <promotion>Termos da Promoção de Créditos Gratuitos</promotion> da OpenHands e li a <privacy>Política de Privacidade</privacy>",
+    "uk": "Я приймаю <tos>Умови надання послуг</tos> і <promotion>Умови акції з безкоштовними кредитами</promotion> OpenHands та підтверджую ознайомлення з <privacy>Політикою конфіденційності</privacy>",
+    "no": "Jeg godtar OpenHands' <tos>vilkår for bruk</tos> og <promotion>vilkår for kampanjen med gratis kreditter</promotion>, og har lest <privacy>personvernerklæringen</privacy>",
+    "ar": "أوافق على <tos>شروط الخدمة</tos> و<promotion>شروط عرض الأرصدة المجانية</promotion> الخاصة بـ OpenHands، وقد قرأت <privacy>سياسة الخصوصية</privacy>",
+    "tr": "OpenHands <tos>Hizmet Şartları</tos>'nı ve <promotion>Ücretsiz Kredi Promosyon Şartları</promotion>'nı kabul ediyorum ve <privacy>Gizlilik Politikası</privacy>'nı okudum",
+    "ca": "Accepto les <tos>Condicions del servei</tos> i les <promotion>Condicions de la promoció de crèdits gratuïts</promotion> d'OpenHands, i he llegit la <privacy>Política de privadesa</privacy>"
+  },
   "TOS$ERROR_ACCEPTING": {
     "en": "Error accepting Terms of Service",
     "ja": "利用規約の承諾中にエラーが発生しました",
