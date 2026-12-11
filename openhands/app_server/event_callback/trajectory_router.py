@@ -1,10 +1,12 @@
 """Receive trajectory journal batches from sandboxes."""
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from time import monotonic
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -44,6 +46,11 @@ _MAX_BATCH_ROWS = 1000
 _BODY_TIMEOUT = 60
 _RETRY_AFTER = '5'
 _STORAGE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
+_ROW_KEYS = frozenset({'v', 'seq', 'id', 'kind', 'time', 'run_id', 'data', 'payloads'})
+# Rows can arrive before the start or the lifecycle webhook saves the conversation.
+_UNREGISTERED_SECONDS = 600
+_MAX_UNREGISTERED = 10_000
+_unregistered: dict[UUID, float] = {}
 
 SessionKey = Annotated[
     str, Depends(APIKeyHeader(name='X-Session-API-Key', auto_error=False))
@@ -60,6 +67,16 @@ def _unavailable(detail: str) -> HTTPException:
         detail,
         headers={'Retry-After': _RETRY_AFTER},
     )
+
+
+def _not_registered(conversation_id: UUID) -> HTTPException:
+    now = monotonic()
+    first_seen = _unregistered.setdefault(conversation_id, now)
+    if len(_unregistered) > _MAX_UNREGISTERED:
+        del _unregistered[next(iter(_unregistered))]
+    if now - first_seen >= _UNREGISTERED_SECONDS:
+        return _gone('Conversation was never registered')
+    return _unavailable('Conversation is not registered yet')
 
 
 def _too_large() -> HTTPException:
@@ -100,8 +117,9 @@ async def _capture(
         info = await sandbox_conversation(conversation_id, sandbox, allow_missing=False)
     except HTTPException as exc:
         if exc.status_code == status.HTTP_404_NOT_FOUND:
-            raise _unavailable('Conversation is not registered yet') from exc
+            raise _not_registered(conversation_id) from exc
         raise
+    _unregistered.pop(conversation_id, None)
     if not info.created_by_user_id:
         raise _gone('Conversation has no owner')
     prefix = (
@@ -130,6 +148,55 @@ async def _read_batch(request: Request) -> bytes:
             'Trajectory batch must be newline-terminated rows',
         )
     return bytes(body)
+
+
+def _not_json(constant: str) -> None:
+    raise ValueError(f'{constant} is not JSON')
+
+
+def _is_row(row: Any, seq: int) -> bool:
+    return (
+        type(row) is dict
+        and row.keys() == _ROW_KEYS
+        and type(row['v']) is int
+        and row['v'] == 1
+        and type(row['seq']) is int
+        and row['seq'] == seq
+        and all(
+            isinstance(row[key], str) and row[key] for key in ('id', 'kind', 'time')
+        )
+        and (row['run_id'] is None or isinstance(row['run_id'], str))
+        and isinstance(row['data'], dict)
+        and isinstance(row['payloads'], dict)
+    )
+
+
+def _row_error(body: bytes, first: int, conversation: str, capture: str) -> str | None:
+    lines = body.split(b'\n')
+    lines.pop()
+    for seq, line in enumerate(lines, first):
+        try:
+            row = json.loads(line, parse_constant=_not_json)
+        except (ValueError, RecursionError):
+            return f'Trajectory row {seq} is not JSON'
+        if not _is_row(row, seq):
+            return f'Trajectory row {seq} is not a v1 journal row'
+        if (row['kind'] == 'capture_start') != (seq == 1):
+            return 'Trajectory capture_start must be row 1, and only row 1'
+        named = (row['data'].get('conversation_id'), row['data'].get('capture_id'))
+        if seq == 1 and named != (conversation, capture):
+            return 'Trajectory capture_start names another capture'
+    return None
+
+
+async def _check_rows(
+    body: bytes, first: int, conversation_id: UUID, capture_id: UUID
+) -> None:
+    error = await asyncio.get_running_loop().run_in_executor(
+        _executor, _row_error, body, first, conversation_id.hex, capture_id.hex
+    )
+    if error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, error)
 
 
 async def _store[T](call: Callable[..., T], *args: Any) -> T:
@@ -175,6 +242,7 @@ async def post_rows(
             request, conversation_id, capture_id, session_api_key, config
         )
         body = await _read_batch(request)
+        await _check_rows(body, first, conversation_id, capture_id)
         ack = await _store(capture.append, first, body)
     return JSONResponse(
         {'acked_through': ack.acked_through},
