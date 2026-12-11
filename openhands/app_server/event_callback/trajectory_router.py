@@ -47,6 +47,10 @@ _BODY_TIMEOUT = 60
 _RETRY_AFTER = '5'
 _STORAGE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
 _ROW_KEYS = frozenset({'v', 'seq', 'id', 'kind', 'time', 'run_id', 'data', 'payloads'})
+_ENVELOPE_KEYS = _ROW_KEYS - {'data', 'payloads'}
+# Parsing costs up to ~24 bytes of memory per byte, so larger rows get an envelope check.
+_PARSED_ROW_BYTES = 256 * 2**10
+_ENVELOPE_BYTES = 4096
 # Rows can arrive before the start or the lifecycle webhook saves the conversation.
 _UNREGISTERED_SECONDS = 600
 _MAX_UNREGISTERED = 10_000
@@ -171,14 +175,30 @@ def _is_row(row: Any, seq: int) -> bool:
     )
 
 
+def _load_row(body: bytes, start: int, end: int) -> Any:
+    if end - start <= _PARSED_ROW_BYTES:
+        return json.loads(body[start:end], parse_constant=_not_json)
+    data = body.find(b',"data":{', start, start + _ENVELOPE_BYTES)
+    if (
+        data < 0
+        or body.rfind(b',"payloads":{', data, end) < 0
+        or not body.endswith(b'}}', start, end)
+    ):
+        raise ValueError('Trajectory row has no v1 envelope')
+    envelope = json.loads(body[start:data] + b'}', parse_constant=_not_json)
+    if type(envelope) is not dict or envelope.keys() != _ENVELOPE_KEYS:
+        raise ValueError('Trajectory row has no v1 envelope')
+    return {**envelope, 'data': {}, 'payloads': {}}
+
+
 def _row_error(body: bytes, first: int, conversation: str, capture: str) -> str | None:
-    lines = body.split(b'\n')
-    lines.pop()
-    for seq, line in enumerate(lines, first):
+    start, seq = 0, first
+    while start < len(body):
+        end = body.index(b'\n', start)
         try:
-            row = json.loads(line, parse_constant=_not_json)
+            row = _load_row(body, start, end)
         except (ValueError, RecursionError):
-            return f'Trajectory row {seq} is not JSON'
+            return f'Trajectory row {seq} is not a v1 journal row'
         if not _is_row(row, seq):
             return f'Trajectory row {seq} is not a v1 journal row'
         if (row['kind'] == 'capture_start') != (seq == 1):
@@ -186,6 +206,7 @@ def _row_error(body: bytes, first: int, conversation: str, capture: str) -> str 
         named = (row['data'].get('conversation_id'), row['data'].get('capture_id'))
         if seq == 1 and named != (conversation, capture):
             return 'Trajectory capture_start names another capture'
+        start, seq = end + 1, seq + 1
     return None
 
 

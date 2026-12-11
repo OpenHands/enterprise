@@ -2,6 +2,7 @@ import asyncio
 import json
 import socket
 import threading
+import tracemalloc
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,10 +62,12 @@ def segment(first: int, last: int) -> str:
     return f'segments/{first:012d}-{last:012d}.ndjson'
 
 
+def padded(line: bytes, size: int = 2**20) -> bytes:
+    return line.replace(b'"payloads":{}', b'"payloads":{"pad":"%s"}' % (b'x' * size))
+
+
 def large_row(size: int) -> bytes:
-    return ROWS[0].replace(
-        b'"payloads":{}', b'"payloads":{"blob":"%s"}' % (b'x' * size)
-    )
+    return padded(ROWS[1], size)
 
 
 def row(seq: int, /, **fields) -> bytes:
@@ -394,11 +397,12 @@ async def test_concurrent_batches_settle_on_one_head(
 
 async def test_single_large_row_is_stored(bucket, client, capture):
     row = large_row(9 * 2**20)
+    assert (await post(client, capture, 1, rows(1, 1))).status_code == 200
 
-    response = await post(client, capture, 1, row)
+    response = await post(client, capture, 2, row)
 
-    assert response.json() == {'acked_through': 1}
-    assert stored(bucket, capture)[segment(1, 1)] == row
+    assert response.json() == {'acked_through': 2}
+    assert stored(bucket, capture)[segment(2, 2)] == row
 
 
 @pytest.mark.parametrize(
@@ -423,6 +427,8 @@ async def test_malformed_or_oversized_batches_are_refused(
 
 
 NESTED = b'"data":{"x":' + b'[' * 100_000 + b']' * 100_000 + b'}'
+REORDERED = json.loads(ROWS[1])
+REORDERED = {'data': REORDERED.pop('data'), **REORDERED}
 
 
 @pytest.mark.parametrize(
@@ -462,6 +468,27 @@ NESTED = b'"data":{"x":' + b'[' * 100_000 + b']' * 100_000 + b'}'
             row(1, data={**START, 'conversation_id': uuid4().hex}),
             id='other-conversation',
         ),
+        pytest.param(2, padded(row(2, v=2)), id='large-v2'),
+        pytest.param(2, padded(row(2, seq=3)), id='large-seq-skips'),
+        pytest.param(2, padded(row(2, kind='')), id='large-kind-empty'),
+        pytest.param(2, padded(row(2, data=[])), id='large-data-list'),
+        pytest.param(
+            2,
+            padded(row(2)).replace(b'"run_id"', b'"extra":1,"run_id"'),
+            id='large-key-extra',
+        ),
+        pytest.param(
+            2,
+            padded(row(2)).replace(b',"payloads":{', b',"payloadz":{'),
+            id='large-no-payloads',
+        ),
+        pytest.param(2, padded(row(2))[:-3] + b'\n', id='large-truncated'),
+        pytest.param(
+            2,
+            padded(json.dumps(REORDERED, separators=(',', ':')).encode() + b'\n'),
+            id='large-reordered',
+        ),
+        pytest.param(1, padded(row(1)), id='large-capture-start'),
     ],
 )
 async def test_rows_that_are_not_journal_rows_are_refused(
@@ -490,6 +517,20 @@ async def test_well_formed_rows_are_stored_whatever_their_content(
 
     assert (response.status_code, response.json()) == (200, {'acked_through': 3})
     assert stored(bucket, capture)[segment(1, 3)] == body
+
+
+def test_large_rows_are_checked_without_parsing_their_content():
+    wide = row(2).replace(b'"data":{}', b'"data":{"x":[' + b'[],' * 2**20 + b'[]]}')
+
+    tracemalloc.start()
+    try:
+        error = trajectory_router._row_error(wide, 2, CONVERSATION.hex, CAPTURE.hex)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert error is None
+    assert peak < 2**20
 
 
 async def test_rows_are_checked_on_the_receiver_pool(
