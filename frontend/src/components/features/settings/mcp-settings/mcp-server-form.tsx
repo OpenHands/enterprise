@@ -78,6 +78,10 @@ interface MCPServerFormProps {
   onTest?: (server: MCPServerConfig) => void;
   isTestPending?: boolean;
   testMessage?: TestMessage | null;
+  /** The OAuth sign-in that precedes the save is running. */
+  isAuthorizing?: boolean;
+  /** Why the last OAuth sign-in failed, if it did. */
+  signInError?: string | null;
 }
 
 export function MCPServerForm({
@@ -90,6 +94,8 @@ export function MCPServerForm({
   onTest,
   isTestPending = false,
   testMessage = null,
+  isAuthorizing = false,
+  signInError = null,
 }: MCPServerFormProps) {
   const { t } = useTranslation();
   const [serverType, setServerType] = React.useState<MCPServerType>(
@@ -205,6 +211,25 @@ export function MCPServerForm({
     return null;
   };
 
+  /**
+   * The headers typed in the form. Header names are case-insensitive, so one
+   * the server already has keeps its stored spelling: a save matches headers
+   * by exact name and would otherwise store both spellings.
+   */
+  const parseHeaders = (headerString: string): Record<string, string> => {
+    const storedNames = Object.keys(storedHeaders ?? {});
+    return Object.fromEntries(
+      Object.entries(parseEnvironmentVariables(headerString)).map(
+        ([name, value]) => [
+          storedNames.find(
+            (stored) => stored.toLowerCase() === name.toLowerCase(),
+          ) ?? name,
+          value,
+        ],
+      ),
+    );
+  };
+
   const validateHeaders = (headerString: string): string | null => {
     if (!headerString.trim()) {
       return t(I18nKey.SETTINGS$MCP_ERROR_HEADER_REQUIRED);
@@ -217,7 +242,7 @@ export function MCPServerForm({
 
     // A save keeps every stored header it does not name, so a header left
     // out here would stay on the server.
-    const headers = parseEnvironmentVariables(headerString);
+    const headers = parseHeaders(headerString);
     const removed = Object.keys(storedHeaders ?? {}).some(
       (key) => !(key in headers),
     );
@@ -312,7 +337,7 @@ export function MCPServerForm({
       return {
         auth: {
           strategy: "header",
-          headers: parseEnvironmentVariables(field("headers")),
+          headers: parseHeaders(field("headers")),
         },
       };
     }
@@ -415,13 +440,16 @@ export function MCPServerForm({
     onTest(buildConfig(formData));
   };
 
+  const isOAuth =
+    (serverType === "sse" || serverType === "shttp") && authMode === "oauth2";
   // Only remote servers can be probed from the settings page; stdio servers
   // run inside the conversation sandbox. An OAuth server has no test either:
   // saving it runs the sign-in, which connects to it.
   const canTest =
-    !!onTest &&
-    (serverType === "sse" || serverType === "shttp") &&
-    authMode !== "oauth2";
+    !!onTest && (serverType === "sse" || serverType === "shttp") && !isOAuth;
+  // A failed sign-in is about OAuth, so another method does not show it.
+  const message: TestMessage | null =
+    isOAuth && signInError ? { ok: false, text: signInError } : testMessage;
 
   const formTestId =
     mode === "add" ? "add-mcp-server-form" : "edit-mcp-server-form";
@@ -650,15 +678,15 @@ export function MCPServerForm({
         </>
       )}
 
-      {testMessage && (
+      {message && (
         <p
           data-testid="mcp-test-message"
           className={cn(
             "text-sm whitespace-pre-wrap",
-            testMessage.ok ? "text-success" : "text-red-500",
+            message.ok ? "text-success" : "text-red-500",
           )}
         >
-          {testMessage.text}
+          {message.text}
         </p>
       )}
 
@@ -677,7 +705,7 @@ export function MCPServerForm({
             type="button"
             variant="secondary"
             onClick={handleTestClick}
-            isDisabled={isTestPending}
+            isDisabled={isTestPending || isAuthorizing}
           >
             {isTestPending
               ? t(I18nKey.SETTINGS$MCP_TESTING)
@@ -688,10 +716,15 @@ export function MCPServerForm({
           testId="submit-button"
           type="submit"
           variant="primary"
-          isDisabled={isTestPending}
+          isDisabled={isTestPending || isAuthorizing}
         >
-          {mode === "add" && t(I18nKey.SETTINGS$MCP_ADD_SERVER)}
-          {mode === "edit" && t(I18nKey.SETTINGS$MCP_SAVE_SERVER)}
+          {isAuthorizing && t(I18nKey.SETTINGS$MCP_ORG_OAUTH_AUTHORIZING)}
+          {!isAuthorizing &&
+            mode === "add" &&
+            t(I18nKey.SETTINGS$MCP_ADD_SERVER)}
+          {!isAuthorizing &&
+            mode === "edit" &&
+            t(I18nKey.SETTINGS$MCP_SAVE_SERVER)}
         </BrandButton>
       </div>
     </form>

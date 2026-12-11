@@ -45,6 +45,16 @@ export function remoteCredentialRemoved(
   return previous?.api_key !== undefined && !server.api_key;
 }
 
+function withoutAuthorizationHeader(
+  headers: Record<string, string>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).filter(
+      ([key]) => key.toLowerCase() !== "authorization",
+    ),
+  );
+}
+
 export function withExplicitMcpAuthClear(
   serialized: NonNullable<ReturnType<typeof toSdkMcpConfig>>,
   server: MCPSSEServer | MCPSHTTPServer,
@@ -52,11 +62,7 @@ export function withExplicitMcpAuthClear(
   if (!server.name || !serialized[server.name]) {
     return serialized;
   }
-  const headers = Object.fromEntries(
-    Object.entries(server.headers ?? {}).filter(
-      ([key]) => key.toLowerCase() !== "authorization",
-    ),
-  );
+  const headers = withoutAuthorizationHeader(server.headers ?? {});
   return {
     ...serialized,
     [server.name]: {
@@ -96,6 +102,10 @@ export function updatedRemoteServer(
   }
   if (server.auth) {
     updated.auth = server.auth;
+    // It also replaces a key stored as a top-level Authorization header.
+    if (updated.headers) {
+      updated.headers = withoutAuthorizationHeader(updated.headers);
+    }
   }
   return updated;
 }

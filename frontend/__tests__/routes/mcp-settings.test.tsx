@@ -497,6 +497,48 @@ describe("MCPSettingsScreen personal OAuth servers", () => {
     expect(saveSettings).not.toHaveBeenCalled();
   });
 
+  it("stops showing a failed sign-in when another method is chosen", async () => {
+    // Arrange
+    arrangeServers();
+    arrangeSignIn({
+      ok: false,
+      status: "failed",
+      job_id: "job-1",
+      error: "invalid_client",
+      error_kind: "unknown",
+    });
+    await openAddModalOnOAuth();
+    await userEvent.click(screen.getByTestId("submit-button"));
+    await screen.findByTestId("mcp-test-message");
+
+    // Act
+    await userEvent.click(screen.getByTestId("auth-mode-dropdown"));
+    await userEvent.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$MCP_ORG_AUTH_BEARER",
+      }),
+    );
+
+    // Assert
+    expect(screen.queryByTestId("mcp-test-message")).not.toBeInTheDocument();
+  });
+
+  it("says it is authorizing while the sign-in runs", async () => {
+    // Arrange
+    arrangeServers();
+    const { startOAuth } = arrangeSignIn(signedIn);
+    startOAuth.mockReturnValue(new Promise(() => {}));
+
+    // Act
+    await openAddModalOnOAuth();
+    await userEvent.click(screen.getByTestId("submit-button"));
+
+    // Assert
+    const submit = screen.getByTestId("submit-button");
+    expect(submit).toHaveTextContent("SETTINGS$MCP_ORG_OAUTH_AUTHORIZING");
+    expect(submit).toBeDisabled();
+  });
+
   it("saves nothing when the form is closed before the sign-in finishes", async () => {
     // Arrange
     const saveSettings = arrangeServers();

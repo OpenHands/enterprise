@@ -730,14 +730,14 @@ describe("MCP Server Mutation Hooks", () => {
       const url = "https://server.example.com";
 
       async function saveEdit(
-        storedAuth: Record<string, unknown>,
+        storedCredential: Record<string, unknown>,
         edit: Parameters<
           ReturnType<typeof useUpdateMcpServer>["mutate"]
         >[0]["server"],
       ) {
         vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
           agent_settings: {
-            mcp_config: { myserver: { url, auth: storedAuth } },
+            mcp_config: { myserver: { url, ...storedCredential } },
           },
         } as unknown as Settings);
         const saveSettingsSpy = vi
@@ -752,7 +752,7 @@ describe("MCP Server Mutation Hooks", () => {
 
         const payload = saveSettingsSpy.mock.calls[0][0] as {
           agent_settings_diff: {
-            mcp_config: Record<string, { auth?: unknown }>;
+            mcp_config: Record<string, { auth?: unknown; headers?: unknown }>;
           };
         };
         return payload.agent_settings_diff.mcp_config.myserver;
@@ -767,13 +767,39 @@ describe("MCP Server Mutation Hooks", () => {
 
         // Act
         const saved = await saveEdit(
-          { strategy: "bearer", value: "**********" },
+          { auth: { strategy: "bearer", value: "**********" } },
           { type: "shttp", url, auth },
         );
 
         // Assert
         expect(saved.auth).toEqual(auth);
       });
+
+      it.each([
+        { strategy: "header", headers: { "X-API-Key": "secret" } },
+        { strategy: "oauth2", authentication: { type: "oauth" } },
+      ] as const)(
+        "drops a key stored as an Authorization header when $strategy authentication replaces it",
+        async (auth) => {
+          // Act
+          const saved = await saveEdit(
+            {
+              headers: {
+                Authorization: "**********",
+                "X-Tenant": "**********",
+              },
+            },
+            { type: "shttp", url, auth },
+          );
+
+          // Assert
+          expect(saved).toEqual({
+            url,
+            auth,
+            headers: { "X-Tenant": "**********" },
+          });
+        },
+      );
 
       it.each([
         { strategy: "header", headers: { "X-API-Key": "**********" } },
@@ -783,11 +809,10 @@ describe("MCP Server Mutation Hooks", () => {
         },
       ])("removes $strategy auth when None is chosen", async (storedAuth) => {
         // Act
-        const saved = await saveEdit(storedAuth, {
-          type: "shttp",
-          url,
-          auth: { strategy: "none" },
-        });
+        const saved = await saveEdit(
+          { auth: storedAuth },
+          { type: "shttp", url, auth: { strategy: "none" } },
+        );
 
         // Assert
         expect(saved).toHaveProperty("auth", null);
@@ -797,8 +822,10 @@ describe("MCP Server Mutation Hooks", () => {
         // Act
         const saved = await saveEdit(
           {
-            strategy: "header",
-            headers: { Authorization: "**********", "X-Org": "**********" },
+            auth: {
+              strategy: "header",
+              headers: { Authorization: "**********", "X-Org": "**********" },
+            },
           },
           { type: "shttp", url, api_key: "new-key" },
         );

@@ -50,7 +50,7 @@ export function MCPServerModal({
 }: MCPServerModalProps) {
   const { t } = useTranslation();
   const [isAuthorizing, setIsAuthorizing] = React.useState(false);
-  const [oauthError, setOAuthError] = React.useState<string | null>(null);
+  const [signInError, setSignInError] = React.useState<string | null>(null);
   // A sign-in can outlive the modal; its result is then dropped.
   const isOpen = React.useRef(true);
   React.useEffect(() => {
@@ -72,7 +72,7 @@ export function MCPServerModal({
       return;
     }
 
-    setOAuthError(null);
+    setSignInError(null);
     setIsAuthorizing(true);
     try {
       // The stored name lets the backend restore an unchanged client secret
@@ -89,7 +89,7 @@ export function MCPServerModal({
       });
       if (!isOpen.current) return;
       if (!result.ok) {
-        setOAuthError(
+        setSignInError(
           makeMcpTestErrorMessage(
             t,
             result.errorKind,
@@ -99,13 +99,15 @@ export function MCPServerModal({
         );
         return;
       }
+      // Without a state in the answer the save leaves `state` out, and the
+      // backend keeps the tokens a stored server at this URL already has.
       onSubmit(
         result.oauthState
           ? { ...config, auth: { ...auth, state: result.oauthState } }
           : config,
       );
     } catch (error) {
-      setOAuthError(
+      setSignInError(
         retrieveAxiosErrorMessage(error as AxiosError) ||
           t(I18nKey.ERROR$GENERIC),
       );
@@ -113,13 +115,6 @@ export function MCPServerModal({
       setIsAuthorizing(false);
     }
   };
-
-  const handleTest =
-    onTest &&
-    ((config: MCPServerConfig) => {
-      setOAuthError(null);
-      onTest(config);
-    });
 
   return (
     <ModalBackdrop
@@ -148,11 +143,11 @@ export function MCPServerModal({
           reservedNames={reservedNames}
           onSubmit={handleSubmit}
           onCancel={onClose}
-          onTest={handleTest}
-          isTestPending={isTestPending || isAuthorizing}
-          testMessage={
-            oauthError ? { ok: false, text: oauthError } : testMessage
-          }
+          onTest={onTest}
+          isTestPending={isTestPending}
+          testMessage={testMessage}
+          isAuthorizing={isAuthorizing}
+          signInError={signInError}
         />
       </div>
     </ModalBackdrop>

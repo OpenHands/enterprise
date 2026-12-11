@@ -554,6 +554,26 @@ describe("MCPServerForm validation", () => {
       expect(onSubmit).not.toHaveBeenCalled();
     });
 
+    it("saves a header retyped in another case under its stored name", () => {
+      // Arrange
+      const onSubmit = renderEditForm({
+        auth: { strategy: "header", headers: { "X-API-Key": REDACTED } },
+      });
+
+      // Act
+      fireEvent.change(screen.getByTestId("headers-input"), {
+        target: { value: "x-api-key=new-secret" },
+      });
+      fireEvent.click(screen.getByTestId("submit-button"));
+
+      // Assert
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          auth: { strategy: "header", headers: { "X-API-Key": "new-secret" } },
+        }),
+      );
+    });
+
     it("submits the OAuth client settings, with the empty ones as null", async () => {
       // Arrange
       const onSubmit = renderAddForm();
