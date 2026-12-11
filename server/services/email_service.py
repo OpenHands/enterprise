@@ -203,3 +203,62 @@ class EmailService:
                 extra={'email': to_email},
                 stack_info=True,
             )
+
+    @staticmethod
+    def send_promotional_credits_email(to_email: str, amount: float) -> None:
+        """Notify a user that promotional credits were added to their workspace.
+
+        Best-effort: failures are logged, not raised, so a mail outage never
+        blocks the credit grant. Returns without sending when Resend is not
+        configured, matching ``send_account_deletion_email``'s guard.
+        """
+        if not EmailService._get_resend_client():
+            return
+
+        from_email = os.environ.get('RESEND_FROM_EMAIL', DEFAULT_FROM_EMAIL)
+        amount_str = f'${amount:.0f}'
+
+        params = {
+            'from': from_email,
+            'to': [to_email],
+            'subject': f'{amount_str} in free credits added to your OpenHands account',
+            'html': f"""
+            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+                <p>Hi,</p>
+
+                <p><strong>{amount_str}</strong> in free credits has been added to your
+                OpenHands personal workspace, so you can try the platform without adding
+                a payment method.</p>
+
+                <p style="color: #666; font-size: 14px;">
+                    Credits are applied automatically once you accept the terms of service.
+                    You can track your usage from your workspace settings.
+                </p>
+
+                <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
+
+                <p style="color: #999; font-size: 12px;">
+                    Best,<br>
+                    The OpenHands Team
+                </p>
+            </div>
+            """,
+        }
+
+        try:
+            response = resend.Emails.send(params)
+            logger.info(
+                'Promotional credits email sent',
+                extra={
+                    'email': to_email,
+                    'amount': amount,
+                    'response_id': response.get('id') if response else None,
+                },
+            )
+        except Exception:
+            logger.exception(
+                'Failed to send promotional credits email',
+                extra={'email': to_email, 'amount': amount},
+                stack_info=True,
+            )
+

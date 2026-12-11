@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import DateTime, Float, ForeignKey, String
 from sqlalchemy.dialects.postgresql import JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -46,6 +46,25 @@ class User(Base):
         DateTime(timezone=True), nullable=True
     )
     accepted_tos: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # One-time promotional credit grant (cloud): set when the $100 free-credits
+    # promotion is applied to the personal workspace, and cleared if it is later
+    # revoked. ``spend_at_grant`` is the LiteLLM spend observed when the grant
+    # was applied, so a revoke removes only the unused portion. ``used`` tracks
+    # how much of the allowance has been spent across grant/revoke cycles.
+    # ``from_free_tier`` records whether the workspace was on the $0 free tier
+    # when the grant was applied, so it can be returned there on revoke.
+    promotional_credits_granted_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True
+    )
+    promotional_credits_spend_at_grant: Mapped[float | None] = mapped_column(
+        nullable=True
+    )
+    promotional_credits_used: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default='0'
+    )
+    promotional_credits_from_free_tier: Mapped[bool | None] = mapped_column(
+        nullable=True
+    )
     first_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     enable_sound_notifications: Mapped[bool | None] = mapped_column(nullable=True)

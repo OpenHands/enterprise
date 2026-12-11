@@ -3,6 +3,7 @@ import json
 import re
 import uuid
 import warnings
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Optional, cast
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlparse, urlunparse
@@ -68,6 +69,10 @@ from server.services.org_invitation_service import (
     InvitationInvalidError,
     OrgInvitationService,
     UserAlreadyMemberError,
+)
+from server.services.promotional_credits_service import (
+    CreditSyncError,
+    PromotionalCreditsService,
 )
 from server.utils.rate_limit_utils import (
     RATE_LIMIT_AUTH_VERIFY_EMAIL_IP_SECONDS,
@@ -1168,6 +1173,14 @@ async def accept_tos(request: Request):
         await session.commit()
 
         logger.info(f'User {user_id} accepted TOS')
+
+        # Cloud users get a one-time $100 promotional credit allowance on
+        # terms acceptance. Idempotent: a user who already has the grant is
+        # skipped. A LiteLLM outage raises CreditSyncError, which is
+        # suppressed so terms acceptance still succeeds; the pending
+        # adjustment is retried by the budget maintenance job.
+        with suppress(CreditSyncError):
+            await PromotionalCreditsService.grant_credits_for_acceptance(user_id)
 
         if first_acceptance:
             try:

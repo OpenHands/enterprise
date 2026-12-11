@@ -15,6 +15,7 @@ from storage.jira_dc_workspace import JiraDcWorkspace
 from storage.jira_user import JiraUser
 from storage.jira_workspace import JiraWorkspace
 from storage.legal_document_acceptance import LegalDocumentAcceptance
+from storage.promotional_credit_adjustment import PromotionalCreditAdjustment
 from storage.linear_conversation import LinearConversation
 from storage.linear_user import LinearUser
 from storage.linear_workspace import LinearWorkspace
@@ -89,6 +90,7 @@ __all__ = [
     'OrgMember',
     'OrgUserBudgetOverride',
     'ProactiveConversation',
+    'PromotionalCreditAdjustment',
     'ResendSyncedUser',
     'Role',
     'StoredSandboxSpecAccess',
