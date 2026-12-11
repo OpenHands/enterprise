@@ -72,6 +72,7 @@ from server.auth.provider_identity import (
     resolve_or_create_user,
     set_oauth_v2_cookie,
 )
+from server.auth.terms_of_service import has_accepted_current_tos
 from server.licensing.limits import UserLimitReachedError
 from server.utils.url_utils import get_web_url
 from storage.auth_provider import AuthProvider
@@ -476,7 +477,7 @@ async def saml_acs(request: Request, provider_id: int):
     # detour through the TOS page when it hasn't been accepted yet.
     user = await UserStore.get_user_by_id(user_id)
     await UserStore.grant_super_admin_if_listed(user)
-    has_accepted_tos = user is not None and user.accepted_tos is not None
+    has_accepted_tos = user is not None and has_accepted_current_tos(user.accepted_tos)
     redirect_url = relay_state.redirect_url or '/'
     if not has_accepted_tos:
         encoded_redirect_url = quote(redirect_url, safe='')

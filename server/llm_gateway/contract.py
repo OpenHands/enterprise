@@ -16,9 +16,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from storage.customer_gateway_store import CustomerGatewayDenied, MemberResolution
-
 Delivery = Literal['relay', 'direct']
+
+
+class CustomerGatewayDenied(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class GatewayConfigError(ValueError):
@@ -38,6 +42,17 @@ class MemberNotRegistered(CustomerGatewayDenied):
 
     def __init__(self) -> None:
         super().__init__('not_registered')
+
+
+@dataclass(frozen=True)
+class MemberResolution:
+    """One member's credential, as the member credential store resolves it."""
+
+    upstream_key: str = field(repr=False)
+    fingerprint: str
+    credential_version: int
+    policy_version: int
+    allowed_models: frozenset[str]
 
 
 class GatewayConfig(BaseModel):
@@ -68,7 +83,12 @@ class ProbeResult(BaseModel):
 
 @dataclass(frozen=True)
 class ResolvedCallTarget:
-    """Everything the relay needs to send one request upstream."""
+    """Everything the relay needs to send one request upstream.
+
+    ``headers`` is the complete set of credential headers to send. ``credential`` is
+    never sent on its own: the relay uses it only to redact the key from upstream
+    error bodies.
+    """
 
     url: str
     upstream_model: str
@@ -120,8 +140,9 @@ class GatewayClient(Protocol):
     ) -> ResolvedCallTarget:
         """Credential, upstream URL and model, and headers for one call.
 
-        Raises ``CustomerGatewayDenied`` for a model the member may not use, and
-        ``MemberCredentialMissing`` when a per-member credential is needed and absent.
+        Raises ``CustomerGatewayDenied`` for a model the member may not use or an
+        ``org_id`` other than the driver's own, and ``MemberCredentialMissing`` when a
+        per-member credential is needed and absent.
         """
         ...
 

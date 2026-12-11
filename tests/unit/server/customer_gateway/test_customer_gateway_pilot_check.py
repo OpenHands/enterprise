@@ -1,7 +1,7 @@
 """Pilot check for the gateway_config migration (milestone 1, task 1.7).
 
 1. An org whose gateway was set up in customer_gateway_org_config keeps serving through
-   the upgrade. A token minted before migration 241 runs is accepted after it. The
+   the upgrade. A token minted before migration 242 runs is accepted after it. The
    request reaches the customer's gateway with the URL, credential header and model
    that the legacy profile specified.
 2. With the deployment switch off, no hook opens a database session or reads the
@@ -87,8 +87,8 @@ def pilot_org(session_maker, async_session_maker, create_org, create_user, monke
         yield org_id, user_id
 
 
-def _rerun_241(test_database):
-    for direction, rev in (('downgrade', '240'), ('upgrade', 'head')):
+def _rerun_242(test_database):
+    for direction, rev in (('downgrade', '241'), ('upgrade', 'head')):
         postgres_testdb.run_alembic(
             test_database.server, test_database.name, direction, rev
         )
@@ -141,7 +141,7 @@ async def test_migrated_pilot_org_serves_across_the_migration(pilot_org, test_da
         ttl=timedelta(minutes=5),
     )
 
-    _rerun_241(test_database)
+    _rerun_242(test_database)
 
     seen: list[httpx.Request] = []
     with patch.object(service, 'get_sandbox', AsyncMock(return_value=sandbox)):

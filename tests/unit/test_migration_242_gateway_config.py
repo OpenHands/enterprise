@@ -1,4 +1,4 @@
-"""Real-DB tests for migration 241: customer_gateway_org_config rows are copied into
+"""Real-DB tests for migration 242: customer_gateway_org_config rows are copied into
 gateway_config unchanged in the fields running conversations depend on."""
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def _seed_legacy(session_maker, create_org, **overrides) -> UUID:
     return org
 
 
-def _rerun_241(test_database: postgres_testdb.TestDatabase) -> None:
+def _rerun_242(test_database: postgres_testdb.TestDatabase) -> None:
     postgres_testdb.run_alembic(
         test_database.server, test_database.name, 'downgrade', '240'
     )
@@ -70,7 +70,7 @@ def test_upgrade_copies_rows_keeping_gateway_id_and_enabled_since(
 ):
     on = _seed_legacy(session_maker, create_org)
     off = _seed_legacy(session_maker, create_org, enabled=False, enabled_since=None)
-    _rerun_241(test_database)
+    _rerun_242(test_database)
 
     [row] = _rows(engine, on)
     assert row['kind'] == 'openai_compatible'
@@ -91,7 +91,7 @@ def test_upgrade_keeps_the_legacy_table(
     create_org,
 ):
     org = _seed_legacy(session_maker, create_org)
-    _rerun_241(test_database)
+    _rerun_242(test_database)
 
     with engine.connect() as c:
         legacy = c.execute(
@@ -113,7 +113,7 @@ def test_reupgrade_after_rollback_takes_the_legacy_state_and_keeps_the_default(
     create_org,
 ):
     org = _seed_legacy(session_maker, create_org)
-    _rerun_241(test_database)
+    _rerun_242(test_database)
     with engine.begin() as c:
         # The default row exists only in gateway_config; the old code, running during
         # the rollback, turned the org's gateway off in the legacy table.
@@ -132,7 +132,7 @@ def test_reupgrade_after_rollback_takes_the_legacy_state_and_keeps_the_default(
             ),
             {'o': org},
         )
-    _rerun_241(test_database)
+    _rerun_242(test_database)
 
     [row] = _rows(engine, org)
     assert row['enabled'] is False

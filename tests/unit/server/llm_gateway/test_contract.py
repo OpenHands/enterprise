@@ -1,5 +1,8 @@
+import subprocess
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -8,10 +11,12 @@ from server.llm_gateway.contract import (
     BudgetRequest,
     BudgetState,
     CallContext,
+    CustomerGatewayDenied,
     GatewayClient,
     GatewayConfig,
     MemberCredentialMissing,
     MemberNotRegistered,
+    MemberResolution,
     ProbeResult,
     ResolvedCallTarget,
     SpendReport,
@@ -22,7 +27,6 @@ from server.llm_gateway.contract import (
     SupportsGovernanceAssertion,
     SupportsSpendReading,
 )
-from storage.customer_gateway_store import CustomerGatewayDenied, MemberResolution
 
 CAPABILITIES = (
     SupportsDynamicRegistration,
@@ -96,6 +100,15 @@ class FullGateway(CoreOnlyGateway):
 
 def _resolution() -> MemberResolution:
     return MemberResolution(SECRET, 'fp', 1, 1, frozenset())
+
+
+def test_contract_and_driver_do_not_load_the_storage_layer():
+    code = (
+        'import sys, server.llm_gateway.openai_compatible; '
+        'sys.exit(any(m.startswith("storage") for m in sys.modules))'
+    )
+    root = Path(__file__).parents[4]
+    assert subprocess.run([sys.executable, '-c', code], cwd=root).returncode == 0
 
 
 def test_member_credential_returns_the_resolution():

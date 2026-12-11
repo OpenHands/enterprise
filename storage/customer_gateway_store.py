@@ -13,6 +13,7 @@ from uuid import UUID
 from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from server.llm_gateway.contract import CustomerGatewayDenied, MemberResolution
 from storage.customer_gateway import (
     CustomerGatewayMemberCredential,
     CustomerGatewayOrgConfig,
@@ -26,12 +27,6 @@ from storage.user import ACCOUNT_TYPE_HUMAN, User
 audit_logger = logging.getLogger('customer_gateway.audit')
 
 
-class CustomerGatewayDenied(Exception):
-    def __init__(self, reason: str):
-        super().__init__(reason)
-        self.reason = reason
-
-
 @dataclass(frozen=True)
 class OrgGateway:
     org_id: UUID
@@ -39,15 +34,6 @@ class OrgGateway:
     config: dict[str, Any]
     enabled_since: datetime | None = None
     kind: str = field(kw_only=True)
-
-
-@dataclass(frozen=True)
-class MemberResolution:
-    upstream_key: str = field(repr=False)
-    fingerprint: str
-    credential_version: int
-    policy_version: int
-    allowed_models: frozenset[str]
 
 
 def fingerprint(key: str) -> str:
@@ -132,7 +118,7 @@ class CustomerGatewayStore:
                 ),
             },
         ).returning(table.enabled_since)
-        # Code from before migration 241 reads only the legacy table, so it must stay
+        # Code from before migration 242 reads only the legacy table, so it must stay
         # identical until dropped; otherwise a rollback re-enables a disabled gateway.
         legacy = CustomerGatewayOrgConfig
         legacy_values = dict(

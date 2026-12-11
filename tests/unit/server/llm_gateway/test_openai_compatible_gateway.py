@@ -2,18 +2,24 @@
 
 import socket
 import threading
+import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 import pytest
 
+from server.llm_gateway import openai_compatible
 from server.llm_gateway.contract import (
     CallContext,
+    CustomerGatewayDenied,
     GatewayClient,
     GatewayConfigError,
     MemberCredentialMissing,
+    MemberResolution,
+    ProbeResult,
     SupportsCatalogue,
 )
 from server.llm_gateway.openai_compatible import (
@@ -21,7 +27,6 @@ from server.llm_gateway.openai_compatible import (
     OpenAICompatibleGatewayClient,
     parse_config,
 )
-from storage.customer_gateway_store import CustomerGatewayDenied, MemberResolution
 
 ORG, USER = uuid4(), uuid4()
 KEY = 'sk-member-0123456789'
@@ -43,9 +48,9 @@ def _driver(raw=RAW, allow_http=False):
     )
 
 
-async def _resolve(driver, model, credential=RES):
+async def _resolve(driver, model, credential=RES, org_id=ORG):
     return await driver.resolve_call_target(
-        member_id=USER, org_id=ORG, model=model, ctx=CallContext('rid', credential)
+        member_id=USER, org_id=org_id, model=model, ctx=CallContext('rid', credential)
     )
 
 
@@ -62,10 +67,35 @@ class _Recorder(BaseHTTPRequestHandler):
         pass
 
 
-@pytest.fixture
-def gateway_server() -> Iterator[str]:
+class _HugeBody(_Recorder):
+    """Promises a body far larger than memory and stalls after the first byte."""
+
+    def do_GET(self) -> None:
+        self.send_response(200)
+        self.send_header('Content-Length', str(10**12))
+        self.end_headers()
+        self.wfile.write(b'x')
+        self.wfile.flush()
+        time.sleep(2)
+
+
+class _DripHeaders(_Recorder):
+    """Answers one byte at a time, so no single read ever times out."""
+
+    def do_GET(self) -> None:
+        try:
+            for byte in b'HTTP/1.1 200 OK\r\nX-Slow: ' + b'a' * 20:
+                self.wfile.write(bytes([byte]))
+                self.wfile.flush()
+                time.sleep(0.1)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _serving(handler: type[_Recorder]) -> Iterator[str]:
     _Recorder.seen = []
-    server = ThreadingHTTPServer(('127.0.0.1', 0), _Recorder)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -73,6 +103,12 @@ def gateway_server() -> Iterator[str]:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def gateway_server() -> Iterator[str]:
+    with _serving(_Recorder) as url:
+        yield url
 
 
 def _closed_port() -> int:
@@ -102,6 +138,11 @@ async def test_call_target_built_from_config_and_member_key():
 async def test_custom_credential_header_carries_the_raw_key():
     driver = _driver({**RAW, 'credential_header': 'X-Api-Key'})
     assert (await _resolve(driver, 'deepseek')).headers == {'x-api-key': KEY}
+
+
+async def test_call_for_another_org_denied_before_any_credential_is_needed():
+    with pytest.raises(CustomerGatewayDenied, match='org_mismatch'):
+        await _resolve(_driver(), 'deepseek', credential=None, org_id=uuid4())
 
 
 async def test_model_outside_catalog_denied_before_any_credential_is_needed():
@@ -161,12 +202,16 @@ def test_parse_config_keeps_known_fields_and_ignores_unknown_ones():
         ({**RAW, 'base_url': 'https://gw.example/v1?x=1'}, False),
         ({**RAW, 'base_url': 'https://gw.example/v1#frag'}, False),
         ({**RAW, 'base_url': 'https:///v1'}, False),
+        ({**RAW, 'base_url': 'https://gw.example:8443/v1'}, True),
+        ({**RAW, 'base_url': 'https://gw.example:abc/v1'}, False),
+        ({**RAW, 'base_url': 'https://gw.example:99999/v1'}, False),
         ({'models': RAW['models']}, False),
         ({**RAW, 'protocol': 'openai_chat_completions'}, True),
         ({**RAW, 'protocol': 'anthropic_messages'}, False),
         ({**RAW, 'credential_header': 'X-Api-Key'}, True),
         ({**RAW, 'credential_header': 'Cookie'}, False),
         ({**RAW, 'credential_header': 'bad header'}, False),
+        ({**RAW, 'credential_header': 'x-api-kéy'}, False),
         ({**RAW, 'capabilities': ['tools']}, True),
         ({**RAW, 'capabilities': ['vision']}, False),
         ({**RAW, 'models': {}}, False),
@@ -206,10 +251,59 @@ async def test_probe_reports_reachable_on_any_http_answer_and_sends_no_key(
 async def test_probe_reports_unreachable_without_raising():
     raw = {**RAW, 'base_url': f'http://127.0.0.1:{_closed_port()}/v1'}
     result = await _driver(raw, allow_http=True).probe()
-    assert not result.ok and result.detail == 'unreachable: ConnectError'
+    assert result == ProbeResult(ok=False, detail='unreachable')
 
 
 async def test_probe_reports_a_bad_config_without_raising():
     result = await _driver({**RAW, 'base_url': 'http://gw.example/v1'}).probe()
     assert not result.ok
     assert result.detail is not None and 'https' in result.detail
+
+
+@pytest.mark.parametrize('allow_http', [False, True])
+@pytest.mark.parametrize(
+    'base_url',
+    [
+        'https://gw\x7f.example/v1',  # httpx.InvalidURL
+        'https://xn--a.example/v1',  # IDNA UnicodeError
+    ],
+)
+async def test_probe_never_raises_on_a_host_httpx_rejects(base_url, allow_http):
+    result = await _driver({**RAW, 'base_url': base_url}, allow_http).probe()
+    assert result == ProbeResult(ok=False, detail='unreachable')
+
+
+@pytest.mark.parametrize(
+    'host',
+    [
+        '127.0.0.1',
+        'localhost',
+        '[::1]',
+        '[::ffff:127.0.0.1]',
+        '169.254.169.254',
+        '0.0.0.0',
+        '224.0.0.1',
+    ],
+)
+async def test_probe_refuses_internal_targets(host):
+    result = await _driver({**RAW, 'base_url': f'https://{host}/v1'}).probe()
+    assert result == ProbeResult(
+        ok=False, detail='base_url resolves to an internal address'
+    )
+
+
+async def test_probe_does_not_read_the_body(monkeypatch):
+    monkeypatch.setattr(openai_compatible, 'PROBE_TIMEOUT_S', 1.0)
+    with _serving(_HugeBody) as url:
+        result = await _driver({**RAW, 'base_url': url}, allow_http=True).probe()
+    assert result == ProbeResult(ok=True, detail='HTTP 200')
+
+
+async def test_probe_deadline_bounds_a_slow_drip(monkeypatch):
+    monkeypatch.setattr(openai_compatible, 'PROBE_TIMEOUT_S', 0.5)
+    with _serving(_DripHeaders) as url:
+        started = time.monotonic()
+        result = await _driver({**RAW, 'base_url': url}, allow_http=True).probe()
+        elapsed = time.monotonic() - started
+    assert result == ProbeResult(ok=False, detail='unreachable')
+    assert elapsed < 1.5

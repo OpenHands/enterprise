@@ -15,12 +15,14 @@ from fastapi import Request
 from sqlalchemy import select
 
 from server.auth.saas_user_auth import SaasUserAuth
+from server.auth.terms_of_service import CLOUD_LEGAL_DOCUMENT_VERSIONS
 from server.routes.auth import (
     _build_cross_app_redirect_url,
     _get_post_auth_redirect,
     accept_tos,
 )
 from storage.instance_settings import InstanceSettings
+from storage.legal_document_acceptance import LegalDocumentAcceptance
 from storage.role import Role
 from storage.user import User
 
@@ -55,7 +57,12 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
     email, mock_request, create_user, async_session_maker
 ):
     user = create_user(email=email)
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'https://example.com/'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': 'https://example.com/',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
     user_auth = MagicMock(spec=SaasUserAuth)
     user_auth.oauth_v2_cookie = True
     user_auth.get_user_id = AsyncMock(return_value=str(user.id))
@@ -89,6 +96,98 @@ async def test_accept_tos_sets_signup_email_and_timestamp_together(
     )
 
 
+async def _accept_tos_as(user, body, mock_request, async_session_maker, mode):
+    mock_request.json = AsyncMock(return_value=body)
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.oauth_v2_cookie = True
+    user_auth.get_user_id = AsyncMock(return_value=str(user.id))
+    with (
+        patch('server.routes.auth.DEPLOYMENT_MODE', mode),
+        patch('server.routes.auth.get_user_auth', AsyncMock(return_value=user_auth)),
+        patch('server.routes.auth.a_session_maker', async_session_maker),
+        patch('server.routes.auth.get_web_url', return_value='https://example.com'),
+        patch('server.routes.auth.get_analytics_service', return_value=MagicMock()),
+        patch(
+            'server.routes.auth._get_post_auth_redirect',
+            AsyncMock(return_value='https://example.com/'),
+        ),
+        patch('server.auth.provider_identity.set_oauth_v2_cookie'),
+    ):
+        response = await accept_tos(mock_request)
+    async with async_session_maker() as session:
+        accepted_tos = await session.scalar(
+            select(User.accepted_tos).where(User.id == user.id)
+        )
+        acceptances = (
+            await session.scalars(
+                select(LegalDocumentAcceptance).where(
+                    LegalDocumentAcceptance.user_id == user.id
+                )
+            )
+        ).all()
+    return response, accepted_tos, acceptances
+
+
+@pytest.mark.asyncio
+async def test_accept_tos_records_each_cloud_legal_document_version(
+    mock_request, create_user, async_session_maker
+):
+    user = create_user()
+    body = {'accepted_documents': list(reversed(CLOUD_LEGAL_DOCUMENT_VERSIONS))}
+
+    response, accepted_tos, acceptances = await _accept_tos_as(
+        user, body, mock_request, async_session_maker, 'cloud'
+    )
+
+    assert response.status_code == 200
+    assert accepted_tos is not None
+    assert {(a.document, a.version) for a in acceptances} == set(
+        CLOUD_LEGAL_DOCUMENT_VERSIONS.items()
+    )
+    assert {a.accepted_at for a in acceptances} == {accepted_tos}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'documents',
+    [
+        None,
+        [],
+        ['terms_of_service'],
+        [*CLOUD_LEGAL_DOCUMENT_VERSIONS, 'marketing_emails'],
+        [{'document': 'terms_of_service'}],
+    ],
+)
+async def test_accept_tos_on_cloud_requires_every_legal_document(
+    documents, mock_request, create_user, async_session_maker
+):
+    user = create_user()
+    body = {} if documents is None else {'accepted_documents': documents}
+
+    response, accepted_tos, acceptances = await _accept_tos_as(
+        user, body, mock_request, async_session_maker, 'cloud'
+    )
+
+    assert response.status_code == 400
+    assert accepted_tos is None
+    assert acceptances == []
+
+
+@pytest.mark.asyncio
+async def test_accept_tos_self_hosted_records_no_cloud_legal_documents(
+    mock_request, create_user, async_session_maker
+):
+    user = create_user()
+
+    response, accepted_tos, acceptances = await _accept_tos_as(
+        user, {}, mock_request, async_session_maker, 'self_hosted'
+    )
+
+    assert response.status_code == 200
+    assert accepted_tos is not None
+    assert acceptances == []
+
+
 def _super_admin_role_id(session_maker) -> int:
     """The ``admin`` role row, which doubles as the instance Super Admin role."""
     with session_maker() as session:
@@ -114,7 +213,12 @@ async def test_accept_tos_marks_the_first_super_admin_on_the_signup_event(
     )
     if first_super_admin:
         await _record_first_super_admin(async_session_maker, str(user.id))
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'https://example.com/'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': 'https://example.com/',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
     user_auth = MagicMock(spec=SaasUserAuth)
     user_auth.oauth_v2_cookie = True
     user_auth.get_user_id = AsyncMock(return_value=str(user.id))

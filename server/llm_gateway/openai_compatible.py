@@ -8,24 +8,30 @@ exactly what the former gateway profile parser accepted, so rows copied from
 
 from __future__ import annotations
 
+import ipaddress
+import logging
+import socket
 from datetime import datetime
 from functools import cached_property
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import anyio
 import httpx
 from pydantic import ValidationError, ValidationInfo, field_validator, model_validator
 
 from server.llm_gateway.contract import (
     CallContext,
+    CustomerGatewayDenied,
     Delivery,
     GatewayConfig,
     GatewayConfigError,
     ProbeResult,
     ResolvedCallTarget,
 )
-from storage.customer_gateway_store import CustomerGatewayDenied
+
+logger = logging.getLogger('llm_gateway.openai_compatible')
 
 Capability = Literal['stream', 'tools']
 CAPABILITIES: frozenset[Capability] = frozenset({'stream', 'tools'})
@@ -62,13 +68,21 @@ class OpenAICompatibleConfig(GatewayConfig):
             or url.fragment
         ):
             raise ValueError('base_url must be a plain origin+path')
+        try:
+            url.port
+        except ValueError:
+            raise ValueError('base_url has an invalid port') from None
         return url.geturl()
 
     @field_validator('credential_header')
     @classmethod
     def _safe_header(cls, value: str) -> str:
         header = value.lower()
-        if header in _FORBIDDEN_HEADERS or not header.replace('-', '').isalnum():
+        if (
+            header in _FORBIDDEN_HEADERS
+            or not header.isascii()
+            or not header.replace('-', '').isalnum()
+        ):
             raise ValueError('invalid credential_header')
         return header
 
@@ -105,7 +119,33 @@ def parse_config(raw: Any, *, allow_http: bool = False) -> OpenAICompatibleConfi
         raise GatewayConfigError(problems) from None
 
 
+async def _is_internal_target(url: str) -> bool:
+    """Whether the host resolves to an address a server-side probe must never reach:
+    loopback, link-local (cloud metadata), unspecified, multicast or reserved, including
+    IPv4-mapped forms. Private ranges stay allowed on purpose, because self-hosted
+    gateways usually sit on the customer's internal network."""
+    parts = urlsplit(url)
+    for *_, sockaddr in await anyio.getaddrinfo(
+        parts.hostname or '', parts.port, type=socket.SOCK_STREAM
+    ):
+        address = ipaddress.ip_address(sockaddr[0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if (
+            address.is_loopback
+            or address.is_link_local
+            or address.is_unspecified
+            or address.is_multicast
+            or address.is_reserved
+        ):
+            return True
+    return False
+
+
 class OpenAICompatibleGatewayClient:
+    """``allow_http`` marks an isolated test network: it allows plain http, and lets the
+    probe reach loopback and link-local addresses."""
+
     kind = 'openai_compatible'
     delivery: Delivery = 'relay'
 
@@ -144,19 +184,42 @@ class OpenAICompatibleGatewayClient:
 
     async def probe(self) -> ProbeResult:
         """Any HTTP answer from ``GET /models`` proves the gateway is reachable. There is
-        no deployment-wide credential: member keys are validated when they are set."""
+        no deployment-wide credential: member keys are validated when they are set.
+
+        The URL may come from an org admin, so the probe refuses internal targets, reads
+        no body, has one overall deadline, and reports every connection failure as the
+        same ``unreachable``, logging the cause instead.
+        """
         try:
             url = self._url('/models')
         except GatewayConfigError as exc:
             return ProbeResult(ok=False, detail=f'invalid config: {exc}')
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=False, timeout=PROBE_TIMEOUT_S, trust_env=False
-            ) as client:
-                resp = await client.get(url)
-        except httpx.HTTPError as exc:
-            return ProbeResult(ok=False, detail=f'unreachable: {type(exc).__name__}')
-        return ProbeResult(ok=True, detail=f'HTTP {resp.status_code}')
+            with anyio.fail_after(PROBE_TIMEOUT_S):
+                # The check and httpx resolve DNS separately, so DNS rebinding can
+                # still slip past it.
+                if not self._allow_http and await _is_internal_target(url):
+                    return ProbeResult(
+                        ok=False, detail='base_url resolves to an internal address'
+                    )
+                async with httpx.AsyncClient(
+                    follow_redirects=False, timeout=None, trust_env=False
+                ) as client:
+                    async with client.stream('GET', url) as resp:
+                        status = resp.status_code
+        except (
+            httpx.HTTPError,
+            httpx.InvalidURL,
+            OSError,
+            UnicodeError,
+            TimeoutError,
+        ) as exc:
+            logger.info(
+                'llm_gateway_probe_unreachable',
+                extra={'org': str(self.org_id), 'error': type(exc).__name__},
+            )
+            return ProbeResult(ok=False, detail='unreachable')
+        return ProbeResult(ok=True, detail=f'HTTP {status}')
 
     async def resolve_call_target(
         self, *, member_id: UUID, org_id: UUID, model: str, ctx: CallContext

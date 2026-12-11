@@ -404,7 +404,7 @@ async def test_org_gateway_is_written_to_both_tables(store, session_maker):
         assert legacy.enabled is enabled
 
 
-async def test_reads_a_row_as_migration_241_leaves_it(store, session_maker):
+async def test_reads_a_row_as_migration_242_leaves_it(store, session_maker):
     enabled_since = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
     with session_maker() as s:
         s.add(

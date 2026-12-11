@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
@@ -5,9 +6,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
+from openhands.app_server.settings.provider_connections import (
+    ProviderConnection,
+    ProviderConnectionNotFoundError,
+    ProviderConnections,
+)
 from openhands.app_server.settings.settings_models import Settings
 from openhands.sdk.settings import (
     ACPAgentSettings,
@@ -165,6 +171,286 @@ async def test_update_org(async_session_maker, mock_litellm_api):
         assert updated_org.name == 'updated-org'
         agent_settings = OrgStore.get_agent_settings_from_org(updated_org)
         assert agent_settings.llm.model == 'openhands/claude-3'
+
+
+# ── Org default LLM: provider connection reference integrity ─────────────────
+
+
+def _connections_blob(*connection_ids: str) -> dict:
+    connections = ProviderConnections()
+    for connection_id in connection_ids:
+        connections.create(
+            ProviderConnection(id=connection_id, display_name='S', api_key='sk-1')
+        )
+    return connections.model_dump(mode='json', context={'expose_secrets': True})
+
+
+async def _seed_linked_org(async_session_maker, agent_settings, *connection_ids):
+    async with async_session_maker() as session:
+        org = Org(
+            name=f'pc-default-{uuid.uuid4().hex[:8]}',
+            agent_settings=agent_settings,
+            provider_connections=_connections_blob(*connection_ids),
+        )
+        session.add(org)
+        await session.commit()
+        return org.id
+
+
+async def _update_org_defaults(async_session_maker, org_id, agent_settings_diff):
+    with (
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch(
+            'storage.org_store.OrgStore._ensure_managed_llm_key_for_user',
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
+            'storage.org_member_store.OrgMemberStore.update_all_members_settings_async',
+            new=AsyncMock(),
+        ),
+    ):
+        return await OrgStore.update_org(
+            org_id=org_id,
+            update_data=OrgUpdate(agent_settings_diff=agent_settings_diff),
+            user_id=str(uuid.uuid4()),
+        )
+
+
+async def _stored_agent_settings(async_session_maker, org_id):
+    async with async_session_maker() as session:
+        org = await session.get(Org, org_id)
+        return dict(org.agent_settings)
+
+
+@pytest.mark.asyncio
+async def test_update_org_rejects_default_linked_to_missing_connection(
+    async_session_maker, mock_litellm_api
+):
+    org_id = await _seed_linked_org(
+        async_session_maker, {'llm': {'model': 'anthropic/claude-3-5-sonnet'}}, 'c1'
+    )
+
+    with pytest.raises(ProviderConnectionNotFoundError) as exc_info:
+        await _update_org_defaults(
+            async_session_maker,
+            org_id,
+            {'llm': {'provider_connection_id': 'missing'}},
+        )
+
+    assert exc_info.value.connection_id == 'missing'
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    assert 'provider_connection_id' not in stored.get('llm', {})
+
+
+@pytest.mark.asyncio
+async def test_update_org_links_default_to_existing_connection(
+    async_session_maker, mock_litellm_api
+):
+    org_id = await _seed_linked_org(
+        async_session_maker, {'llm': {'model': 'anthropic/claude-3-5-sonnet'}}, 'c1'
+    )
+
+    await _update_org_defaults(
+        async_session_maker, org_id, {'llm': {'provider_connection_id': 'c1'}}
+    )
+
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    assert stored['llm']['provider_connection_id'] == 'c1'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'agent_settings_diff',
+    [
+        # An unrelated edit leaves the stored (dangling) link untouched.
+        {'llm': {'model': 'anthropic/claude-3-7-sonnet'}},
+        # A round-tripped form that re-sends the stored link.
+        {
+            'llm': {
+                'model': 'anthropic/claude-3-7-sonnet',
+                'provider_connection_id': 'gone',
+            }
+        },
+        # Repair: relink to a connection that exists.
+        {'llm': {'provider_connection_id': 'c1'}},
+        # Repair: unlink.
+        {'llm': {'provider_connection_id': None}},
+    ],
+    ids=['unrelated-edit', 'same-dangling-link', 'relink', 'unlink'],
+)
+async def test_update_org_allows_editing_a_default_with_a_dangling_link(
+    async_session_maker, mock_litellm_api, agent_settings_diff
+):
+    org_id = await _seed_linked_org(
+        async_session_maker,
+        {
+            'llm': {
+                'model': 'anthropic/claude-3-5-sonnet',
+                'provider_connection_id': 'gone',
+            }
+        },
+        'c1',
+    )
+
+    updated = await _update_org_defaults(
+        async_session_maker, org_id, agent_settings_diff
+    )
+
+    assert updated is not None
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    expected = agent_settings_diff['llm'].get('provider_connection_id', 'gone')
+    assert stored['llm'].get('provider_connection_id') == expected
+
+
+async def _wait_for_lock_waiter(async_session_maker, task, timeout=10.0):
+    """Return once a backend of this test database waits on a row lock.
+
+    Fails fast if ``task`` finishes first: with nothing blocking it there is
+    no interleaving to test.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        assert not task.done(), 'the writer finished without waiting on the lock'
+        async with async_session_maker() as session:
+            waiting = (
+                await session.execute(
+                    text(
+                        'SELECT count(*) FROM pg_stat_activity '
+                        'WHERE datname = current_database() '
+                        "AND wait_event_type = 'Lock'"
+                    )
+                )
+            ).scalar()
+        if waiting:
+            return
+        assert loop.time() < deadline, 'the writer never waited on the row lock'
+        await asyncio.sleep(0.02)
+
+
+async def _write_after_locked_unlink_and_delete(async_session_maker, org_id, writer):
+    """Run ``writer`` while another transaction unlinks and deletes ``c1``.
+
+    The competing transaction takes the org row lock (as the connection and
+    org-defaults routes do), unlinks the default and deletes the connection,
+    and commits only once ``writer`` is blocked behind it. The writer's
+    ``agent_settings`` must then be computed from the committed unlink, not
+    from a row it read beforehand.
+    """
+    async with async_session_maker() as competing:
+        org = (
+            (
+                await competing.execute(
+                    select(Org).filter(Org.id == org_id).with_for_update()
+                )
+            )
+            .scalars()
+            .one()
+        )
+        llm = dict(org.agent_settings['llm'])
+        llm.pop('provider_connection_id')
+        org.agent_settings = {**org.agent_settings, 'llm': llm}
+        org.provider_connections = _connections_blob()
+        await competing.flush()
+
+        task = asyncio.create_task(writer())
+        try:
+            await _wait_for_lock_waiter(async_session_maker, task)
+        except BaseException:
+            task.cancel()
+            raise
+        await competing.commit()
+    return await task
+
+
+@pytest.mark.asyncio
+async def test_agent_settings_write_rereads_after_a_concurrent_unlink_and_delete(
+    async_session_maker,
+):
+    """An unrelated org-defaults edit that races an unlink + connection delete
+    must not write the old link back over the unlink."""
+    org_id = await _seed_linked_org(
+        async_session_maker,
+        {
+            'llm': {
+                'model': 'anthropic/claude-3-5-sonnet',
+                'provider_connection_id': 'c1',
+            }
+        },
+        'c1',
+    )
+
+    async def writer():
+        with patch('storage.org_store.a_session_maker', async_session_maker):
+            return await OrgStore._update_org_kwargs(
+                org_id,
+                {
+                    'agent_settings_diff': {
+                        'llm': {'model': 'anthropic/claude-3-7-sonnet'}
+                    }
+                },
+            )
+
+    updated = await _write_after_locked_unlink_and_delete(
+        async_session_maker, org_id, writer
+    )
+
+    assert updated is not None
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    assert stored['llm']['model'] == 'anthropic/claude-3-7-sonnet'
+    assert stored['llm'].get('provider_connection_id') is None
+
+
+@pytest.mark.asyncio
+async def test_version_repair_rereads_after_a_concurrent_unlink_and_delete(
+    async_session_maker,
+):
+    """The managed-default version repair rewrites ``agent_settings`` from the
+    org it loaded; a link unlinked meanwhile must not come back."""
+    org_id = await _seed_linked_org(
+        async_session_maker,
+        {'llm': {'model': 'openhands/claude-old', 'provider_connection_id': 'c1'}},
+        'c1',
+    )
+    async with async_session_maker() as session:
+        stale_org = await session.get(Org, org_id)
+    assert stale_org.org_version < ORG_SETTINGS_VERSION
+
+    async def writer():
+        with (
+            patch('storage.org_store.a_session_maker', async_session_maker),
+            patch(
+                'storage.org_store.is_litellm_enabled',
+                new=AsyncMock(return_value=True),
+            ),
+            patch('storage.org_store.has_install_default_llm_model', return_value=True),
+            patch(
+                'storage.org_store.OrgStore._uses_managed_default_llm',
+                return_value=True,
+            ),
+            patch(
+                'storage.org_store.OrgStore._deployment_default_llm',
+                return_value=(
+                    {'model': 'openhands/claude-new', 'base_url': None},
+                    None,
+                ),
+            ),
+            patch(
+                'storage.org_store.LiteLlmManager.ensure_free_team_models',
+                new=AsyncMock(),
+            ),
+        ):
+            return await OrgStore._validate_org_version(stale_org)
+
+    repaired = await _write_after_locked_unlink_and_delete(
+        async_session_maker, org_id, writer
+    )
+
+    assert repaired is not None
+    assert repaired.org_version == ORG_SETTINGS_VERSION
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    assert stored['llm']['model'] == 'openhands/claude-new'
+    assert stored['llm'].get('provider_connection_id') is None
 
 
 def test_get_org_settings_from_org_use_persisted_loaders():

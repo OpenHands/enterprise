@@ -11,8 +11,8 @@ migration is non-destructive: ``customer_gateway_org_config`` is not dropped, an
 downgrade keeps both tables. A re-upgrade after a rollback copies the old table again
 over existing org rows, because the old code wrote only there.
 
-Revision ID: 241
-Revises: 240
+Revision ID: 242
+Revises: 241
 Create Date: 2026-12-07
 """
 
@@ -24,8 +24,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import insert
 
-revision: str = '241'
-down_revision: str | None = '240'
+revision: str = '242'
+down_revision: str | None = '241'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

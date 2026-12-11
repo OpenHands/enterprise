@@ -23,7 +23,11 @@ from openhands.app_server.settings.settings_models import (
     _load_persisted_conversation_settings,
     validate_and_convert_marketplaces,
 )
-from openhands.app_server.utils.llm import MASKED_API_KEY, resolve_llm_base_url
+from openhands.app_server.utils.llm import (
+    MASKED_API_KEY,
+    reject_openhands_api_key_as_llm_key,
+    resolve_llm_base_url,
+)
 from openhands.sdk.settings import (
     AgentSettingsConfig,
     ConversationSettings,
@@ -357,6 +361,7 @@ class OrgUpdate(BaseModel):
     @model_validator(mode='after')
     def _normalize_settings_diffs(self) -> 'OrgUpdate':
         """Normalize sparse settings diffs before merge/persistence."""
+        reject_openhands_api_key_as_llm_key(self.llm_api_key)
         self._normalize_agent_settings_diff()
         self._cleanup_empty_diff('agent_settings_diff', nested_key='llm')
         self._cleanup_empty_diff('conversation_settings_diff')
@@ -387,6 +392,7 @@ class OrgUpdate(BaseModel):
             return
 
         nested_key = llm_diff.pop('api_key')
+        reject_openhands_api_key_as_llm_key(nested_key)
         if (
             self.llm_api_key is None
             and nested_key is not None
