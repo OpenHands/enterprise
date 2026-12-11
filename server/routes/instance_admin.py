@@ -31,6 +31,10 @@ from openhands.app_server.utils.http_session import httpx_verify_option
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, RoleName, require_permission
 from server.auth.constants import AUTOMATION_SERVICE_URL
+from server.auth.terms_of_service import (
+    CLOUD_LEGAL_DOCUMENT_VERSIONS,
+    FREE_CREDITS_PROMOTION_TERMS,
+)
 from server.auth.token_manager import TokenManager
 from server.constants import ROLE_MEMBER, ROLE_OWNER, ROLE_SERVICE_ACCOUNT
 from server.routes.admin_pagination import (
@@ -58,6 +62,7 @@ from storage.auth_provider_details import OAuthProviderDetails
 from storage.auth_tokens import AuthTokens
 from storage.database import a_session_maker
 from storage.instance_settings import InstanceSettings
+from storage.legal_document_acceptance import LegalDocumentAcceptance
 from storage.lite_llm_manager import LiteLlmManager
 from storage.oauth_token import OAuthToken
 from storage.org import Org
@@ -586,6 +591,86 @@ async def list_admin_users(
 
     return AdminUserListResponse(
         items=items, **page_meta(user_total + invitee_total, offset, limit)
+    )
+
+
+class LegalAcceptanceResponse(BaseModel):
+    """One user's acceptance of one legal document version.
+
+    Emitted by ``GET /api/admin/legal_acceptances`` so the credits-bump
+    workflow can grant to exactly the users who accepted the current
+    promotion terms, without a clipboard relay from the database.
+    """
+
+    user_id: str
+    email: str | None = None
+    document: str
+    version: str
+    accepted_at: datetime
+
+
+class LegalAcceptanceListResponse(BaseModel):
+    items: list[LegalAcceptanceResponse] = Field(default_factory=list)
+    document: str
+    version: str | None = None
+    total: int = 0
+
+
+@instance_admin_router.get(
+    '/legal_acceptances',
+    response_model=LegalAcceptanceListResponse,
+)
+async def list_legal_acceptances(
+    document: str
+    | None = None,  # default: the free-credits promotion terms
+    version: str
+    | None = None,  # default: the promotion terms version in force
+    _: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> LegalAcceptanceListResponse:
+    """List users who accepted a legal document version.
+
+    The mass-bump-credits workflow calls this with the defaults to get the
+    users who accepted the current ``free_credits_promotion_terms`` and
+    their emails, then grants each one. Filtering by ``version`` keeps a
+    future ToS version bump from silently re-granting credits to users
+    who already received them for the earlier version. Requires
+    ``MANAGE_SUPER_ADMINS``.
+    """
+    if document is None:
+        document = FREE_CREDITS_PROMOTION_TERMS
+    if document not in CLOUD_LEGAL_DOCUMENT_VERSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'Unknown legal document: {document}',
+        )
+    if version is None:
+        version = CLOUD_LEGAL_DOCUMENT_VERSIONS[document]
+
+    async with a_session_maker() as session:
+        rows = (
+            await session.execute(
+                select(LegalDocumentAcceptance, User.email)
+                .join(User, User.id == LegalDocumentAcceptance.user_id)
+                .where(
+                    LegalDocumentAcceptance.document == document,
+                    LegalDocumentAcceptance.version == version,
+                )
+                .order_by(LegalDocumentAcceptance.accepted_at, User.email)
+            )
+        ).all()
+
+    items = [
+        LegalAcceptanceResponse(
+            user_id=str(acceptance.user_id),
+            email=email,
+            document=acceptance.document,
+            version=acceptance.version,
+            accepted_at=acceptance.accepted_at,
+        )
+        for acceptance, email in rows
+    ]
+    return LegalAcceptanceListResponse(
+        items=items, document=document, version=version, total=len(items)
     )
 
 
