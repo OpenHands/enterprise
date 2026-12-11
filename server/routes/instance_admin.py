@@ -18,7 +18,7 @@ from typing import Literal
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field, SecretStr, field_validator
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,6 +52,7 @@ from server.routes.org_models import (
 from server.services.email_service import EmailService
 from server.services.org_member_service import OrgMemberService
 from server.verified_models.default_profile import DEFAULT_LLM_PROFILE_NAME
+from storage import sandbox_spec_access_store
 from storage.agent_profile_resolution import load_llm_profiles, member_mcp_config
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import OAuthProviderDetails
@@ -108,6 +109,7 @@ class AdminOrgResponse(BaseModel):
     contact_name: str | None = None
     member_count: int = 0
     is_personal: bool = False
+    has_sandbox_access_policy: bool = False
     status: OrgStatus = 'active'
 
 
@@ -349,6 +351,10 @@ async def list_admin_organizations(
                 contact_name=org.contact_name,
                 member_count=member_counts.get(org.id, 0),
                 is_personal=personal,
+                has_sandbox_access_policy=(
+                    org.allowed_sandbox_spec_names is not None
+                    or org.default_sandbox_spec_name is not None
+                ),
                 status=_org_status(org),
             )
             for org, personal in rows
@@ -403,6 +409,30 @@ async def update_admin_organization_status(
         is_personal=False,
         status=_org_status(org),
     )
+
+
+@instance_admin_router.delete(
+    '/organizations/{org_id}/sandbox-access',
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def reset_admin_organization_sandbox_access(
+    org_id: UUID,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> Response:
+    """Remove a team's saved sandbox policy, even when org editing is disabled."""
+    if await _is_personal_workspace(org_id):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, 'Cannot reset a personal workspace.'
+        )
+    async with a_session_maker() as session:
+        if not await sandbox_spec_access_store.reset_org_spec_policy(session, org_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, 'Organization not found.')
+        await session.commit()
+    logger.info(
+        'org_sandbox_access:reset',
+        extra={'caller_user_id': caller_user_id, 'org_id': str(org_id)},
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def _user_matches(term: str):

@@ -20,6 +20,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.config import depends_sandbox_spec_service
 from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
@@ -107,12 +108,13 @@ def _reject_personal_workspace(org_id: UUID, user_id: str) -> None:
         )
 
 
-async def _offered_specs(service: SandboxSpecService) -> list[SandboxSpecInfo]:
-    """Every spec the deployment offers, before any org's access is applied.
+async def _granted_specs(
+    session: AsyncSession, service: SandboxSpecService, org_id: UUID
+) -> list[SandboxSpecInfo]:
+    """Read the catalog with the path org's grants, before its allowlist.
 
-    The request's spec service is scoped to the caller's current org and its
-    allowlist; this page needs the path org's grants, and the specs the
-    allowlist excludes, so it reads the unscoped catalog underneath.
+    Filter each page before counting toward the cap so inaccessible private
+    specs cannot displace choices available to the organization.
     """
     if isinstance(service, ScopedSandboxSpecService):
         service = service.delegate
@@ -120,7 +122,10 @@ async def _offered_specs(service: SandboxSpecService) -> list[SandboxSpecInfo]:
     page_id: str | None = None
     while True:
         page = await service.search_sandbox_specs(page_id=page_id, limit=_PAGE_SIZE)
-        specs.extend(page.items)
+        granted = await sandbox_spec_access_store.filter_accessible(
+            session, (spec.id for spec in page.items), org_id
+        )
+        specs.extend(spec for spec in page.items if spec.id in granted)
         page_id = page.next_page_id
         if page_id is None or len(specs) >= _MAX_SPECS:
             return specs[:_MAX_SPECS]
@@ -198,8 +203,8 @@ async def get_org_sandbox_access(
     sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
 ) -> SandboxAccessResponse:
     _reject_personal_workspace(org_id, user_id)
-    offered = await _offered_specs(sandbox_spec_service)
     async with a_session_maker() as session:
+        offered = await _granted_specs(session, sandbox_spec_service, org_id)
         policy = await sandbox_spec_access_store.get_org_spec_policy(session, org_id)
     return await _response(org_id, offered, policy)
 
@@ -224,8 +229,9 @@ async def update_org_sandbox_access(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, 'Sandbox spec name is too long.'
         )
-    offered = await _offered_specs(sandbox_spec_service)
     async with a_session_maker() as session:
+        await sandbox_spec_access_store.lock_spec_policy_changes(session)
+        offered = await _granted_specs(session, sandbox_spec_service, org_id)
         try:
             policy = await sandbox_spec_access_store.save_org_spec_policy(
                 session,

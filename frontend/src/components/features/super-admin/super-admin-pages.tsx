@@ -13,6 +13,7 @@ import { useMe } from "#/hooks/query/use-me";
 import {
   useDeleteSuperAdminOrganization,
   useGrantSuperAdmin,
+  useResetSuperAdminSandboxAccess,
   useRevokeSuperAdmin,
   useSetAgentProfilesEnabled,
   useSetAuditLogEnabled,
@@ -143,10 +144,12 @@ export function SuperAdminOrganizations() {
     q: debouncedQuery || undefined,
     includePersonal: !hidePersonalWorkspaces,
   });
+  const [orgToReset, setOrgToReset] = useState<SuperAdminOrgRow | null>(null);
   const { data: teamOrgs } = useSuperAdminTeamOrganizations(
     inviteOrgId !== null,
   );
   const deleteOrg = useDeleteSuperAdminOrganization();
+  const resetSandboxAccess = useResetSuperAdminSandboxAccess();
 
   const rows: SuperAdminOrgRow[] = useMemo(
     () =>
@@ -159,6 +162,7 @@ export function SuperAdminOrganizations() {
         status: org.status === "suspended" ? "suspended" : "active",
         contactEmail: org.contact_email ?? "",
         isPersonal: org.is_personal,
+        hasSandboxAccessPolicy: org.has_sandbox_access_policy,
       })),
     [data, t],
   );
@@ -281,6 +285,17 @@ export function SuperAdminOrganizations() {
                     ...(row.isPersonal
                       ? []
                       : [
+                          ...(row.hasSandboxAccessPolicy
+                            ? [
+                                {
+                                  label: t(
+                                    I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS,
+                                  ),
+                                  testId: `super-admin-org-reset-sandbox-access-${row.id}`,
+                                  onSelect: () => setOrgToReset(row),
+                                },
+                              ]
+                            : []),
                           ...(emailEnabled
                             ? [
                                 {
@@ -326,6 +341,26 @@ export function SuperAdminOrganizations() {
           }))}
           defaultOrgId={inviteOrgId}
           onClose={() => setInviteOrgId(null)}
+        />
+      ) : null}
+      {orgToReset ? (
+        <OrgModal
+          testId="super-admin-org-reset-sandbox-access-confirm"
+          title={t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS)}
+          description={t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS_DESCRIPTION, {
+            name: orgToReset.name,
+          })}
+          primaryButtonText={t(I18nKey.BUTTON$CONFIRM)}
+          secondaryButtonText={t(I18nKey.BUTTON$CANCEL)}
+          primaryButtonTestId="super-admin-org-reset-sandbox-access-submit"
+          secondaryButtonTestId="super-admin-org-reset-sandbox-access-cancel"
+          onPrimaryClick={() =>
+            resetSandboxAccess.mutate(orgToReset.id, {
+              onSuccess: () => setOrgToReset(null),
+            })
+          }
+          onClose={() => setOrgToReset(null)}
+          isLoading={resetSandboxAccess.isPending}
         />
       ) : null}
       {orgToRemove ? (

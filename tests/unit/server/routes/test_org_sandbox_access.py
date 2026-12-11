@@ -24,6 +24,7 @@ from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
     ScopedSandboxSpecService,
 )
 from openhands.app_server.user_auth import get_user_id
+from server.routes.instance_admin import instance_admin_router
 from server.routes.org_sandbox_access import (
     org_sandbox_access_router,
     sandbox_spec_service_dependency,
@@ -47,11 +48,14 @@ def url(org_id) -> str:
 
 
 @contextmanager
-def acting_as(org_role: str | None = None):
+def acting_as(org_role: str | None = None, *, super_admin: bool = False):
     role = None
     if org_role is not None:
         role = MagicMock()
         role.name = org_role
+    super_role = MagicMock() if super_admin else None
+    if super_role is not None:
+        super_role.name = 'admin'
     with (
         patch(
             'server.auth.authorization.get_user_org_role',
@@ -59,7 +63,7 @@ def acting_as(org_role: str | None = None):
         ),
         patch(
             'server.auth.authorization.get_user_super_role',
-            AsyncMock(return_value=None),
+            AsyncMock(return_value=super_role),
         ),
     ):
         yield
@@ -96,9 +100,10 @@ def runtime_api(monkeypatch, async_session_maker):
 def make_client(flag_on: bool = True) -> AsyncClient:
     app = FastAPI()
     app.include_router(org_sandbox_access_router)
+    app.include_router(instance_admin_router)
     app.dependency_overrides[get_user_id] = lambda: USER_ID
-    app.dependency_overrides[sandbox_spec_service_dependency.dependency] = (
-        lambda: ScopedSandboxSpecService(
+    app.dependency_overrides[sandbox_spec_service_dependency.dependency] = lambda: (
+        ScopedSandboxSpecService(
             delegate=PresetSandboxSpecService(
                 specs=[
                     SandboxSpecInfo(id=name, name=name, command=None)
@@ -347,3 +352,61 @@ async def test_specs_without_runtime_api_have_no_resources(
 
     assert resp.status_code == 200, resp.text
     assert {(s['cpu'], s['memory']) for s in resp.json()['specs']} == {(None, None)}
+
+
+async def test_private_specs_do_not_use_the_catalog_limit(
+    monkeypatch, runtime_api, create_org, async_session_maker
+):
+    monkeypatch.setitem(
+        globals(), 'CATALOG', ['private-a', 'private-b', 'standard', 'build-tools']
+    )
+    monkeypatch.setattr('server.routes.org_sandbox_access._PAGE_SIZE', 1)
+    monkeypatch.setattr('server.routes.org_sandbox_access._MAX_SPECS', 2)
+    mine, other = create_org(), create_org()
+    async with async_session_maker() as session:
+        for spec_name in ('private-a', 'private-b'):
+            await store.set_rule(session, spec_name, True, [other.id])
+        await session.commit()
+
+    async with make_client() as client:
+        with acting_as('admin'):
+            response = await client.get(url(mine.id))
+            assert response.status_code == 200
+            assert {item['id'] for item in response.json()['specs']} == {
+                'standard',
+                'build-tools',
+            }
+            saved = await client.put(
+                url(mine.id),
+                json={
+                    'allowed_sandbox_spec_names': ['build-tools'],
+                    'default_sandbox_spec_name': 'build-tools',
+                },
+            )
+            assert saved.status_code == 200, saved.text
+
+
+async def test_only_super_admin_can_reset_sandbox_policy_with_org_editing_off(
+    runtime_api, org, async_session_maker, session_maker
+):
+    async with async_session_maker() as session:
+        await store.save_org_spec_policy(
+            session, org.id, ['standard'], 'standard', CATALOG
+        )
+        await store.delete_rule(session, 'standard')
+        await session.commit()
+    assert _policy(session_maker, org.id) == ([], None)
+    path = f'/api/admin/organizations/{org.id}/sandbox-access'
+    async with make_client(flag_on=False) as client:
+        with (
+            patch('server.routes.instance_admin.a_session_maker', async_session_maker),
+            patch(
+                'server.routes.org_sandbox_access.feature_flag_service.resolve',
+                AsyncMock(return_value=False),
+            ),
+        ):
+            with acting_as('admin'):
+                assert (await client.delete(path)).status_code == 403
+            with acting_as(super_admin=True):
+                assert (await client.delete(path)).status_code == 204
+    assert _policy(session_maker, org.id) == (None, None)

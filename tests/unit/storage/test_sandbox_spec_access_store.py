@@ -224,6 +224,8 @@ async def test_allowlist_never_reaches_a_spec_the_org_lost_its_grant_to(
     await store_grant(async_session_maker, 'build-tools')  # revoked
 
     assert await _allowed(async_session_maker, OFFERED, mine.id) == {'standard'}
+    await store_grant(async_session_maker, 'build-tools', mine.id)
+    assert await _allowed(async_session_maker, OFFERED, mine.id) == {'standard'}
 
 
 async def test_revoking_the_default_clears_it_but_keeps_the_allowlist(
@@ -239,7 +241,28 @@ async def test_revoking_the_default_clears_it_but_keeps_the_allowlist(
 
     policy = await _policy(async_session_maker, mine.id)
     assert policy.default is None
-    assert policy.allowed == {'standard', 'build-tools'}
+    assert policy.allowed == {'standard'}
+
+
+async def test_deleting_last_allowed_spec_stays_restricted_after_name_reuse(
+    async_session_maker, orgs
+):
+    mine, other, _ = orgs
+    await _save(async_session_maker, mine.id, ['build-tools'], 'build-tools')
+    await _save(async_session_maker, other.id, None, 'build-tools')
+
+    async with async_session_maker() as session:
+        await store.delete_rule(session, 'build-tools')
+        await session.commit()
+
+    assert (await _policy(async_session_maker, mine.id)) == store.OrgSandboxSpecPolicy(
+        allowed=frozenset(), default=None
+    )
+    assert (await _policy(async_session_maker, other.id)) == store.OrgSandboxSpecPolicy(
+        allowed=None, default=None
+    )
+    assert await _allowed(async_session_maker, OFFERED, mine.id) == set()
+    assert await _allowed(async_session_maker, OFFERED, other.id) == set(OFFERED)
 
 
 @pytest.mark.parametrize(

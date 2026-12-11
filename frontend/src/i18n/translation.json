@@ -1,4 +1,10 @@
 {
+  "SUPER_ADMIN$RESET_SANDBOX_ACCESS": { "en": "Reset sandbox access" },
+  "SUPER_ADMIN$RESET_SANDBOX_ACCESS_DESCRIPTION": {
+    "en": "Clear the saved sandbox restrictions and default for {{name}}. Members will be able to use every sandbox spec currently granted to the organization."
+  },
+  "SUPER_ADMIN$RESET_SANDBOX_ACCESS_SUCCESS": { "en": "Sandbox access reset" },
+  "SUPER_ADMIN$RESET_SANDBOX_ACCESS_ERROR": { "en": "Could not reset sandbox access" },
   "MAINTENANCE$SCHEDULED_MESSAGE": {
     "en": "Scheduled maintenance will begin at {{time}}",
     "ja": "予定されたメンテナンスは{{time}}に開始されます",

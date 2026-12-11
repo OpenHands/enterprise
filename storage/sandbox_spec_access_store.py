@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from typing import Iterable
 from uuid import UUID
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import JSON, String, case, cast, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from storage.org import Org
@@ -12,6 +13,15 @@ from storage.sandbox_spec_access import (
     StoredSandboxSpecAccess,
     StoredSandboxSpecOrgGrant,
 )
+
+# Serialize administrative policy changes across API replicas.
+_SPEC_POLICY_LOCK_NAMESPACE = 0x53425350
+
+
+async def lock_spec_policy_changes(session: AsyncSession) -> None:
+    await session.execute(
+        select(func.pg_advisory_xact_lock(_SPEC_POLICY_LOCK_NAMESPACE, 0))
+    )
 
 
 @dataclass(frozen=True)
@@ -126,10 +136,10 @@ async def save_org_spec_policy(
     must hold the default, so a launch never has to guess. ``allowed=None``
     removes the allowlist; the default may then be any granted spec, or None.
 
-    The org row is locked first and the grants are read under that lock, in
-    the caller's transaction, so the two columns change together or not at
-    all. The caller commits.
+    The advisory lock serializes saves with grant changes, and the org row
+    is locked while its policy changes. The caller commits.
     """
+    await lock_spec_policy_changes(session)
     org = (
         await session.execute(select(Org).where(Org.id == org_id).with_for_update())
     ).scalar_one_or_none()
@@ -205,23 +215,54 @@ async def list_rules(session: AsyncSession) -> list[SandboxSpecAccessRule]:
     ]
 
 
+async def _prune_org_policies(
+    session: AsyncSession, sandbox_name: str, keep_for: set[UUID]
+) -> None:
+    # PostgreSQL's JSONB operators find and remove string array entries.
+    # An array pruned to [] stays restrictive. NULL still means unrestricted.
+    names = cast(Org.allowed_sandbox_spec_names, JSONB)
+    name = cast(sandbox_name, String)
+    contains_name = names.bool_op('?')(name)
+    is_default = Org.default_sandbox_spec_name == sandbox_name
+    await session.execute(
+        update(Org)
+        .where(Org.id.not_in(keep_for), or_(contains_name, is_default))
+        .values(
+            allowed_sandbox_spec_names=case(
+                (contains_name, cast(names.op('-')(name), JSON)),
+                else_=Org.allowed_sandbox_spec_names,
+            ),
+            default_sandbox_spec_name=case(
+                (is_default, None), else_=Org.default_sandbox_spec_name
+            ),
+        )
+        .execution_options(synchronize_session='fetch')
+    )
+
+
+async def reset_org_spec_policy(session: AsyncSession, org_id: UUID) -> bool:
+    """Restore defaults and access to all currently granted specs."""
+    await lock_spec_policy_changes(session)
+    result = await session.execute(
+        update(Org)
+        .where(Org.id == org_id)
+        .values(allowed_sandbox_spec_names=None, default_sandbox_spec_name=None)
+        .returning(Org.id)
+    )
+    return result.scalar_one_or_none() is not None
+
+
 async def set_rule(
     session: AsyncSession, sandbox_name: str, is_private: bool, org_ids: Iterable[UUID]
 ) -> None:
     """Replace the access rule of a spec. A public spec keeps no grants.
 
-    An org that loses access also loses the spec as its default.
+    An org that loses access also loses any saved choice for that spec.
     """
+    await lock_spec_policy_changes(session)
     org_ids = set(org_ids)
     if is_private:
-        await session.execute(
-            update(Org)
-            .where(
-                Org.default_sandbox_spec_name == sandbox_name,
-                Org.id.not_in(org_ids),
-            )
-            .values(default_sandbox_spec_name=None)
-        )
+        await _prune_org_policies(session, sandbox_name, keep_for=org_ids)
     await session.execute(
         delete(StoredSandboxSpecOrgGrant).where(
             StoredSandboxSpecOrgGrant.sandbox_name == sandbox_name
@@ -249,6 +290,8 @@ async def delete_rule(session: AsyncSession, sandbox_name: str) -> None:
 
     Grants go with it through ON DELETE CASCADE.
     """
+    await lock_spec_policy_changes(session)
+    await _prune_org_policies(session, sandbox_name, keep_for=set())
     await session.execute(
         delete(StoredSandboxSpecAccess).where(
             StoredSandboxSpecAccess.sandbox_name == sandbox_name
