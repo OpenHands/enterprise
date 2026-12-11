@@ -62,6 +62,7 @@ EXPECTED_LEVEL_SCOPES = {
         'org:conversations:write',
         'mcp:invoke',
         'automation:automations:write:org',
+        'org:llm_gateway:admin',
     },
     'provisioner': {
         'identity:read',
