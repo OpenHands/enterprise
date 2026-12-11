@@ -11,8 +11,8 @@ migration is non-destructive: ``customer_gateway_org_config`` is not dropped, an
 downgrade keeps both tables. A re-upgrade after a rollback copies the old table again
 over existing org rows, because the old code wrote only there.
 
-Revision ID: 241
-Revises: 240
+Revision ID: 242
+Revises: 241
 Create Date: 2026-12-07
 """
 
@@ -24,8 +24,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import insert
 
-revision: str = '241'
-down_revision: str | None = '240'
+revision: str = '242'
+down_revision: str | None = '241'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -82,7 +82,13 @@ def copy_legacy_rows(bind: sa.Connection) -> int:
 
 def upgrade() -> None:
     bind = op.get_bind()
-    if _TABLE not in sa.inspect(bind).get_table_names():
+    tables = sa.inspect(bind).get_table_names()
+    if 'legal_document_acceptance' not in tables:
+        raise RuntimeError(
+            'Revision 241 is stamped but legal_document_acceptance is missing. '
+            'Run `alembic stamp 240` and then `alembic upgrade head`.'
+        )
+    if _TABLE not in tables:
         op.create_table(
             _TABLE,
             sa.Column('id', sa.Uuid(), primary_key=True),
