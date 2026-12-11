@@ -121,8 +121,9 @@ class ProviderCase:
     clone_host: str
     private_reply: dict
     public_reply: dict | None
-    # What a private reply establishes: Azure DevOps details say nothing.
+    # What each provider response establishes for marketplace access.
     private_visibility: str | None = 'private'
+    public_visibility: str | None = 'public'
 
 
 CASES = [
@@ -225,6 +226,8 @@ CASES = [
         'forgejo.example.com',
         _forgejo(True),
         _forgejo(False),
+        private_visibility=None,
+        public_visibility=None,
     ),
     ProviderCase(
         'azure-devops',
@@ -346,12 +349,24 @@ async def test_private_source_is_reported_only_when_the_provider_says(case):
 @pytest.mark.parametrize(
     'case', [c for c in CASES if c.public_reply is not None], ids=lambda c: c.id
 )
-async def test_public_source_is_reported_public(case):
+async def test_reported_public_source_uses_reliable_visibility(case):
     provider, git = FakeProvider(case.public_reply), FakeGit()
 
     result = await _run_check(case, provider, git)
 
-    assert (result.status, result.visibility) == ('ok', 'public')
+    assert (result.status, result.visibility) == ('ok', case.public_visibility)
+
+
+@pytest.mark.asyncio
+async def test_forgejo_internal_repository_visibility_is_unknown():
+    case = next(case for case in CASES if case.provider == ProviderType.FORGEJO)
+    provider = FakeProvider({**_forgejo(False), 'internal': True})
+    git = FakeGit()
+
+    result = await _run_check(case, provider, git)
+
+    assert (result.status, result.visibility) == ('ok', None)
+    assert git.clone_hosts == [case.clone_host]
 
 
 @pytest.mark.asyncio

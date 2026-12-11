@@ -6,7 +6,6 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -505,15 +504,6 @@ class _CloneResolution:
     is_public: bool
 
 
-# Set by ``check_marketplace`` around its preview, so the check can report the
-# visibility of the repository that was cloned (and of nothing else). Keyed by
-# marketplace name; only clones that resolved through a provider and succeeded
-# are recorded.
-_clone_resolutions: ContextVar[dict[str, _CloneResolution] | None] = ContextVar(
-    '_clone_resolutions', default=None
-)
-
-
 async def _resolve_repository(
     handler: ProviderHandler, repo: str, provider: ProviderType | None
 ) -> Repository:
@@ -580,6 +570,8 @@ async def _clone_marketplace_repo(
     select: Callable[[str], bool] = _is_preview_file,
     expand: Callable[[Path], Iterable[str]] | None = None,
     max_file_bytes: int = _PREVIEW_MAX_FILE_BYTES,
+    *,
+    clone_resolutions: dict[str, _CloneResolution] | None = None,
 ) -> tuple[Path | None, str]:
     """Fetch a marketplace repository's metadata files into a temporary directory.
 
@@ -592,6 +584,7 @@ async def _clone_marketplace_repo(
         select: Whether a file, as a path relative to ``repo_path``, is fetched
         expand: Paths to fetch in a second round, from the files already fetched
         max_file_bytes: Largest file that may be fetched
+        clone_resolutions: Optional metadata for successful authenticated fetches
 
     Returns:
         Tuple of (cloned_path or None, error_message or '')
@@ -742,7 +735,15 @@ async def _clone_marketplace_repo(
             return None, f'Clone failed: {str(e)}'
         raise
 
-    _record_clone_resolution(marketplace.name, clone_url, resolved_repository)
+    if clone_resolutions is not None and resolved_repository is not None:
+        host = (urlparse(clone_url).hostname or '').lower()
+        if host:
+            clone_resolutions[marketplace.name] = _CloneResolution(
+                provider=resolved_repository.git_provider,
+                host=host,
+                full_name=resolved_repository.full_name,
+                is_public=resolved_repository.is_public,
+            )
     if marketplace.repo_path:
         return clone_dir / marketplace.repo_path, ''
     return clone_dir, ''
@@ -809,24 +810,6 @@ async def _fetch_marketplace_files(
         await write(expand(dest / prefix))
 
 
-def _record_clone_resolution(
-    name: str, clone_url: str, repository: Repository | None
-) -> None:
-    """Note which repository a successful authenticated clone fetched."""
-    resolutions = _clone_resolutions.get()
-    if resolutions is None or repository is None:
-        return
-    host = (urlparse(clone_url).hostname or '').lower()
-    if not host:
-        return
-    resolutions[name] = _CloneResolution(
-        provider=repository.git_provider,
-        host=host,
-        full_name=repository.full_name,
-        is_public=repository.is_public,
-    )
-
-
 def _cleanup_clone_dir(clone_dir: Path) -> None:
     """Clean up a cloned repository directory."""
     try:
@@ -862,6 +845,15 @@ async def get_marketplace_skills(
     Returns:
         MarketplaceSkillsPreviewResponse with skill metadata and any errors.
     """
+    return await _preview_marketplace_skills(marketplaces, user_context)
+
+
+async def _preview_marketplace_skills(
+    marketplaces: list[MarketplaceRegistration],
+    user_context: UserContext,
+    *,
+    clone_resolutions: dict[str, _CloneResolution] | None = None,
+) -> MarketplaceSkillsPreviewResponse:
     all_skills: list[SkillInfo] = []
     plugins: list[MarketplacePluginPreview] = []
     marketplace_skills: dict[str, list[str]] = {}
@@ -878,7 +870,9 @@ async def get_marketplace_skills(
     try:
         for marketplace in marketplaces:
             # Clone the marketplace repo
-            clone_path, error = await _clone_marketplace_repo(marketplace, user_context)
+            clone_path, error = await _clone_marketplace_repo(
+                marketplace, user_context, clone_resolutions=clone_resolutions
+            )
 
             if error:
                 errors.append(f'{marketplace.name}: {error}')
@@ -1052,15 +1046,14 @@ async def _unconnected_named_provider(
 
 
 # Providers whose repository details carry the visibility the provider itself
-# reports. Azure DevOps details always say not public (the service does not
-# read the project's visibility), so they establish nothing.
+# reports. Azure DevOps does not read project visibility. Forgejo's repository
+# details do not establish that a non-private repo is readable outside its org.
 _VISIBILITY_REPORTING_PROVIDERS = frozenset(
     {
         ProviderType.GITHUB,
         ProviderType.GITLAB,
         ProviderType.BITBUCKET,
         ProviderType.BITBUCKET_DATA_CENTER,
-        ProviderType.FORGEJO,
     }
 )
 
@@ -1121,13 +1114,12 @@ async def check_marketplace(
         return MarketplaceCheckResponse(status='unchecked', reason='unknown_host')
 
     resolutions: dict[str, _CloneResolution] = {}
-    resolutions_scope = _clone_resolutions.set(resolutions)
     try:
-        preview = await get_marketplace_skills([marketplace], user_context=user_context)
+        preview = await _preview_marketplace_skills(
+            [marketplace], user_context, clone_resolutions=resolutions
+        )
     except HTTPException:
         return MarketplaceCheckResponse(status='unchecked', reason='failed')
-    finally:
-        _clone_resolutions.reset(resolutions_scope)
     if preview.errors:
         error = preview.errors[0]
         failure = _check_failure(error)

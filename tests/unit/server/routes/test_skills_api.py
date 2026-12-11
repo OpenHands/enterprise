@@ -1248,7 +1248,7 @@ async def _check(
             f'{_ROUTER}._match_url_source_to_provider',
             AsyncMock(return_value=provider_match),
         ),
-        patch(f'{_ROUTER}.get_marketplace_skills', preview_mock),
+        patch(f'{_ROUTER}._preview_marketplace_skills', preview_mock),
     ):
         result = await check_marketplace(
             marketplace, user_context=user_context or MagicMock()
@@ -1509,7 +1509,7 @@ def test_marketplace_check_endpoint_validates_and_normalizes(test_client):
             AsyncMock(side_effect=lambda regs, _ctx: regs),
         ),
         patch(
-            f'{_ROUTER}.get_marketplace_skills',
+            f'{_ROUTER}._preview_marketplace_skills',
             AsyncMock(return_value=_preview(1)),
         ) as preview,
     ):
