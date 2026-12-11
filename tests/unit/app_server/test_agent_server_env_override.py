@@ -700,6 +700,7 @@ def _empty_db_session() -> AsyncMock:
     only has to be quiet enough for ``pause_old_sandboxes`` to get through.
     """
     db_session = AsyncMock(spec=AsyncSession)
+    db_session.scalar.return_value = None
     result = MagicMock()
     result.scalars.return_value.all.return_value = []
     db_session.execute.return_value = result

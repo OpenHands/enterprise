@@ -90,7 +90,9 @@ def mock_httpx_client():
 @pytest.fixture
 def mock_db_session():
     """Mock database session for testing."""
-    return AsyncMock(spec=AsyncSession)
+    session = AsyncMock(spec=AsyncSession)
+    session.scalar.return_value = None
+    return session
 
 
 @pytest.fixture(autouse=True)

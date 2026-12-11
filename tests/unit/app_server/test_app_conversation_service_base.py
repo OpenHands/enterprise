@@ -3038,7 +3038,8 @@ class TestLoadSkillsAndUpdateAgent:
                 init_git_in_empty_workspace=True, user_context=mock_user_context
             )
             service.load_and_merge_all_skills = AsyncMock(return_value=[])
-            service._create_agent_with_skills = Mock(return_value='updated-agent')
+            updated_agent = Mock(agent_context=None)
+            service._create_agent_with_skills = Mock(return_value=updated_agent)
 
             remote_workspace = AsyncMock()
             remote_workspace.host = 'http://agent:8000'
@@ -3057,7 +3058,7 @@ class TestLoadSkillsAndUpdateAgent:
             )
 
             # Assert
-            assert result == 'updated-agent'
+            assert result is updated_agent
             forwarded = service.load_and_merge_all_skills.call_args.kwargs[
                 'registered_marketplaces'
             ]

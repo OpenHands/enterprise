@@ -247,6 +247,7 @@ def _service(specs: SandboxSpecService, api: _RuntimeApi) -> RemoteSandboxServic
     # An ordinary launch: no Agent Profile assigns a sandbox spec.
     user_context.get_agent_profile_sandbox_spec_id.return_value = None
     db_session = AsyncMock(spec=AsyncSession)
+    db_session.scalar.return_value = None
     db_session.add = MagicMock()
     db_session.expunge = MagicMock()
     client = AsyncMock(spec=httpx.AsyncClient)

@@ -45,7 +45,7 @@ async def test_create_request_rejects_free_email():
 @pytest.mark.asyncio
 async def test_create_request_rejects_too_high():
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         with pytest.raises(HTTPException) as exc_info:
@@ -63,7 +63,7 @@ async def test_create_request_caps_against_base_default_not_current_limit():
     (10x the base default), not 2000 (10x the current limit).
     """
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=200), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=200), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         with pytest.raises(HTTPException) as exc_info:
@@ -97,7 +97,7 @@ async def test_create_request_caps_against_the_effective_org_default():
 @pytest.mark.asyncio
 async def test_create_request_rejects_below_baseline():
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         with pytest.raises(HTTPException) as exc_info:
@@ -110,7 +110,7 @@ async def test_create_request_rejects_below_baseline():
 async def test_create_request_rejects_unlimited_user():
     """No deployment/org default configured means no increase flow."""
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=None), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=None), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', {'OH_DAILY_CONVERSATION_LIMIT': ''}):
         with pytest.raises(HTTPException) as exc_info:
@@ -133,6 +133,7 @@ async def test_create_request_rejects_recent_duplicate_pending():
     session.scalar.side_effect = [
         make_user(daily_sandbox_limit=20),
         make_org(),
+        None,  # instance settings: inherit deployment
         existing,
     ]
     service = QuotaIncreaseRequestService(session)
@@ -156,7 +157,7 @@ async def test_create_request_expires_stale_pending_and_creates_new():
         updated_at=datetime.now(UTC) - timedelta(hours=2),
     )
     user = make_user(daily_sandbox_limit=20)
-    session.scalar.side_effect = [user, make_org(), stale]
+    session.scalar.side_effect = [user, make_org(), None, stale]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         result = await service.create_request(USER_ID, ORG_ID, 'user@acme.com', 100)
