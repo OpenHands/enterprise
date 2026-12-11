@@ -11,6 +11,10 @@ from storage.base import Base
 
 
 class CustomerGatewayOrgConfig(Base):
+    """Superseded by ``gateway_config`` (migration 242), which copies these rows. The
+    application no longer reads this table, but still writes it so a rollback finds
+    current settings."""
+
     __tablename__ = 'customer_gateway_org_config'
 
     org_id: Mapped[UUID] = mapped_column(

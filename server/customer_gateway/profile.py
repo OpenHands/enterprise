@@ -46,11 +46,19 @@ def parse_profile(raw: dict, *, allow_http: bool = False) -> GatewayProfile:
         raise ProfileError('base_url must be https')
     if not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ProfileError('base_url must be a plain origin+path')
+    try:
+        url.port
+    except ValueError:
+        raise ProfileError('base_url has an invalid port') from None
     protocol = raw.get('protocol', 'openai_chat_completions')
     if protocol not in PROTOCOLS:
         raise ProfileError(f'unsupported protocol {protocol!r}')
     header = str(raw.get('credential_header', 'authorization')).lower()
-    if header in _FORBIDDEN_HEADERS or not header.replace('-', '').isalnum():
+    if (
+        header in _FORBIDDEN_HEADERS
+        or not header.isascii()
+        or not header.replace('-', '').isalnum()
+    ):
         raise ProfileError('invalid credential_header')
     caps = frozenset(raw.get('capabilities', sorted(CAPABILITIES)))
     if not caps <= CAPABILITIES:

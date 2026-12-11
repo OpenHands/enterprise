@@ -1,8 +1,9 @@
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from storage.org import Org
@@ -145,3 +146,92 @@ async def test_reconcile_bumps_updated_at_only_for_changed_rows(
 
     assert rows['changed'] > stale
     assert rows['untouched'] == stale
+
+
+async def _wait_for_lock_waiter(session_maker: async_sessionmaker, task) -> None:
+    """Return once a backend of this test database waits on a row lock."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.0
+    while True:
+        assert not task.done(), 'reconcile finished without waiting on the lock'
+        async with session_maker() as session:
+            waiting = (
+                await session.execute(
+                    text(
+                        'SELECT count(*) FROM pg_stat_activity '
+                        'WHERE datname = current_database() '
+                        "AND wait_event_type = 'Lock'"
+                    )
+                )
+            ).scalar()
+        if waiting:
+            return
+        assert loop.time() < deadline, 'reconcile never waited on the row lock'
+        await asyncio.sleep(0.02)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_waiting_on_a_concurrent_unlink_keeps_it(
+    async_session_maker: async_sessionmaker,
+):
+    """Reconcile classifies orgs from a snapshot taken before it waits on a
+    row lock. A competing unlink + provider-connection delete committed while
+    it waits must survive: only the condenser subtree is written, onto the
+    row as committed, so the old provider connection id does not come back.
+    """
+    org_id = uuid.uuid4()
+    async with async_session_maker() as session:
+        async with session.begin():
+            session.add(
+                Org(
+                    id=org_id,
+                    name='linked',
+                    agent_settings={
+                        'agent_kind': 'openhands',
+                        'llm': {
+                            'model': 'anthropic/claude-3-5-sonnet',
+                            'provider_connection_id': 'c1',
+                        },
+                    },
+                    provider_connections={
+                        'connections': {
+                            'c1': {'id': 'c1', 'display_name': 'S', 'api_key': 'k'}
+                        }
+                    },
+                )
+            )
+
+    async def reconcile():
+        async with async_session_maker() as session:
+            async with session.begin():
+                return await OrgStore.reconcile_applicable_org_condenser_max_tokens(
+                    session,
+                    max_tokens=200000,
+                    overwrite_existing=False,
+                )
+
+    async with async_session_maker() as competing:
+        org = await competing.get(Org, org_id, with_for_update=True)
+        llm = dict(org.agent_settings['llm'])
+        llm.pop('provider_connection_id')
+        org.agent_settings = {**org.agent_settings, 'llm': llm}
+        org.provider_connections = {'connections': {}}
+        await competing.flush()
+
+        task = asyncio.create_task(reconcile())
+        try:
+            await _wait_for_lock_waiter(async_session_maker, task)
+        except BaseException:
+            task.cancel()
+            raise
+        await competing.commit()
+    result = await task
+
+    assert result.updated_count == 1
+    async with async_session_maker() as session:
+        org = await session.get(Org, org_id)
+        agent_settings = dict(org.agent_settings)
+        provider_connections = org.provider_connections
+    assert agent_settings['condenser']['max_tokens'] == 200000
+    assert agent_settings['llm'] == {'model': 'anthropic/claude-3-5-sonnet'}
+    assert provider_connections == {'connections': {}}
