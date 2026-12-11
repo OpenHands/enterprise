@@ -75,6 +75,7 @@ from openhands.app_server.sandbox.sandbox_store import (
 from openhands.app_server.sandbox.sandbox_store import (
     hash_session_api_key as _hash_session_api_key,
 )
+from openhands.app_server.sandbox.unload import unload_sandbox_conversations
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
@@ -1178,11 +1179,20 @@ class RemoteSandboxService(SandboxService):
             if not stored_sandbox:
                 return False
 
-            # Security: Invalidate the session API key hash to prevent
-            # leaked keys from being used while the sandbox is paused.
-            stored_sandbox.session_api_key_hash = None
+            try:
+                runtime_data = await self._get_runtime(sandbox_id)
+                if (
+                    self._get_sandbox_status_from_runtime(runtime_data)
+                    == SandboxStatus.RUNNING
+                ):
+                    await unload_sandbox_conversations(
+                        sandbox_id, runtime_data, self.httpx_client
+                    )
+            finally:
+                # Security: Invalidate the session API key hash to prevent
+                # leaked keys from being used while the sandbox is paused.
+                stored_sandbox.session_api_key_hash = None
 
-            runtime_data = await self._get_runtime(sandbox_id)
             response = await self._send_runtime_api_request(
                 'POST',
                 '/pause',
@@ -1215,7 +1225,8 @@ class RemoteSandboxService(SandboxService):
         is never reported as 404.
 
         Keep the session key valid while taking the bounded final-statistics
-        snapshot so buffered webhooks can still arrive. Commit its revocation
+        snapshot and unloading conversations, so buffered webhooks and trajectory
+        journals can still arrive. Commit its revocation
         immediately before stopping the runtime. On a runtime lookup/stop failure,
         commit revocation before raising so the caller's rollback cannot restore
         a revoked key; keep the sandbox row for retry.
@@ -1246,6 +1257,9 @@ class RemoteSandboxService(SandboxService):
             ):
                 await persist_sandbox_final_metrics(
                     sandbox_id, runtime_data, self.user_context, self.httpx_client
+                )
+                await unload_sandbox_conversations(
+                    sandbox_id, runtime_data, self.httpx_client
                 )
             if stored_sandbox.session_api_key_hash is not None:
                 stored_sandbox.session_api_key_hash = None

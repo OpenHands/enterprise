@@ -1,5 +1,18 @@
 import { openHands } from "./open-hands-axios";
 
+/**
+ * What a key is allowed to do. Values match the backend access levels
+ * (``server/auth/access_levels.py``).
+ */
+export type ApiKeyAccessLevel =
+  | "read_only"
+  | "agent_runner"
+  | "automation_builder"
+  | "org_auditor"
+  | "org_admin"
+  | "provisioner"
+  | "full_access";
+
 export interface ApiKey {
   id: string;
   name: string;
@@ -14,6 +27,8 @@ export interface ApiKey {
    * user's current org when the header is absent).
    */
   org_id: string | null;
+  /** Absent means full access. */
+  token_role?: ApiKeyAccessLevel;
 }
 
 export interface CreateApiKeyResponse {
@@ -25,6 +40,7 @@ export interface CreateApiKeyResponse {
   not_before: string | null;
   expires_at: string | null;
   org_id: string | null;
+  token_role?: ApiKeyAccessLevel;
 }
 
 export interface CreateApiKeyInput {
@@ -39,6 +55,8 @@ export interface CreateApiKeyInput {
    * - UUID string: bind to the specified org (caller must be a member).
    */
   org_id?: string | null;
+  /** Omit for full access. */
+  token_role?: ApiKeyAccessLevel;
 }
 
 class ApiKeysClient {
@@ -68,6 +86,7 @@ class ApiKeysClient {
       name: input.name,
       not_before: input.not_before ?? undefined,
       expires_at: input.expires_at ?? undefined,
+      token_role: input.token_role,
     };
     if ("org_id" in input) {
       body.org_id = input.org_id;

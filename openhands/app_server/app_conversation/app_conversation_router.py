@@ -115,6 +115,7 @@ from openhands.app_server.user.auth_user_context import is_broker_withheld_secre
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user_auth import (
+    allows_sandbox_credentials,
     get_secrets,
     get_secrets_store,
     get_user_settings,
@@ -385,6 +386,16 @@ def _parse_tag_filters(items: list[str] | None) -> dict[str, str] | None:
     return tags
 
 
+def _for_caller(
+    conversation: AppConversation, credentials_allowed: bool
+) -> AppConversation:
+    """``conversation`` as the caller may see it: without the session key of
+    its sandbox when the caller has no sandbox access."""
+    if credentials_allowed:
+        return conversation
+    return conversation.model_copy(update={'session_api_key': None})
+
+
 @router.get('/search')
 async def search_app_conversations(
     title__contains: Annotated[
@@ -436,9 +447,10 @@ async def search_app_conversations(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> AppConversationPage:
     """Search / List sandboxed conversations."""
-    return await app_conversation_service.search_app_conversations(
+    page = await app_conversation_service.search_app_conversations(
         title__contains=title__contains,
         created_at__gte=created_at__gte,
         created_at__lt=created_at__lt,
@@ -450,6 +462,8 @@ async def search_app_conversations(
         limit=limit,
         include_sub_conversations=include_sub_conversations,
     )
+    page.items = [_for_caller(item, sandbox_credentials_allowed) for item in page.items]
+    return page
 
 
 @router.get('/count')
@@ -504,6 +518,7 @@ async def batch_get_app_conversations(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> list[AppConversation | None]:
     """Get a batch of sandboxed conversations given their ids. Return None for any missing.
 
@@ -533,7 +548,10 @@ async def batch_get_app_conversations(
     app_conversations = await app_conversation_service.batch_get_app_conversations(
         uuids
     )
-    return app_conversations
+    return [
+        conversation and _for_caller(conversation, sandbox_credentials_allowed)
+        for conversation in app_conversations
+    ]
 
 
 @router.post('')
@@ -593,6 +611,7 @@ async def update_app_conversation(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> AppConversation:
     try:
         info = await app_conversation_service.update_app_conversation(
@@ -604,7 +623,74 @@ async def update_app_conversation(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     if info is None:
         raise HTTPException(404, 'unknown_app_conversation')
-    return info
+    return _for_caller(info, sandbox_credentials_allowed)
+
+
+_MAYBE_SAVED = (
+    'The message may have been saved; check the conversation events before '
+    'sending it again.'
+)
+
+
+async def _forward_message(
+    httpx_client: httpx.AsyncClient,
+    agent_server_url: str,
+    conversation_id: UUID,
+    payload: dict[str, Any],
+    session_api_key: str | None,
+) -> str | None:
+    """Forward the message; return a note for the caller or raise HTTPException."""
+    try:
+        response = await httpx_client.post(
+            f'{agent_server_url}/api/conversations/{conversation_id}/events',
+            json=payload,
+            headers=({'X-Session-API-Key': session_api_key} if session_api_key else {}),
+            timeout=30.0,
+        )
+    except (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.UnsupportedProtocol,
+    ) as e:
+        logger.exception('Failed to reach agent server', stack_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server. The message was not sent.',
+        ) from e
+    except httpx.RequestError as e:
+        logger.exception('No answer from agent server', stack_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f'No answer from agent server ({type(e).__name__}). {_MAYBE_SAVED}',
+        ) from e
+
+    code = response.status_code
+    if 200 <= code < 300:
+        return None
+    logger.error(
+        f'Agent server returned error when sending message: {code} - {response.text}'
+    )
+    if code == status.HTTP_429_TOO_MANY_REQUESTS:
+        # The agent server saves the message before it checks run capacity.
+        return (
+            'Message saved, but the agent did not start: the agent server '
+            'reached its run limit. Do not resend the message.'
+        )
+    if code >= 500:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f'Agent server error: {code}. {_MAYBE_SAVED}',
+        )
+    if code == status.HTTP_409_CONFLICT:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Agent server refused the message (409). The message was not saved.',
+        )
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f'Agent server error: {code}. The message was not saved.',
+    )
 
 
 @router.post(
@@ -612,10 +698,26 @@ async def update_app_conversation(
     responses={
         404: {'description': 'Conversation or sandbox not found'},
         409: {
-            'description': 'Sandbox is not running. Resume it first via POST /sandboxes/{id}/resume'
+            'description': (
+                'Not saved: the sandbox is not running (resume it first via '
+                'POST /sandboxes/{id}/resume) or the agent server refused the '
+                'message'
+            )
         },
         410: {'description': 'Conversation is archived (sandbox no longer exists)'},
+        502: {
+            'description': (
+                'Not saved: the agent server could not be reached or rejected '
+                'the message'
+            )
+        },
         503: {'description': 'Sandbox is in error state or agent server unavailable'},
+        504: {
+            'description': (
+                'The message may have been saved: the agent server gave no '
+                'definitive answer'
+            )
+        },
     },
 )
 async def send_message_to_conversation(
@@ -659,9 +761,15 @@ async def send_message_to_conversation(
     **Error responses:**
 
     - 404: Conversation or sandbox not found
-    - 409: Sandbox exists but is not running (PAUSED, STARTING, STOPPING)
+    - 409: Not saved. The sandbox exists but is not running (PAUSED, STARTING,
+      STOPPING), or the agent server refused the message
     - 410: Conversation is archived (sandbox no longer exists)
+    - 502: Not saved. The agent server could not be reached or rejected the
+      message; retrying is safe
     - 503: Sandbox is in ERROR state or agent server is unavailable
+    - 504: The message was forwarded but the agent server gave no definitive
+      answer, so it may have been saved. Check the conversation events before
+      sending it again
 
     Args:
         conversation_id: The UUID of the conversation to send the message to
@@ -730,45 +838,22 @@ async def send_message_to_conversation(
 
     agent_server_url = sandbox_url_for_app_server(agent_server_url)
 
-    # Send message to agent server
-    try:
-        content_json = [item.model_dump() for item in request.content]
-        response = await httpx_client.post(
-            f'{agent_server_url}/api/conversations/{conversation_id}/events',
-            json={
-                'role': request.role,
-                'content': content_json,
-                'run': request.run,
-            },
-            headers=(
-                {'X-Session-API-Key': sandbox.session_api_key}
-                if sandbox.session_api_key
-                else {}
-            ),
-            timeout=30.0,
-        )
-        response.raise_for_status()
-    except httpx.HTTPStatusError as e:
-        logger.exception(
-            f'Agent server returned error when sending message: '
-            f'{e.response.status_code} - {e.response.text}',
-            stack_info=True,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
-        ) from e
-    except httpx.RequestError as e:
-        logger.exception('Failed to reach agent server', stack_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail='Failed to reach agent server.',
-        ) from e
-
+    payload = {
+        'role': request.role,
+        'content': [item.model_dump() for item in request.content],
+        'run': request.run,
+    }
+    message = await _forward_message(
+        httpx_client,
+        agent_server_url,
+        conversation_id,
+        payload,
+        sandbox.session_api_key,
+    )
     return AppSendMessageResponse(
         success=True,
         sandbox_status=sandbox.status,
-        message=None,
+        message=message,
     )
 
 
