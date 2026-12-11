@@ -75,10 +75,6 @@ export type SuperAdminGroupAction =
 export interface OperationalSettings {
   max_run_duration: number | null;
   default_run_duration: number | null;
-  failure_disable_threshold: number | null;
-  consecutive_failure_disable_threshold: number | null;
-  consecutive_failure_disable_window_hours: number | null;
-  sandbox_cleanup_delay_seconds: number | null;
   concurrent_sandboxes: number | null;
   daily_sandbox_quota: number | null;
   allow_public_skills: boolean | null;

@@ -19,12 +19,6 @@ class AutomationPolicy(BaseModel):
 
     max_run_duration: PositiveSetting | None = None
     default_run_duration: PositiveSetting | None = None
-    failure_disable_threshold: NonnegativeSetting | None = None
-    consecutive_failure_disable_threshold: NonnegativeSetting | None = None
-    consecutive_failure_disable_window_hours: (
-        Annotated[float, Field(strict=True, gt=0, le=87600)] | None
-    ) = None
-    sandbox_cleanup_delay_seconds: NonnegativeSetting | None = None
 
     @model_validator(mode='after')
     def validate_timeout_order(self) -> Self:
@@ -43,11 +37,19 @@ class InstanceOperationalSettings(AutomationPolicy):
     allow_public_skills: Annotated[bool, Field(strict=True)] | None = None
 
 
+def _supported_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in (settings or {}).items()
+        if key in InstanceOperationalSettings.model_fields
+    }
+
+
 async def _read(session: AsyncSession) -> dict[str, Any]:
     settings = await session.scalar(
         select(InstanceSettings.operational_settings).where(InstanceSettings.id == 1)
     )
-    return settings or {}
+    return _supported_settings(settings)
 
 
 async def read_operational_settings(
@@ -74,7 +76,7 @@ async def update_operational_settings(
                 .with_for_update()
             )
         ).one()
-        settings = {**(row.operational_settings or {}), **changes}
+        settings = {**_supported_settings(row.operational_settings), **changes}
         validated = InstanceOperationalSettings.model_validate(settings)
         row.operational_settings = validated.model_dump(exclude_none=True)
         return validated

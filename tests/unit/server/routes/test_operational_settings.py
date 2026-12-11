@@ -89,13 +89,16 @@ async def test_sparse_updates_and_service_readback(
         ).status_code == 422
         assert (
             await http.patch(ADMIN_PATH, json={'sandbox_cleanup_delay_seconds': 0})
+        ).status_code == 422
+        assert (
+            await http.patch(ADMIN_PATH, json={'default_run_duration': 60})
         ).status_code == 200
 
         auth = {'X-Service-API-Key': 'synthetic-service-key'}
         runtime = await http.get(SERVICE_PATH, headers=auth)
         assert runtime.json() == {
             'max_run_duration': 90,
-            'sandbox_cleanup_delay_seconds': 0,
+            'default_run_duration': 60,
         }
         assert await instance_sandbox_limit(10) == 3
         assert not await instance_public_skills_enabled()

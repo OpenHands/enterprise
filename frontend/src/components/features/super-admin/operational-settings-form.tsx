@@ -26,27 +26,6 @@ const fields = {
       label: I18nKey.SUPER_ADMIN$POLICY_DEFAULT_RUN,
       min: 1,
     },
-    {
-      key: "failure_disable_threshold",
-      label: I18nKey.SUPER_ADMIN$POLICY_PERMANENT_FAILURES,
-      min: 0,
-    },
-    {
-      key: "consecutive_failure_disable_threshold",
-      label: I18nKey.SUPER_ADMIN$POLICY_CONSECUTIVE_FAILURES,
-      min: 0,
-    },
-    {
-      key: "consecutive_failure_disable_window_hours",
-      label: I18nKey.SUPER_ADMIN$POLICY_FAILURE_WINDOW,
-      min: 0.01,
-      step: 0.01,
-    },
-    {
-      key: "sandbox_cleanup_delay_seconds",
-      label: I18nKey.SUPER_ADMIN$POLICY_POST_RUN_RETENTION,
-      min: 0,
-    },
   ],
   sandboxes: [
     {
@@ -63,7 +42,7 @@ const fields = {
   skills: [],
 } satisfies Record<
   Category,
-  { key: NumericField; label: I18nKey; min: number; step?: number }[]
+  { key: NumericField; label: I18nKey; min: number }[]
 >;
 
 const categoryHints = {
@@ -118,29 +97,6 @@ export function OperationalSettingsForm({ category }: { category: Category }) {
       value !== String(settings[key as keyof OperationalSettings] ?? ""),
   );
 
-  const numericGroups =
-    category === "automations"
-      ? [
-          {
-            label: I18nKey.SUPER_ADMIN$POLICY_RUN_TIME_GROUP,
-            groupFields: fields.automations.slice(0, 2),
-          },
-          {
-            label: I18nKey.SUPER_ADMIN$POLICY_FAILURE_GROUP,
-            groupFields: fields.automations.slice(2, 5),
-          },
-          {
-            label: I18nKey.SUPER_ADMIN$POLICY_RETENTION_GROUP,
-            groupFields: fields.automations.slice(5),
-          },
-        ]
-      : [
-          {
-            label: I18nKey.SUPER_ADMIN$POLICY_QUOTA_GROUP,
-            groupFields: fields.sandboxes,
-          },
-        ];
-
   return (
     <form
       className="flex max-w-2xl flex-col gap-4"
@@ -177,32 +133,32 @@ export function OperationalSettingsForm({ category }: { category: Category }) {
           </select>
         </label>
       ) : (
-        numericGroups.map(({ label, groupFields }) => (
-          <fieldset className="flex min-w-0 flex-col gap-3" key={label}>
-            <legend className="mb-2 text-sm font-medium">{t(label)}</legend>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              {groupFields.map(({ key, label, min, ...field }) => (
-                <SettingsInput
-                  key={key}
-                  name={key}
-                  type="number"
-                  label={t(label)}
-                  value={fieldValue(key)}
-                  placeholder={t(I18nKey.SUPER_ADMIN$POLICY_INHERIT)}
-                  min={min}
-                  max={
-                    key === "consecutive_failure_disable_window_hours"
-                      ? 87600
-                      : 2147483647
-                  }
-                  step={"step" in field ? field.step : 1}
-                  isDisabled={save.isPending}
-                  onChange={(value) => setField(key, value)}
-                />
-              ))}
-            </div>
-          </fieldset>
-        ))
+        <fieldset className="flex min-w-0 flex-col gap-3">
+          <legend className="mb-2 text-sm font-medium">
+            {t(
+              category === "automations"
+                ? I18nKey.SUPER_ADMIN$POLICY_RUN_TIME_GROUP
+                : I18nKey.SUPER_ADMIN$POLICY_QUOTA_GROUP,
+            )}
+          </legend>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            {fields[category].map(({ key, label, min }) => (
+              <SettingsInput
+                key={key}
+                name={key}
+                type="number"
+                label={t(label)}
+                value={fieldValue(key)}
+                placeholder={t(I18nKey.SUPER_ADMIN$POLICY_INHERIT)}
+                min={min}
+                max={2147483647}
+                step={1}
+                isDisabled={save.isPending}
+                onChange={(value) => setField(key, value)}
+              />
+            ))}
+          </div>
+        </fieldset>
       )}
       {save.isError && (
         <p role="alert" className="text-sm text-red-400">
