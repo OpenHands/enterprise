@@ -137,7 +137,7 @@ class CustomerGatewayStore:
         legacy = CustomerGatewayOrgConfig
         legacy_values = dict(
             gateway_id=gateway_id,
-            profile=profile,
+            profile=config,
             enabled=enabled,
             updated_by=actor,
         )
