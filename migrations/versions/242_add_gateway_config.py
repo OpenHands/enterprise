@@ -82,13 +82,7 @@ def copy_legacy_rows(bind: sa.Connection) -> int:
 
 def upgrade() -> None:
     bind = op.get_bind()
-    tables = sa.inspect(bind).get_table_names()
-    if 'legal_document_acceptance' not in tables:
-        raise RuntimeError(
-            'Revision 241 is stamped but legal_document_acceptance is missing. '
-            'Run `alembic stamp 240` and then `alembic upgrade head`.'
-        )
-    if _TABLE not in tables:
+    if _TABLE not in sa.inspect(bind).get_table_names():
         op.create_table(
             _TABLE,
             sa.Column('id', sa.Uuid(), primary_key=True),

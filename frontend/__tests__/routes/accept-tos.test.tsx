@@ -60,11 +60,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   ),
 }));
 
-const CLOUD_DOCUMENTS = [
-  "terms_of_service",
-  "free_credits_promotion_terms",
-  "privacy_policy",
-];
+const CLOUD_DOCUMENTS = ["terms_of_service", "privacy_policy"];
 
 vi.mock("#/utils/custom-toast-handlers", () => ({
   displayErrorToast: vi.fn(),
@@ -262,10 +258,9 @@ describe("AcceptTOS", () => {
       "href",
       "https://www.openhands.dev/tos",
     );
-    expect(screen.getByRole("link", { name: "promotion" })).toHaveAttribute(
-      "href",
-      "https://www.openhands.dev/freetokens/terms",
-    );
+    expect(
+      screen.queryByRole("link", { name: "promotion" }),
+    ).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "privacy" })).toHaveAttribute(
       "href",
       "https://www.openhands.dev/privacy",

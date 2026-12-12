@@ -7,8 +7,7 @@ import json
 from datetime import UTC, datetime
 from uuid import UUID
 
-import pytest
-from sqlalchemy import inspect, text
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from storage.customer_gateway import CustomerGatewayOrgConfig
@@ -42,7 +41,7 @@ def _seed_legacy(session_maker, create_org, **overrides) -> UUID:
 
 def _rerun_242(test_database: postgres_testdb.TestDatabase) -> None:
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '241'
+        test_database.server, test_database.name, 'downgrade', '240'
     )
     postgres_testdb.run_alembic(
         test_database.server, test_database.name, 'upgrade', 'head'
@@ -140,24 +139,3 @@ def test_reupgrade_after_rollback_takes_the_legacy_state_and_keeps_the_default(
     assert row['enabled_since'] == ENABLED_SINCE
     [default] = _rows(engine, None)
     assert default['gateway_id'] == 'deployment-gw'
-
-
-def test_upgrade_refuses_241_without_legal_table_until_restamped(
-    engine: Engine,
-    test_database: postgres_testdb.TestDatabase,
-):
-    server, name = test_database.server, test_database.name
-    postgres_testdb.run_alembic(server, name, 'downgrade', '241')
-    with engine.begin() as c:
-        c.execute(text('DROP TABLE legal_document_acceptance'))
-
-    with pytest.raises(
-        postgres_testdb.PostgresUnavailableError,
-        match='legal_document_acceptance is missing',
-    ):
-        postgres_testdb.run_alembic(server, name, 'upgrade', 'head')
-
-    postgres_testdb.run_alembic(server, name, 'stamp', '240')
-    postgres_testdb.run_alembic(server, name, 'upgrade', 'head')
-    tables = inspect(engine).get_table_names()
-    assert {'legal_document_acceptance', 'gateway_config'} <= set(tables)
