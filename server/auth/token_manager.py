@@ -55,6 +55,7 @@ from server.auth.keycloak_manager import get_keycloak_admin, get_keycloak_openid
 from server.auth.oauth_v2_refresh import get_oauth_v2_git_token
 from server.auth.provider_refresh import (
     RECONNECT_MESSAGE,
+    UNAVAILABLE_MESSAGE,
     RefreshTokenRejectedError,
     post_git_token_refresh,
 )
@@ -728,6 +729,11 @@ class TokenManager:
                 extra={'provider': idp.value},
                 exc_info=exc,
             )
+            return None
+        except ValueError as exc:
+            if report_refresh_failure:
+                raise TokenRefreshError(UNAVAILABLE_MESSAGE) from exc
+            logger.warning('oauth_v2_git_refresh_failed', extra={'provider': idp.value})
             return None
         except Exception:
             # Unlike the signed-in path, keep the token row: the failure may be

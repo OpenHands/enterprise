@@ -948,6 +948,8 @@ class SaasUserAuth(UserAuth):
                 stale_token = unwrap_token(raw.access_token)
                 if stale_token is not None:
                     await store.set_invalidated(stale_token, True)
+            except ValueError:
+                self._git_refresh_failures[idp_type] = 'unavailable'
 
         self.provider_tokens = MappingProxyType(provider_tokens)
         return self.provider_tokens
@@ -1085,6 +1087,8 @@ class SaasUserAuth(UserAuth):
             raise
         except RefreshTokenRejectedError as exc:
             raise HTTPException(status_code=403, detail=RECONNECT_MESSAGE) from exc
+        except ValueError as exc:
+            raise TokenRefreshError(UNAVAILABLE_MESSAGE) from exc
 
     async def _get_linked_git_provider(
         self, git_provider_id: int
@@ -1189,6 +1193,8 @@ class SaasUserAuth(UserAuth):
             )
         except RefreshTokenRejectedError as exc:
             raise HTTPException(status_code=403, detail=RECONNECT_MESSAGE) from exc
+        except ValueError as exc:
+            raise TokenRefreshError(UNAVAILABLE_MESSAGE) from exc
         if not token:
             raise HTTPException(
                 status_code=403,
@@ -1276,6 +1282,8 @@ class SaasUserAuth(UserAuth):
                 self._git_refresh_failures[idp_type] = 'unavailable'
             except RefreshTokenRejectedError:
                 self._git_refresh_failures[idp_type] = 'rejected'
+            except ValueError:
+                self._git_refresh_failures[idp_type] = 'unavailable'
 
         self.provider_tokens = MappingProxyType(provider_tokens)
         return self.provider_tokens

@@ -732,9 +732,16 @@ async def test_v2_get_provider_tokens_keeps_the_row_on_a_lock_timeout(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('rejected', [False, True])
+@pytest.mark.parametrize(
+    ('status_code', 'error', 'rejected'),
+    [
+        (503, 'temporarily_unavailable', False),
+        (400, 'invalid_grant', True),
+        (400, 'invalid_client', False),
+    ],
+)
 async def test_v2_git_refresh_failure_keeps_other_provider_usable(
-    create_git_provider, store_oauth_token, create_user, rejected
+    create_git_provider, store_oauth_token, create_user, status_code, error, rejected
 ):
     bitbucket = await create_git_provider(ProviderType.BITBUCKET)
     github = await create_git_provider(ProviderType.GITHUB)
@@ -752,8 +759,8 @@ async def test_v2_git_refresh_failure_keeps_other_provider_usable(
     client = AsyncMock()
     client.__aenter__.return_value = client
     client.post.return_value = httpx.Response(
-        400 if rejected else 503,
-        json={'error': 'invalid_grant' if rejected else 'temporarily_unavailable'},
+        status_code,
+        json={'error': error},
         headers={'Retry-After': '60'},
     )
     with (
