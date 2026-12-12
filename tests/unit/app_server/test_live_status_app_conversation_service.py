@@ -2996,6 +2996,41 @@ class TestLiveStatusAppConversationService:
         # Non-openhands model: main LLM unchanged, but condenser still gets usage_id
         assert updated.condenser.llm.usage_id == 'condenser'
 
+    @pytest.mark.parametrize('credentials_suppressed', [True, False])
+    @pytest.mark.asyncio
+    async def test_start_request_applies_gitlab_relay_credential_boundary(
+        self, credentials_suppressed
+    ):
+        self.mock_user_context.gitlab_credentials_suppressed = credentials_suppressed
+        self.mock_user_context.get_mcp_api_key.return_value = 'test-mcp-session'
+        self.service._setup_secrets_for_git_providers = AsyncMock(
+            return_value={
+                'OPENHANDS_API_KEY': StaticSecret(value=SecretStr('test-user-key'))
+            }
+        )
+
+        request = await self.service._build_start_conversation_request_for_user(
+            user=self.mock_user,
+            sandbox=self.mock_sandbox,
+            conversation_id=self.conversation_id,
+            initial_message=None,
+            system_message_suffix=None,
+            git_provider=None,
+            working_dir='/test/dir',
+            api_secrets={
+                'MCP_API_KEY': SecretStr('test-mcp-key'),
+                'UNRELATED_SECRET': SecretStr('test-unrelated-value'),
+            },
+        )
+
+        expected_secrets = {'UNRELATED_SECRET'}
+        if not credentials_suppressed:
+            expected_secrets.update({'OPENHANDS_API_KEY', 'MCP_API_KEY'})
+        assert set(request.secrets) == expected_secrets
+        assert ('default' in _runtime_agent(request).mcp_config) is (
+            not credentials_suppressed
+        )
+
     @pytest.mark.asyncio
     async def test_build_start_conversation_request_for_user_integration(self):
         """Test the main _build_start_conversation_request_for_user method integration."""
