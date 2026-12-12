@@ -1,0 +1,399 @@
+"""Every mutating route records an audit event or says why it does not (OHE-4399).
+
+The audit log (OHE-4287) records who changed what. A POST, PUT, PATCH or DELETE
+route is listed in ``AUDITED`` with the action it records, or in ``EXEMPT``
+with the reason it records none. A new route fails
+``test_every_mutating_route_is_audited_or_exempt`` until it is in one of them.
+
+The lists only declare coverage. That a route really records its action is
+tested where the route is tested.
+"""
+
+import json
+
+from server.services.audit_service import (
+    ORG_SECRET_CREATED,
+    ORG_SECRET_DELETED,
+    ORG_SECRET_UPDATED,
+    ORG_SECRET_VALUE_REPLACED,
+    PROXY_ALLOWLIST_CREATED,
+    PROXY_ALLOWLIST_DELETED,
+    PROXY_ALLOWLIST_UPDATED,
+)
+from tests.unit.server.routes.test_service_account_guard import _scan_saas_routes
+
+AUDITED: dict[tuple[str, str], str] = {
+    ('POST', '/api/organizations/{org_id}/secrets'): ORG_SECRET_CREATED,
+    ('PUT', '/api/organizations/{org_id}/secrets/{secret_name}'): ORG_SECRET_UPDATED,
+    (
+        'PUT',
+        '/api/organizations/{org_id}/secrets/{secret_name}/value',
+    ): ORG_SECRET_VALUE_REPLACED,
+    ('DELETE', '/api/organizations/{org_id}/secrets/{secret_name}'): ORG_SECRET_DELETED,
+    ('POST', '/api/admin/proxy-allowlist'): PROXY_ALLOWLIST_CREATED,
+    ('PUT', '/api/admin/proxy-allowlist/{entry_id}'): PROXY_ALLOWLIST_UPDATED,
+    ('DELETE', '/api/admin/proxy-allowlist/{entry_id}'): PROXY_ALLOWLIST_DELETED,
+}
+
+# Not recorded yet. The ticket in the reason adds the events, and that change
+# moves its routes from EXEMPT to AUDITED.
+_PHASE_2 = 'not recorded yet: member, invitation and org events (OHE-4404)'
+_PHASE_3 = 'not recorded yet: API key and service account events (OHE-4405)'
+_PHASE_4 = 'not recorded yet: sign-in events (OHE-4406)'
+_PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
+_PHASE_6 = 'not recorded yet: instance admin events (OHE-4409)'
+_PHASE_7 = 'not recorded yet: integration events (OHE-4410)'
+
+# Never recorded: outside what the audit log covers (OHE-4287, "Not in scope").
+_CONVERSATION = 'conversation, sandbox and agent activity is out of scope'
+_PERSONAL = 'changes only the settings, secrets or connections of the caller'
+_CALLBACK = 'callback from a sandbox or an outside service; no signed-in user'
+_SERVICE = 'called by the automations service or one of its runs; no signed-in user'
+_WORKLOG = 'worklog content, not a setting'
+_CHECK = 'changes nothing: a read, check, probe or dry run sent as POST'
+
+EXEMPT: dict[tuple[str, str], str] = {
+    (
+        'PUT',
+        '/api/organizations/{org_id}/secrets/{secret_name}/delivery',
+    ): 'not recorded yet: org secret delivery and approved hosts (OHE-4400)',
+    ('POST', '/api/organizations'): _PHASE_2,
+    ('PATCH', '/api/organizations/{org_id}'): _PHASE_2,
+    ('DELETE', '/api/organizations/{org_id}'): _PHASE_2,
+    ('POST', '/api/organizations/provision-user'): _PHASE_2,
+    ('POST', '/api/organizations/{org_id}/members/invite'): _PHASE_2,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/members/invite/{invitation_id}',
+    ): _PHASE_2,
+    ('POST', '/api/organizations/members/invite/accept'): _PHASE_2,
+    ('PATCH', '/api/organizations/{org_id}/members/{user_id}'): _PHASE_2,
+    ('DELETE', '/api/organizations/{org_id}/members/{user_id}'): _PHASE_2,
+    ('POST', '/api/organizations/{org_id}/git-claims'): _PHASE_2,
+    ('DELETE', '/api/organizations/{org_id}/git-claims/{claim_id}'): _PHASE_2,
+    ('POST', '/oauth/idp/invite'): _PHASE_2,
+    ('POST', '/api/keys'): _PHASE_3,
+    ('DELETE', '/api/keys/{key_id}'): _PHASE_3,
+    ('POST', '/api/keys/llm/byor/refresh'): _PHASE_3,
+    ('POST', '/api/keys/llm/managed/refresh'): _PHASE_3,
+    ('POST', '/oauth/device/verify-authenticated'): _PHASE_3,
+    ('POST', '/api/organizations/{org_id}/service-accounts'): _PHASE_3,
+    ('PATCH', '/api/organizations/{org_id}/service-accounts/{sa_id}'): _PHASE_3,
+    ('DELETE', '/api/organizations/{org_id}/service-accounts/{sa_id}'): _PHASE_3,
+    (
+        'POST',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/disable',
+    ): _PHASE_3,
+    (
+        'POST',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/enable',
+    ): _PHASE_3,
+    (
+        'PUT',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/git-connection',
+    ): _PHASE_3,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/git-connection',
+    ): _PHASE_3,
+    (
+        'PUT',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
+    ): _PHASE_3,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
+    ): _PHASE_3,
+    ('POST', '/oauth/idp/login'): _PHASE_4,
+    ('POST', '/saml/{provider_id}/acs'): _PHASE_4,
+    ('POST', '/api/logout'): _PHASE_4,
+    ('POST', '/api/idp/password'): _PHASE_4,
+    ('PATCH', '/api/organizations/{org_id}/settings'): _PHASE_5,
+    ('POST', '/api/organizations/app'): _PHASE_5,
+    ('POST', '/api/organizations/llm'): _PHASE_5,
+    ('PATCH', '/api/organizations/{org_id}/budgets'): _PHASE_5,
+    ('PUT', '/api/organizations/{org_id}/budgets/overrides/{user_id}'): _PHASE_5,
+    ('DELETE', '/api/organizations/{org_id}/budgets/overrides/{user_id}'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/profiles/{name}'): _PHASE_5,
+    ('DELETE', '/api/organizations/{org_id}/profiles/{name}'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/profiles/{name}/activate'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/profiles/{name}/rename'): _PHASE_5,
+    ('PATCH', '/api/organizations/{org_id}/meta-profiles'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/meta-profiles/{name}'): _PHASE_5,
+    ('DELETE', '/api/organizations/{org_id}/meta-profiles/{name}'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/meta-profiles/{name}/activate'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/meta-profiles/{name}/deactivate'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/provider-connections'): _PHASE_5,
+    (
+        'PATCH',
+        '/api/organizations/{org_id}/provider-connections/{connection_id}',
+    ): _PHASE_5,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/provider-connections/{connection_id}',
+    ): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/mcp-servers'): _PHASE_5,
+    ('PUT', '/api/organizations/{org_id}/mcp-servers/{name}'): _PHASE_5,
+    ('DELETE', '/api/organizations/{org_id}/mcp-servers/{name}'): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/canvas-extensions/install'): _PHASE_5,
+    (
+        'PATCH',
+        '/api/organizations/{org_id}/canvas-extensions/installed/{name}',
+    ): _PHASE_5,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/canvas-extensions/installed/{name}',
+    ): _PHASE_5,
+    ('POST', '/api/organizations/{org_id}/sandbox-specs'): _PHASE_5,
+    ('PUT', '/api/organizations/{org_id}/sandbox-specs/{name}'): _PHASE_5,
+    ('DELETE', '/api/organizations/{org_id}/sandbox-specs/{name}'): _PHASE_5,
+    ('POST', '/api/agent-profiles/{name}'): _PHASE_5,
+    ('DELETE', '/api/agent-profiles/{name}'): _PHASE_5,
+    ('POST', '/api/agent-profiles/{name}/rename'): _PHASE_5,
+    ('POST', '/api/agent-profiles/{profile_id}/org-default'): _PHASE_5,
+    ('DELETE', '/api/agent-profiles/{profile_id}/org-default'): _PHASE_5,
+    ('POST', '/api/billing/create-checkout-session'): _PHASE_5,
+    ('POST', '/api/billing/create-customer-setup-session'): _PHASE_5,
+    ('POST', '/oauth/idp/signup'): _PHASE_6,
+    ('POST', '/api/idp/password-users'): _PHASE_6,
+    ('POST', '/api/idp/signup-links'): _PHASE_6,
+    ('POST', '/api/admin/super-admins'): _PHASE_6,
+    ('DELETE', '/api/admin/super-admins/{user_id}'): _PHASE_6,
+    ('DELETE', '/api/admin/users/{user_id}'): _PHASE_6,
+    ('POST', '/api/admin/users/{user_id}/disable'): _PHASE_6,
+    ('POST', '/api/admin/users/{user_id}/enable'): _PHASE_6,
+    ('PATCH', '/api/admin/directory/users/{user_id}'): _PHASE_6,
+    ('DELETE', '/api/admin/directory/users/{user_id}'): _PHASE_6,
+    ('POST', '/api/admin/directory/users/{user_id}/groups'): _PHASE_6,
+    ('PATCH', '/api/admin/organizations/{org_id}'): _PHASE_6,
+    ('DELETE', '/api/admin/organizations/{org_id}'): _PHASE_6,
+    ('PATCH', '/api/admin/instance-settings'): _PHASE_6,
+    ('PATCH', '/api/admin/setup-state'): _PHASE_6,
+    ('POST', '/api/admin/oauth-providers'): _PHASE_6,
+    ('PATCH', '/api/admin/oauth-providers/{provider_id}'): _PHASE_6,
+    ('DELETE', '/api/admin/oauth-providers/{provider_id}'): _PHASE_6,
+    ('PATCH', '/api/admin/oauth-providers/{provider_id}/users/{link_id}'): _PHASE_6,
+    ('PUT', '/api/license'): _PHASE_6,
+    ('POST', '/api/admin/feature-flags'): _PHASE_6,
+    ('PATCH', '/api/admin/feature-flags/{key}'): _PHASE_6,
+    ('DELETE', '/api/admin/feature-flags/{key}'): _PHASE_6,
+    ('POST', '/api/admin/feature-flags/{key}/rules'): _PHASE_6,
+    ('DELETE', '/api/admin/feature-flags/{key}/rules/{rule_id}'): _PHASE_6,
+    ('PUT', '/api/admin/org-sandbox-spec-limits'): _PHASE_6,
+    ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): _PHASE_6,
+    ('PUT', '/api/admin/quota/users/{user_id}/quota'): _PHASE_6,
+    ('POST', '/api/admin/quota/requests/{request_id}/approve'): _PHASE_6,
+    ('POST', '/api/admin/quota/requests/{request_id}/reject'): _PHASE_6,
+    ('PUT', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
+    ('DELETE', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
+    ('POST', '/api/admin/warm-runtimes'): _PHASE_6,
+    ('PUT', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
+    ('DELETE', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
+    ('PUT', '/api/admin/warm-runtimes/{name}/access'): _PHASE_6,
+    ('POST', '/api/admin/models'): _PHASE_6,
+    ('PUT', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
+    ('DELETE', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
+    ('POST', '/api/admin/verified-models'): _PHASE_6,
+    ('PUT', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
+    ('DELETE', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
+    ('POST', '/integration/jira/workspaces'): _PHASE_7,
+    ('POST', '/integration/jira/workspaces/link'): _PHASE_7,
+    ('POST', '/integration/jira/workspaces/unlink'): _PHASE_7,
+    ('POST', '/integration/jira-dc/workspaces'): _PHASE_7,
+    ('POST', '/integration/jira-dc/workspaces/link'): _PHASE_7,
+    ('POST', '/integration/jira-dc/workspaces/status'): _PHASE_7,
+    ('POST', '/integration/jira-dc/workspaces/unlink'): _PHASE_7,
+    ('POST', '/integration/gitlab/reinstall-webhook'): _PHASE_7,
+    ('POST', '/integration/azure-devops/reinstall-webhook'): _PHASE_7,
+    ('POST', '/integration/azure-devops/uninstall-webhook'): _PHASE_7,
+    ('POST', '/integration/bitbucket-dc/enroll-webhook'): _PHASE_7,
+    ('POST', '/integration/bitbucket-dc/reinstall-webhook'): _PHASE_7,
+    ('POST', '/integration/bitbucket-dc/uninstall-webhook'): _PHASE_7,
+    ('PATCH', '/integration/bitbucket-dc/webhook-id'): _PHASE_7,
+    ('POST', '/api/v1/app-conversations'): _CONVERSATION,
+    ('POST', '/api/v1/app-conversations/stream-start'): _CONVERSATION,
+    ('PATCH', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
+    ('DELETE', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
+    ('POST', '/api/v1/app-conversations/{conversation_id}/mcp'): _CONVERSATION,
+    ('POST', '/api/v1/app-conversations/{conversation_id}/secrets'): _CONVERSATION,
+    (
+        'POST',
+        '/api/v1/app-conversations/{conversation_id}/send-message',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/v1/app-conversations/{conversation_id}/switch_acp_effort',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/v1/app-conversations/{conversation_id}/switch_acp_model',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/v1/app-conversations/{conversation_id}/switch_profile',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/v1/conversations/{conversation_id}/pending-messages',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/organizations/{org_id}/conversations/{conversation_id}/stop',
+    ): _CONVERSATION,
+    ('POST', '/api/v1/sandboxes'): _CONVERSATION,
+    ('POST', '/api/v1/sandboxes/start-with-agent-profile'): _CONVERSATION,
+    ('DELETE', '/api/v1/sandboxes/{sandbox_id}'): _CONVERSATION,
+    ('POST', '/api/v1/sandboxes/{sandbox_id}/pause'): _CONVERSATION,
+    ('POST', '/api/v1/sandboxes/{sandbox_id}/resume'): _CONVERSATION,
+    ('POST', '/api/v1/mcp/servers/{server_name}/call-tool'): _CONVERSATION,
+    ('POST', '/api/v1/settings'): _PERSONAL,
+    ('POST', '/api/v1/settings/profiles/{name}'): _PERSONAL,
+    ('DELETE', '/api/v1/settings/profiles/{name}'): _PERSONAL,
+    ('POST', '/api/v1/settings/profiles/{name}/activate'): _PERSONAL,
+    ('POST', '/api/v1/settings/profiles/{name}/rename'): _PERSONAL,
+    ('POST', '/api/v1/secrets'): _PERSONAL,
+    ('PUT', '/api/v1/secrets/{secret_id}'): _PERSONAL,
+    ('DELETE', '/api/v1/secrets/{secret_id}'): _PERSONAL,
+    ('POST', '/api/v1/secrets/git-providers'): _PERSONAL,
+    ('DELETE', '/api/v1/secrets/git-providers'): _PERSONAL,
+    ('DELETE', '/api/v1/users/git-providers/{provider}'): _PERSONAL,
+    ('POST', '/oauth/{provider_id}/link'): _PERSONAL,
+    ('DELETE', '/oauth/{provider_id}'): _PERSONAL,
+    ('POST', '/oauth/git-providers/{provider_id}/check'): _PERSONAL,
+    ('PUT', '/api/organizations/{org_id}/mcp-servers/{name}/connection'): _PERSONAL,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/mcp-servers/{name}/connection',
+    ): _PERSONAL,
+    ('POST', '/external-mcp/consent'): _PERSONAL,
+    ('POST', '/api/agent-profiles/{profile_id}/activate'): _PERSONAL,
+    ('POST', '/api/agent-profiles/{profile_id}/deactivate'): _PERSONAL,
+    ('POST', '/api/users/app'): _PERSONAL,
+    ('POST', '/api/email'): _PERSONAL,
+    ('PUT', '/api/email/resend'): _PERSONAL,
+    ('POST', '/api/accept_tos'): _PERSONAL,
+    ('POST', '/api/organizations/{org_id}/switch'): _PERSONAL,
+    ('POST', '/api/v1/webhooks/conversations'): _CALLBACK,
+    (
+        'POST',
+        '/api/v1/webhooks/conversations/{conversation_id}/children',
+    ): _CALLBACK,
+    ('POST', '/api/v1/webhooks/events/{conversation_id}'): _CALLBACK,
+    ('POST', '/api/v1/webhooks/mcp-oauth-state'): _CALLBACK,
+    (
+        'POST',
+        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}',
+    ): _CALLBACK,
+    (
+        'PUT',
+        '/api/v1/sandboxes/{sandbox_id}/credential-bindings/CODEX_AUTH_JSON',
+    ): _CALLBACK,
+    ('POST', '/integration/github/events'): _CALLBACK,
+    ('POST', '/integration/gitlab/events'): _CALLBACK,
+    ('POST', '/integration/bitbucket/events'): _CALLBACK,
+    (
+        'POST',
+        '/integration/bitbucket-dc/connections/{connection_id}/events',
+    ): _CALLBACK,
+    ('POST', '/integration/azure-devops/events'): _CALLBACK,
+    ('POST', '/integration/jira/events'): _CALLBACK,
+    ('POST', '/integration/jira-dc/connections/{workspace_id}/events'): _CALLBACK,
+    ('POST', '/slack/on-event'): _CALLBACK,
+    ('POST', '/slack/on-form-interaction'): _CALLBACK,
+    ('POST', '/slack/on-options-load'): _CALLBACK,
+    ('POST', '/api/service/users/{user_id}/orgs/{org_id}/api-keys'): _SERVICE,
+    (
+        'DELETE',
+        '/api/service/users/{user_id}/orgs/{org_id}/api-keys/{key_name}',
+    ): _SERVICE,
+    ('POST', '/api/service/users/{user_id}/orgs/{org_id}/secret-lookups'): _SERVICE,
+    ('POST', '/api/service/orgs/{org_id}/factories/{factory_id}/deleted'): _SERVICE,
+    ('POST', '/api/service/worklog/entries'): _SERVICE,
+    ('POST', '/api/service/worklog/{worklog}/entries'): _SERVICE,
+    ('POST', '/api/organizations/{org_id}/factories/{factory_id}/entries'): _WORKLOG,
+    ('POST', '/api/organizations/{org_id}/factories/{factory_id}/worklogs'): _WORKLOG,
+    (
+        'PATCH',
+        '/api/organizations/{org_id}/factories/{factory_id}/worklogs/{worklog}',
+    ): _WORKLOG,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/factories/{factory_id}/worklogs/{worklog}',
+    ): _WORKLOG,
+    (
+        'POST',
+        '/api/organizations/{org_id}/factories/{factory_id}/worklogs/{worklog}/entries',
+    ): _WORKLOG,
+    ('POST', '/api/authenticate'): _CHECK,
+    ('POST', '/api/keycloak/link-context'): _CHECK,
+    ('POST', '/api/billing/has-payment-method'): _CHECK,
+    ('POST', '/api/admin/feature-flags/{key}/evaluate'): _CHECK,
+    ('POST', '/api/admin/oauth-providers/saml-metadata-preview'): _CHECK,
+    ('POST', '/api/agent-profiles/{name}/materialize'): _CHECK,
+    ('POST', '/api/v1/skills/marketplace-check'): _CHECK,
+    ('POST', '/api/v1/skills/marketplace-skills'): _CHECK,
+    ('POST', '/api/v1/mcp/test'): _CHECK,
+    ('POST', '/api/v1/mcp/oauth/start'): _CHECK,
+    (
+        'POST',
+        '/oauth/device/authorize',
+    ): 'starts a device login; the API key is created by verify-authenticated',
+    (
+        'POST',
+        '/oauth/device/token',
+    ): 'polls a device login; the API key is created by verify-authenticated',
+    (
+        'POST',
+        '/api/admin/warm-runtimes/{name}/test',
+    ): 'starts a short-lived test runtime; changes no setting',
+    (
+        'DELETE',
+        '/api/admin/warm-runtimes/{name}/test/{test_id}',
+    ): 'stops a short-lived test runtime; changes no setting',
+    (
+        'POST',
+        '/github-proxy/{subdomain}/login/oauth/access_token',
+    ): 'login proxy for feature branches; forwards to GitHub and stores nothing',
+    (
+        'POST',
+        '/github-proxy/{subdomain}/{path:path}',
+    ): 'login proxy for feature branches; forwards to GitHub and stores nothing',
+    (
+        'POST',
+        '/api/secret-proxy/api/v1/proxy/sync',
+    ): 'config sync for the secret proxy, with its own token; changes nothing',
+    ('POST', '/api/analytics/events'): 'records a frontend analytics event',
+    ('POST', '/api/quota/increase-request'): 'answers 410 Gone',
+}
+
+# ``saas_server`` mounts these routers only when their setting is on. The scan
+# turns each one on, so their routes are checked too.
+_GATED_ROUTERS = {
+    'ENABLE_SUPER_ADMIN': 'true',
+    'USER_PROVISIONING_ENABLED': 'true',
+    'SECRET_PROXY_ENABLED': 'true',
+    'SECRET_PROXY_CONTROL_TOKEN': 'x',
+    'GITHUB_PROXY_ENDPOINTS': 'true',
+    'OPENHANDS_EXTERNAL_MCP_CLIENTS': json.dumps(
+        [{'client_id': 'x', 'name': 'x', 'redirect_uris': ['https://example.com']}]
+    ),
+    'OPENHANDS_EXTERNAL_MCP_BASE_URL': 'https://example.com/external-mcp',
+}
+
+
+def test_every_mutating_route_is_audited_or_exempt(tmp_path):
+    rows = _scan_saas_routes(tmp_path, **_GATED_ROUTERS)
+    routes = {(row['method'], row['path']) for row in rows}
+    assert len(routes) > 100  # the scan found the real app
+
+    unclassified = routes - AUDITED.keys() - EXEMPT.keys()
+    assert not unclassified, (
+        'Mutating routes with no audit action and no exemption. Record an audit '
+        'event in the handler and list the route in AUDITED with its action, or '
+        f'list it in EXEMPT with the reason it records none: {sorted(unclassified)}'
+    )
+
+    stale = (AUDITED.keys() | EXEMPT.keys()) - routes
+    assert not stale, f'entries for routes that no longer exist: {sorted(stale)}'
+    both = AUDITED.keys() & EXEMPT.keys()
+    assert not both, f'audited routes need no exemption: {sorted(both)}'
