@@ -133,7 +133,7 @@ async def test_accept_tos_records_each_cloud_legal_document_version(
     mock_request, create_user, async_session_maker
 ):
     user = create_user()
-    body = {'accepted_documents': list(reversed(CLOUD_LEGAL_DOCUMENT_VERSIONS))}
+    body = {'accepted_documents': ['privacy_policy', 'terms_of_service']}
 
     response, accepted_tos, acceptances = await _accept_tos_as(
         user, body, mock_request, async_session_maker, 'cloud'
