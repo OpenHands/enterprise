@@ -5,12 +5,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
-from openhands.sdk.llm import LLM
-from openhands.sdk.settings import (
-    ConversationSettings,
-    OpenHandsAgentSettings,
-    VerificationSettings,
-)
 from pydantic import SecretStr
 
 from openhands.app_server.app import app
@@ -28,6 +22,12 @@ from openhands.app_server.settings.verification_requirement import (
     VerificationRequirementError,
 )
 from openhands.app_server.user_auth.user_auth import UserAuth
+from openhands.sdk.llm import LLM
+from openhands.sdk.settings import (
+    ConversationSettings,
+    OpenHandsAgentSettings,
+    VerificationSettings,
+)
 
 _EXPOSE = {'expose_secrets': True}
 

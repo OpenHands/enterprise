@@ -20,24 +20,6 @@ from typing import Annotated, Any, Literal, Sequence
 
 from fastmcp.mcp_config import MCPConfig
 from fastmcp.mcp_config import MCPConfig as SDKMCPConfig
-from openhands.sdk.llm import LLM
-from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
-from openhands.sdk.settings import (
-    ACPAgentSettings,
-    AgentSettingsConfig,
-    ConversationSettings,
-    OpenHandsAgentSettings,
-    apply_agent_settings_diff,
-    default_agent_settings,
-    validate_agent_settings,
-)
-from openhands.sdk.tool import Tool
-from openhands.sdk.tool.defaults import (
-    RETIRED_TOOL_SWITCHES,
-    drop_retired_tool_switches,
-    fold_retired_tool_switches,
-)
-from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -61,6 +43,24 @@ from openhands.app_server.settings.settings_editor import (
 from openhands.app_server.settings.verification_requirement import (
     OrgVerificationRequirement,
 )
+from openhands.sdk.llm import LLM
+from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
+from openhands.sdk.settings import (
+    ACPAgentSettings,
+    AgentSettingsConfig,
+    ConversationSettings,
+    OpenHandsAgentSettings,
+    apply_agent_settings_diff,
+    default_agent_settings,
+    validate_agent_settings,
+)
+from openhands.sdk.tool import Tool
+from openhands.sdk.tool.defaults import (
+    RETIRED_TOOL_SWITCHES,
+    drop_retired_tool_switches,
+    fold_retired_tool_switches,
+)
+from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 
 logger = logging.getLogger(__name__)
 

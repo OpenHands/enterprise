@@ -4,11 +4,6 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from openhands.sdk.settings import (
-    AgentSettingsConfig,
-    ConversationSettings,
-    OpenHandsAgentSettings,
-)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -34,6 +29,11 @@ from openhands.app_server.utils.llm import (
     MASKED_API_KEY,
     reject_openhands_api_key_as_llm_key,
     resolve_llm_base_url,
+)
+from openhands.sdk.settings import (
+    AgentSettingsConfig,
+    ConversationSettings,
+    OpenHandsAgentSettings,
 )
 from server.constants import LITE_LLM_API_URL, canonicalize_bundled_proxy_llm
 from storage.org import Org

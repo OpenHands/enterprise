@@ -5,11 +5,6 @@ from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from openhands.sdk.settings import (
-    ACPAgentSettings,
-    ConversationSettings,
-    OpenHandsAgentSettings,
-)
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +15,11 @@ from openhands.app_server.settings.provider_connections import (
     ProviderConnections,
 )
 from openhands.app_server.settings.settings_models import Settings
+from openhands.sdk.settings import (
+    ACPAgentSettings,
+    ConversationSettings,
+    OpenHandsAgentSettings,
+)
 from server.constants import ORG_SETTINGS_VERSION
 from server.routes.org_models import OrgConcurrentModificationError, OrgUpdate
 from storage.daily_sandbox_usage import DailySandboxUsage

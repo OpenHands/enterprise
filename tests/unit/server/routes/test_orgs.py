@@ -12,7 +12,6 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
-from openhands.sdk.settings import ConversationSettings, OpenHandsAgentSettings
 
 from openhands.app_server.settings.provider_connections import (
     ProviderConnectionNotFoundError,
@@ -22,6 +21,7 @@ from openhands.app_server.settings.verification_requirement import (
     VerificationRequirementError,
 )
 from openhands.app_server.user_auth import get_user_id
+from openhands.sdk.settings import ConversationSettings, OpenHandsAgentSettings
 from server.licensing.limits import OrgLimitReachedError
 from server.routes.org_models import (
     CannotModifySelfError,
@@ -5112,9 +5112,8 @@ async def test_user_usage_counts_conversations_in_the_requested_time_window(
 @pytest.mark.asyncio
 async def test_org_update_key_rotation_skips_acp_admin():
     """ACP settings have no ``llm``, so there is no managed key to rotate."""
-    from openhands.sdk.settings import ACPAgentSettings
-
     from openhands.app_server.settings.settings_models import Settings
+    from openhands.sdk.settings import ACPAgentSettings
     from server.routes.orgs import _maybe_rotate_managed_key_for_org_update
 
     settings_store = MagicMock()

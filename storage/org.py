@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from openhands.sdk.settings import ConversationSettings, validate_agent_settings
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from sqlalchemy import JSON, DateTime, String, false, func
 from sqlalchemy.ext.hybrid import hybrid_property
@@ -13,6 +12,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from openhands.app_server.settings.meta_profiles import OrgMetaProfiles
 from openhands.app_server.settings.settings_editor import SettingsOperation
 from openhands.app_server.settings.settings_models import SharedSettings
+from openhands.sdk.settings import ConversationSettings, validate_agent_settings
 from server.constants import DEFAULT_BILLING_MARGIN
 from storage.base import Base
 from storage.encrypt_utils import EncryptedJSON, decrypt_value, encrypt_value

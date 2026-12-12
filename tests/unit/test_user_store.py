@@ -1389,7 +1389,6 @@ def test_get_org_kwargs_for_migration_uses_minimal_org_defaults_for_custom_llm()
     # Use the SDK's current schema version - migration logic should always
     # output settings matching the SDK's expected schema, regardless of input version
     from openhands.sdk.settings import AGENT_SETTINGS_SCHEMA_VERSION
-
     from server.constants import (
         LITE_LLM_API_URL,
         ORG_SETTINGS_VERSION,

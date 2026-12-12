@@ -6,7 +6,6 @@ from copy import deepcopy
 from typing import Any, TypeVar
 
 from openhands.sdk.settings import OpenHandsAgentSettings, default_agent_settings
-
 from server.constants import get_default_llm_base_url, get_default_llm_model
 from server.org_defaults_config import get_org_defaults_condenser_config
 

@@ -15,15 +15,6 @@ from typing import Any, AsyncIterator
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, status
-from openhands.sdk.llm import LLM
-from openhands.sdk.profiles import (
-    ProfileReferenced,
-    cascade_rename,
-    delete_llm_profile,
-    find_referrers,
-    rename_llm_profile,
-)
-from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +35,15 @@ from openhands.app_server.settings.settings_models import (
 )
 from openhands.app_server.utils.llm import MASKED_API_KEY
 from openhands.app_server.utils.logger import openhands_logger as logger
+from openhands.sdk.llm import LLM
+from openhands.sdk.profiles import (
+    ProfileReferenced,
+    cascade_rename,
+    delete_llm_profile,
+    find_referrers,
+    rename_llm_profile,
+)
+from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
 from server import constants
 from server.constants import LITE_LLM_API_URL, canonicalize_bundled_proxy_llm
 from server.routes.org_models import OrgNotFoundError

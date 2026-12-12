@@ -3,10 +3,10 @@
 from unittest.mock import MagicMock
 
 import pytest
-from openhands.sdk.settings import ACPAgentSettings
 from pydantic import SecretStr, ValidationError
 
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
+from openhands.sdk.settings import ACPAgentSettings
 from server.constants import LITE_LLM_API_URL
 from server.routes.org_models import (
     MASKED_API_KEY,

@@ -8,18 +8,6 @@ from typing import Any, NamedTuple
 from uuid import UUID
 
 from fastapi import HTTPException
-from openhands.sdk.launch import AgentLaunchError, LaunchStoreError, resolve
-from openhands.sdk.llm import LLM
-from openhands.sdk.llm.utils.openhands_provider import (
-    canonicalize_openhands_llm_payload,
-    is_openhands_proxy_base_url,
-)
-from openhands.sdk.profiles import ProfileNotFound
-from openhands.sdk.settings import OpenHandsAgentSettings
-from openhands.sdk.tool.defaults import (
-    RETIRED_TOOL_SWITCHES,
-    drop_retired_tool_switches,
-)
 from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import joinedload
@@ -61,6 +49,18 @@ from openhands.app_server.settings.verification_requirement import (
 )
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.llm import is_openhands_model
+from openhands.sdk.launch import AgentLaunchError, LaunchStoreError, resolve
+from openhands.sdk.llm import LLM
+from openhands.sdk.llm.utils.openhands_provider import (
+    canonicalize_openhands_llm_payload,
+    is_openhands_proxy_base_url,
+)
+from openhands.sdk.profiles import ProfileNotFound
+from openhands.sdk.settings import OpenHandsAgentSettings
+from openhands.sdk.tool.defaults import (
+    RETIRED_TOOL_SWITCHES,
+    drop_retired_tool_switches,
+)
 from server import constants
 from server.auth.token_manager import TokenManager
 from server.constants import (

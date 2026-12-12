@@ -3,11 +3,11 @@ from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
-from openhands.sdk.settings import AGENT_SETTINGS_SCHEMA_VERSION
 from pydantic import SecretStr
 
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_models import Settings as DataSettings
+from openhands.sdk.settings import AGENT_SETTINGS_SCHEMA_VERSION
 
 _ACP_ROW = {'schema_version': 9, 'agent_kind': 'acp', 'acp_server': 'claude-code'}
 
@@ -2326,9 +2326,9 @@ async def test_llm_profiles_are_encrypted_at_rest(
     replicas, and backups. Mirrors the encryption invariant org and
     org_member already enforce on _llm_api_key.
     """
-    from openhands.sdk.llm import LLM
     from sqlalchemy import select, text
 
+    from openhands.sdk.llm import LLM
     from storage.user import User
 
     fixture = org_with_multiple_members_fixture
@@ -2923,9 +2923,9 @@ async def test_acp_switch_does_not_overwrite_org_llm_profiles(
     letting a member's save reach the org row would overwrite the connection
     with a placeholder.
     """
-    from openhands.sdk.llm import LLM
     from sqlalchemy import select
 
+    from openhands.sdk.llm import LLM
     from storage.org import Org
 
     fixture = org_with_multiple_members_fixture
@@ -3287,7 +3287,6 @@ async def test_save_over_a_row_from_an_older_sdk_keeps_it_loadable(
 
     from openhands.sdk.tool import SUB_AGENT_TOOL_NAME
     from openhands.sdk.tool.defaults import RETIRED_TOOL_SWITCHES, selects_tool
-
     from storage.org import Org
     from storage.org_member import OrgMember
 
@@ -3397,13 +3396,13 @@ async def _seed_custom_member_with_managed_agent_profile(
 ) -> str:
     """OHE-3852: the admin's slot holds an OpenRouter key (``has_custom``) while
     their active Agent Profile references the managed ``Default`` profile."""
+    from sqlalchemy import select, text
+
+    from openhands.app_server.settings.agent_profiles import AgentProfiles
     from openhands.sdk.profiles import (
         OpenHandsAgentProfile,
         save_profile_preserving_identity,
     )
-    from sqlalchemy import select, text
-
-    from openhands.app_server.settings.agent_profiles import AgentProfiles
     from storage.org import Org
     from storage.org_member import OrgMember
 
@@ -3683,7 +3682,6 @@ async def test_rotate_managed_llm_key_replaces_custom_key_for_managed_launch_llm
     """``replace_custom_key`` mints a managed key over a custom slot, classified
     by the launch LLM rather than the member's BYOR active profile."""
     from openhands.sdk.llm import LLM
-
     from storage.saas_settings_store import ManagedLlmKeyStatus
 
     fixture = org_with_multiple_members_fixture
@@ -3723,7 +3721,6 @@ async def test_rotate_managed_llm_key_reuses_key_a_concurrent_start_minted(
     """A start that lost the race to replace the custom key gets the managed key
     the winner persisted instead of rotating it out from under that sandbox."""
     from openhands.sdk.llm import LLM
-
     from storage.saas_settings_store import ManagedLlmKeyStatus
 
     fixture = org_with_multiple_members_fixture

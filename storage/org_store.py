@@ -5,18 +5,6 @@ from datetime import timezone
 from typing import Any, Optional
 from uuid import UUID
 
-from openhands.sdk.llm.llm import LLM
-from openhands.sdk.llm.utils.openhands_provider import is_openhands_proxy_base_url
-from openhands.sdk.settings import (
-    AgentSettingsConfig,
-    ConversationSettings,
-    apply_agent_settings_diff,
-)
-from openhands.sdk.tool.defaults import (
-    RETIRED_TOOL_SWITCHES,
-    fold_retired_tool_switches,
-    resolve_tool_specs,
-)
 from pydantic import SecretStr
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -48,6 +36,18 @@ from openhands.app_server.settings.verification_requirement import (
 )
 from openhands.app_server.utils.llm import is_openhands_model
 from openhands.app_server.utils.logger import openhands_logger as logger
+from openhands.sdk.llm.llm import LLM
+from openhands.sdk.llm.utils.openhands_provider import is_openhands_proxy_base_url
+from openhands.sdk.settings import (
+    AgentSettingsConfig,
+    ConversationSettings,
+    apply_agent_settings_diff,
+)
+from openhands.sdk.tool.defaults import (
+    RETIRED_TOOL_SWITCHES,
+    fold_retired_tool_switches,
+    resolve_tool_specs,
+)
 from server import constants
 from server.constants import (
     DEFAULT_V1_ENABLED,

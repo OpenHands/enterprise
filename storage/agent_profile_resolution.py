@@ -16,11 +16,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal
 
-from openhands.sdk.launch import AgentLaunchError, LaunchStores
-from openhands.sdk.llm.utils.openhands_provider import (
-    canonicalize_openhands_llm_payload,
-)
-from openhands.sdk.mcp.config import MCPServer
 from pydantic import SecretStr, ValidationError
 
 from openhands.app_server.settings.agent_profiles import AgentProfiles
@@ -35,6 +30,11 @@ from openhands.app_server.settings.settings_models import (
     agent_llm,
 )
 from openhands.app_server.utils.logger import openhands_logger as logger
+from openhands.sdk.launch import AgentLaunchError, LaunchStores
+from openhands.sdk.llm.utils.openhands_provider import (
+    canonicalize_openhands_llm_payload,
+)
+from openhands.sdk.mcp.config import MCPServer
 from server.constants import LITE_LLM_API_URL, canonicalize_bundled_proxy_llm
 from storage.mcp_config import coerce_persisted_mcp_config
 from storage.org import OrganizationSettings
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
     from openhands.sdk.llm import LLM
     from openhands.sdk.profiles import AgentProfile
     from openhands.sdk.utils.cipher import Cipher
-
     from storage.org import Org
     from storage.org_member import OrgMember
 
