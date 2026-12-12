@@ -13,7 +13,7 @@ from typing import Any, AsyncGenerator
 from uuid import UUID
 
 from fastapi import Request
-from sqlalchemy import ColumnElement, and_, case, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.sandbox.sandbox_models import AGENT_SERVER, SandboxInfo
@@ -41,16 +41,7 @@ from storage.org_user_budget_override import OrgUserBudgetOverride
 from storage.stored_conversation_cost_event import StoredConversationCostEvent
 from storage.stored_conversation_metadata import StoredConversationMetadata
 from storage.stored_conversation_metadata_saas import StoredConversationMetadataSaas
-from storage.user import ACCOUNT_TYPE_HUMAN, User
-
-# Valid sort fields
-VALID_SORT_FIELDS = {
-    'created_at': StoredConversationMetadata.created_at,
-    'updated_at': StoredConversationMetadata.last_updated_at,
-    'llm_model': StoredConversationMetadata.llm_model,
-    'accumulated_cost': StoredConversationMetadata.accumulated_cost,
-    'title': StoredConversationMetadata.title,
-}
+from storage.user import User
 
 # Time window options (in days)
 TIME_WINDOW_OPTIONS = {
@@ -87,6 +78,22 @@ def _agent_label_expression(llm_model: Any) -> Any:
         ),
         else_=StoredConversationMetadata.agent_kind,
     )
+
+
+VALID_SORT_FIELDS: dict[str, Any] = {
+    'created_at': StoredConversationMetadata.created_at,
+    'updated_at': StoredConversationMetadata.last_updated_at,
+    'llm_model': StoredConversationMetadata.llm_model,
+    'accumulated_cost': StoredConversationMetadata.accumulated_cost,
+    'title': StoredConversationMetadata.title,
+    'user_email': User.email,
+    'total_tokens': func.coalesce(StoredConversationMetadata.prompt_tokens, 0)
+    + func.coalesce(StoredConversationMetadata.completion_tokens, 0),
+    'duration': StoredConversationMetadata.last_updated_at
+    - StoredConversationMetadata.created_at,
+    'agent': _agent_label_expression(StoredConversationMetadata.llm_model),
+    'trigger': StoredConversationMetadata.trigger,
+}
 
 
 MAX_SANDBOX_STATUS_FILTER_ROWS = 5000
@@ -141,14 +148,6 @@ class OrgConversationFilterError(ValueError):
         super().__init__(message)
         self.error_code = error_code
         self.message = message
-
-
-def _humans_only() -> ColumnElement[bool]:
-    """Keep people in per-user usage views; leave service accounts out.
-
-    A service account has no email or login, so it would show as "Unknown".
-    """
-    return User.account_type == ACCOUNT_TYPE_HUMAN
 
 
 @dataclass
@@ -307,7 +306,7 @@ class OrgConversationService:
         Args:
             org_id: The organization ID
             search: Search text matching conversation name, creator name, email, or sandbox ID
-            sort_by: Field to sort by (created_at, updated_at, llm_model, accumulated_cost, title)
+            sort_by: Field to sort by (a key of VALID_SORT_FIELDS)
             sort_order: Sort order ('desc' or 'asc')
             execution_status: Filter by execution status values
             sandbox_status: Filter by sandbox status values
@@ -366,10 +365,13 @@ class OrgConversationService:
         sort_column = VALID_SORT_FIELDS.get(
             sort_by, StoredConversationMetadata.last_updated_at
         )
-        if sort_order.lower() == 'asc':
-            query = query.order_by(sort_column.asc().nullslast())
-        else:
-            query = query.order_by(sort_column.desc().nullslast())
+        direction = 'asc' if sort_order.lower() == 'asc' else 'desc'
+        # The tiebreaker keeps OFFSET pagination from skipping or repeating
+        # rows that share a sort value.
+        query = query.order_by(
+            getattr(sort_column, direction)().nullslast(),
+            getattr(StoredConversationMetadata.conversation_id, direction)(),
+        )
 
         pagination_accurate = not (sandbox_status and not self.sandbox_service)
         sandbox_info_map: dict[str, SandboxInfo | None] = {}
@@ -960,7 +962,7 @@ class OrgConversationService:
 
     async def _get_team_usage(
         self, base_filter: list, cutoff: datetime
-    ) -> dict[str, tuple[int, int, str | None, str | None]]:
+    ) -> dict[str, tuple[int, int, str | None, str | None, str]]:
         """Per-user conversation and token usage on spend time."""
         merged: dict[str, list] = {}
 
@@ -969,6 +971,8 @@ class OrgConversationService:
                 StoredConversationMetadataSaas.user_id,
                 User.email,
                 User.git_user_name,
+                User.display_name,
+                User.account_type,
                 func.count(func.distinct(StoredConversationCostEvent.conversation_id)),
                 func.coalesce(
                     func.sum(
@@ -993,12 +997,13 @@ class OrgConversationService:
             )
             .outerjoin(User, StoredConversationMetadataSaas.user_id == User.id)
             .where(*base_filter)
-            .where(_humans_only())
             .where(StoredConversationCostEvent.occurred_at >= cutoff)
             .group_by(
                 StoredConversationMetadataSaas.user_id,
                 User.email,
                 User.git_user_name,
+                User.display_name,
+                User.account_type,
             )
         )
         legacy_query = (
@@ -1006,6 +1011,8 @@ class OrgConversationService:
                 StoredConversationMetadataSaas.user_id,
                 User.email,
                 User.git_user_name,
+                User.display_name,
+                User.account_type,
                 func.count(StoredConversationMetadata.conversation_id),
                 func.coalesce(
                     func.sum(
@@ -1023,7 +1030,6 @@ class OrgConversationService:
             )
             .outerjoin(User, StoredConversationMetadataSaas.user_id == User.id)
             .where(*base_filter)
-            .where(_humans_only())
             .where(StoredConversationMetadata.created_at >= cutoff)
             .where(
                 ~select(StoredConversationCostEvent.id)
@@ -1037,16 +1043,23 @@ class OrgConversationService:
                 StoredConversationMetadataSaas.user_id,
                 User.email,
                 User.git_user_name,
+                User.display_name,
+                User.account_type,
             )
         )
         for query in (ledger_query, legacy_query):
             result = await self.db_session.execute(query)
             for row in result.all():
-                entry = merged.setdefault(str(row[0]), [0, 0, row[1], row[2]])
-                entry[0] += int(row[3] or 0)
-                entry[1] += int(row[4] or 0)
+                # display_name is set for service accounts only.
+                entry = merged.setdefault(
+                    str(row[0]), [0, 0, row[1], row[3] or row[2], row[4]]
+                )
+                entry[0] += int(row[5] or 0)
+                entry[1] += int(row[6] or 0)
 
-        return {key: (val[0], val[1], val[2], val[3]) for key, val in merged.items()}
+        return {
+            key: (val[0], val[1], val[2], val[3], val[4]) for key, val in merged.items()
+        }
 
     async def _get_agent_usage(
         self, base_filter: list, cutoff: datetime
@@ -1205,13 +1218,15 @@ class OrgConversationService:
         active_users = len(team_stats)
         total_team_convs = sum(entry[0] for entry in team_stats.values())
         team_usage = []
-        for user_id, (conv_count, tokens, email, git_user_name) in team_stats.items():
+        for user_id, usage in team_stats.items():
+            conv_count, tokens, email, user_name, account_type = usage
             pct = (conv_count / total_team_convs * 100) if total_team_convs > 0 else 0
             team_usage.append(
                 TeamUsageData(
                     user_id=user_id,
                     user_email=email,
-                    user_name=git_user_name,
+                    user_name=user_name,
+                    account_type=account_type,
                     conversation_count=conv_count,
                     total_tokens=tokens,
                     percentage=round(pct, 1),
@@ -1402,6 +1417,8 @@ class OrgConversationService:
                 StoredConversationMetadataSaas.user_id,
                 User.email,
                 User.git_user_name,
+                User.display_name,
+                User.account_type,
                 User.first_login_at,
                 User.last_login_at,
                 func.count(
@@ -1436,11 +1453,12 @@ class OrgConversationService:
             )
             .outerjoin(User, StoredConversationMetadataSaas.user_id == User.id)
             .where(*base_filter)
-            .where(_humans_only())
             .group_by(
                 StoredConversationMetadataSaas.user_id,
                 User.email,
                 User.git_user_name,
+                User.display_name,
+                User.account_type,
                 User.first_login_at,
                 User.last_login_at,
             )
@@ -1547,7 +1565,9 @@ class OrgConversationService:
                 OrgUserUsageRow(
                     user_id=str(row.user_id),
                     user_email=row.email,
-                    user_name=row.git_user_name,
+                    # display_name is set for service accounts only.
+                    user_name=row.display_name or row.git_user_name,
+                    account_type=row.account_type,
                     conversation_count=int(row.conversation_count or 0),
                     first_conversation_at=row.first_conversation_at,
                     last_conversation_at=row.last_conversation_at,
@@ -1716,6 +1736,16 @@ class OrgConversationService:
                     metadata.execution_status = previous_status
                     await self.db_session.commit()
                     raise
+
+                # The sandbox reports its conversation paused while it unloads.
+                await self.db_session.execute(
+                    update(StoredConversationMetadata)
+                    .where(
+                        StoredConversationMetadata.conversation_id == conversation_id
+                    )
+                    .values(execution_status='deleting')
+                )
+                await self.db_session.commit()
 
                 logger.info(
                     'Stopping sandbox for org conversation',

@@ -11,12 +11,16 @@ import {
 } from "#/types/org";
 import { Settings, MarketplaceRegistration, Provider } from "#/types/settings";
 import { openHands } from "../open-hands-axios";
-import { CustomSecretPage } from "#/api/secrets-service.types";
+import {
+  CustomSecretPage,
+  SecretDeliverySettings,
+} from "#/api/secrets-service.types";
 import {
   OrgMcpServerCreate,
   OrgMcpServerPage,
   OrgMcpServerUpdate,
 } from "#/api/org-mcp-servers.types";
+import { randomUUID } from "#/utils/random-uuid";
 
 type OrganizationSettingsResponse = Pick<
   Settings,
@@ -24,6 +28,7 @@ type OrganizationSettingsResponse = Pick<
   | "conversation_settings"
   | "search_api_key"
   | "llm_api_key_set"
+  | "require_verification_confirmation"
 >;
 
 export type OrganizationAppSettingsResponse = {
@@ -78,14 +83,17 @@ export const organizationService = {
 
   updateOrganization: async ({
     orgId,
-    name,
+    ...update
   }: {
     orgId: string;
-    name: string;
+    name?: string;
+    enable_shared_conversation_discovery?: boolean;
+    /** An empty string clears the default. */
+    default_sandbox_spec_name?: string;
   }) => {
     const { data } = await openHands.patch<Organization>(
       `/api/organizations/${orgId}`,
-      { name },
+      update,
     );
     return data;
   },
@@ -107,7 +115,6 @@ export const organizationService = {
   }) => {
     const params = new URLSearchParams();
 
-    // Calculate offset from page number (page_id is offset-based)
     const offset = (page - 1) * limit;
     params.set("page_id", String(offset));
     params.set("limit", String(limit));
@@ -305,7 +312,6 @@ export const organizationService = {
     return data;
   },
 
-  // Organization Conversation APIs
   getConversationStats: async ({ orgId }: { orgId: string }) => {
     const { data } = await openHands.get<OrgConversationStats>(
       `/api/organizations/${orgId}/conversations/stats`,
@@ -572,7 +578,6 @@ export const organizationService = {
     return `/api/organizations/${orgId}/conversations/export?${params.toString()}`;
   },
 
-  // ---- Organization-shared secrets ----
   // Org-shared secrets are usable by all org members but can only be
   // created/edited/deleted by admins/owners (MANAGE_ORG_SECRETS). The
   // value is write-once and never read back by anyone.
@@ -585,7 +590,11 @@ export const organizationService = {
 
   createOrgSecret: async (
     orgId: string,
-    payload: { name: string; value: string; description?: string },
+    payload: {
+      name: string;
+      value: string;
+      description?: string;
+    } & Partial<SecretDeliverySettings>,
   ) => {
     const { status } = await openHands.post(
       `/api/organizations/${orgId}/secrets`,
@@ -606,6 +615,38 @@ export const organizationService = {
     return status === 200;
   },
 
+  // updateOrgSecret never changes how the secret reaches sandboxes.
+  updateOrgSecretDelivery: async (
+    orgId: string,
+    secretName: string,
+    delivery: SecretDeliverySettings,
+  ) => {
+    await openHands.put(
+      `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}/delivery`,
+      delivery,
+    );
+  },
+
+  // updateOrgSecret never changes the value. A replacement is conditional on
+  // the version read just before it, so a concurrent one is rejected (409).
+  // With proxyHosts the secret is delivered through the secret proxy to those
+  // hosts from the same write on: the only way to add an approved host.
+  replaceOrgSecretValue: async (
+    orgId: string,
+    secretName: string,
+    value: string,
+    proxyHosts?: string[],
+  ) => {
+    const url = `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}`;
+    const { data } = await openHands.get<{ version: string }>(`${url}/version`);
+    await openHands.put(`${url}/value`, {
+      value,
+      expected_version: data.version,
+      request_id: randomUUID(),
+      proxy_hosts: proxyHosts,
+    });
+  },
+
   deleteOrgSecret: async (orgId: string, secretName: string) => {
     const { status } = await openHands.delete(
       `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}`,
@@ -613,7 +654,6 @@ export const organizationService = {
     return status === 200;
   },
 
-  // ---- Organization MCP server listings (OHE-3091) ----
   // Every member reads them (credentials masked) and launches with them;
   // only admins/owners (MANAGE_ORG_MCP) create, edit or delete them.
   getOrgMcpServers: async (orgId: string) => {
@@ -668,7 +708,6 @@ export const organizationService = {
   },
 };
 
-// Types for org conversation APIs
 interface OrgConversationStats {
   active_conversations: number;
   running_runtimes: number;
@@ -700,6 +739,7 @@ interface OrgUserUsageRow {
   user_id: string;
   user_email: string | null;
   user_name: string | null;
+  account_type?: "human" | "service";
   conversation_count: number;
   first_conversation_at: string | null;
   last_conversation_at: string | null;
@@ -813,6 +853,7 @@ interface OrgBudgetSettings {
   reset_day: number;
   slack_channel: string | null;
   slack_team_id: string | null;
+  limit_reached_instructions?: string | null;
   default_user_monthly_limit: number | null;
   cycle_start_at: string;
   cycle_end_at: string;
@@ -836,6 +877,7 @@ interface OrgBudgetSettingsUpdate {
   default_user_monthly_limit?: number | null;
   slack_channel?: string | null;
   slack_team_id?: string | null;
+  limit_reached_instructions?: string | null;
   thresholds?:
     | {
         percentage: number;

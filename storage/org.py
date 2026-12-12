@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from pydantic import SecretStr
-from sqlalchemy import JSON, DateTime, String
+from sqlalchemy import JSON, DateTime, String, false, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
@@ -72,7 +72,31 @@ class Org(Base):
     # Source of truth for BYOR/OpenHands LLM key export entitlement.
     # Set by completed billing sessions or when positive org credits are detected.
     byor_export_enabled: Mapped[bool] = mapped_column(nullable=False, default=False)
+    # Org opt-in for the cross-user conversation usage detail endpoint; the
+    # roles eligible to read it are still fixed in code.
+    enable_conversation_usage_detail: Mapped[bool] = mapped_column(
+        nullable=False, server_default=false()
+    )
+    # Org Admin switch for the Shared Conversations list ("Discover shared
+    # conversations" on Settings > Organization), on for every org by default.
+    enable_shared_conversation_discovery: Mapped[bool] = mapped_column(
+        nullable=False, server_default=true()
+    )
+    # Org Admin switch "Require confirmation" (Organization Defaults >
+    # Verification), off by default. While on, the org's own
+    # ``conversation_settings.confirmation_mode`` / ``security_analyzer`` are a
+    # floor no member's settings may weaken (see
+    # ``openhands.app_server.settings.verification_requirement``). A column,
+    # not a key in ``conversation_settings``, so the member merge and the
+    # org-default fan-out to member rows can never carry it.
+    require_verification_confirmation: Mapped[bool] = mapped_column(
+        nullable=False, server_default=false()
+    )
     sandbox_grouping_strategy: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Name of the sandbox spec used for this org's new sandboxes, unless the
+    # user picked another. Must be a spec the org may use (see
+    # storage.sandbox_spec_access).
+    default_sandbox_spec_name: Mapped[str | None] = mapped_column(String, nullable=True)
     # NULL inherits the deployment-wide daily sandbox limit.
     # Set to -1 to exempt this org from daily sandbox limits entirely
     # (for paying SaaS customers). Any other integer is the org-specific limit.

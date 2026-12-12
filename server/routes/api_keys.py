@@ -14,8 +14,14 @@ from openhands.app_server.user_auth import (
     reject_service_account,
 )
 from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.logger import openhands_logger as logger
-from server.auth.authorization import get_user_super_role
+from server.auth.access_levels import ACCESS_LEVELS, FULL_ACCESS
+from server.auth.authorization import (
+    get_user_org_role,
+    get_user_super_role,
+    has_permission,
+)
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import BYOR_KEY_ALIAS_PATTERN
@@ -145,6 +151,15 @@ class ApiKeyCreate(BaseModel):
     # header or, as a fallback, the caller's ``user.current_org_id``. When
     # set, the caller must be a member of the requested org.
     org_id: UUID | None = None
+    # Access level of the key (see ``server/auth/access_levels.py``). Omitted
+    # or ``full_access`` creates a key that can do everything its owner can.
+    token_role: str | None = None
+
+    @field_validator('token_role')
+    def validate_token_role(cls, v):
+        if v is not None and v != FULL_ACCESS and v not in ACCESS_LEVELS:
+            raise ValueError('Unknown access level')
+        return v
 
     @field_validator('expires_at')
     def validate_expiration(cls, v):
@@ -172,6 +187,7 @@ class ApiKeyResponse(BaseModel):
     expires_at: datetime | None = None
     # ``None`` denotes an unbound key (scoped per-request via ``X-Org-Id``).
     org_id: UUID | None = None
+    token_role: str = FULL_ACCESS
 
 
 class ApiKeyCreateResponse(ApiKeyResponse):
@@ -249,7 +265,43 @@ def api_key_to_response(key: ApiKey) -> ApiKeyResponse:
         not_before=key.not_before,
         expires_at=key.expires_at,
         org_id=key.org_id,
+        token_role=key.token_role or FULL_ACCESS,
     )
+
+
+async def _require_role_for_access_level(
+    user_id: str, token_role: str, org_id: UUID
+) -> None:
+    """Answer 403 when the caller's role cannot use the access level.
+
+    A key never does more than its owner's role allows, so such a key would
+    be refused on every route the level adds.
+    """
+    required = ACCESS_LEVELS[token_role].required_permission
+    if required is None:
+        return
+    role = await get_user_org_role(user_id, org_id)
+    if role and has_permission(role, required):
+        return
+    super_role = await get_user_super_role(user_id)
+    if super_role and has_permission(super_role, required, is_super=True):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=f"Your role cannot create a key with access level '{token_role}'",
+    )
+
+
+async def refuse_customer_gateway_org(
+    effective_org_id: UUID = EFFECTIVE_ORG_ID,
+) -> None:
+    """Platform-inference keys are not exported for an org whose inference goes through
+    its own gateway, whatever the caller (browser, API key, automation)."""
+    if await customer_gateway_hooks.gateway_enabled_for_org(effective_org_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='LLM key export is disabled: this organization uses its own inference gateway',
+        )
 
 
 @api_router.get('/llm/byor/permitted', tags=['Keys'])
@@ -259,6 +311,8 @@ async def check_byor_permitted(
 ) -> ByorPermittedResponse:
     """Check if BYOR key export is permitted for the request's effective org."""
     try:
+        if await customer_gateway_hooks.gateway_enabled_for_org(effective_org_id):
+            return ByorPermittedResponse(permitted=False)
         permitted = await OrgService.check_byor_export_enabled(
             user_id, org_id=effective_org_id
         )
@@ -323,6 +377,12 @@ async def create_api_key(
                     detail='User is not a member of the requested organization',
                 )
 
+    token_role = None if key_data.token_role == FULL_ACCESS else key_data.token_role
+    if token_role is not None:
+        await _require_role_for_access_level(
+            user_id, token_role, target_org_id or effective_org_id
+        )
+
     try:
         api_key = await api_key_store.create_api_key(
             user_id,
@@ -334,6 +394,7 @@ async def create_api_key(
             # unbound, the supplied UUID, or the effective org when omitted)
             # so disable the store's current-org fallback.
             use_current_org_fallback=False,
+            token_role=token_role,
         )
         # Look up the row we just inserted so the response reflects the
         # persisted ``org_id`` (which may be ``None`` for unbound keys).
@@ -364,6 +425,7 @@ async def create_api_key(
                     not_before=key.not_before,
                     expires_at=key.expires_at,
                     org_id=key.org_id,
+                    token_role=token_role or FULL_ACCESS,
                 )
     except HTTPException:
         raise
@@ -620,6 +682,16 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail='Sandbox has no owning user',
         )
+    if (
+        customer_gateway_hooks.deployment_switch_on()
+        and await customer_gateway_hooks.gateway_enabled_for_org(
+            sandbox.credential_org_id
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='Managed LLM keys are not issued to customer-gateway sandboxes',
+        )
 
     try:
         settings_store = await SaasSettingsStore.get_instance(user_id)
@@ -643,7 +715,12 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
 
 
 @api_router.get(
-    '/llm/byor', tags=['Keys'], dependencies=[Depends(reject_service_account)]
+    '/llm/byor',
+    tags=['Keys'],
+    dependencies=[
+        Depends(reject_service_account),
+        Depends(refuse_customer_gateway_org),
+    ],
 )
 async def get_llm_api_key_for_byor(
     user_id: str = Depends(get_user_id),
@@ -724,7 +801,10 @@ async def get_llm_api_key_for_byor(
 @api_router.post(
     '/llm/byor/refresh',
     tags=['Keys'],
-    dependencies=[Depends(reject_service_account)],
+    dependencies=[
+        Depends(reject_service_account),
+        Depends(refuse_customer_gateway_org),
+    ],
 )
 async def refresh_llm_api_key_for_byor(
     user_id: str = Depends(get_user_id),

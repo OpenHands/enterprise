@@ -27,7 +27,17 @@ from openhands.app_server.settings.provider_connections import ProviderConnectio
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_store import SettingsStore
 from openhands.app_server.user.user_models import NamedOAuthSecret, NamedOAuthSecrets
-from openhands.app_server.user_auth.user_auth import AuthType, UserAuth
+from openhands.app_server.user_auth.user_auth import (
+    AuthType,
+    GitProviderSelection,
+    UserAuth,
+)
+from server.auth.access_levels import (
+    SANDBOXES_CONNECT,
+    enforce_access_level,
+    has_scope,
+    narrow_permissions,
+)
 from server.auth.auth_error import (
     AuthError,
     BearerTokenError,
@@ -47,11 +57,13 @@ from server.auth.constants import (
     is_oauth_v2_login_enabled,
 )
 from server.auth.cookie_chunking import read_chunked_cookie
+from server.auth.terms_of_service import session_predates_current_tos
 from server.auth.token_manager import TokenManager
 from server.logger import logger
 from server.rate_limit import RateLimiter, create_redis_rate_limiter
 from server.utils.rate_limit_utils import RATE_LIMIT_AUTH_WINDOWS
 from storage.api_key_store import ApiKeyStore
+from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import GIT_PROVIDER_TYPES
 from storage.auth_tokens import AuthTokens
 from storage.database import a_session_maker
@@ -80,6 +92,9 @@ def _is_transient_keycloak_error(exc: BaseException) -> bool:
     return isinstance(exc, KeycloakConnectionError)
 
 
+GITHUB_COM_HOST = 'github.com'
+
+
 def _idp_token_host(
     idp_type: ProviderType, host: str | None, provider_host: str | None = None
 ) -> str | None:
@@ -87,8 +102,10 @@ def _idp_token_host(
 
     A host the user stored with their own token wins. Otherwise a GitLab token
     belongs to the host of the provider it came from (``provider_host``), since
-    an install can configure several GitLab hosts. Any other provider gets the
-    install's deployment-wide host, so the frontend addresses repositories on it.
+    an install can configure several GitLab hosts. A GitHub token on a
+    self-managed server (GitHub Enterprise Server) does too; ``github.com`` needs
+    no host. Any other provider gets the install's deployment-wide host, so the
+    frontend addresses repositories on it.
     GitLab always gets one (``gitlab.com`` included): the same provider name
     covers the hosted service and self-managed instances, so a missing host
     would read as the hosted service.
@@ -99,6 +116,8 @@ def _idp_token_host(
         return BITBUCKET_DATA_CENTER_HOST or None
     if idp_type == ProviderType.GITLAB:
         return provider_host or GITLAB_HOST or None
+    if idp_type == ProviderType.GITHUB and provider_host != GITHUB_COM_HOST:
+        return provider_host
     return None
 
 
@@ -155,6 +174,8 @@ class SaasUserAuth(UserAuth):
     api_key_org_id: UUID | None = None  # Org bound to the API key used for auth
     api_key_id: int | None = None
     api_key_name: str | None = None
+    # Access level of the API key; None means full access.
+    api_key_token_role: str | None = None
     # Organization context fields - populated lazily via get_org_info()
     _org_id: str | None = None
     _org_name: str | None = None
@@ -173,9 +194,17 @@ class SaasUserAuth(UserAuth):
     _effective_org_id_resolved: bool = False
     # Cached result of `get_provider_connections()`; org-scoped.
     _provider_connections: ProviderConnections | None = None
+    # `get_provider_tokens(git_provider_id)` results, by id; org-scoped like
+    # `provider_tokens`.
+    _scoped_provider_tokens: dict[int, PROVIDER_TOKEN_TYPE] = field(
+        default_factory=dict, repr=False
+    )
 
     def is_service_account(self) -> bool:
         return self.account_type == ACCOUNT_TYPE_SERVICE
+
+    def allows_sandbox_credentials(self) -> bool:
+        return has_scope(self.api_key_token_role, SANDBOXES_CONNECT)
 
     def get_api_key_org_id(self) -> UUID | None:
         """Get the organization ID bound to the API key used for authentication.
@@ -207,6 +236,7 @@ class SaasUserAuth(UserAuth):
         self._resolved_settings = None
         self._secrets = None
         self.provider_tokens = None
+        self._scoped_provider_tokens = {}
         self._org_id = None
         self._org_name = None
         self._role = None
@@ -854,8 +884,8 @@ class SaasUserAuth(UserAuth):
         mapping.
         """
         from server.auth.oauth_v2_refresh import (
-            get_gitlab_host,
             get_permitted_drift_seconds,
+            get_provider_host,
             make_refresh_callback,
         )
         from storage.auth_provider_details import OAuthProviderDetails
@@ -889,7 +919,7 @@ class SaasUserAuth(UserAuth):
                     host = None
                     if user_secrets and idp_type in user_secrets.provider_tokens:
                         host = user_secrets.provider_tokens[idp_type].host
-                    host = _idp_token_host(idp_type, host, get_gitlab_host(provider))
+                    host = _idp_token_host(idp_type, host, get_provider_host(provider))
 
                     token = await store.get_valid_access_token(
                         permitted_drift_seconds=get_permitted_drift_seconds(provider),
@@ -937,7 +967,7 @@ class SaasUserAuth(UserAuth):
         only. A provider whose read fails is left to the ``auth_tokens`` loop, so
         this path never needs the Keycloak offline session.
         """
-        from server.auth.oauth_v2_refresh import get_gitlab_host
+        from server.auth.oauth_v2_refresh import get_provider_host
         from storage.auth_provider_details import OAuthProviderDetails
         from storage.auth_provider_store import AuthProviderStore
         from storage.oauth_token_store import OAuthTokenStore
@@ -965,18 +995,22 @@ class SaasUserAuth(UserAuth):
             host = None
             if user_secrets and idp_type in user_secrets.provider_tokens:
                 host = user_secrets.provider_tokens[idp_type].host
-            host = _idp_token_host(idp_type, host, get_gitlab_host(provider))
+            host = _idp_token_host(idp_type, host, get_provider_host(provider))
             provider_tokens[idp_type] = ProviderToken(
                 token=SecretStr(token), user_id=None, host=host
             )
         return provider_tokens
 
-    async def get_named_oauth_secrets(self) -> NamedOAuthSecrets | None:
+    async def get_named_oauth_secrets(
+        self, git_provider_id: int | None = None
+    ) -> NamedOAuthSecrets | None:
         """Secrets named by ``OAuthProviderDetails.named_secret`` for the
         providers this user linked. ``None`` unless OAuth v2 login is enabled.
 
         When several linked rows share a name, the first in
-        ``AuthProviderStore.get_linked_oauth_providers`` order wins.
+        ``AuthProviderStore.get_linked_oauth_providers`` order wins, except that
+        the row ``git_provider_id`` names (a conversation's git provider) comes
+        first.
         """
         if not is_oauth_v2_login_enabled():
             return None
@@ -992,14 +1026,20 @@ class SaasUserAuth(UserAuth):
         except ValueError:
             return result
         seen_names: set[str] = set()
-        for provider in await AuthProviderStore().get_linked_oauth_providers(user_uuid):
+        linked = await AuthProviderStore().get_linked_oauth_providers(user_uuid)
+        linked.sort(key=lambda provider: provider.id != git_provider_id)
+        for provider in linked:
             details = provider.details
             if not isinstance(details, OAuthProviderDetails):
                 continue
             if details.provider_type in GIT_PROVIDER_TYPES:
                 result.linked_provider_types.add(details.provider_type)
             name = details.named_secret
-            if not name or details.legacy_keycloak_type or name in seen_names:
+            if (
+                not name
+                or details.legacy_keycloak_git_provider_id is not None
+                or name in seen_names
+            ):
                 continue
             seen_names.add(name)
             result.secrets.append(
@@ -1033,7 +1073,7 @@ class SaasUserAuth(UserAuth):
         if (
             not isinstance(details, OAuthProviderDetails)
             or not details.named_secret
-            or details.legacy_keycloak_type
+            or details.legacy_keycloak_git_provider_id is not None
         ):
             return None
         try:
@@ -1051,9 +1091,152 @@ class SaasUserAuth(UserAuth):
             )
             return None
 
-    async def get_provider_tokens(self) -> PROVIDER_TOKEN_TYPE | None:
+    async def _get_linked_git_provider(
+        self, git_provider_id: int
+    ) -> tuple[AuthProvider, ProviderType]:
+        """The git provider row ``git_provider_id`` names and its type, if this
+        user linked it.
+
+        An unknown row, a row that is not a git provider and a row this user
+        has no ``oauth_tokens`` for all answer 404, so ids cannot be probed.
+        """
+        from storage.auth_provider_details import OAuthProviderDetails
+        from storage.auth_provider_store import AuthProviderStore
+        from storage.oauth_token_store import OAuthTokenStore
+
+        try:
+            user_uuid = UUID(self.user_id)
+        except ValueError as exc:
+            raise AuthError('Invalid user identity') from exc
+        provider = await AuthProviderStore().get_by_id(git_provider_id)
+        details = provider.details if provider else None
+        if (
+            provider is None
+            or not isinstance(details, OAuthProviderDetails)
+            or details.provider_type not in GIT_PROVIDER_TYPES
+            or await OAuthTokenStore(
+                user_id=user_uuid, oauth_provider_id=provider.id
+            ).get_raw()
+            is None
+        ):
+            raise HTTPException(
+                status_code=404, detail=f'Unknown git provider {git_provider_id}'
+            )
+        return provider, details.provider_type
+
+    async def select_git_provider(
+        self, git_provider: ProviderType | None, git_provider_id: int | None
+    ) -> GitProviderSelection:
+        """Resolve the git provider a request names.
+
+        With OAuth v2 login on and an id, the id must name a git provider this
+        user linked, and ``git_provider`` must be its type when given; the type
+        is taken from the row otherwise. Without the flag the id is ignored.
+        """
+        if git_provider_id is None or not is_oauth_v2_login_enabled():
+            return GitProviderSelection(git_provider=git_provider)
+        provider, provider_type = await self._get_linked_git_provider(git_provider_id)
+        if git_provider is not None and git_provider != provider_type:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f'Git provider {git_provider_id} is a {provider_type.value} '
+                    f'provider, not {git_provider.value}'
+                ),
+            )
+        return GitProviderSelection(
+            git_provider=provider_type, git_provider_id=provider.id
+        )
+
+    async def get_git_access_error(
+        self, repository: str, git_provider: ProviderType | None
+    ) -> str | None:
+        if not self.is_service_account():
+            return None
+        from server.services.service_account_git_connection_service import (
+            ServiceAccountGitConnectionService,
+        )
+
+        connected = next(iter(await self._get_all_provider_tokens() or {}), None)
+        return ServiceAccountGitConnectionService.access_error(
+            repository, git_provider, connected
+        )
+
+    async def get_provider_tokens(
+        self, git_provider_id: int | None = None
+    ) -> PROVIDER_TOKEN_TYPE | None:
+        """The user's provider tokens.
+
+        With OAuth v2 login on and ``git_provider_id``, the token and host of
+        that linked provider replace the entry of its type; every other entry
+        is as without the id. Without the flag the id is ignored.
+        """
+        if git_provider_id is None or not is_oauth_v2_login_enabled():
+            return await self._get_all_provider_tokens()
+        scoped = self._scoped_provider_tokens.get(git_provider_id)
+        if scoped is not None:
+            return scoped
+        from server.auth.oauth_v2_refresh import (
+            get_permitted_drift_seconds,
+            get_provider_host,
+            make_refresh_callback,
+        )
+        from storage.oauth_token_store import OAuthTokenStore
+
+        provider, provider_type = await self._get_linked_git_provider(git_provider_id)
+        tokens = dict(await self._get_all_provider_tokens() or {})
+        try:
+            token = await OAuthTokenStore(
+                user_id=UUID(self.user_id), oauth_provider_id=provider.id
+            ).get_valid_access_token(
+                permitted_drift_seconds=get_permitted_drift_seconds(provider),
+                refresh=make_refresh_callback(provider),
+            )
+        except TokenRefreshError:
+            raise
+        except Exception:
+            logger.warning(
+                'git_provider_token_unavailable',
+                extra={'user_id': self.user_id, 'git_provider_id': provider.id},
+                exc_info=True,
+            )
+            token = None
+        if not token:
+            raise HTTPException(
+                status_code=403,
+                detail=f'Git provider {git_provider_id} must be reconnected',
+            )
+        tokens[provider_type] = ProviderToken(
+            token=SecretStr(token),
+            user_id=None,
+            host=_idp_token_host(provider_type, None, get_provider_host(provider)),
+        )
+        self._scoped_provider_tokens[git_provider_id] = MappingProxyType(tokens)
+        return self._scoped_provider_tokens[git_provider_id]
+
+    async def _get_all_provider_tokens(self) -> PROVIDER_TOKEN_TYPE | None:
         logger.debug('saas_user_auth_get_provider_tokens')
         if self.provider_tokens is not None:
+            return self.provider_tokens
+        if self.is_service_account():
+            from server.services.service_account_git_connection_service import (
+                ServiceAccountGitConnectionError,
+                ServiceAccountGitConnectionService,
+            )
+
+            org_id = await self.get_effective_org_id()
+            try:
+                managed = (
+                    await ServiceAccountGitConnectionService().get_provider_token(
+                        org_id, UUID(self.user_id)
+                    )
+                    if org_id is not None
+                    else None
+                )
+            except ServiceAccountGitConnectionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            managed_tokens = {managed[0]: managed[1]} if managed else {}
+            self.provider_tokens = MappingProxyType(managed_tokens)
             return self.provider_tokens
         if self.oauth_v2_cookie:
             return await self._v2_get_provider_tokens()
@@ -1263,6 +1446,8 @@ class SaasUserAuth(UserAuth):
             if role_name:
                 role_permissions = get_role_permissions(role_name)
                 permissions = [p.value for p in role_permissions]
+            if self.api_key_token_role is not None:
+                permissions = narrow_permissions(self.api_key_token_role, permissions)
 
             # Cache the results
             self._org_id = str(effective_org_id)
@@ -1417,6 +1602,8 @@ async def _require_active_user(
             or issued_at <= user.credentials_revoked_at.timestamp()
         ):
             raise AuthError('Session has been revoked; sign in again')
+    if cookie and session_predates_current_tos(issued_at):
+        raise AuthError('The terms of service changed; sign in again')
     return user
 
 
@@ -1472,6 +1659,10 @@ async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
                 },
             )
             return None
+        if validation_result.token_role is not None:
+            enforce_access_level(
+                request, validation_result.token_role, validation_result.key_id
+            )
         # API-key auth is intentionally decoupled from the Keycloak offline
         # session: we do NOT load an offline token or refresh here. A valid API
         # key alone authenticates the request. Any provider/access token needed
@@ -1486,8 +1677,12 @@ async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
             api_key_org_id=validation_result.org_id,
             api_key_id=validation_result.key_id,
             api_key_name=validation_result.key_name,
+            api_key_token_role=validation_result.token_role,
             _active_user_validated=True,
         )
+    except HTTPException:
+        # The key is valid but its access level refuses this route.
+        raise
     except Exception as exc:
         raise BearerTokenError from exc
 

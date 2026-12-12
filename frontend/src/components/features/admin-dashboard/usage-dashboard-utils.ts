@@ -111,6 +111,163 @@ export const formatAgentLabel = (conversation: {
   return agentKind || "-";
 };
 
+export type SortOrder = "asc" | "desc";
+export type SortValue = string | number | null | undefined;
+
+// Columns whose first click sorts A→Z; every other column starts high→low.
+const ASCENDING_FIRST_SORT_KEYS = new Set([
+  "user",
+  "user_email",
+  "org_name",
+  "title",
+  "llm_model",
+  "agent",
+  "trigger",
+  "model_name",
+]);
+
+export const nextSortState = (
+  current: { sortBy: string | null; sortOrder: SortOrder },
+  key: string,
+): { sortBy: string; sortOrder: SortOrder } => {
+  if (current.sortBy === key) {
+    return {
+      sortBy: key,
+      sortOrder: current.sortOrder === "asc" ? "desc" : "asc",
+    };
+  }
+  return {
+    sortBy: key,
+    sortOrder: ASCENDING_FIRST_SORT_KEYS.has(key) ? "asc" : "desc",
+  };
+};
+
+const timestampOrNull = (value?: string | null) => {
+  if (!value) return null;
+  const ms = parseDateAsUTC(value).getTime();
+  return Number.isNaN(ms) ? null : ms;
+};
+
+/** Sorts a copy of `rows`. Empty values go last in both directions. */
+export const sortRows = <T>(
+  rows: T[],
+  getValue: (row: T) => SortValue,
+  sortOrder: SortOrder,
+): T[] => {
+  const direction = sortOrder === "asc" ? 1 : -1;
+  return [...rows].sort((left, right) => {
+    const a = getValue(left);
+    const b = getValue(right);
+    const aEmpty = a === null || a === undefined || a === "";
+    const bEmpty = b === null || b === undefined || b === "";
+    if (aEmpty || bEmpty) return Number(aEmpty) - Number(bEmpty);
+    if (a === b) return 0;
+    if (typeof a === "number" && typeof b === "number") {
+      return (a - b) * direction;
+    }
+    return (
+      String(a).localeCompare(String(b), undefined, { sensitivity: "base" }) *
+      direction
+    );
+  });
+};
+
+export const conversationSortValue = (
+  row: {
+    user_email?: string | null;
+    org_name?: string | null;
+    title?: string | null;
+    llm_model?: string | null;
+    agent_kind?: string | null;
+    trigger?: string | null;
+    total_tokens: number;
+    accumulated_cost: number;
+    created_at?: string | null;
+    updated_at?: string | null;
+  },
+  sortBy: string,
+): SortValue => {
+  switch (sortBy) {
+    case "user_email":
+      return row.user_email;
+    case "org_name":
+      return row.org_name;
+    case "title":
+      return row.title;
+    case "llm_model":
+      return row.llm_model;
+    case "agent":
+      return formatAgentLabel(row);
+    case "trigger":
+      return row.trigger;
+    case "total_tokens":
+      return row.total_tokens;
+    case "accumulated_cost":
+      return row.accumulated_cost;
+    case "duration": {
+      const start = timestampOrNull(row.created_at);
+      const end = timestampOrNull(row.updated_at);
+      return start === null || end === null ? null : end - start;
+    }
+    case "created_at":
+      return timestampOrNull(row.created_at);
+    default:
+      return timestampOrNull(row.updated_at);
+  }
+};
+
+export const userUsageSortValue = (
+  user: {
+    user_name?: string | null;
+    user_email?: string | null;
+    org_name?: string | null;
+    conversation_count: number;
+    first_conversation_at?: string | null;
+    last_conversation_at?: string | null;
+    first_login_at?: string | null;
+    last_login_at?: string | null;
+    spend_mtd: number;
+    spend_ytd: number;
+    spend_lifetime: number;
+    budget_monthly_limit?: number | null;
+    budget_is_disabled?: boolean;
+    prs_merged?: number | null;
+  },
+  sortBy: string,
+): SortValue => {
+  switch (sortBy) {
+    case "user":
+      return user.user_name ?? user.user_email;
+    case "org_name":
+      return user.org_name;
+    case "conversation_count":
+      return user.conversation_count;
+    case "first_conversation_at":
+      return timestampOrNull(user.first_conversation_at);
+    case "last_conversation_at":
+      return timestampOrNull(user.last_conversation_at);
+    case "first_login_at":
+      return timestampOrNull(user.first_login_at);
+    case "last_login_at":
+      return timestampOrNull(user.last_login_at);
+    case "spend_mtd":
+      return user.spend_mtd;
+    case "spend_ytd":
+      return user.spend_ytd;
+    case "spend_lifetime":
+      return user.spend_lifetime;
+    case "budget":
+      // An unlimited budget is the largest budget.
+      return user.budget_is_disabled
+        ? Number.POSITIVE_INFINITY
+        : user.budget_monthly_limit;
+    case "prs_merged":
+      return user.prs_merged;
+    default:
+      return null;
+  }
+};
+
 export const formatMergedStatus = (merged?: boolean | null) => {
   if (merged === true) return "Yes";
   if (merged === false) return "No";

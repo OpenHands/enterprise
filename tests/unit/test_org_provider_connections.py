@@ -364,6 +364,223 @@ class TestDeleteReferentialIntegrity:
         assert 'linked' in exc.value.detail
 
 
+async def _set_org_agent_settings(async_session_maker, org_id, agent_settings):
+    """Write ``org.agent_settings`` as a stored row holds it (any serialization)."""
+    async with async_session_maker() as session:
+        org = await session.get(Org, org_id)
+        org.agent_settings = agent_settings
+        await session.commit()
+
+
+class TestDeleteBlockedByOrgDefault:
+    """The org's default LLM (``org.agent_settings``) is a reference too.
+
+    Deleting a connection only the default links to used to succeed; the next
+    ``save_profile`` with no ``llm`` then snapshotted the default and 422'd on
+    the missing connection id.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'agent_kind',
+        [None, 'llm', 'openhands'],
+        ids=['no-discriminator', 'legacy-llm-discriminator', 'canonical'],
+    )
+    async def test_delete_blocked_while_org_default_links_it(
+        self, async_session_maker, patch_route_db, agent_kind
+    ):
+        org_id = patch_route_db
+        created = await create_provider_connection(
+            org_id=org_id,
+            request=ProviderConnectionCreateRequest(display_name='S', api_key='k'),
+            user_id=str(ADMIN_USER_ID),
+        )
+        # Older rows carry no schema_version and may lack the discriminator or
+        # use the legacy 'llm' one; all must be read as linking the default.
+        agent_settings = {
+            'llm': {
+                'model': 'anthropic/claude-3-5-sonnet',
+                'provider_connection_id': created.id,
+            }
+        }
+        if agent_kind is not None:
+            agent_settings['agent_kind'] = agent_kind
+        await _set_org_agent_settings(async_session_maker, org_id, agent_settings)
+
+        with pytest.raises(HTTPException) as exc:
+            await delete_provider_connection(
+                org_id=org_id,
+                connection_id=created.id,
+                user_id=str(ADMIN_USER_ID),
+            )
+        assert exc.value.status_code == 409
+        assert "organization's default LLM" in exc.value.detail
+        assert created.id in exc.value.detail
+        assert 'Unlink' in exc.value.detail
+
+        # Nothing was cleared: the connection keeps its key and the default
+        # keeps its link.
+        org = await _read_org(async_session_maker, org_id)
+        conn = _load_connections(org).get(created.id)
+        assert conn is not None
+        assert conn.api_key_value() == 'k'
+        assert org.agent_settings['llm']['provider_connection_id'] == created.id
+
+        # The follow-up that used to 422: snapshot the org default as a profile.
+        await save_profile(
+            org_id=org_id,
+            name='snapshot',
+            request=SaveProfileRequest(),
+            user_id=str(ADMIN_USER_ID),
+        )
+        org = await _read_org(async_session_maker, org_id)
+        saved = org.llm_profiles['profiles']['snapshot']
+        assert saved['provider_connection_id'] == created.id
+
+    @pytest.mark.asyncio
+    async def test_delete_succeeds_after_org_default_unlinked(
+        self, async_session_maker, patch_route_db
+    ):
+        org_id = patch_route_db
+        created = await create_provider_connection(
+            org_id=org_id,
+            request=ProviderConnectionCreateRequest(display_name='S', api_key='k'),
+            user_id=str(ADMIN_USER_ID),
+        )
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {
+                'llm': {
+                    'model': 'anthropic/claude-3-5-sonnet',
+                    'provider_connection_id': created.id,
+                }
+            },
+        )
+        with pytest.raises(HTTPException) as exc:
+            await delete_provider_connection(
+                org_id=org_id,
+                connection_id=created.id,
+                user_id=str(ADMIN_USER_ID),
+            )
+        assert exc.value.status_code == 409
+
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {'llm': {'model': 'anthropic/claude-3-5-sonnet'}},
+        )
+        deleted = await delete_provider_connection(
+            org_id=org_id, connection_id=created.id, user_id=str(ADMIN_USER_ID)
+        )
+        assert deleted.id == created.id
+        org = await _read_org(async_session_maker, org_id)
+        assert not _load_connections(org).has(created.id)
+
+    @pytest.mark.asyncio
+    async def test_unrelated_org_default_does_not_block(
+        self, async_session_maker, patch_route_db
+    ):
+        org_id = patch_route_db
+        created = await create_provider_connection(
+            org_id=org_id,
+            request=ProviderConnectionCreateRequest(display_name='S', api_key='k'),
+            user_id=str(ADMIN_USER_ID),
+        )
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {
+                'llm': {
+                    'model': 'anthropic/claude-3-5-sonnet',
+                    'provider_connection_id': 'some-other-connection',
+                }
+            },
+        )
+        await delete_provider_connection(
+            org_id=org_id, connection_id=created.id, user_id=str(ADMIN_USER_ID)
+        )
+        org = await _read_org(async_session_maker, org_id)
+        assert not _load_connections(org).has(created.id)
+
+    @pytest.mark.asyncio
+    async def test_acp_org_default_with_stale_llm_does_not_block(
+        self, async_session_maker, patch_route_db
+    ):
+        """An ACP agent has no LLM; a stale ``llm`` key left in the stored JSON
+        is not a reference."""
+        org_id = patch_route_db
+        created = await create_provider_connection(
+            org_id=org_id,
+            request=ProviderConnectionCreateRequest(display_name='S', api_key='k'),
+            user_id=str(ADMIN_USER_ID),
+        )
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {
+                'agent_kind': 'acp',
+                'acp_server': 'claude-code',
+                'llm': {
+                    'model': 'anthropic/claude-3-5-sonnet',
+                    'provider_connection_id': created.id,
+                },
+            },
+        )
+        await delete_provider_connection(
+            org_id=org_id, connection_id=created.id, user_id=str(ADMIN_USER_ID)
+        )
+        org = await _read_org(async_session_maker, org_id)
+        assert not _load_connections(org).has(created.id)
+
+    @pytest.mark.asyncio
+    async def test_conflict_names_profiles_and_org_default(
+        self, async_session_maker, patch_route_db
+    ):
+        org_id = patch_route_db
+        created = await create_provider_connection(
+            org_id=org_id,
+            request=ProviderConnectionCreateRequest(display_name='S', api_key='k'),
+            user_id=str(ADMIN_USER_ID),
+        )
+        await save_profile(
+            org_id=org_id,
+            name='linked',
+            request=SaveProfileRequest(
+                llm=StrictLLM(
+                    model='anthropic/claude-3-5-sonnet',
+                    provider_connection_id=created.id,
+                )
+            ),
+            user_id=str(ADMIN_USER_ID),
+        )
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {
+                'llm': {
+                    'model': 'anthropic/claude-3-5-sonnet',
+                    'provider_connection_id': created.id,
+                }
+            },
+        )
+        with pytest.raises(HTTPException) as exc:
+            await delete_provider_connection(
+                org_id=org_id,
+                connection_id=created.id,
+                user_id=str(ADMIN_USER_ID),
+            )
+        assert exc.value.status_code == 409
+        assert exc.value.detail == (
+            f"Provider connection '{created.id}' is still referenced by "
+            'profile(s): linked. '
+            f"Provider connection '{created.id}' is still used by the "
+            "organization's default LLM. Unlink it from the organization "
+            'default LLM settings, or switch the default to another provider '
+            'connection or model, then delete the connection again.'
+        )
+
+
 class TestResolutionAtActivation:
     @pytest.mark.asyncio
     async def test_activate_linked_profile_resolves_key(
@@ -461,7 +678,38 @@ class TestSaveRejectsUnknownConnection:
                 user_id=str(ADMIN_USER_ID),
             )
         assert exc.value.status_code == 422
-        assert "provider connection 'corp-prox'" in exc.value.detail
+        assert exc.value.detail == (
+            "Profile references provider connection 'corp-prox', "
+            'which does not exist. Update the profile or recreate the connection.'
+        )
+
+    @pytest.mark.asyncio
+    async def test_snapshot_with_unknown_default_connection_returns_422(
+        self, patch_route_db, async_session_maker
+    ):
+        await _set_org_agent_settings(
+            async_session_maker,
+            patch_route_db,
+            {
+                'llm': {
+                    'model': 'anthropic/claude-3-5-sonnet',
+                    'provider_connection_id': 'gone',
+                }
+            },
+        )
+        with pytest.raises(HTTPException) as exc:
+            await save_profile(
+                org_id=patch_route_db,
+                name='snapshot',
+                request=SaveProfileRequest(),
+                user_id=str(ADMIN_USER_ID),
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.detail == (
+            "The organization's default LLM references provider connection "
+            "'gone', which does not exist. Choose an existing provider connection "
+            'or remove the link.'
+        )
 
     @pytest.mark.asyncio
     async def test_editing_a_profile_keeps_its_orphaned_link(

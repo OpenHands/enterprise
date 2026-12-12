@@ -62,6 +62,12 @@ class SandboxRecord(BaseModel):
     credential_org_id: UUID | None = None
 
 
+class SandboxTermination(BaseModel):
+    reason: str
+    exit_code: int
+    finished_at: datetime
+
+
 class SandboxInfo(BaseModel):
     """Information about a sandbox."""
 
@@ -77,6 +83,13 @@ class SandboxInfo(BaseModel):
         ),
     )
     sandbox_spec_id: str
+    sandbox_image: str | None = Field(
+        default=None,
+        description=(
+            'Image the sandbox was launched with, when its spec ID does not '
+            'name the image. None otherwise.'
+        ),
+    )
     status: SandboxStatus
     session_api_key: str | None = Field(
         description=(
@@ -95,11 +108,54 @@ class SandboxInfo(BaseModel):
         ),
     )
     created_at: datetime = Field(default_factory=utc_now)
+    last_termination: SandboxTermination | None = Field(
+        default=None,
+        description='Most recent container termination, retained after an automatic restart.',
+    )
     status_detail: str | None = Field(
         default=None,
         description=(
             'Last pod/scheduling reason from the runtime (e.g. insufficient kvm, '
             'ImagePullBackOff), surfaced when a sandbox is stuck or errored.'
+        ),
+    )
+    from_warm_pool: bool | None = Field(
+        default=None,
+        description=(
+            'Whether the sandbox was taken from a warm pool rather than newly '
+            'created. Set only in the response to starting a sandbox, and only '
+            'when the provider reports it.'
+        ),
+    )
+    egress_group: str | None = Field(
+        default=None,
+        description=(
+            'Named egress group the provider labelled this sandbox with when it '
+            'was created (see RemoteSandboxSpecInfo.egress_group). None for an '
+            'ungrouped sandbox and for providers that do not report one.'
+        ),
+    )
+
+
+class AgentProfileSandboxStartRequest(BaseModel):
+    agent_profile_id: str = Field(
+        min_length=1,
+        description=(
+            "Start the sandbox on this Agent Profile's sandbox spec, or on the "
+            "organization's default when the profile names none."
+        ),
+    )
+
+
+class StartedSandboxInfo(SandboxInfo):
+    """A sandbox started for an Agent Profile."""
+
+    agent_profile_id: str | None = Field(
+        default=None,
+        description=(
+            'The Agent Profile whose sandbox spec rule chose the sandbox spec. '
+            'None when Agent Profiles are off, in which case the sandbox was '
+            'started on the usual spec.'
         ),
     )
 

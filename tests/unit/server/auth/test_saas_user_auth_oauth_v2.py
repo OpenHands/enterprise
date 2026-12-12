@@ -30,6 +30,7 @@ from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.auth.auth_error import AuthError
 from server.auth.saas_user_auth import (
     SaasUserAuth,
+    _idp_token_host,
     saas_user_auth_from_cookie,
     saas_user_auth_from_oauth_v2_cookie,
 )
@@ -725,3 +726,18 @@ async def test_v2_get_provider_tokens_keeps_the_row_on_a_lock_timeout(
             await asyncio.wait_for(auth.get_provider_tokens(), timeout=10)
 
     assert await store.get_raw() is not None
+
+
+@pytest.mark.parametrize(
+    ('stored_host', 'provider_host', 'expected'),
+    [
+        (None, 'ghe.example.com', 'ghe.example.com'),
+        (None, 'github.com', None),
+        (None, None, None),
+        ('stored.example.com', 'ghe.example.com', 'stored.example.com'),
+    ],
+)
+def test_idp_token_host_for_github(stored_host, provider_host, expected):
+    """A GitHub Enterprise Server token keeps its server's host; ``github.com``
+    needs none."""
+    assert _idp_token_host(ProviderType.GITHUB, stored_host, provider_host) == expected

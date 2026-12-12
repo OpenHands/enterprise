@@ -31,30 +31,34 @@ The probe makes the app-server pod open an outbound HTTP/SSE connection to a
 user-supplied URL, which is a server-side request forgery (SSRF) surface. The
 route therefore:
 
+- accepts only URLs that match a row of the proxy allowlist for the ``mcp``
+  purpose (``proxy_allowlist``, managed by super admins), checked on every
+  call;
 - accepts only ``http`` / ``https`` URLs;
-- resolves the target host before probing and rejects addresses that are never
-  a legitimate MCP host but are classic pivots from a pod: loopback (the pod's
-  own sidecars), link-local (cloud instance-metadata services such as
-  ``169.254.169.254``), unspecified, multicast and reserved ranges, including
-  their IPv4-mapped IPv6 forms. RFC 1918 / ULA private ranges stay reachable on
-  purpose: self-hosted deployments point at MCP servers on their internal
-  network, the same hosts the sandbox connects to at conversation start;
+- connects only to public unicast addresses (``ssrf_guard``). The check runs
+  when the connection is made, on the address the client then connects to, so
+  DNS rebinding and the client's own follow-up requests (OAuth discovery,
+  same-origin redirects) cannot reach another address. Loopback, link-local
+  (cloud metadata), RFC 1918 / ULA, CGNAT, multicast and reserved ranges,
+  including their IPv4-mapped and NAT64 forms, are refused. Self-hosted
+  deployments with MCP servers on an internal network have a super admin add
+  those hosts to the proxy allowlist, which opens RFC 1918 / ULA / CGNAT
+  addresses for that host only (never loopback or link-local). Operators can
+  also list whole networks in ``MCP_PROBE_ALLOWED_CIDRS``;
 - performs nothing beyond the MCP handshake and ``tools/list`` (plus an optional
   caller-chosen tool call) and never echoes response bodies: only the SDK's
   condensed error string, scrubbed of secrets, reaches the client;
 - inherits the app-wide per-client request rate limit (``RateLimitMiddleware``).
 
-Residual risk: the address check and the probe resolve DNS independently, so a
-host whose answer changes between the two (DNS rebinding) can bypass the check.
-Set ``MCP_TEST_ALLOW_LOCAL_TARGETS=true`` to disable the address check for local
-development against MCP servers on localhost.
+``_check_probe_target`` repeats the address policy before probing only to
+answer with a clear 422. Set ``MCP_TEST_ALLOW_LOCAL_TARGETS=true`` to disable
+the guard for local development against MCP servers on localhost.
 """
 
 import asyncio
 import inspect
 import ipaddress
 import json
-import os
 import re
 import socket
 from typing import Any, NamedTuple, cast
@@ -72,6 +76,13 @@ from openhands.agent_server.mcp_router import (
 )
 from openhands.app_server.config import depends_user_context
 from openhands.app_server.integrations.provider import PROVIDER_TOKEN_TYPE
+from openhands.app_server.mcp.ssrf_guard import (
+    blocked_message,
+    guard_disabled,
+    install_connect_guard,
+    is_address_allowed,
+    is_host_approved,
+)
 from openhands.app_server.settings.settings_models import (
     Settings,
     _preserve_redacted_mcp_secrets,
@@ -82,17 +93,23 @@ from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.skills.utils import expand_variable_references
 from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
+from server.services.proxy_allowlist import (
+    PURPOSE_MCP,
+    InvalidProxyUrlError,
+    ProxyUrlNotAllowedError,
+    ensure_proxy_url_allowed,
+    host_is_allowlisted,
+)
 
 _DEFAULT_SERVER_NAME = 'test-server'
 # The references a conversation expands in its MCP config (SDK skills.utils).
 _SECRET_REFERENCE = re.compile(r'\$\{([a-zA-Z_][a-zA-Z0-9_]*)(:-[^}]*)?\}')
 _ALLOWED_URL_SCHEMES = frozenset({'http', 'https'})
-# Local development only: lets the probe reach MCP servers on localhost.
-_ALLOW_LOCAL_TARGETS = os.environ.get('MCP_TEST_ALLOW_LOCAL_TARGETS', '').lower() in (
-    '1',
-    'true',
-    'yes',
-)
+_DEFAULT_PORTS = {'http': 80, 'https': 443}
+
+# The probe routes (and the OAuth install flow built on them) are the only code
+# that makes the app server connect to user-chosen URLs.
+install_connect_guard(lambda host, port: host_is_allowlisted(host, port, PURPOSE_MCP))
 
 router = APIRouter(
     prefix='/mcp',
@@ -161,8 +178,9 @@ def _resolve_probe_addresses(
 def _check_probe_target(url: str) -> str | None:
     """Return why ``url`` must not be probed from the app server, or ``None``.
 
-    Blocking (DNS); run it in a worker thread. See the module docstring for the
-    threat model behind the rejected address classes.
+    A fast, friendly rejection only: ``ssrf_guard`` enforces the same policy
+    when the connection is made, which is the check that counts. Blocking
+    (DNS); run it in a worker thread.
     """
     try:
         parts = urlsplit(url)
@@ -172,7 +190,7 @@ def _check_probe_target(url: str) -> str | None:
         return 'MCP server URL must be an http:// or https:// URL with a host.'
     if parts.scheme.lower() not in _ALLOWED_URL_SCHEMES or not host:
         return 'MCP server URL must be an http:// or https:// URL with a host.'
-    if _ALLOW_LOCAL_TARGETS:
+    if guard_disabled():
         return None
     try:
         addresses = _resolve_probe_addresses(host, port)
@@ -180,18 +198,10 @@ def _check_probe_target(url: str) -> str | None:
         # An unresolvable host is reported by the probe itself as a
         # connection failure; nothing to protect against here.
         return None
+    host_approved = is_host_approved(host, port or _DEFAULT_PORTS[parts.scheme.lower()])
     for address in addresses:
-        if (
-            address.is_loopback
-            or address.is_link_local
-            or address.is_unspecified
-            or address.is_multicast
-            or address.is_reserved
-        ):
-            return (
-                f'MCP server host {host!r} resolves to {address}, which cannot '
-                'be probed from the app server.'
-            )
+        if not is_address_allowed(address, host_approved):
+            return blocked_message(host, address)
     return None
 
 
@@ -442,6 +452,17 @@ async def _validate_probe_request(
             ),
         )
 
+    try:
+        await ensure_proxy_url_allowed(request.resolved_server.url or '', PURPOSE_MCP)
+    except InvalidProxyUrlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    except ProxyUrlNotAllowedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+        ) from exc
+
     loop = asyncio.get_running_loop()
     rejection = await loop.run_in_executor(
         None, _check_probe_target, request.resolved_server.url or ''
@@ -465,8 +486,9 @@ async def _validate_probe_request(
         '`${NAME}` secret references are expanded as a conversation would, '
         'before the connection is attempted. Returns 200 with `ok=false` for '
         'connection and timeout failures and for references to secrets that '
-        'are not set; `stdio` servers and URLs that resolve to loopback or '
-        'link-local addresses are rejected with 422.'
+        'are not set; `stdio` servers and URLs that resolve to non-public '
+        'addresses are rejected with 422, and URLs that are not on the '
+        'proxy allowlist for MCP servers with 403.'
     ),
 )
 async def test_mcp_server(

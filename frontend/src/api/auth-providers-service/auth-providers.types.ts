@@ -14,6 +14,14 @@ export type OAuthProviderBrand =
   | "jira"
   | "jira_dc";
 
+/** Mirrors ``storage.auth_provider_details.GroupOrgMapping``: users whose
+ * login asserts ``group`` (an entry of the provider's ``groups`` claim or
+ * attribute) are added to the organization ``org_id``. */
+export interface GroupOrgMapping {
+  group: string;
+  org_id: string;
+}
+
 /** Mirrors ``storage.auth_provider_details.OAuthProviderDetails``.
  *
  * ``client_secret`` is never returned by the server as its real value --
@@ -31,12 +39,10 @@ export interface OAuthProviderDetails {
   userinfo_url: string | null;
   scopes: string[] | null;
   permitted_drift_seconds: number;
-  /** For a Keycloak-federated login row: the git provider whose real token
-   * is additionally fetched from Keycloak after login. ``null`` otherwise. */
-  legacy_keycloak_type: Exclude<
-    OAuthProviderBrand,
-    "enterprise_sso" | "jira" | "jira_dc"
-  > | null;
+  /** For a Keycloak-federated login row: the ``id`` of the git provider whose
+   * real token is additionally fetched from Keycloak after login. ``null``
+   * otherwise. */
+  legacy_keycloak_git_provider_id: number | null;
   /** Conversation secret name a linked user's access token is exposed
    * under (with OAuth v2 login enabled). ``null`` keeps it out. */
   named_secret: string | null;
@@ -44,6 +50,8 @@ export interface OAuthProviderDetails {
    * userinfo / ID-token claim the provider sends it as. Empty uses the OIDC
    * defaults. */
   attribute_mapping: Record<string, string>;
+  /** Identity provider groups whose members join an organization at login. */
+  group_org_mappings?: GroupOrgMapping[];
 }
 
 /** Mirrors ``storage.auth_provider_details.PasswordProviderDetails`` -- the
@@ -88,6 +96,8 @@ export interface SamlProviderDetails {
   sp_x509_cert: string | null;
   name_id_format: string | null;
   attribute_mapping: Record<string, string>;
+  /** Identity provider groups whose members join an organization at login. */
+  group_org_mappings?: GroupOrgMapping[];
 }
 
 /** Mirrors ``server.services.saml_metadata.SamlIdpMetadata`` -- the

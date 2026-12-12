@@ -297,10 +297,75 @@ export const useSetAgentProfilesEnabled = () =>
     ],
   });
 
+/** Writes the ``GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS`` database flag. */
+export const useSetGithubRepoSearchScopedToInstallations = () =>
+  useSetInstanceFeatureFlag({
+    key: "GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS",
+    description:
+      "Limit GitHub repository search to organizations with the App installed",
+    configFlags: ["github_scope_repo_search_to_installations"],
+  });
+
 /** Writes the ``ENABLE_ORG_MCP_SERVERS`` database flag. */
 export const useSetOrgMcpServersEnabled = () =>
   useSetInstanceFeatureFlag({
     key: "ENABLE_ORG_MCP_SERVERS",
     description: "Enable Organization MCP Servers",
     configFlags: ["enable_org_mcp_servers"],
+  });
+
+/** Writes the ``ENABLE_FACTORIES`` database flag. */
+export const useSetFactoriesEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_FACTORIES",
+    description: "Enable Factories",
+    configFlags: ["enable_factories"],
+  });
+
+/** Writes the ``ENABLE_CANVAS_APPS`` database flag. */
+export const useSetCanvasAppsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_CANVAS_APPS",
+    description: "Enable Agent Canvas Apps",
+    configFlags: ["enable_canvas_apps"],
+  });
+
+/**
+ * Writes the ``ENABLE_SECRET_PROXY`` database flag's Instance switch. The
+ * organizations that may use proxy delivery are that flag's include rules;
+ * the switch on its own admits none. Turning it off revokes live grants.
+ */
+export const useSetSecretProxyEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_SECRET_PROXY",
+    description: "Enable Secret Proxy (beta)",
+    configFlags: ["enable_secret_proxy"],
+  });
+
+/** Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag. */
+export const useSetOrgSandboxSpecsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_ORG_SANDBOX_SPECS",
+    description: "Let Org Admins manage Sandbox Specs",
+    configFlags: ["enable_org_sandbox_specs"],
+  });
+
+/**
+ * Writes the switch of the ``ENABLE_GITLAB_RELAY`` database flag. On its own
+ * it enables no organization: the organizations are added one at a time
+ * through ``/api/admin/gitlab-relay``. No web-client config flag follows it.
+ */
+export const useSetGitLabRelayEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_GITLAB_RELAY",
+    description: "Enable GitLab HTTPS Relay (beta) for chosen organizations",
+    configFlags: [],
+  });
+
+/** Writes the ``ENABLE_AUDIT_LOG`` database flag. */
+export const useSetAuditLogEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_AUDIT_LOG",
+    description: "Show Org Owners and Admins the Audit Log",
+    configFlags: ["enable_audit_log"],
   });

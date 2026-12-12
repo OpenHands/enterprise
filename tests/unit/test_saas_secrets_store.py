@@ -6,7 +6,11 @@ from uuid import UUID
 import pytest
 from pydantic import SecretStr
 
-from openhands.app_server.integrations.provider import CustomSecret
+from openhands.app_server.integrations.provider import (
+    CustomSecret,
+    CustomSecretScope,
+    SecretDelivery,
+)
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.encryption_key import EncryptionKey
@@ -469,6 +473,76 @@ class TestSaasSecretsStoreOrgSharedMerge:
         'storage.saas_secrets_store.UserStore.get_user_by_id',
         new_callable=AsyncMock,
     )
+    async def test_load_assigns_scope(self, mock_get_user, secrets_store, mock_user):
+        """load() tags personal secrets PERSONAL and org-shared ORGANIZATION,
+        including an org-shared secret suffixed after a name collision."""
+        mock_get_user.return_value = mock_user
+        org_id = mock_user.current_org_id
+
+        # A personal secret that also collides with an org-shared one, plus a
+        # distinct personal secret.
+        personal = Secrets(
+            custom_secrets=MappingProxyType(
+                {
+                    'SHARED_TOKEN': CustomSecret.from_value(
+                        {'secret': 'personal_val', 'description': 'mine'}
+                    ),
+                    'PERSONAL_ONLY': CustomSecret.from_value(
+                        {'secret': 'only_mine', 'description': ''}
+                    ),
+                }
+            )
+        )
+        await secrets_store.store(personal)
+
+        async with secrets_store.a_session_maker() as session:
+            session.add(
+                StoredCustomSecrets(
+                    keycloak_user_id='admin-user-id',
+                    org_id=org_id,
+                    secret_name='SHARED_TOKEN',
+                    secret_value=secrets_store._jwt_svc.encrypt_value('shared_val'),
+                    description=secrets_store._jwt_svc.encrypt_value('org-wide'),
+                    is_org_shared=True,
+                )
+            )
+            session.add(
+                StoredCustomSecrets(
+                    keycloak_user_id='admin-user-id',
+                    org_id=org_id,
+                    secret_name='ORG_ONLY',
+                    secret_value=secrets_store._jwt_svc.encrypt_value('org_val'),
+                    description=secrets_store._jwt_svc.encrypt_value('bot'),
+                    is_org_shared=True,
+                )
+            )
+            await session.commit()
+
+        loaded = await secrets_store.load()
+        assert loaded is not None
+        # Personal secrets keep the default personal scope.
+        assert (
+            loaded.custom_secrets['PERSONAL_ONLY'].scope == CustomSecretScope.PERSONAL
+        )
+        assert loaded.custom_secrets['SHARED_TOKEN'].scope == CustomSecretScope.PERSONAL
+        # Org-shared secrets — including the one suffixed after the collision —
+        # are tagged ORGANIZATION.
+        assert loaded.custom_secrets['ORG_ONLY'].scope == CustomSecretScope.ORGANIZATION
+        assert (
+            loaded.custom_secrets['SHARED_TOKEN_2'].scope
+            == CustomSecretScope.ORGANIZATION
+        )
+        # The suffixed org value is preserved (scope is set without re-decrypting).
+        assert (
+            loaded.custom_secrets['SHARED_TOKEN_2'].secret.get_secret_value()
+            == 'shared_val'
+        )
+
+    @pytest.mark.asyncio
+    @patch(
+        'storage.saas_secrets_store.UserStore.get_user_by_id',
+        new_callable=AsyncMock,
+    )
     async def test_store_does_not_delete_org_shared(
         self, mock_get_user, secrets_store, mock_user
     ):
@@ -901,3 +975,101 @@ class TestSaasSecretsStorePersonalRowWrites:
             'CLASH': 'personal',
             'CLASH_2': 'shared',
         }
+
+
+class TestSaasSecretsStoreProxyDelivery:
+    """A proxy-delivered secret keeps its row and its name, but its value stays
+    out of the secrets a sandbox is given."""
+
+    @pytest.fixture(autouse=True)
+    def _no_user_lookup(self):
+        """The store has its org set, so the user row is not needed."""
+        with patch(
+            'storage.saas_secrets_store.UserStore.get_user_by_id',
+            AsyncMock(return_value=MagicMock()),
+        ):
+            yield
+
+    @pytest.fixture
+    def store(self, secrets_store, jwt_svc, mock_user):
+        store = SaasSecretsStore(
+            'user-id', jwt_svc, effective_org_id=mock_user.current_org_id
+        )
+        store.a_session_maker = secrets_store.a_session_maker
+        return store
+
+    @staticmethod
+    def _proxied(value: str = 'proxied-value') -> CustomSecret:
+        return CustomSecret(
+            secret=SecretStr(value),
+            delivery=SecretDelivery.PROXY,
+            proxy_hosts=('api.example.com',),
+        )
+
+    @pytest.mark.asyncio
+    async def test_load_leaves_out_a_proxy_delivered_secret(self, store):
+        # Arrange
+        await store.store(
+            Secrets(
+                custom_secrets={
+                    'DIRECT': CustomSecret(secret=SecretStr('direct-value')),
+                    'PROXIED': self._proxied(),
+                }
+            )
+        )
+
+        # Act
+        loaded = await store.load()
+        proxy_rows = await store.load_proxy_rows()
+
+        # Assert
+        assert set(loaded.custom_secrets) == {'DIRECT'}
+        assert set(proxy_rows) == {'PROXIED'}
+        assert proxy_rows['PROXIED'].proxy_hosts == ['api.example.com']
+
+    @pytest.mark.asyncio
+    async def test_saving_another_secret_keeps_proxy_delivery(self, store):
+        # Arrange
+        await store.store(Secrets(custom_secrets={'PROXIED': self._proxied()}))
+
+        # Act: the secrets API rewrites every personal row on each save.
+        personal = await store.load_personal()
+        await store.store(
+            Secrets(
+                custom_secrets={
+                    **personal.custom_secrets,
+                    'NEW': CustomSecret(secret=SecretStr('new-value')),
+                }
+            )
+        )
+
+        # Assert
+        saved = (await store.load_personal()).custom_secrets['PROXIED']
+        assert saved.delivery == SecretDelivery.PROXY
+        assert saved.proxy_hosts == ('api.example.com',)
+        assert saved.secret.get_secret_value() == 'proxied-value'
+
+    @pytest.mark.asyncio
+    async def test_proxy_delivered_secret_keeps_its_name_over_a_shared_one(
+        self, store, mock_user
+    ):
+        # Arrange: a personal and an org-shared secret with the same name.
+        await store.store(Secrets(custom_secrets={'TOKEN': self._proxied()}))
+        async with store.a_session_maker() as session:
+            session.add(
+                StoredCustomSecrets(
+                    keycloak_user_id='admin-id',
+                    org_id=mock_user.current_org_id,
+                    secret_name='TOKEN',
+                    secret_value=store._jwt_svc.encrypt_value('shared-value'),
+                    is_org_shared=True,
+                )
+            )
+            await session.commit()
+
+        # Act
+        loaded = await store.load()
+
+        # Assert: the shared secret does not take over the proxied one's name.
+        assert set(loaded.custom_secrets) == {'TOKEN_2'}
+        assert set(await store.load_proxy_rows()) == {'TOKEN'}

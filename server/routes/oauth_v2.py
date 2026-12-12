@@ -52,13 +52,19 @@ from openhands.app_server.user_auth import (
 )
 from openhands.app_server.utils.http_session import httpx_verify_option
 from openhands.app_server.utils.logger import openhands_logger as logger
-from server.auth.constants import SUPER_ADMIN_EMAILS, is_oauth_v2_login_enabled
+from server.auth.constants import is_oauth_v2_login_enabled
 from server.auth.git_token_check import (
     GitTokenCheckStatus,
     check_git_provider_token,
 )
 from server.auth.gitlab_sync import schedule_gitlab_repo_sync
-from server.auth.oauth_v2_refresh import get_gitlab_host
+from server.auth.oauth_v2_refresh import get_provider_host
+from server.auth.provider_identity import (
+    add_user_to_mapped_orgs as _add_user_to_mapped_orgs,
+)
+from server.auth.provider_identity import (
+    asserted_groups as _asserted_groups,
+)
 from server.auth.provider_identity import (
     decrypt_state as _decrypt_state,
 )
@@ -81,6 +87,7 @@ from server.auth.provider_identity import (
     set_oauth_v2_cookie as _set_oauth_v2_cookie,
 )
 from server.auth.saas_user_auth import _idp_token_host
+from server.auth.terms_of_service import has_accepted_current_tos
 from server.auth.token_manager import TokenManager
 from server.licensing.limits import UserLimitReachedError
 from server.routes.auth import _track_login_analytics_background
@@ -261,23 +268,29 @@ def _id_token_claims(provider: AuthProvider, id_token: str) -> dict:
         ) from exc
 
 
+async def _get_claims(
+    provider: AuthProvider, token_data: dict, access_token: str
+) -> dict:
+    """The provider's claims about the user, from the userinfo endpoint, or
+    from the ID token without one."""
+    if _oauth_details(provider).userinfo_url:
+        return await _fetch_userinfo(provider, access_token)
+    id_token = token_data.get('id_token')
+    if not id_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'Provider {provider.id} has no userinfo_url and returned no id_token',
+        )
+    return _id_token_claims(provider, str(id_token))
+
+
 async def _get_userinfo(
     provider: AuthProvider, token_data: dict, access_token: str
 ) -> dict:
     """Identity claims (see ``map_oauth_claims``) from the userinfo endpoint,
     or from the ID token without one."""
-    details = _oauth_details(provider)
-    if details.userinfo_url:
-        raw_claims = await _fetch_userinfo(provider, access_token)
-    else:
-        id_token = token_data.get('id_token')
-        if not id_token:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f'Provider {provider.id} has no userinfo_url and returned no id_token',
-            )
-        raw_claims = _id_token_claims(provider, str(id_token))
-    return map_oauth_claims(raw_claims, details.attribute_mapping)
+    claims = await _get_claims(provider, token_data, access_token)
+    return map_oauth_claims(claims, _oauth_details(provider).attribute_mapping)
 
 
 async def _fetch_userinfo(provider: AuthProvider, access_token: str) -> dict:
@@ -450,17 +463,21 @@ def _epoch_to_datetime(expires_at: int | str | None) -> datetime | None:
 
 
 async def _store_legacy_keycloak_git_token(
-    provider_type: ProviderType,
+    git_provider_id: int,
     user_id: uuid.UUID,
     keycloak_access_token: str,
-) -> None:
-    """Fetch ``provider_type``'s real token via Keycloak's identity-brokering
-    endpoint and store it under the git-provider row of that type.
+) -> AuthProvider | None:
+    """Fetch the real token of git provider ``git_provider_id`` via Keycloak's
+    identity-brokering endpoint and store it under that row.
+
+    Returns the git-provider row the token was stored under, or ``None`` if it
+    was not stored; callers that cannot tolerate a miss (the link flow) act on
+    it.
 
     Called after a successful OAuth2 exchange against a login row with
-    ``OAuthProviderDetails.legacy_keycloak_type`` set: that row's own
+    ``OAuthProviderDetails.legacy_keycloak_git_provider_id`` set: that row's own
     ``token_url`` is Keycloak's, so the pair ``_exchange_code`` just
-    returned is a Keycloak access/refresh token, never ``provider_type``'s
+    returned is a Keycloak access/refresh token, never the git provider's
     real one -- Keycloak does not embed the upstream IdP's token in its own
     OIDC response, it only exposes it via this separate endpoint.
 
@@ -472,18 +489,19 @@ async def _store_legacy_keycloak_git_token(
     access unavailable until the next login (or a manual link in
     Settings > Integrations).
     """
-    git_provider = await AuthProviderStore().get_provider_by_type(provider_type.value)
-    if git_provider is None:
-        # Should not happen in practice -- migration 189 only seeds a
-        # legacy-Keycloak login row when the matching git-provider row
-        # (migration 168) already exists, gated on the same env var -- but an
-        # admin could have deleted that row since, or hand-created a login
-        # row via the admin API without one.
+    git_provider = await AuthProviderStore().get_by_id(git_provider_id)
+    if git_provider is None or not isinstance(
+        git_provider.details, OAuthProviderDetails
+    ):
+        # Should not happen in practice -- migration 231 points every seeded
+        # legacy-Keycloak login row at its git-provider row -- but an admin
+        # could have deleted that row since.
         logger.warning(
             'oauth_v2_legacy_keycloak_no_git_provider_row',
-            extra={'provider_type': provider_type.value},
+            extra={'git_provider_id': git_provider_id},
         )
-        return
+        return None
+    provider_type = git_provider.details.provider_type
 
     try:
         data = await TokenManager().get_idp_tokens_from_keycloak(
@@ -494,7 +512,7 @@ async def _store_legacy_keycloak_git_token(
             'oauth_v2_legacy_keycloak_broker_fetch_failed',
             extra={'provider_type': provider_type.value},
         )
-        return
+        return None
     if not data:
         # The broker reported no association for this IdP (e.g. the user
         # was created by some other means and never actually went through
@@ -503,7 +521,7 @@ async def _store_legacy_keycloak_git_token(
             'oauth_v2_legacy_keycloak_no_broker_token',
             extra={'provider_type': provider_type.value},
         )
-        return
+        return None
 
     await OAuthTokenStore(
         user_id=user_id, oauth_provider_id=git_provider.id
@@ -515,6 +533,7 @@ async def _store_legacy_keycloak_git_token(
             data.get('refresh_token_expires_at')
         ),
     )
+    return git_provider
 
 
 # ── routes ────────────────────────────────────────────────────────────────
@@ -616,7 +635,10 @@ async def oauth_v2_login(
 
 
 def _authorization_url(
-    request: Request, provider: AuthProvider, state: OAuthState
+    request: Request,
+    provider: AuthProvider,
+    state: OAuthState,
+    extra_params: dict[str, str] | None = None,
 ) -> str:
     """The provider's authorization URL for ``state``, returning to our callback."""
     details = _oauth_details(provider)
@@ -637,6 +659,8 @@ def _authorization_url(
     scopes = details.scopes or []
     if scopes:
         params['scope'] = ' '.join(scopes)
+    if extra_params:
+        params.update(extra_params)
 
     separator = '&' if '?' in auth_url else '?'
     return f'{auth_url}{separator}{urlencode(params)}'
@@ -694,14 +718,24 @@ async def oauth_v2_callback(
         token_data
     )
 
+    is_legacy_keycloak = (
+        _oauth_details(provider).legacy_keycloak_git_provider_id is not None
+    )
     if state_data.mode == 'link':
         user_id = link_user_id
-        # Best-effort userinfo for the external subject link.
+        # Best-effort userinfo for the external subject link. A Keycloak
+        # identity is checked against the user below, so it has no fallback.
         try:
             userinfo = await _get_userinfo(provider, token_data, access_token)
             subject = str(userinfo['sub'] or user_id)
         except HTTPException:
+            if is_legacy_keycloak:
+                raise
             subject = user_id
+        if is_legacy_keycloak:
+            await _require_keycloak_identity_matches_user(
+                provider.id, uuid.UUID(user_id), subject
+            )
         await AuthProviderUserStore().link(
             oauth_provider_id=provider.id,
             user_id=uuid.UUID(user_id),
@@ -709,7 +743,8 @@ async def oauth_v2_callback(
         )
         await invalidate_user_id_cache(_oauth_details(provider).provider_type, subject)
     else:
-        userinfo = await _get_userinfo(provider, token_data, access_token)
+        claims = await _get_claims(provider, token_data, access_token)
+        userinfo = map_oauth_claims(claims, _oauth_details(provider).attribute_mapping)
         try:
             user_id = await _resolve_or_create_user(provider, userinfo)
         except UserLimitReachedError:
@@ -723,6 +758,11 @@ async def oauth_v2_callback(
             return RedirectResponse(
                 f'{web_url}/login?account_disabled=true', status_code=302
             )
+        await _add_user_to_mapped_orgs(
+            _oauth_details(provider).group_org_mappings,
+            user_id,
+            _asserted_groups(claims),
+        )
 
     token_store = OAuthTokenStore(
         user_id=uuid.UUID(user_id),
@@ -736,17 +776,26 @@ async def oauth_v2_callback(
     )
 
     # ``provider`` is a login IDP whose own token exchange only ever yields
-    # a Keycloak token (see ``OAuthProviderDetails.legacy_keycloak_type``) --
+    # a Keycloak token (see ``OAuthProviderDetails.legacy_keycloak_git_provider_id``) --
     # additionally fetch and store the real git-provider token so repo
     # access works the same way it did for the pre-OAuth-v2 Keycloak login
     # path (``TokenManager.store_idp_tokens``), not just the login session.
-    details = _oauth_details(provider)
-    if details.legacy_keycloak_type is not None:
-        await _store_legacy_keycloak_git_token(
-            provider_type=details.legacy_keycloak_type,
+    details = provider.details
+    keycloak_git_provider: AuthProvider | None = None
+    if (
+        isinstance(details, OAuthProviderDetails)
+        and details.legacy_keycloak_git_provider_id is not None
+    ):
+        keycloak_git_provider = await _store_legacy_keycloak_git_token(
+            git_provider_id=details.legacy_keycloak_git_provider_id,
             user_id=uuid.UUID(user_id),
             keycloak_access_token=access_token,
         )
+        if keycloak_git_provider is None and state_data.mode == 'link':
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail='Could not fetch the git provider token from Keycloak',
+            )
 
     # Password sessions never refresh a login token, so the middleware never
     # starts this sync for them. Must run after the GitLab token is stored:
@@ -756,7 +805,11 @@ async def oauth_v2_callback(
         and isinstance(details, OAuthProviderDetails)
         and (
             details.provider_type == ProviderType.GITLAB
-            or details.legacy_keycloak_type == ProviderType.GITLAB
+            or (
+                keycloak_git_provider is not None
+                and _oauth_details(keycloak_git_provider).provider_type
+                == ProviderType.GITLAB
+            )
         )
     ):
         schedule_gitlab_repo_sync(user_id)
@@ -764,19 +817,17 @@ async def oauth_v2_callback(
     redirect_url = state_data.redirect_url or '/'
 
     if state_data.mode == 'login':
+        # A sign-in counts even when the terms of service are not yet accepted.
+        await UserStore.record_login(user_id)
+
         # Mirror the legacy Keycloak callback: derive ``accepted_tos`` from
         # the user row so the cookie reflects the real TOS state, and
         # redirect to the TOS page when it has not been accepted yet.
         user = await UserStore.get_user_by_id(user_id)
-        if user is not None and user.email and user.email.lower() in SUPER_ADMIN_EMAILS:
-            # Escape hatch: configured emails always hold the super-admin
-            # role. Idempotent -- a no-op once already granted -- so it's
-            # cheap to self-heal on every login rather than only at account
-            # creation (``UserStore.create_user``'s first-user path), which
-            # covers both pre-existing accounts and an email added to
-            # ``SUPER_ADMIN_EMAILS`` after the account already existed.
-            await UserStore.grant_super_admin(user_id)
-        has_accepted_tos = user is not None and user.accepted_tos is not None
+        await UserStore.grant_super_admin_if_listed(user)
+        has_accepted_tos = user is not None and has_accepted_current_tos(
+            user.accepted_tos
+        )
         if not has_accepted_tos:
             encoded_redirect_url = quote(redirect_url, safe='')
             redirect_url = f'{web_url}/accept-tos?redirect_url={encoded_redirect_url}'
@@ -791,11 +842,26 @@ async def oauth_v2_callback(
             refresh_token_expires_at=refresh_exp,
         )
         if user is not None:
+            analytics_provider = keycloak_git_provider
+            login_details = _oauth_details(provider)
+            if (
+                analytics_provider is None
+                and login_details.legacy_keycloak_git_provider_id is not None
+            ):
+                analytics_provider = await AuthProviderStore().get_by_id(
+                    login_details.legacy_keycloak_git_provider_id
+                )
+            analytics_details = (analytics_provider or provider).details
+            analytics_idp = (
+                analytics_details.provider_type
+                if isinstance(analytics_details, OAuthProviderDetails)
+                else login_details.provider_type
+            )
             background_tasks.add_task(
                 _track_login_analytics_background,
                 user_id=user_id,
                 email=user.email,
-                idp=(details.legacy_keycloak_type or details.provider_type).value,
+                idp=analytics_idp.value,
                 current_org_id=user.current_org_id,
                 org_member_ids=[member.org_id for member in user.org_members],
                 consented=user.user_consents_to_analytics is True,
@@ -843,6 +909,27 @@ def _verify_link_state(request: Request, state: OAuthState) -> str:
     return state.user_id
 
 
+async def _require_keycloak_identity_matches_user(
+    provider_id: int, user_id: uuid.UUID, subject: str
+) -> None:
+    """Refuse a link that would attach someone else's Keycloak identity.
+
+    ``AuthProviderUserStore.link`` re-points an existing subject to whichever
+    user is linking, so without this a user who signed in as a different
+    GitHub account would take over that account's login.
+    """
+    link_store = AuthProviderUserStore()
+    owner = await link_store.get(provider_id, subject)
+    own_link = await link_store.get_by_user(user_id, provider_id)
+    if (owner is not None and owner.user_id != user_id) or (
+        own_link is not None and own_link.external_subject_id != subject
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='This account does not match the one linked to your user',
+        )
+
+
 @oauth_v2_router.post(
     '/{provider_id}/link', dependencies=[Depends(reject_service_account)]
 )
@@ -874,6 +961,21 @@ async def oauth_v2_link(
         )
     _require_enabled_provider(provider)
     _require_oauth_provider(provider)
+    # In legacy mode the git app only has Keycloak's callback URLs registered,
+    # so its own authorization URL is rejected; go through the Keycloak
+    # federated login row instead. No row, or a disabled one, means the git
+    # provider is configured directly.
+    authorizing_provider = provider
+    extra_params = None
+    if isinstance(provider.details, OAuthProviderDetails):
+        legacy_idp = await AuthProviderStore().get_enabled_legacy_keycloak_idp(
+            provider.id
+        )
+        if legacy_idp is not None:
+            authorizing_provider = legacy_idp
+            # Without it a live Keycloak session skips GitHub and hands back
+            # the token that was just rejected.
+            extra_params = {'prompt': 'login'}
     web_url = get_web_url(request)
     link_state = OAuthState(
         redirect_url=f'{web_url}/settings/integrations',
@@ -884,7 +986,11 @@ async def oauth_v2_link(
     )
     response = JSONResponse(
         status_code=status.HTTP_200_OK,
-        content={'start_url': _authorization_url(request, provider, link_state)},
+        content={
+            'start_url': _authorization_url(
+                request, authorizing_provider, link_state, extra_params
+            )
+        },
     )
     # ``lax``, unlike the session cookie, so the provider's top-level
     # redirect back to the callback carries it.
@@ -1066,10 +1172,10 @@ async def oauth_v2_check_git_provider(
     host = None
     if user_secrets and provider_type in user_secrets.provider_tokens:
         host = user_secrets.provider_tokens[provider_type].host
-    if provider_type == ProviderType.GITLAB:
+    if provider_type in (ProviderType.GITLAB, ProviderType.GITHUB):
         # The token belongs to this provider's instance. The user's stored host
-        # is keyed by provider type, so it may be another GitLab's.
-        host = get_gitlab_host(provider) or host
+        # is keyed by provider type, so it may be another GitLab's or GitHub's.
+        host = get_provider_host(provider) or host
 
     user_uuid = uuid.UUID(user_id)
     check_status = await check_git_provider_token(

@@ -24,6 +24,28 @@ export interface ModelsResponse {
   hidden_models?: string[];
 }
 
+/**
+ * Structured response from ``GET /api/v1/release``.
+ *
+ * Only non-sensitive, allowlisted fields are surfaced here deliberately:
+ * host/network details, usernames, org ids, and credentials are never
+ * part of this payload and must not be added to it. Unlike ``/server_info``
+ * (an unauthenticated operational diagnostics endpoint), this endpoint
+ * requires an authenticated session.
+ */
+export interface ReleaseInfo {
+  /** This application server package's own release (e.g. ``1.94.1``). */
+  app_version: string;
+  /** Agent SDK (``openhands-sdk``) version bundled with the server. */
+  sdk_version: string;
+  /** Installed customer-facing release (e.g. the Enterprise release notes
+   *  number), supplied explicitly by installation packaging — never derived
+   *  from ``app_version`` or a Helm chart's own ``version``/``appVersion``,
+   *  which can legitimately differ from the customer-facing release.
+   *  Optional/``null`` on older servers or packaging that doesn't set it. */
+  enterprise_release?: string | null;
+}
+
 export interface WebClientFeatureFlags {
   enable_billing: boolean;
   hide_llm_settings: boolean;
@@ -43,8 +65,8 @@ export interface WebClientFeatureFlags {
   allow_user_llm_configuration?: boolean;
   enable_acp?: boolean;
   deployment_mode?: DeploymentMode;
-  enable_onboarding: boolean;
   enable_automations?: boolean;
+  enable_sandbox_selector?: boolean;
   enable_agent_canvas_banner?: boolean;
   /** When true, LLM API key export (BYOR) is enabled for every org regardless
    *  of billing/credits. Mirrors the ENABLE_BYOR_EXPORT env var so the API keys
@@ -84,6 +106,23 @@ export interface WebClientFeatureFlags {
    *  and both Agent Profile editors list them. Mirrors the
    *  ENABLE_ORG_MCP_SERVERS env var; off by default (OHE-3091). */
   enable_org_mcp_servers?: boolean;
+  /** The Super Admin Instance switch for proxy secret delivery (OHE-4274),
+   *  resolved from the ENABLE_SECRET_PROXY database flag only; off by
+   *  default. On its own it offers nothing: an organization must also be on
+   *  the flag's allowlist and the operator must run the secret proxy. The
+   *  secrets form asks GET /api/v1/secrets/proxy-delivery per organization. */
+  enable_secret_proxy?: boolean;
+  /** Whether the operator configured the secret proxy transport
+   *  (SECRET_PROXY_ENABLED with SECRET_PROXY_CONTROL_TOKEN). */
+  secret_proxy_transport_configured?: boolean;
+  /** When true, Agent Canvas shows the Factories sidebar entry and pages.
+   *  Resolved from the ENABLE_FACTORIES database flag only (no env var);
+   *  off by default. */
+  enable_factories?: boolean;
+  /** When true, Agent Canvas shows the Apps page and the server serves the
+   *  organization's approved apps. Resolved from the ENABLE_CANVAS_APPS
+   *  database flag only (no env var); off by default (OHE-3773). */
+  enable_canvas_apps?: boolean;
   /** When true, the org "Model Router" settings page is shown and the
    *  server applies the org's active Model Router to conversation launches.
    *  Mirrors the ENABLE_MODEL_ROUTER env var; off by default (OHE-3508). */
@@ -92,6 +131,21 @@ export interface WebClientFeatureFlags {
    *  service account API answers. Resolved from the ENABLE_SERVICE_ACCOUNTS
    *  database flag, then the env var; off by default (OHE-3795). */
   enable_service_accounts?: boolean;
+  /** When true, the repository picker leaves out the user's personal GitHub
+   *  repositories and shows only those of the organizations the GitHub App
+   *  is installed on. Resolved from the GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS database
+   *  flag, then the env var; off by default. */
+  github_scope_repo_search_to_installations?: boolean;
+  /** When true, Org Admins get the "Sandbox Specs" settings page and the
+   *  server serves their organization's sandbox specs. Resolved from the
+   *  ENABLE_ORG_SANDBOX_SPECS database flag only (no env var); off by
+   *  default (OHE-4265). */
+  enable_org_sandbox_specs?: boolean;
+  /** When true, Org Owners and Admins get the "Audit Log" settings page and
+   *  the server serves their organization's audit events. Events are recorded
+   *  either way. Resolved from the ENABLE_AUDIT_LOG database flag only (no
+   *  env var); off by default (OHE-4287). */
+  enable_audit_log?: boolean;
 }
 
 /** One entry of a model picker; built from what an ACP session reported. */

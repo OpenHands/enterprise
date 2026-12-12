@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -21,11 +21,18 @@ from openhands.app_server.settings.meta_profiles import (
     referenced_llm_profile_names,
 )
 from openhands.app_server.settings.settings_models import (
+    SandboxGroupingStrategy,
     Settings,
     agent_llm,
     normalize_member_agent_settings_diff,
 )
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    clamp_conversation_settings,
+    guard_member_conversation_write,
+    requirement_from_org_settings,
+)
+from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.jsonpatch_compat import deep_merge
 from openhands.app_server.utils.llm import is_openhands_model
 from openhands.sdk.launch import AgentLaunchError, LaunchStoreError, resolve
@@ -46,6 +53,7 @@ from server.constants import (
     canonicalize_bundled_proxy_llm,
     is_agent_profiles_enabled,
     is_bundled_proxy_base_url,
+    is_install_llm_placeholder,
     is_model_router_enabled,
     should_use_direct_llm_defaults,
 )
@@ -119,6 +127,18 @@ class ManagedLlmKeyRotation:
     old_key: str | None = None
     new_key: str | None = None
     openhands_type: bool = False
+
+
+class ResolvedAgentProfile(NamedTuple):
+    """One launch profile snapshot. Every field is read from the same profile
+    object so the launch, its provenance and its new sandbox agree."""
+
+    settings: dict[str, Any]
+    profile_id: str
+    revision: int
+    secret_refs: list[str] | None
+    sandbox_spec_id: str | None
+    sandbox_grouping_strategy: SandboxGroupingStrategy | None
 
 
 def managed_llm_key_config_from_model(
@@ -313,7 +333,7 @@ class SaasSettingsStore(SettingsStore):
         effective_llm_api_key: SecretStr | None,
         override_agent_profile_id: str | None = None,
         llm_profiles: LLMProfiles | None = None,
-    ) -> tuple[dict[str, Any], str, int, list[str] | None] | None:
+    ) -> ResolvedAgentProfile | None:
         """Resolve one personal or org profile snapshot or reject the launch."""
         raw_envelope = org.agent_profiles
         personal_envelope = org_member.agent_profiles
@@ -380,11 +400,18 @@ class SaasSettingsStore(SettingsStore):
             raise HTTPException(
                 503, detail={'code': 'agent_profile_store_unavailable'}
             ) from exc
-        return (
+        grouping_strategy = profile.sandbox_grouping_strategy
+        return ResolvedAgentProfile(
             launched.settings.model_dump(mode='json', context={'expose_secrets': True}),
             str(profile.id),
             profile.revision,
             profile.secret_refs,
+            profile.sandbox.spec_id if profile.sandbox is not None else None,
+            # A saved strategy this deployment no longer knows is skipped, as
+            # a retired sandbox spec is; the launch uses the deployment default.
+            SandboxGroupingStrategy(grouping_strategy)
+            if grouping_strategy in SandboxGroupingStrategy
+            else None,
         )
 
     @staticmethod
@@ -551,7 +578,21 @@ class SaasSettingsStore(SettingsStore):
                 )
                 merged_agent_settings['mcp_config'] = {}
         effective_llm_api_key = self._get_effective_llm_api_key(org, org_member)
-        if effective_llm_api_key is not None:
+        llm_dict = merged_agent_settings.get('llm')
+        install_placeholder = isinstance(llm_dict, dict) and (
+            is_install_llm_placeholder(
+                llm_dict.get('model'),
+                llm_dict.get('base_url'),
+                effective_llm_api_key
+                if org_member.has_custom_llm_api_key or org._llm_api_key
+                else None,
+                llm_dict.get('provider_connection_id'),
+            )
+        )
+        if install_placeholder and isinstance(llm_dict, dict):
+            # A provisioned gateway key does not configure the SDK placeholder.
+            llm_dict.pop('api_key', None)
+        elif effective_llm_api_key is not None:
             merged_agent_settings.setdefault('llm', {})['api_key'] = (
                 effective_llm_api_key.get_secret_value()
                 if isinstance(effective_llm_api_key, SecretStr)
@@ -573,11 +614,21 @@ class SaasSettingsStore(SettingsStore):
 
         kwargs['agent_settings'] = merged_agent_settings
         org_conversation = OrgStore.get_conversation_settings_from_org(org)
+        org_conversation_dump = org_conversation.model_dump(mode='json')
         member_conversation_diff = dict(org_member.conversation_settings_diff)
-        kwargs['conversation_settings'] = deep_merge(
-            org_conversation.model_dump(mode='json'),
-            member_conversation_diff,
+        # The single place member and org conversation settings meet, so the
+        # org's *Require confirmation* floor is applied here, after the merge:
+        # every reader (settings GET, conversation start, resume) sees the
+        # clamped view. The member's stored diff is left as it is, so their
+        # own values apply again once the org turns the requirement off.
+        verification_requirement = requirement_from_org_settings(
+            org.require_verification_confirmation, org_conversation_dump
         )
+        kwargs['conversation_settings'] = clamp_conversation_settings(
+            deep_merge(org_conversation_dump, member_conversation_diff),
+            verification_requirement,
+        )
+        kwargs['org_verification_requirement'] = verification_requirement
         if org.v1_enabled is None:
             kwargs['v1_enabled'] = True
         # Apply defaults if nullable database columns are None in pre-existing rows
@@ -646,6 +697,7 @@ class SaasSettingsStore(SettingsStore):
                 has_default_llm
                 and isinstance(legacy_llm, dict)
                 and legacy_llm.get('model')
+                and not install_placeholder
             ):
                 seeded_payload = {
                     'profiles': {'Default': dict(legacy_llm)},
@@ -697,6 +749,15 @@ class SaasSettingsStore(SettingsStore):
                         if isinstance(default_llm.api_key, SecretStr)
                         else default_llm.api_key
                     )
+                elif (
+                    deployment_default_materialized
+                    and install_placeholder
+                    and effective_llm_api_key is not None
+                    and is_bundled_proxy_base_url(default_llm.base_url)
+                ):
+                    # The placeholder dropped the managed key above; the
+                    # deployment default it was replaced with launches with it.
+                    merged_llm['api_key'] = effective_llm_api_key.get_secret_value()
                 merged_agent_settings['llm'] = merged_llm
                 kwargs['agent_settings'] = merged_agent_settings
 
@@ -756,16 +817,17 @@ class SaasSettingsStore(SettingsStore):
                 else None
             )
             if resolved is not None:
-                (
-                    resolved_dump,
-                    resolved_id,
-                    resolved_revision,
-                    resolved_secret_refs,
-                ) = resolved
-                kwargs['agent_settings'] = resolved_dump
+                resolved_id = resolved.profile_id
+                kwargs['agent_settings'] = resolved.settings
                 kwargs['active_agent_profile_id'] = resolved_id
-                kwargs['active_agent_profile_revision'] = resolved_revision
-                kwargs['active_agent_profile_secret_refs'] = resolved_secret_refs
+                kwargs['active_agent_profile_revision'] = resolved.revision
+                kwargs['active_agent_profile_secret_refs'] = resolved.secret_refs
+                kwargs['active_agent_profile_sandbox_spec_id'] = (
+                    resolved.sandbox_spec_id
+                )
+                kwargs['active_agent_profile_sandbox_grouping_strategy'] = (
+                    resolved.sandbox_grouping_strategy
+                )
                 # Which collection the launched profile came from, read by
                 # conversation-start's secrets setup: an org-scoped profile
                 # with an explicit list resolves it against the org-shared
@@ -944,6 +1006,22 @@ class SaasSettingsStore(SettingsStore):
                 )
                 return None
 
+            # Under the org's *Require confirmation* floor a member cannot save
+            # weaker verification settings, and echoing back the clamped values
+            # they were shown keeps their own stored override intact. Checked
+            # before anything is provisioned, so a refused save has no effects.
+            org_conversation_dump = OrgStore.get_conversation_settings_from_org(
+                org
+            ).model_dump(mode='json')
+            effective_conversation_diff = guard_member_conversation_write(
+                incoming=item.conversation_settings.model_dump(mode='json'),
+                stored_member_diff=dict(org_member.conversation_settings_diff),
+                org_conversation_settings=org_conversation_dump,
+                requirement=requirement_from_org_settings(
+                    org.require_verification_confirmation, org_conversation_dump
+                ),
+            )
+
             # ACP agents make their own model calls: no managed key to provision.
             item_llm = agent_llm(item.agent_settings)
             llm_model = item_llm.model if item_llm else None
@@ -965,7 +1043,10 @@ class SaasSettingsStore(SettingsStore):
                 },
             )
 
-            if managed_config is not None:
+            # Checked before any managed-key provisioning: a customer-gateway org never
+            # gets a managed LiteLLM key created or reused by a settings save.
+            gateway_on = await customer_gateway_hooks.gateway_enabled_for_org(org_id)
+            if managed_config is not None and not gateway_on:
                 fallback_api_key = (
                     org_member.llm_api_key
                     if not org._llm_api_key
@@ -991,14 +1072,14 @@ class SaasSettingsStore(SettingsStore):
                 for key, value in effective_agent_settings_diff.items()
                 if key not in MEMBER_PRIVATE_AGENT_KEYS
             }
-            effective_conversation_diff = item.conversation_settings.model_dump(
-                mode='json'
-            )
 
             kwargs = item.model_dump(context={'expose_secrets': True})
             kwargs.pop('agent_settings', None)
             kwargs.pop('conversation_settings', None)
             kwargs.pop('user_consents_to_analytics', None)
+            # Display/launch only. The switch itself is an ``Org`` column,
+            # written through the permission-gated org settings PATCH.
+            kwargs.pop('org_verification_requirement', None)
             # ``memory_context`` is written exclusively by the
             # MemoryChangeCallbackProcessor; a normal settings save must not
             # clobber it with the (possibly stale) value on the Settings object.
@@ -1037,19 +1118,38 @@ class SaasSettingsStore(SettingsStore):
                 else None
             )
 
-            # A non-managed (BYOR) key is the org's key for the shared
-            # provider, so it does reach every member row.
-            await OrgMemberStore.update_all_members_settings_async(
-                session,
-                org_id,
-                OrgMemberSettingsUpdate(
-                    llm_api_key=(
-                        current_member_llm_api_key_raw  # type: ignore[arg-type]
-                        if managed_config is None
-                        else None
+            # Customer-gateway orgs: inference keys live only in the gateway tables
+            # (operator CLI). A save must not fan a key out to other members or
+            # persist an entered key or inference bearer into legacy key rows.
+            if gateway_on:
+                stored = org_member.llm_api_key
+                stored_raw = stored.get_secret_value() if stored else None
+                if managed_config is None and current_member_llm_api_key_raw not in (
+                    None,
+                    stored_raw,
+                ):
+                    raise HTTPException(
+                        409,
+                        detail={
+                            'code': 'customer_gateway_llm_key_managed',
+                            'message': 'LLM credentials for this organization are '
+                            'managed by its inference gateway administrator.',
+                        },
+                    )
+            else:
+                # A non-managed (BYOR) key is the org's key for the shared
+                # provider, so it does reach every member row.
+                await OrgMemberStore.update_all_members_settings_async(
+                    session,
+                    org_id,
+                    OrgMemberSettingsUpdate(
+                        llm_api_key=(
+                            current_member_llm_api_key_raw  # type: ignore[arg-type]
+                            if managed_config is None
+                            else None
+                        ),
                     ),
-                ),
-            )
+                )
 
             member_mcp_config = org_member.effective_mcp_config
             # The dump merged in below holds sub-agents in ``tools`` and carries
@@ -1084,7 +1184,9 @@ class SaasSettingsStore(SettingsStore):
                     )
                     org_member.mcp_config = member_mcp_config
 
-            if managed_config is not None and current_member_llm_api_key is not None:
+            if gateway_on:
+                pass
+            elif managed_config is not None and current_member_llm_api_key is not None:
                 # Managed/proxy key — store on this member but mark as org-managed
                 org_member.llm_api_key = current_member_llm_api_key  # type: ignore[assignment]
                 org_member.has_custom_llm_api_key = False

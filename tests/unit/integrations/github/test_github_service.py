@@ -10,6 +10,7 @@ from openhands.app_server.integrations.service_types import (
     OwnerType,
     ProviderType,
     Repository,
+    UnknownException,
     User,
 )
 from openhands.app_server.types import AppMode
@@ -249,7 +250,7 @@ async def test_github_get_repositories_owner_type_fallback():
 
 @pytest.mark.asyncio
 async def test_github_search_repositories_with_organizations():
-    """Test that search_repositories includes user organizations in the search scope."""
+    """Test that search_repositories includes the user account when the app is installed on it."""
     service = GitHubService(user_id='test-user', token=SecretStr('test-token'))
 
     # Mock user data
@@ -277,8 +278,12 @@ async def test_github_search_repositories_with_organizations():
         patch.object(service, 'get_user', return_value=mock_user),
         patch.object(
             service,
-            'get_organizations_from_installations',
-            return_value=['All-Hands-AI', 'example-org'],
+            'get_installation_accounts',
+            return_value=[
+                {'login': 'testuser', 'type': 'User'},
+                {'login': 'All-Hands-AI', 'type': 'Organization'},
+                {'login': 'example-org', 'type': 'Organization'},
+            ],
         ),
         patch.object(
             service, '_make_request', return_value=(mock_search_response, {})
@@ -317,6 +322,225 @@ async def test_github_search_repositories_with_organizations():
         # Verify repositories are returned (3 copies since each call returns the same mock response)
         assert len(repositories) == 3
         assert all(repo.full_name == 'All-Hands-AI/OpenHands' for repo in repositories)
+
+
+_ORG_ONLY_ACCOUNTS = [
+    {'login': 'All-Hands-AI', 'type': 'Organization'},
+    {'login': 'someone-else', 'type': 'User'},
+]
+_SCOPE_FLAG = 'GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS'
+
+
+@pytest.fixture(autouse=True)
+def _clean_scope_flag(monkeypatch):
+    """No env value, no flag row and an empty flag cache unless a test sets them."""
+    from server.services.feature_flag_service import FeatureFlagService
+
+    monkeypatch.delenv(_SCOPE_FLAG, raising=False)
+    FeatureFlagService._cache.clear()
+    with (
+        patch(
+            'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch(
+            'server.services.feature_flag_service.FeatureFlagStore.list_rules',
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        yield
+    FeatureFlagService._cache.clear()
+
+
+async def _saas_search_queries(
+    accounts: list[dict], db_flag: bool | None = None
+) -> list[str]:
+    """Run a SaaS search; ``db_flag`` is the flag's database row, or None for no row."""
+    from storage.feature_flag import FeatureFlag
+
+    flag = (
+        None
+        if db_flag is None
+        else FeatureFlag(key=_SCOPE_FLAG, enabled=db_flag, description=None)
+    )
+    service = GitHubService(user_id='test-user', token=SecretStr('test-token'))
+    mock_user = User(
+        id='123', login='testuser', avatar_url='https://example.com/avatar.jpg'
+    )
+    with (
+        patch.object(service, 'get_user', return_value=mock_user),
+        patch.object(service, 'get_installation_accounts', return_value=accounts),
+        patch(
+            'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+            new_callable=AsyncMock,
+            return_value=flag,
+        ),
+        patch(
+            'server.services.feature_flag_service.FeatureFlagStore.list_rules',
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch.object(
+            service, '_make_request', return_value=({'items': []}, {})
+        ) as mock_request,
+    ):
+        await service.search_repositories(
+            query='openhands',
+            per_page=10,
+            sort='stars',
+            order='desc',
+            public=False,
+            app_mode=AppMode.SAAS,
+        )
+    return [c[0][1]['q'] for c in mock_request.call_args_list]
+
+
+_UNSCOPED_QUERIES = [
+    'in:name openhands user:testuser',
+    'openhands org:All-Hands-AI',
+]
+_SCOPED_QUERIES = ['openhands org:All-Hands-AI']
+
+
+@pytest.mark.asyncio
+async def test_github_search_repositories_saas_scoped_by_database_flag():
+    queries = await _saas_search_queries(_ORG_ONLY_ACCOUNTS, db_flag=True)
+
+    assert queries == _SCOPED_QUERIES
+
+
+@pytest.mark.asyncio
+async def test_github_search_repositories_saas_database_flag_overrides_env(
+    monkeypatch,
+):
+    monkeypatch.setenv(_SCOPE_FLAG, 'true')
+
+    queries = await _saas_search_queries(_ORG_ONLY_ACCOUNTS, db_flag=False)
+
+    assert queries == _UNSCOPED_QUERIES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('env_value', ['true', '1', 'TRUE'])
+async def test_github_search_repositories_saas_scoped_by_env_without_database_row(
+    monkeypatch, env_value
+):
+    monkeypatch.setenv(_SCOPE_FLAG, env_value)
+
+    queries = await _saas_search_queries(_ORG_ONLY_ACCOUNTS)
+
+    assert queries == _SCOPED_QUERIES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('env_value', [None, 'false', '0'])
+async def test_github_search_repositories_saas_unscoped_by_default(
+    monkeypatch, env_value
+):
+    if env_value is not None:
+        monkeypatch.setenv(_SCOPE_FLAG, env_value)
+
+    queries = await _saas_search_queries(_ORG_ONLY_ACCOUNTS)
+
+    assert queries == _UNSCOPED_QUERIES
+
+
+@pytest.mark.asyncio
+async def test_github_search_repositories_saas_scoped_skips_user_even_with_user_installation():
+    queries = await _saas_search_queries(
+        [{'login': 'testuser', 'type': 'User'}, *_ORG_ONLY_ACCOUNTS], db_flag=True
+    )
+
+    assert queries == _SCOPED_QUERIES
+
+
+@pytest.mark.asyncio
+async def test_github_search_repositories_non_saas_searches_user_repos():
+    """Outside SaaS mode, the user's own repos are always searched."""
+    service = GitHubService(user_id='test-user', token=SecretStr('test-token'))
+    mock_user = User(
+        id='123', login='testuser', avatar_url='https://example.com/avatar.jpg'
+    )
+
+    with (
+        patch.object(service, 'get_user', return_value=mock_user),
+        patch.object(service, 'get_user_organizations', return_value=[]),
+        patch.object(
+            service, '_make_request', return_value=({'items': []}, {})
+        ) as mock_request,
+    ):
+        await service.search_repositories(
+            query='openhands',
+            per_page=10,
+            sort='stars',
+            order='desc',
+            public=False,
+            app_mode=AppMode.OPENHANDS,
+        )
+
+    queries = [c[0][1]['q'] for c in mock_request.call_args_list]
+    assert queries == ['in:name openhands user:testuser']
+
+
+def _search_response(status_code: int, items: list | None = None) -> httpx.Response:
+    request = httpx.Request('GET', 'https://api.github.com/search/repositories')
+    return httpx.Response(status_code, json={'items': items or []}, request=request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'public, query',
+    [
+        (False, 'missing-org/repo'),
+        (True, 'https://github.com/missing-org/repo'),
+    ],
+    ids=['private_org_query', 'public_url_query'],
+)
+async def test_github_search_repositories_unknown_org_returns_no_results(public, query):
+    """GitHub answers 422 for an org it cannot find or the token cannot see."""
+    service = GitHubService(user_id='test-user', token=SecretStr('test-token'))
+
+    with patch.object(
+        service,
+        'execute_request',
+        new=AsyncMock(return_value=_search_response(422)),
+    ):
+        repositories = await service.search_repositories(
+            query=query,
+            per_page=10,
+            sort='stars',
+            order='desc',
+            public=public,
+            app_mode=AppMode.OPENHANDS,
+        )
+
+    assert repositories == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mock_kwargs',
+    [
+        {'return_value': _search_response(500)},
+        {'side_effect': httpx.ConnectError('connection refused')},
+    ],
+    ids=['http_500', 'connection_error'],
+)
+async def test_github_search_repositories_other_errors_still_raise(mock_kwargs):
+    service = GitHubService(user_id='test-user', token=SecretStr('test-token'))
+
+    with patch.object(service, 'execute_request', new=AsyncMock(**mock_kwargs)):
+        with pytest.raises(UnknownException):
+            await service.search_repositories(
+                query='some-org/repo',
+                per_page=10,
+                sort='stars',
+                order='desc',
+                public=False,
+                app_mode=AppMode.OPENHANDS,
+            )
 
 
 @pytest.mark.asyncio

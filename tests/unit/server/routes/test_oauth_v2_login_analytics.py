@@ -190,20 +190,23 @@ async def test_rejected_login_does_not_emit_analytics(login_setup, analytics_cli
 
 @pytest.mark.asyncio
 async def test_federated_login_preserves_identity_provider(
-    login_setup, analytics_client, async_session_maker
+    login_setup, analytics_client, async_session_maker, create_git_provider
 ):
     application, _, provider = login_setup
+    github = await create_git_provider(ProviderType.GITHUB)
     provider.details = provider.details.model_copy(
         update={
             'provider_type': ProviderType.ENTERPRISE_SSO,
-            'legacy_keycloak_type': ProviderType.GITHUB,
+            'legacy_keycloak_git_provider_id': github.id,
         }
     )
     async with async_session_maker() as session:
         session.add(provider)
         await session.commit()
     capture, identify = analytics_client
-    with patch.object(oauth_v2, '_store_legacy_keycloak_git_token', AsyncMock()):
+    with patch.object(
+        oauth_v2, '_store_legacy_keycloak_git_token', AsyncMock(return_value=None)
+    ):
         response = await _callback(application, provider)
     assert response.status_code == 302
     capture.assert_called_once()

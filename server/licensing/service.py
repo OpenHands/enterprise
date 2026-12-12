@@ -54,6 +54,7 @@ from server.licensing.verification import (
     read_offline_license,
     verify_signed_license,
 )
+from storage.instance_settings_store import InstanceSettingsStore
 
 VALIDATE_PATH = '/api/v1/licenses/validate'
 REQUEST_TIMEOUT_SECONDS = 10.0
@@ -77,12 +78,16 @@ LicenseState = Literal[
     'disabled', 'missing_key', 'pending', 'valid', 'invalid', 'unverified'
 ]
 
-LicenseFeature = Literal['sso']
+LicenseFeature = Literal['sso', 'worklogs']
 LicenseLimit = Literal['users', 'orgs', 'conversations', 'sandboxes']
 
 # What an install may do without a valid license: one user and one team
 # organization, for light use.
 UNLICENSED_LIMITS = LicenseLimits(users=1, orgs=1)
+# The conversations an install may ever start without a valid license. The
+# total never resets. It is not in ``UNLICENSED_LIMITS`` because a license's
+# own ``limits.conversations`` is a number per month.
+UNLICENSED_CONVERSATION_LIMIT = 50
 
 
 @dataclass(frozen=True)
@@ -309,8 +314,19 @@ class LicenseService:
 
     async def _request_validation(self, license_key: str) -> object:
         url = f'{self.config.license_server_url}{VALIDATE_PATH}'
+        request_body = {'license_key': license_key}
+        try:
+            instance_id = await InstanceSettingsStore.get_or_create_instance_id()
+        except Exception as e:
+            logger.warning(
+                'license_check_instance_id_unavailable',
+                extra={'error_type': type(e).__name__},
+            )
+        else:
+            request_body['instance_id'] = str(instance_id)
+
         async with self._http_client_factory() as client:
-            response = await client.post(url, json={'license_key': license_key})
+            response = await client.post(url, json=request_body)
         response.raise_for_status()
         return response.json()
 
