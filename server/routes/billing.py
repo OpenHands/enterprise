@@ -149,7 +149,6 @@ async def get_promo_debug(
     from server.auth.terms_of_service import TOS_EFFECTIVE_AT, current_terms_in_force
     from server.constants import DEPLOYMENT_MODE
     from server.services.promotional_credits_service import (
-        ENABLE_PROMOTIONAL_CREDITS,
         _personal_cap,
         is_promotional_credits_enabled,
         is_promotional_credits_offered,
