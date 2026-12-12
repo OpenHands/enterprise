@@ -1,14 +1,19 @@
+import React from "react";
 import { useTranslation } from "react-i18next";
+import { Lock } from "lucide-react";
 import {
   AuditEvent,
   AuditEventChange,
 } from "#/api/organization-service/audit-events.api";
 import { formatDateTime } from "#/components/features/admin-dashboard/usage-dashboard-utils";
+import { AuditEventDrawer } from "#/components/features/audit-log/audit-event-drawer";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { HorizontalScrollFade } from "#/components/shared/horizontal-scroll-fade";
 import { useAuditEvents } from "#/hooks/query/use-audit-events";
+import { useMe } from "#/hooks/query/use-me";
+import { useOrgTypeAndAccess } from "#/hooks/use-org-type-and-access";
 import { I18nKey } from "#/i18n/declaration";
-import { createPermissionGuard } from "#/utils/org/permission-guard";
+import { Typography } from "#/ui/typography";
 import {
   settingsListContainerClassName,
   settingsListScrollFadeFromClassName,
@@ -20,7 +25,9 @@ import {
 } from "#/utils/settings-list-classes";
 import { cn } from "#/utils/utils";
 
-export const clientLoader = createPermissionGuard("view_audit_log");
+// The page renders its own header: the shared one takes its title from the
+// nav, which has no Audit Log item for a user who cannot view it.
+export const handle = { hideTitle: true };
 
 const COLUMNS = [
   { label: I18nKey.AUDIT_LOG$COLUMN_TIME, className: "w-[22%]" },
@@ -44,7 +51,13 @@ const cellClassName = cn(
   "truncate text-content-2",
 );
 
-function AuditEventRow({ event }: { event: AuditEvent }) {
+function AuditEventRow({
+  event,
+  onSelect,
+}: {
+  event: AuditEvent;
+  onSelect: () => void;
+}) {
   const { t } = useTranslation();
 
   // The server returns old and new only for fields that may be shown.
@@ -57,7 +70,15 @@ function AuditEventRow({ event }: { event: AuditEvent }) {
   const changeSummary = event.changes.map(describeChange).join(" · ");
 
   return (
-    <tr data-testid="audit-event-row" className={settingsListTableRowClassName}>
+    <tr
+      data-testid="audit-event-row"
+      tabIndex={0}
+      className={cn(settingsListTableRowClassName, "cursor-pointer")}
+      onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") onSelect();
+      }}
+    >
       <td className={cellClassName} title={event.occurred_at}>
         {formatDateTime(event.occurred_at)}
       </td>
@@ -92,9 +113,38 @@ function AuditEventRow({ event }: { event: AuditEvent }) {
   );
 }
 
-/** Org admin page: who changed what in this organization, newest first. */
-export default function AuditLogScreen() {
+/** Shown in place of the events to a user who may not view them. */
+function AuditLogNoAccess() {
   const { t } = useTranslation();
+  const { selectedOrg } = useOrgTypeAndAccess();
+
+  return (
+    <div
+      data-testid="audit-log-no-access"
+      className={cn(
+        settingsListContainerClassName,
+        "flex flex-col items-center justify-center gap-2 p-8 text-center",
+      )}
+    >
+      <Lock className="size-6 text-muted" aria-hidden />
+      <h3 className="text-lg font-medium text-content-2">
+        {t(I18nKey.AUDIT_LOG$NO_ACCESS_TITLE)}
+      </h3>
+      <p className="max-w-md text-sm text-muted">
+        {t(I18nKey.AUDIT_LOG$NO_ACCESS_DESCRIPTION, {
+          orgName: selectedOrg?.name ?? "",
+        })}
+      </p>
+    </div>
+  );
+}
+
+/** The organization's events, newest first. A row opens the whole event. */
+function AuditLogEvents() {
+  const { t } = useTranslation();
+  const [selectedEvent, setSelectedEvent] = React.useState<AuditEvent | null>(
+    null,
+  );
   const {
     data,
     isLoading,
@@ -105,6 +155,8 @@ export default function AuditLogScreen() {
   } = useAuditEvents();
 
   const events = data?.pages.flatMap((page) => page.items) ?? [];
+  const selectedActionLabel =
+    selectedEvent && ACTION_LABELS[selectedEvent.action];
 
   return (
     <div data-testid="audit-log-settings" className="flex flex-col gap-4">
@@ -161,7 +213,11 @@ export default function AuditLogScreen() {
               </thead>
               <tbody>
                 {events.map((event) => (
-                  <AuditEventRow key={event.event_id} event={event} />
+                  <AuditEventRow
+                    key={event.event_id}
+                    event={event}
+                    onSelect={() => setSelectedEvent(event)}
+                  />
                 ))}
               </tbody>
             </table>
@@ -181,6 +237,39 @@ export default function AuditLogScreen() {
           {t(I18nKey.AUDIT_LOG$LOAD_MORE)}
         </BrandButton>
       )}
+
+      {selectedEvent && (
+        <AuditEventDrawer
+          event={selectedEvent}
+          title={
+            selectedActionLabel ? t(selectedActionLabel) : selectedEvent.action
+          }
+          onClose={() => setSelectedEvent(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Org admin page: who changed what in this organization, newest first. */
+export default function AuditLogScreen() {
+  const { t } = useTranslation();
+  const { data: me } = useMe();
+  // `/me` permissions are what the backend enforces.
+  const hasNoAccess = !!me && !me.permissions?.includes("view_audit_log");
+
+  return (
+    <div className="flex flex-col gap-6">
+      <header className="space-y-1">
+        <Typography.H2>{t(I18nKey.SETTINGS$NAV_AUDIT_LOG)}</Typography.H2>
+        <p
+          data-testid="settings-page-subtitle"
+          className="text-sm leading-5 text-muted"
+        >
+          {t(I18nKey.SETTINGS$PAGE_AUDIT_LOG_SUBLINE)}
+        </p>
+      </header>
+      {hasNoAccess ? <AuditLogNoAccess /> : <AuditLogEvents />}
     </div>
   );
 }
