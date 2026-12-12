@@ -13,9 +13,7 @@ import {
 } from "#/mocks/org-handlers";
 import { server } from "#/mocks/node";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
-import AuditLogScreen, {
-  clientLoader as auditLogClientLoader,
-} from "#/routes/audit-log";
+import AuditLogScreen, { handle as auditLogHandle } from "#/routes/audit-log";
 import SettingsScreen, {
   clientLoader as settingsClientLoader,
 } from "#/routes/settings";
@@ -198,6 +196,115 @@ describe("Audit log route", () => {
       "AUDIT_LOG$LOAD_ERROR",
     );
   });
+
+  it("opens the whole event from its row", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(
+      drawer.getByText(/Dec 1, 2026, 8:41:00\sPM UTC/),
+    ).toBeInTheDocument();
+    expect(drawer.getByText("Mozilla/5.0")).toBeInTheDocument();
+    expect(drawer.getByText("AUDIT_LOG$AUTH_SESSION")).toBeInTheDocument();
+    expect(drawer.getByText("success")).toBeInTheDocument();
+    expect(drawer.getByText("org.secret.created")).toBeInTheDocument();
+    expect(drawer.getByText("event-1")).toBeInTheDocument();
+  });
+
+  it("opens an event from the keyboard", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+    (await screen.findByTestId("audit-event-row")).focus();
+
+    // Act
+    await user.keyboard("{Enter}");
+
+    // Assert
+    expect(screen.getByTestId("audit-event-drawer")).toBeInTheDocument();
+  });
+
+  it("lists each change of the event, by name only when it carries no values", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        action: "org.secret.updated",
+        changes: [
+          { field: "name", old: "OLD_TOKEN", new: "API_TOKEN" },
+          { field: "description" },
+        ],
+      }),
+    ]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(drawer.getByText("name: OLD_TOKEN → API_TOKEN")).toBeInTheDocument();
+    expect(drawer.getByText("AUDIT_LOG$FIELD_CHANGED")).toBeInTheDocument();
+  });
+
+  it("names the API key an event was made with", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        auth_method: "api_key",
+        metadata: { api_key_id: 7, api_key_name: "ci-deploy" },
+      }),
+    ]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(drawer.getByText("AUDIT_LOG$AUTH_API_KEY")).toBeInTheDocument();
+    expect(drawer.getByText("ci-deploy")).toBeInTheDocument();
+  });
+
+  it("copies the whole event as JSON", async () => {
+    // Arrange
+    const event = auditEvent();
+    serveEvents([event]);
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Act
+    await user.click(screen.getByTestId("audit-event-copy-json"));
+
+    // Assert
+    await waitFor(async () =>
+      expect(JSON.parse(await navigator.clipboard.readText())).toEqual(event),
+    );
+  });
+
+  it("closes the event", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Act
+    await user.click(screen.getByTestId("audit-event-drawer-close"));
+
+    // Assert
+    expect(screen.queryByTestId("audit-event-drawer")).not.toBeInTheDocument();
+  });
 });
 
 describe("Audit log access", () => {
@@ -210,7 +317,7 @@ describe("Audit log access", () => {
       HydrateFallback: () => <div>Loading...</div>,
       children: [
         {
-          loader: auditLogClientLoader,
+          handle: auditLogHandle,
           Component: AuditLogScreen,
           path: "/settings/audit-log",
         },
@@ -295,7 +402,27 @@ describe("Audit log access", () => {
     await waitFor(() => expect(auditLogLinks()).not.toHaveLength(0));
   });
 
-  it("sends a member away and does not link to the page", async () => {
+  it("tells a member they have no access, without events or a link to the page", async () => {
+    // Arrange
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+      configWithAuditLog(true),
+    );
+    vi.spyOn(organizationService, "getMe").mockResolvedValue(
+      userWithRole("member"),
+    );
+
+    // Act
+    renderSettings();
+
+    // Assert
+    expect(await screen.findByTestId("audit-log-no-access")).toHaveTextContent(
+      "AUDIT_LOG$NO_ACCESS_TITLE",
+    );
+    expect(screen.queryByTestId("audit-event-row")).not.toBeInTheDocument();
+    expect(auditLogLinks()).toHaveLength(0);
+  });
+
+  it("keeps the Audit Log title for a member", async () => {
     // Arrange
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(
       configWithAuditLog(true),
@@ -309,10 +436,11 @@ describe("Audit log access", () => {
 
     // Assert
     expect(
-      await screen.findByTestId("user-settings-screen"),
+      await screen.findByRole("heading", { name: "SETTINGS$NAV_AUDIT_LOG" }),
     ).toBeInTheDocument();
-    expect(screen.queryByTestId("audit-log-settings")).not.toBeInTheDocument();
-    expect(auditLogLinks()).toHaveLength(0);
+    expect(screen.getByTestId("settings-page-subtitle")).toHaveTextContent(
+      "SETTINGS$PAGE_AUDIT_LOG_SUBLINE",
+    );
   });
 
   it("sends an owner away while the audit log is turned off", async () => {
