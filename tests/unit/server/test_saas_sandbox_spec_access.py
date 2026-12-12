@@ -184,8 +184,11 @@ async def test_explicit_excluded_spec_is_refused_without_fallback(
     async with async_session_maker() as session:
         service = await _service(session, member_org.id)
         assert await service.get_sandbox_spec('data-science') is None
-        with pytest.raises(ValueError, match='data-science'):
+        with pytest.raises(SandboxError, match='data-science') as exc:
             await resolve_sandbox_spec('data-science', service, _logger)
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'sandbox_spec_unavailable'
 
 
 async def test_agent_profile_on_an_excluded_spec_is_refused(

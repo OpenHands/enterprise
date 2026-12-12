@@ -104,10 +104,7 @@ def saved_servers(
     create_org,
     test_database: postgres_testdb.TestDatabase,
 ):
-    """Store MCP servers on revision 237, then migrate to 238."""
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '237'
-    )
+    """Seed with current ORM models, then verify migration 238 from revision 237."""
 
     def migrate(
         member: dict | None = None,
@@ -133,6 +130,9 @@ def saved_servers(
             )
             session.add(UserSettings(keycloak_user_id=str(user.id), mcp_config=legacy))
             session.commit()
+        postgres_testdb.run_alembic(
+            test_database.server, test_database.name, 'downgrade', '237'
+        )
         if unreadable_org_listings:
             with engine.begin() as conn:
                 conn.execute(text("UPDATE org SET mcp_servers = 'not encrypted'"))
