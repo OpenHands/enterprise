@@ -30,7 +30,7 @@ from openhands.app_server.utils.env_var_validation import is_valid_env_var_name
 from openhands.app_server.utils.models import EditResponse
 from server.auth.authorization import Permission, require_permission
 from server.routes.org_secret_validation import OrgSecretValidationRoute
-from server.routes.org_secret_values import org_secret_values_router
+from server.routes.org_secret_values import delivery_changes, org_secret_values_router
 from server.services.audit_service import (
     CATEGORY_SECRET,
     ORG_SECRET_CREATED,
@@ -170,6 +170,7 @@ async def create_org_secret(
         target_type=TARGET_ORG_SECRET,
         target_id=body.name,
         target_name=body.name,
+        changes=delivery_changes(None, body.delivery, body.proxy_hosts),
     )
     return EditResponse(message='Org-shared secret created successfully')
 
@@ -235,6 +236,7 @@ async def update_org_secret(
     response_model=EditResponse,
 )
 async def update_org_secret_delivery(
+    request: Request,
     org_id: UUID,
     secret_name: str,
     body: OrgSecretDelivery,
@@ -280,6 +282,21 @@ async def update_org_secret_delivery(
         if body.delivery != SecretDelivery.PROXY:
             secret_proxy_hooks.refuse_downgrade()
         secret_proxy_hooks.refuse_new_hosts()
+    # The settings form re-sends the stored delivery on each save; record real
+    # changes only.
+    changes = delivery_changes(current, body.delivery, body.proxy_hosts)
+    if changes:
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=org_id,
+            action=ORG_SECRET_UPDATED,
+            category=CATEGORY_SECRET,
+            target_type=TARGET_ORG_SECRET,
+            target_id=secret_name,
+            target_name=secret_name,
+            changes=changes,
+        )
     return EditResponse(message='Org-shared secret delivery updated successfully')
 
 
