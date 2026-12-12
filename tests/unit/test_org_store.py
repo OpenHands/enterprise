@@ -498,6 +498,37 @@ def test_get_agent_settings_from_org_preserves_acp_variant():
     assert settings.agent_context is None
 
 
+def test_get_agent_settings_from_org_infers_untyped_skill_triggers():
+    """Regression: stored triggers without ``type`` 500'd every request."""
+    org = MagicMock(spec=Org)
+    org.agent_settings = {
+        'llm': {'model': 'litellm_proxy/anthropic/claude-sonnet-4'},
+        'agent_context': {
+            'skills': [
+                {'name': 'kw', 'content': 'a', 'trigger': {'keywords': ['deploy']}},
+                {'name': 'task', 'content': 'b', 'trigger': {'triggers': ['/run']}},
+                {
+                    'name': 'typed',
+                    'content': 'c',
+                    'trigger': {'type': 'keyword', 'keywords': ['x']},
+                },
+                {'name': 'always', 'content': 'd', 'trigger': None},
+            ]
+        },
+    }
+
+    settings = OrgStore.get_agent_settings_from_org(org)
+
+    triggers = {s.name: s.trigger for s in settings.agent_context.skills}
+    assert triggers['kw'].type == 'keyword'
+    assert triggers['kw'].keywords == ['deploy']
+    assert triggers['task'].type == 'task'
+    assert triggers['task'].triggers == ['/run']
+    assert triggers['typed'].type == 'keyword'
+    assert triggers['always'] is None
+    assert 'type' not in org.agent_settings['agent_context']['skills'][0]['trigger']
+
+
 def test_merge_and_validate_settings_switches_variant_without_mongrel():
     """Switching ``agent_kind`` replaces the variant instead of deep-merging
     incompatible fields across the discriminated-union boundary (which would
