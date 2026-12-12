@@ -72,9 +72,16 @@ export interface SuperAdminApiUser {
 export type SuperAdminGroupAction =
   "suspend" | "resume" | "remove" | "add" | "set_role";
 
+export interface LitellmLogSettings {
+  set_verbose: boolean;
+  disable_error_logs: boolean;
+  log_level: "ERROR" | "INFO" | "DEBUG";
+}
+
 export interface InstanceSettings {
   company_name: string | null;
   logo: string | null;
+  litellm_log_settings?: LitellmLogSettings | null;
 }
 
 /** Setup-guide steps done in the guide's organization, read from real data. */

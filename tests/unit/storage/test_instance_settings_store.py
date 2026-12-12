@@ -69,3 +69,23 @@ async def test_saving_sandbox_spec_limits_leaves_the_other_settings_alone(store_
     assert settings is not None
     assert settings.org_sandbox_spec_limits == {'max_specs': 2}
     assert settings.company_name == 'Example Co'
+
+
+async def test_saving_litellm_log_settings_leaves_the_other_settings_alone(store_db):
+    async with store_db() as session:
+        session.add(InstanceSettings(id=1, company_name='Example Co'))
+        await session.commit()
+
+    await InstanceSettingsStore.save_litellm_log_settings(
+        {'set_verbose': True, 'disable_error_logs': False, 'log_level': 'INFO'}
+    )
+
+    async with store_db() as session:
+        settings = await session.get(InstanceSettings, 1)
+    assert settings is not None
+    assert settings.litellm_log_settings == {
+        'set_verbose': True,
+        'disable_error_logs': False,
+        'log_level': 'INFO',
+    }
+    assert settings.company_name == 'Example Co'
