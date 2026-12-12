@@ -194,18 +194,26 @@ def _connections_blob(*connection_ids: str) -> dict:
 
 
 async def _seed_linked_org(async_session_maker, agent_settings, *connection_ids):
+    actor = uuid.uuid4()
     async with async_session_maker() as session:
         org = Org(
             name=f'pc-default-{uuid.uuid4().hex[:8]}',
             agent_settings=agent_settings,
             provider_connections=_connections_blob(*connection_ids),
         )
-        session.add(org)
+        role = Role(name='admin', rank=1)
+        session.add_all([org, role])
+        await session.flush()
+        session.add(User(id=actor, current_org_id=org.id))
+        await session.flush()
+        session.add(
+            OrgMember(org_id=org.id, user_id=actor, role_id=role.id, _llm_api_key='')
+        )
         await session.commit()
-        return org.id
+        return org.id, actor
 
 
-async def _update_org_defaults(async_session_maker, org_id, agent_settings_diff):
+async def _update_org_defaults(async_session_maker, org_id, actor, agent_settings_diff):
     with (
         patch('storage.org_store.a_session_maker', async_session_maker),
         patch(
@@ -220,7 +228,7 @@ async def _update_org_defaults(async_session_maker, org_id, agent_settings_diff)
         return await OrgStore.update_org(
             org_id=org_id,
             update_data=OrgUpdate(agent_settings_diff=agent_settings_diff),
-            user_id=str(uuid.uuid4()),
+            user_id=str(actor),
         )
 
 
@@ -234,7 +242,7 @@ async def _stored_agent_settings(async_session_maker, org_id):
 async def test_update_org_rejects_default_linked_to_missing_connection(
     async_session_maker, mock_litellm_api
 ):
-    org_id = await _seed_linked_org(
+    org_id, actor = await _seed_linked_org(
         async_session_maker, {'llm': {'model': 'anthropic/claude-3-5-sonnet'}}, 'c1'
     )
 
@@ -242,6 +250,7 @@ async def test_update_org_rejects_default_linked_to_missing_connection(
         await _update_org_defaults(
             async_session_maker,
             org_id,
+            actor,
             {'llm': {'provider_connection_id': 'missing'}},
         )
 
@@ -254,12 +263,12 @@ async def test_update_org_rejects_default_linked_to_missing_connection(
 async def test_update_org_links_default_to_existing_connection(
     async_session_maker, mock_litellm_api
 ):
-    org_id = await _seed_linked_org(
+    org_id, actor = await _seed_linked_org(
         async_session_maker, {'llm': {'model': 'anthropic/claude-3-5-sonnet'}}, 'c1'
     )
 
     await _update_org_defaults(
-        async_session_maker, org_id, {'llm': {'provider_connection_id': 'c1'}}
+        async_session_maker, org_id, actor, {'llm': {'provider_connection_id': 'c1'}}
     )
 
     stored = await _stored_agent_settings(async_session_maker, org_id)
@@ -289,7 +298,7 @@ async def test_update_org_links_default_to_existing_connection(
 async def test_update_org_allows_editing_a_default_with_a_dangling_link(
     async_session_maker, mock_litellm_api, agent_settings_diff
 ):
-    org_id = await _seed_linked_org(
+    org_id, actor = await _seed_linked_org(
         async_session_maker,
         {
             'llm': {
@@ -301,7 +310,7 @@ async def test_update_org_allows_editing_a_default_with_a_dangling_link(
     )
 
     updated = await _update_org_defaults(
-        async_session_maker, org_id, agent_settings_diff
+        async_session_maker, org_id, actor, agent_settings_diff
     )
 
     assert updated is not None
@@ -377,7 +386,7 @@ async def test_agent_settings_write_rereads_after_a_concurrent_unlink_and_delete
 ):
     """An unrelated org-defaults edit that races an unlink + connection delete
     must not write the old link back over the unlink."""
-    org_id = await _seed_linked_org(
+    org_id, actor = await _seed_linked_org(
         async_session_maker,
         {
             'llm': {
@@ -389,15 +398,12 @@ async def test_agent_settings_write_rereads_after_a_concurrent_unlink_and_delete
     )
 
     async def writer():
-        with patch('storage.org_store.a_session_maker', async_session_maker):
-            return await OrgStore._update_org_kwargs(
-                org_id,
-                {
-                    'agent_settings_diff': {
-                        'llm': {'model': 'anthropic/claude-3-7-sonnet'}
-                    }
-                },
-            )
+        return await _update_org_defaults(
+            async_session_maker,
+            org_id,
+            actor,
+            {'llm': {'model': 'anthropic/claude-3-7-sonnet'}},
+        )
 
     updated = await _write_after_locked_unlink_and_delete(
         async_session_maker, org_id, writer
@@ -415,7 +421,7 @@ async def test_version_repair_rereads_after_a_concurrent_unlink_and_delete(
 ):
     """The managed-default version repair rewrites ``agent_settings`` from the
     org it loaded; a link unlinked meanwhile must not come back."""
-    org_id = await _seed_linked_org(
+    org_id, _ = await _seed_linked_org(
         async_session_maker,
         {'llm': {'model': 'openhands/claude-old', 'provider_connection_id': 'c1'}},
         'c1',

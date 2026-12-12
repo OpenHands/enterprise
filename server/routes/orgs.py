@@ -488,12 +488,6 @@ async def update_org_defaults_settings(
         return OrgDefaultsSettingsResponse.from_org(updated_org)
     except OrgConcurrentModificationError as e:
         raise HTTPException(409, detail=str(e)) from e
-    except ValueError as e:
-        if settings.settings_edits:
-            raise HTTPException(422, detail='Invalid organization defaults edit') from e
-        raise HTTPException(
-            500, detail='Failed to update organization defaults settings'
-        ) from e
     except PermissionError as e:
         raise HTTPException(403, detail='Admin or owner role required') from e
     except OrgNotFoundError as e:
@@ -510,6 +504,12 @@ async def update_org_defaults_settings(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=e.org_default_detail,
+        ) from e
+    except ValueError as e:
+        if settings.settings_edits:
+            raise HTTPException(422, detail='Invalid organization defaults edit') from e
+        raise HTTPException(
+            500, detail='Failed to update organization defaults settings'
         ) from e
     except OrgDatabaseError:
         logger.exception(
