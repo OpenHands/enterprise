@@ -665,6 +665,9 @@ def _authorization_url(
     return f'{auth_url}{separator}{urlencode(params)}'
 
 
+_GITHUB_APP_SETUP_ACTIONS = frozenset({'install', 'update', 'request'})
+
+
 @oauth_v2_router.get('/{provider_id}/callback')
 async def oauth_v2_callback(
     request: Request,
@@ -672,6 +675,8 @@ async def oauth_v2_callback(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
+    installation_id: str | None = None,
+    setup_action: str | None = None,
 ):
     """Provider redirect target for the new OAuth path.
 
@@ -690,6 +695,12 @@ async def oauth_v2_callback(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f'OAuth provider returned error: {error}',
+        )
+    # A GitHub App installation started on GitHub redirects here with no state
+    # (it did not begin at our /login), so there is nothing to exchange or link.
+    if not state and setup_action in _GITHUB_APP_SETUP_ACTIONS:
+        return RedirectResponse(
+            f'{get_web_url(request)}/settings/integrations', status_code=302
         )
     if not code or not state:
         raise HTTPException(
