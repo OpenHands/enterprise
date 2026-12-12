@@ -14,7 +14,7 @@ import { useAgentSettingsSchema } from "#/hooks/query/use-agent-settings-schema"
 import { useConfig } from "#/hooks/query/use-config";
 import { useSettings } from "#/hooks/query/use-settings";
 import { I18nKey } from "#/i18n/declaration";
-import { SettingsValue } from "#/types/settings";
+import { SettingsEdit, SettingsValue } from "#/types/settings";
 import { Typography } from "#/ui/typography";
 import {
   displayErrorToast,
@@ -27,6 +27,7 @@ import {
   coerceFieldValue,
   getAgentSettingValue,
   normalizeFieldValue,
+  settingsEditDenied,
 } from "#/utils/sdk-settings-schema";
 import {
   CUSTOM_PRESET,
@@ -83,9 +84,11 @@ export default function AgentSettingsScreen() {
   const [toolConcurrency, setToolConcurrency] = useState<string | boolean>(
     initialToolConcurrency,
   );
+  const revision = settings?.member_settings_revision;
+  const concurrencyPath = `agent_settings.${TOOL_CONCURRENCY_FIELD_KEY}`;
   useEffect(() => {
     setToolConcurrency(initialToolConcurrency);
-  }, [initialToolConcurrency]);
+  }, [initialToolConcurrency, revision]);
 
   const initialMemoryEnabled = !!settings?.enable_memory_context;
   const [memoryOverride, setMemoryOverride] = useState<boolean | undefined>(
@@ -172,7 +175,8 @@ export default function AgentSettingsScreen() {
 
     if (!settingsDirty) return;
 
-    let agentSettingsDiff: Record<string, unknown>;
+    let agentSettingsDiff: Record<string, unknown> = {};
+    let concurrencyEdit: SettingsEdit | undefined;
 
     if (isAcp) {
       agentSettingsDiff = {
@@ -188,33 +192,33 @@ export default function AgentSettingsScreen() {
     } else if (isDirty) {
       // Agent-kind flip: backend resets to defaults, send kind alone.
       agentSettingsDiff = { agent_kind: "openhands" };
-    } else {
-      // Parallel tool calls. Sub-agents are part of the saved ``tools``.
-      agentSettingsDiff = {};
-
-      if (toolConcurrencyField) {
-        let coerced: SettingsValue;
-        try {
-          // Reuse the schema-driven coercion + min/max (cap-at-10) validation
-          // instead of re-implementing it; throws a user-facing message.
-          coerced = coerceFieldValue(toolConcurrencyField, toolConcurrency);
-        } catch (error) {
-          displayErrorToast(
-            error instanceof Error ? error.message : t(I18nKey.ERROR$GENERIC),
-          );
-          return;
-        }
-        // Non-nullable int (default 1); skip empty input rather than send the
-        // ``null`` the backend would reject.
-        if (coerced != null) {
-          agentSettingsDiff[TOOL_CONCURRENCY_FIELD_KEY] = coerced;
-        }
+    } else if (toolConcurrencyField && toolConcurrencyDirty) {
+      const path = concurrencyPath.split(".");
+      let coerced: SettingsValue;
+      try {
+        // Reuse the schema-driven coercion + min/max (cap-at-10) validation
+        // instead of re-implementing it; throws a user-facing message.
+        coerced = coerceFieldValue(toolConcurrencyField, toolConcurrency);
+      } catch (error) {
+        displayErrorToast(
+          error instanceof Error ? error.message : t(I18nKey.ERROR$GENERIC),
+        );
+        return;
+      }
+      // Non-nullable int (default 1); skip empty input rather than send the
+      // ``null`` the backend would reject.
+      if (coerced != null) {
+        if (revision) concurrencyEdit = { path, op: "set", value: coerced };
+        else agentSettingsDiff[TOOL_CONCURRENCY_FIELD_KEY] = coerced;
       }
     }
 
-    const settingsPayload: Record<string, unknown> = {
-      agent_settings_diff: agentSettingsDiff,
-    };
+    const settingsPayload: Record<string, unknown> = concurrencyEdit
+      ? {
+          settings_edits: [concurrencyEdit],
+          member_settings_revision: revision,
+        }
+      : { agent_settings_diff: agentSettingsDiff };
     if (memoryDirty) {
       settingsPayload.enable_memory_context = isMemoryEnabled;
     }
@@ -276,7 +280,10 @@ export default function AgentSettingsScreen() {
             <SchemaField
               field={toolConcurrencyField}
               value={toolConcurrency}
-              isDisabled={isSavingAny}
+              isDisabled={
+                isSavingAny ||
+                settingsEditDenied(settings, concurrencyPath, "set")
+              }
               onChange={setToolConcurrency}
             />
           </section>

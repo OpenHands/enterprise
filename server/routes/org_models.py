@@ -17,8 +17,10 @@ from pydantic import (
 )
 
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.settings.settings_editor import SettingsEdit
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
+    TaskBudget,
     _load_persisted_agent_settings,
     _load_persisted_conversation_settings,
     validate_and_convert_marketplaces,
@@ -348,15 +350,18 @@ class OrgUpdate(BaseModel):
     sandbox_base_container_image: str | None = None
     sandbox_runtime_container_image: str | None = None
     sandbox_api_key: str | None = None
-    max_budget_per_task: float | None = Field(default=None, gt=0)
+    max_budget_per_task: TaskBudget | None = None
     v1_enabled: bool | None = None
     search_api_key: str | None = None
-    llm_api_key: str | None = None
+    llm_api_key: SecretStr | None = None
     agent_settings_diff: dict[str, Any] | None = None
     conversation_settings_diff: dict[str, Any] | None = None
     # Organization Defaults > Verification > "Require confirmation". Org-only:
     # never fanned out to member rows (see ``get_member_updates``).
     require_verification_confirmation: StrictBool | None = None
+
+    settings_edits: list[SettingsEdit] | None = Field(default=None, max_length=100)
+    org_settings_revision: datetime | None = None
 
     @model_validator(mode='after')
     def _normalize_settings_diffs(self) -> 'OrgUpdate':
@@ -398,7 +403,7 @@ class OrgUpdate(BaseModel):
             and nested_key is not None
             and nested_key != MASKED_API_KEY
         ):
-            self.llm_api_key = nested_key
+            self.llm_api_key = SecretStr(nested_key)
         if nested_key is not None:
             llm_diff['api_key'] = MASKED_API_KEY
 
@@ -445,18 +450,6 @@ class OrgUpdate(BaseModel):
         """Check if any public update field is set (not None)."""
         return bool(self.updated_fields())
 
-    def touches_org_defaults(self) -> bool:
-        """Whether this update touches shared organization defaults."""
-        return bool(
-            self.updated_fields()
-            & {
-                'agent_settings_diff',
-                'conversation_settings_diff',
-                'search_api_key',
-                'llm_api_key',
-            }
-        )
-
     def touches_llm_defaults(self) -> bool:
         """Whether this update changes the shared LLM configuration."""
         if self.llm_api_key is not None:
@@ -477,42 +470,25 @@ class OrgUpdate(BaseModel):
             'conversation_settings_diff',
             'search_api_key',
             'sandbox_api_key',
+            'settings_edits',
+            'org_settings_revision',
             'llm_api_key',
         }
 
     def model_update_dict(self) -> dict[str, Any]:
-        """Return JSON-serializable scalar fields for persistence."""
+        """Return scalar settings, keeping credentials typed at the store boundary."""
         update = self.model_dump(
-            mode='json',
             exclude_none=True,
-            exclude={'agent_settings_diff', 'conversation_settings_diff'},
+            exclude={
+                'agent_settings_diff',
+                'conversation_settings_diff',
+                'settings_edits',
+                'org_settings_revision',
+            },
         )
         if update.get('default_sandbox_spec_name') == '':
             update['default_sandbox_spec_name'] = None
         return update
-
-    def apply_to_org(self, org: Org) -> None:
-        """Apply non-settings fields directly to the organization model."""
-        for key, value in self.model_update_dict().items():
-            if hasattr(org, key):
-                setattr(org, key, value)
-
-    def get_member_updates(self) -> 'OrgMemberSettingsUpdate | None':
-        """Get shared updates that need to be propagated to org members.
-
-        An empty ``llm_api_key`` means the org-wide custom key is being cleared
-        (e.g. owner switching to a managed/OpenHands provider). It must not
-        land in member rows — ``OrgMember.llm_api_key``'s setter has no
-        ``if raw else None`` guard because the column is ``nullable=False``,
-        so an empty string would become an encrypted empty blob rather than a
-        cleared value. Coerce ``""`` to ``None`` so member rows are untouched.
-        """
-        member_settings = OrgMemberSettingsUpdate(
-            agent_settings_diff=self.agent_settings_diff,
-            conversation_settings_diff=self.conversation_settings_diff,
-            llm_api_key=SecretStr(self.llm_api_key) if self.llm_api_key else None,
-        )
-        return member_settings if member_settings.has_updates() else None
 
 
 class OrgDefaultsSettingsResponse(BaseModel):
@@ -522,6 +498,7 @@ class OrgDefaultsSettingsResponse(BaseModel):
     conversation_settings: ConversationSettings = Field(
         default_factory=ConversationSettings
     )
+    org_settings_revision: datetime | None = None
     llm_api_key_set: bool = False
     search_api_key: str | None = None  # Masked in response
     require_verification_confirmation: bool = False
@@ -554,6 +531,9 @@ class OrgDefaultsSettingsResponse(BaseModel):
             conversation_settings=_load_persisted_conversation_settings(
                 org.conversation_settings
             ),
+            org_settings_revision=org.updated_at
+            if isinstance(org.updated_at, datetime)
+            else None,
             llm_api_key_set=org.llm_api_key is not None,
             search_api_key=cls._mask_key(org.search_api_key),
             require_verification_confirmation=org.require_verification_confirmation
@@ -596,16 +576,8 @@ class OrgMemberSettingsUpdate(BaseModel):
     returning stale custom markers.
     """
 
-    agent_settings_diff: dict[str, Any] | None = None
-    conversation_settings_diff: dict[str, Any] | None = None
     llm_api_key: SecretStr | None = None
     has_custom_llm_api_key: bool | None = None
-
-    def has_updates(self) -> bool:
-        """Check if any field is set (not None)."""
-        return any(
-            getattr(self, field) is not None for field in type(self).model_fields
-        )
 
 
 class OrgMemberResponse(BaseModel):
@@ -826,20 +798,14 @@ class OrgAppSettingsUpdate(BaseModel):
     """
 
     enable_proactive_conversation_starters: bool | None = None
-    max_budget_per_task: float | None = None
+    max_budget_per_task: TaskBudget | None = None
     registered_marketplaces: list[MarketplaceRegistration] | None = None
+    settings_edits: list[SettingsEdit] = Field(default_factory=list, max_length=100)
     agent_settings_diff: dict[str, Any] | None = None
     # Optimistic locking: client echoes back the server-generated updated_at it
     # last read. If it no longer matches the DB, someone else modified the record
     # and a 409 conflict is raised. (Server-generated, so clock skew is irrelevant.)
     last_known_updated_at: datetime | None = None
-
-    @field_validator('max_budget_per_task')
-    @classmethod
-    def validate_max_budget_per_task(cls, v: float | None) -> float | None:
-        if v is not None and v <= 0:
-            raise ValueError('max_budget_per_task must be greater than 0')
-        return v
 
     @model_validator(mode='after')
     def _strip_member_private_agent_keys(self) -> 'OrgAppSettingsUpdate':

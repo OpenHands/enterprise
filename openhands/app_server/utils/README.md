@@ -14,7 +14,6 @@ This module provides utility functions that are used across OpenHands for common
 - **git**: Git branch validation utilities
 - **http_session**: HTTP session configuration
 - **import_utils**: Dynamic module import utilities
-- **jsonpatch_compat**: JSON patch compatibility utilities
 - **llm**: LLM model management and configuration
 - **sdk_settings_compat**: SDK settings compatibility layer
 - **search_utils**: Pagination and search utilities

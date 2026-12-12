@@ -22,7 +22,9 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     op.add_column(
-        'v1_remote_sandbox', sa.Column('sandbox_image', sa.String(), nullable=True)
+        'v1_remote_sandbox',
+        sa.Column('sandbox_image', sa.String(), nullable=True),
+        if_not_exists=True,
     )
 
 

@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select, update
 
+from openhands.app_server.settings.settings_editor import SettingsEdit
 from openhands.app_server.settings.verification_requirement import (
     OrgVerificationRequirement,
     VerificationRequirementError,
@@ -44,15 +45,13 @@ async def _configure(
     member_diff: dict | None = None,
 ):
     async with async_session_maker() as session:
-        org_values: dict = {}
-        if required is not None:
-            org_values['require_verification_confirmation'] = required
-        if org_conversation is not None:
-            org_values['conversation_settings'] = org_conversation
-        if org_values:
-            await session.execute(
-                update(Org).where(Org.id == fx['org_id']).values(**org_values)
-            )
+        if required is not None or org_conversation is not None:
+            org = await session.get(Org, fx['org_id'])
+            assert org is not None
+            if required is not None:
+                org.require_verification_confirmation = required
+            if org_conversation is not None:
+                org.conversation_settings = org_conversation
         if member_diff is not None:
             await session.execute(
                 update(OrgMember)
@@ -162,6 +161,27 @@ async def test_on_refuses_weaker_save_and_writes_nothing(org_fx, async_session_m
     assert await _member_diff(async_session_maker, org_fx) == {'max_iterations': 20}
 
 
+async def test_on_refuses_weaker_explicit_edit(org_fx, async_session_maker):
+    await _configure(
+        async_session_maker,
+        org_fx,
+        required=True,
+        org_conversation=ORG_CONFIRMATION,
+        member_diff={'max_iterations': 20},
+    )
+    store = SaasSettingsStore(str(org_fx['member1_user_id']))
+    loaded = await store.load()
+    assert loaded is not None
+    loaded._member_edits = [
+        SettingsEdit(
+            path=['conversation_settings', 'confirmation_mode'], op='set', value=False
+        )
+    ]
+    with pytest.raises(VerificationRequirementError):
+        await store.store(loaded)
+    assert await _member_diff(async_session_maker, org_fx) == {'max_iterations': 20}
+
+
 async def test_on_unrelated_save_preserves_override_for_when_off(
     org_fx, async_session_maker
 ):
@@ -263,8 +283,10 @@ async def test_org_update_refuses_turning_confirmation_off_while_required(
 def test_org_update_switch_is_restricted_and_not_fanned_out():
     update_data = OrgUpdate(require_verification_confirmation=True)
     assert 'require_verification_confirmation' in update_data.restricted_fields()
-    assert not update_data.touches_org_defaults()
-    assert update_data.get_member_updates() is None
+    assert not update_data.touches_llm_defaults()
+    assert update_data.model_update_dict() == {
+        'require_verification_confirmation': True
+    }
 
 
 # --- preexisting inconsistent rows (switch on, org confirmation off) -------------

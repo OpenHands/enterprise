@@ -12,7 +12,12 @@ import {
 import { useConfig } from "#/hooks/query/use-config";
 import { useSettings } from "#/hooks/query/use-settings";
 import { I18nKey } from "#/i18n/declaration";
-import { Settings, SettingsSchema, SettingsScope } from "#/types/settings";
+import {
+  Settings,
+  SettingsEdit,
+  SettingsSchema,
+  SettingsScope,
+} from "#/types/settings";
 import {
   displayErrorToast,
   displaySuccessToast,
@@ -21,12 +26,14 @@ import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message"
 import {
   buildInitialSettingsFormValues,
   buildSdkSettingsPayloadForView,
+  coerceFieldValue,
   getVisibleSettingsSections,
   hasAdvancedSettings,
   hasMinorSettings,
   inferInitialView,
   SettingsDirtyState,
   SettingsFormValues,
+  settingsEditDenied,
   type SettingsValueSource,
   type SettingsView,
 } from "#/utils/sdk-settings-schema";
@@ -262,6 +269,20 @@ export function SdkSectionPage({
   const { t } = useTranslation();
   const { mutate: saveSettings, isPending } = useSaveSettings(scope);
   const { data: settings, isLoading, isFetching } = useSettings(scope);
+  const revision =
+    scope === "personal"
+      ? settings?.member_settings_revision
+      : settings?.org_settings_revision;
+  const usesEditor = (source: SettingsValueSource, key: string) =>
+    Boolean(
+      revision &&
+      (source === "conversation_settings" ||
+        key.startsWith("condenser.") ||
+        (key.startsWith("verification.") &&
+          key !== "verification.critic_api_key")),
+    );
+  const blocked = (source: SettingsValueSource, key: string) =>
+    settingsEditDenied(settings, `${source}.${key}`, "set");
   const agentSchemaQuery = useAgentSettingsSchema(
     settings?.agent_settings_schema,
   );
@@ -497,15 +518,17 @@ export function SdkSectionPage({
           [fieldKey]: nextValue,
         },
       }));
-      setDirtyBySource((prev) => ({
-        ...prev,
-        [sourceKey]: {
-          ...(prev[sourceKey] ?? {}),
-          [fieldKey]: true,
-        },
-      }));
+      setDirtyBySource((prev) => {
+        const dirty = { ...(prev[sourceKey] ?? {}) };
+        if (nextValue === initialValuesBySource?.[sourceKey]?.[fieldKey]) {
+          delete dirty[fieldKey];
+        } else {
+          dirty[fieldKey] = true;
+        }
+        return { ...prev, [sourceKey]: dirty };
+      });
     },
-    [fieldKeyToSource, lockedFieldKeys],
+    [fieldKeyToSource, initialValuesBySource, lockedFieldKeys],
   );
 
   const handleError = React.useCallback(
@@ -523,10 +546,37 @@ export function SdkSectionPage({
     let payload: Record<string, unknown>;
     try {
       const defaultPayload: Record<string, unknown> = {};
+      const edits: SettingsEdit[] = [];
       for (const src of resolvedSources) {
         const schema = src.filteredSchema!;
         const sourceValues = valuesBySource[src.settingsSource] ?? {};
         const sourceDirty = dirtyBySource[src.settingsSource] ?? {};
+        if (
+          revision &&
+          (src.settingsSource === "conversation_settings" ||
+            (src.sectionKeys.length === 1 &&
+              (src.sectionKeys[0] === "condenser" ||
+                (src.sectionKeys[0] === "verification" &&
+                  !sourceDirty["verification.critic_api_key"]))))
+        ) {
+          for (const field of schema.sections.flatMap(
+            (section) => section.fields,
+          )) {
+            if (
+              !usesEditor(src.settingsSource, field.key) ||
+              lockedFieldKeys?.has(field.key)
+            )
+              continue;
+            const path = [src.settingsSource, ...field.key.split(".")];
+            if (sourceDirty[field.key])
+              edits.push({
+                path,
+                op: "set",
+                value: coerceFieldValue(field, sourceValues[field.key]),
+              });
+          }
+          continue;
+        }
         const diff = omitDottedKeys(
           buildSdkSettingsPayloadForView(
             schema,
@@ -546,6 +596,12 @@ export function SdkSectionPage({
         }
       }
 
+      if (edits.length > 0) {
+        defaultPayload.settings_edits = edits;
+        defaultPayload[
+          `${scope === "personal" ? "member" : "org"}_settings_revision`
+        ] = revision;
+      }
       payload = buildPayload
         ? buildPayload(defaultPayload, {
             values: flatValues,
@@ -650,17 +706,23 @@ export function SdkSectionPage({
             >
               <div className="grid gap-4 xl:grid-cols-2">
                 {section.fields.map((field) => (
-                  <SchemaField
-                    key={field.key}
-                    field={field}
-                    value={sourceValues[field.key]}
-                    isDisabled={
-                      isReadOnly || (lockedFieldKeys?.has(field.key) ?? false)
-                    }
-                    onChange={(nextValue) =>
-                      handleFieldChange(field.key, nextValue)
-                    }
-                  />
+                  <div key={field.key}>
+                    <SchemaField
+                      field={field}
+                      value={sourceValues[field.key]}
+                      isDisabled={
+                        isReadOnly ||
+                        lockedFieldKeys?.has(field.key) ||
+                        Boolean(
+                          usesEditor(src.settingsSource, field.key) &&
+                          blocked(src.settingsSource, field.key),
+                        )
+                      }
+                      onChange={(nextValue) =>
+                        handleFieldChange(field.key, nextValue)
+                      }
+                    />
+                  </div>
                 ))}
               </div>
             </section>
