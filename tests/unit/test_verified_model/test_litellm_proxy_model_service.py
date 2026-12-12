@@ -197,6 +197,16 @@ class TestHappyPath:
         assert calls[0]['url'] == 'http://litellm.test/model/info'
         assert calls[0]['headers']['Authorization'] == 'Bearer test-master-key'
 
+    async def test_admin_url_overrides_public_url(self, monkeypatch):
+        monkeypatch.setattr(
+            router_module, 'LITE_LLM_ADMIN_URL', 'http://litellm.litellm.svc:4000'
+        )
+        calls = install_client(monkeypatch, response=FakeResponse(HAPPY_PAYLOAD))
+
+        await LiteLLMProxyModelService()._get_models_response()
+
+        assert calls[0]['url'] == 'http://litellm.litellm.svc:4000/model/info'
+
     async def test_search_llm_models_uses_proxy_models(self, monkeypatch):
         install_client(monkeypatch, response=FakeResponse(HAPPY_PAYLOAD))
         service = LiteLLMProxyModelService()

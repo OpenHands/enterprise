@@ -5,7 +5,7 @@ from keycloak.exceptions import KeycloakError
 
 from server.auth.constants import KEYCLOAK_SERVER_URL
 from server.auth.keycloak_manager import get_keycloak_admin
-from server.constants import LITE_LLM_API_KEY, LITE_LLM_API_URL
+from server.constants import LITE_LLM_ADMIN_URL, LITE_LLM_API_KEY, LITE_LLM_API_URL
 from storage.lite_llm_manager import is_litellm_enabled
 
 
@@ -44,7 +44,7 @@ class UserLifecycleRemote:
                 page = 1
                 while True:
                     response = await client.get(
-                        f'{LITE_LLM_API_URL}/key/list',
+                        f'{LITE_LLM_ADMIN_URL or LITE_LLM_API_URL}/key/list',
                         params={'user_id': user_id, 'page': page, 'size': 100},
                     )
                     if response.status_code == 404:
@@ -57,7 +57,7 @@ class UserLifecycleRemote:
                     page += 1
                 for offset in range(0, len(keys), 100):
                     response = await client.post(
-                        f'{LITE_LLM_API_URL}/key/delete',
+                        f'{LITE_LLM_ADMIN_URL or LITE_LLM_API_URL}/key/delete',
                         json={'keys': keys[offset : offset + 100]},
                     )
                     if response.status_code != 404:
@@ -78,7 +78,8 @@ class UserLifecycleRemote:
                 headers={'x-goog-api-key': LITE_LLM_API_KEY}, timeout=30
             ) as client:
                 response = await client.post(
-                    f'{LITE_LLM_API_URL}/user/delete', json={'user_ids': [user_id]}
+                    f'{LITE_LLM_ADMIN_URL or LITE_LLM_API_URL}/user/delete',
+                    json={'user_ids': [user_id]},
                 )
                 if response.status_code != 404:
                     response.raise_for_status()

@@ -36,6 +36,7 @@ from openhands.app_server.utils.llm import (
 )
 from openhands.sdk.llm.utils.verified_models import VERIFIED_MODELS
 from server.constants import (
+    LITE_LLM_ADMIN_URL,
     LITE_LLM_API_KEY,
     LITE_LLM_API_URL,
     get_default_litellm_model,
@@ -115,7 +116,7 @@ class LiteLLMProxyModelService(DefaultLLMModelService):
         name is hidden. Proxy order is preserved. ``litellm_params`` are
         never propagated.
         """
-        url = LITE_LLM_API_URL.rstrip('/') + '/model/info'
+        url = (LITE_LLM_ADMIN_URL or LITE_LLM_API_URL).rstrip('/') + '/model/info'
         headers: dict[str, str] = {}
         if LITE_LLM_API_KEY:
             headers['Authorization'] = f'Bearer {LITE_LLM_API_KEY}'

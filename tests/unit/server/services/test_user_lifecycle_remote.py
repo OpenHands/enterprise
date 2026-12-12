@@ -276,3 +276,35 @@ async def test_configured_keycloak_still_updates_human_users(monkeypatch):
     admin.a_user_logout.assert_awaited_once_with('user')
     admin.a_update_user.assert_any_await('user', {'enabled': True})
     admin.a_delete_user.assert_awaited_once_with('user')
+
+
+@pytest.mark.asyncio
+async def test_litellm_calls_use_admin_url_when_set(monkeypatch):
+    monkeypatch.setattr(
+        'server.services.user_lifecycle_remote.is_litellm_enabled',
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        'server.services.user_lifecycle_remote.LITE_LLM_API_URL', 'https://public.test'
+    )
+    monkeypatch.setattr(
+        'server.services.user_lifecycle_remote.LITE_LLM_ADMIN_URL',
+        'http://litellm.litellm.svc:4000',
+    )
+    monkeypatch.setattr(
+        'server.services.user_lifecycle_remote.LITE_LLM_API_KEY', 'test-only'
+    )
+    hosts = []
+
+    def handle(request):
+        hosts.append(request.url.host)
+        return httpx.Response(200, json={'keys': [], 'total_pages': 1})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        'server.services.user_lifecycle_remote.httpx.AsyncClient',
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handle)),
+    )
+    await UserLifecycleRemote().disable('user', idp_user=False)
+    await UserLifecycleRemote().delete('user', idp_user=False)
+    assert hosts and set(hosts) == {'litellm.litellm.svc'}
