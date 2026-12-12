@@ -24,6 +24,8 @@ export interface ConversationState {
   conversationMode: ConversationMode;
   subConversationTaskId: string | null;
   draftMessage: string | null;
+  /** Ids of the marketplace load warnings the user dismissed. */
+  dismissedMarketplaceWarnings?: string[];
 }
 
 const DEFAULT_CONVERSATION_STATE: ConversationState = {

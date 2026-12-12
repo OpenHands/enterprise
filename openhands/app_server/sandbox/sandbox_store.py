@@ -13,7 +13,15 @@ from enum import StrEnum
 from uuid import UUID
 
 from pydantic import SecretStr
-from sqlalchemy import Index, Select, String, Uuid, func, select
+from sqlalchemy import (
+    CheckConstraint,
+    Index,
+    Select,
+    String,
+    Uuid,
+    func,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -27,6 +35,20 @@ REMOTE_BACKEND = 'remote'
 DOCKER_BACKEND = 'docker'
 E2B_BACKEND = 'e2b'
 K8S_AGENT_SANDBOX_BACKEND = 'k8s-agent-sandbox'
+
+
+class SandboxGitLabAccess(StrEnum):
+    """How a sandbox reaches GitLab (OHE-4328). Fixed when the row is created.
+
+    ``direct``: the sandbox gets the owner's GitLab credentials as before.
+    Every row older than the column is ``direct``. ``brokered``: it never
+    holds a GitLab credential; its git reaches one project through the GitLab
+    relay. A database trigger refuses any change of the value, so a direct
+    sandbox can never be promoted in place, nor a brokered one demoted.
+    """
+
+    DIRECT = 'direct'
+    BROKERED = 'brokered'
 
 
 class LifecycleState(StrEnum):
@@ -67,6 +89,10 @@ class StoredSandbox(Base):
 
     __tablename__ = 'v1_remote_sandbox'
     __table_args__ = (
+        CheckConstraint(
+            "gitlab_access IN ('direct', 'brokered')",
+            name='ck_v1_remote_sandbox_gitlab_access',
+        ),
         Index(
             'ix_v1_remote_sandbox_backend_lifecycle_state',
             'backend',
@@ -85,6 +111,17 @@ class StoredSandbox(Base):
     # older than the column; conversation grouping treats those as before.
     started_by: Mapped[str | None] = mapped_column(String, nullable=True)
     sandbox_spec_id: Mapped[str] = mapped_column(String, index=True)
+    # The image the sandbox was launched with, when the spec ID is not the image
+    # (config-name specs keep their ID across an image bump). NULL when the ID is
+    # the image, or the row is older than the column.
+    sandbox_image: Mapped[str | None] = mapped_column(String, nullable=True)
+    # ``SandboxGitLabAccess.value``, immutable (see the enum).
+    gitlab_access: Mapped[str] = mapped_column(
+        String,
+        nullable=False,
+        default=SandboxGitLabAccess.DIRECT.value,
+        server_default=SandboxGitLabAccess.DIRECT.value,
+    )
     session_api_key_hash: Mapped[str | None] = mapped_column(
         String, nullable=True, index=True
     )

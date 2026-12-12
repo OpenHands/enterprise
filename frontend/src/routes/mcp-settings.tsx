@@ -28,7 +28,7 @@ import { SettingsInput } from "#/components/features/settings/settings-input";
 import { ConfirmationModal } from "#/components/shared/modals/confirmation-modal";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { HelpLink } from "#/ui/help-link";
-import { MCPConfig } from "#/types/settings";
+import { MCPAuthCredential, MCPConfig } from "#/types/settings";
 import {
   displayErrorToast,
   displaySuccessToast,
@@ -73,6 +73,7 @@ interface MCPServerConfig {
   name?: string;
   url?: string;
   api_key?: string;
+  auth?: MCPAuthCredential;
   timeout?: number;
   command?: string;
   args?: string[];
@@ -241,6 +242,7 @@ function MCPSettingsScreen() {
       name: typeof server === "object" ? server.name : undefined,
       url: typeof server === "string" ? server : server.url,
       api_key: typeof server === "object" ? server.api_key : undefined,
+      auth: typeof server === "object" ? server.auth : undefined,
       enabled: typeof server === "object" ? server.enabled : undefined,
     })),
     ...mcpConfig.stdio_servers.map((server, index) => ({
@@ -258,6 +260,7 @@ function MCPSettingsScreen() {
       name: typeof server === "object" ? server.name : undefined,
       url: typeof server === "string" ? server : server.url,
       api_key: typeof server === "object" ? server.api_key : undefined,
+      auth: typeof server === "object" ? server.auth : undefined,
       timeout: typeof server === "object" ? server.timeout : undefined,
       enabled: typeof server === "object" ? server.enabled : undefined,
     })),

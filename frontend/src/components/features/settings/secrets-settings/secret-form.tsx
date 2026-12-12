@@ -18,6 +18,17 @@ import {
 import { OptionalTag } from "../optional-tag";
 import { useSelectedOrganizationId } from "#/context/use-selected-organization";
 import { usePermission } from "#/hooks/organizations/use-permissions";
+import { useSecretProxyAvailability } from "#/hooks/query/use-secret-proxy-availability";
+import { SecretDeliverySettings } from "#/api/secrets-service.types";
+
+const PROXY_HOSTS_EXAMPLE = "api.example.com, *.example.org";
+
+/** "a.com, b.com" (or one per line) as a list of hosts. */
+const parseProxyHosts = (input: string) =>
+  input
+    .split(/[\s,]+/)
+    .map((host) => host.trim())
+    .filter(Boolean);
 
 interface SecretFormProps {
   mode: "add" | "edit";
@@ -29,6 +40,9 @@ interface SecretFormProps {
   /** Description of the secret being edited, from the row that opened the
    * form. */
   initialDescription?: string;
+  /** Approved hosts of the secret being edited when it is delivered through
+   * the secret proxy, from the row that opened the form. */
+  initialProxyHosts?: string[];
   /** Name to prefill when adding, e.g. the secret an organization MCP
    * server asks each member to create (OHE-3091). */
   initialName?: string;
@@ -43,6 +57,7 @@ export function SecretForm({
   selectedSecret,
   isSharedSecret,
   initialDescription,
+  initialProxyHosts,
   initialName,
   lockName = false,
   onCancel,
@@ -52,12 +67,21 @@ export function SecretForm({
   const { organizationId } = useSelectedOrganizationId();
   const { hasPermission } = usePermission();
   const canShareWithOrg = hasPermission("manage_org_secrets") && !lockName;
+  // Offered only where the selected organization is eligible for the beta.
+  // Otherwise the form sends no delivery, which keeps a stored one.
+  const secretProxyEnabled = useSecretProxyAvailability();
+  // A proxy secret is never switched back to direct delivery (the server
+  // answers 409): delete it and create a new secret instead.
+  const isStoredProxySecret = mode === "edit" && !!initialProxyHosts?.length;
 
   const { data: secrets } = useSearchSecrets();
   const { mutate: createSecret } = useCreateSecret();
   const { mutate: updateSecret } = useUpdateSecret();
 
   const [error, setError] = React.useState<string | null>(null);
+  const [isProxyDelivery, setIsProxyDelivery] = React.useState(
+    !!initialProxyHosts?.length,
+  );
 
   const selectedSecretObj =
     mode === "edit" && selectedSecret
@@ -90,12 +114,14 @@ export function SecretForm({
     value: string,
     description: string | undefined,
     isShared: boolean,
+    delivery: SecretDeliverySettings | undefined,
   ) => {
     createSecret(
       {
         name,
         value,
         description,
+        delivery,
         isShared,
         organizationId,
       },
@@ -109,20 +135,26 @@ export function SecretForm({
   const handleEditSecret = (
     secretToEdit: string,
     name: string,
+    value: string | undefined,
     description: string | undefined,
     isShared: boolean,
+    delivery: SecretDeliverySettings | undefined,
   ) => {
     updateSecret(
       {
         secretToEdit,
         name,
+        value,
         description,
+        delivery,
         isShared,
         organizationId,
       },
       {
         onSettled: onCancel,
         onSuccess: invalidateSecrets,
+        // A failed value write can follow a rename that already went through.
+        onError: invalidateSecrets,
       },
     );
   };
@@ -149,19 +181,47 @@ export function SecretForm({
         return;
       }
 
+      // Without the secret proxy the form sends no delivery, which leaves a
+      // stored one untouched.
+      let delivery: SecretDeliverySettings | undefined;
+      if (secretProxyEnabled) {
+        const proxyHosts = isProxyDelivery
+          ? parseProxyHosts(
+              formData.get("secret-proxy-hosts")?.toString() ?? "",
+            )
+          : [];
+        if (isProxyDelivery && proxyHosts.length === 0) {
+          setError(t(I18nKey.SECRETS$PROXY_HOSTS_REQUIRED));
+          return;
+        }
+        delivery = {
+          delivery: isProxyDelivery ? "proxy" : "direct",
+          proxy_hosts: proxyHosts,
+        };
+      }
+
       if (mode === "add") {
         if (!value) {
           setError(t("SECRETS$SECRET_VALUE_REQUIRED"));
           return;
         }
 
-        handleCreateSecret(name, value, description || undefined, isShared);
+        handleCreateSecret(
+          name,
+          value,
+          description || undefined,
+          isShared,
+          delivery,
+        );
       } else if (mode === "edit" && selectedSecret) {
+        // A blank value keeps the stored one.
         handleEditSecret(
           selectedSecret,
           name,
+          value || undefined,
           description || undefined,
           isShared,
+          delivery,
         );
       }
     }
@@ -193,22 +253,24 @@ export function SecretForm({
       />
       {error && <p className="text-red-500 text-sm">{error}</p>}
 
-      {mode === "add" && (
-        <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
-          <span className="text-sm">{t(I18nKey.FORM$VALUE)}</span>
-          <textarea
-            data-testid="value-input"
-            name="secret-value"
-            required
-            className={cn(
-              formControlMultilineFieldClassName,
-              "resize-none",
-              "disabled:bg-[var(--oh-surface-raised)] disabled:border-[var(--oh-border-subtle)]",
-            )}
-            rows={8}
-          />
-        </label>
-      )}
+      <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
+        <span className="text-sm">
+          {mode === "add"
+            ? t(I18nKey.FORM$VALUE)
+            : t(I18nKey.SECRETS$SECRET_VALUE_LEAVE_BLANK)}
+        </span>
+        <textarea
+          data-testid="value-input"
+          name="secret-value"
+          required={mode === "add"}
+          className={cn(
+            formControlMultilineFieldClassName,
+            "resize-none",
+            "disabled:bg-[var(--oh-surface-raised)] disabled:border-[var(--oh-border-subtle)]",
+          )}
+          rows={8}
+        />
+      </label>
 
       <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
         <div className="flex items-center gap-2">
@@ -251,6 +313,48 @@ export function SecretForm({
             </span>
           </label>
         </div>
+      )}
+
+      {secretProxyEnabled && (
+        <div
+          data-testid="proxy-delivery-label"
+          className="flex items-start gap-2.5 w-full max-w-[680px]"
+        >
+          <input
+            id="secret-proxy-delivery"
+            data-testid="proxy-delivery-checkbox"
+            type="checkbox"
+            checked={isProxyDelivery}
+            disabled={isStoredProxySecret}
+            onChange={(event) => setIsProxyDelivery(event.target.checked)}
+            className="mt-0.5 size-4 cursor-pointer accent-[var(--oh-brand)] disabled:cursor-not-allowed"
+          />
+          <label
+            htmlFor="secret-proxy-delivery"
+            className="flex flex-1 flex-col gap-1 cursor-pointer"
+          >
+            <span className="text-sm">{t(I18nKey.SECRETS$PROXY_DELIVERY)}</span>
+            <span className="text-xs text-muted">
+              {t(I18nKey.SECRETS$PROXY_DELIVERY_DESCRIPTION)}
+            </span>
+          </label>
+        </div>
+      )}
+
+      {secretProxyEnabled && isProxyDelivery && (
+        <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
+          <span className="text-sm">{t(I18nKey.SECRETS$PROXY_HOSTS)}</span>
+          <input
+            data-testid="proxy-hosts-input"
+            name="secret-proxy-hosts"
+            defaultValue={initialProxyHosts?.join(", ") ?? ""}
+            placeholder={PROXY_HOSTS_EXAMPLE}
+            className={formControlSettingsFieldClassName}
+          />
+          <span className="text-xs text-muted">
+            {t(I18nKey.SECRETS$PROXY_HOSTS_DESCRIPTION)}
+          </span>
+        </label>
       )}
 
       <div className="flex items-center gap-4">

@@ -28,16 +28,22 @@ from server.routes.org_models import (
     LiteLLMIntegrationError,
     OrgNotFoundError,
     ServiceAccountCreate,
+    ServiceAccountGitConnectionResponse,
+    ServiceAccountGitConnectionUpsert,
     ServiceAccountPage,
     ServiceAccountResponse,
     ServiceAccountSecretUpsert,
     ServiceAccountUpdate,
 )
+from server.routes.org_secret_validation import OrgSecretValidationRoute
 from server.services.admin_user_lifecycle_service import (
     AdminUserLifecycleService,
     LifecycleCleanupError,
 )
 from server.services.feature_flag_service import feature_flag_service
+from server.services.service_account_git_connection_service import (
+    ServiceAccountGitConnectionService,
+)
 from server.services.service_account_service import (
     ServiceAccountNameExistsError,
     ServiceAccountService,
@@ -73,6 +79,7 @@ service_accounts_router = APIRouter(
         REJECT_X_ORG_ID_PATH_MISMATCH,
         Depends(validate_service_accounts_enabled),
     ],
+    route_class=OrgSecretValidationRoute,
 )
 
 # Injected into every run from the SA's own key (``SaasUserAuth.get_secrets``).
@@ -374,6 +381,58 @@ async def delete_service_account(
             status.HTTP_404_NOT_FOUND, detail='Service account not found'
         )
     _log('delete', user_id, org_id, sa_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Git connection ---
+
+
+@service_accounts_router.get(
+    '/{org_id}/service-accounts/{sa_id}/git-connection',
+    response_model=ServiceAccountGitConnectionResponse | None,
+)
+async def get_service_account_git_connection(
+    org_id: UUID,
+    sa_id: UUID,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
+) -> ServiceAccountGitConnectionResponse | None:
+    await _get_or_404(org_id, sa_id)
+    return await ServiceAccountGitConnectionService().get(org_id, sa_id)
+
+
+@service_accounts_router.put(
+    '/{org_id}/service-accounts/{sa_id}/git-connection',
+    response_model=ServiceAccountGitConnectionResponse,
+)
+async def put_service_account_git_connection(
+    org_id: UUID,
+    sa_id: UUID,
+    body: ServiceAccountGitConnectionUpsert,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
+) -> ServiceAccountGitConnectionResponse:
+    await _get_or_404(org_id, sa_id)
+    try:
+        connection = await ServiceAccountGitConnectionService().upsert(
+            org_id, sa_id, body
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    _log('git_connection_put', user_id, org_id, sa_id)
+    return connection
+
+
+@service_accounts_router.delete(
+    '/{org_id}/service-accounts/{sa_id}/git-connection',
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_service_account_git_connection(
+    org_id: UUID,
+    sa_id: UUID,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
+) -> Response:
+    await _get_or_404(org_id, sa_id)
+    await ServiceAccountGitConnectionService().delete(org_id, sa_id)
+    _log('git_connection_delete', user_id, org_id, sa_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

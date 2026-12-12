@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import SettingsService from "#/api/settings-service/settings-service.api";
 import {
+  MCPAuthCredential,
   MCPSHTTPServer,
   MCPConfig,
   MCPSSEServer,
@@ -17,6 +18,7 @@ interface MCPServerConfig {
   name?: string;
   url?: string;
   api_key?: string;
+  auth?: MCPAuthCredential;
   timeout?: number;
   command?: string;
   args?: string[];
@@ -47,6 +49,7 @@ export function useAddMcpServer() {
           ...(server.name && { name: server.name }),
           url: server.url!,
           ...(server.api_key && { api_key: server.api_key }),
+          ...(server.auth && { auth: server.auth }),
         };
         newConfig.sse_servers.push(sseServer);
       } else if (server.type === "stdio") {
@@ -62,6 +65,7 @@ export function useAddMcpServer() {
           ...(server.name && { name: server.name }),
           url: server.url!,
           ...(server.api_key && { api_key: server.api_key }),
+          ...(server.auth && { auth: server.auth }),
           ...(server.timeout !== undefined && { timeout: server.timeout }),
         };
         newConfig.shttp_servers.push(shttpServer);

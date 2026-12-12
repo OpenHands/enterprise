@@ -1270,6 +1270,44 @@ async def test_delete_org_with_cleanup_unexpected_none_result(
 
 
 @pytest.mark.asyncio
+async def test_update_org_with_permissions_reraises_missing_provider_connection():
+    """A default LLM linked to a missing provider connection is a validation
+    refusal the route maps to 422, not a database failure (500)."""
+    from openhands.app_server.settings.provider_connections import (
+        ProviderConnectionNotFoundError,
+    )
+    from server.routes.org_models import OrgUpdate
+
+    org_id = uuid.uuid4()
+    with (
+        patch(
+            'storage.org_service.OrgStore.get_org_by_id',
+            AsyncMock(return_value=MagicMock(spec=Org)),
+        ),
+        patch(
+            'storage.org_service.OrgService.is_org_member',
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            'storage.org_service.OrgService.has_admin_or_owner_role',
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            'storage.org_service.OrgStore.update_org',
+            AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+        ),
+    ):
+        with pytest.raises(ProviderConnectionNotFoundError):
+            await OrgService.update_org_with_permissions(
+                org_id=org_id,
+                update_data=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=str(uuid.uuid4()),
+            )
+
+
+@pytest.mark.asyncio
 async def test_update_org_with_permissions_success_non_llm_fields(
     async_session_maker, session_maker
 ):
@@ -1730,6 +1768,102 @@ async def test_update_org_with_permissions_llm_fields_insufficient_permission(
             'admin' in str(exc_info.value).lower()
             or 'owner' in str(exc_info.value).lower()
         )
+
+
+def _add_org_with_member(session_maker, org_id, user_id, role_name) -> None:
+    """Create an org whose only member has the given role."""
+    with session_maker() as session:
+        session.add(
+            Org(
+                id=org_id,
+                name='Test Organization',
+                contact_name='John Doe',
+                contact_email='john@example.com',
+            )
+        )
+        session.add(User(id=uuid.UUID(user_id), current_org_id=org_id))
+        session.add(Role(id=1, name=role_name, rank=1))
+        session.add(
+            OrgMember(
+                org_id=org_id,
+                user_id=uuid.UUID(user_id),
+                role_id=1,
+                status='active',
+                _llm_api_key='test-key',
+            )
+        )
+        session.commit()
+
+
+@pytest.mark.asyncio
+async def test_update_org_with_permissions_admin_turns_off_shared_conversation_discovery(
+    async_session_maker, session_maker
+):
+    """
+    GIVEN: An org admin, in an org that lets members discover shared conversations
+    WHEN: The admin turns shared conversation discovery off
+    THEN: The org keeps the setting off
+    """
+    # Arrange
+    org_id = uuid.uuid4()
+    user_id = str(uuid.uuid4())
+    _add_org_with_member(session_maker, org_id, user_id, 'admin')
+
+    from server.routes.org_models import OrgUpdate
+
+    update_data = OrgUpdate(enable_shared_conversation_discovery=False)
+
+    with (
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch('storage.org_member_store.a_session_maker', async_session_maker),
+        patch('storage.role_store.a_session_maker', async_session_maker),
+    ):
+        # Act
+        await OrgService.update_org_with_permissions(
+            org_id=org_id,
+            update_data=update_data,
+            user_id=user_id,
+        )
+
+    # Assert
+    with session_maker() as session:
+        assert session.get(Org, org_id).enable_shared_conversation_discovery is False
+
+
+@pytest.mark.asyncio
+async def test_update_org_with_permissions_member_cannot_turn_off_shared_conversation_discovery(
+    async_session_maker, session_maker
+):
+    """
+    GIVEN: An org member without the admin or owner role
+    WHEN: The member tries to turn shared conversation discovery off
+    THEN: PermissionError is raised and discovery stays on
+    """
+    # Arrange
+    org_id = uuid.uuid4()
+    user_id = str(uuid.uuid4())
+    _add_org_with_member(session_maker, org_id, user_id, 'member')
+
+    from server.routes.org_models import OrgUpdate
+
+    update_data = OrgUpdate(enable_shared_conversation_discovery=False)
+
+    with (
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch('storage.org_member_store.a_session_maker', async_session_maker),
+        patch('storage.role_store.a_session_maker', async_session_maker),
+    ):
+        # Act
+        with pytest.raises(PermissionError):
+            await OrgService.update_org_with_permissions(
+                org_id=org_id,
+                update_data=update_data,
+                user_id=user_id,
+            )
+
+    # Assert
+    with session_maker() as session:
+        assert session.get(Org, org_id).enable_shared_conversation_discovery is True
 
 
 @pytest.mark.asyncio
@@ -2550,3 +2684,103 @@ async def test_switch_org_user_not_found():
             await OrgService.switch_org(user_id, org_id)
 
         assert 'User not found' in str(exc_info.value)
+
+
+@pytest.fixture
+def org_with_admin(session_maker):
+    org_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    with session_maker() as session:
+        session.add(Org(id=org_id, name='Default Spec Org', org_version=5))
+        session.add(User(id=user_id, current_org_id=org_id))
+        session.add(Role(id=1, name='admin', rank=1))
+        session.add(
+            OrgMember(
+                org_id=org_id,
+                user_id=user_id,
+                role_id=1,
+                status='active',
+                _llm_api_key='test-key',
+            )
+        )
+        session.commit()
+    return org_id, str(user_id)
+
+
+async def _update_default_sandbox_spec(
+    async_session_maker, org_id, user_id, name: str | None
+) -> Org:
+    from server.routes.org_models import OrgUpdate
+
+    with (
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch('storage.org_member_store.a_session_maker', async_session_maker),
+        patch('storage.role_store.a_session_maker', async_session_maker),
+        patch('storage.org_service.a_session_maker', async_session_maker),
+    ):
+        return await OrgService.update_org_with_permissions(
+            org_id=org_id,
+            update_data=OrgUpdate(default_sandbox_spec_name=name),
+            user_id=user_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_default_sandbox_spec_can_be_set_to_a_public_spec_and_cleared(
+    async_session_maker, org_with_admin
+):
+    org_id, user_id = org_with_admin
+
+    set_result = await _update_default_sandbox_spec(
+        async_session_maker, org_id, user_id, 'large'
+    )
+    cleared = await _update_default_sandbox_spec(
+        async_session_maker, org_id, user_id, ''
+    )
+
+    assert set_result.default_sandbox_spec_name == 'large'
+    assert cleared.default_sandbox_spec_name is None
+
+
+@pytest.mark.asyncio
+async def test_default_sandbox_spec_can_be_a_private_spec_granted_to_the_org(
+    async_session_maker, org_with_admin
+):
+    from storage import sandbox_spec_access_store
+
+    org_id, user_id = org_with_admin
+    async with async_session_maker() as session:
+        await sandbox_spec_access_store.set_rule(session, 'private', True, [org_id])
+        await session.commit()
+
+    result = await _update_default_sandbox_spec(
+        async_session_maker, org_id, user_id, 'private'
+    )
+
+    assert result.default_sandbox_spec_name == 'private'
+
+
+@pytest.mark.asyncio
+async def test_default_sandbox_spec_rejects_a_private_spec_the_org_was_not_granted(
+    async_session_maker, org_with_admin, create_org
+):
+    from server.routes.org_models import InvalidSandboxSpecError
+    from storage import sandbox_spec_access_store
+
+    org_id, user_id = org_with_admin
+    async with async_session_maker() as session:
+        await sandbox_spec_access_store.set_rule(
+            session, 'private', True, [create_org().id]
+        )
+        await session.commit()
+
+    with pytest.raises(InvalidSandboxSpecError):
+        await _update_default_sandbox_spec(
+            async_session_maker, org_id, user_id, 'private'
+        )
+
+    async with async_session_maker() as session:
+        assert (
+            await sandbox_spec_access_store.get_org_default_spec_name(session, org_id)
+            is None
+        )

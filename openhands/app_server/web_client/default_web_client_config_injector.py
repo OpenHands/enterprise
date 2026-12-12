@@ -10,6 +10,7 @@ from openhands.app_server.integrations.jira_dc.config import (
 )
 from openhands.app_server.integrations.provider import ProviderHandler
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.slack_config import is_slack_configured
 from openhands.app_server.web_client.email_change_config import (
     is_email_change_enabled,
@@ -235,7 +236,7 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     enable_org_mcp_servers are re-resolved as well: the value here applies
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
     enable_factories has no env input: only its ENABLE_FACTORIES database
-    flag turns it on.
+    flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -258,6 +259,7 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         == 'true',
         enable_acp=os.getenv('ENABLE_ACP', 'true') == 'true',
         enable_automations=os.getenv('ENABLE_AUTOMATIONS', 'true') == 'true',
+        enable_sandbox_selector=_env_flag_enabled('ENABLE_SANDBOX_SELECTOR'),
         enable_agent_canvas_banner=_env_flag_enabled('ENABLE_AGENT_CANVAS_BANNER'),
         enable_byor_export=_env_flag_enabled('ENABLE_BYOR_EXPORT'),
         enable_super_admin=_env_flag_enabled('ENABLE_SUPER_ADMIN'),
@@ -424,8 +426,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
         # rather than at injector init time. The Agent Profiles and
         # Organization MCP Servers flags follow their Super Admin switch
         # (ENABLE_AGENT_PROFILES, ENABLE_ORG_MCP_SERVERS) once it has a
-        # database row; until then each keeps its own env value. Factories is
-        # database-only: off until a Super Admin sets ENABLE_FACTORIES.
+        # database row; until then each keeps its own env value. Factories and
+        # Agent Canvas Apps are database-only: off until a Super Admin sets
+        # ENABLE_FACTORIES or ENABLE_CANVAS_APPS.
         feature_flags = self.feature_flags.model_copy(
             update={
                 'enable_billing': await _resolve_flag(
@@ -458,7 +461,21 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_factories': await _resolve_flag_or_env(
                     'ENABLE_FACTORIES', False
                 ),
+                'enable_canvas_apps': await _resolve_flag_or_env(
+                    'ENABLE_CANVAS_APPS', False
+                ),
+                'enable_org_sandbox_specs': await _resolve_flag_or_env(
+                    'ENABLE_ORG_SANDBOX_SPECS', False
+                ),
+                'enable_audit_log': await _resolve_flag_or_env(
+                    'ENABLE_AUDIT_LOG', False
+                ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
+                # The Super Admin Instance switch only. Whether the current
+                # organization may use the beta is per org and per request:
+                # GET /api/v1/secrets/proxy-delivery.
+                'enable_secret_proxy': await secret_proxy_hooks.instance_switch_on(),
+                'secret_proxy_transport_configured': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
                 # LiteLLM off means BYOK is the only LLM source; force it on
                 # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.
