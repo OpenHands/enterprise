@@ -137,6 +137,7 @@ from server.services.integrated_idp_user_service import (
     create_or_update_integrated_idp_password_user,
 )
 from server.services.org_invitation_service import OrgInvitationService
+from server.services.promotional_credits_service import PromotionalCreditsService
 from server.utils.rate_limit_utils import (
     RATE_LIMIT_SET_PASSWORD_IP_SECONDS,
     RATE_LIMIT_SET_PASSWORD_USER_SECONDS,
@@ -1461,6 +1462,10 @@ async def _complete_idp_login(
         final_redirect_url = await _get_post_auth_redirect(
             user_id, final_redirect_url, web_url
         )
+        # Lazy backfill: apply any eligible promotional credit grant on
+        # login, mirroring the Keycloak callback. Failures are suppressed
+        # inside the service so a mail or LiteLLM outage never blocks login.
+        await PromotionalCreditsService.process_pending_grants(user_id)
     else:
         # Mirror oauth_v2_callback / saml_acs: detour through the TOS page
         # when it hasn't been accepted yet. Install-wizard
