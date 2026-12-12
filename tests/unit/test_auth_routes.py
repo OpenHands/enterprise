@@ -3122,6 +3122,61 @@ async def test_accept_tos_preserves_offline_flow_redirect(mock_request):
 
 
 @pytest.mark.asyncio
+async def test_accept_tos_grants_promotional_credits(mock_request):
+    """Cloud users get the $100 promotional grant on terms acceptance."""
+    test_user_id = '12345678-1234-5678-1234-567812345678'
+
+    mock_user = MagicMock()
+    mock_user.id = test_user_id
+    mock_user.accepted_tos = None
+    mock_user.current_org_id = None
+    mock_user.role_id = None
+    mock_user.email = 'user@example.com'
+
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = mock_user
+
+    mock_session = AsyncMock()
+    mock_session.execute.return_value = mock_result
+    mock_session.commit = AsyncMock()
+
+    mock_session_context = AsyncMock()
+    mock_session_context.__aenter__.return_value = mock_session
+    mock_session_context.__aexit__.return_value = None
+
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.oauth_v2_cookie = True
+    mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
+    mock_user_auth.access_token_expires_at = None
+    mock_user_auth.idp_provider_id = None
+    mock_user_auth.idp_refresh_token_expires_at = None
+
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': 'http://example.com',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
+
+    with (
+        patch(
+            'server.routes.auth.get_user_auth', AsyncMock(return_value=mock_user_auth)
+        ),
+        patch('server.routes.auth.a_session_maker', return_value=mock_session_context),
+        patch('server.routes.auth.get_analytics_service'),
+        patch('server.auth.provider_identity.set_oauth_v2_cookie'),
+        patch(
+            'server.routes.auth.PromotionalCreditsService.grant_credits_for_acceptance',
+            new=AsyncMock(),
+        ) as grant,
+    ):
+        result = await accept_tos(mock_request)
+
+    assert result.status_code == status.HTTP_200_OK
+    grant.assert_awaited_once_with(test_user_id)
+
+
+@pytest.mark.asyncio
 async def test_accept_tos_succeeds_for_oauth_v2_cookie_session_without_tokens(
     mock_request,
 ):
