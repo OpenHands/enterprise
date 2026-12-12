@@ -8,6 +8,7 @@ in-process fake runtime-api reached through the real ``WarmRuntimeAdminService``
 
 import uuid
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -15,6 +16,9 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from openhands.app_server.errors import SandboxError
+from openhands.app_server.sandbox import docker_sandbox_spec_service
+from openhands.app_server.sandbox.docker_sandbox_service import DockerSandboxService
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
 )
@@ -31,6 +35,7 @@ from server.routes.org_sandbox_access import (
     validate_org_sandbox_access_enabled,
 )
 from server.services.warm_runtime_admin_service import WarmRuntimeAdminService
+from server.utils.saas_sandbox_spec_access import SaasSandboxSpecAccess
 from storage import sandbox_spec_access_store as store
 from storage.org import Org
 from tests.unit.fake_runtime_api import API_KEY, create_fake_runtime_api
@@ -97,21 +102,21 @@ def runtime_api(monkeypatch, async_session_maker):
         yield app
 
 
-def make_client(flag_on: bool = True) -> AsyncClient:
+def make_client(
+    flag_on: bool = True, catalog: PresetSandboxSpecService | None = None
+) -> AsyncClient:
     app = FastAPI()
     app.include_router(org_sandbox_access_router)
     app.include_router(instance_admin_router)
     app.dependency_overrides[get_user_id] = lambda: USER_ID
-    app.dependency_overrides[sandbox_spec_service_dependency.dependency] = lambda: (
-        ScopedSandboxSpecService(
-            delegate=PresetSandboxSpecService(
-                specs=[
-                    SandboxSpecInfo(id=name, name=name, command=None)
-                    for name in CATALOG
-                ]
-            ),
-            access=_CallerOrgOnly(),
+    if catalog is None:
+        catalog = PresetSandboxSpecService(
+            specs=[
+                SandboxSpecInfo(id=name, name=name, command=None) for name in CATALOG
+            ]
         )
+    app.dependency_overrides[sandbox_spec_service_dependency.dependency] = lambda: (
+        ScopedSandboxSpecService(delegate=catalog, access=_CallerOrgOnly())
     )
     if flag_on:
         app.dependency_overrides[validate_org_sandbox_access_enabled] = lambda: None
@@ -138,6 +143,95 @@ def _policy(session_maker, org_id):
         row = session.get(Org, org_id)
         assert row is not None
         return row.allowed_sandbox_spec_names, row.default_sandbox_spec_name
+
+
+async def test_saved_docker_default_survives_image_upgrade(
+    runtime_api, org, async_session_maker, monkeypatch
+):
+    old_image = 'ghcr.io/openhands/agent-server:1.68.0-python'
+    new_image = 'ghcr.io/openhands/agent-server:1.69.0-python'
+    monkeypatch.setattr(
+        docker_sandbox_spec_service, 'get_agent_server_image', lambda: old_image
+    )
+    catalog = PresetSandboxSpecService(
+        docker_sandbox_spec_service.get_default_sandbox_specs()
+    )
+    async with make_client(catalog=catalog) as client:
+        with acting_as('admin'):
+            saved = await client.put(
+                url(org.id),
+                json={
+                    'allowed_sandbox_spec_names': [old_image],
+                    'default_sandbox_spec_name': old_image,
+                },
+            )
+            assert saved.status_code == 200, saved.text
+            assert saved.json()['default_sandbox_spec_name'] == old_image
+
+        monkeypatch.setattr(
+            docker_sandbox_spec_service, 'get_agent_server_image', lambda: new_image
+        )
+        stock_spec = docker_sandbox_spec_service.get_default_sandbox_specs()[0]
+        named_spec = SandboxSpecInfo(id='new-custom-image', command=None)
+        catalog.specs = [stock_spec, named_spec]
+        with acting_as('admin'):
+            loaded = await client.get(url(org.id))
+
+    user = SimpleNamespace(
+        resolver_org_id=org.id,
+        get_user_id=AsyncMock(return_value=USER_ID),
+        get_agent_profile_sandbox_spec_id=AsyncMock(return_value=None),
+    )
+    docker = MagicMock()
+    docker.containers.list.return_value = []
+    docker.containers.run.return_value.status = 'running'
+    docker.containers.run.return_value.attrs = {
+        'Config': {'Env': []},
+        'NetworkSettings': {'Ports': {}},
+    }
+    async with async_session_maker() as session:
+        scoped = ScopedSandboxSpecService(
+            delegate=catalog,
+            access=SaasSandboxSpecAccess(db_session=session, user_context=user),
+        )
+        service = DockerSandboxService(
+            sandbox_spec_service=scoped,
+            user_context=user,
+            db_session=session,
+            container_name_prefix='test-',
+            host_port=3000,
+            container_url_pattern='http://localhost:{port}',
+            mounts=[],
+            exposed_ports=[],
+            health_check_path=None,
+            httpx_client=AsyncMock(),
+            max_num_sandboxes=3,
+            docker_client=docker,
+        )
+        started = await service.start_sandbox()
+        assert started.sandbox_spec_id == new_image
+        assert docker.containers.run.call_args.kwargs['image'] == new_image
+
+        assert loaded.status_code == 200, loaded.text
+        assert loaded.json()['restricted'] is True
+        assert loaded.json()['default_sandbox_spec_name'] == new_image
+        assert {spec['id'] for spec in loaded.json()['specs'] if spec['allowed']} == {
+            new_image
+        }
+
+        with pytest.raises(SandboxError) as refused:
+            await service.start_sandbox(named_spec.id)
+        assert refused.value.status_code == 422
+        assert docker.containers.run.call_count == 1
+
+        # Even a preset with the same concrete image does not inherit the
+        # policy when the deployment stops offering its generated default.
+        catalog.specs = [
+            stock_spec.model_copy(update={'follows_deployment_agent_server': False})
+        ]
+        with pytest.raises(SandboxError, match='No sandbox specs are available'):
+            await service.start_sandbox()
+        assert docker.containers.run.call_count == 1
 
 
 async def test_unsaved_policy_lists_every_granted_spec_as_allowed(client, org):

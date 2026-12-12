@@ -1,9 +1,12 @@
 from datetime import datetime
 
+from openhands.agent_server.utils import utc_now
 from pydantic import BaseModel, ConfigDict, Field
 
-from openhands.agent_server.utils import utc_now
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
+
+# A private policy key, never accepted as a catalog spec ID.
+DEPLOYMENT_AGENT_SERVER_POLICY_KEY = '@openhands-deployment-agent-server'
 
 # Pod security context defaults used when the sandbox spec does not specify
 # run_as_user / run_as_group / fs_group (e.g. plain SandboxSpecInfo from a
@@ -36,6 +39,14 @@ class SandboxSpecInfo(BaseModel):
         default_factory=dict, description='Initial Environment Variables'
     )
     working_dir: str = '/home/openhands/workspace'
+    follows_deployment_agent_server: bool = Field(default=False, exclude=True)
+
+    @property
+    def policy_key(self) -> str:
+        # Runtime dispatch still needs the concrete image reference in `id`.
+        if self.follows_deployment_agent_server:
+            return DEPLOYMENT_AGENT_SERVER_POLICY_KEY
+        return self.id
 
 
 class RemoteSandboxSpecInfo(SandboxSpecInfo):

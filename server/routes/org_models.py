@@ -4,6 +4,11 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
+from openhands.sdk.settings import (
+    AgentSettingsConfig,
+    ConversationSettings,
+    OpenHandsAgentSettings,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -17,6 +22,10 @@ from pydantic import (
 )
 
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    DEPLOYMENT_AGENT_SERVER_POLICY_KEY,
+)
+from openhands.app_server.sandbox.sandbox_spec_service import get_agent_server_image
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     _load_persisted_agent_settings,
@@ -27,11 +36,6 @@ from openhands.app_server.utils.llm import (
     MASKED_API_KEY,
     reject_openhands_api_key_as_llm_key,
     resolve_llm_base_url,
-)
-from openhands.sdk.settings import (
-    AgentSettingsConfig,
-    ConversationSettings,
-    OpenHandsAgentSettings,
 )
 from server.constants import LITE_LLM_API_URL, canonicalize_bundled_proxy_llm
 from storage.org import Org
@@ -293,7 +297,11 @@ class OrgResponse(BaseModel):
             is True,
             enable_shared_conversation_discovery=org.enable_shared_conversation_discovery
             is not False,
-            default_sandbox_spec_name=org.default_sandbox_spec_name,
+            default_sandbox_spec_name=(
+                get_agent_server_image()
+                if org.default_sandbox_spec_name == DEPLOYMENT_AGENT_SERVER_POLICY_KEY
+                else org.default_sandbox_spec_name
+            ),
             sandbox_base_container_image=org.sandbox_base_container_image,
             sandbox_runtime_container_image=org.sandbox_runtime_container_image,
             org_version=org.org_version if org.org_version is not None else 0,

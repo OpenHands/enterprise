@@ -23,7 +23,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.config import depends_sandbox_spec_service
-from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    DEPLOYMENT_AGENT_SERVER_POLICY_KEY,
+    SandboxSpecInfo,
+)
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
     ScopedSandboxSpecService,
@@ -125,7 +128,11 @@ async def _granted_specs(
         granted = await sandbox_spec_access_store.filter_accessible(
             session, (spec.id for spec in page.items), org_id
         )
-        specs.extend(spec for spec in page.items if spec.id in granted)
+        specs.extend(
+            spec
+            for spec in page.items
+            if spec.id in granted and spec.id != DEPLOYMENT_AGENT_SERVER_POLICY_KEY
+        )
         page_id = page.next_page_id
         if page_id is None or len(specs) >= _MAX_SPECS:
             return specs[:_MAX_SPECS]
@@ -172,9 +179,13 @@ async def _response(
         )
     resources = await _resources_by_name() if granted else {}
     specs = []
+    response_default = None
     for spec in offered:
         if spec.id not in granted:
             continue
+        is_default = policy.default in (spec.id, spec.policy_key)
+        if is_default:
+            response_default = spec.id
         cpu, memory = resources.get(spec.id, (None, None))
         specs.append(
             SandboxAccessSpec(
@@ -182,8 +193,12 @@ async def _response(
                 display_name=spec.name or spec.id,
                 cpu=cpu,
                 memory=memory,
-                allowed=policy.allowed is None or spec.id in policy.allowed,
-                is_default=spec.id == policy.default,
+                allowed=(
+                    policy.allowed is None
+                    or spec.id in policy.allowed
+                    or spec.policy_key in policy.allowed
+                ),
+                is_default=is_default,
             )
         )
     specs.sort(key=lambda spec: spec.display_name.lower())
@@ -191,7 +206,7 @@ async def _response(
         restricted=policy.allowed is not None,
         # A default that lost its grant is not shown as chosen; the next save
         # must pick one the org can use.
-        default_sandbox_spec_name=policy.default if policy.default in granted else None,
+        default_sandbox_spec_name=response_default,
         specs=specs,
     )
 
@@ -239,6 +254,7 @@ async def update_org_sandbox_access(
                 body.allowed_sandbox_spec_names,
                 body.default_sandbox_spec_name,
                 offered=(spec.id for spec in offered),
+                policy_keys={spec.id: spec.policy_key for spec in offered},
             )
         except sandbox_spec_access_store.SandboxSpecPolicyError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc

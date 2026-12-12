@@ -2691,7 +2691,14 @@ def org_with_admin(session_maker):
     org_id = uuid.uuid4()
     user_id = uuid.uuid4()
     with session_maker() as session:
-        session.add(Org(id=org_id, name='Default Spec Org', org_version=5))
+        session.add(
+            Org(
+                id=org_id,
+                name='Default Spec Org',
+                contact_name='Sandbox QA',
+                org_version=5,
+            )
+        )
         session.add(User(id=user_id, current_org_id=org_id))
         session.add(Role(id=1, name='admin', rank=1))
         session.add(
@@ -2815,3 +2822,78 @@ async def test_default_sandbox_spec_rejects_a_spec_the_org_allowlist_excludes(
     )
 
     assert allowed.default_sandbox_spec_name == 'build-tools'
+
+
+@pytest.mark.asyncio
+async def test_legacy_default_round_trips_the_current_generated_image(
+    async_session_maker, org_with_admin
+):
+    from openhands.app_server.sandbox.docker_sandbox_spec_service import (
+        DockerSandboxSpecServiceInjector,
+    )
+    from openhands.app_server.sandbox.sandbox_spec_models import (
+        DEPLOYMENT_AGENT_SERVER_POLICY_KEY,
+        SandboxSpecInfo,
+    )
+    from server.routes.org_models import InvalidSandboxSpecError, OrgResponse
+    from server.utils.saas_sandbox_spec_access import legacy_sandbox_spec_policy_key
+    from storage import sandbox_spec_access_store
+
+    org_id, user_id = org_with_admin
+    repository = 'example.test/agent-server'
+    old_image = f'{repository}:old'
+    new_image = f'{repository}:new'
+
+    async with async_session_maker() as session:
+        await sandbox_spec_access_store.save_org_spec_policy(
+            session,
+            org_id,
+            [old_image],
+            old_image,
+            offered=[old_image],
+            policy_keys={old_image: DEPLOYMENT_AGENT_SERVER_POLICY_KEY},
+        )
+        await session.commit()
+
+    generated = SandboxSpecInfo(
+        id=new_image, command=None, follows_deployment_agent_server=True
+    )
+    config = MagicMock(sandbox_spec=DockerSandboxSpecServiceInjector(specs=[generated]))
+    with (
+        patch('openhands.app_server.config.get_global_config', return_value=config),
+        patch(
+            'server.utils.saas_sandbox_spec_access.get_agent_server_image',
+            return_value=new_image,
+        ),
+        patch(
+            'server.routes.org_models.get_agent_server_image', return_value=new_image
+        ),
+    ):
+        assert generated.policy_key == DEPLOYMENT_AGENT_SERVER_POLICY_KEY
+        assert (
+            await legacy_sandbox_spec_policy_key(new_image)
+            == DEPLOYMENT_AGENT_SERVER_POLICY_KEY
+        )
+        async with async_session_maker() as session:
+            assert (
+                await sandbox_spec_access_store.get_org_spec_policy(session, org_id)
+            ).allowed == {DEPLOYMENT_AGENT_SERVER_POLICY_KEY}
+        saved = await _update_default_sandbox_spec(
+            async_session_maker, org_id, user_id, new_image
+        )
+        assert saved.default_sandbox_spec_name == DEPLOYMENT_AGENT_SERVER_POLICY_KEY
+        assert OrgResponse.from_org(saved).default_sandbox_spec_name == new_image
+
+        for rejected in (old_image, DEPLOYMENT_AGENT_SERVER_POLICY_KEY):
+            with pytest.raises(InvalidSandboxSpecError):
+                await _update_default_sandbox_spec(
+                    async_session_maker, org_id, user_id, rejected
+                )
+
+        config.sandbox_spec = DockerSandboxSpecServiceInjector(
+            specs=[SandboxSpecInfo(id=new_image, command=None)]
+        )
+        with pytest.raises(InvalidSandboxSpecError):
+            await _update_default_sandbox_spec(
+                async_session_maker, org_id, user_id, new_image
+            )

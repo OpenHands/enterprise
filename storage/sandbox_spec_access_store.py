@@ -106,7 +106,11 @@ async def get_org_spec_policy(
 
 
 async def filter_allowed(
-    session: AsyncSession, spec_names: Iterable[str], org_id: UUID | None
+    session: AsyncSession,
+    spec_names: Iterable[str],
+    org_id: UUID | None,
+    *,
+    policy_keys: dict[str, str] | None = None,
 ) -> set[str]:
     """Return the given spec names ``org_id``'s new sandboxes may use.
 
@@ -119,7 +123,13 @@ async def filter_allowed(
     policy = await get_org_spec_policy(session, org_id)
     if policy.allowed is None:
         return accessible
-    return accessible & policy.allowed
+    if policy_keys is None:
+        return accessible & policy.allowed
+    return {
+        name
+        for name in accessible
+        if name in policy.allowed or policy_keys.get(name) in policy.allowed
+    }
 
 
 async def save_org_spec_policy(
@@ -128,6 +138,8 @@ async def save_org_spec_policy(
     allowed: Iterable[str] | None,
     default: str | None,
     offered: Iterable[str],
+    *,
+    policy_keys: dict[str, str] | None = None,
 ) -> OrgSandboxSpecPolicy:
     """Validate and save an org's allowlist and default together.
 
@@ -165,6 +177,11 @@ async def save_org_spec_policy(
             raise SandboxSpecPolicyError(
                 f'The default sandbox spec "{default}" must be allowed.'
             )
+    if policy_keys:
+        if names is not None:
+            names = sorted({policy_keys.get(name, name) for name in names})
+        if default is not None:
+            default = policy_keys.get(default, default)
     org.allowed_sandbox_spec_names = names
     org.default_sandbox_spec_name = default or None
     await session.flush()
