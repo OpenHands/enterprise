@@ -1,4 +1,4 @@
-"""Per-org LLM gateway configuration, with an optional deployment default (migration 241)."""
+"""Per-org LLM gateway configuration, with an optional deployment default (migration 242)."""
 
 from datetime import datetime
 from typing import Any

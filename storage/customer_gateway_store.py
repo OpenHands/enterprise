@@ -115,7 +115,7 @@ class CustomerGatewayStore:
                 ),
             },
         ).returning(table.enabled_since)
-        # Code from before migration 241 reads only the legacy table, so it must stay
+        # Code from before migration 242 reads only the legacy table, so it must stay
         # identical until dropped; otherwise a rollback re-enables a disabled gateway.
         legacy = CustomerGatewayOrgConfig
         legacy_values = dict(

@@ -1,31 +1,22 @@
 """Record which version of each legal document a user accepted, and when.
 
-Revision ID: 242
-Revises: 241
+Revision ID: 241
+Revises: 240
 Create Date: 2026-12-11
 """
 
-from importlib import import_module
 from typing import Sequence
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '242'
-down_revision: str | None = '241'
+revision: str = '241'
+down_revision: str | None = '240'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    # Two migrations shipped as 241. A DB stamped by the legal migration
-    # already has acceptance records, but may never have run the gateway migration.
-    inspector = sa.inspect(op.get_bind())
-    if not inspector.has_table('gateway_config'):
-        import_module('migrations.versions.241_add_gateway_config').upgrade()
-    if inspector.has_table('legal_document_acceptance'):
-        return
-
     op.create_table(
         'legal_document_acceptance',
         sa.Column('id', sa.Integer(), primary_key=True, autoincrement=True),
