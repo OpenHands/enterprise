@@ -18,6 +18,7 @@ from openhands.app_server.user.user_models import UserInfo
 from openhands.sdk import LLM
 from server.customer_gateway import service
 from server.routes import api_keys
+from storage.customer_gateway_store import OrgGateway
 
 CANARY = 'sk-managed-canary-7f3e9a1b2c'
 ORG = uuid4()
@@ -27,8 +28,11 @@ SB = SimpleNamespace(
     credential_org_id=ORG,
     status=service.SandboxStatus.RUNNING,
 )
-GW = service.OrgGateway(
-    ORG, 'gw', {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}}
+GW = OrgGateway(
+    ORG,
+    'gw',
+    {'base_url': 'https://gw.example/v1', 'models': {'m': 'm'}},
+    kind='openai_compatible',
 )
 
 

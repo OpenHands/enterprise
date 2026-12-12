@@ -1,8 +1,9 @@
 """Fixed-destination inference relay (Starlette routes, HTTPX upstream).
 
-Only POST /v1/chat/completions and GET /v1/models. Upstream URL and
-Authorization are built server-side from admin config and the member mapping;
-no client header is forwarded. No redirects, no retries, streaming passthrough.
+Only POST /v1/chat/completions and GET /v1/models. Upstream URL, model and
+credential headers come from the org's gateway driver (``resolve_call_target``)
+and the member mapping; no client header is forwarded. No redirects, no
+retries, streaming passthrough.
 Relay-side denials that confirm a sandbox/member is actually inactive are 4xx
 (never 5xx) so the SDK does not retry them. The one exception is a transient
 failure to confirm the sandbox's live status (e.g. a runtime-API error): that
@@ -16,7 +17,8 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
+from uuid import UUID
 
 import anyio
 import httpx
@@ -24,10 +26,23 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from server.customer_gateway.profile import GatewayProfile
-from server.customer_gateway.service import CustomerGatewaySandboxLookupUnavailable
-from server.customer_gateway.tokens import InvalidInferenceToken, MissingInferenceToken
+from server.customer_gateway.service import (
+    CustomerGatewaySandboxLookupUnavailable,
+    catalog,
+)
+from server.customer_gateway.tokens import (
+    InferencePrincipal,
+    InvalidInferenceToken,
+    MissingInferenceToken,
+)
+from server.llm_gateway.contract import (
+    CallContext,
+    GatewayClient,
+    ResolvedCallTarget,
+    SupportsCatalogue,
+)
 from storage.customer_gateway_store import CustomerGatewayDenied as Denied
+from storage.customer_gateway_store import MemberResolution
 
 logger = logging.getLogger('customer_gateway.relay')
 CLOSE_TIMEOUT_S = 5
@@ -61,7 +76,8 @@ ALLOWED_BODY_KEYS = frozenset(
 PASSBACK_HEADERS = ('content-type', 'content-encoding', 'retry-after')
 
 
-Authorizer = Callable[[Request], Awaitable[tuple[Any, GatewayProfile, Any]]]
+Authorization = tuple[InferencePrincipal, GatewayClient, MemberResolution]
+Authorizer = Callable[[Request], Awaitable[Authorization]]
 
 
 @dataclass
@@ -173,33 +189,39 @@ class InferenceRelay:
 
         return release
 
-    def _validate_and_build_upstream(
+    async def _validate_and_build_upstream(
         self,
         rid: str,
-        gateway: GatewayProfile,
-        res: Any,
+        principal: InferencePrincipal,
+        gateway: GatewayClient,
+        res: MemberResolution,
         alias: str,
         body: dict[str, Any],
-    ) -> Response | httpx.Request:
+    ) -> Response | tuple[httpx.Request, ResolvedCallTarget]:
         """Re-run on fresh (gateway, res) after a capacity wait, so a stale
         catalog/policy/key resolved before the wait never reaches upstream."""
-        if alias not in gateway.models:
-            return _deny(403, 'model_not_in_catalog')
-        if alias not in res.allowed_models:
-            return _deny(403, 'model_not_permitted')
-        if body.get('stream') and 'stream' not in gateway.capabilities:
+        try:
+            target = await gateway.resolve_call_target(
+                member_id=UUID(principal.user_id),
+                org_id=UUID(principal.org_id),
+                model=alias,
+                ctx=CallContext(request_id=rid, credential=res),
+            )
+        except Denied as d:
+            return _deny(403, d.reason)
+        if body.get('stream') and 'stream' not in target.capabilities:
             return _deny(400, 'capability_stream_unsupported')
         if (
             'tools' in body or 'tool_choice' in body
-        ) and 'tools' not in gateway.capabilities:
+        ) and 'tools' not in target.capabilities:
             return _deny(400, 'capability_tools_unsupported')
-        upstream_body = {**body, 'model': gateway.models[alias]}
+        upstream_body = {**body, 'model': target.upstream_model}
         return self.client.build_request(
             'POST',
-            gateway.chat_completions_url(),
+            target.url,
             content=json.dumps(upstream_body).encode(),
             headers={
-                **gateway.credential_headers(res.upstream_key),
+                **target.headers,
                 'Content-Type': 'application/json',
                 'Accept': 'text/event-stream'
                 if body.get('stream')
@@ -207,11 +229,11 @@ class InferenceRelay:
                 'Accept-Encoding': 'identity',
                 'X-OpenHands-Request-Id': rid,
             },
-        )
+        ), target
 
     async def _authorize_or_deny(
         self, request: Request, rid: str, *, timeout: float | None = None
-    ) -> tuple[Any, GatewayProfile, Any] | Response:
+    ) -> Authorization | Response:
         """Shared by the initial authorization and the post-wait reauthorization:
         the same typed-error -> response mapping either way. With ``timeout`` set,
         bounds the lookup so a request waiting for capacity cannot hold a slot
@@ -288,7 +310,14 @@ class InferenceRelay:
             # Retryable: the sandbox's live status is unknown right now (e.g. a
             # transient runtime-API error), not confirmed inactive.
             return _sandbox_status_unknown()
-        ids = sorted(m for m in gateway.models if m in res.allowed_models)
+        if isinstance(gateway, SupportsCatalogue):
+            ctx = CallContext(request_id=uuid.uuid4().hex, credential=res)
+            try:
+                ids = sorted(m.id for m in await gateway.list_catalogue(ctx))
+            except Denied as d:
+                return _deny(403, d.reason)
+        else:
+            ids = sorted(m for m in catalog(gateway).models if m in res.allowed_models)
         return JSONResponse(
             {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in ids]}
         )
@@ -383,14 +412,16 @@ class InferenceRelay:
         # exception here (e.g. a configured header that httpx rejects) must
         # still release the slot just acquired above.
         try:
-            result = self._validate_and_build_upstream(rid, gateway, res, alias, body)
+            result = await self._validate_and_build_upstream(
+                rid, principal, gateway, res, alias, body
+            )
         except BaseException:
             release()
             raise
         if isinstance(result, Response):
             release()
             return result
-        upstream = result
+        upstream, target = result
 
         audit = {
             'rid': rid,
@@ -428,7 +459,9 @@ class InferenceRelay:
             return _deny(424, 'customer_gateway_key_rejected')
         if not resp.is_success:
             try:
-                return await _guarded_error(resp, res.upstream_key, rid)
+                return await _guarded_error(
+                    resp, (target.credential, *target.headers.values()), rid
+                )
             finally:
                 release()
         headers = {h: resp.headers[h] for h in PASSBACK_HEADERS if h in resp.headers}
@@ -460,8 +493,11 @@ class OwnedStreamingResponse(StreamingResponse):
                 self.on_close()
 
 
-async def _guarded_error(resp: httpx.Response, key: str, rid: str) -> Response:
-    """Preserve bounded errors while removing exact key material; successful output is trusted."""
+async def _guarded_error(
+    resp: httpx.Response, secrets: Iterable[str], rid: str
+) -> Response:
+    """Preserve bounded errors while removing exact credential material (the key and every
+    credential header value); successful output is trusted."""
     body = bytearray()
     oversized = False
     try:
@@ -493,8 +529,11 @@ async def _guarded_error(resp: httpx.Response, key: str, rid: str) -> Response:
         normalized = json.dumps(json.loads(body)).encode()
     except (ValueError, RecursionError):
         normalized = bytes(body)
+    # Longest first, so a header value ("Bearer <key>") is redacted whole.
+    for secret in sorted({s for s in secrets if s}, key=len, reverse=True):
+        normalized = normalized.replace(secret.encode(), b'[redacted]')
     return Response(
-        normalized.replace(key.encode(), b'[redacted]'),
+        normalized,
         status_code=resp.status_code,
         headers=headers,
     )

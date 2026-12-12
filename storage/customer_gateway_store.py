@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -31,8 +31,9 @@ audit_logger = logging.getLogger('customer_gateway.audit')
 class OrgGateway:
     org_id: UUID
     gateway_id: str
-    profile: dict[str, Any]
+    config: dict[str, Any]
     enabled_since: datetime | None = None
+    kind: str = field(kw_only=True)
 
 
 def fingerprint(key: str) -> str:
@@ -66,7 +67,9 @@ async def _org_row(org_id: UUID) -> StoredGatewayConfig | None:
 
 
 def _org_gateway(org_id: UUID, row: StoredGatewayConfig) -> OrgGateway:
-    return OrgGateway(org_id, row.gateway_id, dict(row.config), row.enabled_since)
+    return OrgGateway(
+        org_id, row.gateway_id, dict(row.config), row.enabled_since, kind=row.kind
+    )
 
 
 class CustomerGatewayStore:
@@ -87,7 +90,7 @@ class CustomerGatewayStore:
     async def set_org_gateway(
         org_id: UUID,
         gateway_id: str,
-        profile: dict[str, Any],
+        config: dict[str, Any],
         enabled: bool,
         actor: str,
     ) -> None:
@@ -95,7 +98,7 @@ class CustomerGatewayStore:
             org_id=org_id,
             kind='openai_compatible',
             gateway_id=gateway_id,
-            config=profile,
+            config=config,
             enabled=enabled,
             updated_by=actor,
         )
@@ -120,7 +123,7 @@ class CustomerGatewayStore:
         legacy = CustomerGatewayOrgConfig
         legacy_values = dict(
             gateway_id=gateway_id,
-            profile=profile,
+            profile=config,
             enabled=enabled,
             updated_by=actor,
         )

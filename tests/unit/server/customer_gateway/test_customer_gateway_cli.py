@@ -14,7 +14,7 @@ PROFILE = {
     'base_url': 'https://relay.example.com',
     'models': {'alias-a': 'upstream-a', 'alias-b': 'upstream-b'},
 }
-GW = OrgGateway(ORG, 'gw-1', PROFILE)
+GW = OrgGateway(ORG, 'gw-1', PROFILE, kind='openai_compatible')
 
 
 def _stdin(monkeypatch, key='secret-key\n'):
