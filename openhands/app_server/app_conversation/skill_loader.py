@@ -543,6 +543,17 @@ def _repo_path_from_url_path(path: str, provider: ProviderType) -> str:
     # /scm/. Both reduce to <project>/<repo> (personal repos use ~user).
     if provider == ProviderType.BITBUCKET_DATA_CENTER and p.startswith('scm/'):
         p = p[len('scm/') :]
+    # Bitbucket DC browser URLs are /projects/<KEY>/repos/<repo>[/browse...] and
+    # /users/<name>/repos/<repo>[/...] for personal repositories.
+    if provider == ProviderType.BITBUCKET_DATA_CENTER:
+        parts = p.split('/')
+        if (
+            len(parts) >= 4
+            and parts[2] == 'repos'
+            and parts[0] in ('projects', 'users')
+        ):
+            owner = parts[1] if parts[0] == 'projects' else f'~{parts[1]}'
+            p = f'{owner}/{parts[3]}'
     # Azure DevOps clone URLs are /<org>/<project>/_git/<repo> with encoded
     # segments (e.g. 'Web%20Apps'); the Azure service takes decoded names and
     # encodes each part itself. Other providers pass names to their APIs as-is.
@@ -792,6 +803,7 @@ async def load_skills_from_agent_server(
     load_project: bool = True,
     load_org: bool = True,
     registered_marketplaces: list[MarketplaceRegistration] | None = None,
+    load_registered_marketplaces: bool | None = None,
 ) -> list[Skill]:
     """Load all skills from the agent-server.
 
@@ -830,6 +842,8 @@ async def load_skills_from_agent_server(
             'org_config': org_configs[0].model_dump() if org_configs else None,
             'sandbox_config': sandbox_config.model_dump() if sandbox_config else None,
         }
+        if load_registered_marketplaces is not None:
+            payload['load_registered_marketplaces'] = load_registered_marketplaces
 
         # Only include ``registered_marketplaces`` when we actually have a value.
         # The agent-server field is a non-Optional ``list`` with a default, so an

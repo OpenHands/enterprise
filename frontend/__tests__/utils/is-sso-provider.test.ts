@@ -13,7 +13,7 @@ describe("isSsoProvider", () => {
       isSsoProvider({
         ...GITHUB_PROVIDER.details,
         provider_type: "enterprise_sso",
-        legacy_keycloak_type: null,
+        legacy_keycloak_git_provider_id: null,
       } as AuthProviderDetails),
     ).toBe(true);
   });
@@ -24,7 +24,7 @@ describe("isSsoProvider", () => {
       isSsoProvider({
         ...GITHUB_PROVIDER.details,
         provider_type: "enterprise_sso",
-        legacy_keycloak_type: "github",
+        legacy_keycloak_git_provider_id: 1,
       } as AuthProviderDetails),
     ).toBe(false);
   });

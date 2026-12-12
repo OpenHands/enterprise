@@ -6,15 +6,20 @@ through ``workerinput``, and removes it when the run ends. Because the
 controller is the process that created it, Ryuk also removes the container if
 the run is killed before these hooks get to run.
 
-It also gives every test process one encryption key (see below).
+It also fills the tree-sitter parser cache before workers start, and gives
+every test process one encryption key (see below).
 """
 
 from __future__ import annotations
 
 import os
+import time
+import warnings
 
 import freezegun
 import pytest
+from tree_sitter_language_pack import Error as TreeSitterError
+from tree_sitter_language_pack import clean_cache, get_parser
 
 from tests import postgres_testdb
 
@@ -32,10 +37,35 @@ os.environ['JWT_SECRET'] = 'test-jwt-secret'
 freezegun.configure(extend_ignore_list=['kubernetes'])
 
 
+def _prewarm_tree_sitter_cache(attempts: int = 5) -> None:
+    """Fetch the tree-sitter parser bundle, retrying a flaky download.
+
+    tree-sitter-language-pack downloads its manifest from GitHub releases on
+    first use. The release CDN sometimes answers with an HTML/XML error page
+    (e.g. "618 jwt:expired"), which fails to parse as JSON ("expected value at
+    line 2 column 1") and is then served from the cache on every later call,
+    so each retry has to clear the cache first.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            get_parser('python')
+            return
+        except TreeSitterError as e:
+            clean_cache()
+            if attempt == attempts:
+                warnings.warn(
+                    f'Could not fetch tree-sitter parsers after {attempts} attempts: {e}',
+                    stacklevel=2,
+                )
+                return
+            time.sleep(2**attempt)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     # An xdist worker is handed the address of the controller's container.
     if hasattr(config, 'workerinput') or config.option.collectonly:
         return
+    _prewarm_tree_sitter_cache()
     config.stash[postgres_testdb.TEST_SERVER] = postgres_testdb.start_server()
 
 

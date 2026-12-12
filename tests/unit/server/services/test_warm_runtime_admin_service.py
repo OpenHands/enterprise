@@ -81,3 +81,37 @@ async def test_unreachable_runtime_api_is_a_bad_gateway(monkeypatch):
         await service.list_configs()
 
     assert exc.value.status_code == 502
+
+
+async def test_a_value_runtime_api_rejects_keeps_its_explanation(monkeypatch):
+    monkeypatch.setenv('SANDBOX_REMOTE_RUNTIME_API_URL', 'http://runtime-api')
+    monkeypatch.setenv('SANDBOX_API_KEY', API_KEY)
+    explanation = 'body.resources.limits.memory: Value error, Invalid resource quantity'
+
+    def reject(request):
+        # runtime-api's own shape: HTTP 400, with the message under ``error``.
+        return httpx.Response(400, json={'error': explanation})
+
+    service = WarmRuntimeAdminService(transport=httpx.MockTransport(reject))
+
+    with pytest.raises(WarmRuntimeAdminError) as exc:
+        await service.save_config('a', CONFIG)
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == explanation
+
+
+async def test_a_start_that_outlives_the_request_still_gives_a_test_to_follow(
+    monkeypatch,
+):
+    monkeypatch.setenv('SANDBOX_REMOTE_RUNTIME_API_URL', 'http://runtime-api')
+    monkeypatch.setenv('SANDBOX_API_KEY', API_KEY)
+
+    def time_out(request):
+        raise httpx.ReadTimeout('timed out')
+
+    service = WarmRuntimeAdminService(transport=httpx.MockTransport(time_out))
+
+    test_id = await service.start_test('big', CONFIG)
+
+    assert test_id.startswith('spec-test-')

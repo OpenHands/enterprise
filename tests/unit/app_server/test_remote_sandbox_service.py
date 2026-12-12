@@ -104,6 +104,15 @@ def mock_final_metrics_persistence():
         yield snapshot
 
 
+@pytest.fixture(autouse=True)
+def mock_unload():
+    with patch(
+        'openhands.app_server.sandbox.remote_sandbox_service.unload_sandbox_conversations',
+        new_callable=AsyncMock,
+    ) as unload:
+        yield unload
+
+
 @pytest.fixture
 def remote_sandbox_service(
     mock_sandbox_spec_service, mock_user_context, mock_httpx_client, mock_db_session
@@ -126,7 +135,7 @@ def remote_sandbox_service(
 
 @pytest.mark.asyncio
 async def test_delete_preserves_known_cost_before_stopping_runtime(
-    remote_sandbox_service, mock_final_metrics_persistence
+    remote_sandbox_service, mock_final_metrics_persistence, mock_unload
 ):
     stored = create_stored_sandbox(session_api_key_hash='live-key-hash')
     runtime = create_runtime_data()
@@ -145,11 +154,15 @@ async def test_delete_preserves_known_cost_before_stopping_runtime(
         persisted['cost'] = 0.04
         order.append('cost-committed')
 
+    async def unload(*_):
+        assert stored.session_api_key_hash == 'live-key-hash'
+        order.append('conversations-unloaded')
+
     async def stop(*_, **__):
         # Observable regression: once stopped, only the persisted total remains.
         assert persisted['cost'] == 0.04
         assert stored.session_api_key_hash is None
-        assert order == ['cost-committed', 'key-revoked']
+        assert order == ['cost-committed', 'conversations-unloaded', 'key-revoked']
         order.append('runtime-stopped')
         return httpx.Response(
             200, request=httpx.Request('POST', 'https://runtime.test/stop')
@@ -157,9 +170,77 @@ async def test_delete_preserves_known_cost_before_stopping_runtime(
 
     remote_sandbox_service.db_session.commit.side_effect = revoke
     mock_final_metrics_persistence.side_effect = snapshot
+    mock_unload.side_effect = unload
     remote_sandbox_service.httpx_client.request.side_effect = stop
     assert await remote_sandbox_service.delete_sandbox('test-sandbox-123')
-    assert order == ['cost-committed', 'key-revoked', 'runtime-stopped']
+    assert order == [
+        'cost-committed',
+        'conversations-unloaded',
+        'key-revoked',
+        'runtime-stopped',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pause_unloads_conversations_before_revoking_the_key(
+    remote_sandbox_service, mock_unload
+):
+    stored = create_stored_sandbox(session_api_key_hash='live-key-hash')
+    runtime = create_runtime_data()
+    remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+    remote_sandbox_service._get_runtime = AsyncMock(return_value=runtime)
+    order = []
+
+    async def unload(*_):
+        assert stored.session_api_key_hash == 'live-key-hash'
+        order.append('conversations-unloaded')
+
+    async def pause(*_, **__):
+        assert stored.session_api_key_hash is None
+        order.append('runtime-paused')
+        return httpx.Response(
+            200, request=httpx.Request('POST', 'https://runtime.test/pause')
+        )
+
+    mock_unload.side_effect = unload
+    remote_sandbox_service.httpx_client.request.side_effect = pause
+    assert await remote_sandbox_service.pause_sandbox('test-sandbox-123')
+    assert order == ['conversations-unloaded', 'runtime-paused']
+    mock_unload.assert_awaited_once_with(
+        'test-sandbox-123', runtime, remote_sandbox_service.httpx_client
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['paused', 'stopped', 'error'])
+async def test_pause_skips_unload_for_a_runtime_that_is_not_running(
+    remote_sandbox_service, mock_unload, status
+):
+    remote_sandbox_service._get_stored_sandbox = AsyncMock(
+        return_value=create_stored_sandbox()
+    )
+    remote_sandbox_service._get_runtime = AsyncMock(
+        return_value=create_runtime_data(status=status)
+    )
+    remote_sandbox_service.httpx_client.request.return_value = httpx.Response(
+        200, request=httpx.Request('POST', 'https://runtime.test/pause')
+    )
+    await remote_sandbox_service.pause_sandbox('test-sandbox-123')
+    mock_unload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pause_revokes_the_key_when_the_runtime_lookup_fails(
+    remote_sandbox_service, mock_unload
+):
+    stored = create_stored_sandbox(session_api_key_hash='live-key-hash')
+    remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+    remote_sandbox_service._get_runtime = AsyncMock(
+        side_effect=httpx.HTTPError('runtime api down')
+    )
+    assert not await remote_sandbox_service.pause_sandbox('test-sandbox-123')
+    assert stored.session_api_key_hash is None
+    mock_unload.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -489,6 +570,42 @@ class TestEnvironmentInitialization:
         assert environment[WORKER_2] == '12001'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('enabled', 'forwarded'),
+        [('true', True), ('1', True), ('false', False), (None, False)],
+    )
+    async def test_init_environment_forwards_trajectory_upload(
+        self, remote_sandbox_service, monkeypatch, enabled, forwarded
+    ):
+        if enabled is None:
+            monkeypatch.delenv('TRAJECTORY_CAPTURE_ENABLED', raising=False)
+        else:
+            monkeypatch.setenv('TRAJECTORY_CAPTURE_ENABLED', enabled)
+        sandbox_spec = SandboxSpecInfo(
+            id='test-image', command=['test'], working_dir='/workspace'
+        )
+
+        environment = await remote_sandbox_service._init_environment(
+            sandbox_spec, 'test-sandbox-123'
+        )
+
+        upload = {
+            key: value
+            for key, value in environment.items()
+            if key.startswith('OPENHANDS_TRAJECTORY_')
+        }
+        assert upload == (
+            {
+                'OPENHANDS_TRAJECTORY_SPOOL': '/var/openhands/trajectories',
+                'OPENHANDS_TRAJECTORY_CLOUD_URL': environment[
+                    WEBHOOK_CALLBACK_VARIABLE
+                ],
+            }
+            if forwarded
+            else {}
+        )
+
+    @pytest.mark.asyncio
     async def test_init_environment_without_web_url(self, remote_sandbox_service):
         """Test environment initialization without web_url."""
         # Setup
@@ -699,6 +816,40 @@ class TestSandboxLifecycle:
         remote_sandbox_service.db_session.commit.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'runtime_fields,expected',
+        [
+            ({'from_warm_pool': True}, True),
+            ({'from_warm_pool': False}, False),
+            ({}, None),
+        ],
+    )
+    async def test_start_sandbox_reports_whether_the_runtime_came_from_the_warm_pool(
+        self,
+        remote_sandbox_service,
+        mock_sandbox_spec_service,
+        runtime_fields,
+        expected,
+    ):
+        """The runtime API's answer is passed on, and stays unknown when an
+        older runtime API does not give one."""
+        # Arrange
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            **create_runtime_data(status='starting'),
+            **runtime_fields,
+        }
+        remote_sandbox_service.httpx_client.request.return_value = mock_response
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        remote_sandbox_service.db_session.add = MagicMock()
+
+        # Act
+        sandbox_info = await remote_sandbox_service.start_sandbox()
+
+        # Assert
+        assert sandbox_info.from_warm_pool is expected
+
+    @pytest.mark.asyncio
     async def test_start_sandbox_with_specific_spec(
         self, remote_sandbox_service, mock_sandbox_spec_service
     ):
@@ -719,6 +870,50 @@ class TestSandboxLifecycle:
         mock_sandbox_spec_service.get_sandbox_spec.assert_called_once_with(
             'custom-spec-id'
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'spec_kwargs,expected_image,expected_config_name',
+        [
+            (
+                {
+                    'id': 'large',
+                    'image': 'ghcr.io/openhands/agent-server:1.0.0',
+                    'warm_runtime_config_name': 'large',
+                },
+                'ghcr.io/openhands/agent-server:1.0.0',
+                'large',
+            ),
+            ({'id': 'ghcr.io/openhands/agent-server:0.9.0'}, None, None),
+        ],
+    )
+    async def test_start_sandbox_sends_the_specs_image_and_config_name(
+        self,
+        remote_sandbox_service,
+        mock_sandbox_spec_service,
+        spec_kwargs,
+        expected_image,
+        expected_config_name,
+    ):
+        """A spec keyed by config name still starts its image, and names the
+        warm runtime config so runtime-api applies that config's resources."""
+        mock_sandbox_spec_service.get_sandbox_spec.return_value = RemoteSandboxSpecInfo(
+            command=[], initial_env={}, working_dir='/workspace', **spec_kwargs
+        )
+        mock_response = MagicMock()
+        mock_response.json.return_value = create_runtime_data()
+        remote_sandbox_service.httpx_client.request.return_value = mock_response
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        remote_sandbox_service.db_session.add = MagicMock()
+
+        with patch('base62.encodebytes', return_value='test-sandbox-123'):
+            await remote_sandbox_service.start_sandbox(spec_kwargs['id'])
+
+        body = remote_sandbox_service.httpx_client.request.call_args.kwargs['json']
+        assert body['image'] == (expected_image or spec_kwargs['id'])
+        assert body.get('warm_runtime_config_name') == expected_config_name
+        stored = remote_sandbox_service.db_session.add.call_args.args[0]
+        assert stored.sandbox_image == expected_image
 
     @pytest.mark.asyncio
     async def test_start_sandbox_spec_not_found(
@@ -1076,6 +1271,62 @@ class TestSandboxLifecycle:
         result = await remote_sandbox_service.resume_sandbox('test-sandbox-123')
 
         assert result is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('runtime_statuses', 'resume_status', 'expected'),
+        [
+            # Same pod: no /resume call at all.
+            (['running'], None, 'already_active'),
+            (['starting'], None, 'already_active'),
+            # This call moved the runtime: a new pod.
+            (['paused'], 200, 'resumed'),
+            (['error'], 200, 'resumed'),
+            # A concurrent resume won the transition: this call changed nothing.
+            (['paused', 'starting'], 409, 'already_active'),
+            # This call's /resume went through though its response failed.
+            (['paused', 'starting'], 500, 'resumed'),
+            (['stopped'], None, 'not_found'),
+        ],
+    )
+    async def test_resume_reports_whether_it_moved_the_runtime(
+        self, remote_sandbox_service, runtime_statuses, resume_status, expected
+    ):
+        """The outcome comes from the decision point itself (OHE-4328), and the
+        bool API keeps answering as before."""
+        from openhands.app_server.sandbox.sandbox_service import SandboxResumeOutcome
+
+        for call in ('outcome', 'bool'):
+            remote_sandbox_service.httpx_client.request.reset_mock()
+            remote_sandbox_service._get_stored_sandbox = AsyncMock(
+                return_value=create_stored_sandbox(session_api_key_hash='h')
+            )
+            remote_sandbox_service._get_runtime = AsyncMock(
+                side_effect=[create_runtime_data(status=s) for s in runtime_statuses]
+            )
+            remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+            if resume_status == 409:
+                response = _conflict_response(
+                    'Runtime runtime-456 could not resume because status was paused'
+                )
+            else:
+                response = MagicMock()
+                response.status_code = resume_status
+                response.json.return_value = {'session_api_key': 'rotated'}
+            remote_sandbox_service.httpx_client.request.return_value = response
+
+            if call == 'outcome':
+                outcome = await remote_sandbox_service.resume_sandbox_with_outcome(
+                    'test-sandbox-123'
+                )
+                assert outcome == SandboxResumeOutcome(expected)
+            else:
+                assert await remote_sandbox_service.resume_sandbox(
+                    'test-sandbox-123'
+                ) is (expected != 'not_found')
+            if resume_status is None:
+                remote_sandbox_service.httpx_client.request.assert_not_called()
+                remote_sandbox_service.pause_old_sandboxes.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_resume_conflict_raises_structured_409(self, remote_sandbox_service):

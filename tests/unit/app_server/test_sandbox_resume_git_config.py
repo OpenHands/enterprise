@@ -23,6 +23,9 @@ from openhands.app_server.sandbox.sandbox_router import (
     resume_sandbox,
 )
 from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
+from openhands.app_server.settings.verification_requirement import (
+    OrgVerificationRequirement,
+)
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 
@@ -317,15 +320,42 @@ async def test_restore_git_identity_in_sandbox_whose_image_is_no_longer_advertis
     )
 
 
+REQUIRED_FLOOR = OrgVerificationRequirement(security_analyzer='llm')
+
+
+def _record(events: list[str], name: str, mock: AsyncMock) -> AsyncMock:
+    """Log ``name`` to ``events`` when ``mock`` is awaited, then run it."""
+    original = mock.side_effect
+
+    async def side_effect(*args, **kwargs):
+        events.append(name)
+        if isinstance(original, BaseException):
+            raise original
+        if callable(original):
+            return await original(*args, **kwargs)
+        return mock.return_value
+
+    mock.side_effect = side_effect
+    return mock
+
+
 async def _run_post_resume_task(
-    sandbox_web_url: str | None, *, restore_credentials: AsyncMock | None = None
+    sandbox_web_url: str | None,
+    *,
+    restore_credentials: AsyncMock | None = None,
+    configure: AsyncMock | None = None,
+    owner_user_info: AsyncMock | None = None,
 ):
     """Run the post-resume task against a resumed sandbox.
 
-    Returns the sandbox, the httpx client handed to the task, the workspace it
-    built, the mocks for the Codex rebinding, the git identity restore and the
-    credential restore, and the conversation-service lookup.
+    The orchestration and both owner-scoped steps (verification floor, git
+    credentials) run for real; only their outer edges are mocked. Returns the
+    sandbox, the httpx client handed to the task, the workspace it built, the
+    mocks for the Codex rebinding, the verification re-apply, the git identity
+    restore and the credential restore, the conversation-service lookup, and
+    ``events``: the order in which those steps ran.
     """
+    events: list[str] = []
     sandbox = SandboxInfo(
         id='sandbox-1',
         created_by_user_id='user-1',
@@ -350,8 +380,12 @@ async def _run_post_resume_task(
     httpx_client = AsyncMock()
     owner_auth = Mock()
     conversation_service = Mock(spec=LiveStatusAppConversationService)
-    conversation_service.restore_git_credentials_after_resume = (
-        restore_credentials or AsyncMock()
+    conversation_service.restore_git_credentials_after_resume = _record(
+        events, 'git_credentials', restore_credentials or AsyncMock()
+    )
+    reapply = _record(events, 'verification_floor', AsyncMock(return_value=1))
+    owner_user_info = owner_user_info or AsyncMock(
+        return_value=SimpleNamespace(org_verification_requirement=REQUIRED_FLOOR)
     )
     contexts = []
     for service in (
@@ -386,7 +420,7 @@ async def _run_post_resume_task(
         ) as workspace_type,
         patch(
             'openhands.app_server.sandbox.sandbox_router.configure_git_user_settings',
-            new=AsyncMock(),
+            new=_record(events, 'git_identity', configure or AsyncMock()),
         ) as configure,
         patch(
             'openhands.app_server.app_conversation.live_status_app_conversation_service.get_sandbox_web_url',
@@ -394,8 +428,13 @@ async def _run_post_resume_task(
         ),
         patch(
             'openhands.app_server.sandbox.sandbox_router.reactivate_sandbox_codex_credential_bindings',
-            new=AsyncMock(),
+            new=_record(events, 'codex_bindings', AsyncMock()),
         ) as rebind,
+        patch(
+            'openhands.app_server.sandbox.sandbox_router.reapply_verification_requirement',
+            new=reapply,
+        ),
+        patch.object(AuthUserContext, 'get_user_info', new=owner_user_info),
         patch(
             'openhands.app_server.sandbox.sandbox_router.get_user_auth_for_sandbox',
             new=AsyncMock(return_value=owner_auth),
@@ -411,7 +450,9 @@ async def _run_post_resume_task(
         httpx_client=httpx_client,
         workspace=workspace_type.return_value,
         rebind=rebind,
+        reapply=reapply,
         configure=configure,
+        events=events,
         restore_credentials=conversation_service.restore_git_credentials_after_resume,
         owner_auth=owner_auth,
         get_owner_auth=get_owner_auth,
@@ -455,7 +496,10 @@ async def test_post_resume_task_reinstalls_git_credentials_for_the_sandbox_owner
     user_context = getattr(state, USER_CONTEXT_ATTR)
     assert isinstance(user_context, AuthUserContext)
     assert user_context.user_auth is run.owner_auth
-    run.get_owner_auth.assert_awaited_once_with(run.sandbox)
+    # The verification floor and the git credentials each build their own
+    # owner context, so a failure building one never affects the other.
+    assert run.get_owner_auth.await_count == 2
+    run.get_owner_auth.assert_awaited_with(run.sandbox)
     run.restore_credentials.assert_awaited_once_with(run.sandbox, run.workspace)
 
 
@@ -479,3 +523,72 @@ async def test_post_resume_task_keeps_the_identity_when_restoring_credentials_fa
         'Failed to restore git credentials after resuming sandbox sandbox-1'
         in caplog.text
     )
+
+
+@pytest.mark.asyncio
+async def test_post_resume_task_reapplies_the_floor_right_after_codex_bindings():
+    """Restore order: Codex bindings, then the owner's verification floor as its
+    own step, then the git identity and credentials."""
+    run = await _run_post_resume_task('https://app.example')
+
+    assert run.events == [
+        'codex_bindings',
+        'verification_floor',
+        'git_identity',
+        'git_credentials',
+    ]
+    run.reapply.assert_awaited_once_with(
+        run.httpx_client,
+        agent_server_url='https://agent.example',
+        session_api_key='new-session-key',
+        requirement=REQUIRED_FLOOR,
+        sandbox_id='sandbox-1',
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failing_step', ['git_identity', 'git_credentials'])
+async def test_post_resume_task_git_failure_still_reapplies_the_floor(
+    failing_step: str, caplog: pytest.LogCaptureFixture
+):
+    """A failed git identity or credential restore never costs the floor."""
+    failure = AsyncMock(side_effect=RuntimeError('git unreachable'))
+    with caplog.at_level(
+        logging.WARNING, logger='openhands.app_server.sandbox.sandbox_router'
+    ):
+        run = await _run_post_resume_task(
+            'https://app.example',
+            configure=failure if failing_step == 'git_identity' else None,
+            restore_credentials=failure if failing_step == 'git_credentials' else None,
+        )
+
+    run.reapply.assert_awaited_once()
+    assert run.reapply.await_args.kwargs['requirement'] == REQUIRED_FLOOR
+    assert 'verification_floor' in run.events
+    assert failing_step in run.events
+    assert 'Failed to re-apply verification requirement' not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_post_resume_task_floor_failure_still_restores_git(
+    caplog: pytest.LogCaptureFixture,
+):
+    """A failed floor re-apply is logged on its own and the git identity and
+    credentials are still restored."""
+    with caplog.at_level(
+        logging.WARNING, logger='openhands.app_server.sandbox.sandbox_router'
+    ):
+        run = await _run_post_resume_task(
+            'https://app.example',
+            owner_user_info=AsyncMock(side_effect=RuntimeError('settings down')),
+        )
+
+    run.reapply.assert_not_awaited()
+    assert run.events == ['codex_bindings', 'git_identity', 'git_credentials']
+    run.configure.assert_awaited_once()
+    run.restore_credentials.assert_awaited_once_with(run.sandbox, run.workspace)
+    assert (
+        'Failed to re-apply verification requirement on resume of sandbox-1'
+        in caplog.text
+    )
+    assert 'Failed to restore git' not in caplog.text
