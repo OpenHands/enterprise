@@ -370,7 +370,21 @@ async def keycloak_callback(
     email = user_info.email
     user_id = user_info.sub
     user_info_dict = user_info.model_dump(exclude_none=True)
-    user = await UserStore.get_user_by_id(user_id)
+    try:
+        user = await UserStore.get_user_by_id(user_id)
+    except httpx.HTTPError as exc:
+        # Legacy user lookup can time out before the LiteLLM budget migration commits.
+        logger.warning(
+            'keycloak_callback:user_lookup_unavailable',
+            extra={'user_id': user_id, 'error': str(exc)},
+        )
+        restart_instruction = (
+            'Connect your provider again.' if link_provider else 'Start sign-in again.'
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f'Authentication service temporarily unavailable. {restart_instruction}',
+        ) from exc
     is_new_user: bool = False
     if not user:
         try:
