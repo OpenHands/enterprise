@@ -1623,11 +1623,15 @@ async def _proxy_acp_switch(
             f'{e.response.status_code} - {e.response.text}',
             stack_info=True,
         )
-        # A pre-run switch persists and returns 200 (SDK #3764), so the
-        # agent-server no longer 409s here.
+        # ACP's 409 response signals an uninitialized or paused session to the UI.
+        upstream_status = e.response.status_code
         raise HTTPException(
-            status_code=_model_router_switch_error_status(e.response),
-            detail=_model_router_switch_error_detail(e.response),
+            status_code=(
+                upstream_status
+                if upstream_status in (400, 504)
+                else status.HTTP_502_BAD_GATEWAY
+            ),
+            detail=f'Agent server error: {upstream_status}',
         ) from e
     except httpx.RequestError as e:
         logger.exception(

@@ -2226,7 +2226,7 @@ class TestSwitchConversationAcpEffort:
 
     @pytest.mark.parametrize(
         ('upstream', 'expected'),
-        [(400, 400), (504, 504), (500, status.HTTP_502_BAD_GATEWAY)],
+        [(400, 400), (504, 504), (500, 502), (401, 502), (403, 502)],
     )
     async def test_maps_agent_server_errors(self, upstream, expected):
         conv_id = uuid4()
