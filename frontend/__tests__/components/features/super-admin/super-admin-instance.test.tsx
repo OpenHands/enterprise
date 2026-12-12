@@ -547,14 +547,6 @@ describe("Super Admin Instance page", () => {
 
   describe.each([
     {
-      label: "Allow users to edit personal model settings",
-      description: "Allow users to edit personal model settings",
-      testId: "super-admin-instance-allow-user-llm-configuration",
-      labelKey: "SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION",
-      flagKey: "ALLOW_USER_LLM_CONFIGURATION",
-      configFlag: "allow_user_llm_configuration",
-    },
-    {
       label: "Enable Agent Profiles (beta)",
       description: "Enable Agent Profiles",
       testId: "super-admin-instance-enable-agent-profiles",
@@ -761,10 +753,7 @@ describe("Super Admin Instance page", () => {
       [
         "super-admin-instance-section-models-agents",
         "SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS",
-        [
-          "super-admin-instance-allow-user-llm-configuration",
-          "super-admin-instance-enable-agent-profiles",
-        ],
+        ["super-admin-instance-enable-agent-profiles"],
       ],
       [
         "super-admin-instance-section-features-integrations",
@@ -821,95 +810,6 @@ describe("Super Admin Instance page", () => {
       expect(translations.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS.en).toBe(
         "Models & Agent Defaults",
       );
-    });
-  });
-
-  describe("Allow users to edit personal model settings switch", () => {
-    const TEST_ID = "super-admin-instance-allow-user-llm-configuration";
-
-    it("is on when the config has no allow_user_llm_configuration", async () => {
-      // Arrange — absent means allowed, as on the LLM settings page.
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createMockWebClientConfig(),
-      );
-
-      // Act
-      await renderInstancePage();
-
-      // Assert
-      const toggle = screen.getByTestId(TEST_ID);
-      expect(toggle).toBeChecked();
-      expect(toggle).toBeEnabled();
-      expect(
-        screen.getByText(
-          "SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_HINT",
-        ),
-      ).toBeInTheDocument();
-    });
-
-    it("is off when the config resolves it to false", async () => {
-      // Arrange
-      const config = createMockWebClientConfig();
-      config.feature_flags.allow_user_llm_configuration = false;
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
-
-      // Act
-      await renderInstancePage();
-
-      // Assert
-      expect(screen.getByTestId(TEST_ID)).not.toBeChecked();
-    });
-
-    it("is locked on and says why when the managed LLM proxy is off", async () => {
-      // Arrange
-      const config = createMockWebClientConfig();
-      config.feature_flags.enable_litellm = false;
-      config.feature_flags.allow_user_llm_configuration = true;
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
-
-      // Act
-      await renderInstancePage();
-
-      // Assert
-      const toggle = screen.getByTestId(TEST_ID);
-      expect(toggle).toBeChecked();
-      expect(toggle).toBeDisabled();
-      expect(
-        screen.getByText(
-          "SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_LITELLM_OFF",
-        ),
-      ).toBeInTheDocument();
-    });
-
-    it("writes an explicit false into allow_user_llm_configuration", async () => {
-      // Arrange
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createMockWebClientConfig(),
-      );
-      server.use(
-        http.patch("/api/admin/feature-flags/:key", ({ params }) =>
-          HttpResponse.json({
-            key: params.key,
-            description: null,
-            enabled: false,
-          }),
-        ),
-      );
-      const user = userEvent.setup();
-      const queryClient = await renderInstancePage();
-
-      // Act
-      await user.click(screen.getByTestId(TEST_ID));
-
-      // Assert
-      await waitFor(() =>
-        expect(
-          queryClient.getQueryData<WebClientConfig>(
-            QUERY_KEYS.WEB_CLIENT_CONFIG,
-          )?.feature_flags.allow_user_llm_configuration,
-        ).toBe(false),
-      );
-      expect(screen.getByTestId(TEST_ID)).not.toBeChecked();
     });
   });
 

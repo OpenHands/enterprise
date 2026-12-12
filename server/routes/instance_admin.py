@@ -1122,7 +1122,8 @@ async def patch_operational_settings(
         result = await update_operational_settings(body)
     except ValidationError as exc:
         raise HTTPException(
-            status_code=422, detail='Default run time cannot exceed maximum run time.'
+            status_code=422,
+            detail=exc.errors(include_input=False, include_context=False)[0]['msg'],
         ) from exc
     logger.info(
         'admin:operational_settings:update',

@@ -10,7 +10,8 @@ carry over:
 
 1. User-level override (``user.daily_sandbox_limit``)
 2. Org-level override (``org.daily_sandbox_limit``)
-3. Deployment default (``OH_DAILY_SANDBOX_LIMIT`` env var)
+3. Instance-wide per-user override (Super Admin)
+4. Deployment default (``OH_DAILY_SANDBOX_LIMIT`` env var)
 
 NULL at any level means "inherit from the next level down." ``-1``
 (``EXEMPT_LIMIT``) means explicitly exempt (unlimited).
@@ -126,7 +127,8 @@ class DailySandboxQuotaService:
         Precedence (first non-None wins):
         1. User-level override (``user.daily_sandbox_limit``)
         2. Org-level override (``org.daily_sandbox_limit``)
-        3. Deployment default (``OH_DAILY_SANDBOX_LIMIT`` env var)
+        3. Instance-wide per-user override (Super Admin)
+        4. Deployment default (``OH_DAILY_SANDBOX_LIMIT`` env var)
 
         NULL at any level means "inherit from the next level down."
         """
@@ -157,7 +159,9 @@ class DailySandboxQuotaService:
         override = (await read_operational_settings(self.db_session)).get(
             'daily_sandbox_quota'
         )
-        return configured_daily_limit() if override is None else override or None
+        if override is None:
+            return configured_daily_limit()
+        return None if override == EXEMPT_LIMIT else override
 
     async def reserve(self, user_id: str, org_id: UUID | None = None) -> bool:
         """Atomically increment today's usage, raising HTTP 429 at the limit."""

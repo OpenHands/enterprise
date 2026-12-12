@@ -237,8 +237,6 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
     enable_factories has no env input: only its ENABLE_FACTORIES database
     flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
-    allow_user_llm_configuration is re-resolved the same way against the
-    ALLOW_USER_LLM_CONFIGURATION database flag (see ``_resolve_flag_or_env``).
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -479,15 +477,10 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_secret_proxy': await secret_proxy_hooks.instance_switch_on(),
                 'secret_proxy_transport_configured': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
-                # The Super Admin switch (ALLOW_USER_LLM_CONFIGURATION) wins
-                # once saved; until then OH_ALLOW_USER_LLM_CONFIGURATION (or its
-                # OH_WEB_CLIENT_FEATURE_FLAGS_* form) applies. LiteLLM off
-                # means BYOK is the only LLM source; force it on regardless.
+                # LiteLLM off means BYOK is the only LLM source; force it on
+                # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.
                 'allow_user_llm_configuration': (
-                    await _resolve_flag_or_env(
-                        'ALLOW_USER_LLM_CONFIGURATION',
-                        self.feature_flags.allow_user_llm_configuration,
-                    )
+                    self.feature_flags.allow_user_llm_configuration
                     or not enable_litellm
                 ),
             }

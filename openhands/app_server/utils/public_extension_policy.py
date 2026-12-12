@@ -3,7 +3,6 @@
 import os
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -31,11 +30,7 @@ def public_skills_enabled() -> bool:
 async def public_skill_override(session: AsyncSession | None = None) -> bool | None:
     from storage.instance_operational_settings import read_operational_settings
 
-    try:
-        return (await read_operational_settings(session)).get('allow_public_skills')
-    except (SQLAlchemyError, OSError, RuntimeError):
-        logger.exception('Could not read the public skills policy')
-        return False
+    return (await read_operational_settings(session)).get('allow_public_skills')
 
 
 async def instance_public_skills_enabled() -> bool:

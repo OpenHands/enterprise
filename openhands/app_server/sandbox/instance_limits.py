@@ -1,4 +1,4 @@
-"""Effective instance-level concurrency ceiling for sandbox starts and resumes."""
+"""Effective per-user concurrency ceiling for sandbox starts and resumes."""
 
 from sqlalchemy.ext.asyncio import AsyncSession
 

@@ -23,7 +23,6 @@ import {
   useSetOrgSandboxSpecsEnabled,
   useSetSecretProxyEnabled,
   useSetServiceAccountsEnabled,
-  useSetUserLlmConfigurationAllowed,
   useUpdateSetupState,
 } from "#/hooks/mutation/use-super-admin-mutations";
 import {
@@ -853,13 +852,6 @@ export function SuperAdminInstance() {
   const { mutate: updateSetupState } = useUpdateSetupState();
   const hasGuide = Boolean(setupState?.guide_org_id);
   const {
-    mutate: setUserLlmConfigurationAllowed,
-    isPending: isSettingUserLlmConfiguration,
-  } = useSetUserLlmConfigurationAllowed();
-  // Without the managed LLM proxy, personal model settings are the only
-  // model source, so the server keeps them allowed whatever is saved.
-  const litellmOff = config?.feature_flags?.enable_litellm === false;
-  const {
     mutate: setServiceAccountsEnabled,
     isPending: isSettingServiceAccounts,
   } = useSetServiceAccountsEnabled();
@@ -949,26 +941,6 @@ export function SuperAdminInstance() {
         testId="super-admin-instance-section-models-agents"
         title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS)}
       >
-        <div className="flex flex-col gap-1">
-          <SettingsSwitch
-            testId="super-admin-instance-allow-user-llm-configuration"
-            // Absent means allowed, matching the LLM settings page.
-            isToggled={
-              config?.feature_flags?.allow_user_llm_configuration !== false
-            }
-            isDisabled={isSettingUserLlmConfiguration || litellmOff}
-            onToggle={(enabled) => setUserLlmConfigurationAllowed(enabled)}
-          >
-            {t(I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION)}
-          </SettingsSwitch>
-          <p className="text-xs text-[var(--oh-muted)]">
-            {t(
-              litellmOff
-                ? I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_LITELLM_OFF
-                : I18nKey.SUPER_ADMIN$INSTANCE_ALLOW_USER_LLM_CONFIGURATION_HINT,
-            )}
-          </p>
-        </div>
         <SettingsSwitch
           testId="super-admin-instance-enable-agent-profiles"
           isToggled={config?.feature_flags?.enable_agent_profiles_page === true}

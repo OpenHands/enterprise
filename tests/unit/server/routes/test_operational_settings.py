@@ -7,6 +7,8 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import inspect
+from sqlalchemy.exc import SQLAlchemyError
 
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.user_auth import get_user_id
@@ -16,7 +18,12 @@ from openhands.app_server.utils.public_extension_policy import (
 )
 from server.routes import service
 from server.routes.instance_admin import instance_admin_router
-from server.services.daily_sandbox_quota_service import DailySandboxQuotaService
+from server.services.daily_sandbox_quota_service import (
+    DailySandboxLimitReached,
+    DailySandboxQuotaService,
+)
+from storage.instance_operational_settings import read_operational_settings
+from storage.instance_settings import InstanceSettings
 
 ADMIN_PATH = '/api/admin/operational-settings'
 SERVICE_PATH = '/api/service/automation/runtime-policy'
@@ -110,6 +117,14 @@ async def test_sparse_updates_and_service_readback(
             'USER_VALUE': 'keep',
         }
         async with async_session_maker() as session:
+            quota = DailySandboxQuotaService(session)
+            assert await quota.get_default_limit(None) == 0
+            with pytest.raises(DailySandboxLimitReached):
+                await quota.reserve(str(uuid4()))
+        assert (
+            await http.patch(ADMIN_PATH, json={'daily_sandbox_quota': -1})
+        ).status_code == 200
+        async with async_session_maker() as session:
             assert (
                 await DailySandboxQuotaService(session).get_default_limit(None) is None
             )
@@ -121,3 +136,31 @@ async def test_sparse_updates_and_service_readback(
         assert await instance_public_skills_enabled()
         async with async_session_maker() as session:
             assert await DailySandboxQuotaService(session).get_default_limit(None) == 18
+
+
+async def test_policy_read_does_not_flush_pending_row(async_session_maker):
+    async with async_session_maker() as session:
+        pending = InstanceSettings(
+            id=1, operational_settings={'allow_public_skills': False}
+        )
+        session.add(pending)
+        environment = {}
+        await apply_public_skill_policy(environment, session)
+        assert environment == {}
+        assert inspect(pending).pending
+        session.expunge(pending)
+        await session.commit()
+
+    async with async_session_maker() as session:
+        assert await read_operational_settings(session) == {}
+
+
+async def test_public_skills_lookup_error_propagates_without_changing_env(monkeypatch):
+    monkeypatch.setattr(
+        'storage.instance_operational_settings.read_operational_settings',
+        AsyncMock(side_effect=SQLAlchemyError('synthetic read failure')),
+    )
+    environment = {}
+    with pytest.raises(SQLAlchemyError, match='synthetic read failure'):
+        await apply_public_skill_policy(environment)
+    assert environment == {}

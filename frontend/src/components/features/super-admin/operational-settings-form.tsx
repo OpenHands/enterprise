@@ -36,7 +36,7 @@ const fields = {
     {
       key: "daily_sandbox_quota",
       label: I18nKey.SUPER_ADMIN$POLICY_DAILY,
-      min: 0,
+      min: -1,
     },
   ],
   skills: [],

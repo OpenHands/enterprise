@@ -11,7 +11,7 @@ from storage.database import a_session_maker
 from storage.instance_settings import InstanceSettings
 
 PositiveSetting = Annotated[int, Field(strict=True, ge=1, le=2147483647)]
-NonnegativeSetting = Annotated[int, Field(strict=True, ge=0, le=2147483647)]
+DailySandboxQuota = Annotated[int, Field(strict=True, ge=-1, le=2147483647)]
 
 
 class AutomationPolicy(BaseModel):
@@ -33,7 +33,7 @@ class AutomationPolicy(BaseModel):
 
 class InstanceOperationalSettings(AutomationPolicy):
     concurrent_sandboxes: PositiveSetting | None = None
-    daily_sandbox_quota: NonnegativeSetting | None = None
+    daily_sandbox_quota: DailySandboxQuota | None = None
     allow_public_skills: Annotated[bool, Field(strict=True)] | None = None
 
 
@@ -46,9 +46,13 @@ def _supported_settings(settings: dict[str, Any] | None) -> dict[str, Any]:
 
 
 async def _read(session: AsyncSession) -> dict[str, Any]:
-    settings = await session.scalar(
-        select(InstanceSettings.operational_settings).where(InstanceSettings.id == 1)
-    )
+    # Callers can still discard a pending sandbox if the runtime refuses it.
+    with session.no_autoflush:
+        settings = await session.scalar(
+            select(InstanceSettings.operational_settings).where(
+                InstanceSettings.id == 1
+            )
+        )
     return _supported_settings(settings)
 
 

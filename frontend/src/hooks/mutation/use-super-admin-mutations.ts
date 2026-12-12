@@ -369,16 +369,3 @@ export const useSetAuditLogEnabled = () =>
     description: "Show Org Owners and Admins the Audit Log",
     configFlags: ["enable_audit_log"],
   });
-
-/**
- * Writes the ``ALLOW_USER_LLM_CONFIGURATION`` database flag, which overrides
- * OH_ALLOW_USER_LLM_CONFIGURATION once saved. Off hides the personal model,
- * base URL and API key inputs and the provider catalogue; saved settings keep
- * working.
- */
-export const useSetUserLlmConfigurationAllowed = () =>
-  useSetInstanceFeatureFlag({
-    key: "ALLOW_USER_LLM_CONFIGURATION",
-    description: "Allow users to edit personal model settings",
-    configFlags: ["allow_user_llm_configuration"],
-  });
