@@ -1,21 +1,35 @@
-"""Read API for an organization's audit log.
+"""Read API for an organization's audit log, and the retention setting.
 
 Recording does not depend on ``ENABLE_AUDIT_LOG``: events are written whether
 or not it is on (``server/services/audit_service.py``). The flag opens this
 API and the Audit log settings page.
+
+The retention is how many days events are kept before the retention job
+deletes them (``server/maintenance_task_processor``). It applies whether or
+not the flag is on.
 """
 
 from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
+from openhands.app_server.user_auth import get_user_id
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
+from server.services.audit_service import (
+    AUDIT_LOG_RETENTION_UPDATED,
+    CATEGORY_INSTANCE,
+    TARGET_INSTANCE_SETTING,
+    record_audit_event,
+)
 from server.services.feature_flag_service import feature_flag_service
 from storage.audit_event_store import AuditEventStore
+from storage.instance_settings_store import InstanceSettingsStore
+
+MAX_AUDIT_LOG_RETENTION_DAYS = 3650
 
 
 async def validate_audit_log_enabled() -> None:
@@ -34,6 +48,10 @@ audit_events_router = APIRouter(
         REJECT_X_ORG_ID_PATH_MISMATCH,
         Depends(validate_audit_log_enabled),
     ],
+)
+
+audit_log_retention_router = APIRouter(
+    prefix='/api/admin/audit-log-retention', tags=['Admin']
 )
 
 
@@ -92,3 +110,55 @@ async def list_audit_events(
         items=[AuditEventItem.model_validate(row) for row in page],
         next_page_id=str(page[-1].id) if len(rows) > limit else None,
     )
+
+
+class AuditLogRetention(BaseModel):
+    """How many days audit events are kept before the retention job deletes them."""
+
+    retention_days: int = Field(ge=1, le=MAX_AUDIT_LOG_RETENTION_DAYS)
+
+
+@audit_log_retention_router.get('')
+async def get_audit_log_retention(
+    user_id: str | None = Depends(get_user_id),
+) -> AuditLogRetention:
+    """Return the retention. Any signed-in user can read it."""
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='User not authenticated',
+        )
+    return AuditLogRetention(
+        retention_days=await InstanceSettingsStore.get_audit_log_retention_days()
+    )
+
+
+@audit_log_retention_router.put('')
+async def update_audit_log_retention(
+    request: Request,
+    body: AuditLogRetention,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> AuditLogRetention:
+    """Set the retention. Requires ``MANAGE_SUPER_ADMINS``."""
+    old_days = await InstanceSettingsStore.get_audit_log_retention_days()
+    await InstanceSettingsStore.save_audit_log_retention_days(body.retention_days)
+    if body.retention_days != old_days:
+        # Instance-wide: the setting belongs to no organization.
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=None,
+            action=AUDIT_LOG_RETENTION_UPDATED,
+            category=CATEGORY_INSTANCE,
+            target_type=TARGET_INSTANCE_SETTING,
+            target_id='audit_log_retention_days',
+            target_name='Audit log retention',
+            changes=[
+                {
+                    'field': 'audit_log_retention_days',
+                    'old': old_days,
+                    'new': body.retention_days,
+                }
+            ],
+        )
+    return body

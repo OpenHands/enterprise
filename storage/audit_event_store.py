@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Sequence
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from storage.audit_event import AuditEvent
@@ -43,3 +44,19 @@ class AuditEventStore:
                 query.order_by(AuditEvent.id.desc()).limit(limit)
             )
             return result.scalars().all()
+
+    @staticmethod
+    async def purge_before(cutoff: datetime) -> int:
+        """Delete the events older than ``cutoff`` and return how many.
+
+        This is the retention job's delete, the only one the database allows:
+        a trigger rejects a DELETE on ``audit_event`` unless its transaction
+        has set ``audit_event.retention_purge`` (migration 243).
+        """
+        async with a_session_maker() as session:
+            await session.execute(text("SET LOCAL audit_event.retention_purge = 'on'"))
+            result = await session.execute(
+                delete(AuditEvent).where(AuditEvent.occurred_at < cutoff)
+            )
+            await session.commit()
+            return result.rowcount

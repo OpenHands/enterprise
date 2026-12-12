@@ -10,6 +10,9 @@ from storage.database import a_session_maker
 from storage.encrypt_utils import decrypt_value, encrypt_value
 from storage.instance_settings import InstanceSettings
 
+# How many days audit events are kept until a Super Admin saves another value.
+DEFAULT_AUDIT_LOG_RETENTION_DAYS = 365
+
 
 class SavedLicense(NamedTuple):
     """The license a Super Admin saved. At most one of the two is set."""
@@ -118,6 +121,34 @@ class InstanceSettingsStore:
         The row is created if it does not exist yet.
         """
         values = {'org_sandbox_spec_limits': limits}
+        async with a_session_maker() as session:
+            await session.execute(
+                insert(InstanceSettings)
+                .values(id=1, **values)
+                .on_conflict_do_update(
+                    index_elements=[InstanceSettings.id], set_=values
+                )
+            )
+            await session.commit()
+
+    @staticmethod
+    async def get_audit_log_retention_days() -> int:
+        """How many days audit events are kept: the saved value, or the default."""
+        async with a_session_maker() as session:
+            days = await session.scalar(
+                select(InstanceSettings.audit_log_retention_days).where(
+                    InstanceSettings.id == 1
+                )
+            )
+        return days if days is not None else DEFAULT_AUDIT_LOG_RETENTION_DAYS
+
+    @staticmethod
+    async def save_audit_log_retention_days(days: int) -> None:
+        """Save how many days audit events are kept.
+
+        The row is created if it does not exist yet.
+        """
+        values = {'audit_log_retention_days': days}
         async with a_session_maker() as session:
             await session.execute(
                 insert(InstanceSettings)
