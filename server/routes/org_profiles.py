@@ -121,6 +121,11 @@ class SaveProfileRequest(BaseModel):
     # Set when the caller has no new key (UI key field left blank), so an
     # existing profile's stored key survives instead of the snapshotted one.
     preserve_existing_api_key: bool = False
+    # Set by the org LLM editor, which patches the visible settings and then
+    # snapshots them into the profile without sending an explicit LLM body.
+    # Keep the profile's own fields the editor omits while its destination is
+    # unchanged. The request name is retained for existing editor builds.
+    preserve_existing_extra_headers: bool = False
 
 
 class RenameProfileRequest(BaseModel):
@@ -179,6 +184,16 @@ def _resolve_provider_connection(org: Org, llm: LLM) -> LLM:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.profile_detail,
         ) from exc
+
+
+def _llm_destination(llm: LLM) -> tuple[str, str | None, str | None, str | None]:
+    """Identify the provider destination before carrying over private settings."""
+    provider = llm.model.split('/', 1)[0]
+    base_url = (llm.base_url or '').strip().rstrip('/') or None
+    bedrock_endpoint = (llm.aws_bedrock_runtime_endpoint or '').strip().rstrip(
+        '/'
+    ) or None
+    return provider, base_url, llm.provider_connection_id or None, bedrock_endpoint
 
 
 def _load_profiles(org: Org) -> LLMProfiles:
@@ -363,6 +378,33 @@ async def save_profile(
             )
             is None
         )
+        if (
+            request.preserve_existing_extra_headers
+            and request.llm is None
+            and existing is not None
+            and _llm_destination(existing) == _llm_destination(llm)
+        ):
+            # These fields are excluded from the org form. Keep the values
+            # (including empty values) from the profile being edited. Apply
+            # include_secrets here too: the profile store only strips api_key.
+            llm = llm.model_copy(
+                update={
+                    'extra_headers': existing.extra_headers,
+                    'litellm_extra_body': existing.litellm_extra_body,
+                    'capability_overrides': existing.capability_overrides,
+                    'aws_access_key_id': (
+                        existing.aws_access_key_id if include_secrets else None
+                    ),
+                    'aws_secret_access_key': (
+                        existing.aws_secret_access_key if include_secrets else None
+                    ),
+                    'aws_session_token': (
+                        existing.aws_session_token if include_secrets else None
+                    ),
+                    'auth_type': existing.auth_type,
+                    'subscription_vendor': existing.subscription_vendor,
+                }
+            )
         try:
             profiles.save(name, llm, include_secrets=include_secrets)
         except ProfileLimitExceededError as exc:
