@@ -6,15 +6,46 @@ for themselves. Callers authorize who may add or remove an app.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
+from typing import Final
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
+from openhands.app_server.app_conversation.skill_loader import (
+    _split_git_url_source,
+)
 from storage.database import a_session_maker
-from storage.org_canvas_app import StoredOrgCanvasApp, StoredOrgMemberCanvasApp
+from storage.org_canvas_app import (
+    StoredOrgCanvasApp,
+    StoredOrgCanvasAppStorage,
+    StoredOrgMemberCanvasApp,
+)
+
+_SOURCE_PREFIX_HOSTS: Final = {
+    'github:': 'github.com',
+    'gitlab:': 'gitlab.com',
+    'bitbucket:': 'bitbucket.org',
+}
+
+
+def canonical_source(source: str) -> str | None:
+    """``<host>/<owner>/<repo>`` in lower case, or None for a source with no host."""
+    s = source.strip()
+    prefix = next((p for p in _SOURCE_PREFIX_HOSTS if s.startswith(p)), None)
+    split = (
+        (_SOURCE_PREFIX_HOSTS[prefix], s[len(prefix) :])
+        if prefix
+        else _split_git_url_source(s)
+    )
+    if split is None:
+        return None
+    host, path = split
+    path = path.strip('/').removesuffix('.git')
+    return f'{host}/{path}'.lower() if path else None
 
 
 class OrgCanvasAppAlreadyExistsError(Exception):
@@ -55,13 +86,32 @@ class OrgCanvasAppStore:
             )
             return [(app, app.name in enabled) for app in apps]
 
-    async def create(self, app: StoredOrgCanvasApp) -> None:
+    async def create(self, app: StoredOrgCanvasApp, bundle: bytes) -> None:
+        """Add the app; storage under its name survives only from the same source."""
+        app.bundle = bundle
+        app.bundle_sha256 = hashlib.sha256(bundle).hexdigest()
         async with a_session_maker() as session:
             session.add(app)
             try:
-                await session.commit()
+                await session.flush()
             except IntegrityError as exc:
                 raise OrgCanvasAppAlreadyExistsError(app.name) from exc
+            # No storage write races this: each needs the app row, unseen until
+            # commit, and removing the previous app waited for those holding it.
+            await session.execute(
+                delete(StoredOrgCanvasAppStorage).where(
+                    StoredOrgCanvasAppStorage.org_id == self.org_id,
+                    StoredOrgCanvasAppStorage.name == app.name,
+                    or_(
+                        StoredOrgCanvasAppStorage.source
+                        != (canonical_source(app.source) or app.source),
+                        StoredOrgCanvasAppStorage.repo_path.is_distinct_from(
+                            app.repo_path
+                        ),
+                    ),
+                )
+            )
+            await session.commit()
 
     async def delete(self, name: str) -> bool:
         """Remove the app, and with it every member's enablement of it.
@@ -101,13 +151,28 @@ class OrgCanvasAppStore:
                 )
             await session.commit()
 
-    async def get_bundle(self, name: str) -> bytes | None:
+    async def get_bundle_sha256(self, name: str) -> str | None:
+        """The SHA-256 of the app's entrypoint, without loading the entrypoint."""
         async with a_session_maker() as session:
             return (
                 await session.execute(
-                    select(StoredOrgCanvasApp.bundle).where(
+                    select(StoredOrgCanvasApp.bundle_sha256).where(
                         StoredOrgCanvasApp.org_id == self.org_id,
                         StoredOrgCanvasApp.name == name,
                     )
                 )
             ).scalar_one_or_none()
+
+    async def get_bundle(self, name: str) -> tuple[str, bytes] | None:
+        async with a_session_maker() as session:
+            row = (
+                await session.execute(
+                    select(
+                        StoredOrgCanvasApp.bundle_sha256, StoredOrgCanvasApp.bundle
+                    ).where(
+                        StoredOrgCanvasApp.org_id == self.org_id,
+                        StoredOrgCanvasApp.name == name,
+                    )
+                )
+            ).one_or_none()
+            return None if row is None else (row.bundle_sha256, row.bundle)

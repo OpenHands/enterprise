@@ -3,11 +3,13 @@
 Verifies who may do what (a Super Admin approves and removes, every member
 lists and switches apps on for themselves), what an approved app must look
 like, that the stored code is the commit that was fetched, the instance switch
-that gates every route, and the store error mapping. The store itself is
+that gates every route, and the store error mapping. The stores themselves are
 covered by ``tests/unit/storage/test_org_canvas_app_store.py``.
 """
 
+import hashlib
 import json
+import os
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -16,27 +18,40 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import FastAPI, status
+from fastapi import FastAPI, Request, status
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import insert
 
+from openhands.app_server.middleware import CacheControlMiddleware
 from openhands.app_server.user_auth import get_user_id
+from openhands.app_server.user_auth.user_auth import AuthType
+from server.auth.saas_user_auth import SaasUserAuth
 from server.routes.org_canvas_apps import (
+    MAX_BUNDLE_BYTES,
+    MAX_STORAGE_VALUE_BYTES,
     org_canvas_apps_router,
     user_context_dependency,
     validate_canvas_apps_enabled,
 )
 from server.services.feature_flag_service import FeatureFlagService
+from storage.feature_flag import FeatureFlagRuleEffect
 from storage.feature_flag_store import FeatureFlagStore
-from storage.org_canvas_app import StoredOrgCanvasApp
+from storage.org_canvas_app import StoredOrgCanvasApp, StoredOrgCanvasAppStorage
+from storage.org_canvas_app_storage_store import MAX_STORAGE_KEYS
 from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
+    OrgCanvasAppStore,
+    canonical_source,
 )
 
 TEST_USER_ID = str(uuid.uuid4())
+TEST_EMAIL = 'member@acme.example'
 FLAG = 'ENABLE_CANVAS_APPS'
 BUNDLE = 'export function activate() {}\n'
+BUNDLE_SHA256 = hashlib.sha256(BUNDLE.encode()).hexdigest()
+ETAG = f'"{BUNDLE_SHA256}"'
 MANIFEST = {
     'schema_version': 1,
     'name': 'board',
@@ -61,6 +76,11 @@ INSTALL_BODY = {
     'ref': 'main',
     'repo_path': 'board',
 }
+
+
+@pytest.fixture(autouse=True)
+def allowed_app_sources(monkeypatch):
+    monkeypatch.setenv('CANVAS_APPS_ALLOWED_SOURCES', 'github.com/acme/canvas-apps')
 
 
 @pytest.fixture
@@ -175,14 +195,18 @@ class ClonedRepo:
         return _git(self.path, 'rev-parse', 'HEAD')
 
 
-@pytest.fixture
-def clone(tmp_path) -> ClonedRepo:
-    repo = ClonedRepo(tmp_path / 'clone')
+def _new_clone(path: Path) -> ClonedRepo:
+    repo = ClonedRepo(path)
     repo.package.mkdir(parents=True)
     (repo.package / 'canvas-extension.json').write_text(json.dumps(MANIFEST))
     (repo.package / 'extension.js').write_text(BUNDLE)
     _git(repo.path, 'init', '--quiet')
     return repo
+
+
+@pytest.fixture
+def clone(tmp_path) -> ClonedRepo:
+    return _new_clone(tmp_path / 'clone')
 
 
 def _install(mock_app, org_id, body: dict | None = None):
@@ -270,11 +294,44 @@ class TestInstallOrgCanvasApp:
         assert body['resolved_ref'] == commit
         # Approving an app switches it on for nobody.
         assert body['enabled'] is False
-        (stored,) = store.create.call_args.args
+        stored, bundle = store.create.call_args.args
         assert stored.org_id == org_id
-        assert stored.bundle == BUNDLE.encode()
+        assert bundle == BUNDLE.encode()
         assert stored.resolved_ref == commit
         assert not clone.path.exists()
+
+    @pytest.mark.parametrize(
+        ('size', 'expected'),
+        [
+            (MAX_BUNDLE_BYTES, status.HTTP_200_OK),
+            (MAX_BUNDLE_BYTES + 1, status.HTTP_422_UNPROCESSABLE_ENTITY),
+        ],
+    )
+    def test_entrypoint_size_limit_is_16_mb(
+        self, mock_app, org_id, clone, size, expected
+    ):
+        # Arrange
+        clone.commit()
+        os.truncate(clone.package / 'extension.js', size)
+        store = _store(create=AsyncMock(return_value=None))
+
+        # Act
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_store(store),
+            _patch_clone(clone.path),
+        ):
+            response = _install(mock_app, org_id)
+
+        # Assert
+        assert response.status_code == expected
+        if expected == status.HTTP_200_OK:
+            assert len(store.create.call_args.args[1]) == MAX_BUNDLE_BYTES
+        else:
+            assert '16 MB' in response.json()['detail']
+            store.create.assert_not_called()
 
     def test_app_with_a_managed_backend_is_refused(self, mock_app, org_id, clone):
         # Arrange
@@ -367,6 +424,102 @@ class TestInstallOrgCanvasApp:
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
         assert '.git directory' in response.json()['detail']
         store.create.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ('source', 'ref'),
+        [
+            ('github:acme/canvas-apps', 'main'),
+            ('https://github.com/acme/canvas-apps.git', 'maintainer/feature'),
+            ('git@github.com:Acme/Canvas-Apps.git', None),
+        ],
+    )
+    def test_allowed_repository_is_fetched_at_any_branch(
+        self, mock_app, org_id, source, ref
+    ):
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            _install(mock_app, org_id, {**INSTALL_BODY, 'source': source, 'ref': ref})
+
+        clone_repo.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ('source', 'ref', 'detail'),
+        [
+            ('github:acme/other-apps', 'main', 'github.com/acme/canvas-apps'),
+            (
+                'https://evil.example/github.com/acme/canvas-apps',
+                'main',
+                'github.com/acme/canvas-apps',
+            ),
+            ('github:acme/canvas-apps', 'a' * 40, 'not a commit'),
+        ],
+    )
+    def test_other_repository_or_commit_sha_is_refused(
+        self, mock_app, org_id, source, ref, detail
+    ):
+        # Act
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            response = _install(
+                mock_app, org_id, {**INSTALL_BODY, 'source': source, 'ref': ref}
+            )
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert detail in response.json()['detail']
+        clone_repo.assert_not_called()
+
+    @pytest.mark.parametrize(
+        'entry',
+        [
+            'https://github.com/acme/canvas-apps.git',
+            'github:acme/canvas-apps',
+            'GitHub.com/Acme/Canvas-Apps/',
+        ],
+    )
+    def test_allowlist_entries_take_any_source_spelling(
+        self, mock_app, org_id, monkeypatch, entry
+    ):
+        monkeypatch.setenv('CANVAS_APPS_ALLOWED_SOURCES', f'other.org/x/y, {entry}')
+
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            _install(mock_app, org_id)
+
+        clone_repo.assert_called_once()
+
+    def test_default_allowlist_is_the_extensions_repository(
+        self, mock_app, org_id, monkeypatch
+    ):
+        monkeypatch.delenv('CANVAS_APPS_ALLOWED_SOURCES')
+
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_clone(None) as clone_repo,
+        ):
+            refused = _install(mock_app, org_id)
+            _install(
+                mock_app,
+                org_id,
+                {**INSTALL_BODY, 'source': 'github:OpenHands/extensions'},
+            )
+
+        assert refused.status_code == status.HTTP_403_FORBIDDEN
+        clone_repo.assert_called_once()
 
     def test_source_with_embedded_credentials_is_refused(self, mock_app, org_id):
         # Arrange
@@ -518,14 +671,22 @@ class TestUninstallOrgCanvasApp:
 
 
 class TestOrgCanvasAppBundle:
-    def _get(self, mock_app, org_id):
+    def _get(self, mock_app, org_id, if_none_match: str | None = None):
+        headers = {} if if_none_match is None else {'If-None-Match': if_none_match}
         return TestClient(mock_app).get(
-            f'/api/organizations/{org_id}/canvas-extensions/installed/board/bundle'
+            f'/api/organizations/{org_id}/canvas-extensions/installed/board/bundle',
+            headers=headers,
+        )
+
+    def _store(self) -> MagicMock:
+        return _store(
+            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
+            get_bundle=AsyncMock(return_value=(BUNDLE_SHA256, BUNDLE.encode())),
         )
 
     def test_member_loads_the_stored_entrypoint_as_javascript(self, mock_app, org_id):
         # Arrange
-        store = _store(get_bundle=AsyncMock(return_value=BUNDLE.encode()))
+        store = self._store()
 
         # Act
         with _patch_role('member'), _patch_store(store):
@@ -535,10 +696,113 @@ class TestOrgCanvasAppBundle:
         assert response.status_code == status.HTTP_200_OK
         assert response.text == BUNDLE
         assert response.headers['content-type'].startswith('text/javascript')
+        assert response.headers['etag'] == ETAG
+        assert response.headers['cache-control'] == 'private, no-cache'
+        assert 'immutable' not in response.headers['cache-control']
+        store.get_bundle_sha256.assert_not_called()
 
-    def test_app_the_org_does_not_have_returns_404(self, mock_app, org_id):
+    @pytest.mark.parametrize(
+        'if_none_match',
+        [
+            ETAG,
+            f'W/{ETAG}',
+            f'"older", {ETAG}',
+            '*',
+        ],
+    )
+    def test_unchanged_entrypoint_is_not_sent_again(
+        self, mock_app, org_id, if_none_match
+    ):
         # Arrange
-        store = _store(get_bundle=AsyncMock(return_value=None))
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_304_NOT_MODIFIED
+        assert response.content == b''
+        assert response.headers['etag'] == ETAG
+        assert response.headers['cache-control'] == 'private, no-cache'
+        store.get_bundle.assert_not_called()
+
+    def test_the_deployed_cache_middleware_keeps_the_bundles_cache_headers(
+        self, mock_app, org_id
+    ):
+        # Arrange
+        mock_app.add_middleware(CacheControlMiddleware)
+        store = self._store()
+        store.list_for = AsyncMock(return_value=[])
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            loaded = self._get(mock_app, org_id)
+            revalidated = self._get(mock_app, org_id, ETAG)
+            listed = TestClient(mock_app).get(
+                f'/api/organizations/{org_id}/canvas-extensions/installed'
+            )
+
+        # Assert
+        assert loaded.status_code == status.HTTP_200_OK
+        assert loaded.headers['etag'] == ETAG
+        assert loaded.headers['cache-control'] == 'private, no-cache'
+        assert revalidated.status_code == status.HTTP_304_NOT_MODIFIED
+        assert revalidated.headers['cache-control'] == 'private, no-cache'
+        assert listed.status_code == status.HTTP_200_OK
+        assert (
+            listed.headers['cache-control']
+            == 'no-cache, no-store, must-revalidate, max-age=0'
+        )
+
+    @pytest.mark.parametrize(
+        'if_none_match',
+        [
+            '"older"',
+            BUNDLE_SHA256,
+        ],
+    )
+    def test_entrypoint_is_sent_when_the_tag_does_not_match(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange
+        store = self._store()
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_200_OK
+        assert response.text == BUNDLE
+        assert response.headers['etag'] == ETAG
+
+    @pytest.mark.parametrize('if_none_match', [None, '*', ETAG])
+    def test_app_the_org_does_not_have_returns_404(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange
+        store = _store(
+            get_bundle_sha256=AsyncMock(return_value=None),
+            get_bundle=AsyncMock(return_value=None),
+        )
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+        assert 'etag' not in response.headers
+
+    def test_app_removed_while_its_entrypoint_is_read_returns_404(
+        self, mock_app, org_id
+    ):
+        # Arrange
+        store = _store(
+            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
+            get_bundle=AsyncMock(return_value=None),
+        )
 
         # Act
         with _patch_role('member'), _patch_store(store):
@@ -546,6 +810,448 @@ class TestOrgCanvasAppBundle:
 
         # Assert
         assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+# --- What an app stores ---
+
+OTHER_USER_ID = str(uuid.uuid4())
+STORAGE = '/api/organizations/{org_id}/canvas-extensions/installed/{name}/storage'
+
+
+@pytest.fixture
+async def storage_client(
+    mock_app, org_id, async_session_maker, create_org, create_org_member
+):
+    """``TEST_USER_ID``'s client, with ``board`` approved and storage on the DB."""
+    create_org(id=org_id)
+    for user_id in (TEST_USER_ID, OTHER_USER_ID):
+        create_org_member(org_id, uuid.UUID(user_id))
+    with (
+        patch('storage.org_canvas_app_store.a_session_maker', async_session_maker),
+        patch(
+            'storage.org_canvas_app_storage_store.a_session_maker',
+            async_session_maker,
+        ),
+        _patch_role('member'),
+    ):
+        await _approve(org_id, 'board')
+        async with AsyncClient(
+            transport=ASGITransport(app=mock_app), base_url='http://test'
+        ) as client:
+            yield client
+
+
+async def _approve(org_id: uuid.UUID, name: str) -> None:
+    app = _stored(name)
+    app.org_id = org_id
+    await OrgCanvasAppStore(org_id).create(app, BUNDLE.encode())
+
+
+def _as(mock_app, user_id: str) -> None:
+    mock_app.dependency_overrides[get_user_id] = lambda: user_id
+
+
+def _url(org_id, key: str | None = None, name: str = 'board') -> str:
+    base = STORAGE.format(org_id=org_id, name=name)
+    return base if key is None else f'{base}/{key}'
+
+
+def _fill(
+    session_maker, org_id, user_id: str | None, count: int, size: int = 1
+) -> None:
+    """Store ``count`` keys for ``board``, each counted as ``size`` bytes."""
+    app = _stored('board')
+    with session_maker() as session:
+        session.execute(
+            insert(StoredOrgCanvasAppStorage),
+            [
+                {
+                    'org_id': org_id,
+                    'name': 'board',
+                    'user_id': None if user_id is None else uuid.UUID(user_id),
+                    'key': f'fill/{index:04d}',
+                    'value': index,
+                    'size': size,
+                    'source': canonical_source(app.source),
+                    'repo_path': app.repo_path,
+                }
+                for index in range(count)
+            ],
+        )
+        session.commit()
+
+
+def _as_role(scope: str):
+    return _patch_role('admin' if scope == 'org' else 'member')
+
+
+class TestOrgCanvasAppStorage:
+    async def test_a_value_is_stored_read_listed_and_deleted(
+        self, storage_client, org_id
+    ):
+        # Arrange
+        value = {'columns': ['todo', 'done'], 'count': 2, 'archived': None}
+
+        # Act
+        put = await storage_client.put(
+            _url(org_id, 'boards/sprint'), json={'value': value}
+        )
+        got = await storage_client.get(_url(org_id, 'boards/sprint'))
+        listed = await storage_client.get(_url(org_id))
+        deleted = await storage_client.delete(_url(org_id, 'boards/sprint'))
+
+        # Assert
+        assert (put.status_code, put.json()) == (200, {'key': 'boards/sprint'})
+        assert (got.status_code, got.json()) == (200, {'value': value})
+        assert (listed.status_code, listed.json()) == (200, {'keys': ['boards/sprint']})
+        assert (deleted.status_code, deleted.json()) == (200, {'key': 'boards/sprint'})
+
+    @pytest.mark.parametrize(
+        ('method', 'key', 'value', 'fill', 'expected', 'detail'),
+        [
+            (
+                'PUT',
+                'new',
+                1,
+                MAX_STORAGE_KEYS,
+                status.HTTP_409_CONFLICT,
+                f'{MAX_STORAGE_KEYS} keys',
+            ),
+            (
+                'PUT',
+                'k',
+                'x' * MAX_STORAGE_VALUE_BYTES,
+                0,
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                'larger than 1 MiB',
+            ),
+            ('GET', 'missing', None, 0, status.HTTP_404_NOT_FOUND, "Key 'missing'"),
+            ('DELETE', 'missing', None, 0, status.HTTP_404_NOT_FOUND, "Key 'missing'"),
+        ],
+        ids=['store-full', 'value-too-large', 'get-absent-key', 'delete-absent-key'],
+    )
+    async def test_a_refused_request_returns_its_status(
+        self,
+        storage_client,
+        org_id,
+        session_maker,
+        method,
+        key,
+        value,
+        fill,
+        expected,
+        detail,
+    ):
+        # Arrange
+        if fill:
+            _fill(session_maker, org_id, TEST_USER_ID, fill)
+
+        # Act
+        response = await storage_client.request(
+            method, _url(org_id, key), json={'value': value}
+        )
+
+        # Assert
+        assert response.status_code == expected
+        assert detail in response.json()['detail']
+
+    async def test_scope_defaults_to_the_callers_own(self, storage_client, org_id):
+        # Act
+        await storage_client.put(_url(org_id, 'k'), json={'value': 'mine'})
+
+        # Assert
+        user = await storage_client.get(_url(org_id, 'k'), params={'scope': 'user'})
+        org = await storage_client.get(_url(org_id, 'k'), params={'scope': 'org'})
+        assert user.json() == {'value': 'mine'}
+        assert org.status_code == status.HTTP_404_NOT_FOUND
+
+    async def test_null_is_a_value_not_an_absent_key(self, storage_client, org_id):
+        # Act
+        put = await storage_client.put(_url(org_id, 'k'), json={'value': None})
+        got = await storage_client.get(_url(org_id, 'k'))
+
+        # Assert
+        assert put.status_code == status.HTTP_200_OK
+        assert (got.status_code, got.json()) == (200, {'value': None})
+
+    async def test_a_body_without_a_value_is_refused(self, storage_client, org_id):
+        response = await storage_client.put(_url(org_id, 'k'), json={'v': 1})
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+    async def test_each_member_has_their_own_user_scope(
+        self, storage_client, mock_app, org_id
+    ):
+        # Arrange
+        await storage_client.put(_url(org_id, 'k'), json={'value': 'mine'})
+
+        # Act
+        _as(mock_app, OTHER_USER_ID)
+        theirs = await storage_client.get(_url(org_id, 'k'))
+        listed = await storage_client.get(_url(org_id))
+        deleted = await storage_client.delete(_url(org_id, 'k'))
+        await storage_client.put(_url(org_id, 'k'), json={'value': 'theirs'})
+        _as(mock_app, TEST_USER_ID)
+        mine = await storage_client.get(_url(org_id, 'k'))
+
+        # Assert
+        assert theirs.status_code == status.HTTP_404_NOT_FOUND
+        assert listed.json() == {'keys': []}
+        assert deleted.status_code == status.HTTP_404_NOT_FOUND
+        assert mine.json() == {'value': 'mine'}
+
+    async def test_every_member_reads_the_org_scope_an_admin_writes(
+        self, storage_client, mock_app, org_id
+    ):
+        # Arrange
+        org = {'scope': 'org'}
+        with _as_role('org'):
+            await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 1})
+
+        # Act
+        _as(mock_app, OTHER_USER_ID)
+        read = await storage_client.get(_url(org_id, 'k'), params=org)
+        listed = await storage_client.get(_url(org_id), params=org)
+        put = await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 2})
+        deleted = await storage_client.delete(_url(org_id, 'k'), params=org)
+        _as(mock_app, TEST_USER_ID)
+        with _as_role('org'):
+            await storage_client.put(_url(org_id, 'k'), params=org, json={'value': 3})
+        reread = await storage_client.get(_url(org_id, 'k'), params=org)
+
+        # Assert
+        assert read.json() == {'value': 1}
+        assert listed.json() == {'keys': ['k']}
+        assert put.status_code == status.HTTP_403_FORBIDDEN
+        assert deleted.status_code == status.HTTP_403_FORBIDDEN
+        assert reread.json() == {'value': 3}
+
+    @pytest.mark.parametrize(
+        ('method', 'key'),
+        [('GET', None), ('GET', 'k'), ('PUT', 'k'), ('DELETE', 'k')],
+    )
+    async def test_an_app_the_org_has_not_approved_returns_409_not_404(
+        self, storage_client, org_id, method, key
+    ):
+        """Agent Canvas reads 404 as an absent key, so this is not 404."""
+        # Act
+        response = await storage_client.request(
+            method, _url(org_id, key, name='notes'), json={'value': 1}
+        )
+
+        # Assert
+        assert response.status_code == status.HTTP_409_CONFLICT
+        assert (
+            response.json()['detail']
+            == "Canvas extension 'notes' is not installed in this organization"
+        )
+
+    @pytest.mark.parametrize(
+        'key',
+        [
+            '',
+            '/a',
+            'a/',
+            'a//b',
+            '%2E',
+            '%2E%2E',
+            'a/%2E/b',
+            'a/%2E%2E',
+            'x' * 128 + '/' + 'x' * 128,
+            'x' * 251,
+            'a/' + 'x' * 251,
+            'a.json/b',
+            'a/b.json/c',
+            'a%20b',
+            'caf%C3%A9',
+            'a%3Fb',
+            'a%5Cb',
+            'a:b',
+        ],
+        ids=[
+            'empty',
+            'leading-slash',
+            'trailing-slash',
+            'empty-segment',
+            'dot',
+            'dot-dot',
+            'dot-segment',
+            'dot-dot-segment',
+            'too-long',
+            'segment-too-long',
+            'last-segment-too-long',
+            'json-segment',
+            'inner-json-segment',
+            'space',
+            'non-ascii',
+            'question-mark',
+            'backslash',
+            'colon',
+        ],
+    )
+    @pytest.mark.parametrize('method', ['GET', 'PUT', 'DELETE'])
+    async def test_an_invalid_key_returns_422(
+        self, storage_client, org_id, session_maker, method, key
+    ):
+        # Act
+        response = await storage_client.request(
+            method, _url(org_id, key), json={'value': 1}
+        )
+
+        # Assert
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert 'Invalid key' in response.json()['detail']
+        assert '250 characters' in response.json()['detail']
+
+    @pytest.mark.parametrize(
+        'key',
+        [
+            'a',
+            'x' * 250,
+            'x' * 250 + '/' + 'x' * 5,
+            'A-z_0.9/b..c/.d/e.',
+            '...',
+            '_/-',
+            'a.json',
+            'a/b.json',
+            'a.jsonx/b',
+        ],
+    )
+    async def test_a_valid_key_is_accepted(self, storage_client, org_id, key):
+        # Act
+        put = await storage_client.put(_url(org_id, key), json={'value': key})
+        got = await storage_client.get(_url(org_id, key))
+
+        # Assert
+        assert put.json() == {'key': key}
+        assert got.json() == {'value': key}
+
+    @pytest.mark.parametrize('method', ['GET', 'PUT', 'DELETE'])
+    async def test_an_unknown_scope_returns_422(self, storage_client, org_id, method):
+        response = await storage_client.request(
+            method, _url(org_id, 'k'), params={'scope': 'team'}, json={'value': 1}
+        )
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+    async def test_listing_with_an_unknown_scope_returns_422(
+        self, storage_client, org_id
+    ):
+        response = await storage_client.get(_url(org_id), params={'scope': 'team'})
+
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+    @pytest.mark.parametrize(
+        ('value', 'expected'),
+        [
+            ('x' * (MAX_STORAGE_VALUE_BYTES - 2), status.HTTP_200_OK),
+            (
+                'x' * (MAX_STORAGE_VALUE_BYTES - 1),
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            ),
+            # Two bytes each in UTF-8: the limit counts bytes, not characters.
+            ('\u00e9' * ((MAX_STORAGE_VALUE_BYTES - 2) // 2), status.HTTP_200_OK),
+            (
+                '\u00e9' * ((MAX_STORAGE_VALUE_BYTES - 2) // 2) + 'x',
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            ),
+        ],
+        ids=['at-limit', 'one-byte-over', 'multibyte-at-limit', 'multibyte-over'],
+    )
+    async def test_the_json_encoded_value_may_be_at_most_1_mib(
+        self, storage_client, org_id, value, expected
+    ):
+        # Act
+        put = await storage_client.put(_url(org_id, 'big'), json={'value': value})
+        got = await storage_client.get(_url(org_id, 'big'))
+
+        # Assert
+        assert put.status_code == expected
+        if expected == status.HTTP_200_OK:
+            assert got.json() == {'value': value}
+        else:
+            assert '1 MiB' in put.json()['detail']
+            assert got.status_code == status.HTTP_404_NOT_FOUND
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            b'{"value": "a\\ud800b"}',
+            b'{"value": {"\\udfff": 1}}',
+            b'{"value": NaN}',
+            b'{"value": Infinity}',
+            b'{"value": [-Infinity]}',
+        ],
+        ids=[
+            'lone-surrogate',
+            'lone-surrogate-in-name',
+            'nan',
+            'infinity',
+            '-infinity',
+        ],
+    )
+    async def test_a_value_json_cannot_store_returns_422(
+        self, storage_client, org_id, body
+    ):
+        """JSON.stringify escapes lone surrogates; NaN and Infinity are not JSON."""
+        # Act
+        put = await storage_client.put(
+            _url(org_id, 'k'),
+            content=body,
+            headers={'Content-Type': 'application/json'},
+        )
+        got = await storage_client.get(_url(org_id, 'k'))
+        listed = await storage_client.get(_url(org_id))
+
+        # Assert
+        assert put.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert got.status_code == status.HTTP_404_NOT_FOUND
+        assert listed.json() == {'keys': []}
+
+    @pytest.mark.parametrize(
+        ('method', 'key'),
+        [('GET', None), ('GET', 'k'), ('PUT', 'k'), ('DELETE', 'k')],
+    )
+    async def test_a_non_member_gets_403(self, storage_client, org_id, method, key):
+        # Act
+        with _patch_role(None):
+            response = await storage_client.request(
+                method, _url(org_id, key), json={'value': 1}
+            )
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+
+    @pytest.mark.parametrize('method', ['PUT', 'DELETE'])
+    async def test_a_service_account_cannot_write(self, storage_client, org_id, method):
+        # Arrange
+        await storage_client.put(_url(org_id, 'k'), json={'value': 'before'})
+        service_app = _build_app()
+        service_app.dependency_overrides[validate_canvas_apps_enabled] = lambda: None
+
+        @service_app.middleware('http')
+        async def _service_account(request: Request, call_next):
+            request.state.user_auth = SaasUserAuth(
+                user_id=TEST_USER_ID,
+                refresh_token='',  # type: ignore[arg-type]
+                auth_type=AuthType.BEARER,
+                account_type='service',
+            )
+            return await call_next(request)
+
+        # Act
+        async with AsyncClient(
+            transport=ASGITransport(app=service_app), base_url='http://test'
+        ) as client:
+            response = await client.request(
+                method, _url(org_id, 'k'), json={'value': 'after'}
+            )
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert response.json()['detail'] == 'Service accounts cannot use this endpoint'
+        got = await storage_client.get(_url(org_id, 'k'))
+        assert got.json() == {'value': 'before'}
 
 
 # --- Instance switch ---
@@ -557,6 +1263,10 @@ GATED_ROUTES = [
     ('PATCH', '/installed/{name}', {'enabled': True}),
     ('DELETE', '/installed/{name}', None),
     ('GET', '/installed/{name}/bundle', None),
+    ('GET', '/installed/{name}/storage', None),
+    ('GET', '/installed/{name}/storage/{key:path}', None),
+    ('PUT', '/installed/{name}/storage/{key:path}', {'value': 1}),
+    ('DELETE', '/installed/{name}/storage/{key:path}', None),
 ]
 
 
@@ -583,12 +1293,27 @@ def test_every_route_is_gated():
     assert listed == routed
 
 
+def _gated_client(email: str | None = TEST_EMAIL) -> AsyncClient:
+    """The router as deployed, for a cookie session whose user has ``email``."""
+    app = _build_app()
+    user_auth = MagicMock(
+        get_user_email=AsyncMock(return_value=email),
+        get_api_key_org_id=MagicMock(return_value=None),
+        is_service_account=MagicMock(return_value=False),
+    )
+
+    @app.middleware('http')
+    async def authenticate(request, call_next):
+        request.state.user_auth = user_auth
+        return await call_next(request)
+
+    return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
+
+
 @pytest.fixture
 def gated_client():
     """The router as deployed: the instance switch decides."""
-    return AsyncClient(
-        transport=ASGITransport(app=_build_app()), base_url='http://test'
-    )
+    return _gated_client()
 
 
 @pytest.mark.parametrize(('method', 'suffix', 'body'), GATED_ROUTES)
@@ -596,7 +1321,11 @@ async def test_routes_return_403_until_the_switch_is_turned_on(
     gated_client, flag_db, org_id, method, suffix, body
 ):
     # Arrange
-    url = (BASE + suffix).format(org_id=org_id, name='board')
+    url = (
+        (BASE + suffix)
+        .replace('{key:path}', 'boards/sprint')
+        .format(org_id=org_id, name='board')
+    )
 
     # Act
     with _patch_role(None), _patch_super_admin():
@@ -605,7 +1334,7 @@ async def test_routes_return_403_until_the_switch_is_turned_on(
 
     # Assert
     assert response.status_code == status.HTTP_403_FORBIDDEN
-    assert 'turned off' in response.json()['detail']
+    assert 'not turned on' in response.json()['detail']
 
 
 async def test_routes_answer_once_a_super_admin_turns_the_switch_on(
@@ -625,3 +1354,83 @@ async def test_routes_answer_once_a_super_admin_turns_the_switch_on(
     # Assert
     assert response.status_code == status.HTTP_200_OK
     assert response.json() == {'canvas_extensions': []}
+
+
+PILOT_ORG_ID = uuid.uuid4()
+OTHER_ORG_ID = uuid.uuid4()
+INCLUDE = FeatureFlagRuleEffect.INCLUDE
+EXCLUDE = FeatureFlagRuleEffect.EXCLUDE
+
+
+async def _list_as_member(gated_client, *org_ids: uuid.UUID) -> list[int]:
+    """List each org's apps as a member of it; returns the status codes."""
+    store = _store(list_for=AsyncMock(return_value=[]))
+    with _patch_role('member'), _patch_store(store):
+        async with gated_client as client:
+            return [
+                (
+                    await client.get(
+                        f'/api/organizations/{org_id}/canvas-extensions/installed'
+                    )
+                ).status_code
+                for org_id in org_ids
+            ]
+
+
+@pytest.mark.parametrize(
+    ('flag_enabled', 'rules', 'expected'),
+    [
+        (True, [{'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)}], (200, 403)),
+        (True, [{'effect': EXCLUDE, 'org_id': str(PILOT_ORG_ID)}], (403, 200)),
+        (False, [{'effect': INCLUDE, 'org_id': str(PILOT_ORG_ID)}], (403, 403)),
+    ],
+    ids=['include-pilot-org', 'exclude-pilot-org', 'switch-off-with-include'],
+)
+async def test_flag_rules_decide_per_org(
+    gated_client, flag_db, flag_enabled, rules, expected
+):
+    # Arrange
+    await FeatureFlagStore.create_flag(key=FLAG, enabled=flag_enabled)
+    for rule in rules:
+        await FeatureFlagStore.create_rule(FLAG, **rule)
+
+    # Act
+    statuses = await _list_as_member(gated_client, PILOT_ORG_ID, OTHER_ORG_ID)
+
+    # Assert
+    assert tuple(statuses) == expected
+
+
+@pytest.mark.parametrize(
+    ('effect', 'expected'),
+    [(INCLUDE, [403]), (EXCLUDE, [200])],
+    ids=['include-grants-nobody', 'exclude-excludes-nobody'],
+)
+async def test_email_rules_do_not_match_a_caller_without_email(
+    flag_db, effect, expected
+):
+    # Arrange
+    await FeatureFlagStore.create_flag(key=FLAG, enabled=True)
+    await FeatureFlagStore.create_rule(FLAG, effect, email_pattern='%')
+    # Act
+    statuses = await _list_as_member(_gated_client(email=None), PILOT_ORG_ID)
+
+    # Assert
+    assert statuses == expected
+
+
+async def test_flag_error_fails_closed(gated_client, flag_db):
+    # Arrange
+    await FeatureFlagStore.create_flag(key=FLAG, enabled=True)
+    await FeatureFlagStore.create_rule(FLAG, INCLUDE, org_id=str(PILOT_ORG_ID))
+    get_flag = patch(
+        'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+        AsyncMock(side_effect=RuntimeError('db down')),
+    )
+
+    # Act
+    with get_flag:
+        statuses = await _list_as_member(gated_client, PILOT_ORG_ID)
+
+    # Assert
+    assert statuses == [status.HTTP_403_FORBIDDEN]

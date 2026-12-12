@@ -236,7 +236,8 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     enable_org_mcp_servers are re-resolved as well: the value here applies
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
     enable_factories has no env input: only its ENABLE_FACTORIES database
-    flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
+    flag turns it on. enable_canvas_apps has no env input either: it follows
+    the ENABLE_CANVAS_APPS switch only (see ``_is_flag_switched_on``).
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -334,6 +335,21 @@ async def _resolve_flag_or_env(key: str, env_value: bool) -> bool:
     except Exception:
         return env_value
     return await feature_flag_service.resolve(key, default=env_value)
+
+
+async def _is_flag_switched_on(key: str) -> bool:
+    """Whether a database-only flag's global switch is on, ignoring its rules.
+
+    There is no organization here; the per-organization routes apply the rules.
+    """
+    try:
+        from server.services.feature_flag_service import feature_flag_service
+    except Exception:
+        return False
+    try:
+        return await feature_flag_service.is_switched_on(key)
+    except Exception:
+        return False
 
 
 async def _resolve_enable_integrated_idp() -> bool:
@@ -461,9 +477,7 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_factories': await _resolve_flag_or_env(
                     'ENABLE_FACTORIES', False
                 ),
-                'enable_canvas_apps': await _resolve_flag_or_env(
-                    'ENABLE_CANVAS_APPS', False
-                ),
+                'enable_canvas_apps': await _is_flag_switched_on('ENABLE_CANVAS_APPS'),
                 'enable_org_sandbox_specs': await _resolve_flag_or_env(
                     'ENABLE_ORG_SANDBOX_SPECS', False
                 ),

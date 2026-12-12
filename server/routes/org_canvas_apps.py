@@ -4,7 +4,8 @@ An instance Super Admin approves an app for an organization from a Git source.
 The server fetches it once and stores the manifest and entrypoint of that exact
 commit, so members only ever load the approved code. Every member can list the
 organization's apps and switch each one on or off for themselves. Removing an
-app also switches it off for every member.
+app also switches it off for every member. An app can store JSON values per
+member and per organization; only org admins write the organization's.
 
 The paths and payloads mirror the agent-server's ``/api/canvas-extensions`` so
 Agent Canvas uses one contract for both backends. An app that declares a
@@ -14,14 +15,26 @@ managed backend is refused: there is no agent-server here to run it.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any, Final, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import ValidationError
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
+from pydantic import BaseModel, ValidationError
 
 from openhands.agent_server.canvas_extensions.installed import (
     CanvasExtensionInstallationInterface,
@@ -43,36 +56,61 @@ from openhands.agent_server.utils import utc_now
 from openhands.app_server.config import depends_user_context
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.skills_router import (
+    _FULL_SHA_RE,
     _cleanup_clone_dir,
     _clone_marketplace_repo,
 )
 from openhands.app_server.user.user_context import UserContext
-from openhands.app_server.user_auth import reject_service_account
+from openhands.app_server.user_auth import (
+    get_user_auth,
+    get_user_id,
+    reject_service_account,
+)
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
 from server.services.feature_flag_service import feature_flag_service
 from storage.org_canvas_app import StoredOrgCanvasApp
+from storage.org_canvas_app_storage_store import (
+    OrgCanvasAppStorageFullError,
+    OrgCanvasAppStorageKeyNotFoundError,
+    OrgCanvasAppStorageStore,
+)
 from storage.org_canvas_app_store import (
     OrgCanvasAppAlreadyExistsError,
     OrgCanvasAppNotFoundError,
     OrgCanvasAppStore,
+    canonical_source,
 )
 from storage.org_store import OrgStore
 
 # The largest entrypoint an app may ship. Agent Canvas imports the whole file
 # into the page, and it is stored in the database.
-MAX_BUNDLE_BYTES = 5 * 1024 * 1024
+MAX_BUNDLE_BYTES: Final = 16 * 1024 * 1024
+
+# Measured as compact UTF-8 JSON.
+MAX_STORAGE_VALUE_BYTES: Final = 1024 * 1024
+
+_STORAGE_KEY: Final = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
+MAX_STORAGE_KEY_LENGTH: Final = 256
+# Agent Canvas's local backend saves '<segment>.json' files (255-byte names);
+# key 'a' is 'a.json' there, so only the last segment may end in '.json'.
+MAX_STORAGE_KEY_SEGMENT_LENGTH: Final = 250
 
 user_context_dependency = depends_user_context()
 
 
-async def validate_canvas_apps_enabled() -> None:
+async def validate_canvas_apps_enabled(
+    request: Request, org_id: UUID, user_id: str | None = Depends(get_user_id)
+) -> None:
     """Reject every route unless a Super Admin turned Agent Canvas Apps on."""
-    if not await feature_flag_service.resolve('ENABLE_CANVAS_APPS'):
+    email = await (await get_user_auth(request)).get_user_email()
+    if not await feature_flag_service.resolve(
+        'ENABLE_CANVAS_APPS', user_id=user_id, org_id=str(org_id), email=email
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail='Agent Canvas Apps are turned off on this instance.',
+            detail='Agent Canvas Apps are not turned on for this organization.',
         )
 
 
@@ -99,6 +137,22 @@ def _carries_credentials(source: str) -> bool:
     Every member reads the stored source, so it must not hold one.
     """
     return source.startswith(('http://', 'https://')) and '@' in urlparse(source).netloc
+
+
+# Apps run with the opener's session: install only from listed repos at a
+# branch or tag. Hosts serve fork PR commits by SHA, so SHAs are refused.
+DEFAULT_ALLOWED_APP_SOURCES: Final = 'github.com/OpenHands/extensions'
+
+
+def _allowed_app_sources() -> list[str]:
+    entries = os.getenv('CANVAS_APPS_ALLOWED_SOURCES', DEFAULT_ALLOWED_APP_SOURCES)
+    # Entries take any spelling an install takes, bare host/owner/repo included.
+    canonical = (
+        canonical_source(e) or canonical_source(f'https://{e.strip()}')
+        for e in entries.split(',')
+        if e.strip()
+    )
+    return [c for c in canonical if c]
 
 
 def _entrypoint_paths(clone_dir: Path, repo_path: str | None) -> list[str]:
@@ -281,6 +335,21 @@ async def install_org_canvas_app(
                 'provider to read a private repository.'
             ),
         )
+    allowed = _allowed_app_sources()
+    if canonical_source(registration.source) not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                'Apps can only be installed from '
+                + (', '.join(allowed) or 'no repository on this deployment')
+                + '.'
+            ),
+        )
+    if registration.ref and _FULL_SHA_RE.fullmatch(registration.ref):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Install from a branch or tag, not a commit.',
+        )
 
     clone_dir, clone_error = await _fetch_app_source(registration, user_context)
     if clone_dir is None:
@@ -329,11 +398,10 @@ async def install_org_canvas_app(
         resolved_ref=fetched.resolved_ref,
         repo_path=registration.repo_path,
         manifest=fetched.manifest.model_dump(mode='json'),
-        bundle=fetched.bundle,
         installed_at=utc_now(),
     )
     try:
-        await OrgCanvasAppStore(org_id).create(app)
+        await OrgCanvasAppStore(org_id).create(app, fetched.bundle)
     except OrgCanvasAppAlreadyExistsError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -403,17 +471,228 @@ async def uninstall_org_canvas_app(
     )
 
 
+def _none_match(if_none_match: str, etag: str) -> bool:
+    """Whether If-None-Match names ``"<etag>"``; ``*`` and ``W/`` as in StaticFiles."""
+    if if_none_match.strip() == '*':
+        return True
+    tags = [tag.strip().removeprefix('W/') for tag in if_none_match.split(',')]
+    return f'"{etag}"' in tags
+
+
+def _cache_headers(sha256: str) -> dict[str, str]:
+    return {'ETag': f'"{sha256}"', 'Cache-Control': 'private, no-cache'}
+
+
 @org_canvas_apps_router.get('/{org_id}/canvas-extensions/installed/{name}/bundle')
 async def get_org_canvas_app_bundle(
     org_id: UUID,
     name: str,
     user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    if_none_match: str | None = Header(default=None),
 ) -> Response:
-    """Serve an approved app's stored entrypoint. Available to all org members."""
-    bundle = await OrgCanvasAppStore(org_id).get_bundle(name)
+    """Serve an approved app's stored entrypoint. Available to all org members.
+
+    The URL names no revision, so it is revalidated by ETag, never ``immutable``.
+    """
+    store = OrgCanvasAppStore(org_id)
+    if if_none_match is not None:
+        sha256 = await store.get_bundle_sha256(name)
+        if sha256 is not None and _none_match(if_none_match, sha256):
+            return Response(
+                status_code=status.HTTP_304_NOT_MODIFIED,
+                headers=_cache_headers(sha256),
+            )
+    bundle = await store.get_bundle(name)
     if bundle is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Canvas extension '{name}' bundle not found",
         )
-    return Response(content=bundle, media_type='text/javascript')
+    # The ETag comes from the same read as the content, so they always agree.
+    sha256, content = bundle
+    return Response(
+        content=content,
+        media_type='text/javascript',
+        headers=_cache_headers(sha256),
+    )
+
+
+StorageScope = Literal['user', 'org']
+
+
+class CanvasAppStorageKeysResponse(BaseModel):
+    keys: list[str]
+
+
+class CanvasAppStorageValue(BaseModel):
+    value: Any
+
+
+class CanvasAppStorageKeyResponse(BaseModel):
+    key: str
+
+
+def _storage(
+    org_id: UUID, name: str, scope: StorageScope, user_id: str
+) -> OrgCanvasAppStorageStore:
+    return OrgCanvasAppStorageStore(
+        org_id, name, UUID(user_id) if scope == 'user' else None
+    )
+
+
+async def require_storage_write(
+    request: Request,
+    org_id: UUID,
+    scope: StorageScope = 'user',
+    user_id: str | None = Depends(get_user_id),
+) -> str:
+    """Any member writes their own keys; only an org admin writes the org's."""
+    permission = (
+        Permission.VIEW_ORG_SETTINGS
+        if scope == 'user'
+        else Permission.EDIT_ORG_SETTINGS
+    )
+    return await require_permission(permission)(request, org_id, user_id)
+
+
+def _check_storage_key(key: str) -> None:
+    segments = key.split('/')
+    if (
+        len(key) > MAX_STORAGE_KEY_LENGTH
+        or not _STORAGE_KEY.fullmatch(key)
+        or any(
+            segment in ('.', '..') or len(segment) > MAX_STORAGE_KEY_SEGMENT_LENGTH
+            for segment in segments
+        )
+        or any(segment.endswith('.json') for segment in segments[:-1])
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f'Invalid key. Use 1 to {MAX_STORAGE_KEY_LENGTH} letters, digits, '
+                "'.', '_', '-' and '/', with no empty, '.' or '..' segment and "
+                f'at most {MAX_STORAGE_KEY_SEGMENT_LENGTH} characters per segment. '
+                "Only the last segment may end in '.json'."
+            ),
+        )
+
+
+def _app_not_installed(name: str) -> HTTPException:
+    # Not 404: Agent Canvas reads a storage 404 as an absent key.
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=f"Canvas extension '{name}' is not installed in this organization",
+    )
+
+
+def _key_not_found(key: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, detail=f"Key '{key}' not found"
+    )
+
+
+@org_canvas_apps_router.get(
+    '/{org_id}/canvas-extensions/installed/{name}/storage',
+    response_model=CanvasAppStorageKeysResponse,
+)
+async def list_org_canvas_app_storage(
+    org_id: UUID,
+    name: str,
+    scope: StorageScope = 'user',
+    prefix: str = '',
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+) -> CanvasAppStorageKeysResponse:
+    """List the app's keys that start with ``prefix``. Any org member."""
+    try:
+        keys = await _storage(org_id, name, scope, user_id).list_keys(prefix)
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    return CanvasAppStorageKeysResponse(keys=keys)
+
+
+@org_canvas_apps_router.get(
+    '/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    response_model=CanvasAppStorageValue,
+)
+async def get_org_canvas_app_storage_value(
+    org_id: UUID,
+    name: str,
+    key: str,
+    scope: StorageScope = 'user',
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+) -> CanvasAppStorageValue:
+    """Read the value the app stored under ``key``. Any org member."""
+    _check_storage_key(key)
+    try:
+        value = await _storage(org_id, name, scope, user_id).get(key)
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    except OrgCanvasAppStorageKeyNotFoundError:
+        raise _key_not_found(key) from None
+    return CanvasAppStorageValue(value=value)
+
+
+@org_canvas_apps_router.put(
+    '/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    response_model=CanvasAppStorageKeyResponse,
+    dependencies=[Depends(reject_service_account)],
+)
+async def put_org_canvas_app_storage_value(
+    org_id: UUID,
+    name: str,
+    key: str,
+    body: CanvasAppStorageValue,
+    scope: StorageScope = 'user',
+    user_id: str = Depends(require_storage_write),
+) -> CanvasAppStorageKeyResponse:
+    """Store a JSON value under ``key``."""
+    _check_storage_key(key)
+    try:
+        encoded = json.dumps(
+            body.value, ensure_ascii=False, separators=(',', ':'), allow_nan=False
+        ).encode('utf-8')
+    except ValueError:  # also UnicodeEncodeError, for a lone surrogate
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='The value must not hold NaN, Infinity or a lone surrogate.',
+        ) from None
+    if len(encoded) > MAX_STORAGE_VALUE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=(
+                'The value is larger than '
+                f'{MAX_STORAGE_VALUE_BYTES // (1024 * 1024)} MiB.'
+            ),
+        )
+    try:
+        await _storage(org_id, name, scope, user_id).put(key, body.value, len(encoded))
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    except OrgCanvasAppStorageFullError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from None
+    return CanvasAppStorageKeyResponse(key=key)
+
+
+@org_canvas_apps_router.delete(
+    '/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    response_model=CanvasAppStorageKeyResponse,
+    dependencies=[Depends(reject_service_account)],
+)
+async def delete_org_canvas_app_storage_value(
+    org_id: UUID,
+    name: str,
+    key: str,
+    scope: StorageScope = 'user',
+    user_id: str = Depends(require_storage_write),
+) -> CanvasAppStorageKeyResponse:
+    """Remove ``key`` from the app's storage."""
+    _check_storage_key(key)
+    try:
+        await _storage(org_id, name, scope, user_id).delete(key)
+    except OrgCanvasAppNotFoundError:
+        raise _app_not_installed(name) from None
+    except OrgCanvasAppStorageKeyNotFoundError:
+        raise _key_not_found(key) from None
+    return CanvasAppStorageKeyResponse(key=key)
