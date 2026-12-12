@@ -1169,6 +1169,120 @@ class TestSaveExtraHeadersPreservation:
         member = await _read_member(async_session_maker, org_id, ADMIN_USER_ID)
         assert member.agent_settings_diff['llm'].get('extra_headers') == expected
 
+    @pytest.mark.parametrize(
+        'edit_case',
+        [
+            'same-destination',
+            'different-endpoint',
+            'different-unqualified-model',
+            'without-secrets',
+            'explicit-replace',
+            'explicit-clear',
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_hidden_fields_follow_save_contract(
+        self, async_session_maker, patch_route_db, edit_case
+    ):
+        org_id, user_id = patch_route_db, str(ADMIN_USER_ID)
+        profile_fields = {
+            'extra_headers': _P,
+            'litellm_extra_body': {'user': 'from-profile'},
+            'capability_overrides': {'supports_vision': False},
+            'auth_type': 'subscription',
+            'subscription_vendor': 'openai',
+        }
+        default_fields = {
+            'extra_headers': _O,
+            'litellm_extra_body': {'user': 'from-defaults'},
+            'capability_overrides': {'supports_vision': True},
+            'auth_type': 'api_key',
+            'subscription_vendor': None,
+        }
+        aws_placeholders = {
+            'aws_access_key_id': 'fixture-not-an-access-key',
+            'aws_secret_access_key': 'fixture-not-a-secret-key',
+            'aws_session_token': 'fixture-not-a-session-token',
+        }
+        empty_credentials = dict.fromkeys(aws_placeholders)
+        model = 'openai/gpt-4o'
+        next_model = model
+        if edit_case == 'different-unqualified-model':
+            model, next_model = 'gpt-4o', 'claude-3'
+        endpoint = {'aws_bedrock_runtime_endpoint': _GW_A}
+        await save_profile(
+            org_id=org_id,
+            name='work',
+            request=SaveProfileRequest(
+                llm=StrictLLM(
+                    model=model, **endpoint, **profile_fields, **aws_placeholders
+                )
+            ),
+            user_id=user_id,
+        )
+        before = _load_profiles(await _read_org(async_session_maker, org_id))
+        before_wire = before.require('work').model_dump(
+            mode='json', context={'expose_secrets': True}
+        )
+        for field, placeholder in aws_placeholders.items():
+            assert before_wire[field] == placeholder, f'{field} missing on seed'
+
+        next_endpoint = _GW_B if edit_case == 'different-endpoint' else _GW_A
+        visible_edit = {
+            'model': next_model,
+            'aws_bedrock_runtime_endpoint': next_endpoint,
+            'temperature': 0.7,
+        }
+        await _set_org_agent_settings(
+            async_session_maker, org_id, {'llm': {**visible_edit, **default_fields}}
+        )
+        body = dict(_UI_EDIT_BODY)
+        expected_fields, expected_credentials = profile_fields, aws_placeholders
+        if edit_case in {'different-endpoint', 'different-unqualified-model'}:
+            expected_fields, expected_credentials = default_fields, empty_credentials
+        elif edit_case == 'without-secrets':
+            body['include_secrets'] = False
+            expected_credentials = empty_credentials
+        elif edit_case == 'explicit-replace':
+            expected_fields = {
+                **default_fields,
+                'extra_headers': _X,
+                'litellm_extra_body': {'user': 'explicit-replacement'},
+                'capability_overrides': {'supports_vision': True},
+            }
+            expected_credentials = {
+                field: f'{value}-replacement'
+                for field, value in aws_placeholders.items()
+            }
+            body['llm'] = {**visible_edit, **expected_fields, **expected_credentials}
+        elif edit_case == 'explicit-clear':
+            expected_fields = {
+                **default_fields,
+                'extra_headers': None,
+                'litellm_extra_body': {},
+                'capability_overrides': {},
+            }
+            expected_credentials = empty_credentials
+            body['llm'] = {**visible_edit, **expected_fields, **expected_credentials}
+
+        await save_profile(
+            org_id=org_id,
+            name='work',
+            request=SaveProfileRequest.model_validate(body),
+            user_id=user_id,
+        )
+
+        stored = _load_profiles(await _read_org(async_session_maker, org_id))
+        saved = stored.require('work')
+        for field, value in {**visible_edit, **expected_fields}.items():
+            assert getattr(saved, field) == value, field
+        server_view = saved.model_dump(mode='json', context={'expose_secrets': True})
+        browser_view = await get_profile(org_id=org_id, name='work', user_id=user_id)
+        for field, value in expected_credentials.items():
+            assert server_view[field] == value, f'{field} failed persistence check'
+            if value is not None:
+                assert browser_view.llm.get(field) != value, f'{field} is exposed'
+
     # (request body, stored headers afterwards). The stored profile holds _P
     # and the org defaults hold _O for every case.
     @pytest.mark.parametrize(

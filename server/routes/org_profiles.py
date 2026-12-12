@@ -121,12 +121,10 @@ class SaveProfileRequest(BaseModel):
     # Set when the caller has no new key (UI key field left blank), so an
     # existing profile's stored key survives instead of the snapshotted one.
     preserve_existing_api_key: bool = False
-    # Set by the org Settings → LLM edit form, which cannot show object fields
-    # and so omits ``llm`` (the profile is snapshotted from the org defaults it
-    # just patched). With ``llm`` omitted and the profile already stored, keeps
-    # its own ``extra_headers`` instead of the org defaults' while its
-    # destination (provider, base URL, connection) is unchanged. Ignored when
-    # ``llm`` is given: an explicit body is authoritative.
+    # Set by the org LLM editor, which patches the visible settings and then
+    # snapshots them into the profile without sending an explicit LLM body.
+    # Keep the profile's own fields the editor omits while its destination is
+    # unchanged. The request name is retained for existing editor builds.
     preserve_existing_extra_headers: bool = False
 
 
@@ -188,12 +186,14 @@ def _resolve_provider_connection(org: Org, llm: LLM) -> LLM:
         ) from exc
 
 
-def _llm_destination(llm: LLM) -> tuple[str, str | None, str | None]:
-    """Where ``llm``'s requests (and so its ``extra_headers``) are sent:
-    the model's provider prefix, the base URL and the provider connection."""
-    provider = llm.model.split('/', 1)[0] if '/' in llm.model else ''
+def _llm_destination(llm: LLM) -> tuple[str, str | None, str | None, str | None]:
+    """Identify the provider destination before carrying over private settings."""
+    provider = llm.model.split('/', 1)[0]
     base_url = (llm.base_url or '').strip().rstrip('/') or None
-    return provider, base_url, llm.provider_connection_id or None
+    bedrock_endpoint = (llm.aws_bedrock_runtime_endpoint or '').strip().rstrip(
+        '/'
+    ) or None
+    return provider, base_url, llm.provider_connection_id or None, bedrock_endpoint
 
 
 def _load_profiles(org: Org) -> LLMProfiles:
@@ -369,23 +369,39 @@ async def save_profile(
         ):
             # An explicit save is a concrete choice, even when Canvas omits the URL.
             llm = llm.model_copy(update={'base_url': constants.LITE_LLM_API_URL})
-        if (
-            request.preserve_existing_extra_headers
-            and request.llm is None
-            and existing is not None
-            and _llm_destination(existing) == _llm_destination(llm)
-        ):
-            # Keep only this profile's own stored headers (even "none"), and
-            # only while requests still go where they went: headers can carry
-            # gateway credentials, so a provider/base URL/connection change
-            # falls back to the snapshot. An explicit ``llm`` is authoritative.
-            llm = llm.model_copy(update={'extra_headers': existing.extra_headers})
         include_secrets = request.include_secrets and (
             managed_llm_key_config_from_model(
                 llm.model, llm.base_url, getattr(llm, 'provider_connection_id', None)
             )
             is None
         )
+        if (
+            request.preserve_existing_extra_headers
+            and request.llm is None
+            and existing is not None
+            and _llm_destination(existing) == _llm_destination(llm)
+        ):
+            # These fields are excluded from the org form. Keep the values
+            # (including empty values) from the profile being edited. Apply
+            # include_secrets here too: the profile store only strips api_key.
+            llm = llm.model_copy(
+                update={
+                    'extra_headers': existing.extra_headers,
+                    'litellm_extra_body': existing.litellm_extra_body,
+                    'capability_overrides': existing.capability_overrides,
+                    'aws_access_key_id': (
+                        existing.aws_access_key_id if include_secrets else None
+                    ),
+                    'aws_secret_access_key': (
+                        existing.aws_secret_access_key if include_secrets else None
+                    ),
+                    'aws_session_token': (
+                        existing.aws_session_token if include_secrets else None
+                    ),
+                    'auth_type': existing.auth_type,
+                    'subscription_vendor': existing.subscription_vendor,
+                }
+            )
         try:
             profiles.save(name, llm, include_secrets=include_secrets)
         except ProfileLimitExceededError as exc:
