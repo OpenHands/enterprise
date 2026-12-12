@@ -2656,6 +2656,7 @@ class TestMergeSkills:
             assert skill1_result.version == 'v2'
 
 
+@pytest.mark.usefixtures('public_skills_allowed')
 class TestLoadAndMergeAllSkills:
     """Test load_and_merge_all_skills method (updated to use agent-server)."""
 
@@ -2911,6 +2912,7 @@ class TestLoadAndMergeAllSkills:
             assert [reg.source for reg in sent] == [authenticated_url]
 
 
+@pytest.mark.usefixtures('public_skills_allowed')
 class TestMarketplaceGitCredentials:
     """Entra-authenticated Azure marketplaces get a token-free credential helper."""
 
@@ -3025,7 +3027,7 @@ class TestLoadSkillsAndUpdateAgent:
     """_load_skills_and_update_agent threads marketplaces into skill loading."""
 
     @pytest.mark.asyncio
-    async def test_forwards_registered_marketplaces(self):
+    async def test_forwards_registered_marketplaces(self, public_skills_allowed):
         """Registered marketplaces reach load_and_merge_all_skills at startup."""
         # Arrange
         from openhands.app_server.settings.settings_models import (
@@ -3038,7 +3040,8 @@ class TestLoadSkillsAndUpdateAgent:
                 init_git_in_empty_workspace=True, user_context=mock_user_context
             )
             service.load_and_merge_all_skills = AsyncMock(return_value=[])
-            service._create_agent_with_skills = Mock(return_value='updated-agent')
+            updated_agent = Mock(agent_context=None)
+            service._create_agent_with_skills = Mock(return_value=updated_agent)
 
             remote_workspace = AsyncMock()
             remote_workspace.host = 'http://agent:8000'
@@ -3057,11 +3060,16 @@ class TestLoadSkillsAndUpdateAgent:
             )
 
             # Assert
-            assert result == 'updated-agent'
+            assert result is updated_agent
             forwarded = service.load_and_merge_all_skills.call_args.kwargs[
                 'registered_marketplaces'
             ]
             assert forwarded == marketplaces
+            public_skills_allowed.assert_awaited_once()
+            assert (
+                service.load_and_merge_all_skills.call_args.kwargs['load_public']
+                is True
+            )
 
 
 def test_warns_for_auto_load_marketplace_read_as_sandbox_path():

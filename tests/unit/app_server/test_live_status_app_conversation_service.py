@@ -6167,6 +6167,7 @@ class TestLiveStatusAppConversationService:
         self.mock_httpx_client.post.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.usefixtures('public_skills_allowed')
     @pytest.mark.parametrize('selected_repository', [None, 'owner/repo'])
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'

@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -38,3 +38,13 @@ async def approved_mcp_hosts(async_session_maker, monkeypatch):
             )
         yield
     invalidate_allowlist_cache()
+
+
+@pytest.fixture
+def public_skills_allowed(monkeypatch):
+    policy = AsyncMock(return_value=True)
+    monkeypatch.setattr(
+        'openhands.app_server.app_conversation.app_conversation_service_base.instance_public_skills_enabled',
+        policy,
+    )
+    return policy

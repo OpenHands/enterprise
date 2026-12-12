@@ -24,6 +24,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.final_metrics import persist_sandbox_final_metrics
+from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -88,6 +89,7 @@ from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.docker_utils import (
     replace_localhost_hostname_for_docker,
 )
+from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 from openhands.sdk.utils.paging import page_iterator
 
 _logger = logging.getLogger(__name__)
@@ -727,7 +729,10 @@ class RemoteSandboxService(SandboxService):
         quota_reserved = await self._reserve_daily_sandbox_quota(user_id)
         try:
             # Enforce sandbox limits by cleaning up old sandboxes
-            await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
+            await self.pause_old_sandboxes(
+                await instance_sandbox_limit(self.max_num_sandboxes, self.db_session)
+                - 1
+            )
 
             # Get sandbox spec
             sandbox_spec = await resolve_sandbox_spec(
@@ -771,6 +776,7 @@ class RemoteSandboxService(SandboxService):
             )
             if extra_env:
                 environment.update(extra_env)
+            await apply_public_skill_policy(environment, self.db_session)
 
             # Prepare start request
             start_request = await self.build_sandbox_start_request(
@@ -1114,7 +1120,7 @@ class RemoteSandboxService(SandboxService):
                 detail='Sandbox owner is required to enforce sandbox limits',
             )
         await self.pause_old_sandboxes(
-            self.max_num_sandboxes - 1,
+            await instance_sandbox_limit(self.max_num_sandboxes, self.db_session) - 1,
             exclude_id=sandbox_id,
             owner_user_id=stored_sandbox.created_by_user_id,
         )

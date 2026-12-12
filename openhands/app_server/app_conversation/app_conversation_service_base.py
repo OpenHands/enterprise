@@ -59,7 +59,9 @@ from openhands.app_server.utils.git import (
     configure_git_user_settings,
     ensure_valid_git_branch_name,
 )
-from openhands.app_server.utils.public_extension_policy import public_skills_enabled
+from openhands.app_server.utils.public_extension_policy import (
+    instance_public_skills_enabled,
+)
 from openhands.sdk import Agent, LLMSummarizingCondenser
 from openhands.sdk.context import AgentContext
 from openhands.sdk.llm import LLM
@@ -394,6 +396,8 @@ class AppConversationServiceBase(AppConversationService, ABC):
         agent_server_url: str,
         registered_marketplaces: list[MarketplaceRegistration] | None = None,
         additional_repositories: Sequence[AdditionalRepository] = (),
+        *,
+        load_public: bool | None = None,
     ) -> list[Skill]:
         """Load skills from all sources via the agent-server.
 
@@ -420,12 +424,14 @@ class AppConversationServiceBase(AppConversationService, ABC):
         Returns:
             List of merged Skill objects from all sources, or empty list on failure
         """
+        if not agent_server_url:
+            _logger.warning('No agent-server URL available, cannot load skills')
+            return []
+
+        if load_public is None:
+            load_public = await instance_public_skills_enabled()
         try:
             _logger.debug('Loading skills for V1 conversation via agent-server')
-
-            if not agent_server_url:
-                _logger.warning('No agent-server URL available, cannot load skills')
-                return []
 
             # Build org configs (authentication handled by app-server)
             org_configs = await build_org_configs(
@@ -456,7 +462,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 project_dir=project_dir,
                 org_configs=org_configs,
                 sandbox_config=sandbox_config,
-                load_public=public_skills_enabled(),
+                load_public=load_public,
                 load_user=True,
                 # Without a primary the project folder is the parent of the
                 # clones; their skills load per repository below instead.
@@ -581,6 +587,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             Updated agent with skills loaded into context
         """
         agent_server_url = remote_workspace.host
+        load_public = await instance_public_skills_enabled()
         all_skills = await self.load_and_merge_all_skills(
             sandbox,
             selected_repository,
@@ -588,6 +595,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             agent_server_url,
             registered_marketplaces=registered_marketplaces,
             additional_repositories=additional_repositories,
+            load_public=load_public,
         )
 
         # Filter out disabled skills
@@ -597,7 +605,16 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         # Update agent with skills
         agent = self._create_agent_with_skills(agent, all_skills)
-
+        # A new conversation may re-use a sandbox from before the policy changed.
+        # Suppress SDK discovery there as well as in our app-server skills request.
+        if agent.agent_context is not None and not load_public:
+            agent = agent.model_copy(
+                update={
+                    'agent_context': agent.agent_context.model_copy(
+                        update={'load_public_skills': False}
+                    )
+                }
+            )
         return agent
 
     async def run_setup_scripts(

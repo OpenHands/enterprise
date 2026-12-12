@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from openhands.agent_server.env_parser import from_env
 from openhands.agent_server.utils import utc_now
 from openhands.app_server.errors import SandboxError
+from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.lifecycle.settings import SandboxLifecycleSettings
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo
 from openhands.app_server.sandbox.sandbox_service import (
@@ -127,7 +128,8 @@ class ManagedSandboxService(SandboxService, ABC):
         # left out: if already running, it would count toward the limit and be
         # paused by its own resume.
         await self.pause_old_sandboxes(
-            self.max_num_sandboxes - 1, exclude_id=sandbox_id
+            await instance_sandbox_limit(self.max_num_sandboxes, self.db_session) - 1,
+            exclude_id=sandbox_id,
         )
 
         stored_sandbox = await self._get_stored_sandbox(sandbox_id, for_update=True)
