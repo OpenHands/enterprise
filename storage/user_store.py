@@ -8,12 +8,12 @@ from typing import Optional
 from uuid import UUID
 
 import sqlalchemy as sa
+from openhands.sdk.settings import AGENT_SETTINGS_SCHEMA_VERSION
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload, load_only, selectinload
 
-from openhands.sdk.settings import AGENT_SETTINGS_SCHEMA_VERSION
 from server.auth.constants import ENABLE_SUPER_ADMIN, SUPER_ADMIN_EMAILS
 from server.auth.token_manager import TokenManager
 from server.constants import (

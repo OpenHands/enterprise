@@ -26,6 +26,13 @@ const checkAllowsSave = (result: MarketplaceCheckResponse) =>
 const isPluginWithoutMarketplace = (result?: MarketplaceCheckResponse) =>
   result?.status === "ok" && result.layout === "plugin";
 
+// The git provider reports the repository is not public (private or
+// internal). An org marketplace then loads only for members whose own Git
+// access can read it, so it is saved on a second click, after the admin has
+// seen why. A check that could not confirm visibility never counts.
+const isConfirmedPrivate = (result?: MarketplaceCheckResponse) =>
+  result?.status === "ok" && result.visibility === "private";
+
 const HOST_WITHOUT_SCHEME =
   /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?::\d{1,5})?\/[^/]/i;
 
@@ -137,6 +144,13 @@ export function MarketplaceModal({
   }, [isOpen, marketplace, resetCheck, allowPersonalAdd]);
 
   const showScopeSelector = mode === "add" && allowScopeSelection;
+  // Org marketplaces load with each member's own Git access.
+  const isOrgScope = showScopeSelector
+    ? scope === "org"
+    : mode === "edit" && marketplace?.scope === "org";
+  const privateOrgSource = isOrgScope && isConfirmedPrivate(checkResult);
+  // Saved on the next click: the check passed and its note is on screen.
+  const needsConfirmation = pluginWithoutMarketplace || privateOrgSource;
 
   const handleSave = () => {
     if (!name.trim()) {
@@ -177,7 +191,7 @@ export function MarketplaceModal({
       auto_load: autoLoad,
       scope: showScopeSelector ? scope : undefined,
     };
-    if (pluginWithoutMarketplace) {
+    if (needsConfirmation) {
       onSave(data);
       return;
     }
@@ -192,7 +206,11 @@ export function MarketplaceModal({
       },
       {
         onSuccess: (result) => {
-          if (checkAllowsSave(result) && !isPluginWithoutMarketplace(result)) {
+          if (
+            checkAllowsSave(result) &&
+            !isPluginWithoutMarketplace(result) &&
+            !(isOrgScope && isConfirmedPrivate(result))
+          ) {
             onSave(data);
           }
         },
@@ -259,7 +277,7 @@ export function MarketplaceModal({
   let saveLabel: React.ReactNode = t(I18nKey.BUTTON$SAVE);
   if (isChecking) saveLabel = t(I18nKey.SETTINGS$MARKETPLACE_CHECKING);
   else if (isSaving) saveLabel = <span>...</span>;
-  else if (pluginWithoutMarketplace) {
+  else if (needsConfirmation) {
     saveLabel = t(I18nKey.SETTINGS$MARKETPLACE_SAVE_ANYWAY);
   }
 
@@ -386,7 +404,10 @@ export function MarketplaceModal({
             <select
               data-testid="marketplace-scope-select"
               value={scope}
-              onChange={(e) => setScope(e.target.value as "org" | "personal")}
+              onChange={(e) => {
+                setScope(e.target.value as "org" | "personal");
+                resetCheck();
+              }}
               className={formControlNativeSelectClassName}
             >
               <option value="personal" disabled={!allowPersonalAdd}>
@@ -462,6 +483,24 @@ export function MarketplaceModal({
             onToggle={() => setAutoLoad(!autoLoad)}
           />
         </div>
+
+        {isOrgScope && (
+          <Typography.Paragraph
+            testId="marketplace-org-access-note"
+            className="text-xs text-tertiary-alt"
+          >
+            {t(I18nKey.SETTINGS$MARKETPLACE_ORG_ACCESS_NOTE)}
+          </Typography.Paragraph>
+        )}
+
+        {privateOrgSource && (
+          <Typography.Paragraph
+            testId="marketplace-private-warning"
+            className="text-xs text-yellow-400"
+          >
+            {t(I18nKey.SETTINGS$MARKETPLACE_CHECK_PRIVATE_ORG)}
+          </Typography.Paragraph>
+        )}
 
         {checkNote && (
           <Typography.Paragraph

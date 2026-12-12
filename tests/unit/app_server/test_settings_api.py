@@ -5,6 +5,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
+from openhands.sdk.llm import LLM
+from openhands.sdk.settings import (
+    ConversationSettings,
+    OpenHandsAgentSettings,
+    VerificationSettings,
+)
 from pydantic import SecretStr
 
 from openhands.app_server.app import app
@@ -17,13 +23,11 @@ from openhands.app_server.secrets.secrets_store import SecretsStore
 from openhands.app_server.settings.file_settings_store import FileSettingsStore
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_store import SettingsStore
-from openhands.app_server.user_auth.user_auth import UserAuth
-from openhands.sdk.llm import LLM
-from openhands.sdk.settings import (
-    ConversationSettings,
-    OpenHandsAgentSettings,
-    VerificationSettings,
+from openhands.app_server.settings.verification_requirement import (
+    MEMBER_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
 )
+from openhands.app_server.user_auth.user_auth import UserAuth
 
 _EXPOSE = {'expose_secrets': True}
 
@@ -287,6 +291,54 @@ async def test_store_settings_rejects_legacy_nested_payload_keys(test_client):
         'error': 'Use *_diff nested settings payloads instead of legacy keys',
         'keys': ['agent_settings', 'conversation_settings'],
     }
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {'agent_settings_diff': {'llm': {'api_key': 'sk-oh-abc'}}},
+        {'llm_api_key': 'sk-oh-abc'},
+    ],
+)
+def test_store_settings_rejects_openhands_api_key_as_llm_key(test_client, payload):
+    response = test_client.post('/api/v1/settings', json=payload)
+
+    assert response.status_code == 400
+    assert 'starts with' in response.json()['error']
+    assert 'sk-oh-' in response.json()['error']
+
+
+def test_store_settings_accepts_llm_key(test_client):
+    response = test_client.post(
+        '/api/v1/settings',
+        json={'agent_settings_diff': {'llm': {'api_key': 'sk-abc123'}}},
+    )
+
+    assert response.status_code == 200
+
+
+def test_store_settings_verification_refusal_returns_static_public_error(
+    test_client,
+):
+    """A member save below the org's Require-confirmation floor is a 403 with
+    the stable code and fixed public copy; the exception text never leaks."""
+    internal_detail = 'internal: org 7f3c member diff {"confirmation_mode": false}'
+    with patch.object(
+        FileSettingsStore,
+        'store',
+        AsyncMock(side_effect=VerificationRequirementError(internal_detail)),
+    ):
+        response = test_client.post(
+            '/api/v1/settings',
+            json={'conversation_settings_diff': {'confirmation_mode': False}},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {
+        'error': MEMBER_VERIFICATION_REQUIRED_MESSAGE,
+        'code': 'org_verification_required',
+    }
+    assert 'internal' not in response.text
 
 
 @pytest.mark.asyncio

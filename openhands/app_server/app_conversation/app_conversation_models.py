@@ -147,6 +147,13 @@ class AgentType(Enum):
     PLAN = 'plan'
 
 
+class SandboxWorkspace(Enum):
+    """Where a conversation started from another one keeps its files."""
+
+    NEW = 'new'
+    SAME = 'same'
+
+
 class PluginSpec(PluginSource):
     """Specification for loading a plugin into a conversation.
 
@@ -349,6 +356,22 @@ class AppConversationPage(BaseModel):
     next_page_id: str | None = None
 
 
+class GitLabBrokerRequest(BaseModel):
+    """Opt in to brokered GitLab access for one exact private project (OHE-4328).
+
+    The sandbox then never holds a GitLab credential: its git reaches only
+    ``project`` through the GitLab relay, read-only unless ``access`` is
+    ``read_write``.
+    """
+
+    project: str = Field(
+        min_length=3,
+        max_length=1024,
+        description='The project path with namespace, exactly as GitLab names it.',
+    )
+    access: Literal['read', 'read_write'] = 'read'
+
+
 class AppConversationStartRequest(OpenHandsModel):
     """Start conversation request object.
 
@@ -447,12 +470,40 @@ class AppConversationStartRequest(OpenHandsModel):
             'instead of starting without it.'
         ),
     )
+    gitlab_broker: GitLabBrokerRequest | None = Field(
+        default=None,
+        description=(
+            'Brokered GitLab access (beta, interactive only): the conversation '
+            'starts in a new sandbox that reaches only this GitLab project, '
+            'through the relay, and holds no GitLab credential. Refused unless '
+            'the deployment supports it.'
+        ),
+    )
     suggested_task: SuggestedTask | None = None
     title: str | None = None
     generate_title_on_submit: bool = False
     trigger: ConversationTrigger | None = None
     pr_number: list[int] = Field(default_factory=list)
     parent_conversation_id: OpenHandsUUID | None = None
+    source_conversation_id: OpenHandsUUID | None = Field(
+        default=None,
+        description=(
+            'Start a new top-level conversation in the sandbox of this existing '
+            'conversation, with its repositories and none of its chat history. '
+            'Requires sandbox_workspace. Cannot be combined with sandbox_spec_id '
+            'or parent_conversation_id.'
+        ),
+    )
+    sandbox_workspace: SandboxWorkspace | None = Field(
+        default=None,
+        description=(
+            'Where a conversation started with source_conversation_id keeps its '
+            "files. 'new' gives it a folder of its own, so its repositories are "
+            "checked out separately. 'same' starts it in the folder of the "
+            'source conversation and leaves that checkout, its branch and its '
+            'uncommitted changes as they are.'
+        ),
+    )
     agent_type: AgentType = Field(default=AgentType.DEFAULT)
 
     public: bool | None = None
@@ -540,6 +591,25 @@ class AppConversationStartRequest(OpenHandsModel):
             raise ValueError(
                 'sandbox_spec_id and parent_conversation_id cannot be combined; '
                 'child conversations use the sandbox of their parent'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _validate_source_conversation(self) -> 'AppConversationStartRequest':
+        if (self.source_conversation_id is None) != (self.sandbox_workspace is None):
+            raise ValueError(
+                'source_conversation_id and sandbox_workspace must be set together'
+            )
+        if self.source_conversation_id is None:
+            return self
+        if self.sandbox_spec_id is not None:
+            raise ValueError(
+                'sandbox_spec_id and source_conversation_id cannot be combined; '
+                'the conversation uses the sandbox of its source'
+            )
+        if self.parent_conversation_id is not None:
+            raise ValueError(
+                'parent_conversation_id and source_conversation_id cannot be combined'
             )
         return self
 
@@ -669,6 +739,12 @@ class AppConversationStartTask(OpenHandsModel):
     # workspace (OHE-3812); every other clone keeps the authenticated URL.
     # Empty until the helpers are set up.
     _git_credential_prefixes: set[str] = PrivateAttr(default_factory=set)
+    # Brokered GitLab (OHE-4328), in-memory only: the relay URL of the
+    # project, the plain GitLab URL the clone keeps as its remote, and the
+    # opaque lease written to the sandbox's memory. All None for a direct start.
+    _gitlab_relay_url: str | None = PrivateAttr(default=None)
+    _gitlab_relay_clone_url: str | None = PrivateAttr(default=None)
+    _gitlab_relay_lease: str | None = PrivateAttr(default=None)
     # Clone results of the request's additional repositories, saved on the
     # conversation once it starts.
     _additional_repositories: list[AdditionalRepository] = PrivateAttr(

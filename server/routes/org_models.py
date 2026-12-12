@@ -4,6 +4,11 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
+from openhands.sdk.settings import (
+    AgentSettingsConfig,
+    ConversationSettings,
+    OpenHandsAgentSettings,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -16,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.settings.settings_editor import SettingsEdit
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
@@ -24,11 +30,10 @@ from openhands.app_server.settings.settings_models import (
     _load_persisted_conversation_settings,
     validate_and_convert_marketplaces,
 )
-from openhands.app_server.utils.llm import MASKED_API_KEY, resolve_llm_base_url
-from openhands.sdk.settings import (
-    AgentSettingsConfig,
-    ConversationSettings,
-    OpenHandsAgentSettings,
+from openhands.app_server.utils.llm import (
+    MASKED_API_KEY,
+    reject_openhands_api_key_as_llm_key,
+    resolve_llm_base_url,
 )
 from server.constants import LITE_LLM_API_URL, canonicalize_bundled_proxy_llm
 from storage.org import Org
@@ -351,6 +356,9 @@ class OrgUpdate(BaseModel):
     llm_api_key: SecretStr | None = None
     agent_settings_diff: dict[str, Any] | None = None
     conversation_settings_diff: dict[str, Any] | None = None
+    # Organization Defaults > Verification > "Require confirmation". Org-only:
+    # never fanned out to member rows (see ``get_member_updates``).
+    require_verification_confirmation: StrictBool | None = None
 
     settings_edits: list[SettingsEdit] | None = Field(default=None, max_length=100)
     org_settings_revision: datetime | None = None
@@ -358,29 +366,77 @@ class OrgUpdate(BaseModel):
     @model_validator(mode='after')
     def _normalize_settings_diffs(self) -> 'OrgUpdate':
         """Normalize sparse settings diffs before merge/persistence."""
-        diff = self.agent_settings_diff or {}
-        for key in MEMBER_PRIVATE_AGENT_KEYS:
-            diff.pop(key, None)
-        llm = diff.get('llm')
-        if isinstance(llm, dict):
-            key = llm.pop('api_key', None)
-            if key is not None:
-                if self.llm_api_key is None and key != MASKED_API_KEY:
-                    self.llm_api_key = SecretStr(key)
-                llm['api_key'] = MASKED_API_KEY
-            if not llm.get('provider_connection_id'):
-                base_url = resolve_llm_base_url(
-                    model=llm.get('model'),
-                    base_url=llm.get('base_url'),
-                    managed_proxy_url=LITE_LLM_API_URL,
-                )
-                if base_url is not None:
-                    llm['base_url'] = base_url
-        if not llm:
-            diff.pop('llm', None)
-        self.agent_settings_diff = diff or None
-        self.conversation_settings_diff = self.conversation_settings_diff or None
+        reject_openhands_api_key_as_llm_key(self.llm_api_key)
+        self._normalize_agent_settings_diff()
+        self._cleanup_empty_diff('agent_settings_diff', nested_key='llm')
+        self._cleanup_empty_diff('conversation_settings_diff')
         return self
+
+    def _normalize_agent_settings_diff(self) -> None:
+        """Normalize nested LLM settings inside ``agent_settings_diff``."""
+        if self.agent_settings_diff is not None:
+            for key in MEMBER_PRIVATE_AGENT_KEYS:
+                self.agent_settings_diff.pop(key, None)
+        llm_diff = self._get_agent_llm_diff()
+        if llm_diff is None:
+            return
+
+        self._lift_and_mask_llm_api_key(llm_diff)
+        self._resolve_agent_llm_base_url(llm_diff)
+
+    def _get_agent_llm_diff(self) -> dict[str, Any] | None:
+        """Return the nested ``llm`` diff when present and dictionary-shaped."""
+        if self.agent_settings_diff is None:
+            return None
+        llm_diff = self.agent_settings_diff.get('llm')
+        return llm_diff if isinstance(llm_diff, dict) else None
+
+    def _lift_and_mask_llm_api_key(self, llm_diff: dict[str, Any]) -> None:
+        """Lift nested api keys to ``llm_api_key`` and mask the JSON diff."""
+        if 'api_key' not in llm_diff:
+            return
+
+        nested_key = llm_diff.pop('api_key')
+        reject_openhands_api_key_as_llm_key(nested_key)
+        if (
+            self.llm_api_key is None
+            and nested_key is not None
+            and nested_key != MASKED_API_KEY
+        ):
+            self.llm_api_key = SecretStr(nested_key)
+        if nested_key is not None:
+            llm_diff['api_key'] = MASKED_API_KEY
+
+    def _resolve_agent_llm_base_url(self, llm_diff: dict[str, Any]) -> None:
+        """Fill provider-default base URLs for sparse LLM diffs when needed."""
+        if llm_diff.get('provider_connection_id'):
+            # A linked LLM takes its base_url from the provider connection at
+            # load time; don't infer a provider default underneath the link.
+            return
+        resolved_base_url = resolve_llm_base_url(
+            model=llm_diff.get('model'),
+            base_url=llm_diff.get('base_url'),
+            managed_proxy_url=LITE_LLM_API_URL,
+        )
+        if resolved_base_url is not None:
+            llm_diff['base_url'] = resolved_base_url
+
+    def _cleanup_empty_diff(
+        self,
+        field_name: str,
+        nested_key: str | None = None,
+    ) -> None:
+        """Drop empty nested diffs and collapse empty diff payloads to ``None``."""
+        settings_diff = getattr(self, field_name)
+        if not isinstance(settings_diff, dict):
+            if not settings_diff:
+                setattr(self, field_name, None)
+            return
+
+        if nested_key is not None and not settings_diff.get(nested_key):
+            settings_diff.pop(nested_key, None)
+        if not settings_diff:
+            setattr(self, field_name, None)
 
     def updated_fields(self) -> set[str]:
         """Return the public field names explicitly present on the update."""
@@ -408,6 +464,7 @@ class OrgUpdate(BaseModel):
         return self.updated_fields() & {
             'enable_conversation_usage_detail',
             'enable_shared_conversation_discovery',
+            'require_verification_confirmation',
             'default_sandbox_spec_name',
             'agent_settings_diff',
             'conversation_settings_diff',
@@ -444,6 +501,7 @@ class OrgDefaultsSettingsResponse(BaseModel):
     org_settings_revision: datetime | None = None
     llm_api_key_set: bool = False
     search_api_key: str | None = None  # Masked in response
+    require_verification_confirmation: bool = False
 
     @staticmethod
     def _mask_key(secret: SecretStr | None) -> str | None:
@@ -478,6 +536,8 @@ class OrgDefaultsSettingsResponse(BaseModel):
             else None,
             llm_api_key_set=org.llm_api_key is not None,
             search_api_key=cls._mask_key(org.search_api_key),
+            require_verification_confirmation=org.require_verification_confirmation
+            is True,
         )
 
     @staticmethod
@@ -575,6 +635,33 @@ class ServiceAccountSecretUpsert(BaseModel):
 
     value: SecretStr
     description: str | None = None
+
+
+class GitHubAppServiceAccountGitConnection(BaseModel):
+    provider: Literal['github']
+    app_id: int = Field(gt=0)
+    installation_id: int = Field(gt=0)
+    private_key: SecretStr = Field(min_length=1, max_length=16384)
+
+
+class BitbucketDataCenterServiceAccountGitConnection(BaseModel):
+    provider: Literal['bitbucket_data_center']
+    host: str = Field(min_length=1, max_length=2048)
+    token: SecretStr = Field(min_length=1, max_length=4096)
+
+
+ServiceAccountGitConnectionUpsert = Annotated[
+    GitHubAppServiceAccountGitConnection
+    | BitbucketDataCenterServiceAccountGitConnection,
+    Field(discriminator='provider'),
+]
+
+
+class ServiceAccountGitConnectionResponse(BaseModel):
+    provider: ProviderType
+    host: str | None = None
+    github_app_id: int | None = None
+    github_installation_id: int | None = None
 
 
 class ServiceAccountPage(BaseModel):

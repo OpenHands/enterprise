@@ -40,6 +40,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartTaskStatus,
     AppConversationUpdateRequest,
     ConversationTrigger,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
     ConversationExportAlreadyRunning,
@@ -385,6 +386,8 @@ class TestLiveStatusAppConversationService:
         self.mock_sandbox_spec_service.is_sandbox_spec_accessible = AsyncMock(
             return_value=True
         )
+        # A deployment whose specs name no egress group (PRD-224).
+        self.mock_sandbox_spec_service.has_egress_groups = AsyncMock(return_value=False)
         self.mock_app_conversation_info_service = Mock()
         self.mock_app_conversation_start_task_service = Mock()
         self.mock_event_callback_service = Mock()
@@ -3692,6 +3695,70 @@ class TestLiveStatusAppConversationService:
             'credential: profile-scoped-git-jwt'
         )
 
+    async def _launch_with_secret_proxy(self, monkeypatch, acp=False, **kwargs):
+        """The built start request and the call that asked the secret proxy
+        service for placeholders, on a deployment that runs the secret proxy."""
+        from openhands.sdk.settings import ACPAgentSettings
+
+        monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+        monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
+        self.mock_user_context.get_secrets = AsyncMock(return_value={})
+        self.mock_user_context.get_provider_tokens = AsyncMock(return_value={})
+        self.mock_user_context.get_effective_org_id = AsyncMock(return_value=uuid4())
+        launch_secrets = AsyncMock(
+            return_value={'PROXIED': StaticSecret(value=SecretStr('ohsp_placeholder'))}
+        )
+        settings = (
+            ACPAgentSettings(acp_server='claude-code')
+            if acp
+            else OpenHandsAgentSettings(llm={'model': 'gpt-4', 'api_key': 'test-key'})
+        )
+        with patch('server.secret_proxy.service.launch_secrets', launch_secrets):
+            result = await self._build_request_with_agent_settings(settings, **kwargs)
+        return result, launch_secrets.await_args.kwargs
+
+    @pytest.mark.parametrize('acp', [False, True])
+    @pytest.mark.asyncio
+    async def test_launch_delivers_a_placeholder_for_a_proxy_delivered_secret(
+        self, acp, monkeypatch
+    ):
+        # Arrange
+        self.mock_user.active_agent_profile_secret_refs = ['PROXIED']
+
+        # Act
+        result, asked = await self._launch_with_secret_proxy(monkeypatch, acp=acp)
+
+        # Assert: the profile's secret scope goes with the request.
+        assert result.secrets['PROXIED'].get_value() == 'ohsp_placeholder'
+        assert asked['names'] == ['PROXIED']
+        assert asked['org_only'] is False
+        assert asked['sandbox_id'] == self.mock_sandbox.id
+
+    @pytest.mark.asyncio
+    async def test_org_scoped_launch_asks_for_shared_proxy_secrets_only(
+        self, monkeypatch
+    ):
+        # Arrange
+        self.mock_user.active_agent_profile_scope = 'org'
+
+        # Act
+        _, asked = await self._launch_with_secret_proxy(monkeypatch)
+
+        # Assert
+        assert asked['org_only'] is True
+
+    @pytest.mark.asyncio
+    async def test_launch_reports_names_that_outrank_a_proxy_delivered_secret(
+        self, monkeypatch
+    ):
+        # Act: a secret passed with the request keeps its own value.
+        _, asked = await self._launch_with_secret_proxy(
+            monkeypatch, api_secrets={'EXPLICIT': SecretStr('explicit-value')}
+        )
+
+        # Assert
+        assert asked['taken'] == {'EXPLICIT'}
+
     async def _launch_org_profile_secrets(self, secret_refs, org_id=None):
         """Custom secrets an org-scoped launch gets: two org-shared secrets on
         offer, next to a personal secret the launching member saved.
@@ -4339,6 +4406,7 @@ class TestLiveStatusAppConversationService:
         # Arrange
         user_id = 'test_user_123'
         self.mock_user_context.get_user_id.return_value = user_id
+        self.service.sandbox_grouping_strategy = SandboxGroupingStrategy.ADD_TO_ANY
 
         # Create mock sandboxes
         running_sandbox = Mock(spec=SandboxInfo)
@@ -4381,6 +4449,7 @@ class TestLiveStatusAppConversationService:
         # Arrange
         user_id = 'test_user_123'
         self.mock_user_context.get_user_id.return_value = user_id
+        self.service.sandbox_grouping_strategy = SandboxGroupingStrategy.ADD_TO_ANY
 
         # Create mock sandboxes (none running for this user)
         other_user_sandbox = Mock(spec=SandboxInfo)
@@ -4451,7 +4520,7 @@ class TestLiveStatusAppConversationService:
     def _search_returns(self, *sandboxes: SandboxInfo) -> None:
         """Have the sandbox service list exactly these sandboxes for the user."""
         self.mock_user_context.get_user_id.return_value = 'test_user_123'
-        self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
+        self.service.sandbox_grouping_strategy = SandboxGroupingStrategy.ADD_TO_ANY
         page = Mock(spec=SandboxPage)
         page.items = list(sandboxes)
         page.next_page_id = None
@@ -4513,6 +4582,29 @@ class TestLiveStatusAppConversationService:
         assert result is legacy_sandbox
 
     @pytest.mark.asyncio
+    async def test_find_running_sandbox_for_user_finds_none_for_a_no_grouping_profile(
+        self,
+    ):
+        """A launch whose Agent Profile opts out of grouping gets a sandbox of
+        its own, even where the deployment default groups conversations."""
+        conversation_sandbox = self._running_sandbox(
+            'chat',
+            'ghcr.io/openhands/agent-server:1.57.0-python',
+            datetime(2026, 10, 1),
+            SandboxStartedBy.APP_CONVERSATION,
+        )
+        self._search_returns(conversation_sandbox)
+        self.service.sandbox_grouping_strategy = SandboxGroupingStrategy.ADD_TO_ANY
+
+        result = await self.service._find_running_sandbox_for_user(
+            AgentProfileSandboxSpec(
+                spec_id=None, grouping_strategy=SandboxGroupingStrategy.NO_GROUPING
+            )
+        )
+
+        assert result is None
+
+    @pytest.mark.asyncio
     async def test_wait_for_sandbox_start_records_a_new_sandbox_as_conversation_started(
         self,
     ):
@@ -4543,6 +4635,10 @@ class TestLiveStatusAppConversationService:
         self,
     ):
         running = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        # The profile's spec still resolves.
+        self.mock_sandbox_spec_service.get_sandbox_spec = AsyncMock(
+            return_value=Mock(spec=SandboxSpecInfo)
+        )
         self.service._find_running_sandbox_for_user = AsyncMock(return_value=None)
         self.mock_sandbox_service.start_sandbox = AsyncMock(return_value=running)
         self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(
@@ -4566,6 +4662,10 @@ class TestLiveStatusAppConversationService:
         """A running sandbox picked by grouping keeps its image: the profile's
         image applies to new sandboxes only."""
         running = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        # The profile's spec still resolves.
+        self.mock_sandbox_spec_service.get_sandbox_spec = AsyncMock(
+            return_value=Mock(spec=SandboxSpecInfo)
+        )
         self.service._find_running_sandbox_for_user = AsyncMock(return_value=running)
         self.mock_sandbox_service.start_sandbox = AsyncMock()
         self.mock_sandbox_service.wait_for_sandbox_running = AsyncMock(
@@ -4859,16 +4959,14 @@ class TestLiveStatusAppConversationService:
         assert result is old_sandbox
 
     @pytest.mark.asyncio
-    async def test_get_sandbox_grouping_strategy_prefers_user_setting(self):
-        """An explicit user/org setting wins over the deployment default."""
+    async def test_get_sandbox_grouping_strategy_prefers_profile_setting(self):
+        """The launched Agent Profile's strategy wins over the deployment default."""
         self.service.sandbox_grouping_strategy = SandboxGroupingStrategy.GROUP_BY_NEWEST
-        self.mock_user_context.get_user_info = AsyncMock(
-            return_value=_TestUserInfo(
-                sandbox_grouping_strategy=SandboxGroupingStrategy.ADD_TO_ANY
-            )
+        profile_sandbox = AgentProfileSandboxSpec(
+            spec_id=None, grouping_strategy=SandboxGroupingStrategy.ADD_TO_ANY
         )
 
-        result = await self.service._get_sandbox_grouping_strategy()
+        result = await self.service._get_sandbox_grouping_strategy(profile_sandbox)
 
         assert result == SandboxGroupingStrategy.ADD_TO_ANY
 
@@ -4895,6 +4993,23 @@ class TestLiveStatusAppConversationService:
         )
 
         result = await self.service._get_sandbox_grouping_strategy()
+
+        assert result == SandboxGroupingStrategy.NO_GROUPING
+
+    @pytest.mark.asyncio
+    async def test_get_sandbox_grouping_strategy_ignores_the_saved_user_setting(self):
+        """A strategy saved in Application settings no longer places
+        conversations: it moved to Agent Profiles."""
+        self.service.sandbox_grouping_strategy = None
+        self.mock_user_context.get_user_info = AsyncMock(
+            return_value=_TestUserInfo(
+                sandbox_grouping_strategy=SandboxGroupingStrategy.ADD_TO_ANY
+            )
+        )
+
+        result = await self.service._get_sandbox_grouping_strategy(
+            AgentProfileSandboxSpec(spec_id=None)
+        )
 
         assert result == SandboxGroupingStrategy.NO_GROUPING
 
@@ -5650,6 +5765,7 @@ class TestLiveStatusAppConversationService:
                 mock_remote_workspace_class,
             )
             self.mock_sandbox.sandbox_spec_id = old_image
+            self.service.sandbox_grouping_strategy = SandboxGroupingStrategy.ADD_TO_ANY
             self.service._process_pending_messages = AsyncMock()
             profile_listing = Mock(raise_for_status=Mock())
             profile_listing.json.return_value = {'profiles': []}
@@ -5681,6 +5797,170 @@ class TestLiveStatusAppConversationService:
             SandboxGroupingStrategy.ADD_TO_ANY,
             conversation_id.hex,
         )
+
+    def _arrange_source_conversation(
+        self, tags: dict[str, str]
+    ) -> tuple[AppConversationInfo, list[str | None]]:
+        """Serve a conversation to start from, and record the sandbox each
+        start asks for."""
+        source = AppConversationInfo(
+            created_by_user_id='test_user_123',
+            sandbox_id='source-sandbox',
+            selected_repository='owner/repo',
+            selected_branch='main',
+            git_provider=ProviderType.GITHUB,
+            tags=tags,
+        )
+        self.mock_app_conversation_info_service.get_app_conversation_info = AsyncMock(
+            return_value=source
+        )
+        self.service._seed_sandbox_profiles = AsyncMock()
+        self.service._process_pending_messages = AsyncMock()
+        requested_sandbox_ids: list[str | None] = []
+
+        async def wait_for_sandbox(task, profile_sandbox=None):
+            requested_sandbox_ids.append(task.request.sandbox_id)
+            task.sandbox_id = self.mock_sandbox.id
+            yield task
+
+        self.service._wait_for_sandbox_start = wait_for_sandbox
+        return source, requested_sandbox_ids
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_in_the_same_workspace_uses_the_source_conversations_folder(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """A 'same' start runs in the source's sandbox and folder with its
+        repository, whatever folder the grouping strategy would pick."""
+        # Arrange
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        source, requested_sandbox_ids = self._arrange_source_conversation(
+            {ARCHIVE_WORKSPACE_PATH_TAG_KEY: '/workspace/project'}
+        )
+
+        # Act
+        async for _ in self.service._start_app_conversation(
+            AppConversationStartRequest(
+                source_conversation_id=source.id,
+                sandbox_workspace=SandboxWorkspace.SAME,
+            )
+        ):
+            pass
+
+        # Assert
+        assert requested_sandbox_ids == ['source-sandbox']
+        assert (
+            mock_remote_workspace_class.call_args.kwargs['working_dir']
+            == '/workspace/project'
+        )
+        saved_info = self.mock_app_conversation_info_service.save_app_conversation_info.call_args[
+            0
+        ][0]
+        assert saved_info.selected_repository == 'owner/repo'
+        assert saved_info.selected_branch == 'main'
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_in_a_new_workspace_gets_its_own_folder_without_grouping(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """A 'new' start gets a folder of its own in the source's sandbox even
+        when the grouping strategy shares the sandbox's base folder."""
+        # Arrange
+        conversation_id = uuid4()
+        self._arrange_start_app_conversation(
+            conversation_id, mock_conversation_info_class, mock_remote_workspace_class
+        )
+        self.mock_user.sandbox_grouping_strategy = SandboxGroupingStrategy.NO_GROUPING
+        source, requested_sandbox_ids = self._arrange_source_conversation(
+            {ARCHIVE_WORKSPACE_PATH_TAG_KEY: '/test/workspace'}
+        )
+
+        # Act
+        async for _ in self.service._start_app_conversation(
+            AppConversationStartRequest(
+                conversation_id=conversation_id,
+                source_conversation_id=source.id,
+                sandbox_workspace=SandboxWorkspace.NEW,
+            )
+        ):
+            pass
+
+        # Assert
+        assert requested_sandbox_ids == ['source-sandbox']
+        assert (
+            mock_remote_workspace_class.call_args.kwargs['working_dir']
+            == f'/test/workspace/{conversation_id.hex}'
+        )
+        saved_info = self.mock_app_conversation_info_service.save_app_conversation_info.call_args[
+            0
+        ][0]
+        assert saved_info.selected_repository == 'owner/repo'
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_in_the_same_workspace_fails_when_its_folder_is_not_recorded(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """Without a recorded folder the start fails instead of guessing one."""
+        # Arrange
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        source, _ = self._arrange_source_conversation({})
+
+        # Act
+        tasks = [
+            task
+            async for task in self.service._start_app_conversation(
+                AppConversationStartRequest(
+                    source_conversation_id=source.id,
+                    sandbox_workspace=SandboxWorkspace.SAME,
+                )
+            )
+        ]
+
+        # Assert
+        assert tasks[-1].status == AppConversationStartTaskStatus.ERROR
+        assert 'workspace' in tasks[-1].detail
+        self.mock_httpx_client.post.assert_not_awaited()
+
+    async def test_start_from_an_unknown_source_conversation_is_rejected(self):
+        """A source the caller cannot read stops the start before any sandbox."""
+        # Arrange
+        self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
+        self.mock_app_conversation_info_service.get_app_conversation_info = AsyncMock(
+            return_value=None
+        )
+
+        # Act
+        with pytest.raises(HTTPException) as exc_info:
+            async for _ in self.service._start_app_conversation(
+                AppConversationStartRequest(
+                    source_conversation_id=uuid4(),
+                    sandbox_workspace=SandboxWorkspace.SAME,
+                )
+            ):
+                pass
+
+        # Assert
+        assert exc_info.value.status_code == 400
+        assert 'Source conversation not found' in exc_info.value.detail
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
@@ -7668,6 +7948,58 @@ class TestLiveStatusAppConversationService:
             pass
 
         assert seen == [AgentProfileSandboxSpec(spec_id=None)]
+
+    @pytest.mark.asyncio
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    async def test_start_groups_by_the_strategy_of_the_launched_profile(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """The launch's profile snapshot supplies the grouping strategy: the
+        sandbox lookup receives it and the workspace is nested under the
+        conversation, whatever the member saved in Application settings."""
+        conversation_id = uuid4()
+        self._arrange_start_app_conversation(
+            conversation_id, mock_conversation_info_class, mock_remote_workspace_class
+        )
+        self.service._seed_sandbox_profiles = AsyncMock()
+        self.service._process_pending_messages = AsyncMock()
+        user = _TestUserInfo(
+            id='test_user_123',
+            sandbox_grouping_strategy=SandboxGroupingStrategy.NO_GROUPING,
+            active_agent_profile_sandbox_grouping_strategy=(
+                SandboxGroupingStrategy.GROUP_BY_NEWEST
+            ),
+        )
+        user.agent_settings = OpenHandsAgentSettings(llm=LLM(model='gpt-4'))
+        self.mock_user_context.get_user_info = AsyncMock(return_value=user)
+        seen: list[AgentProfileSandboxSpec | None] = []
+
+        async def wait_for_sandbox(task, profile_sandbox=None):
+            seen.append(profile_sandbox)
+            task.sandbox_id = self.mock_sandbox.id
+            yield task
+
+        self.service._wait_for_sandbox_start = wait_for_sandbox
+
+        async for _ in self.service._start_app_conversation(
+            AppConversationStartRequest(conversation_id=conversation_id)
+        ):
+            pass
+
+        assert seen == [
+            AgentProfileSandboxSpec(
+                spec_id=None, grouping_strategy=SandboxGroupingStrategy.GROUP_BY_NEWEST
+            )
+        ]
+        assert (
+            mock_remote_workspace_class.call_args.kwargs['working_dir']
+            == f'/test/workspace/{conversation_id.hex}'
+        )
 
     @pytest.mark.asyncio
     async def test_configure_llm_and_mcp_with_custom_remote_servers(self):

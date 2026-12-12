@@ -5,6 +5,18 @@ from datetime import timezone
 from typing import Any, Optional
 from uuid import UUID
 
+from openhands.sdk.llm.llm import LLM
+from openhands.sdk.llm.utils.openhands_provider import is_openhands_proxy_base_url
+from openhands.sdk.settings import (
+    AgentSettingsConfig,
+    ConversationSettings,
+    apply_agent_settings_diff,
+)
+from openhands.sdk.tool.defaults import (
+    RETIRED_TOOL_SWITCHES,
+    fold_retired_tool_switches,
+    resolve_tool_specs,
+)
 from pydantic import SecretStr
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -30,20 +42,12 @@ from openhands.app_server.settings.settings_models import (
     agent_llm,
     normalize_marketplaces,
 )
+from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.utils.llm import is_openhands_model
 from openhands.app_server.utils.logger import openhands_logger as logger
-from openhands.sdk.llm.llm import LLM
-from openhands.sdk.llm.utils.openhands_provider import is_openhands_proxy_base_url
-from openhands.sdk.settings import (
-    AgentSettingsConfig,
-    ConversationSettings,
-    apply_agent_settings_diff,
-)
-from openhands.sdk.tool.defaults import (
-    RETIRED_TOOL_SWITCHES,
-    fold_retired_tool_switches,
-    resolve_tool_specs,
-)
 from server import constants
 from server.constants import (
     DEFAULT_V1_ENABLED,
@@ -61,6 +65,10 @@ from server.routes.org_models import (
     OrgMemberSettingsUpdate,
     OrgUpdate,
     OrphanedUserError,
+)
+from storage.agent_profile_resolution import (
+    check_org_default_provider_connection,
+    org_default_provider_connection_id,
 )
 from storage.daily_sandbox_usage import DailySandboxUsage
 from storage.database import a_session_maker
@@ -576,6 +584,38 @@ class OrgStore:
         )
 
     @staticmethod
+    def _check_verification_transition(org: Org, update_data: OrgUpdate) -> None:
+        """Refuse an admin update that leaves "Require confirmation" locking nothing.
+
+        The requirement uses the org's own ``confirmation_mode`` and
+        ``security_analyzer`` as the floor, so it needs confirmation on. Only an
+        admin update that *asserts* the switch on, or that sets
+        ``confirmation_mode``, is checked, after both are applied to ``org`` (one
+        PATCH may turn both on together). Version upgrades, repairs and other
+        internal writes never pass through here.
+
+        A row already inconsistent (switch on, confirmation off, e.g. written
+        directly) imposes no floor on readers (``requirement_from_org_settings``
+        returns None) and stays writable: updates that touch neither key go
+        through, and turning the switch off is always allowed.
+        """
+        if org.require_verification_confirmation is not True:
+            return
+        diff = update_data.conversation_settings_diff or {}
+        asserts_switch = update_data.require_verification_confirmation is True
+        sets_confirmation = 'confirmation_mode' in diff or any(
+            edit.path == ['conversation_settings', 'confirmation_mode']
+            for edit in (update_data.settings_edits or [])
+        )
+        if not (asserts_switch or sets_confirmation):
+            return
+        conversation = _load_persisted_conversation_settings(
+            dict(org.conversation_settings or {})
+        )
+        if conversation.confirmation_mode is not True:
+            raise VerificationRequirementError(ADMIN_VERIFICATION_REQUIRED_MESSAGE)
+
+    @staticmethod
     async def update_org(
         org_id: UUID,
         update_data: OrgUpdate,
@@ -749,14 +789,20 @@ class OrgStore:
                 setattr(org, key, value)
 
         if update_data is not None and update_data.agent_settings_diff is not None:
+            previous_connection_id = org_default_provider_connection_id(
+                org.agent_settings
+            )
             org.agent_settings = OrgStore._apply_agent_diff(
                 org.agent_settings, update_data.agent_settings_diff
             ).model_dump(mode='json', exclude_unset=True)
+            check_org_default_provider_connection(org, previous_connection_id)
         if defaults is not None and defaults.conversation_settings_diff is not None:
             org.conversation_settings = apply_settings_edit(
                 OrgStore.get_conversation_settings_from_org(org),
                 defaults.conversation_settings_diff,
             ).model_dump(mode='json', exclude_unset=True)
+        if defaults is not None:
+            OrgStore._check_verification_transition(org, defaults)
         return org, old_name
 
     @staticmethod

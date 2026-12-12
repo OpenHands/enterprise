@@ -15,6 +15,7 @@ from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.user_auth.user_auth import AuthType
 from server.auth.auth_error import AuthError, TokenRefreshError
 from server.auth.saas_user_auth import SaasUserAuth
+from server.auth.terms_of_service import CLOUD_LEGAL_DOCUMENT_VERSIONS
 from server.auth.user.default_user_authorizer import DefaultUserAuthorizer
 from server.auth.user.user_authorizer import UserAuthorizationResponse, UserAuthorizer
 from server.licensing.limits import UserLimitReachedError
@@ -2964,6 +2965,7 @@ async def test_accept_tos_tracks_only_first_signup_with_validated_entry(mock_req
     mock_request.json = AsyncMock(
         return_value={
             'redirect_url': '/offline',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
             'signup_entry_source': 'local_canvas',
             'utm_source': 'newsletter',
         }
@@ -3024,7 +3026,12 @@ async def test_accept_tos_stores_timezone_naive_datetime(mock_request):
     mock_user_auth.refresh_token = SecretStr('test_refresh_token')
     mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'http://example.com'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': 'http://example.com',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
 
     with (
         patch(
@@ -3077,7 +3084,12 @@ async def test_accept_tos_preserves_offline_flow_redirect(mock_request):
     mock_user_auth.refresh_token = SecretStr('test_refresh_token')
     mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': offline_redirect_url})
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': offline_redirect_url,
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
 
     mock_get_post_auth_redirect = AsyncMock(return_value='http://example.com/install')
 
@@ -3146,7 +3158,12 @@ async def test_accept_tos_succeeds_for_oauth_v2_cookie_session_without_tokens(
     mock_user_auth.access_token_expires_at = None
     mock_user_auth.idp_refresh_token_expires_at = None
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'http://example.com'})
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': 'http://example.com',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
 
     with (
         patch(

@@ -1,6 +1,7 @@
 """The one generic editor drives scalar, list, and reset semantics."""
 
 import pytest
+from openhands.sdk.settings import ConversationSettings
 from pydantic import BaseModel, Field, ValidationError
 
 from openhands.app_server.settings.settings_editor import (
@@ -8,7 +9,6 @@ from openhands.app_server.settings.settings_editor import (
     effective_settings,
     sparse_member_overlay,
 )
-from openhands.sdk.settings import ConversationSettings
 
 
 class _Record(BaseModel):
@@ -142,8 +142,9 @@ def test_list_operations_preserve_order_and_remove_only_matching_items():
 
 
 def test_agent_map_removal_survives_sdk_merge_without_pinning_siblings():
-    from openhands.app_server.settings.settings_editor import retain_changed_leaves
     from openhands.sdk.settings import OpenHandsAgentSettings, apply_agent_settings_diff
+
+    from openhands.app_server.settings.settings_editor import retain_changed_leaves
 
     parent = OpenHandsAgentSettings(
         llm={'model': 'gpt-5.6', 'litellm_extra_body': {'keep': 1, 'delete_me': 2}}

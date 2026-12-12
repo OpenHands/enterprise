@@ -4,15 +4,15 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
+from openhands.sdk.settings import ConversationSettings, validate_agent_settings
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
-from sqlalchemy import JSON, DateTime, String, func
+from sqlalchemy import JSON, DateTime, String, false, func
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from openhands.app_server.settings.meta_profiles import OrgMetaProfiles
 from openhands.app_server.settings.settings_editor import SettingsOperation
 from openhands.app_server.settings.settings_models import SharedSettings
-from openhands.sdk.settings import ConversationSettings, validate_agent_settings
 from server.constants import DEFAULT_BILLING_MARGIN
 from storage.base import Base
 from storage.encrypt_utils import EncryptedJSON, decrypt_value, encrypt_value
@@ -142,6 +142,16 @@ class Org(Base):
     # Source of truth for BYOR/OpenHands LLM key export entitlement.
     # Set by completed billing sessions or when positive org credits are detected.
     byor_export_enabled: Mapped[bool] = mapped_column(nullable=False, default=False)
+    # Org Admin switch "Require confirmation" (Organization Defaults >
+    # Verification), off by default. While on, the org's own
+    # ``conversation_settings.confirmation_mode`` / ``security_analyzer`` are a
+    # floor no member's settings may weaken (see
+    # ``openhands.app_server.settings.verification_requirement``). A column,
+    # not a key in ``conversation_settings``, so the member merge and the
+    # org-default fan-out to member rows can never carry it.
+    require_verification_confirmation: Mapped[bool] = mapped_column(
+        nullable=False, server_default=false()
+    )
     # NULL inherits the deployment-wide daily sandbox limit.
     # Set to -1 to exempt this org from daily sandbox limits entirely
     # (for paying SaaS customers). Any other integer is the org-specific limit.

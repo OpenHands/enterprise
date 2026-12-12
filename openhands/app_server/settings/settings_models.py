@@ -20,6 +20,24 @@ from typing import Annotated, Any, Literal, Sequence
 
 from fastmcp.mcp_config import MCPConfig
 from fastmcp.mcp_config import MCPConfig as SDKMCPConfig
+from openhands.sdk.llm import LLM
+from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
+from openhands.sdk.settings import (
+    ACPAgentSettings,
+    AgentSettingsConfig,
+    ConversationSettings,
+    OpenHandsAgentSettings,
+    apply_agent_settings_diff,
+    default_agent_settings,
+    validate_agent_settings,
+)
+from openhands.sdk.tool import Tool
+from openhands.sdk.tool.defaults import (
+    RETIRED_TOOL_SWITCHES,
+    drop_retired_tool_switches,
+    fold_retired_tool_switches,
+)
+from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -40,24 +58,9 @@ from openhands.app_server.settings.settings_editor import (
     SettingsEdit,
     apply_settings_edit,
 )
-from openhands.sdk.llm import LLM
-from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
-from openhands.sdk.settings import (
-    ACPAgentSettings,
-    AgentSettingsConfig,
-    ConversationSettings,
-    OpenHandsAgentSettings,
-    apply_agent_settings_diff,
-    default_agent_settings,
-    validate_agent_settings,
+from openhands.app_server.settings.verification_requirement import (
+    OrgVerificationRequirement,
 )
-from openhands.sdk.tool import Tool
-from openhands.sdk.tool.defaults import (
-    RETIRED_TOOL_SWITCHES,
-    drop_retired_tool_switches,
-    fold_retired_tool_switches,
-)
-from openhands.sdk.utils.pydantic_secrets import REDACTED_SECRET_VALUE
 
 logger = logging.getLogger(__name__)
 
@@ -790,7 +793,9 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_scope',
         'active_agent_profile_secret_refs',
         'active_agent_profile_sandbox_spec_id',
+        'active_agent_profile_sandbox_grouping_strategy',
         'org_user_managed_mcp_server_names',
+        'org_verification_requirement',
     ]
 )
 
@@ -845,10 +850,10 @@ class Settings(SharedSettings):
     conversation_settings: ConversationSettings = Field(
         default_factory=ConversationSettings
     )
-    # None means no org/user override is set — the effective strategy falls
-    # back to the deployment-configured default (see
-    # ``LiveStatusAppConversationServiceInjector.sandbox_grouping_strategy``),
-    # and ultimately to ``SandboxGroupingStrategy.NO_GROUPING``.
+    # The strategy a user saved in Application settings before it moved to
+    # Agent Profiles (OHE-4262). A new conversation no longer reads it (see
+    # ``active_agent_profile_sandbox_grouping_strategy``); it only rebuilds the
+    # archive path of a conversation that predates path pinning.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
     # The sandbox spec a user saved in Application settings before the setting
     # was removed (OHE-4264). Nothing reads it: a new sandbox takes its spec
@@ -881,12 +886,30 @@ class Settings(SharedSettings):
     # sandbox's spec matches the recorded provenance. Same non-persisted
     # contract.
     active_agent_profile_sandbox_spec_id: str | None = None
+    # The launched profile's grouping strategy
+    # (``AgentProfile.sandbox_grouping_strategy``), from the same snapshot.
+    # None falls back to the deployment-configured default (see
+    # ``LiveStatusAppConversationServiceInjector.sandbox_grouping_strategy``),
+    # and ultimately to ``SandboxGroupingStrategy.NO_GROUPING``. Same
+    # non-persisted contract.
+    active_agent_profile_sandbox_grouping_strategy: SandboxGroupingStrategy | None = (
+        None
+    )
     # Organization MCP server listings (OHE-3091) merged into the launch view's
     # ``mcp_config`` that each member connects to with a personal secret
     # (``managed_by='user'``). Conversation-start drops the ones whose
     # ``${NAME}`` references this member's secrets cannot satisfy. Same
     # non-persisted, launch-only contract as the profile fields above.
     org_user_managed_mcp_server_names: list[str] | None = None
+    # The floor an organization's *Require confirmation* (Organization Defaults
+    # > Verification) puts on ``conversation_settings.confirmation_mode`` /
+    # ``security_analyzer``; None when the org sets none. Filled by the SaaS
+    # settings store, which has already clamped ``conversation_settings`` to
+    # it. Clients read it to show the fields as required by the organization;
+    # conversation start re-checks the built request against it. Never
+    # persisted from here (the switch is an ``Org`` column) and ignored by
+    # ``update()``.
+    org_verification_requirement: OrgVerificationRequirement | None = None
 
     # True when this instance came from a resolve-requested load: its
     # agent_settings are the *effective* launch view (possibly an Agent

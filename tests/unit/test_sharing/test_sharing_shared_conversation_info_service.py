@@ -995,6 +995,62 @@ class TestSharedConversationInfoServiceWithSaasMetadata:
         # Assert
         assert page.items == []
 
+    @pytest.mark.asyncio
+    async def test_listing_returns_the_tags_of_a_conversation(
+        self,
+        app_service_with_saas,
+        async_session_with_saas,
+        test_user,
+        test_org,
+        org_member,
+    ):
+        """Org members get a listed conversation's tags, to filter and group by."""
+        # Arrange
+        await self._create_public_conversation(
+            app_service_with_saas,
+            async_session_with_saas,
+            test_user.id,
+            test_org.id,
+            tags={'team': 'core'},
+        )
+        service = SQLSharedConversationInfoService(
+            db_session=async_session_with_saas, viewer_user_id=org_member.id
+        )
+
+        # Act
+        page = await service.search_shared_conversation_info(test_org.id)
+
+        # Assert
+        assert page.items[0].tags == {'team': 'core'}
+
+    @pytest.mark.asyncio
+    async def test_anonymous_viewer_of_a_public_link_does_not_get_its_tags(
+        self,
+        app_service_with_saas,
+        async_session_with_saas,
+        test_user,
+        personal_workspace,
+    ):
+        """Tags stay out of the lookup by id, which needs no credentials."""
+        # Arrange
+        conversation_id = await self._create_public_conversation(
+            app_service_with_saas,
+            async_session_with_saas,
+            test_user.id,
+            personal_workspace.id,
+            tags={'team': 'core'},
+        )
+        service = SQLSharedConversationInfoService(
+            db_session=async_session_with_saas, viewer_user_id=None
+        )
+
+        # Act
+        result = await service.get_shared_conversation_info(conversation_id)
+
+        # Assert
+        assert result is not None
+        assert result.tags is None
+
 
 def _user_context_stub(user_id: str | None = None, error: Exception | None = None):
     """Build a ``get_user_context`` replacement for ``resolve_viewer_user_id``."""

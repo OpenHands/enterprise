@@ -8,7 +8,7 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import httpx
@@ -40,6 +40,7 @@ from openhands.app_server.app_conversation.app_conversation_router import (
     AgentServerContext,
     _consume_remaining,
     _finalize_sandbox_delete,
+    _mirror_upstream_status,
     _resolve_acp_agent_settings,
     _resolve_file_path,
     _stream_app_conversation_start,
@@ -325,6 +326,64 @@ async def test_update_app_conversation_returns_400_for_an_invalid_repository():
         )
 
     assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+
+
+class TestSandboxCredentials:
+    """An API key without sandbox access must not receive the session key."""
+
+    async def test_search_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = _make_mock_service(
+            search_return=AppConversationPage(items=[conversation])
+        )
+
+        # Act
+        result = await search_app_conversations(
+            app_conversation_service=service, sandbox_credentials_allowed=False
+        )
+
+        # Assert
+        assert result.items[0].id == conversation.id
+        assert result.items[0].session_api_key is None
+
+    async def test_batch_get_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = _make_mock_service(batch_get_return=[conversation, None])
+
+        # Act
+        result = await batch_get_app_conversations(
+            ids=[str(conversation.id), str(uuid4())],
+            app_conversation_service=service,
+            sandbox_credentials_allowed=False,
+        )
+
+        # Assert
+        assert result[0].id == conversation.id
+        assert result[0].session_api_key is None
+        assert result[1] is None
+
+    async def test_update_withholds_the_session_key(self):
+        # Arrange
+        conversation = _make_mock_app_conversation()
+        conversation.session_api_key = 'session-key'
+        service = MagicMock()
+        service.update_app_conversation = AsyncMock(return_value=conversation)
+
+        # Act
+        result = await update_app_conversation(
+            str(conversation.id),
+            AppConversationUpdateRequest(title='Renamed'),
+            app_conversation_service=service,
+            sandbox_credentials_allowed=False,
+        )
+
+        # Assert
+        assert result.id == conversation.id
+        assert result.session_api_key is None
 
 
 class _ServiceContext:
@@ -1790,6 +1849,104 @@ class TestConversationScopedConfigurationEndpoints:
 
         assert isinstance(request.secrets['STATIC_SECRET'], StaticSecret)
 
+    async def test_add_secrets_attaches_a_proxy_delivered_secret_as_a_placeholder(
+        self, monkeypatch
+    ):
+        # Arrange: the saved secret is proxy-delivered, so the user's secrets
+        # hold no value for it and the secret proxy service supplies a placeholder.
+        monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+        monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
+        conv_id = uuid4()
+        org_id = uuid4()
+        ctx = _make_agent_server_context(conv_id)
+        user_context = _make_user_context()
+        user_context.get_user_id = AsyncMock(return_value='user-1')
+        user_context.get_effective_org_id = AsyncMock(return_value=org_id)
+        launch_secrets = AsyncMock(
+            return_value={
+                'PROXIED_SECRET': StaticSecret(value=SecretStr('ohsp_placeholder'))
+            }
+        )
+        client = _make_httpx_client()
+
+        # Act
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            patch('server.secret_proxy.service.launch_secrets', launch_secrets),
+        ):
+            await add_conversation_secrets(
+                conversation_id=conv_id,
+                request=AddConversationSecretsRequest(secret_names=['PROXIED_SECRET']),
+                user_secrets=Secrets(custom_secrets={}),
+                user_context=user_context,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        # Assert
+        payload = client.post.await_args.kwargs['json']['secrets']
+        assert payload['PROXIED_SECRET']['value'] == 'ohsp_placeholder'
+        launch_secrets.assert_awaited_once_with(
+            user_id='user-1',
+            org_id=org_id,
+            org_only=False,
+            names=['PROXIED_SECRET'],
+            taken=(),
+            sandbox_id=ctx.sandbox.id,
+            conversation_id=conv_id,
+            sandbox_service=ANY,
+        )
+
+    @pytest.mark.parametrize(
+        'request_kwargs',
+        [
+            {'secret_names': ['GITLAB_TOKEN']},
+            {'secrets': {'GITLAB_TOKEN': 'synthetic-value'}},
+            {'secret_names': ['OPENHANDS_API_KEY']},
+            {'secrets': {'mcp_api_key': 'synthetic-value'}},
+        ],
+        ids=['saved-gitlab', 'inline-gitlab', 'saved-user-key', 'inline-mcp-key'],
+    )
+    async def test_add_secrets_returns_403_for_restricted_credentials(
+        self, request_kwargs
+    ):
+        conv_id = uuid4()
+        client = _make_httpx_client()
+        ctx = _make_agent_server_context(conv_id)
+        policy = AsyncMock(return_value=True)
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=ctx),
+            ),
+            patch(
+                'server.gitlab_relay.policy.gitlab_suppressed_for_sandbox',
+                new=policy,
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await add_conversation_secrets(
+                conversation_id=conv_id,
+                request=AddConversationSecretsRequest.model_validate(request_kwargs),
+                user_secrets=Secrets(custom_secrets={}),
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+        assert 'GITLAB_TOKEN' not in exc_info.value.detail
+        assert 'synthetic-value' not in exc_info.value.detail
+        policy.assert_awaited_once_with(ctx.sandbox.id)
+        client.post.assert_not_awaited()
+
     async def test_add_secrets_returns_404_for_unknown_saved_secret(self):
         client = _make_httpx_client()
 
@@ -2221,8 +2378,8 @@ class TestGitProxyEndpoints:
         assert 'paused' in exc_info.value.detail.lower()
 
     async def test_returns_502_when_runtime_returns_http_error(self):
-        """A 4xx/5xx from the runtime is folded into a 502 with the upstream
-        status code preserved in the detail."""
+        """An upstream 5xx is folded into a 502 with the upstream status code
+        preserved in the detail."""
         # Arrange
         conv_id = uuid4()
         ctx = _make_agent_server_context(conv_id)
@@ -2257,6 +2414,110 @@ class TestGitProxyEndpoints:
 
         assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
         assert '500' in exc_info.value.detail
+
+    @pytest.mark.parametrize('upstream_status', [400, 404, 413, 422])
+    async def test_mirrors_upstream_client_error_status(self, upstream_status):
+        """A client-caused agent-server error keeps its 4xx status.
+
+        ``/api/git/diff`` answers 400 for a missing or untracked file and for a
+        file over the 1 MiB cap. Folding those into 502 reported a gateway
+        failure that never happened and drove the production 5xx alert.
+        """
+        # Arrange
+        conv_id = uuid4()
+        ctx = _make_agent_server_context(conv_id)
+        bad_response = MagicMock()
+        bad_response.status_code = upstream_status
+        bad_response.text = '{"detail": "File does not exist: /workspace/project/x.py"}'
+        bad_response.raise_for_status = MagicMock(
+            side_effect=httpx.HTTPStatusError(
+                'boom',
+                request=MagicMock(),
+                response=bad_response,
+            ),
+        )
+        client = _make_get_httpx_client(get_return=bad_response)
+
+        # Act + Assert
+        with patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            '_get_agent_server_context',
+            new=AsyncMock(return_value=ctx),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await get_conversation_git_diff(
+                    conversation_id=conv_id,
+                    path='/workspace/project/x.py',
+                    ref=None,
+                    app_conversation_service=MagicMock(),
+                    sandbox_service=MagicMock(),
+                    sandbox_spec_service=MagicMock(),
+                    httpx_client=client,
+                )
+
+        assert exc_info.value.status_code == upstream_status
+        assert str(upstream_status) in exc_info.value.detail
+
+    @pytest.mark.parametrize('upstream_status', [401, 403])
+    async def test_agent_server_auth_errors_stay_502(self, upstream_status):
+        """A rejected session key is our fault, not the caller's.
+
+        Surfacing 401/403 would read as the end user being unauthorized (the
+        frontend has global 401/403 handlers), so those stay 502.
+        """
+        # Arrange
+        conv_id = uuid4()
+        ctx = _make_agent_server_context(conv_id)
+        bad_response = MagicMock()
+        bad_response.status_code = upstream_status
+        bad_response.text = '{"detail": "Invalid session API key"}'
+        bad_response.raise_for_status = MagicMock(
+            side_effect=httpx.HTTPStatusError(
+                'boom',
+                request=MagicMock(),
+                response=bad_response,
+            ),
+        )
+        client = _make_get_httpx_client(get_return=bad_response)
+
+        # Act + Assert
+        with patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            '_get_agent_server_context',
+            new=AsyncMock(return_value=ctx),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await get_conversation_git_diff(
+                    conversation_id=conv_id,
+                    path='/workspace/project/x.py',
+                    ref=None,
+                    app_conversation_service=MagicMock(),
+                    sandbox_service=MagicMock(),
+                    sandbox_spec_service=MagicMock(),
+                    httpx_client=client,
+                )
+
+        assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
+
+    @pytest.mark.parametrize(
+        ('upstream_status', 'expected'),
+        [
+            (400, 400),
+            (404, 404),
+            (409, 409),
+            (413, 413),
+            (422, 422),
+            (429, 429),
+            (401, 502),
+            (403, 502),
+            (500, 502),
+            (503, 502),
+        ],
+    )
+    def test_mirror_upstream_status_mapping(self, upstream_status, expected):
+        """Client errors are mirrored; auth rejections and server errors are
+        reported as a gateway failure."""
+        assert _mirror_upstream_status(upstream_status) == expected
 
     async def test_returns_502_when_runtime_unreachable(self):
         """A network-level RequestError is folded into a 502."""

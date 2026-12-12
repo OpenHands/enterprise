@@ -12,9 +12,16 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
-
-from openhands.app_server.user_auth import get_user_id
 from openhands.sdk.settings import ConversationSettings, OpenHandsAgentSettings
+
+from openhands.app_server.settings.provider_connections import (
+    ProviderConnectionNotFoundError,
+)
+from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
+from openhands.app_server.user_auth import get_user_id
 from server.licensing.limits import OrgLimitReachedError
 from server.routes.org_models import (
     CannotModifySelfError,
@@ -48,6 +55,7 @@ from server.routes.orgs import (
     org_conversation_service_dependency,
     org_router,
     remove_org_member,
+    update_org,
     update_org_defaults_settings,
     update_org_member,
 )
@@ -2003,6 +2011,92 @@ async def test_update_org_defaults_settings_forwards_through_org_service():
         user_id=TEST_USER_ID,
     )
     assert response.agent_settings.llm.model == 'openhands/claude-3.5-sonnet'
+
+
+_SYNTHETIC_INTERNAL_DETAIL = 'internal: org 7f3c row conversation_settings={...}'
+
+
+@pytest.mark.asyncio
+async def test_update_org_defaults_settings_verification_refusal_uses_static_detail():
+    """A Require-confirmation refusal returns 422 with fixed admin copy, never
+    the exception's own text."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_defaults_settings(
+                org_id=uuid.uuid4(),
+                settings=OrgUpdate(require_verification_confirmation=True),
+                user_id=TEST_USER_ID,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_update_org_verification_refusal_uses_static_detail():
+    """Same boundary on PATCH /api/organizations/{org_id}: 422, fixed copy, not
+    the 404 not-found mapping the ValueError base class would get."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org(
+                org_id=uuid.uuid4(),
+                update_data=OrgUpdate(
+                    conversation_settings_diff={'confirmation_mode': False}
+                ),
+                user_id=TEST_USER_ID,
+                settings_store=None,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_update_org_defaults_settings_missing_provider_connection_is_422():
+    """Linking the org default LLM to a connection that does not exist is a
+    422 naming the id, not the generic 500 database-failure mapping."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_defaults_settings(
+                org_id=uuid.uuid4(),
+                settings=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=TEST_USER_ID,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_update_org_missing_provider_connection_is_422():
+    """Same boundary on PATCH /api/organizations/{org_id}."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org(
+                org_id=uuid.uuid4(),
+                update_data=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=TEST_USER_ID,
+                settings_store=None,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
@@ -4458,6 +4552,36 @@ async def test_update_org_app_settings_zero_max_budget(
 
 
 @pytest.mark.asyncio
+async def test_update_org_app_settings_missing_provider_connection_is_422(
+    mock_app_with_get_user_id, mock_member_role
+):
+    """
+    GIVEN: The store refuses a default LLM linked to a missing connection
+    WHEN: POST /api/organizations/app is called
+    THEN: 422 naming the connection is returned, not the generic 500
+    """
+    with (
+        patch(
+            'server.auth.authorization.get_user_org_role',
+            AsyncMock(return_value=mock_member_role),
+        ),
+        patch(
+            'server.routes.orgs.OrgAppSettingsService.update_org_app_settings',
+            AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+        ),
+    ):
+        client = TestClient(mock_app_with_get_user_id)
+
+        response = client.post(
+            '/api/organizations/app',
+            json={'enable_proactive_conversation_starters': False},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in response.json()['detail']
+
+
+@pytest.mark.asyncio
 async def test_update_org_app_settings_not_found(
     mock_app_with_get_user_id, mock_member_role
 ):
@@ -4988,8 +5112,9 @@ async def test_user_usage_counts_conversations_in_the_requested_time_window(
 @pytest.mark.asyncio
 async def test_org_update_key_rotation_skips_acp_admin():
     """ACP settings have no ``llm``, so there is no managed key to rotate."""
-    from openhands.app_server.settings.settings_models import Settings
     from openhands.sdk.settings import ACPAgentSettings
+
+    from openhands.app_server.settings.settings_models import Settings
     from server.routes.orgs import _maybe_rotate_managed_key_for_org_update
 
     settings_store = MagicMock()

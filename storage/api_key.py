@@ -31,6 +31,9 @@ class ApiKey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     not_before: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Access level of the key (see ``server/auth/access_levels.py``). NULL
+    # means full access.
+    token_role: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Relationships
     org: Mapped['Org | None'] = relationship('Org', back_populates='api_keys')

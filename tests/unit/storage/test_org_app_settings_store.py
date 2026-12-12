@@ -672,3 +672,201 @@ async def test_app_settings_authorize_each_write_for_target_org(async_session_ma
         await session.commit()
         with pytest.raises(PermissionError):
             await update(budget)
+
+
+# ── Org default LLM: provider connection reference integrity ─────────────────
+
+_LINKED_LLM = {'model': 'anthropic/claude-3-5-sonnet', 'provider_connection_id': 'c1'}
+
+
+def _connections_blob(*connection_ids: str) -> dict:
+    from openhands.app_server.settings.provider_connections import (
+        ProviderConnection,
+        ProviderConnections,
+    )
+
+    connections = ProviderConnections()
+    for connection_id in connection_ids:
+        connections.create(
+            ProviderConnection(id=connection_id, display_name='S', api_key='sk-1')
+        )
+    return connections.model_dump(mode='json', context={'expose_secrets': True})
+
+
+async def _seed_org(async_session_maker, llm, *connection_ids, org_version=None):
+    from server.constants import ORG_SETTINGS_VERSION
+
+    async with async_session_maker() as session:
+        org = Org(
+            name=f'app-pc-{uuid.uuid4().hex[:8]}',
+            org_version=ORG_SETTINGS_VERSION if org_version is None else org_version,
+            agent_settings={'llm': llm},
+            provider_connections=_connections_blob(*connection_ids),
+        )
+        session.add(org)
+        await session.commit()
+        return org.id
+
+
+async def _unlink_and_delete_connection(async_session_maker, org_id):
+    """A competing request: unlink the default, delete the connection, commit."""
+    async with async_session_maker() as session:
+        org = await session.get(Org, org_id, with_for_update=True)
+        llm = dict(org.agent_settings['llm'])
+        llm.pop('provider_connection_id')
+        org.agent_settings = {**org.agent_settings, 'llm': llm}
+        org.provider_connections = _connections_blob()
+        await session.commit()
+
+
+async def _stored_llm(async_session_maker, org_id) -> dict:
+    async with async_session_maker() as session:
+        org = await session.get(Org, org_id)
+        return dict(org.agent_settings['llm'])
+
+
+@pytest.mark.asyncio
+async def test_update_after_competing_unlink_does_not_restore_the_link(
+    async_session_maker,
+):
+    """
+    GIVEN: The request has already loaded the org (as the service does to
+        resolve it), and a competing request then unlinks the default and
+        deletes the connection
+    WHEN: update_org_app_settings applies an unrelated agent_settings_diff
+    THEN: The diff is merged into the committed row, so the deleted link is
+        not written back from the instance loaded earlier
+    """
+    org_id = await _seed_org(async_session_maker, _LINKED_LLM, 'c1')
+
+    async with async_session_maker() as session:
+        store = OrgAppSettingsStore(db_session=session)
+        loaded = await store.get_org_by_id(org_id)
+        assert loaded.agent_settings['llm']['provider_connection_id'] == 'c1'
+
+        await _unlink_and_delete_connection(async_session_maker, org_id)
+
+        await store.update_org_app_settings(
+            org_id,
+            OrgAppSettingsUpdate(
+                agent_settings_diff={'llm': {'model': 'anthropic/claude-3-7-sonnet'}}
+            ),
+        )
+        await session.commit()
+
+    stored = await _stored_llm(async_session_maker, org_id)
+    assert stored['model'] == 'anthropic/claude-3-7-sonnet'
+    assert stored.get('provider_connection_id') is None
+
+
+@pytest.mark.asyncio
+async def test_version_repair_after_competing_unlink_does_not_restore_the_link(
+    async_session_maker,
+):
+    """
+    GIVEN: An org on the managed default that needs the version repair, already
+        loaded by this request, and a competing unlink + connection delete
+    WHEN: The repair runs
+    THEN: It rewrites the committed row, not the instance loaded earlier
+    """
+    from unittest.mock import AsyncMock, patch
+
+    from server.constants import ORG_SETTINGS_VERSION
+    from storage.org_store import OrgStore
+
+    org_id = await _seed_org(
+        async_session_maker,
+        {'model': 'openhands/claude-old', 'provider_connection_id': 'c1'},
+        'c1',
+        org_version=0,
+    )
+
+    async with async_session_maker() as session:
+        org = await session.get(Org, org_id)
+        assert org.agent_settings['llm']['provider_connection_id'] == 'c1'
+
+        await _unlink_and_delete_connection(async_session_maker, org_id)
+
+        with (
+            patch(
+                'storage.org_app_settings_store.is_litellm_enabled',
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(OrgStore, '_uses_managed_default_llm', return_value=True),
+            patch.object(
+                OrgStore,
+                '_deployment_default_llm',
+                return_value=(
+                    {'model': 'openhands/claude-new', 'base_url': None},
+                    None,
+                ),
+            ),
+        ):
+            repaired = await OrgAppSettingsStore(db_session=session).get_org_by_id(
+                org.id
+            )
+        await session.commit()
+
+    assert repaired.org_version == ORG_SETTINGS_VERSION
+    stored = await _stored_llm(async_session_maker, org_id)
+    assert stored['model'] == 'openhands/claude-new'
+    assert stored.get('provider_connection_id') is None
+
+
+@pytest.mark.asyncio
+async def test_update_rejects_default_linked_to_missing_connection(
+    async_session_maker,
+):
+    from openhands.app_server.settings.provider_connections import (
+        ProviderConnectionNotFoundError,
+    )
+
+    org_id = await _seed_org(
+        async_session_maker, {'model': 'anthropic/claude-3-5-sonnet'}, 'c1'
+    )
+
+    async with async_session_maker() as session:
+        with pytest.raises(ProviderConnectionNotFoundError) as exc_info:
+            await OrgAppSettingsStore(db_session=session).update_org_app_settings(
+                org_id,
+                OrgAppSettingsUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+            )
+        await session.rollback()
+
+    assert exc_info.value.connection_id == 'missing'
+    assert 'provider_connection_id' not in await _stored_llm(
+        async_session_maker, org_id
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('agent_settings_diff', 'expected_link'),
+    [
+        ({'llm': {'model': 'anthropic/claude-3-7-sonnet'}}, 'gone'),
+        ({'llm': {'provider_connection_id': 'gone'}}, 'gone'),
+        ({'llm': {'provider_connection_id': 'c1'}}, 'c1'),
+        ({'llm': {'provider_connection_id': None}}, None),
+    ],
+    ids=['unrelated-edit', 'same-dangling-link', 'relink', 'unlink'],
+)
+async def test_update_allows_editing_a_default_with_a_dangling_link(
+    async_session_maker, agent_settings_diff, expected_link
+):
+    org_id = await _seed_org(
+        async_session_maker,
+        {'model': 'anthropic/claude-3-5-sonnet', 'provider_connection_id': 'gone'},
+        'c1',
+    )
+
+    async with async_session_maker() as session:
+        result = await OrgAppSettingsStore(db_session=session).update_org_app_settings(
+            org_id, OrgAppSettingsUpdate(agent_settings_diff=agent_settings_diff)
+        )
+        await session.commit()
+
+    assert result is not None
+    stored = await _stored_llm(async_session_maker, org_id)
+    assert stored.get('provider_connection_id') == expected_link

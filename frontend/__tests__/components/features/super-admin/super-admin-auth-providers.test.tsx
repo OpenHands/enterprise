@@ -235,6 +235,7 @@ describe("Super Admin Auth Providers page", () => {
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_OKTA",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_OAUTH",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB",
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITLAB",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET_DATA_CENTER",
@@ -397,6 +398,43 @@ describe("Super Admin Auth Providers page", () => {
     expect(params.icon).toContain("<svg");
     expect(params.icon).toContain("#FFFFFF");
     expect(params.icon).not.toContain("currentColor");
+  });
+
+  it("creates a GitHub Enterprise provider with placeholder host and its own token secret", async () => {
+    const user = userEvent.setup();
+    const createAuthProvider = vi
+      .spyOn(authProvidersService, "createAuthProvider")
+      .mockResolvedValue({ ...GITHUB_PROVIDER, id: 11 });
+    renderAuthProvidersPage();
+    const dialog = await openCreateModal(user);
+
+    await selectProviderType(
+      user,
+      dialog,
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE",
+    );
+    await user.click(
+      within(dialog).getByTestId("super-admin-auth-provider-create-submit"),
+    );
+
+    await waitFor(() => expect(createAuthProvider).toHaveBeenCalledOnce());
+    const params = createAuthProvider.mock.calls[0][0];
+    expect(params).toEqual(
+      expect.objectContaining({
+        title: "Log in with GitHub Enterprise",
+        is_idp: true,
+        details: expect.objectContaining({
+          provider_type: "github",
+          client_id: "PLACEHOLDER",
+          authorization_url: "https://PLACEHOLDER/login/oauth/authorize",
+          token_url: "https://PLACEHOLDER/login/oauth/access_token",
+          userinfo_url: "https://PLACEHOLDER/api/v3/user",
+          scopes: ["repo", "user:email", "workflow"],
+          named_secret: "GITHUB_ENTERPRISE_TOKEN",
+        }),
+      }),
+    );
+    expect(params.icon).toContain("<svg");
   });
 
   it("creates a Bitbucket Cloud provider that requests the write scopes", async () => {
@@ -884,6 +922,7 @@ describe("Super Admin Auth Providers page without SSO in the license", () => {
     );
     expect(options).toEqual([
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB",
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITLAB",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET_DATA_CENTER",

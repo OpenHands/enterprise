@@ -17,29 +17,32 @@ def test_round_trip_preserves_org_ownership_and_credentials(
             test_database.server, test_database.name, direction, target
         )
 
-    migrate('downgrade', '233')
+    migrate('downgrade', '242')
     ids = [uuid.uuid4(), uuid.uuid4()]
     with engine.begin() as conn:
         for idx, org_id in enumerate(ids):
             conn.execute(
                 text("""INSERT INTO org (id, name, status, org_version,
                     agent_settings, conversation_settings, meta_profiles,
-                    byor_export_enabled, is_default, _llm_api_key)
+                    byor_export_enabled, is_default, _llm_api_key, require_verification_confirmation)
                     VALUES (:id, :name, 'active', 0, '{}', CAST(:conversation AS json),
-                    CAST(:router AS json), false, false, :credential)"""),
+                    CAST(:router AS json), false, false, :credential, :required)"""),
                 dict(
                     id=org_id,
                     name=str(org_id),
                     conversation=f'{{"max_iterations":{40 + idx}}}',
                     router='{"profiles":{},"active":null}' if idx else None,
                     credential=f'opaque-ciphertext-{idx}',
+                    required=bool(idx),
                 ),
             )
     migrate('upgrade', 'head')
     with engine.connect() as conn:
         for idx, org_id in enumerate(ids):
-            document, credential = conn.execute(
-                text('SELECT settings, _llm_api_key FROM org WHERE id = :id'),
+            document, credential, required = conn.execute(
+                text(
+                    'SELECT settings, _llm_api_key, require_verification_confirmation FROM org WHERE id = :id'
+                ),
                 {'id': org_id},
             ).one()
             assert document['conversation_settings'] == {'max_iterations': 40 + idx}
@@ -47,8 +50,10 @@ def test_round_trip_preserves_org_ownership_and_credentials(
                 {'profiles': {}, 'active': None} if idx else None
             )
             assert '_llm_api_key' not in document
+            assert 'require_verification_confirmation' not in document
+            assert required is bool(idx)
             assert credential == f'opaque-ciphertext-{idx}'
-    migrate('downgrade', '233')
+    migrate('downgrade', '242')
     with engine.connect() as conn:
         for idx, org_id in enumerate(ids):
             conversation, router, credential = conn.execute(
@@ -89,7 +94,7 @@ def test_upgrade_reconciles_colliding_sandbox_stamp(engine, test_database, old_s
         )
     migrate('upgrade', 'head')
     with engine.connect() as conn:
-        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '234'
+        assert conn.scalar(text('SELECT version_num FROM alembic_version')) == '243'
         assert conn.scalar(
             text(
                 "SELECT is_private FROM sandbox_spec_access WHERE sandbox_name = 'private'"

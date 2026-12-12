@@ -53,6 +53,8 @@ import { classifyBudgetOrCreditError, trackError } from "#/utils/error-handler";
 import { useReadConversationFile } from "#/hooks/mutation/use-read-conversation-file";
 import useMetricsStore from "#/stores/metrics-store";
 import { I18nKey } from "#/i18n/declaration";
+import { parseMarketplaceLoadError } from "#/utils/marketplace-load-error";
+import { useMarketplaceWarningStore } from "#/stores/marketplace-warning-store";
 import { useConversationHistory } from "#/hooks/query/use-conversation-history";
 import { setConversationState } from "#/utils/conversation-local-storage";
 
@@ -404,8 +406,17 @@ export function ConversationWebSocketProvider({
                 errorCode: errorEvent.code,
               },
             });
+            const marketplaceWarning = parseMarketplaceLoadError(errorEvent);
             const budgetErrorKey = getBudgetErrorMessageKey(errorEvent.detail);
-            if (budgetErrorKey) {
+            if (marketplaceWarning) {
+              // Non-fatal and kept apart from the error banner: it neither
+              // replaces nor clears the conversation's current error.
+              if (conversationId) {
+                useMarketplaceWarningStore
+                  .getState()
+                  .addMarketplaceWarning(conversationId, marketplaceWarning);
+              }
+            } else if (budgetErrorKey) {
               setErrorMessage(budgetErrorKey);
             } else {
               setErrorMessage(errorEvent.detail);
@@ -585,8 +596,17 @@ export function ConversationWebSocketProvider({
                 errorCode: errorEvent.code,
               },
             });
+            const marketplaceWarning = parseMarketplaceLoadError(errorEvent);
             const budgetErrorKey = getBudgetErrorMessageKey(errorEvent.detail);
-            if (budgetErrorKey) {
+            if (marketplaceWarning) {
+              // Non-fatal and kept apart from the error banner: it neither
+              // replaces nor clears the conversation's current error.
+              if (conversationId) {
+                useMarketplaceWarningStore
+                  .getState()
+                  .addMarketplaceWarning(conversationId, marketplaceWarning);
+              }
+            } else if (budgetErrorKey) {
               setErrorMessage(budgetErrorKey);
             } else {
               setErrorMessage(errorEvent.detail);

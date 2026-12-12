@@ -32,6 +32,12 @@ from openhands.app_server.user_auth.user_auth import (
     GitProviderSelection,
     UserAuth,
 )
+from server.auth.access_levels import (
+    SANDBOXES_CONNECT,
+    enforce_access_level,
+    has_scope,
+    narrow_permissions,
+)
 from server.auth.auth_error import (
     AuthError,
     BearerTokenError,
@@ -51,6 +57,7 @@ from server.auth.constants import (
     is_oauth_v2_login_enabled,
 )
 from server.auth.cookie_chunking import read_chunked_cookie
+from server.auth.terms_of_service import session_predates_current_tos
 from server.auth.token_manager import TokenManager
 from server.logger import logger
 from server.rate_limit import RateLimiter, create_redis_rate_limiter
@@ -167,6 +174,8 @@ class SaasUserAuth(UserAuth):
     api_key_org_id: UUID | None = None  # Org bound to the API key used for auth
     api_key_id: int | None = None
     api_key_name: str | None = None
+    # Access level of the API key; None means full access.
+    api_key_token_role: str | None = None
     # Organization context fields - populated lazily via get_org_info()
     _org_id: str | None = None
     _org_name: str | None = None
@@ -193,6 +202,9 @@ class SaasUserAuth(UserAuth):
 
     def is_service_account(self) -> bool:
         return self.account_type == ACCOUNT_TYPE_SERVICE
+
+    def allows_sandbox_credentials(self) -> bool:
+        return has_scope(self.api_key_token_role, SANDBOXES_CONNECT)
 
     def get_api_key_org_id(self) -> UUID | None:
         """Get the organization ID bound to the API key used for authentication.
@@ -1136,6 +1148,20 @@ class SaasUserAuth(UserAuth):
             git_provider=provider_type, git_provider_id=provider.id
         )
 
+    async def get_git_access_error(
+        self, repository: str, git_provider: ProviderType | None
+    ) -> str | None:
+        if not self.is_service_account():
+            return None
+        from server.services.service_account_git_connection_service import (
+            ServiceAccountGitConnectionService,
+        )
+
+        connected = next(iter(await self._get_all_provider_tokens() or {}), None)
+        return ServiceAccountGitConnectionService.access_error(
+            repository, git_provider, connected
+        )
+
     async def get_provider_tokens(
         self, git_provider_id: int | None = None
     ) -> PROVIDER_TOKEN_TYPE | None:
@@ -1191,6 +1217,26 @@ class SaasUserAuth(UserAuth):
     async def _get_all_provider_tokens(self) -> PROVIDER_TOKEN_TYPE | None:
         logger.debug('saas_user_auth_get_provider_tokens')
         if self.provider_tokens is not None:
+            return self.provider_tokens
+        if self.is_service_account():
+            from server.services.service_account_git_connection_service import (
+                ServiceAccountGitConnectionError,
+                ServiceAccountGitConnectionService,
+            )
+
+            org_id = await self.get_effective_org_id()
+            try:
+                managed = (
+                    await ServiceAccountGitConnectionService().get_provider_token(
+                        org_id, UUID(self.user_id)
+                    )
+                    if org_id is not None
+                    else None
+                )
+            except ServiceAccountGitConnectionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            managed_tokens = {managed[0]: managed[1]} if managed else {}
+            self.provider_tokens = MappingProxyType(managed_tokens)
             return self.provider_tokens
         if self.oauth_v2_cookie:
             return await self._v2_get_provider_tokens()
@@ -1400,6 +1446,8 @@ class SaasUserAuth(UserAuth):
             if role_name:
                 role_permissions = get_role_permissions(role_name)
                 permissions = [p.value for p in role_permissions]
+            if self.api_key_token_role is not None:
+                permissions = narrow_permissions(self.api_key_token_role, permissions)
 
             # Cache the results
             self._org_id = str(effective_org_id)
@@ -1554,6 +1602,8 @@ async def _require_active_user(
             or issued_at <= user.credentials_revoked_at.timestamp()
         ):
             raise AuthError('Session has been revoked; sign in again')
+    if cookie and session_predates_current_tos(issued_at):
+        raise AuthError('The terms of service changed; sign in again')
     return user
 
 
@@ -1609,6 +1659,10 @@ async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
                 },
             )
             return None
+        if validation_result.token_role is not None:
+            enforce_access_level(
+                request, validation_result.token_role, validation_result.key_id
+            )
         # API-key auth is intentionally decoupled from the Keycloak offline
         # session: we do NOT load an offline token or refresh here. A valid API
         # key alone authenticates the request. Any provider/access token needed
@@ -1623,8 +1677,12 @@ async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
             api_key_org_id=validation_result.org_id,
             api_key_id=validation_result.key_id,
             api_key_name=validation_result.key_name,
+            api_key_token_role=validation_result.token_role,
             _active_user_validated=True,
         )
+    except HTTPException:
+        # The key is valid but its access level refuses this route.
+        raise
     except Exception as exc:
         raise BearerTokenError from exc
 

@@ -146,6 +146,31 @@ interface ResolvedSource extends SettingsSourceConfig {
   filteredSchema: SettingsSchema | null;
 }
 
+/** A copy of ``payload`` without the given dotted keys (``a.b`` → ``payload.a.b``). */
+function omitDottedKeys(
+  payload: Record<string, unknown>,
+  keys: ReadonlySet<string> | undefined,
+): Record<string, unknown> {
+  if (!keys || keys.size === 0) return payload;
+  const nestedKeys = new Map<string, Set<string>>();
+  keys.forEach((key) => {
+    const [head, ...rest] = key.split(".");
+    const tails = nestedKeys.get(head) ?? new Set<string>();
+    tails.add(rest.join("."));
+    nestedKeys.set(head, tails);
+  });
+  return Object.fromEntries(
+    Object.entries(payload).flatMap(([head, value]): [string, unknown][] => {
+      const tails = nestedKeys.get(head);
+      if (!tails) return [[head, value]];
+      if (tails.has("")) return [];
+      if (!value || typeof value !== "object") return [[head, value]];
+      const nested = omitDottedKeys(value as Record<string, unknown>, tails);
+      return Object.keys(nested).length > 0 ? [[head, nested]] : [];
+    }),
+  );
+}
+
 /**
  * A generic SDK-schema–driven settings page that renders fields from one or
  * more schema sections.
@@ -178,6 +203,7 @@ export function SdkSectionPage({
   trailingActions,
   testId = "sdk-section-settings-screen",
   loadingSkeleton,
+  lockedFieldKeys,
 }: {
   settingsSources: SettingsSourceConfig[];
   scope?: SettingsScope;
@@ -233,6 +259,12 @@ export function SdkSectionPage({
   testId?: string;
   /** Override the default LLM-style input grid while settings/schema load. */
   loadingSkeleton?: React.ReactNode;
+  /**
+   * Field keys someone else decides (e.g. the org's "Require confirmation"):
+   * shown disabled with their current values and never sent on save, not
+   * even as the view-reset default, so the server keeps what it has.
+   */
+  lockedFieldKeys?: ReadonlySet<string>;
 }) {
   const { t } = useTranslation();
   const { mutate: saveSettings, isPending } = useSaveSettings(scope);
@@ -476,6 +508,7 @@ export function SdkSectionPage({
 
   const handleFieldChange = React.useCallback(
     (fieldKey: string, nextValue: string | boolean) => {
+      if (lockedFieldKeys?.has(fieldKey)) return;
       const sourceKey = fieldKeyToSource.get(fieldKey);
       if (!sourceKey) return;
       setValuesBySource((prev) => ({
@@ -495,7 +528,7 @@ export function SdkSectionPage({
         return { ...prev, [sourceKey]: dirty };
       });
     },
-    [fieldKeyToSource, initialValuesBySource],
+    [fieldKeyToSource, initialValuesBySource, lockedFieldKeys],
   );
 
   const handleError = React.useCallback(
@@ -529,7 +562,11 @@ export function SdkSectionPage({
           for (const field of schema.sections.flatMap(
             (section) => section.fields,
           )) {
-            if (!usesEditor(src.settingsSource, field.key)) continue;
+            if (
+              !usesEditor(src.settingsSource, field.key) ||
+              lockedFieldKeys?.has(field.key)
+            )
+              continue;
             const path = [src.settingsSource, ...field.key.split(".")];
             if (sourceDirty[field.key])
               edits.push({
@@ -540,11 +577,14 @@ export function SdkSectionPage({
           }
           continue;
         }
-        const diff = buildSdkSettingsPayloadForView(
-          schema,
-          sourceValues,
-          sourceDirty,
-          view,
+        const diff = omitDottedKeys(
+          buildSdkSettingsPayloadForView(
+            schema,
+            sourceValues,
+            sourceDirty,
+            view,
+          ) as Record<string, unknown>,
+          lockedFieldKeys,
         );
         if (Object.keys(diff).length > 0) {
           const diffKey = PAYLOAD_DIFF_KEY[src.settingsSource];
@@ -672,6 +712,7 @@ export function SdkSectionPage({
                       value={sourceValues[field.key]}
                       isDisabled={
                         isReadOnly ||
+                        lockedFieldKeys?.has(field.key) ||
                         Boolean(
                           usesEditor(src.settingsSource, field.key) &&
                           blocked(src.settingsSource, field.key),

@@ -1,0 +1,384 @@
+"""The organization audit log through HTTP and real PostgreSQL storage.
+
+Org secrets are changed through their own routes and the result is read back
+from ``GET /api/organizations/{org_id}/audit-events``, so every test checks
+what an Admin opening the audit log would see.
+"""
+
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import text
+
+from openhands.app_server.services.jwt_service import JwtService
+from openhands.app_server.user_auth import get_user_id
+from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.utils.encryption_key import EncryptionKey
+from server.auth.saas_user_auth import SaasUserAuth
+from server.routes import audit_events
+from server.routes.org_secrets import org_secrets_router
+from storage.org_secrets_store import OrgSecretsStore
+
+USER_ID = str(uuid4())
+SECRET_VALUE = 'canary-secret-value'
+DESCRIPTION = 'canary-description'
+
+
+@pytest.fixture
+async def audit(monkeypatch, async_session_maker, create_org):
+    """An org whose Admin signs in with a browser session, the audit log on."""
+    for module in ('org_secrets_store', 'audit_event_store', 'org_store'):
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    jwt = JwtService(
+        keys=[EncryptionKey(kid='test', key=SecretStr('test-key'), active=True)]
+    )
+    monkeypatch.setattr(
+        OrgSecretsStore,
+        'get_instance',
+        AsyncMock(side_effect=lambda org_id: OrgSecretsStore(org_id, jwt)),
+    )
+    org = create_org()
+    role = MagicMock()
+    role.name = 'admin'
+    role_lookup = AsyncMock(return_value=role)
+    monkeypatch.setattr('server.auth.authorization.get_user_org_role', role_lookup)
+    monkeypatch.setattr('server.services.audit_service.get_user_org_role', role_lookup)
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_email = AsyncMock(return_value='alice@acme.org')
+    user_auth.is_service_account.return_value = False
+    monkeypatch.setattr(
+        'server.services.audit_service.get_user_auth',
+        AsyncMock(return_value=user_auth),
+    )
+    flag = AsyncMock(return_value=True)
+    monkeypatch.setattr(audit_events.feature_flag_service, 'resolve', flag)
+    app = FastAPI()
+    app.include_router(org_secrets_router)
+    app.include_router(audit_events.audit_events_router)
+    app.dependency_overrides[get_user_id] = lambda: USER_ID
+    with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
+        yield SimpleNamespace(
+            client=client,
+            role=role,
+            user_auth=user_auth,
+            flag=flag,
+            session_maker=async_session_maker,
+            base=f'/api/organizations/{org.id}',
+        )
+
+
+@pytest.fixture
+def audit_stream(caplog):
+    """Lines of the audit stdout stream, whose logger does not propagate."""
+    logger = logging.getLogger('audit')
+    logger.addHandler(caplog.handler)
+    yield caplog
+    logger.removeHandler(caplog.handler)
+
+
+def _create_secret(audit, name='STRIPE_KEY', description=None):
+    response = audit.client.post(
+        f'{audit.base}/secrets',
+        json={'name': name, 'value': SECRET_VALUE, 'description': description},
+    )
+    assert response.status_code == 201, response.text
+
+
+def _replace_value(audit, name, value, request_id=None):
+    url = f'{audit.base}/secrets/{name}'
+    payload = {
+        'value': value,
+        'expected_version': audit.client.get(f'{url}/version').json()['version'],
+        'request_id': request_id or str(uuid4()),
+    }
+    return payload, audit.client.put(f'{url}/value', json=payload)
+
+
+def _events(audit):
+    """The org's audit events, newest first."""
+    response = audit.client.get(f'{audit.base}/audit-events')
+    assert response.status_code == 200, response.text
+    return response.json()['items']
+
+
+def _actions(audit):
+    return [event['action'] for event in _events(audit)]
+
+
+@pytest.mark.asyncio
+async def test_creating_a_secret_records_who_did_it_and_from_where(audit):
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (event,) = _events(audit)
+    del event['event_id'], event['occurred_at']
+    assert event == {
+        'action': 'org.secret.created',
+        'category': 'secret',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': USER_ID,
+        'actor_email': 'alice@acme.org',
+        'actor_role': 'admin',
+        'auth_method': 'session',
+        'target_type': 'org_secret',
+        'target_id': 'STRIPE_KEY',
+        'target_name': 'STRIPE_KEY',
+        'changes': [],
+        'metadata': {},
+        'ip': 'testclient',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_editing_a_secret_records_what_changed(audit):
+    # Arrange
+    _create_secret(audit, description=DESCRIPTION)
+
+    # Act
+    audit.client.put(
+        f'{audit.base}/secrets/STRIPE_KEY',
+        json={'name': 'STRIPE_LIVE_KEY', 'description': 'rotated quarterly'},
+    )
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.updated'
+    assert event['target_name'] == 'STRIPE_LIVE_KEY'
+    assert event['changes'] == [
+        {'field': 'name', 'old': 'STRIPE_KEY', 'new': 'STRIPE_LIVE_KEY'},
+        {'field': 'description'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_a_secret_unchanged_records_nothing(audit):
+    # Arrange
+    _create_secret(audit, description=DESCRIPTION)
+
+    # Act: what the settings form sends when only the value field was touched.
+    response = audit.client.put(
+        f'{audit.base}/secrets/STRIPE_KEY',
+        json={'name': 'STRIPE_KEY', 'description': DESCRIPTION},
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert _actions(audit) == ['org.secret.created']
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_value_records_the_version_change(audit):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    payload, response = _replace_value(audit, 'STRIPE_KEY', 'next-value')
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.value_replaced'
+    assert event['changes'] == [
+        {
+            'field': 'value_version',
+            'old': payload['expected_version'],
+            'new': response.json()['version'],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_retried_value_replacement_is_recorded_once(audit):
+    # Arrange
+    _create_secret(audit)
+    payload, _ = _replace_value(audit, 'STRIPE_KEY', 'next-value')
+
+    # Act: the same request again, as after a lost response.
+    retry = audit.client.put(f'{audit.base}/secrets/STRIPE_KEY/value', json=payload)
+
+    # Assert
+    assert retry.status_code == 200
+    assert _actions(audit) == ['org.secret.value_replaced', 'org.secret.created']
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_secret_is_recorded(audit):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    audit.client.delete(f'{audit.base}/secrets/STRIPE_KEY')
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.deleted'
+    assert event['target_name'] == 'STRIPE_KEY'
+
+
+@pytest.mark.asyncio
+async def test_a_change_made_with_an_api_key_records_which_key(audit):
+    # Arrange
+    audit.user_auth.get_auth_type.return_value = AuthType.BEARER
+    audit.user_auth.api_key_id = 7
+    audit.user_auth.api_key_name = 'ci-deploy'
+
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['auth_method'] == 'api_key'
+    assert event['metadata'] == {'api_key_id': 7, 'api_key_name': 'ci-deploy'}
+
+
+@pytest.mark.asyncio
+async def test_secret_values_and_descriptions_are_never_recorded(audit, audit_stream):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+
+    # Act
+    _create_secret(audit, description=DESCRIPTION)
+    audit.client.put(
+        f'{audit.base}/secrets/STRIPE_KEY', json={'description': f'new {DESCRIPTION}'}
+    )
+    _replace_value(audit, 'STRIPE_KEY', f'new {SECRET_VALUE}')
+
+    # Assert: the table, the API and the log stream each hold the events, and
+    # none of them holds a value or a description.
+    async with audit.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(audit))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        assert 'org.secret.value_replaced' in recorded
+        assert SECRET_VALUE not in recorded
+        assert DESCRIPTION not in recorded
+
+
+@pytest.mark.asyncio
+async def test_each_change_is_also_written_to_the_audit_stream(audit, audit_stream):
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (line,) = [record for record in audit_stream.records if record.name == 'audit']
+    assert line.levelno == logging.INFO
+    assert line.log_type == 'audit'
+    assert (line.action, line.target_name) == ('org.secret.created', 'STRIPE_KEY')
+
+
+@pytest.mark.asyncio
+async def test_a_failed_audit_write_does_not_fail_the_change(audit, monkeypatch):
+    # Arrange
+    monkeypatch.setattr(
+        'storage.audit_event_store.AuditEventStore.insert',
+        AsyncMock(side_effect=RuntimeError('database unavailable')),
+    )
+
+    # Act
+    response = audit.client.post(
+        f'{audit.base}/secrets', json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE}
+    )
+
+    # Assert
+    assert response.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_events_are_listed_newest_first_one_page_at_a_time(audit):
+    # Arrange
+    for name in ('FIRST_KEY', 'SECOND_KEY', 'THIRD_KEY'):
+        _create_secret(audit, name)
+    url = f'{audit.base}/audit-events'
+
+    # Act
+    first = audit.client.get(url, params={'limit': 2}).json()
+    second = audit.client.get(
+        url, params={'limit': 2, 'page_id': first['next_page_id']}
+    ).json()
+
+    # Assert
+    assert [event['target_name'] for event in first['items']] == [
+        'THIRD_KEY',
+        'SECOND_KEY',
+    ]
+    assert [event['target_name'] for event in second['items']] == ['FIRST_KEY']
+    assert second['next_page_id'] is None
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_page_id_is_rejected(audit):
+    # Act
+    response = audit.client.get(
+        f'{audit.base}/audit-events', params={'page_id': 'not-a-page'}
+    )
+
+    # Assert
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('role', 'status_code'), [('owner', 200), ('admin', 200), ('member', 403)]
+)
+async def test_only_owners_and_admins_can_read_the_audit_log(audit, role, status_code):
+    # Arrange
+    audit.role.name = role
+
+    # Act
+    response = audit.client.get(f'{audit.base}/audit-events')
+
+    # Assert
+    assert response.status_code == status_code
+
+
+@pytest.mark.asyncio
+async def test_events_of_another_organization_are_not_listed(audit, create_org):
+    # Arrange
+    _create_secret(audit)
+    other_org = create_org()
+
+    # Act
+    response = audit.client.get(f'/api/organizations/{other_org.id}/audit-events')
+
+    # Assert
+    assert response.json() == {'items': [], 'next_page_id': None}
+
+
+@pytest.mark.asyncio
+async def test_the_audit_log_cannot_be_read_while_it_is_turned_off(audit):
+    # Arrange
+    audit.flag.return_value = False
+
+    # Act
+    response = audit.client.get(f'{audit.base}/audit-events')
+
+    # Assert
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_changes_are_recorded_while_the_audit_log_is_turned_off(audit):
+    # Arrange
+    audit.flag.return_value = False
+
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    audit.flag.return_value = True
+    assert _actions(audit) == ['org.secret.created']

@@ -7,9 +7,16 @@ from typing import NoReturn
 from uuid import UUID, uuid4
 from uuid import UUID as parse_uuid
 
-from openhands.app_server.settings.settings_models import Settings
-from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk.settings import ConversationSettings
+
+from openhands.app_server.settings.provider_connections import (
+    ProviderConnectionNotFoundError,
+)
+from openhands.app_server.settings.settings_models import Settings
+from openhands.app_server.settings.verification_requirement import (
+    VerificationRequirementError,
+)
+from openhands.app_server.utils.logger import openhands_logger as logger
 from server.constants import ENABLE_BYOR_EXPORT, ORG_SETTINGS_VERSION
 from server.licensing.limits import check_can_add_org
 from server.routes.org_models import (
@@ -560,7 +567,12 @@ class OrgService:
 
             return updated_org
 
-        except (OrgConcurrentModificationError, PermissionError):
+        except (
+            OrgConcurrentModificationError,
+            PermissionError,
+            VerificationRequirementError,
+            ProviderConnectionNotFoundError,
+        ):
             raise
         except Exception as e:
             if update_data.settings_edits and isinstance(e, ValueError):

@@ -8,6 +8,18 @@ from typing import Any, NamedTuple
 from uuid import UUID
 
 from fastapi import HTTPException
+from openhands.sdk.launch import AgentLaunchError, LaunchStoreError, resolve
+from openhands.sdk.llm import LLM
+from openhands.sdk.llm.utils.openhands_provider import (
+    canonicalize_openhands_llm_payload,
+    is_openhands_proxy_base_url,
+)
+from openhands.sdk.profiles import ProfileNotFound
+from openhands.sdk.settings import OpenHandsAgentSettings
+from openhands.sdk.tool.defaults import (
+    RETIRED_TOOL_SWITCHES,
+    drop_retired_tool_switches,
+)
 from pydantic import SecretStr
 from sqlalchemy import select, text
 from sqlalchemy.orm import joinedload
@@ -34,25 +46,21 @@ from openhands.app_server.settings.settings_editor import (
 )
 from openhands.app_server.settings.settings_models import (
     MarketplaceScope,
+    SandboxGroupingStrategy,
     Settings,
     agent_llm,
     validate_and_convert_marketplaces,
 )
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    LOCKED_CONVERSATION_KEYS,
+    VerificationRequirementError,
+    clamp_conversation_settings,
+    confirmation_strength,
+    requirement_from_org_settings,
+)
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.llm import is_openhands_model
-from openhands.sdk.launch import AgentLaunchError, LaunchStoreError, resolve
-from openhands.sdk.llm import LLM
-from openhands.sdk.llm.utils.openhands_provider import (
-    canonicalize_openhands_llm_payload,
-    is_openhands_proxy_base_url,
-)
-from openhands.sdk.profiles import ProfileNotFound
-from openhands.sdk.settings import OpenHandsAgentSettings
-from openhands.sdk.tool.defaults import (
-    RETIRED_TOOL_SWITCHES,
-    drop_retired_tool_switches,
-)
 from server import constants
 from server.auth.token_manager import TokenManager
 from server.constants import (
@@ -146,6 +154,7 @@ class ResolvedAgentProfile(NamedTuple):
     revision: int
     secret_refs: list[str] | None
     sandbox_spec_id: str | None
+    sandbox_grouping_strategy: SandboxGroupingStrategy | None
 
 
 def managed_llm_key_config_from_model(
@@ -369,12 +378,18 @@ class SaasSettingsStore(SettingsStore):
             raise HTTPException(
                 503, detail={'code': 'agent_profile_store_unavailable'}
             ) from exc
+        grouping_strategy = profile.sandbox_grouping_strategy
         return ResolvedAgentProfile(
             launched.settings.model_dump(mode='json', context={'expose_secrets': True}),
             str(profile.id),
             profile.revision,
             profile.secret_refs,
             profile.sandbox.spec_id if profile.sandbox is not None else None,
+            # A saved strategy this deployment no longer knows is skipped, as
+            # a retired sandbox spec is; the launch uses the deployment default.
+            SandboxGroupingStrategy(grouping_strategy)
+            if grouping_strategy in SandboxGroupingStrategy
+            else None,
         )
 
     @staticmethod
@@ -546,10 +561,23 @@ class SaasSettingsStore(SettingsStore):
 
         kwargs['agent_settings'] = merged_agent_settings
         org_conversation = OrgStore.get_conversation_settings_from_org(org)
+        org_conversation_dump = org_conversation.model_dump(mode='json')
         member_conversation_diff = dict(org_member.conversation_settings_diff)
-        kwargs['conversation_settings'] = effective_settings(
-            org_conversation, member_conversation_diff
-        ).model_dump(mode='json')
+        # The single place member and org conversation settings meet, so the
+        # org's *Require confirmation* floor is applied here, after the merge:
+        # every reader (settings GET, conversation start, resume) sees the
+        # clamped view. The member's stored diff is left as it is, so their
+        # own values apply again once the org turns the requirement off.
+        verification_requirement = requirement_from_org_settings(
+            org.require_verification_confirmation, org_conversation_dump
+        )
+        kwargs['conversation_settings'] = clamp_conversation_settings(
+            effective_settings(org_conversation, member_conversation_diff).model_dump(
+                mode='json'
+            ),
+            verification_requirement,
+        )
+        kwargs['org_verification_requirement'] = verification_requirement
         if org.v1_enabled is None:
             kwargs['v1_enabled'] = True
         # Apply defaults if nullable database columns are None in pre-existing rows
@@ -734,6 +762,9 @@ class SaasSettingsStore(SettingsStore):
                 kwargs['active_agent_profile_secret_refs'] = resolved.secret_refs
                 kwargs['active_agent_profile_sandbox_spec_id'] = (
                     resolved.sandbox_spec_id
+                )
+                kwargs['active_agent_profile_sandbox_grouping_strategy'] = (
+                    resolved.sandbox_grouping_strategy
                 )
                 # Which collection the launched profile came from, read by
                 # conversation-start's secrets setup: an org-scoped profile
@@ -1015,7 +1046,25 @@ class SaasSettingsStore(SettingsStore):
                 )
             else:
                 owned = edit_overlay(parent, owned, local)
-        effective_settings(parent, owned)
+        candidate = effective_settings(parent, owned)
+        prior = dict(member.conversation_settings_diff)
+        requirement = requirement_from_org_settings(
+            org.require_verification_confirmation, parent.model_dump(mode='json')
+        )
+        if (
+            requirement is not None
+            and any(
+                key in (prior.keys() ^ owned.keys()) or prior.get(key) != owned.get(key)
+                for key in LOCKED_CONVERSATION_KEYS
+            )
+            and confirmation_strength(
+                candidate.confirmation_mode, candidate.security_analyzer
+            )
+            < requirement.strength
+        ):
+            raise VerificationRequirementError(
+                'Settings fall below the organization requirement'
+            )
         if agent != member.agent_settings_diff:
             OrgStore.resolve_member_agent(org, agent)
         return owned, agent
@@ -1170,11 +1219,20 @@ class SaasSettingsStore(SettingsStore):
             # Per-user save (POST /api/v1/settings), callable by any member, so
             # it writes this member's row only. Org-wide defaults go through the
             # permission-gated ``POST /orgs/app``.
-            agent_settings_update = self._get_persisted_agent_settings(item)
+            effective_agent_settings_diff = self._get_persisted_agent_settings(item)
+            agent_settings_update = {
+                key: value
+                for key, value in effective_agent_settings_diff.items()
+                if key not in MEMBER_PRIVATE_AGENT_KEYS
+            }
+
             kwargs = item.model_dump(context={'expose_secrets': True})
             kwargs.pop('agent_settings', None)
             kwargs.pop('conversation_settings', None)
             kwargs.pop('user_consents_to_analytics', None)
+            # Display/launch only. The switch itself is an ``Org`` column,
+            # written through the permission-gated org settings PATCH.
+            kwargs.pop('org_verification_requirement', None)
             # ``memory_context`` is written exclusively by the
             # MemoryChangeCallbackProcessor; a normal settings save must not
             # clobber it with the (possibly stale) value on the Settings object.

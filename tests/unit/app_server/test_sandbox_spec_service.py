@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
 )
@@ -247,8 +248,6 @@ _LOG = logging.getLogger(__name__)
         ('image:explicit', 'image:profile', _EXPLICIT),
         (None, 'image:profile', _PROFILE),
         (None, None, _DEFAULT),
-        # An unadvertised saved image falls through.
-        (None, 'image:retired', _DEFAULT),
     ],
 )
 async def test_resolve_sandbox_spec_precedence(explicit, profile, expected):
@@ -268,6 +267,30 @@ async def test_resolve_sandbox_spec_rejects_an_unknown_explicit_spec():
             _LOG,
             AsyncMock(return_value='image:profile'),
         )
+
+
+@pytest.mark.parametrize('supports_egress_groups', [False, True])
+async def test_resolve_sandbox_spec_refuses_a_missing_assigned_profile_spec(
+    supports_egress_groups,
+):
+    """A spec the Agent Profile assigns that no longer resolves is refused
+    (PRD-224): it may have named an egress group, so the default never stands
+    in for it."""
+    default = AsyncMock(wraps=_SPECS.get_default_sandbox_spec)
+    with patch.object(_SPECS, 'get_default_sandbox_spec', default):
+        with pytest.raises(SandboxError) as exc:
+            await resolve_sandbox_spec(
+                None,
+                _SPECS,
+                _LOG,
+                AsyncMock(return_value='image:retired'),
+                supports_egress_groups=supports_egress_groups,
+            )
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
+    assert "'image:retired'" in exc.value.detail['message']
+    default.assert_not_awaited()
 
 
 async def test_resolve_sandbox_spec_skips_the_profile_lookup_when_not_needed():

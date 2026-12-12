@@ -16,6 +16,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal
 
+from openhands.sdk.launch import AgentLaunchError, LaunchStores
+from openhands.sdk.llm.utils.openhands_provider import (
+    canonicalize_openhands_llm_payload,
+)
+from openhands.sdk.mcp.config import MCPServer
 from pydantic import SecretStr, ValidationError
 
 from openhands.app_server.settings.agent_profiles import AgentProfiles
@@ -25,12 +30,11 @@ from openhands.app_server.settings.provider_connections import (
     ProviderConnectionNotFoundError,
     ProviderConnections,
 )
-from openhands.app_server.utils.logger import openhands_logger as logger
-from openhands.sdk.launch import AgentLaunchError, LaunchStores
-from openhands.sdk.llm.utils.openhands_provider import (
-    canonicalize_openhands_llm_payload,
+from openhands.app_server.settings.settings_models import (
+    _load_persisted_agent_settings,
+    agent_llm,
 )
-from openhands.sdk.mcp.config import MCPServer
+from openhands.app_server.utils.logger import openhands_logger as logger
 from server.constants import LITE_LLM_API_URL, canonicalize_bundled_proxy_llm
 from storage.mcp_config import coerce_persisted_mcp_config
 from storage.org import OrganizationSettings
@@ -39,6 +43,7 @@ if TYPE_CHECKING:
     from openhands.sdk.llm import LLM
     from openhands.sdk.profiles import AgentProfile
     from openhands.sdk.utils.cipher import Cipher
+
     from storage.org import Org
     from storage.org_member import OrgMember
 
@@ -126,6 +131,60 @@ def load_provider_connections(org: Org) -> ProviderConnections:
             'Failed to load org provider connections for %s: %s', org.id, exc
         )
         return ProviderConnections()
+
+
+def org_default_provider_connection_id(agent_settings: Any) -> str | None:
+    """The provider connection the org's default LLM links to, if any.
+
+    ``agent_settings`` is the raw persisted ``org.agent_settings`` value. It is
+    read through the canonical persisted loader, so legacy rows (no
+    ``schema_version``, ``agent_kind: 'llm'``) migrate first and an ACP agent,
+    which has no LLM, links to nothing even when a stale ``llm`` key remains
+    in the stored JSON. A row the loader rejects is read as plain JSON instead,
+    so a reference check never passes merely because the settings failed to
+    parse.
+    """
+    try:
+        llm = agent_llm(_load_persisted_agent_settings(agent_settings))
+    except (ValidationError, ValueError, TypeError) as exc:
+        logger.warning(
+            'Failed to parse org agent settings for a provider connection '
+            'reference check: %s',
+            type(exc).__name__,
+        )
+        if (
+            not isinstance(agent_settings, dict)
+            or agent_settings.get('agent_kind') == 'acp'
+        ):
+            return None
+        raw_llm = agent_settings.get('llm')
+        if not isinstance(raw_llm, dict):
+            return None
+        raw_id = raw_llm.get('provider_connection_id')
+        return raw_id if isinstance(raw_id, str) and raw_id else None
+    if llm is None:
+        return None
+    return getattr(llm, 'provider_connection_id', None) or None
+
+
+def check_org_default_provider_connection(
+    org: Org, previous_connection_id: str | None
+) -> None:
+    """Refuse an org default LLM newly linked to a missing provider connection.
+
+    ``previous_connection_id`` is what the default linked to before this write,
+    read from the same locked row. Mirrors the LLM-profile save rule: setting
+    or changing the link must name an existing connection, while keeping a
+    link that is already stored stays allowed even when it dangles, so a
+    broken default can still be edited, relinked or unlinked. Callers hold
+    the org row lock the provider-connection router takes, so the existence
+    check and their write cannot interleave with a connection delete.
+    """
+    connection_id = org_default_provider_connection_id(org.agent_settings)
+    if not connection_id or connection_id == previous_connection_id:
+        return
+    if not load_provider_connections(org).has(connection_id):
+        raise ProviderConnectionNotFoundError(connection_id)
 
 
 def load_meta_profiles(org: Org) -> OrgMetaProfiles:
