@@ -242,6 +242,10 @@ class SetAuthCookieMiddleware:
             '/oauth/device/authorize',
             '/oauth/device/token',
             '/api/v1/web-client/config',
+            # Epic-poem name lookup for the Canvas /epic-poem slash command is a
+            # demo endpoint carrying no user data (see openhands/app_server/
+            # epic_poem_router.py).
+            '/api/v1/epic-poem/name',
             # Integrated IDP status is unauthenticated (the frontend reads it to
             # decide whether to show the integrated login path). Only
             # available on self-hosted with no real IDP configured.

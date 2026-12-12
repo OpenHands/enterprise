@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from openhands.app_server.app_conversation import app_conversation_router
 from openhands.app_server.config_api.config_router import router as config_router
+from openhands.app_server.epic_poem_router import router as epic_poem_router
 from openhands.app_server.event import event_router
 from openhands.app_server.event_callback import (
     trajectory_router,
@@ -64,3 +65,4 @@ router.include_router(mcp_tool_call_router)
 router.include_router(mcp_oauth_router)
 router.include_router(mcp_oauth_callback_router)
 router.include_router(config_router)
+router.include_router(epic_poem_router)

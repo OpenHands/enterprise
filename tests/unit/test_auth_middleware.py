@@ -493,6 +493,27 @@ async def test_middleware_ignores_email_resend_path_no_tos_check(
 
 
 @pytest.mark.asyncio
+async def test_middleware_ignores_epic_poem_name_path(
+    middleware, mock_request, mock_response
+):
+    """Test middleware ignores /api/v1/epic-poem/name and doesn't require auth."""
+    # Arrange
+    mock_request.cookies = {}
+    mock_request.url = MagicMock()
+    mock_request.url.hostname = 'localhost'
+    mock_request.url.path = '/api/v1/epic-poem/name'
+    mock_call_next = AsyncMock(return_value=mock_response)
+
+    # Act
+    result = await middleware(mock_request, mock_call_next)
+
+    # Assert
+    assert result == mock_response
+    mock_call_next.assert_called_once_with(mock_request)
+    # Should not raise NoCredentialsError even without auth cookie
+
+
+@pytest.mark.asyncio
 async def test_middleware_skips_webhook_endpoints(
     middleware, mock_request, mock_response
 ):
