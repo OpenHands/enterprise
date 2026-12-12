@@ -74,6 +74,7 @@ from server.auth.provider_identity import (
 )
 from server.auth.terms_of_service import has_accepted_current_tos
 from server.licensing.limits import UserLimitReachedError
+from server.services.promotional_credits_service import PromotionalCreditsService
 from server.utils.url_utils import get_web_url
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import SamlProviderDetails
@@ -482,6 +483,11 @@ async def saml_acs(request: Request, provider_id: int):
     if not has_accepted_tos:
         encoded_redirect_url = quote(redirect_url, safe='')
         redirect_url = f'{web_url}/accept-tos?redirect_url={encoded_redirect_url}'
+    else:
+        # Lazy backfill: apply any eligible promotional credit grant on
+        # login, mirroring the Keycloak callback. Failures are suppressed
+        # inside the service so a mail or LiteLLM outage never blocks login.
+        await PromotionalCreditsService.process_pending_grants(user_id)
 
     response = RedirectResponse(redirect_url, status_code=302)
     set_oauth_v2_cookie(
