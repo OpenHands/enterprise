@@ -230,9 +230,7 @@ async def get_promo_debug(
         deployment_mode=DEPLOYMENT_MODE,
         promo_enabled=is_promotional_credits_enabled(),
         promo_offered=is_promotional_credits_offered(),
-        tos_effective_at=TOS_EFFECTIVE_AT.isoformat()
-        if TOS_EFFECTIVE_AT
-        else None,
+        tos_effective_at=TOS_EFFECTIVE_AT.isoformat() if TOS_EFFECTIVE_AT else None,
         tos_in_force=tos_in_force,
         campaigns=campaigns,
         grants=grants,
