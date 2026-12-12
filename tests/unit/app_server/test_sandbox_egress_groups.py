@@ -919,7 +919,7 @@ async def test_profile_spec_fallback_uses_the_default_for_a_missing_profile_spec
 
 @pytest.mark.asyncio
 async def test_profile_spec_fallback_never_relaxes_an_explicit_spec():
-    with pytest.raises(ValueError, match='retired'):
+    with pytest.raises(SandboxError, match='retired'):
         await resolve_sandbox_spec(
             'retired',
             _Specs([OPEN]),
@@ -966,7 +966,8 @@ async def test_runtime_api_refuses_a_missing_profile_spec_whatever_the_catalog(
     assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
     assert api.paths() == []
     service.db_session.add.assert_not_called()
-    service._release_daily_sandbox_quota.assert_awaited_once_with('user-1')
+    service._reserve_daily_sandbox_quota.assert_not_awaited()
+    service._release_daily_sandbox_quota.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,26 @@
 """Real-DB tests for SaasSandboxSpecAccess, the org a launch is scoped to."""
 
+import logging
 from dataclasses import dataclass
 from uuid import UUID
 
+import pytest
+
+from openhands.app_server.errors import SandboxError
+from openhands.app_server.sandbox.preset_sandbox_spec_service import (
+    PresetSandboxSpecService,
+)
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
+    SandboxSpecInfo,
+)
+from openhands.app_server.sandbox.sandbox_spec_service import (
+    agent_profile_spec_lookup,
+    resolve_sandbox_spec,
+)
+from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
+    ScopedSandboxSpecService,
+)
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from server.utils.saas_sandbox_spec_access import SaasSandboxSpecAccess
 from storage import sandbox_spec_access_store as store
@@ -111,3 +129,166 @@ async def test_default_spec_is_the_orgs_default(
         assert await with_org.get_default_spec_id() == 'large'
         assert await without_org.get_default_spec_id() is None
         assert await admin.get_default_spec_id() is None
+
+
+# One shared policy for every launch path (OHE-4441). The spec service is the
+# one the app builds (``ScopedSandboxSpecService`` over the deployment's), with
+# the real access check against the test database.
+
+CATALOG = ['standard', 'build-tools', 'data-science', 'theirs']
+_logger = logging.getLogger(__name__)
+
+
+def _spec(name: str) -> SandboxSpecInfo:
+    return SandboxSpecInfo(id=name, name=name, command=None)
+
+
+async def _save_policy(async_session_maker, org_id, allowed, default):
+    async with async_session_maker() as session:
+        await store.save_org_spec_policy(session, org_id, allowed, default, CATALOG)
+        await session.commit()
+
+
+@pytest.fixture
+async def member_org(async_session_maker, create_org):
+    """Allowed Standard and Build Tools, default Standard; Data Science
+    excluded; another org's private spec, never granted."""
+    mine, theirs = create_org(), create_org()
+    await _grant(async_session_maker, 'theirs', theirs.id)
+    await _save_policy(
+        async_session_maker, mine.id, ['standard', 'build-tools'], 'standard'
+    )
+    return mine
+
+
+async def _service(session, org_id, catalog=CATALOG) -> ScopedSandboxSpecService:
+    return ScopedSandboxSpecService(
+        delegate=PresetSandboxSpecService(specs=[_spec(n) for n in catalog]),
+        access=SaasSandboxSpecAccess(
+            db_session=session, user_context=UserInOrg(org_id)
+        ),
+    )
+
+
+async def test_search_lists_only_allowed_specs(async_session_maker, member_org):
+    async with async_session_maker() as session:
+        service = await _service(session, member_org.id)
+        page = await service.search_sandbox_specs()
+
+    assert [spec.id for spec in page.items] == ['standard', 'build-tools']
+
+
+async def test_explicit_excluded_spec_is_refused_without_fallback(
+    async_session_maker, member_org
+):
+    async with async_session_maker() as session:
+        service = await _service(session, member_org.id)
+        assert await service.get_sandbox_spec('data-science') is None
+        with pytest.raises(SandboxError, match='data-science') as exc:
+            await resolve_sandbox_spec('data-science', service, _logger)
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'sandbox_spec_unavailable'
+
+
+async def test_agent_profile_on_an_excluded_spec_is_refused(
+    async_session_maker, member_org
+):
+    async with async_session_maker() as session:
+        service = await _service(session, member_org.id)
+        with pytest.raises(SandboxError) as exc:
+            await resolve_sandbox_spec(
+                None,
+                service,
+                _logger,
+                agent_profile_spec_lookup(
+                    None, AgentProfileSandboxSpec(spec_id='data-science')
+                ),
+            )
+
+    assert exc.value.status_code == 422
+
+
+async def test_launch_without_a_spec_uses_the_org_default(
+    async_session_maker, member_org
+):
+    async with async_session_maker() as session:
+        service = await _service(session, member_org.id)
+        spec = await resolve_sandbox_spec(None, service, _logger)
+
+    assert spec.id == 'standard'
+
+
+async def test_stale_default_falls_back_within_the_allowlist(
+    async_session_maker, create_org
+):
+    # The default lost its grant after it was saved; the system default
+    # (first in the catalog) is excluded, so the launch must stay inside the
+    # allowlist rather than widen to it.
+    org = create_org()
+    await _grant(async_session_maker, 'build-tools', org.id)
+    await _save_policy(
+        async_session_maker, org.id, ['build-tools', 'data-science'], 'build-tools'
+    )
+    await _grant(async_session_maker, 'build-tools')  # revoked from every org
+
+    async with async_session_maker() as session:
+        service = await _service(session, org.id)
+        spec = await service.get_default_sandbox_spec()
+
+    assert spec.id == 'data-science'
+
+
+async def test_no_spec_left_is_an_error_not_a_wider_fallback(
+    async_session_maker, create_org
+):
+    org = create_org()
+    await _grant(async_session_maker, 'build-tools', org.id)
+    await _save_policy(async_session_maker, org.id, ['build-tools'], 'build-tools')
+    await _grant(async_session_maker, 'build-tools')  # revoked
+
+    async with async_session_maker() as session:
+        service = await _service(session, org.id)
+        with pytest.raises(SandboxError, match='No sandbox specs'):
+            await service.get_default_sandbox_spec()
+
+
+async def test_existing_sandboxes_on_excluded_specs_are_not_reused_but_resolve(
+    async_session_maker, member_org
+):
+    async with async_session_maker() as session:
+        service = await _service(session, member_org.id)
+        # Grouping only reuses a sandbox whose spec the org may still use...
+        assert await service.is_sandbox_spec_accessible('build-tools')
+        assert not await service.is_sandbox_spec_accessible('data-science')
+        # ...but a running sandbox keeps its spec metadata and workspace.
+        existing = await service.resolve_existing_sandbox_spec(
+            'data-science', 'sandbox-1'
+        )
+
+    assert existing.id == 'data-science'
+
+
+async def test_org_without_a_saved_policy_keeps_every_granted_spec(
+    async_session_maker, create_org
+):
+    org, theirs = create_org(), create_org()
+    await _grant(async_session_maker, 'theirs', theirs.id)
+
+    async with async_session_maker() as session:
+        service = await _service(session, org.id)
+        page = await service.search_sandbox_specs()
+        default = await service.get_default_sandbox_spec()
+
+    assert [spec.id for spec in page.items] == [
+        'standard',
+        'build-tools',
+        'data-science',
+    ]
+    assert default.id == 'standard'
+
+
+async def test_admin_context_ignores_org_allowlists(async_session_maker, member_org):
+    async with async_session_maker() as session:
+        access = SaasSandboxSpecAccess(db_session=session, user_context=ADMIN)
+        assert await access.filter_accessible(CATALOG) == set(CATALOG)

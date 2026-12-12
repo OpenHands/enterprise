@@ -1,11 +1,15 @@
 """Tests for the sandbox router's lifecycle routes over HTTP."""
 
+import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openhands.app_server.sandbox.preset_sandbox_spec_service import (
+    PresetSandboxSpecService,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     ExposedUrl,
     SandboxInfo,
@@ -19,6 +23,7 @@ from openhands.app_server.sandbox.sandbox_router import (
     sandbox_service_dependency,
     user_context_dependency,
 )
+from openhands.app_server.sandbox.sandbox_spec_service import resolve_sandbox_spec
 from openhands.app_server.user_auth import allows_sandbox_credentials
 from openhands.app_server.utils.dependencies import check_session_api_key
 from server.licensing.limits import FirstSuperAdminOnlyError
@@ -28,8 +33,8 @@ def _build_app(sandbox_service: AsyncMock) -> FastAPI:
     """Mount the real sandbox router with the auth and service layers mocked."""
     app = FastAPI()
     app.dependency_overrides[check_session_api_key] = lambda: None
-    app.dependency_overrides[sandbox_service_dependency.dependency] = (
-        lambda: sandbox_service
+    app.dependency_overrides[sandbox_service_dependency.dependency] = lambda: (
+        sandbox_service
     )
     app.include_router(sandbox_router, prefix='/api/v1')
     return app
@@ -54,6 +59,31 @@ class TestDeleteSandbox:
 
 
 class TestStartSandbox:
+    def test_unavailable_explicit_spec_is_a_client_error(self):
+        async def start_sandbox(spec_id: str):
+            return await resolve_sandbox_spec(
+                spec_id, PresetSandboxSpecService(specs=[]), logging.getLogger(__name__)
+            )
+
+        sandbox_service = AsyncMock()
+        sandbox_service.start_sandbox.side_effect = start_sandbox
+        user_context = AsyncMock()
+        user_context.get_user_id.return_value = 'user-123'
+        app = _build_app(sandbox_service)
+        app.dependency_overrides[user_context_dependency.dependency] = lambda: (
+            user_context
+        )
+
+        with patch(
+            'server.licensing.limits.require_can_start_conversation', AsyncMock()
+        ):
+            response = TestClient(app).post(
+                '/api/v1/sandboxes', params={'sandbox_spec_id': 'excluded'}
+            )
+
+        assert response.status_code == 422
+        assert response.json()['detail']['code'] == 'sandbox_spec_unavailable'
+
     def test_refuses_a_sandbox_the_license_does_not_allow(self):
         """POST /api/v1/sandboxes answers 402 and starts no sandbox.
 
@@ -65,8 +95,8 @@ class TestStartSandbox:
         user_context = AsyncMock()
         user_context.get_user_id.return_value = 'user-123'
         app = _build_app(sandbox_service)
-        app.dependency_overrides[user_context_dependency.dependency] = (
-            lambda: user_context
+        app.dependency_overrides[user_context_dependency.dependency] = lambda: (
+            user_context
         )
         check = AsyncMock(side_effect=FirstSuperAdminOnlyError())
 
@@ -139,8 +169,8 @@ class TestSandboxCredentials:
         user_context = AsyncMock()
         user_context.get_user_id.return_value = 'user-123'
         app = _build_app(sandbox_service)
-        app.dependency_overrides[user_context_dependency.dependency] = (
-            lambda: user_context
+        app.dependency_overrides[user_context_dependency.dependency] = lambda: (
+            user_context
         )
         app.dependency_overrides[allows_sandbox_credentials] = lambda: False
 

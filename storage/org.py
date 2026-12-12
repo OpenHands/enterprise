@@ -97,6 +97,13 @@ class Org(Base):
     # user picked another. Must be a spec the org may use (see
     # storage.sandbox_spec_access).
     default_sandbox_spec_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The sandbox specs an Org Admin allows this org's new sandboxes to use,
+    # out of those it is granted (OHE-4441). NULL: none saved, every granted
+    # spec is allowed. Saved together with the default, which must be one of
+    # them; see ``storage.sandbox_spec_access_store.save_org_spec_policy``.
+    allowed_sandbox_spec_names: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     # NULL inherits the deployment-wide daily sandbox limit.
     # Set to -1 to exempt this org from daily sandbox limits entirely
     # (for paying SaaS customers). Any other integer is the org-specific limit.

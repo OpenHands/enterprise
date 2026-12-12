@@ -8,6 +8,7 @@ export interface SuperAdminOrgRow {
   createdAt?: string;
   contactEmail: string;
   isPersonal?: boolean;
+  hasSandboxAccessPolicy?: boolean;
 }
 
 export type SuperAdminOrgRole = "owner" | "admin" | "member";

@@ -474,9 +474,6 @@ class DockerSandboxService(ManagedSandboxService):
                 'max_num_sandboxes=1 when using host network mode.'
             )
 
-        # Enforce sandbox limits by cleaning up old sandboxes
-        await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
-
         sandbox_spec = await resolve_sandbox_spec(
             sandbox_spec_id,
             self.sandbox_spec_service,
@@ -484,6 +481,9 @@ class DockerSandboxService(ManagedSandboxService):
             agent_profile_spec_lookup(self.user_context, profile_sandbox),
             profile_spec_fallback=self.egress_group_support is False,
         )
+
+        # Enforce sandbox limits only after resolving the requested spec.
+        await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
 
         # Generate a sandbox id if none was provided
         if sandbox_id is None:

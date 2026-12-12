@@ -260,7 +260,7 @@ async def test_resolve_sandbox_spec_precedence(explicit, profile, expected):
 
 async def test_resolve_sandbox_spec_rejects_an_unknown_explicit_spec():
     """An explicit request keeps its hard error; no saved image rescues it."""
-    with pytest.raises(ValueError, match='image:retired'):
+    with pytest.raises(SandboxError, match='image:retired'):
         await resolve_sandbox_spec(
             'image:retired',
             _SPECS,

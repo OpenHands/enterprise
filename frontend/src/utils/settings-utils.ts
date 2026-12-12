@@ -47,7 +47,7 @@ export const ADMIN_ONLY_SETTINGS_PATHS = new Map<string, PermissionKey>([
   ["/settings/usage-monitoring", "view_org_conversations"],
   ["/settings/budgets", "edit_org_settings"],
   ["/settings/service-accounts", "manage_service_accounts"],
-  ["/settings/sandbox-specs", "edit_org_settings"],
+  ["/settings/sandbox-access", "edit_org_settings"],
   ["/settings/audit-log", "view_audit_log"],
 ]);
 
@@ -107,7 +107,7 @@ export function isSettingsPageHidden(
     return true;
   if (
     !featureFlags?.enable_org_sandbox_specs &&
-    path === "/settings/sandbox-specs"
+    path === "/settings/sandbox-access"
   )
     return true;
   if (!featureFlags?.enable_audit_log && path === "/settings/audit-log")

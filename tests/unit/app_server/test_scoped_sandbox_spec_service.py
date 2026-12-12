@@ -165,8 +165,23 @@ async def test_existing_sandbox_keeps_its_spec_after_access_is_revoked():
 async def test_new_sandbox_resolution_rejects_an_inaccessible_explicit_spec():
     service = _service({'small'})
 
-    with pytest.raises(ValueError, match="'private' not found"):
+    with pytest.raises(SandboxError, match="'private' is not available"):
         await resolve_sandbox_spec('private', service, _NullLogger())
+
+
+async def test_profile_fallback_does_not_override_org_access():
+    service = _service({'small'})
+
+    async def profile_spec() -> str:
+        return 'private'
+
+    with pytest.raises(SandboxError) as exc:
+        await resolve_sandbox_spec(
+            None, service, _NullLogger(), profile_spec, profile_spec_fallback=True
+        )
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
 
 
 async def test_new_sandbox_resolution_uses_the_org_default():

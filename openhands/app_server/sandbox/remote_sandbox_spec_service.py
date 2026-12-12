@@ -26,6 +26,7 @@ def get_default_sandbox_specs():
     return [
         RemoteSandboxSpecInfo(
             id=get_agent_server_image(),
+            follows_deployment_agent_server=True,
             command=['/usr/local/bin/openhands-agent-server', '--port', '60000'],
             initial_env={
                 'OPENVSCODE_SERVER_ROOT': '/openhands/.openvscode-server',

@@ -13,6 +13,7 @@ import { useMe } from "#/hooks/query/use-me";
 import {
   useDeleteSuperAdminOrganization,
   useGrantSuperAdmin,
+  useResetSuperAdminSandboxAccess,
   useRevokeSuperAdmin,
   useSetAgentProfilesEnabled,
   useSetAuditLogEnabled,
@@ -55,7 +56,6 @@ import { SuperAdminDashboard } from "./super-admin-dashboard";
 import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
-import { OrgSandboxSpecLimitsSetting } from "./org-sandbox-spec-limits-setting";
 import { InstanceGitLabRelaySetting } from "./instance-gitlab-relay-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
@@ -144,10 +144,12 @@ export function SuperAdminOrganizations() {
     q: debouncedQuery || undefined,
     includePersonal: !hidePersonalWorkspaces,
   });
+  const [orgToReset, setOrgToReset] = useState<SuperAdminOrgRow | null>(null);
   const { data: teamOrgs } = useSuperAdminTeamOrganizations(
     inviteOrgId !== null,
   );
   const deleteOrg = useDeleteSuperAdminOrganization();
+  const resetSandboxAccess = useResetSuperAdminSandboxAccess();
 
   const rows: SuperAdminOrgRow[] = useMemo(
     () =>
@@ -160,6 +162,7 @@ export function SuperAdminOrganizations() {
         status: org.status === "suspended" ? "suspended" : "active",
         contactEmail: org.contact_email ?? "",
         isPersonal: org.is_personal,
+        hasSandboxAccessPolicy: org.has_sandbox_access_policy,
       })),
     [data, t],
   );
@@ -282,6 +285,17 @@ export function SuperAdminOrganizations() {
                     ...(row.isPersonal
                       ? []
                       : [
+                          ...(row.hasSandboxAccessPolicy
+                            ? [
+                                {
+                                  label: t(
+                                    I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS,
+                                  ),
+                                  testId: `super-admin-org-reset-sandbox-access-${row.id}`,
+                                  onSelect: () => setOrgToReset(row),
+                                },
+                              ]
+                            : []),
                           ...(emailEnabled
                             ? [
                                 {
@@ -327,6 +341,26 @@ export function SuperAdminOrganizations() {
           }))}
           defaultOrgId={inviteOrgId}
           onClose={() => setInviteOrgId(null)}
+        />
+      ) : null}
+      {orgToReset ? (
+        <OrgModal
+          testId="super-admin-org-reset-sandbox-access-confirm"
+          title={t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS)}
+          description={t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS_DESCRIPTION, {
+            name: orgToReset.name,
+          })}
+          primaryButtonText={t(I18nKey.BUTTON$CONFIRM)}
+          secondaryButtonText={t(I18nKey.BUTTON$CANCEL)}
+          primaryButtonTestId="super-admin-org-reset-sandbox-access-submit"
+          secondaryButtonTestId="super-admin-org-reset-sandbox-access-cancel"
+          onPrimaryClick={() =>
+            resetSandboxAccess.mutate(orgToReset.id, {
+              onSuccess: () => setOrgToReset(null),
+            })
+          }
+          onClose={() => setOrgToReset(null)}
+          isLoading={resetSandboxAccess.isPending}
         />
       ) : null}
       {orgToRemove ? (
@@ -837,8 +871,6 @@ export function SuperAdminInstance() {
     useSetFactoriesEnabled();
   const { mutate: setCanvasAppsEnabled, isPending: isSettingCanvasApps } =
     useSetCanvasAppsEnabled();
-  const orgSandboxSpecsEnabled =
-    config?.feature_flags?.enable_org_sandbox_specs === true;
   const {
     mutate: setOrgSandboxSpecsEnabled,
     isPending: isSettingOrgSandboxSpecs,
@@ -923,7 +955,7 @@ export function SuperAdminInstance() {
       <div className="flex flex-col gap-1">
         <SettingsSwitch
           testId="super-admin-instance-enable-org-sandbox-specs"
-          isToggled={orgSandboxSpecsEnabled}
+          isToggled={config?.feature_flags?.enable_org_sandbox_specs === true}
           isDisabled={isSettingOrgSandboxSpecs}
           onToggle={(enabled) => setOrgSandboxSpecsEnabled(enabled)}
         >
@@ -933,7 +965,6 @@ export function SuperAdminInstance() {
           {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT)}
         </p>
       </div>
-      {orgSandboxSpecsEnabled ? <OrgSandboxSpecLimitsSetting /> : null}
       <div className="flex flex-col gap-1">
         <SettingsSwitch
           testId="super-admin-instance-enable-secret-proxy"

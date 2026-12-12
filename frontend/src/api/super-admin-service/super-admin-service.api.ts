@@ -49,6 +49,7 @@ export interface SuperAdminApiOrg {
   contact_name: string | null;
   member_count: number;
   is_personal: boolean;
+  has_sandbox_access_policy?: boolean;
   status: "active" | "suspended";
 }
 
@@ -135,6 +136,10 @@ export const superAdminService = {
       })}`,
     );
     return data;
+  },
+
+  resetSandboxAccess: async (orgId: string) => {
+    await openHands.delete(`/api/admin/organizations/${orgId}/sandbox-access`);
   },
 
   deleteOrganization: async ({ orgId }: { orgId: string }) => {
