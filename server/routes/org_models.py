@@ -16,13 +16,18 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
     _load_persisted_agent_settings,
     _load_persisted_conversation_settings,
     validate_and_convert_marketplaces,
 )
-from openhands.app_server.utils.llm import MASKED_API_KEY, resolve_llm_base_url
+from openhands.app_server.utils.llm import (
+    MASKED_API_KEY,
+    reject_openhands_api_key_as_llm_key,
+    resolve_llm_base_url,
+)
 from openhands.sdk.settings import (
     AgentSettingsConfig,
     ConversationSettings,
@@ -50,6 +55,14 @@ class OrgNameExistsError(OrgCreationError):
     def __init__(self, name: str):
         self.name = name
         super().__init__(f'Organization with name "{name}" already exists')
+
+
+class InvalidSandboxSpecError(Exception):
+    """Raised when a sandbox spec cannot be used by the organization."""
+
+    def __init__(self, name: str):
+        self.name = name
+        super().__init__(f'Sandbox spec "{name}" is not available to this organization')
 
 
 class LiteLLMIntegrationError(OrgCreationError):
@@ -223,12 +236,16 @@ class OrgResponse(BaseModel):
     id: str
     name: str
     contact_name: str
-    contact_email: str
+    # Nullable in the database (personal workspaces can have none). Always
+    # present in the payload; ``OrgCreate`` still requires one on create.
+    contact_email: str | None
     conversation_expiration: int | None = None
     remote_runtime_resource_factor: int | None = None
     billing_margin: float | None = None
     enable_proactive_conversation_starters: bool = True
     enable_conversation_usage_detail: bool = False
+    enable_shared_conversation_discovery: bool = True
+    default_sandbox_spec_name: str | None = None
     sandbox_base_container_image: str | None = None
     sandbox_runtime_container_image: str | None = None
     org_version: int = 0
@@ -265,7 +282,7 @@ class OrgResponse(BaseModel):
             id=str(org.id),
             name=org.name,
             contact_name=org.contact_name,  # type: ignore[arg-type]
-            contact_email=org.contact_email,  # type: ignore[arg-type]
+            contact_email=org.contact_email,
             conversation_expiration=org.conversation_expiration,
             remote_runtime_resource_factor=org.remote_runtime_resource_factor,
             billing_margin=org.billing_margin,
@@ -274,6 +291,9 @@ class OrgResponse(BaseModel):
             else True,
             enable_conversation_usage_detail=org.enable_conversation_usage_detail
             is True,
+            enable_shared_conversation_discovery=org.enable_shared_conversation_discovery
+            is not False,
+            default_sandbox_spec_name=org.default_sandbox_spec_name,
             sandbox_base_container_image=org.sandbox_base_container_image,
             sandbox_runtime_container_image=org.sandbox_runtime_container_image,
             org_version=org.org_version if org.org_version is not None else 0,
@@ -322,6 +342,9 @@ class OrgUpdate(BaseModel):
     billing_margin: float | None = Field(default=None, ge=0, le=1)
     enable_proactive_conversation_starters: bool | None = None
     enable_conversation_usage_detail: StrictBool | None = None
+    enable_shared_conversation_discovery: StrictBool | None = None
+    # An empty string clears the default.
+    default_sandbox_spec_name: str | None = None
     sandbox_base_container_image: str | None = None
     sandbox_runtime_container_image: str | None = None
     sandbox_api_key: str | None = None
@@ -331,10 +354,14 @@ class OrgUpdate(BaseModel):
     llm_api_key: str | None = None
     agent_settings_diff: dict[str, Any] | None = None
     conversation_settings_diff: dict[str, Any] | None = None
+    # Organization Defaults > Verification > "Require confirmation". Org-only:
+    # never fanned out to member rows (see ``get_member_updates``).
+    require_verification_confirmation: StrictBool | None = None
 
     @model_validator(mode='after')
     def _normalize_settings_diffs(self) -> 'OrgUpdate':
         """Normalize sparse settings diffs before merge/persistence."""
+        reject_openhands_api_key_as_llm_key(self.llm_api_key)
         self._normalize_agent_settings_diff()
         self._cleanup_empty_diff('agent_settings_diff', nested_key='llm')
         self._cleanup_empty_diff('conversation_settings_diff')
@@ -365,6 +392,7 @@ class OrgUpdate(BaseModel):
             return
 
         nested_key = llm_diff.pop('api_key')
+        reject_openhands_api_key_as_llm_key(nested_key)
         if (
             self.llm_api_key is None
             and nested_key is not None
@@ -442,6 +470,9 @@ class OrgUpdate(BaseModel):
         """Return fields that require elevated org settings permissions."""
         return self.updated_fields() & {
             'enable_conversation_usage_detail',
+            'enable_shared_conversation_discovery',
+            'require_verification_confirmation',
+            'default_sandbox_spec_name',
             'agent_settings_diff',
             'conversation_settings_diff',
             'search_api_key',
@@ -451,11 +482,14 @@ class OrgUpdate(BaseModel):
 
     def model_update_dict(self) -> dict[str, Any]:
         """Return JSON-serializable scalar fields for persistence."""
-        return self.model_dump(
+        update = self.model_dump(
             mode='json',
             exclude_none=True,
             exclude={'agent_settings_diff', 'conversation_settings_diff'},
         )
+        if update.get('default_sandbox_spec_name') == '':
+            update['default_sandbox_spec_name'] = None
+        return update
 
     def apply_to_org(self, org: Org) -> None:
         """Apply non-settings fields directly to the organization model."""
@@ -490,6 +524,7 @@ class OrgDefaultsSettingsResponse(BaseModel):
     )
     llm_api_key_set: bool = False
     search_api_key: str | None = None  # Masked in response
+    require_verification_confirmation: bool = False
 
     @staticmethod
     def _mask_key(secret: SecretStr | None) -> str | None:
@@ -521,6 +556,8 @@ class OrgDefaultsSettingsResponse(BaseModel):
             ),
             llm_api_key_set=org.llm_api_key is not None,
             search_api_key=cls._mask_key(org.search_api_key),
+            require_verification_confirmation=org.require_verification_confirmation
+            is True,
         )
 
     @staticmethod
@@ -626,6 +663,33 @@ class ServiceAccountSecretUpsert(BaseModel):
 
     value: SecretStr
     description: str | None = None
+
+
+class GitHubAppServiceAccountGitConnection(BaseModel):
+    provider: Literal['github']
+    app_id: int = Field(gt=0)
+    installation_id: int = Field(gt=0)
+    private_key: SecretStr = Field(min_length=1, max_length=16384)
+
+
+class BitbucketDataCenterServiceAccountGitConnection(BaseModel):
+    provider: Literal['bitbucket_data_center']
+    host: str = Field(min_length=1, max_length=2048)
+    token: SecretStr = Field(min_length=1, max_length=4096)
+
+
+ServiceAccountGitConnectionUpsert = Annotated[
+    GitHubAppServiceAccountGitConnection
+    | BitbucketDataCenterServiceAccountGitConnection,
+    Field(discriminator='provider'),
+]
+
+
+class ServiceAccountGitConnectionResponse(BaseModel):
+    provider: ProviderType
+    host: str | None = None
+    github_app_id: int | None = None
+    github_installation_id: int | None = None
 
 
 class ServiceAccountPage(BaseModel):

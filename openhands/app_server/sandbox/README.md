@@ -105,6 +105,89 @@ later sweep checks it again. `OH_WORKER_CONCURRENCY` (default 10) sets how many
 jobs run at once. The procrastinate schema is created by the Alembic
 migrations.
 
+## Named egress groups (remote runtime-api)
+
+A Sandbox Spec served by runtime-api (a warm runtime config) may name an
+egress group, so that the operator's own NetworkPolicies, proxy or firewall can
+restrict what its sandboxes reach. Enterprise and runtime-api create and change
+no network policy: they only label the pod.
+
+- **Catalog.** The groups a deployment offers are runtime-api configuration,
+  `SANDBOX_EGRESS_GROUPS` (comma-separated DNS-label names). runtime-api is the
+  authority because it applies the label; Enterprise reads the catalog from
+  `GET /api/egress-groups` and the super-admin spec form offers it
+  (`GET /api/admin/warm-runtimes/egress-groups`). Org admins cannot set a group.
+- **Label.** `sandbox.openhands.dev/egress-group=<group>`, set by runtime-api on
+  the Deployment's pod template when the Deployment is created, before the first
+  pod exists. It is a reserved key: `RUNTIME_POD_LABELS` and `/start` bodies
+  cannot set it, and Enterprise never sends a group in `/start`; runtime-api
+  takes it from the named config only.
+- **Always fresh.** A grouped start never claims a warm pod, and the reconciler
+  keeps no warm pool for a grouped config. Saving a grouped spec with warm
+  instances or `fuse_s3_mount` is refused. Pause/resume scales the same
+  Deployment, so the label is kept.
+- **Refusals happen before allocation.** A grouped spec is refused (409) on any
+  backend other than `RemoteSandboxService`, on a runtime-api without the egress
+  group endpoint, and when the group is not in the catalog. There is no fallback
+  to an unlabelled sandbox. If runtime-api answers a grouped start without the
+  group, or from the warm pool, Enterprise stops that runtime and fails (502).
+  If runtime-api refuses the grouped start (400), the pending sandbox row is
+  dropped from the database session before the 409 is reported, so the start
+  task's save does not record a sandbox that was never started.
+- **Reuse.** A conversation whose effective spec (agent profile or default) is
+  grouped never reuses a running sandbox, and an ungrouped one never reuses a
+  grouped sandbox.
+- **Explicit `sandbox_id`.** After the usual ownership and organization checks,
+  the request's effective spec is resolved as for a new sandbox (Agent Profile
+  spec, then the default; `sandbox_id` cannot be combined with
+  `sandbox_spec_id`). A child conversation on its parent's sandbox uses the spec
+  that sandbox was started from. The sandbox's group is read from runtime-api's
+  runtime record (`get_verified_egress_group`), never from the request, and must
+  equal the spec's group; otherwise, or when runtime-api cannot report it, the
+  start fails with 409 before the sandbox is resumed or any agent work begins.
+  When no spec names a group and the attached sandbox shows none, the egress
+  check makes no Runtime API group lookup (`get_verified_egress_group`) and
+  the attach proceeds as before; the Agent Profile spec lookup that guards a
+  missing assigned spec may still run. Known limitation: a sandbox
+  started with an explicit `sandbox_spec_id` whose group differs from the
+  Agent Profile or default spec cannot be reattached by its `sandbox_id`
+  (except by a child conversation of the conversation that started it); the
+  409 stands, because the request cannot name the spec it expects.
+- **Missing Agent Profile spec.** When an Agent Profile assigns a sandbox spec
+  that no longer resolves for the caller (deleted, renamed, or out of the
+  organization's reach), the launch is refused with 422
+  `agent_profile_sandbox_spec_unavailable` before any running sandbox is
+  reused, an explicit `sandbox_id` attached or a sandbox started; the assigned
+  spec may have named a group, so it never falls back to the default. This
+  holds on the runtime-api backend whatever its egress group catalog shows,
+  and on any backend that does not declare `egress_group_support`. Only a
+  backend known unable to apply groups (`egress_group_support = False`:
+  Docker, E2B, Kubernetes agent sandbox, process) keeps the earlier behavior,
+  a warning and the default spec, for new, reused and attached sandboxes
+  alike; the attach group check still runs against that default. A
+  profile without an assigned spec still uses the default, an explicit
+  `sandbox_spec_id` still wins over the profile, and a child conversation on
+  its parent's sandbox is not affected. `POST
+  /api/v1/sandboxes/start-with-agent-profile` answers the same 422 on every
+  backend, as it did before egress groups. This is
+  distinct from an organization's default sandbox spec setting: when that
+  stops resolving, the existing fallback to the system default still applies,
+  since no Agent Profile assigned a spec.
+- **Deleting a grouped spec.** Only a Super Admin assigns or removes a group.
+  An Org Admin deleting an org-owned spec that names a group gets 409 until a
+  Super Admin removes the group, because the freed name could otherwise be
+  recreated without it and still be picked up by the org's Agent Profiles.
+  The group is read from runtime-api's live config on each request.
+  Ungrouped org specs delete as before, and a Super Admin may delete a grouped
+  spec directly.
+- **Rollback.** A runtime-api older than egress groups reports specs without
+  their group. Its migration downgrade refuses while a DB-backed
+  `warm_runtime_configs` row names a group; it does not inspect ConfigMap
+  configs, and a `helm rollback` of the image alone does not run it. Before
+  rolling runtime-api back, remove groups from DB-backed specs and clear the
+  `egress_group` entries from ConfigMap configs.
+- Specs without a group behave as before, with or without a catalog.
+
 ## E2B backend
 
 `E2BSandboxService` runs each sandbox as an E2B Firecracker microVM. Select it
