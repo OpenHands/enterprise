@@ -63,6 +63,10 @@ async def _get_client(
             return await user_context.get_provider_handler(selection.git_provider_id)
 
     provider_tokens = await user_context.get_provider_tokens()
+    if provider is not None and (
+        not provider_tokens or provider not in provider_tokens
+    ):
+        user_context.check_provider_token(provider)
     if not provider_tokens:
         # User is authenticated but has no git provider connected
         # Return 403 Forbidden (not 401) to avoid triggering frontend logout

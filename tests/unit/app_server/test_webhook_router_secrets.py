@@ -19,6 +19,7 @@ from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.types import SessionExpiredError
 from openhands.app_server.utils.encryption_key import EncryptionKey
+from server.auth.provider_refresh import UNAVAILABLE_MESSAGE, ProviderRefreshUnavailable
 from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 
@@ -36,6 +37,19 @@ class _StubUserContext:
     ):
         self.latest_token_calls.append((provider_type, git_provider_id))
         return self.provider_tokens.get(provider_type)
+
+
+class _UnavailableUserContext(_StubUserContext):
+    async def get_latest_token(self, provider_type, git_provider_id=None):
+        raise ProviderRefreshUnavailable(UNAVAILABLE_MESSAGE)
+
+
+def test_unavailable_provider_is_not_reported_as_missing():
+    result = _get(
+        {'user_id': 'user-1', 'provider_type': 'bitbucket'}, _UnavailableUserContext()
+    )
+    assert result.status_code == 503
+    assert result.json()['detail'] == UNAVAILABLE_MESSAGE
 
 
 class _ExpiredSessionUserContext(_StubUserContext):

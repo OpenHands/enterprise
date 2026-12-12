@@ -279,6 +279,9 @@ class AuthUserContext(UserContext):
                 raise
             raise Exception(message) from exc
 
+    def check_provider_token(self, provider: ProviderType) -> None:
+        self.user_auth.check_provider_token(provider)
+
     async def get_latest_token(
         self, provider_type: ProviderType, git_provider_id: int | None = None
     ) -> str | None:
@@ -287,6 +290,7 @@ class AuthUserContext(UserContext):
         provider_handler = await self.get_provider_handler(git_provider_id)
         provider_token = provider_handler.provider_tokens.get(provider_type)
         if provider_token is None:
+            self.check_provider_token(provider_type)
             return None
         if provider_token.managed:
             managed_token = provider_token.token

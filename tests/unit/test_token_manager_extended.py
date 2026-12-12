@@ -414,7 +414,9 @@ class TestRefreshBitbucketDataCenterToken:
     @pytest.mark.asyncio
     async def test_happy_path(self, token_manager):
         """Credentials are sent in the POST body (not Basic auth); response is parsed."""
-        mock_response = MagicMock()
+        mock_response = MagicMock(
+            status_code=200, headers={'content-type': 'application/json'}
+        )
         mock_response.raise_for_status = MagicMock()
         mock_response.json.return_value = {
             'access_token': 'new_bbs_access',
@@ -482,7 +484,7 @@ class TestRefreshBitbucketDataCenterToken:
         """When raise_for_status() raises, the exception propagates to the caller."""
         import httpx
 
-        mock_response = MagicMock()
+        mock_response = MagicMock(status_code=401, headers={}, text='')
         mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
             '401 Unauthorized',
             request=MagicMock(),
@@ -518,7 +520,9 @@ class TestRefreshAzureDevOpsToken:
 
     @pytest.mark.asyncio
     async def test_happy_path(self, token_manager):
-        mock_response = MagicMock()
+        mock_response = MagicMock(
+            status_code=200, headers={'content-type': 'application/json'}
+        )
         mock_response.raise_for_status = MagicMock()
         mock_response.json.return_value = {
             'access_token': 'new_azure_access',
@@ -572,7 +576,9 @@ class TestRefreshAzureDevOpsToken:
     async def test_reuses_existing_refresh_token_when_response_omits_one(
         self, token_manager
     ):
-        mock_response = MagicMock()
+        mock_response = MagicMock(
+            status_code=200, headers={'content-type': 'application/json'}
+        )
         mock_response.raise_for_status = MagicMock()
         mock_response.json.return_value = {
             'access_token': 'new_azure_access',
