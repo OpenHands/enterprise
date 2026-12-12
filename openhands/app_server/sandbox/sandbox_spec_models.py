@@ -1,8 +1,8 @@
 from datetime import datetime
 
-from openhands.agent_server.utils import utc_now
 from pydantic import BaseModel, ConfigDict, Field
 
+from openhands.agent_server.utils import utc_now
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 
 # A private policy key, never accepted as a catalog spec ID.

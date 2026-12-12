@@ -5,8 +5,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Iterable
 
-from openhands.sdk.utils.models import DiscriminatedUnionMixin
-
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.sandbox_spec_models import (
     DEPLOYMENT_AGENT_SERVER_POLICY_KEY,
@@ -15,6 +13,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
 )
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.services.injector import Injector
+from openhands.sdk.utils.models import DiscriminatedUnionMixin
 
 _logger = logging.getLogger(__name__)
 
