@@ -1065,12 +1065,29 @@ def _agent_server_error_status(status_code: int) -> int:
 
 
 def _model_router_switch_error_status(response: httpx.Response) -> int:
+    if response.status_code in (
+        status.HTTP_401_UNAUTHORIZED,
+        status.HTTP_403_FORBIDDEN,
+    ):
+        return status.HTTP_409_CONFLICT
+    if response.status_code == status.HTTP_504_GATEWAY_TIMEOUT:
+        return status.HTTP_504_GATEWAY_TIMEOUT
     if response.status_code == status.HTTP_409_CONFLICT:
         return status.HTTP_409_CONFLICT
     return _agent_server_error_status(response.status_code)
 
 
 def _model_router_switch_error_detail(response: httpx.Response) -> str:
+    if response.status_code in (
+        status.HTTP_401_UNAUTHORIZED,
+        status.HTTP_403_FORBIDDEN,
+    ):
+        return (
+            'The sandbox rejected the session key for this conversation. '
+            'Reload the conversation and try again.'
+        )
+    if response.status_code == status.HTTP_404_NOT_FOUND:
+        return 'The conversation is not loaded in its sandbox. Reload and try again.'
     if response.status_code == status.HTTP_409_CONFLICT:
         if 'Profile limit reached' in response.text:
             return (
@@ -1346,10 +1363,15 @@ async def add_conversation_mcp_servers(
 @router.post(
     '/{conversation_id}/switch_profile',
     responses={
-        404: {'description': 'Conversation, sandbox, or profile not found'},
-        409: {'description': 'Sandbox is not running'},
+        400: {'description': 'Agent server rejected the LLM (e.g. ACP agent)'},
+        404: {
+            'description': 'Conversation, sandbox, or profile not found, or the '
+            'conversation is not loaded in its sandbox'
+        },
+        409: {'description': 'Sandbox is not running, or it rejected the session key'},
         422: {'description': 'Profile links to a missing provider connection'},
         502: {'description': 'Agent server returned an error'},
+        504: {'description': 'Agent server timed out'},
     },
 )
 async def switch_conversation_profile(
@@ -1601,17 +1623,15 @@ async def _proxy_acp_switch(
             f'{e.response.status_code} - {e.response.text}',
             stack_info=True,
         )
-        # Surface agent-server's 400/504 directly (not-ACP or unsupported
-        # value, timeout). A pre-run switch persists and returns 200 (SDK
-        # #3764), so the agent-server no longer 409s here.
-        if e.response.status_code in (400, 504):
-            raise HTTPException(
-                status_code=e.response.status_code,
-                detail=f'Agent server error: {e.response.status_code}',
-            ) from e
+        # ACP's 409 response signals an uninitialized or paused session to the UI.
+        upstream_status = e.response.status_code
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
+            status_code=(
+                upstream_status
+                if upstream_status in (400, 504)
+                else status.HTTP_502_BAD_GATEWAY
+            ),
+            detail=f'Agent server error: {upstream_status}',
         ) from e
     except httpx.RequestError as e:
         logger.exception(
