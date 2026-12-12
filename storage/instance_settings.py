@@ -58,6 +58,10 @@ class InstanceSettings(Base):
     org_sandbox_spec_limits: Mapped[dict[str, Any] | None] = mapped_column(
         JSON, nullable=True
     )
+    # How many days audit events are kept before the retention job deletes
+    # them, as a Super Admin saved it. NULL is the default. See
+    # ``storage.instance_settings_store``.
+    audit_log_retention_days: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

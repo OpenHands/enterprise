@@ -32,6 +32,17 @@ vi.mock("#/query-client-config", () => ({
   queryClient: mockQueryClient,
 }));
 
+// The global `t` mock returns keys verbatim; expose `days` here so the
+// retention the page states can be asserted.
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
+  useTranslation: () => ({
+    t: (key: string, options?: { days?: number }) =>
+      typeof options?.days === "number" ? `${key}:${options.days}` : key,
+    i18n: { language: "en", exists: () => false },
+  }),
+}));
+
 const EVENTS_URL = `/api/organizations/${MOCK_TEAM_ORG_ACME.id}/audit-events`;
 
 const auditEvent = (overrides: Partial<AuditEvent> = {}): AuditEvent => ({
@@ -167,6 +178,24 @@ describe("Audit log route", () => {
     expect(screen.getAllByTestId("audit-event-row")).toHaveLength(2);
     expect(requestedPageIds).toEqual([null, "41"]);
     expect(screen.queryByTestId("audit-log-load-more")).not.toBeInTheDocument();
+  });
+
+  it("says how long events are kept", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    server.use(
+      http.get("/api/admin/audit-log-retention", () =>
+        HttpResponse.json({ retention_days: 90 }),
+      ),
+    );
+
+    // Act
+    renderPage();
+
+    // Assert
+    expect(await screen.findByTestId("audit-log-retention")).toHaveTextContent(
+      "AUDIT_LOG$RETENTION:90",
+    );
   });
 
   it("says when there are no events yet", async () => {

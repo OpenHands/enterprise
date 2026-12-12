@@ -870,4 +870,80 @@ describe("Super Admin Instance page", () => {
       ).toBeDisabled();
     });
   });
+
+  describe("how long audit events are kept", () => {
+    const RETENTION_URL = "/api/admin/audit-log-retention";
+
+    function mockSavedRetention(retentionDays: number) {
+      mockSuperAdminConfig();
+      server.use(
+        http.get(RETENTION_URL, () =>
+          HttpResponse.json({ retention_days: retentionDays }),
+        ),
+      );
+    }
+
+    it("shows the saved retention", async () => {
+      // Arrange
+      mockSavedRetention(90);
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        await screen.findByTestId("instance-audit-log-retention-days"),
+      ).toHaveValue("90");
+    });
+
+    it("saves a new retention", async () => {
+      // Arrange
+      mockSavedRetention(90);
+      const putBodies: unknown[] = [];
+      server.use(
+        http.put(RETENTION_URL, async ({ request }) => {
+          const body = await request.json();
+          putBodies.push(body);
+          return HttpResponse.json(body);
+        }),
+      );
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId(
+        "instance-audit-log-retention-days",
+      );
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "30");
+      await user.click(
+        screen.getByTestId("instance-audit-log-retention-submit"),
+      );
+
+      // Assert
+      await waitFor(() => expect(putBodies).toEqual([{ retention_days: 30 }]));
+    });
+
+    it("does not save a retention outside 1 to 3650 days", async () => {
+      // Arrange
+      mockSavedRetention(90);
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId(
+        "instance-audit-log-retention-days",
+      );
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "0");
+
+      // Assert
+      expect(
+        screen.getByText("SUPER_ADMIN$INSTANCE_AUDIT_LOG_RETENTION_INVALID"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("instance-audit-log-retention-submit"),
+      ).toBeDisabled();
+    });
+  });
 });
