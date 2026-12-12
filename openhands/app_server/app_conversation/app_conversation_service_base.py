@@ -97,6 +97,15 @@ def _warn_unresolved_marketplace_sources(
 
 PRE_COMMIT_HOOK = '.git/hooks/pre-commit'
 PRE_COMMIT_LOCAL = '.git/hooks/pre-commit.local'
+SETUP_SCRIPT = '.openhands/setup.sh'
+SETUP_SCRIPT_TIMEOUT_SECONDS = 600
+# The agent server's own limit is a little later than ours, so ours is the one
+# that fires and the server still stops a command we lose track of.
+_SETUP_SCRIPT_SERVER_GRACE_SECONDS = 30
+_SETUP_SCRIPT_POLL_SECONDS = 1.0
+_SETUP_SCRIPT_STOP_TIMEOUT_SECONDS = 10.0
+# Consecutive failed output reads after which the result counts as unavailable.
+_SETUP_SCRIPT_MAX_READ_FAILURES = 3
 
 # Secret names that carry a user-configured GPG signing key (case-insensitive).
 # The secret value is the ASCII-armored private key (optionally base64-encoded)
@@ -663,7 +672,23 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         task.status = AppConversationStartTaskStatus.RUNNING_SETUP_SCRIPT
         yield task
-        await self.maybe_run_setup_script(workspace, project_dir)
+        setup_warning = await self.maybe_run_setup_script(workspace, project_dir)
+        if setup_warning:
+            # As with additional repositories, the start goes on: the warning
+            # is kept in the task detail (after any clone failure) and given to
+            # the agent when the conversation is started.
+            setup_warning = f'Repository setup did not complete: {setup_warning}'
+            task._setup_script_warning = setup_warning
+            task.detail = (
+                f'{task.detail}\n{setup_warning}' if task.detail else setup_warning
+            )
+            _logger.warning(
+                'Repository setup script did not complete',
+                extra={
+                    'conversation_id': str(conversation_id),
+                    'detail': setup_warning,
+                },
+            )
 
         task.status = AppConversationStartTaskStatus.SETTING_UP_GIT_HOOKS
         yield task
@@ -1596,20 +1621,94 @@ class AppConversationServiceBase(AppConversationService, ABC):
         self,
         workspace: AsyncRemoteWorkspace,
         project_dir: str,
-    ):
+    ) -> str | None:
         """Run .openhands/setup.sh if it exists in the project root.
+
+        The agent server runs commands with /bin/sh, so the script is run by
+        bash explicitly (it may use bash syntax and need not be executable).
+        A repository without the script is a no-op.
+
+        The command is started and polled with cooperative waits, so a long
+        script does not hold the event loop. One monotonic deadline bounds the
+        start, the polls and the wait; a command still running when it passes,
+        when its output is lost, or when the start is cancelled is stopped
+        with a bounded request. The launch is never retried.
 
         Args:
             workspace: Remote workspace for command execution.
             project_dir: Project root directory (repo root when a repo is selected).
-        """
-        setup_script = project_dir + '/.openhands/setup.sh'
 
-        await workspace.execute_command(
-            f'chmod +x {setup_script} && source {setup_script}',
-            cwd=project_dir,
-            timeout=600,
-        )
+        Returns:
+            None when the script succeeded or does not exist; otherwise a
+            warning that names only the script and, for an observed exit, its
+            exit code, never its output. Cancellation propagates.
+        """
+        setup_script = shlex.quote(f'{project_dir}/{SETUP_SCRIPT}')
+        command = f'if [ -f {setup_script} ]; then bash {setup_script}; fi'
+        deadline = asyncio.timeout(SETUP_SCRIPT_TIMEOUT_SECONDS)
+        command_id: str | None = None
+        exit_code: Any = None
+        try:
+            async with deadline:
+                command_id = await workspace.start_command(
+                    command,
+                    cwd=project_dir,
+                    timeout=SETUP_SCRIPT_TIMEOUT_SECONDS
+                    + _SETUP_SCRIPT_SERVER_GRACE_SECONDS,
+                )
+                exit_code = await self._wait_for_setup_script_exit(
+                    workspace, command_id
+                )
+        except Exception:
+            if deadline.expired():
+                return (
+                    f'{SETUP_SCRIPT} did not finish within '
+                    f'{SETUP_SCRIPT_TIMEOUT_SECONDS} seconds.'
+                )
+            # The start or the output reads failed: no result to report.
+            return f'No result was received from {SETUP_SCRIPT}.'
+        finally:
+            if command_id is not None and exit_code is None:
+                await self._stop_setup_script(workspace, command_id)
+        if not isinstance(exit_code, int) or exit_code < 0:
+            # Not a shell exit status: the agent server reports -1 when it
+            # stops a command at its own limit or cannot run it.
+            return f'No exit status was received from {SETUP_SCRIPT}.'
+        if exit_code:
+            return f'{SETUP_SCRIPT} exited with code {exit_code}.'
+        return None
+
+    async def _wait_for_setup_script_exit(
+        self, workspace: AsyncRemoteWorkspace, command_id: str
+    ) -> Any:
+        """Poll the command's latest output until it carries an exit code."""
+        read_failures = 0
+        while True:
+            try:
+                output = await workspace.get_command_output(command_id)
+            except Exception:
+                read_failures += 1
+                if read_failures >= _SETUP_SCRIPT_MAX_READ_FAILURES:
+                    raise
+                output = None
+            else:
+                read_failures = 0
+            if output is not None and output.get('exit_code') is not None:
+                return output['exit_code']
+            await asyncio.sleep(_SETUP_SCRIPT_POLL_SECONDS)
+
+    async def _stop_setup_script(
+        self, workspace: AsyncRemoteWorkspace, command_id: str
+    ) -> None:
+        try:
+            async with asyncio.timeout(_SETUP_SCRIPT_STOP_TIMEOUT_SECONDS):
+                await workspace.stop_command(command_id)
+        except Exception as e:
+            # The agent server stops it at its own, later limit.
+            _logger.info(
+                'Could not stop the repository setup script',
+                extra={'error_type': type(e).__name__},
+            )
 
     async def maybe_setup_git_hooks(
         self,

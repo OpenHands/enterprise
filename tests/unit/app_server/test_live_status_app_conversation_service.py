@@ -6166,6 +6166,80 @@ class TestLiveStatusAppConversationService:
         self.service._build_start_conversation_request_for_user.assert_not_called()
         self.mock_httpx_client.post.assert_not_called()
 
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_continues_after_failed_setup_script(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """A failing .openhands/setup.sh does not stop a default start: the
+        conversation starts, the task detail keeps the clone diagnostics and adds
+        one sanitized setup warning, and the agent is told."""
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        del self.service.run_setup_scripts
+        for name in (
+            '_configure_git_credential_helpers',
+            '_configure_azure_devops_git_credentials',
+            'clone_or_init_git_repo',
+            'maybe_setup_git_hooks',
+            'maybe_inject_memory_context',
+        ):
+            setattr(self.service, name, AsyncMock())
+        self.service._process_pending_messages = AsyncMock()
+        self.service.clone_additional_repositories = AsyncMock(
+            return_value=[
+                AdditionalRepository(
+                    repository='org/lib',
+                    folder='lib',
+                    path='/test/workspace/lib',
+                    status=AdditionalRepositoryStatus.FAILED,
+                )
+            ]
+        )
+
+        workspace = mock_remote_workspace_class.return_value
+        workspace.working_dir = '/test/workspace'
+        workspace.start_command = AsyncMock(return_value='setup-command')
+        workspace.get_command_output = AsyncMock(
+            return_value={
+                'exit_code': 7,
+                'stdout': 'token=sk-setup-secret',
+                'stderr': 'npm: not found',
+            }
+        )
+        workspace.stop_command = AsyncMock()
+
+        statuses = []
+        async for task in self.service._start_app_conversation(
+            AppConversationStartRequest(system_message_suffix='Be brief.')
+        ):
+            statuses.append(task.status)
+
+        warning = (
+            'Repository setup did not complete: .openhands/setup.sh exited with code 7.'
+        )
+        assert statuses[-1] == AppConversationStartTaskStatus.READY, task.detail
+        assert AppConversationStartTaskStatus.ERROR not in statuses
+        assert task.detail == (
+            f'Could not clone additional repositories: org/lib\n{warning}'
+        )
+        workspace.start_command.assert_awaited_once()
+        assert 'bash ' in workspace.start_command.call_args.args[0]
+        workspace.stop_command.assert_not_awaited()
+        suffix = self.service._build_start_conversation_request_for_user.call_args.args[
+            4
+        ]
+        assert suffix.startswith('Be brief.\n\n<REPOSITORY_SETUP>\n' + warning)
+        assert 'sk-setup-secret' not in suffix
+        self.service.maybe_setup_git_hooks.assert_awaited()
+        self.mock_httpx_client.post.assert_awaited_once()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize('selected_repository', [None, 'owner/repo'])
     @patch(
@@ -6189,11 +6263,11 @@ class TestLiveStatusAppConversationService:
             '_configure_git_credential_helpers',
             '_configure_azure_devops_git_credentials',
             'clone_or_init_git_repo',
-            'maybe_run_setup_script',
             'maybe_setup_git_hooks',
             'maybe_inject_memory_context',
         ):
             setattr(self.service, name, AsyncMock())
+        self.service.maybe_run_setup_script = AsyncMock(return_value=None)
         self.service._process_pending_messages = AsyncMock()
         self.service._seed_sandbox_profiles = AsyncMock()
         self.service._mint_azure_devops_access_token = AsyncMock()

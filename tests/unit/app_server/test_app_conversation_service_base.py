@@ -4,6 +4,7 @@ This module tests the git-related functionality, specifically the clone_or_init_
 and the recent bug fixes for git checkout operations.
 """
 
+import asyncio
 import inspect
 import os
 import shutil
@@ -14,6 +15,7 @@ from types import MappingProxyType, MethodType
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
@@ -3437,3 +3439,252 @@ async def test_setting_up_git_hooks_twice_keeps_the_openhands_hook(
     assert 'This hook was installed by OpenHands' in hook.read_text()
     assert not (repo / '.git' / 'hooks' / 'pre-commit.local').exists()
     assert list(hook_workspace.server_dir.iterdir()) == []
+
+
+# =============================================================================
+# Tests for maybe_run_setup_script
+# =============================================================================
+
+
+class ShWorkspace:
+    """Run the started command with /bin/sh, as the agent-server does."""
+
+    def __init__(self):
+        self.exit_codes: dict[str, int] = {}
+        self.start_command = AsyncMock(side_effect=self._start_command)
+        self.get_command_output = AsyncMock(side_effect=self._get_command_output)
+        self.stop_command = AsyncMock()
+
+    async def _start_command(self, command, cwd=None, timeout=None):
+        result = subprocess.run(
+            ['/bin/sh', '-c', command], cwd=cwd, capture_output=True, text=True
+        )
+        command_id = f'command-{len(self.exit_codes)}'
+        self.exit_codes[command_id] = result.returncode
+        return command_id
+
+    async def _get_command_output(self, command_id):
+        return {'exit_code': self.exit_codes[command_id], 'stdout': 'output'}
+
+
+def _command_workspace(get_command_output) -> Mock:
+    """A workspace whose started command reports what ``get_command_output`` says."""
+    workspace = Mock()
+    workspace.start_command = AsyncMock(return_value='command-1')
+    workspace.get_command_output = AsyncMock(side_effect=get_command_output)
+    workspace.stop_command = AsyncMock()
+    return workspace
+
+
+async def _never_returns(*args, **kwargs):
+    await asyncio.Event().wait()
+
+
+@pytest.fixture
+def fast_setup_script(monkeypatch):
+    """Shrink the setup script's deadline, poll interval and stop bound."""
+    module = 'openhands.app_server.app_conversation.app_conversation_service_base'
+    monkeypatch.setattr(f'{module}.SETUP_SCRIPT_TIMEOUT_SECONDS', 0.5)
+    monkeypatch.setattr(f'{module}._SETUP_SCRIPT_POLL_SECONDS', 0.05)
+    monkeypatch.setattr(f'{module}._SETUP_SCRIPT_STOP_TIMEOUT_SECONDS', 0.1)
+
+
+def _setup_script_service():
+    service, _ = _create_service_with_mock_user_context(
+        MockUserInfo(),
+        bind_methods=(
+            'maybe_run_setup_script',
+            '_wait_for_setup_script_exit',
+            '_stop_setup_script',
+        ),
+    )
+    return service
+
+
+def _write_setup_script(repo: Path, body: str) -> None:
+    (repo / '.openhands').mkdir(parents=True)
+    # Not executable: bash runs it all the same.
+    (repo / '.openhands' / 'setup.sh').write_text(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which('bash') is None, reason='bash not available')
+async def test_setup_script_with_bash_syntax_runs_from_sh(tmp_path):
+    repo = tmp_path / "repo with 'quotes'"
+    _write_setup_script(
+        repo,
+        'tools=(a b)\n'
+        'if [[ ${#tools[@]} -eq 2 ]]; then echo "$BASH_VERSION" > setup-ran; fi\n',
+    )
+    workspace = ShWorkspace()
+
+    warning = await _setup_script_service().maybe_run_setup_script(workspace, str(repo))
+
+    assert warning is None
+    assert (repo / 'setup-ran').read_text().strip()
+    assert workspace.start_command.call_args.kwargs == {
+        'cwd': str(repo),
+        # The agent server's limit is later than the app server's deadline.
+        'timeout': 630,
+    }
+    workspace.stop_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_missing_setup_script_is_a_no_op(tmp_path):
+    workspace = ShWorkspace()
+
+    warning = await _setup_script_service().maybe_run_setup_script(
+        workspace, str(tmp_path)
+    )
+
+    assert warning is None
+    workspace.start_command.assert_awaited_once()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which('bash') is None, reason='bash not available')
+async def test_failed_setup_script_reports_only_its_exit_code(tmp_path):
+    _write_setup_script(
+        tmp_path, 'echo "token=$SETUP_SECRET"; echo oops-stderr >&2; exit 7\n'
+    )
+
+    with patch.dict(os.environ, {'SETUP_SECRET': 'sk-setup-secret'}):
+        warning = await _setup_script_service().maybe_run_setup_script(
+            ShWorkspace(), str(tmp_path)
+        )
+
+    assert warning == '.openhands/setup.sh exited with code 7.'
+
+
+@pytest.mark.asyncio
+async def test_setup_script_without_an_exit_status_is_not_blamed_on_it():
+    """The agent server reports -1 when it stops a command at its own limit or
+    cannot run it; that is not the script's exit code."""
+    workspace = _command_workspace(
+        lambda command_id: {'exit_code': -1, 'stderr': 'token=sk-setup-secret'}
+    )
+
+    warning = await _setup_script_service().maybe_run_setup_script(
+        workspace, '/workspace'
+    )
+
+    assert warning == 'No exit status was received from .openhands/setup.sh.'
+    workspace.stop_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pending_setup_script_leaves_the_event_loop_free(fast_setup_script):
+    """Another task keeps running while the script is pending, the output is
+    polled at the poll interval, and the script is stopped at the deadline."""
+    workspace = _command_workspace(lambda command_id: {'exit_code': None})
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    ticking = asyncio.create_task(ticker())
+    try:
+        async with asyncio.timeout(5):
+            warning = await _setup_script_service().maybe_run_setup_script(
+                workspace, '/workspace'
+            )
+    finally:
+        ticking.cancel()
+
+    assert warning == '.openhands/setup.sh did not finish within 0.5 seconds.'
+    assert ticks >= 10
+    assert 2 <= workspace.get_command_output.await_count <= 15
+    workspace.stop_command.assert_awaited_once_with('command-1')
+
+
+@pytest.mark.asyncio
+async def test_hung_agent_server_calls_are_bounded(fast_setup_script):
+    """The deadline covers awaited endpoint calls, and the stop is bounded."""
+    workspace = _command_workspace(_never_returns)
+    workspace.stop_command = AsyncMock(side_effect=_never_returns)
+
+    async with asyncio.timeout(5):
+        warning = await _setup_script_service().maybe_run_setup_script(
+            workspace, '/workspace'
+        )
+
+    assert warning == '.openhands/setup.sh did not finish within 0.5 seconds.'
+    workspace.stop_command.assert_awaited_once_with('command-1')
+
+
+@pytest.mark.asyncio
+async def test_lost_setup_script_output_is_unavailable_and_stopped(
+    fast_setup_script,
+):
+    def lost(command_id):
+        raise httpx.ConnectError('connection refused')
+
+    workspace = _command_workspace(lost)
+
+    warning = await _setup_script_service().maybe_run_setup_script(
+        workspace, '/workspace'
+    )
+
+    assert warning == 'No result was received from .openhands/setup.sh.'
+    assert workspace.get_command_output.await_count == 3
+    workspace.stop_command.assert_awaited_once_with('command-1')
+
+
+@pytest.mark.asyncio
+async def test_one_failed_output_read_is_tolerated(fast_setup_script):
+    outputs = iter([httpx.ReadTimeout('read timed out'), {'exit_code': 0}])
+
+    def output(command_id):
+        value = next(outputs)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    workspace = _command_workspace(output)
+
+    warning = await _setup_script_service().maybe_run_setup_script(
+        workspace, '/workspace'
+    )
+
+    assert warning is None
+    workspace.stop_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_setup_script_start_is_not_retried(fast_setup_script):
+    workspace = _command_workspace(lambda command_id: {'exit_code': 0})
+    workspace.start_command = AsyncMock(
+        side_effect=httpx.ConnectError('connection refused')
+    )
+
+    warning = await _setup_script_service().maybe_run_setup_script(
+        workspace, '/workspace'
+    )
+
+    assert warning == 'No result was received from .openhands/setup.sh.'
+    workspace.start_command.assert_awaited_once()
+    workspace.get_command_output.assert_not_awaited()
+    workspace.stop_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_setup_script_is_stopped_and_cancellation_propagates(
+    fast_setup_script,
+):
+    workspace = _command_workspace(lambda command_id: {'exit_code': None})
+    setup = asyncio.create_task(
+        _setup_script_service().maybe_run_setup_script(workspace, '/workspace')
+    )
+    while not workspace.get_command_output.await_count:
+        await asyncio.sleep(0.01)
+
+    setup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await setup
+
+    workspace.stop_command.assert_awaited_once_with('command-1')

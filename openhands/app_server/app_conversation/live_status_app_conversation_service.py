@@ -594,6 +594,19 @@ def append_system_context(existing: str | None, block: str) -> str:
     return f'{existing.rstrip()}\n\n{block}'
 
 
+def _with_setup_script_context(existing: str | None, warning: str | None) -> str | None:
+    """Tell the agent that the repository setup script did not complete."""
+    if not warning:
+        return existing
+    return append_system_context(
+        existing,
+        '<REPOSITORY_SETUP>\n'
+        f'{warning} Tools or dependencies it installs may be missing: check '
+        'before relying on them, and tell the user if this affects the task.\n'
+        '</REPOSITORY_SETUP>',
+    )
+
+
 def _azure_devops_repository_url(host: str, parts: list[str]) -> str:
     org, project, repo = parts[0], parts[1], parts[2]
     return (
@@ -1397,7 +1410,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     sandbox,
                     conversation_id,
                     request.initial_message,
-                    request.system_message_suffix,
+                    _with_setup_script_context(
+                        request.system_message_suffix, task._setup_script_warning
+                    ),
                     git_provider,
                     working_dir,
                     request.agent_type,
