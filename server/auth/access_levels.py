@@ -323,6 +323,7 @@ _SCOPE_ROUTES: dict[str, tuple[str, ...]] = {
         'GET /api/admin/directory/users/{user_id}',
         'GET /api/admin/feature-flags',
         'GET /api/admin/feature-flags/{key}',
+        'GET /api/admin/legal_acceptances',
         'GET /api/admin/oauth-providers',
         'GET /api/admin/oauth-providers/{provider_id}',
         'GET /api/admin/oauth-providers/{provider_id}/users',
