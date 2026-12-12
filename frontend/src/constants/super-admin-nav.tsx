@@ -5,6 +5,7 @@ import {
   Cpu,
   KeyRound,
   LayoutDashboard,
+  Plug,
   ServerCog,
   ShieldCheck,
   Users,
@@ -19,7 +20,8 @@ export const SUPER_ADMIN_PATHS = {
   admins: "/super-admin/admins",
   instance: "/super-admin/instance",
   authProviders: "/super-admin/auth-providers",
-  warmRuntimes: "/super-admin/warm-runtimes",
+  sandboxSpecs: "/super-admin/sandbox-specs",
+  proxyAllowlist: "/super-admin/proxy-allowlist",
   license: "/super-admin/license",
 } as const;
 
@@ -80,9 +82,15 @@ export const SUPER_ADMIN_NAV_ITEMS: SettingsNavItem[] = [
   },
   {
     icon: <Cpu className="size-4" strokeWidth={2} aria-hidden />,
-    to: SUPER_ADMIN_PATHS.warmRuntimes,
-    text: "SUPER_ADMIN$NAV_WARM_RUNTIMES",
-    subtitle: "SUPER_ADMIN$WARM_RUNTIMES_SUBLINE",
+    to: SUPER_ADMIN_PATHS.sandboxSpecs,
+    text: "SUPER_ADMIN$NAV_SANDBOX_SPECS",
+    subtitle: "SUPER_ADMIN$SANDBOX_SPECS_SUBLINE",
+  },
+  {
+    icon: <Plug className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.proxyAllowlist,
+    text: "SUPER_ADMIN$NAV_PROXY_ALLOWLIST",
+    subtitle: "SUPER_ADMIN$PROXY_ALLOWLIST_SUBLINE",
   },
   {
     icon: <BadgeCheck className="size-4" strokeWidth={2} aria-hidden />,

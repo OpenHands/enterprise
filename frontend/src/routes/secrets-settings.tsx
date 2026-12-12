@@ -98,10 +98,11 @@ function SecretsSettingsScreen() {
     React.useState(false);
   const [selectedSecretDescription, setSelectedSecretDescription] =
     React.useState<string | undefined>(undefined);
+  const [selectedSecretProxyHosts, setSelectedSecretProxyHosts] =
+    React.useState<string[] | undefined>(undefined);
   const [confirmationModalIsVisible, setConfirmationModalIsVisible] =
     React.useState(false);
 
-  // Handle scroll for infinite loading
   const handleScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
       const target = e.currentTarget;
@@ -136,6 +137,9 @@ function SecretsSettingsScreen() {
     setSelectedSecret(secret.name);
     setSelectedSecretIsShared(isShared);
     setSelectedSecretDescription(secret.description);
+    setSelectedSecretProxyHosts(
+      secret.delivery === "proxy" ? secret.proxy_hosts : undefined,
+    );
   };
 
   const openDeleteConfirmation = (secretName: string, isShared: boolean) => {
@@ -222,6 +226,7 @@ function SecretsSettingsScreen() {
                     key={secret.name}
                     title={secret.name}
                     description={secret.description}
+                    isProxyDelivery={secret.delivery === "proxy"}
                     canEdit={!secret.system_managed}
                     onEdit={() => openEditForm(secret, false)}
                     onDelete={() => openDeleteConfirmation(secret.name, false)}
@@ -271,6 +276,7 @@ function SecretsSettingsScreen() {
                       key={secret.name}
                       title={secret.name}
                       description={secret.description}
+                      isProxyDelivery={secret.delivery === "proxy"}
                       canEdit={canManageOrgSecrets}
                       onEdit={() => openEditForm(secret, true)}
                       onDelete={() => openDeleteConfirmation(secret.name, true)}
@@ -338,6 +344,9 @@ function SecretsSettingsScreen() {
           selectedSecret={selectedSecret}
           isSharedSecret={selectedSecretIsShared}
           initialDescription={selectedSecretDescription}
+          initialProxyHosts={
+            view === "edit-secret-form" ? selectedSecretProxyHosts : undefined
+          }
           onCancel={() => setView("list")}
         />
       )}

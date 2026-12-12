@@ -4,15 +4,19 @@ import { I18nKey } from "#/i18n/declaration";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { SettingsInput } from "#/components/features/settings/settings-input";
 import { LoadingSpinner } from "#/components/shared/loading-spinner";
-import { CreateApiKeyResponse } from "#/api/api-keys";
+import { ApiKeyAccessLevel, CreateApiKeyResponse } from "#/api/api-keys";
 import { displayErrorToast } from "#/utils/custom-toast-handlers";
 import { mutateWithToast } from "#/utils/mutate-with-toast";
 import { ApiKeyModalBase } from "./api-key-modal-base";
 import { useCreateApiKey } from "#/hooks/mutation/use-create-api-key";
 import { useOrganizations } from "#/hooks/query/use-organizations";
 import { useSelectedOrganizationId } from "#/context/use-selected-organization";
+import { useMe } from "#/hooks/query/use-me";
+import { getAvailableApiKeyAccessLevels } from "#/utils/org/permission-checks";
+import { cn } from "#/utils/utils";
 import { Dropdown } from "#/ui/dropdown/dropdown";
 import { DropdownOption } from "#/ui/dropdown/types";
+import { API_KEY_ACCESS_LEVEL_TEXT } from "./api-key-access-level-text";
 
 interface CreateApiKeyModalProps {
   isOpen: boolean;
@@ -47,8 +51,14 @@ export function CreateApiKeyModal({
   const [notBefore, setNotBefore] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
   const [selectedOrg, setSelectedOrg] = useState<string>(ALL_ORGS_VALUE);
+  // No level is preselected: the user decides what the key may do.
+  const [accessLevel, setAccessLevel] = useState<ApiKeyAccessLevel | null>(
+    null,
+  );
 
   const createApiKeyMutation = useCreateApiKey();
+  const { data: me } = useMe();
+  const accessLevels = getAvailableApiKeyAccessLevels(me?.permissions ?? []);
   const { data: organizationsData, isLoading: isLoadingOrganizations } =
     useOrganizations();
   const { organizationId: currentOrgId } = useSelectedOrganizationId();
@@ -76,7 +86,7 @@ export function CreateApiKeyModal({
   );
 
   const handleCreateKey = async () => {
-    if (!newKeyName.trim()) {
+    if (!newKeyName.trim() || !accessLevel) {
       displayErrorToast(t(I18nKey.ERROR$REQUIRED_FIELD));
       return;
     }
@@ -106,6 +116,7 @@ export function CreateApiKeyModal({
         not_before: notBeforeIso,
         expires_at: expiresAtIso,
         org_id: orgIdForApi,
+        token_role: accessLevel,
       },
       {
         success: t(I18nKey.SETTINGS$API_KEY_CREATED),
@@ -118,6 +129,7 @@ export function CreateApiKeyModal({
       setNewKeyName("");
       setNotBefore("");
       setExpiresAt("");
+      setAccessLevel(null);
       // Reset to the user's currently selected org on success so the next
       // open of the modal does not surprise the user with the last choice.
       setSelectedOrg(currentOrgId ?? ALL_ORGS_VALUE);
@@ -128,6 +140,7 @@ export function CreateApiKeyModal({
     setNewKeyName("");
     setNotBefore("");
     setExpiresAt("");
+    setAccessLevel(null);
     setSelectedOrg(currentOrgId ?? ALL_ORGS_VALUE);
     onClose();
   };
@@ -149,7 +162,8 @@ export function CreateApiKeyModal({
         isDisabled={
           createApiKeyMutation.isPending ||
           isLoadingOrganizations ||
-          !newKeyName.trim()
+          !newKeyName.trim() ||
+          !accessLevel
         }
       >
         {createApiKeyMutation.isPending ? (
@@ -167,7 +181,11 @@ export function CreateApiKeyModal({
       title={t(I18nKey.SETTINGS$CREATE_API_KEY)}
       footer={modalFooter}
     >
-      <div data-testid="create-api-key-modal">
+      {/* The access levels make the form taller than a small viewport. */}
+      <div
+        data-testid="create-api-key-modal"
+        className="max-h-[calc(100vh-14rem)] overflow-y-auto pr-1"
+      >
         <p className="text-xs leading-5 text-[var(--oh-muted)]">
           {t(I18nKey.SETTINGS$CREATE_API_KEY_DESCRIPTION)}
         </p>
@@ -181,6 +199,45 @@ export function CreateApiKeyModal({
           type="text"
           maxLength={API_KEY_NAME_MAX_LENGTH}
         />
+        <fieldset className="mt-6">
+          <legend className="mb-2 block text-sm">
+            {t(I18nKey.SETTINGS$API_KEY_ACCESS_LEVEL)}
+          </legend>
+          <p className="text-xs leading-5 text-[var(--oh-muted)]">
+            {t(I18nKey.SETTINGS$API_KEY_ACCESS_LEVEL_HELP)}
+          </p>
+          <div className="mt-2 flex flex-col gap-2">
+            {accessLevels.map((level) => (
+              <label
+                key={level}
+                className={cn(
+                  "grid cursor-pointer grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border p-3",
+                  accessLevel === level
+                    ? "border-primary"
+                    : "border-[var(--oh-border)]",
+                )}
+              >
+                <input
+                  type="radio"
+                  name="api-key-access-level"
+                  data-testid={`api-key-access-level-${level}`}
+                  className="row-span-3 mt-1 h-4 w-4 accent-[#FFFF8B]"
+                  checked={accessLevel === level}
+                  onChange={() => setAccessLevel(level)}
+                />
+                <span className="text-sm font-medium">
+                  {t(API_KEY_ACCESS_LEVEL_TEXT[level].name)}
+                </span>
+                <span className="text-xs leading-5">
+                  {t(API_KEY_ACCESS_LEVEL_TEXT[level].can)}
+                </span>
+                <span className="text-xs leading-5 text-[var(--oh-muted)]">
+                  {t(API_KEY_ACCESS_LEVEL_TEXT[level].limits)}
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
         <div className="mt-6">
           <label htmlFor="api-key-org-selector" className="mb-2 block text-sm">
             {t(I18nKey.SETTINGS$API_KEY_ORG_LABEL)}

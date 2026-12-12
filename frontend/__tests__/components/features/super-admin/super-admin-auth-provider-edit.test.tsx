@@ -12,6 +12,7 @@ import { DEFAULT_AUTH_PROVIDER_COLOR } from "#/api/auth-providers-service/auth-p
 import { superAdminService } from "#/api/super-admin-service/super-admin-service.api";
 import { SuperAdminAuthProviderEdit } from "#/components/features/super-admin/super-admin-auth-provider-edit";
 import {
+  GITHUB_ENTERPRISE_PROVIDER,
   GITHUB_PROVIDER,
   KEYCLOAK_GITHUB_LOGIN_PROVIDER,
   PASSWORD_PROVIDER,
@@ -28,7 +29,7 @@ const NEW_OAUTH_DETAILS: OAuthProviderDetails = {
   userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo",
   scopes: ["openid", "email"],
   permitted_drift_seconds: 60,
-  legacy_keycloak_type: null,
+  legacy_keycloak_git_provider_id: null,
   named_secret: null,
   attribute_mapping: {},
 };
@@ -68,6 +69,11 @@ function mockTeamOrganizations() {
 
 function renderEditPage(provider: AuthProvider) {
   vi.spyOn(authProvidersService, "getAuthProvider").mockResolvedValue(provider);
+  vi.spyOn(authProvidersService, "listAuthProviders").mockResolvedValue([
+    GITHUB_PROVIDER,
+    GITHUB_ENTERPRISE_PROVIDER,
+    KEYCLOAK_GITHUB_LOGIN_PROVIDER,
+  ]);
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -362,7 +368,7 @@ describe("Super Admin Auth Provider edit page", () => {
           userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo",
           scopes: ["openid", "email"],
           permitted_drift_seconds: 60,
-          legacy_keycloak_type: null,
+          legacy_keycloak_git_provider_id: null,
           named_secret: null,
           attribute_mapping: {},
         },
@@ -444,18 +450,20 @@ describe("Super Admin Auth Provider edit page", () => {
     ).toBeDisabled();
   });
 
-  it("loads legacy_keycloak_type and keeps it when another OAuth field is changed", async () => {
+  it("loads legacy_keycloak_git_provider_id and keeps it when another OAuth field is changed", async () => {
     const user = userEvent.setup();
     const updateAuthProvider = vi
       .spyOn(authProvidersService, "updateAuthProvider")
       .mockResolvedValue(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
     const form = await renderEditPage(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
 
-    expect(
-      within(form).getByTestId(
-        "super-admin-auth-provider-legacy-keycloak-type",
-      ),
-    ).toHaveValue("GitHub");
+    await waitFor(() =>
+      expect(
+        within(form).getByTestId(
+          "super-admin-auth-provider-legacy-keycloak-git-provider",
+        ),
+      ).toHaveValue("GitHub"),
+    );
 
     const scopesInput = within(form).getByTestId(
       "super-admin-auth-provider-scopes",
@@ -473,7 +481,41 @@ describe("Super Admin Auth Provider edit page", () => {
           details: expect.objectContaining({
             provider_type: "enterprise_sso",
             scopes: ["openid"],
-            legacy_keycloak_type: "github",
+            legacy_keycloak_git_provider_id: 1,
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("picks the Keycloak-federated git provider by id when several share a type", async () => {
+    const user = userEvent.setup();
+    const updateAuthProvider = vi
+      .spyOn(authProvidersService, "updateAuthProvider")
+      .mockResolvedValue(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
+    const form = await renderEditPage(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
+
+    await user.click(
+      await within(form).findByTestId(
+        "super-admin-auth-provider-legacy-keycloak-git-provider",
+      ),
+    );
+    expect(
+      screen.queryByRole("option", { name: "Log in with GitHub" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      await screen.findByRole("option", { name: "GitHub Enterprise" }),
+    );
+    await user.click(
+      within(form).getByTestId("super-admin-auth-provider-form-submit"),
+    );
+
+    await waitFor(() =>
+      expect(updateAuthProvider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 4,
+          details: expect.objectContaining({
+            legacy_keycloak_git_provider_id: GITHUB_ENTERPRISE_PROVIDER.id,
           }),
         }),
       ),
@@ -562,7 +604,7 @@ describe("Super Admin Auth Provider edit page", () => {
     );
   });
 
-  it("clears legacy_keycloak_type when the field is cleared", async () => {
+  it("clears legacy_keycloak_git_provider_id when the field is cleared", async () => {
     const user = userEvent.setup();
     const updateAuthProvider = vi
       .spyOn(authProvidersService, "updateAuthProvider")
@@ -570,8 +612,8 @@ describe("Super Admin Auth Provider edit page", () => {
     const form = await renderEditPage(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
 
     await user.clear(
-      within(form).getByTestId(
-        "super-admin-auth-provider-legacy-keycloak-type",
+      await within(form).findByTestId(
+        "super-admin-auth-provider-legacy-keycloak-git-provider",
       ),
     );
     await user.click(
@@ -581,7 +623,9 @@ describe("Super Admin Auth Provider edit page", () => {
     await waitFor(() =>
       expect(updateAuthProvider).toHaveBeenCalledWith(
         expect.objectContaining({
-          details: expect.objectContaining({ legacy_keycloak_type: null }),
+          details: expect.objectContaining({
+            legacy_keycloak_git_provider_id: null,
+          }),
         }),
       ),
     );
