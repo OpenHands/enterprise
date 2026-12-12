@@ -205,6 +205,25 @@ class TestGetCurrentUserSaasEndpoint:
         """Create a mock user context."""
         return AsyncMock()
 
+    @pytest.mark.parametrize('signal', ['1', None, '0'])
+    async def test_record_gpc_only_for_affirmative_signal(
+        self, mock_user_context, monkeypatch, signal
+    ):
+        from openhands.app_server.user.user_models import UserInfo
+        from server.routes.users_v1 import get_current_user_saas
+        from storage.user_store import UserStore
+
+        mock_user_context.get_user_info.return_value = UserInfo(id='user-123')
+        record = AsyncMock()
+        monkeypatch.setattr(UserStore, 'record_gpc_observed', record)
+        await get_current_user_saas(
+            user_context=mock_user_context, expose_secrets=False, sec_gpc=signal
+        )
+        if signal == '1':
+            record.assert_awaited_once_with('user-123')
+        else:
+            record.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_endpoint_returns_saas_user_info_with_org_fields(
         self, mock_user_context

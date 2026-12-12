@@ -2413,6 +2413,21 @@ def _patch_stores(async_session_maker):
 
 
 @pytest.mark.asyncio
+async def test_record_gpc_preserves_first_observation(async_session_maker, monkeypatch):
+    org_id = await _seed_org(async_session_maker)
+    user_id = await _seed_user(async_session_maker, org_id, None, 'user@example.com')
+    monkeypatch.setattr('storage.user_store.a_session_maker', async_session_maker)
+    query = select(User.gpc_observed_at).where(User.id == uuid.UUID(user_id))
+    async with async_session_maker() as session:
+        assert await session.scalar(query) is None
+        await UserStore.record_gpc_observed(user_id)
+        first = await session.scalar(query)
+        assert first is not None and first.tzinfo is not None
+        await UserStore.record_gpc_observed(user_id)
+        assert await session.scalar(query) == first
+
+
+@pytest.mark.asyncio
 async def test_grant_super_admin_promotes_user(async_session_maker):
     """Granting sets ``user.role_id`` to the admin role row."""
     admin_role_id = await _seed_admin_role(async_session_maker)
