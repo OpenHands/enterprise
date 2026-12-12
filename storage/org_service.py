@@ -26,6 +26,7 @@ from server.routes.org_models import (
     OrgDatabaseError,
     OrgNameExistsError,
     OrgNotFoundError,
+    OrgSettingsValidationError,
     OrgUpdate,
     OrphanedUserError,
 )
@@ -623,7 +624,11 @@ class OrgService:
 
             return updated_org
 
-        except (VerificationRequirementError, ProviderConnectionNotFoundError):
+        except (
+            OrgSettingsValidationError,
+            VerificationRequirementError,
+            ProviderConnectionNotFoundError,
+        ):
             # A validation refusal, not a database failure: the route maps it
             # to 422.
             raise
