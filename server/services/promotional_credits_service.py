@@ -30,8 +30,6 @@ from storage.user import User
 ENABLE_PROMOTIONAL_CREDITS = os.getenv(
     'ENABLE_PROMOTIONAL_CREDITS', 'true'
 ).lower() in ('true', '1')
-PROMOTIONAL_CREDITS_USD = float(os.getenv('PROMOTIONAL_CREDITS_USD', '100'))
-DEFAULT_CAMPAIGN_NAME = os.getenv('PROMOTIONAL_CAMPAIGN_NAME', 'cloud_terms_100')
 _FREE_TIER_BUDGET = 0.0
 
 
@@ -82,38 +80,12 @@ async def _personal_budget_lock(user_id: str):
         await lock_session.commit()
 
 
-async def _ensure_default_campaign(session: AsyncSession) -> PromotionalCampaign | None:
-    """Get or create the default campaign row; None if the program is off."""
-    if not is_promotional_credits_enabled():
-        return None
-    campaign = await session.scalar(
-        select(PromotionalCampaign).where(
-            PromotionalCampaign.name == DEFAULT_CAMPAIGN_NAME
-        )
-    )
-    if campaign is not None:
-        return campaign
-    campaign = PromotionalCampaign(
-        name=DEFAULT_CAMPAIGN_NAME,
-        amount_usd=PROMOTIONAL_CREDITS_USD,
-        active=True,
-    )
-    session.add(campaign)
-    await session.flush()
-    return campaign
-
-
 async def _user_email(session: AsyncSession, user_id: uuid.UUID) -> str | None:
     return await session.scalar(select(User.email).where(User.id == user_id))
 
 
 async def _grant_amount(grant_id: int) -> float:
-    """The amount to grant for a campaign, from the campaign row.
-
-    Falls back to the env default if the campaign is missing (shouldn't
-    happen, but keeps a grant settleable if a campaign row is deleted
-    out from under a grant).
-    """
+    """The amount to grant for a campaign, from the campaign row."""
     async with a_session_maker() as session:
         amount = await session.scalar(
             select(PromotionalCampaign.amount_usd)
@@ -123,7 +95,9 @@ async def _grant_amount(grant_id: int) -> float:
             )
             .where(PromotionalCreditGrant.id == grant_id)
         )
-    return amount if amount is not None else PROMOTIONAL_CREDITS_USD
+    if amount is None:
+        raise RuntimeError(f'Campaign amount missing for grant {grant_id}')
+    return amount
 
 
 class PromotionalCreditsService:
@@ -166,29 +140,8 @@ class PromotionalCreditsService:
             email = await _user_email(session, uid)
             if not email:
                 return
-            campaign = await _ensure_default_campaign(session)
-            if campaign is None:
-                return
-            # Lazy backfill: a user who accepted terms before this code
-            # shipped has no default-campaign grant yet, so create one.
-            default_grant = await session.scalar(
-                select(PromotionalCreditGrant).where(
-                    PromotionalCreditGrant.campaign_id == campaign.id,
-                    PromotionalCreditGrant.email == email,
-                )
-            )
-            if default_grant is None:
-                session.add(
-                    PromotionalCreditGrant(
-                        campaign_id=campaign.id,
-                        email=email,
-                        eligible=True,
-                        status=PENDING,
-                    )
-                )
-                await session.flush()
-            # All eligible, ungranted campaigns for this email (default +
-            # any pre-seeded ones, e.g. the $17 test campaign).
+            # All eligible, ungranted campaigns for this email (pre-seeded
+            # in the DB, e.g. the $17 test campaign).
             grant_ids = (
                 await session.scalars(
                     select(PromotionalCreditGrant.id)
