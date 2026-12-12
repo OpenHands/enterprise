@@ -693,6 +693,16 @@ class ProviderHandler:
                     'Git provider authentication issue when getting remote URL'
                 )
 
+        return await self.get_authenticated_git_url_for_repository(repository)
+
+    async def get_authenticated_git_url_for_repository(
+        self, repository: Repository
+    ) -> str:
+        """Get an authenticated git URL for an already resolved repository.
+
+        Built for ``repository``'s own provider and canonical name, so a caller
+        that resolved the repository knows exactly which one the URL fetches.
+        """
         provider = repository.git_provider
         repo_name = repository.full_name
 
