@@ -102,23 +102,31 @@ async def _granted_at(db, email) -> datetime | None:
     return grant.granted_at if grant else None
 
 
-async def _campaign(db) -> PromotionalCampaign:
+async def _seed_grant(db, email, amount=100.0) -> PromotionalCreditGrant:
+    """Create a campaign + pending grant for an email (the DB-seed path)."""
     async with db() as session:
-        campaign = await session.scalar(select(PromotionalCampaign))
-        if campaign is None:
-            campaign = PromotionalCampaign(
-                name='cloud_terms_100', amount_usd=100.0, active=True
-            )
-            session.add(campaign)
-            await session.commit()
-            await session.refresh(campaign)
-        return campaign
+        campaign = PromotionalCampaign(
+            name=f'campaign_{email}_{amount}', amount_usd=amount, active=True
+        )
+        session.add(campaign)
+        await session.flush()
+        grant = PromotionalCreditGrant(
+            campaign_id=campaign.id,
+            email=email,
+            eligible=True,
+            status=PENDING,
+        )
+        session.add(grant)
+        await session.commit()
+        await session.refresh(grant)
+        return grant
 
 
 @pytest.mark.asyncio
 async def test_acceptance_grants_credits(db, budget, create_user, enabled):
     user = create_user(email='member@example.com')
     budget.spend = 2.5
+    await _seed_grant(db, 'member@example.com')
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
@@ -132,6 +140,7 @@ async def test_acceptance_grants_credits(db, budget, create_user, enabled):
 @pytest.mark.asyncio
 async def test_grant_is_idempotent(db, budget, create_user, enabled):
     user = create_user(email='member@example.com')
+    await _seed_grant(db, 'member@example.com')
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
@@ -145,6 +154,7 @@ async def test_grant_is_idempotent(db, budget, create_user, enabled):
 async def test_an_unlimited_workspace_gets_no_grant(db, budget, create_user, enabled):
     user = create_user(email='member@example.com')
     budget.unlimited = True
+    await _seed_grant(db, 'member@example.com')
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
 
@@ -156,6 +166,7 @@ async def test_an_unlimited_workspace_gets_no_grant(db, budget, create_user, ena
 async def test_a_failed_grant_is_retried(db, budget, create_user, enabled):
     user = create_user(email='member@example.com')
     budget.fail_next = 1
+    await _seed_grant(db, 'member@example.com')
 
     with pytest.raises(CreditSyncError):
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
@@ -173,6 +184,7 @@ async def test_unknown_budget_raises_credit_sync_error(
     db, budget, create_user, enabled
 ):
     user = create_user(email='member@example.com')
+    await _seed_grant(db, 'member@example.com')
     with patch.object(
         promotional_credits_service.LiteLlmManager,
         'get_budget_from_team_info',
@@ -204,6 +216,7 @@ async def test_a_grant_applied_but_not_saved_is_not_applied_again(
 ):
     user = create_user(email='member@example.com')
     budget.max_budget = 50.0
+    await _seed_grant(db, 'member@example.com')
 
     async with _unsaved_finish():
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
@@ -223,6 +236,7 @@ async def test_a_grant_that_never_reached_litellm_is_planned_again(
 ):
     user = create_user(email='member@example.com')
     budget.fail_next = 1
+    await _seed_grant(db, 'member@example.com')
 
     with pytest.raises(CreditSyncError):
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
@@ -240,6 +254,7 @@ async def test_a_grant_that_never_reached_litellm_is_planned_again(
 @pytest.mark.asyncio
 async def test_an_unexplained_cap_is_left_for_review(db, budget, create_user, enabled):
     user = create_user(email='member@example.com')
+    await _seed_grant(db, 'member@example.com')
 
     async with _unsaved_finish():
         await PromotionalCreditsService.grant_credits_for_acceptance(str(user.id))
@@ -262,6 +277,9 @@ async def test_the_budget_job_retries_grants_that_did_not_apply(
     failed = create_user(email='failed@example.com')
     settled = create_user(email='settled@example.com')
     reviewed = create_user(email='reviewed@example.com')
+    await _seed_grant(db, 'failed@example.com')
+    await _seed_grant(db, 'settled@example.com')
+    await _seed_grant(db, 'reviewed@example.com')
 
     await PromotionalCreditsService.grant_credits_for_acceptance(str(settled.id))
     async with _unsaved_finish():
@@ -297,6 +315,7 @@ async def test_sync_unsettled_does_nothing_when_disabled(db, budget, create_user
 @pytest.mark.asyncio
 async def test_email_is_sent_after_a_grant(db, budget, create_user, enabled):
     user = create_user(email='member@example.com')
+    await _seed_grant(db, 'member@example.com')
 
     with patch(
         'server.services.promotional_credits_service.EmailService.'
@@ -312,6 +331,7 @@ async def test_email_is_not_resent_on_an_idempotent_grant(
     db, budget, create_user, enabled
 ):
     user = create_user(email='member@example.com')
+    await _seed_grant(db, 'member@example.com')
 
     with patch(
         'server.services.promotional_credits_service.EmailService.'
@@ -326,6 +346,7 @@ async def test_email_is_not_resent_on_an_idempotent_grant(
 @pytest.mark.asyncio
 async def test_email_failure_does_not_raise(db, budget, create_user, enabled):
     user = create_user(email='member@example.com')
+    await _seed_grant(db, 'member@example.com')
 
     with patch(
         'server.services.promotional_credits_service.EmailService.'
@@ -343,6 +364,7 @@ async def test_login_backfill_grants_credits_to_existing_acceptor(
 ):
     """A user who accepted terms before the program shipped gets credits on next login."""
     user = create_user(email='existing@example.com')
+    await _seed_grant(db, 'existing@example.com')
 
     await PromotionalCreditsService.process_pending_grants(str(user.id))
 
@@ -355,6 +377,7 @@ async def test_login_backfill_failure_is_suppressed(db, budget, create_user, ena
     """A LiteLLM outage during login backfill must not raise."""
     user = create_user(email='existing@example.com')
     budget.fail_next = 1
+    await _seed_grant(db, 'existing@example.com')
 
     # No exception: process_pending_grants suppresses CreditSyncError.
     await PromotionalCreditsService.process_pending_grants(str(user.id))
@@ -367,17 +390,7 @@ async def test_a_pre_seeded_eligible_email_gets_granted_on_login(
     db, budget, create_user, enabled
 ):
     """Eligibility seeded by email before account exists is granted when the user logs in."""
-    campaign = await _campaign(db)
-    async with db() as session:
-        session.add(
-            PromotionalCreditGrant(
-                campaign_id=campaign.id,
-                email='waitlist@example.com',
-                eligible=True,
-                status=PENDING,
-            )
-        )
-        await session.commit()
+    await _seed_grant(db, 'waitlist@example.com')
 
     user = create_user(email='waitlist@example.com')
 
@@ -392,8 +405,12 @@ async def test_a_pre_seeded_eligible_email_gets_granted_on_login(
 
 @pytest.mark.asyncio
 async def test_an_ineligible_email_is_not_granted(db, budget, create_user, enabled):
-    campaign = await _campaign(db)
     async with db() as session:
+        campaign = PromotionalCampaign(
+            name='campaign_blocked_ineligible', amount_usd=100.0, active=True
+        )
+        session.add(campaign)
+        await session.flush()
         session.add(
             PromotionalCreditGrant(
                 campaign_id=campaign.id,
@@ -425,26 +442,11 @@ async def test_a_user_with_no_email_is_skipped(db, budget, create_user, enabled)
 
 
 @pytest.mark.asyncio
-async def test_the_granted_amount_comes_from_the_campaign_not_the_global(
+async def test_the_granted_amount_comes_from_the_campaign_row(
     db, budget, create_user, enabled
 ):
-    """A $17 campaign grants $17, not the $100 global default."""
-    campaign = await _campaign(db)  # default $100 campaign exists
-    async with db() as session:
-        seventeen = PromotionalCampaign(
-            name='cloud_test_17', amount_usd=17.0, active=True
-        )
-        session.add(seventeen)
-        await session.flush()
-        session.add(
-            PromotionalCreditGrant(
-                campaign_id=seventeen.id,
-                email='tester@example.com',
-                eligible=True,
-                status=PENDING,
-            )
-        )
-        await session.commit()
+    """A $17 campaign grants $17, read from the campaign row."""
+    await _seed_grant(db, 'tester@example.com', amount=17.0)
     user = create_user(email='tester@example.com')
 
     with patch(
@@ -453,27 +455,11 @@ async def test_the_granted_amount_comes_from_the_campaign_not_the_global(
     ) as send:
         await PromotionalCreditsService.process_pending_grants(str(user.id))
 
-    # Both campaigns apply: $17 (seeded, lower id) then $100 (default, created
-    # lazily). The $17 proves amount_usd is read from the campaign row, not
-    # the global default; the $100 proves the default campaign still applies.
-    assert budget.updates == [17.0, 117.0]
-    assert send.call_count == 2
-    send.assert_any_call('tester@example.com', 17.0)
-    send.assert_any_call('tester@example.com', 100.0)
+    assert budget.updates == [17.0]
+    send.assert_called_once_with('tester@example.com', 17.0)
     grant = await _grant(db, 'tester@example.com')
     assert grant.status == APPLIED
     assert grant.target_cap == 17.0
-    # The default $100 campaign grant was also created and applied.
-    async with db() as session:
-        default_grant = await session.scalar(
-            select(PromotionalCreditGrant).where(
-                PromotionalCreditGrant.email == 'tester@example.com',
-                PromotionalCreditGrant.campaign_id == campaign.id,
-            )
-        )
-    assert default_grant is not None
-    assert default_grant.status == APPLIED
-    assert default_grant.target_cap == 117.0
 
 
 @pytest.mark.parametrize(
