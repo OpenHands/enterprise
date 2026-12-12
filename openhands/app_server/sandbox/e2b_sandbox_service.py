@@ -150,6 +150,7 @@ class E2BSandboxService(ManagedSandboxService):
     """
 
     backend: ClassVar[str] = E2B_BACKEND
+    egress_group_support: ClassVar[bool | None] = False
 
     sandbox_spec_service: SandboxSpecService
     api_key: str
@@ -434,14 +435,13 @@ class E2BSandboxService(ManagedSandboxService):
         # Enforce sandbox limits by cleaning up old sandboxes
         await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
 
-        user_default_spec_id = await self.user_context.get_default_sandbox_spec_id()
         sandbox_spec = _as_e2b_spec(
             await resolve_sandbox_spec(
                 sandbox_spec_id,
-                user_default_spec_id,
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                profile_spec_fallback=self.egress_group_support is False,
             )
         )
 

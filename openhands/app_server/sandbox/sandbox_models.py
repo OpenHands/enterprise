@@ -119,6 +119,45 @@ class SandboxInfo(BaseModel):
             'ImagePullBackOff), surfaced when a sandbox is stuck or errored.'
         ),
     )
+    from_warm_pool: bool | None = Field(
+        default=None,
+        description=(
+            'Whether the sandbox was taken from a warm pool rather than newly '
+            'created. Set only in the response to starting a sandbox, and only '
+            'when the provider reports it.'
+        ),
+    )
+    egress_group: str | None = Field(
+        default=None,
+        description=(
+            'Named egress group the provider labelled this sandbox with when it '
+            'was created (see RemoteSandboxSpecInfo.egress_group). None for an '
+            'ungrouped sandbox and for providers that do not report one.'
+        ),
+    )
+
+
+class AgentProfileSandboxStartRequest(BaseModel):
+    agent_profile_id: str = Field(
+        min_length=1,
+        description=(
+            "Start the sandbox on this Agent Profile's sandbox spec, or on the "
+            "organization's default when the profile names none."
+        ),
+    )
+
+
+class StartedSandboxInfo(SandboxInfo):
+    """A sandbox started for an Agent Profile."""
+
+    agent_profile_id: str | None = Field(
+        default=None,
+        description=(
+            'The Agent Profile whose sandbox spec rule chose the sandbox spec. '
+            'None when Agent Profiles are off, in which case the sandbox was '
+            'started on the usual spec.'
+        ),
+    )
 
 
 class SandboxPage(BaseModel):

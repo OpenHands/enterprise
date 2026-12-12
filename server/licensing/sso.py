@@ -34,7 +34,7 @@ def is_sso_provider(details: AuthProviderDetails) -> bool:
     return (
         isinstance(details, OAuthProviderDetails)
         and details.provider_type == ProviderType.ENTERPRISE_SSO
-        and details.legacy_keycloak_type is None
+        and details.legacy_keycloak_git_provider_id is None
         and not (KEYCLOAK_CLIENT_ID and details.client_id == KEYCLOAK_CLIENT_ID)
     )
 

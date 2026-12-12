@@ -117,6 +117,7 @@ from server.auth.password_hashing import (
     hash_password,
     verify_password,
 )
+from server.auth.terms_of_service import has_accepted_current_tos
 from server.constants import (
     DEPLOYMENT_MODE,
     ROLE_ADMIN,
@@ -1417,7 +1418,7 @@ async def _complete_idp_login(
     await UserStore.grant_super_admin_if_listed(user)
 
     user_id = str(user.id)
-    has_accepted_tos = user.accepted_tos is not None
+    has_accepted_tos = has_accepted_current_tos(user.accepted_tos)
 
     link_store = AuthProviderUserStore()
     if await link_store.get(provider.id, email) is None:

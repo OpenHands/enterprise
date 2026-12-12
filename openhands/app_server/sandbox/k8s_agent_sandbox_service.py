@@ -306,6 +306,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
     """
 
     backend: ClassVar[str] = K8S_AGENT_SANDBOX_BACKEND
+    egress_group_support: ClassVar[bool | None] = False
 
     sandbox_spec_service: SandboxSpecService
     k8s: AgentSandboxClient
@@ -525,14 +526,13 @@ class K8sAgentSandboxService(ManagedSandboxService):
         # Enforce sandbox limits by cleaning up old sandboxes
         await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
 
-        user_default_spec_id = await self.user_context.get_default_sandbox_spec_id()
         sandbox_spec = _as_k8s_spec(
             await resolve_sandbox_spec(
                 sandbox_spec_id,
-                user_default_spec_id,
                 self.sandbox_spec_service,
                 _logger,
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                profile_spec_fallback=self.egress_group_support is False,
             )
         )
         # Checked before the claim: without the key the handshake cannot

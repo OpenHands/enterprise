@@ -7,6 +7,10 @@ from pydantic import SecretStr
 
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
 from openhands.app_server.sandbox.sandbox_router import get_secret_value
+from openhands.app_server.sandbox.sandbox_store import (
+    SandboxGitLabAccess,
+    StoredSandbox,
+)
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.shared import server_config
 from openhands.app_server.utils.encryption_key import EncryptionKey
@@ -259,6 +263,26 @@ async def test_launch_captures_effective_org_instead_of_current_org(
     assert await get_credential_org_id(context) == org_a.id
 
 
+@pytest.fixture
+async def direct_sandbox_lookup(org_lookup, async_session_maker, monkeypatch):
+    sandbox, org_a, _, user = org_lookup
+    monkeypatch.setattr(
+        'storage.gitlab_relay_lease_store.a_session_maker', async_session_maker
+    )
+    async with async_session_maker() as session:
+        session.add(
+            StoredSandbox(
+                id=sandbox.id,
+                created_by_user_id=str(user.id),
+                credential_org_id=org_a.id,
+                sandbox_spec_id='test',
+                gitlab_access=SandboxGitLabAccess.DIRECT.value,
+            )
+        )
+        await session.commit()
+    return org_lookup
+
+
 def conversation_service(context, sandbox, strategy):
     from types import SimpleNamespace
 
@@ -280,6 +304,8 @@ def conversation_service(context, sandbox, strategy):
     service.sandbox_spec_service = SimpleNamespace(
         get_sandbox_spec=AsyncMock(return_value=SimpleNamespace()),
         is_sandbox_spec_accessible=AsyncMock(return_value=True),
+        # A deployment whose specs name no egress group (PRD-224).
+        has_egress_groups=AsyncMock(return_value=False),
     )
     service._get_sandbox_grouping_strategy = AsyncMock(return_value=strategy)
     service._get_conversation_counts_by_sandbox = AsyncMock(return_value={})
@@ -292,11 +318,13 @@ def conversation_service(context, sandbox, strategy):
     ['ADD_TO_ANY', 'GROUP_BY_NEWEST', 'LEAST_RECENTLY_USED', 'FEWEST_CONVERSATIONS'],
 )
 @pytest.mark.parametrize('binding', ['same-org', 'other-org', 'unbound'])
-async def test_grouping_reuses_only_caller_org(org_lookup, strategy, binding):
+async def test_grouping_reuses_only_caller_org(
+    direct_sandbox_lookup, strategy, binding
+):
     from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
     from openhands.app_server.user.auth_user_context import AuthUserContext
 
-    sandbox, org_a, org_b, user = org_lookup
+    sandbox, org_a, org_b, user = direct_sandbox_lookup
     auth = await SaasUserAuth.get_for_user(str(user.id))
     auth.api_key_org_id = org_b.id
     sandbox.credential_org_id = {
@@ -316,7 +344,7 @@ async def test_grouping_reuses_only_caller_org(org_lookup, strategy, binding):
 @pytest.mark.parametrize('paused', [False, True])
 @pytest.mark.parametrize('inherited', [False, True])
 async def test_explicit_sandbox_requires_caller_org(
-    org_lookup, binding, paused, inherited
+    direct_sandbox_lookup, binding, paused, inherited, monkeypatch
 ):
     from types import SimpleNamespace
     from uuid import uuid4
@@ -324,7 +352,7 @@ async def test_explicit_sandbox_requires_caller_org(
     from openhands.app_server.errors import SandboxError
     from openhands.app_server.user.auth_user_context import AuthUserContext
 
-    sandbox, org_a, org_b, user = org_lookup
+    sandbox, org_a, org_b, user = direct_sandbox_lookup
     auth = await SaasUserAuth.get_for_user(str(user.id))
     auth.api_key_org_id = org_b.id
     sandbox.credential_org_id = {
@@ -334,7 +362,13 @@ async def test_explicit_sandbox_requires_caller_org(
     }[binding]
     if paused:
         sandbox.status = SandboxStatus.PAUSED
-    service = conversation_service(AuthUserContext(user_auth=auth), sandbox, None)
+    context = AuthUserContext(user_auth=auth)
+    # An ordinary launch: no Agent Profile assigns a sandbox spec. The real
+    # lookup reads the profile from the database, which this test does not set.
+    monkeypatch.setattr(
+        context, 'get_agent_profile_sandbox_spec_id', AsyncMock(return_value=None)
+    )
+    service = conversation_service(context, sandbox, None)
     from openhands.app_server.app_conversation.app_conversation_models import (
         AppConversationInfo,
         AppConversationStartRequest,
@@ -369,20 +403,24 @@ async def test_explicit_sandbox_requires_caller_org(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('app_mode', ['saas', 'openhands'])
 async def test_unscoped_context_cannot_reuse_legacy_enterprise_sandbox(
-    org_lookup, app_mode
+    direct_sandbox_lookup, app_mode, monkeypatch
 ):
     from types import SimpleNamespace
 
     from openhands.app_server.errors import SandboxError
     from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 
-    sandbox, _, _, user = org_lookup
+    sandbox, _, _, user = direct_sandbox_lookup
     sandbox.credential_org_id = None
     if app_mode == 'openhands':
         from openhands.app_server.user.auth_user_context import AuthUserContext
         from openhands.app_server.user_auth.default_user_auth import DefaultUserAuth
 
         context = AuthUserContext(user_auth=DefaultUserAuth())
+        # An ordinary launch: no Agent Profile assigns a sandbox spec.
+        monkeypatch.setattr(
+            context, 'get_agent_profile_sandbox_spec_id', AsyncMock(return_value=None)
+        )
         sandbox.created_by_user_id = await context.get_user_id()
     else:
         context = SimpleNamespace(get_user_id=AsyncMock(return_value=str(user.id)))
@@ -415,9 +453,6 @@ async def resolver_sandbox_factory(async_session_maker, monkeypatch):
     async with async_session_maker() as session:
 
         def build(context, backend='docker'):
-            monkeypatch.setattr(
-                context, 'get_default_sandbox_spec_id', AsyncMock(return_value=None)
-            )
             monkeypatch.setattr(
                 context,
                 'get_agent_profile_sandbox_spec_id',

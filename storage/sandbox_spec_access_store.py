@@ -144,6 +144,45 @@ async def set_rule(
     )
 
 
+async def list_owned_names(session: AsyncSession, org_id: UUID) -> set[str]:
+    """Return the specs ``org_id`` created that are still private to it alone.
+
+    A spec a Super Admin has since shared with another org is no longer the
+    org's to manage.
+    """
+    shared = select(StoredSandboxSpecOrgGrant.sandbox_name).where(
+        StoredSandboxSpecOrgGrant.org_id != org_id
+    )
+    return set(
+        (
+            await session.execute(
+                select(StoredSandboxSpecAccess.sandbox_name).where(
+                    StoredSandboxSpecAccess.owner_org_id == org_id,
+                    StoredSandboxSpecAccess.is_private.is_(True),
+                    StoredSandboxSpecAccess.sandbox_name.not_in(shared),
+                )
+            )
+        ).scalars()
+    )
+
+
+async def add_owned_rule(
+    session: AsyncSession, sandbox_name: str, org_id: UUID
+) -> None:
+    """Make a new spec private to the org that creates it, and owned by it.
+
+    Replaces a rule left behind by a spec of the same name that no longer exists.
+    """
+    await delete_rule(session, sandbox_name)
+    session.add(
+        StoredSandboxSpecAccess(
+            sandbox_name=sandbox_name, is_private=True, owner_org_id=org_id
+        )
+    )
+    await session.flush()
+    session.add(StoredSandboxSpecOrgGrant(sandbox_name=sandbox_name, org_id=org_id))
+
+
 async def delete_rule(session: AsyncSession, sandbox_name: str) -> None:
     """Forget a spec, e.g. when its warm runtime config is deleted.
 

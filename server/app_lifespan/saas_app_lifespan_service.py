@@ -101,8 +101,8 @@ class SaasAppLifespanService(AppLifespanService):
 
     On enter: runs ``alembic upgrade head`` when RUN_MIGRATIONS_ON_STARTUP is
     set, then initialises the PostHog analytics singleton from environment vars,
-    then checks the role rows, then prepares the sandbox specs. Uvicorn opens
-    the port only after this.
+    then creates missing login IDP rows, then checks the role rows, then
+    prepares the sandbox specs. Uvicorn opens the port only after this.
     On exit: calls ``analytics_service.shutdown()`` to flush any buffered events.
     """
 
@@ -127,10 +127,24 @@ class SaasAppLifespanService(AppLifespanService):
             license_key_configured=_env_flag('LICENSE_KEY_CONFIGURED'),
         )
         await self._reconcile_org_condenser_defaults()
+        await self._reconcile_login_idps()
         await self._check_role_names()
         await self._prepare_sandbox_specs()
         get_license_service().start()
         return self
+
+    async def _reconcile_login_idps(self) -> None:
+        """Create missing Azure DevOps / Enterprise SSO login rows.
+
+        This never blocks startup: a failure is logged and the server starts
+        with the rows it has.
+        """
+        from server.services.login_idp_reconcile import reconcile_login_idps
+
+        try:
+            await reconcile_login_idps()
+        except Exception:
+            logger.exception('login_idp_reconcile_failed', stack_info=True)
 
     async def _check_role_names(self) -> None:
         """Log an ERROR for each ``role`` row that has no ``RoleName``.

@@ -106,6 +106,15 @@ export interface WebClientFeatureFlags {
    *  and both Agent Profile editors list them. Mirrors the
    *  ENABLE_ORG_MCP_SERVERS env var; off by default (OHE-3091). */
   enable_org_mcp_servers?: boolean;
+  /** The Super Admin Instance switch for proxy secret delivery (OHE-4274),
+   *  resolved from the ENABLE_SECRET_PROXY database flag only; off by
+   *  default. On its own it offers nothing: an organization must also be on
+   *  the flag's allowlist and the operator must run the secret proxy. The
+   *  secrets form asks GET /api/v1/secrets/proxy-delivery per organization. */
+  enable_secret_proxy?: boolean;
+  /** Whether the operator configured the secret proxy transport
+   *  (SECRET_PROXY_ENABLED with SECRET_PROXY_CONTROL_TOKEN). */
+  secret_proxy_transport_configured?: boolean;
   /** When true, Agent Canvas shows the Factories sidebar entry and pages.
    *  Resolved from the ENABLE_FACTORIES database flag only (no env var);
    *  off by default. */
@@ -127,6 +136,16 @@ export interface WebClientFeatureFlags {
    *  is installed on. Resolved from the GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS database
    *  flag, then the env var; off by default. */
   github_scope_repo_search_to_installations?: boolean;
+  /** When true, Org Admins get the "Sandbox Specs" settings page and the
+   *  server serves their organization's sandbox specs. Resolved from the
+   *  ENABLE_ORG_SANDBOX_SPECS database flag only (no env var); off by
+   *  default (OHE-4265). */
+  enable_org_sandbox_specs?: boolean;
+  /** When true, Org Owners and Admins get the "Audit Log" settings page and
+   *  the server serves their organization's audit events. Events are recorded
+   *  either way. Resolved from the ENABLE_AUDIT_LOG database flag only (no
+   *  env var); off by default (OHE-4287). */
+  enable_audit_log?: boolean;
 }
 
 /** One entry of a model picker; built from what an ACP session reported. */

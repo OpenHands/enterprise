@@ -88,6 +88,13 @@ class UserAuth(ABC):
         """
         return GitProviderSelection(git_provider=git_provider)
 
+    async def get_git_access_error(
+        self, repository: str, git_provider: ProviderType | None
+    ) -> str | None:
+        """Why the user cannot reach ``repository`` and how to fix it, when the
+        auth layer knows better than the provider's generic error."""
+        return None
+
     @abstractmethod
     async def get_user_settings_store(self) -> SettingsStore:
         """Get the settings store for the current user."""
@@ -159,6 +166,14 @@ class UserAuth(ABC):
         account-level routes; see ``reject_service_account``.
         """
         return False
+
+    def allows_sandbox_credentials(self) -> bool:
+        """Whether responses may carry a sandbox's session key to the caller.
+
+        The session key is shell access to the sandbox. Enterprise withholds it
+        from API keys whose access level does not include that.
+        """
+        return True
 
     @abstractmethod
     async def get_mcp_api_key(self) -> str | None:

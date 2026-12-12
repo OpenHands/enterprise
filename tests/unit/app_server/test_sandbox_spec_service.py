@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
 )
@@ -235,29 +236,23 @@ async def test_resolve_existing_sandbox_spec_falls_back_to_the_default():
 
 
 _DEFAULT = SandboxSpecInfo(id='image:default', command=None)
-_PERSONAL = SandboxSpecInfo(id='image:personal', command=None)
 _PROFILE = SandboxSpecInfo(id='image:profile', command=None)
 _EXPLICIT = SandboxSpecInfo(id='image:explicit', command=None)
-_SPECS = PresetSandboxSpecService(specs=[_DEFAULT, _PERSONAL, _PROFILE, _EXPLICIT])
+_SPECS = PresetSandboxSpecService(specs=[_DEFAULT, _PROFILE, _EXPLICIT])
 _LOG = logging.getLogger(__name__)
 
 
 @pytest.mark.parametrize(
-    ('explicit', 'personal', 'profile', 'expected'),
+    ('explicit', 'profile', 'expected'),
     [
-        ('image:explicit', 'image:personal', 'image:profile', _EXPLICIT),
-        (None, 'image:personal', 'image:profile', _PERSONAL),
-        (None, None, 'image:profile', _PROFILE),
-        (None, None, None, _DEFAULT),
-        # Unadvertised saved images fall through, one tier at a time.
-        (None, 'image:retired', 'image:profile', _PROFILE),
-        (None, None, 'image:retired', _DEFAULT),
-        (None, 'image:retired', 'image:retired', _DEFAULT),
+        ('image:explicit', 'image:profile', _EXPLICIT),
+        (None, 'image:profile', _PROFILE),
+        (None, None, _DEFAULT),
     ],
 )
-async def test_resolve_sandbox_spec_precedence(explicit, personal, profile, expected):
+async def test_resolve_sandbox_spec_precedence(explicit, profile, expected):
     resolved = await resolve_sandbox_spec(
-        explicit, personal, _SPECS, _LOG, AsyncMock(return_value=profile)
+        explicit, _SPECS, _LOG, AsyncMock(return_value=profile)
     )
 
     assert resolved is expected
@@ -268,20 +263,42 @@ async def test_resolve_sandbox_spec_rejects_an_unknown_explicit_spec():
     with pytest.raises(ValueError, match='image:retired'):
         await resolve_sandbox_spec(
             'image:retired',
-            'image:personal',
             _SPECS,
             _LOG,
             AsyncMock(return_value='image:profile'),
         )
 
 
+@pytest.mark.parametrize('supports_egress_groups', [False, True])
+async def test_resolve_sandbox_spec_refuses_a_missing_assigned_profile_spec(
+    supports_egress_groups,
+):
+    """A spec the Agent Profile assigns that no longer resolves is refused
+    (PRD-224): it may have named an egress group, so the default never stands
+    in for it."""
+    default = AsyncMock(wraps=_SPECS.get_default_sandbox_spec)
+    with patch.object(_SPECS, 'get_default_sandbox_spec', default):
+        with pytest.raises(SandboxError) as exc:
+            await resolve_sandbox_spec(
+                None,
+                _SPECS,
+                _LOG,
+                AsyncMock(return_value='image:retired'),
+                supports_egress_groups=supports_egress_groups,
+            )
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
+    assert "'image:retired'" in exc.value.detail['message']
+    default.assert_not_awaited()
+
+
 async def test_resolve_sandbox_spec_skips_the_profile_lookup_when_not_needed():
-    """The effective profile is resolved only when no explicit or valid
-    personal image already chose the spec."""
+    """The effective profile is resolved only when no explicit image already
+    chose the spec."""
     lookup = AsyncMock(return_value='image:profile')
 
-    await resolve_sandbox_spec('image:explicit', None, _SPECS, _LOG, lookup)
-    await resolve_sandbox_spec(None, 'image:personal', _SPECS, _LOG, lookup)
+    await resolve_sandbox_spec('image:explicit', _SPECS, _LOG, lookup)
 
     lookup.assert_not_awaited()
 

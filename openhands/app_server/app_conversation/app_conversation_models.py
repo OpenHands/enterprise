@@ -36,6 +36,7 @@ from openhands.app_server.sandbox.sandbox_models import SandboxStatus
 
 # Import from new location and re-export for backward compatibility
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
+from openhands.app_server.utils.env_var_validation import validate_env_var_name
 from openhands.sdk.agent.acp_models import ACPModelInfo
 from openhands.sdk.conversation import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
@@ -46,8 +47,10 @@ from openhands.sdk.conversation.types import (
     ConversationObservabilityTags,
 )
 from openhands.sdk.llm import MetricsSnapshot
+from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.plugin import PluginSource
 from openhands.sdk.profiles import LaunchedAgentProfile
+from openhands.sdk.secret import StaticSecret
 from openhands.sdk.tool import ClientToolSpec
 
 __all__ = ['SandboxGroupingStrategy']
@@ -142,6 +145,13 @@ class AgentType(Enum):
 
     DEFAULT = 'default'
     PLAN = 'plan'
+
+
+class SandboxWorkspace(Enum):
+    """Where a conversation started from another one keeps its files."""
+
+    NEW = 'new'
+    SAME = 'same'
 
 
 class PluginSpec(PluginSource):
@@ -346,6 +356,22 @@ class AppConversationPage(BaseModel):
     next_page_id: str | None = None
 
 
+class GitLabBrokerRequest(BaseModel):
+    """Opt in to brokered GitLab access for one exact private project (OHE-4328).
+
+    The sandbox then never holds a GitLab credential: its git reaches only
+    ``project`` through the GitLab relay, read-only unless ``access`` is
+    ``read_write``.
+    """
+
+    project: str = Field(
+        min_length=3,
+        max_length=1024,
+        description='The project path with namespace, exactly as GitLab names it.',
+    )
+    access: Literal['read', 'read_write'] = 'read'
+
+
 class AppConversationStartRequest(OpenHandsModel):
     """Start conversation request object.
 
@@ -391,6 +417,21 @@ class AppConversationStartRequest(OpenHandsModel):
         ),
     )
     processors: list[EventCallbackProcessor] | None = Field(default=None)
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            'Hard cost ceiling in USD for this conversation, forwarded to the '
+            "agent-server's start request. The agent-server checks the "
+            "conversation's accumulated LLM cost after each agent step, so a step "
+            'can overshoot it; when it is reached the run stops with a '
+            '`MaxBudgetReached` error. Accumulated cost does not reset between '
+            'runs. Omit or null for no cap. Only supported for OpenHands agents: '
+            'an ACP agent launch with a cap is refused, and so is a launch in a '
+            'sandbox whose agent-server predates the field (openhands-sdk <1.59.0).'
+        ),
+    )
     llm_model: str | None = None
     # One-off launch override: run THIS conversation on a saved LLM profile (by
     # name) without activating it, like the in-conversation switch_profile.
@@ -429,12 +470,40 @@ class AppConversationStartRequest(OpenHandsModel):
             'instead of starting without it.'
         ),
     )
+    gitlab_broker: GitLabBrokerRequest | None = Field(
+        default=None,
+        description=(
+            'Brokered GitLab access (beta, interactive only): the conversation '
+            'starts in a new sandbox that reaches only this GitLab project, '
+            'through the relay, and holds no GitLab credential. Refused unless '
+            'the deployment supports it.'
+        ),
+    )
     suggested_task: SuggestedTask | None = None
     title: str | None = None
     generate_title_on_submit: bool = False
     trigger: ConversationTrigger | None = None
     pr_number: list[int] = Field(default_factory=list)
     parent_conversation_id: OpenHandsUUID | None = None
+    source_conversation_id: OpenHandsUUID | None = Field(
+        default=None,
+        description=(
+            'Start a new top-level conversation in the sandbox of this existing '
+            'conversation, with its repositories and none of its chat history. '
+            'Requires sandbox_workspace. Cannot be combined with sandbox_spec_id '
+            'or parent_conversation_id.'
+        ),
+    )
+    sandbox_workspace: SandboxWorkspace | None = Field(
+        default=None,
+        description=(
+            'Where a conversation started with source_conversation_id keeps its '
+            "files. 'new' gives it a folder of its own, so its repositories are "
+            "checked out separately. 'same' starts it in the folder of the "
+            'source conversation and leaves that checkout, its branch and its '
+            'uncommitted changes as they are.'
+        ),
+    )
     agent_type: AgentType = Field(default=AgentType.DEFAULT)
 
     public: bool | None = None
@@ -525,6 +594,25 @@ class AppConversationStartRequest(OpenHandsModel):
             )
         return self
 
+    @model_validator(mode='after')
+    def _validate_source_conversation(self) -> 'AppConversationStartRequest':
+        if (self.source_conversation_id is None) != (self.sandbox_workspace is None):
+            raise ValueError(
+                'source_conversation_id and sandbox_workspace must be set together'
+            )
+        if self.source_conversation_id is None:
+            return self
+        if self.sandbox_spec_id is not None:
+            raise ValueError(
+                'sandbox_spec_id and source_conversation_id cannot be combined; '
+                'the conversation uses the sandbox of its source'
+            )
+        if self.parent_conversation_id is not None:
+            raise ValueError(
+                'parent_conversation_id and source_conversation_id cannot be combined'
+            )
+        return self
+
     # Secrets passed directly via API at conversation start time
     secrets: dict[str, SecretStr] | None = Field(
         default=None,
@@ -611,6 +699,14 @@ class AppConversationStartTask(OpenHandsModel):
     sandbox_id: str | None = Field(
         default=None, description='The id of the sandbox, if READY'
     )
+    sandbox_from_warm_pool: bool | None = Field(
+        default=None,
+        description=(
+            'Whether the sandbox this task started was taken from a warm pool '
+            'rather than newly created. None when the task reused a sandbox or '
+            'the provider does not report it.'
+        ),
+    )
     agent_server_url: str | None = Field(
         default=None, description='The agent server url, if READY'
     )
@@ -643,6 +739,12 @@ class AppConversationStartTask(OpenHandsModel):
     # workspace (OHE-3812); every other clone keeps the authenticated URL.
     # Empty until the helpers are set up.
     _git_credential_prefixes: set[str] = PrivateAttr(default_factory=set)
+    # Brokered GitLab (OHE-4328), in-memory only: the relay URL of the
+    # project, the plain GitLab URL the clone keeps as its remote, and the
+    # opaque lease written to the sandbox's memory. All None for a direct start.
+    _gitlab_relay_url: str | None = PrivateAttr(default=None)
+    _gitlab_relay_clone_url: str | None = PrivateAttr(default=None)
+    _gitlab_relay_lease: str | None = PrivateAttr(default=None)
     # Clone results of the request's additional repositories, saved on the
     # conversation once it starts.
     _additional_repositories: list[AdditionalRepository] = PrivateAttr(
@@ -713,6 +815,94 @@ class AppSendMessageRequest(BaseModel):
         default=True,
         description='Whether to automatically run the agent after sending the message.',
     )
+
+
+class AddConversationSecretsRequest(BaseModel):
+    """Request to add saved or one-off secrets to a running conversation."""
+
+    secret_names: list[str] = Field(
+        default_factory=list,
+        description='Names of existing personal or organization secrets to attach.',
+    )
+    secrets: dict[str, SecretStr | StaticSecret] = Field(
+        default_factory=dict,
+        description=(
+            'One-off secret values to attach only to this conversation. These are '
+            'forwarded to the runtime and are not persisted to user settings.'
+        ),
+    )
+
+    @field_validator('secret_names')
+    @classmethod
+    def validate_secret_names(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for value in values:
+            validate_env_var_name(value, field_name='secret name')
+            if value in seen:
+                raise ValueError(f"Duplicate secret name '{value}'")
+            seen.add(value)
+        return values
+
+    @field_validator('secrets')
+    @classmethod
+    def validate_custom_secret_names(
+        cls, values: dict[str, SecretStr | StaticSecret]
+    ) -> dict[str, SecretStr | StaticSecret]:
+        for value in values:
+            validate_env_var_name(value, field_name='secret name')
+        return values
+
+    @model_validator(mode='after')
+    def validate_non_empty_and_unique(self) -> 'AddConversationSecretsRequest':
+        duplicate = set(self.secret_names) & set(self.secrets)
+        if duplicate:
+            names = ', '.join(sorted(duplicate))
+            raise ValueError(f'Secret specified both by reference and value: {names}')
+        if not self.secret_names and not self.secrets:
+            raise ValueError('At least one secret name or secret value is required')
+        return self
+
+
+class AddConversationMcpServersRequest(BaseModel):
+    """Request to add saved or one-off MCP servers to a running conversation."""
+
+    mcp_server_names: list[str] = Field(
+        default_factory=list,
+        description='Names of existing personal or organization MCP servers to attach.',
+    )
+    mcp_servers: dict[str, MCPServer] = Field(
+        default_factory=dict,
+        description=(
+            'One-off MCP server definitions to attach only to this conversation. '
+            'These are forwarded to the runtime and are not persisted to settings.'
+        ),
+    )
+
+    @field_validator('mcp_server_names')
+    @classmethod
+    def validate_mcp_server_names(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for value in values:
+            if not value:
+                raise ValueError('MCP server name must not be empty')
+            if value in seen:
+                raise ValueError(f"Duplicate MCP server name '{value}'")
+            seen.add(value)
+        return values
+
+    @model_validator(mode='after')
+    def validate_non_empty_and_unique(self) -> 'AddConversationMcpServersRequest':
+        duplicate = set(self.mcp_server_names) & set(self.mcp_servers)
+        if duplicate:
+            names = ', '.join(sorted(duplicate))
+            raise ValueError(
+                f'MCP server specified both by reference and value: {names}'
+            )
+        if not self.mcp_server_names and not self.mcp_servers:
+            raise ValueError(
+                'At least one MCP server name or server definition is required'
+            )
+        return self
 
 
 class SwitchProfileRequest(BaseModel):

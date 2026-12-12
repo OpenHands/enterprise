@@ -132,3 +132,37 @@ async def test_oauth_login_guard_checks_lifecycle(
     monkeypatch.setattr('storage.user_store.a_session_maker', async_session_maker)
     user = create_user(**{field: True})
     assert await UserStore.is_user_disabled(str(user.id))
+
+
+@pytest.mark.asyncio
+async def test_cookie_issued_before_new_terms_is_ended(
+    create_user, async_session_maker, monkeypatch
+):
+    from server.auth import terms_of_service
+
+    monkeypatch.setattr('storage.user_store.a_session_maker', async_session_maker)
+    user = create_user()
+    payload = {
+        'user_id': str(user.id),
+        'accepted_tos': True,
+        'access_token_expires_at': None,
+    }
+    old = get_jwt_service().create_jws_token(payload, audience=JwtAudience.SESSION)
+    assert (await saas_user_auth_from_oauth_v2_cookie(old)).user_id == str(user.id)
+
+    monkeypatch.setattr(
+        terms_of_service,
+        'TOS_EFFECTIVE_AT',
+        datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=1),
+    )
+    from freezegun import freeze_time
+
+    with freeze_time(datetime.now(timezone.utc) + timedelta(seconds=2)):
+        with pytest.raises(AuthError):
+            await saas_user_auth_from_oauth_v2_cookie(old)
+        fresh = get_jwt_service().create_jws_token(
+            payload, audience=JwtAudience.SESSION
+        )
+        assert (await saas_user_auth_from_oauth_v2_cookie(fresh)).user_id == str(
+            user.id
+        )

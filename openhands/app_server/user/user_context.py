@@ -133,17 +133,12 @@ class UserContext(ABC):
     async def get_user_git_info(self) -> UserGitInfo | None:
         """Get an User Meta"""
 
-    @abstractmethod
-    async def get_default_sandbox_spec_id(self) -> str | None:
-        """Get the user's preferred default sandbox spec ID, or None to use the global default."""
-
     async def get_agent_profile_sandbox_spec_id(self) -> str | None:
         """The image of the user's effective Agent Profile, or None.
 
         Consulted only for a new sandbox started without a launch's resolved
-        profile (the public sandbox start endpoint), and only when neither an
-        explicit nor a saved personal image chose one. Contexts without Agent
-        Profiles have none.
+        profile (the public sandbox start endpoint), and only when no explicit
+        image chose one. Contexts without Agent Profiles have none.
         """
         return None
 

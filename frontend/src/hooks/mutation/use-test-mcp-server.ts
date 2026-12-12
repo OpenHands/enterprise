@@ -3,10 +3,16 @@ import McpService from "#/api/mcp-service/mcp-service.api";
 import { MCPTestResponse } from "#/api/mcp-service/mcp-service.types";
 import SettingsService from "#/api/settings-service/settings-service.api";
 import {
+  remoteCredentialRemoved,
   updatedRemoteServer,
   withExplicitMcpAuthClear,
 } from "#/hooks/mutation/use-update-mcp-server";
-import { MCPConfig, MCPSHTTPServer, MCPSSEServer } from "#/types/settings";
+import {
+  MCPAuthCredential,
+  MCPConfig,
+  MCPSHTTPServer,
+  MCPSSEServer,
+} from "#/types/settings";
 import { parseMcpConfig, toSdkMcpConfig } from "#/utils/mcp-config";
 
 type MCPServerType = "sse" | "stdio" | "shttp";
@@ -16,6 +22,7 @@ interface MCPServerConfig {
   name?: string;
   url?: string;
   api_key?: string;
+  auth?: MCPAuthCredential;
   timeout?: number;
   command?: string;
   args?: string[];
@@ -56,6 +63,7 @@ export function useTestMcpServer() {
       let entry: MCPSSEServer | MCPSHTTPServer = {
         url: server.url,
         ...(server.api_key && { api_key: server.api_key }),
+        ...(server.auth && { auth: server.auth }),
         ...(server.type === "shttp" &&
           server.timeout !== undefined && { timeout: server.timeout }),
       };
@@ -84,9 +92,7 @@ export function useTestMcpServer() {
         shttp_servers: server.type === "shttp" ? [entry] : [],
       };
       let serialized = toSdkMcpConfig(config);
-      const remoteApiKeyRemoved =
-        previous?.api_key !== undefined && !server.api_key;
-      if (remoteApiKeyRemoved && serialized) {
+      if (remoteCredentialRemoved(previous, server) && serialized) {
         serialized = withExplicitMcpAuthClear(serialized, entry);
       }
 

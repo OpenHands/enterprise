@@ -166,21 +166,13 @@ async def test_new_sandbox_resolution_rejects_an_inaccessible_explicit_spec():
     service = _service({'small'})
 
     with pytest.raises(ValueError, match="'private' not found"):
-        await resolve_sandbox_spec('private', None, service, _NullLogger())
+        await resolve_sandbox_spec('private', service, _NullLogger())
 
 
-async def test_new_sandbox_resolution_falls_back_from_an_inaccessible_user_default():
+async def test_new_sandbox_resolution_uses_the_org_default():
     service = _service({'small', 'large'}, org_default='large')
 
-    spec = await resolve_sandbox_spec(None, 'private', service, _NullLogger())
-
-    assert spec.id == 'large'
-
-
-async def test_new_sandbox_resolution_uses_the_org_default_without_a_user_default():
-    service = _service({'small', 'large'}, org_default='large')
-
-    spec = await resolve_sandbox_spec(None, None, service, _NullLogger())
+    spec = await resolve_sandbox_spec(None, service, _NullLogger())
 
     assert spec.id == 'large'
 

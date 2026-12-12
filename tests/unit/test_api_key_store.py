@@ -203,6 +203,32 @@ async def test_create_api_key_default_fallback_still_works(
 
 
 @pytest.mark.asyncio
+async def test_api_key_created_with_access_level_validates_with_it(
+    api_key_store, async_session_maker, create_org
+):
+    """The access level chosen at creation comes back when the key is used."""
+    # Arrange
+    user_id = str(uuid.uuid4())
+    org_id = create_org().id
+
+    with patch('storage.api_key_store.a_session_maker', async_session_maker):
+        api_key = await api_key_store.create_api_key(
+            user_id,
+            'Dashboard Key',
+            org_id=org_id,
+            use_current_org_fallback=False,
+            token_role='read_only',
+        )
+
+        # Act
+        result = await api_key_store.validate_api_key(api_key)
+
+    # Assert
+    assert result is not None
+    assert result.token_role == 'read_only'
+
+
+@pytest.mark.asyncio
 async def test_validate_api_key_valid(api_key_store, async_session_maker, create_org):
     """Test validating a valid API key returns user_id and org_id."""
     # Arrange

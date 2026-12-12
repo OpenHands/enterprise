@@ -5,7 +5,7 @@ The user context is a stub: resolving a real one needs the SaaS auth stack,
 and what is under test here is which lookup a token's payload routes to.
 """
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -79,9 +79,17 @@ def _get_with_token(token: str | None, context: _StubUserContext | None = None):
     headers = {}
     if token is not None:
         headers['X-Access-Token'] = token
-    with patch(
-        'openhands.app_server.event_callback.webhook_router._resolve_user_context',
-        return_value=context or _StubUserContext(),
+    with (
+        patch(
+            'openhands.app_server.event_callback.webhook_router._resolve_user_context',
+            return_value=context or _StubUserContext(),
+        ),
+        # The stub's OAuth provider rows are not GitLab ones; the brokered
+        # GitLab policy has its own tests (test_gitlab_broker_credentials.py).
+        patch(
+            'server.gitlab_relay.policy.is_gitlab_oauth_provider',
+            new=AsyncMock(return_value=False),
+        ),
     ):
         return TestClient(app).get('/api/v1/webhooks/secrets', headers=headers)
 
@@ -137,6 +145,20 @@ def test_a_token_without_a_git_provider_id_looks_up_by_type_alone():
 
 def test_missing_access_token_is_unauthorized():
     assert _get(None).status_code == 401
+
+
+def test_token_signed_by_a_rotated_out_key_is_unauthorized():
+    retired = JwtService([EncryptionKey(key=SecretStr('b' * 32))])
+    token = retired.create_jws_token(
+        payload={'user_id': 'user-1', 'provider_type': 'github'},
+        audience=JwtAudience.SECRET_LOOKUP,
+    )
+
+    assert _get_with_token(token).status_code == 401
+
+
+def test_malformed_access_token_is_unauthorized():
+    assert _get_with_token('not-a-jwt').status_code == 401
 
 
 def test_session_cookie_is_not_a_lookup_token():
