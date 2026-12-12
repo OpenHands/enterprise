@@ -1289,10 +1289,6 @@ async def test_update_org_with_permissions_reraises_missing_provider_connection(
             AsyncMock(return_value=True),
         ),
         patch(
-            'storage.org_service.OrgService.has_admin_or_owner_role',
-            AsyncMock(return_value=True),
-        ),
-        patch(
             'storage.org_service.OrgStore.update_org',
             AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
         ),

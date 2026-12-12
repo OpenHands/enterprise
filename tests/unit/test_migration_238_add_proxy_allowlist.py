@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
@@ -14,6 +14,7 @@ from server.services.proxy_allowlist import (
     normalize_host_pattern,
     normalize_path_prefix,
 )
+from storage.encrypt_utils import EncryptedJSON
 from storage.org_member import OrgMember
 from storage.role import Role
 from storage.user import User
@@ -101,7 +102,6 @@ def _server_map(**urls: str) -> dict:
 def saved_servers(
     engine: Engine,
     session_maker: sessionmaker,
-    create_org,
     test_database: postgres_testdb.TestDatabase,
 ):
     """Store MCP servers on revision 237, then migrate to 238."""
@@ -115,15 +115,25 @@ def saved_servers(
         org_listings: dict | None = None,
         unreadable_org_listings: bool = False,
     ) -> tuple[list[dict], str]:
-        org = create_org(mcp_servers=org_listings)
+        # At revision 237 the current Org model's settings column does not exist.
+        org_id = uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """INSERT INTO org (id, name, status, org_version, agent_settings,
+                    conversation_settings, byor_export_enabled, is_default, mcp_servers)
+                    VALUES (:id, :name, 'active', 0, '{}', '{}', false, false, :mcp_servers)"""
+                ).bindparams(bindparam('mcp_servers', type_=EncryptedJSON())),
+                {'id': org_id, 'name': f'org-{org_id}', 'mcp_servers': org_listings},
+            )
         with session_maker() as session:
             role = Role(name=f'member-{uuid.uuid4().hex[:8]}', rank=2)
-            user = User(id=uuid.uuid4(), current_org_id=org.id)
+            user = User(id=uuid.uuid4(), current_org_id=org_id)
             session.add_all([role, user])
             session.flush()
             session.add(
                 OrgMember(
-                    org_id=org.id,
+                    org_id=org_id,
                     user_id=user.id,
                     role_id=role.id,
                     llm_api_key='key',
@@ -135,7 +145,10 @@ def saved_servers(
             session.commit()
         if unreadable_org_listings:
             with engine.begin() as conn:
-                conn.execute(text("UPDATE org SET mcp_servers = 'not encrypted'"))
+                conn.execute(
+                    text("UPDATE org SET mcp_servers = 'not encrypted' WHERE id = :id"),
+                    {'id': org_id},
+                )
         result = postgres_testdb.run_alembic(
             test_database.server, test_database.name, 'upgrade', '238'
         )
