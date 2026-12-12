@@ -10,6 +10,11 @@ import { LoginContent } from "#/components/features/auth/login-content";
 import { EmailVerificationModal } from "#/components/features/waitlist/email-verification-modal";
 import { RequestSubmittedModal } from "#/components/features/onboarding/request-submitted-modal";
 import { navigateOrHardRedirect } from "#/utils/cross-app-redirect";
+import {
+  hasSignedOutLogin,
+  isSignedOutLogin,
+  subscribeSignedOutLogin,
+} from "#/utils/signed-out-login";
 
 interface LocationState {
   showRequestSubmittedModal?: boolean;
@@ -55,27 +60,37 @@ export default function LoginPage() {
 
   const enableOauthV2Login =
     !!config.data?.feature_flags?.enable_oauth_v2_login;
+  const signedOutInBrowser = React.useSyncExternalStore(
+    subscribeSignedOutLogin,
+    hasSignedOutLogin,
+    () => false,
+  );
+  const signedOut =
+    enableOauthV2Login &&
+    (isSignedOutLogin(searchParams) || signedOutInBrowser);
   const { data: v2IdpProviders, isLoading: v2ProvidersLoading } =
     usePublicIdpProviders(enableOauthV2Login);
 
-  // Mirrors the single-provider convenience of the backend's
-  // `/oauth/idp-login` shortcut: when there's exactly one configured login
-  // IDP, skip the chooser screen and go straight to it rather than making
-  // the user click a single button.
+  // Mirrors the backend's `/oauth/idp-login` shortcut: with exactly one login
+  // IDP, skip the chooser and go straight to it.
   const singleV2Provider =
     enableOauthV2Login && v2IdpProviders?.length === 1
       ? v2IdpProviders[0]
       : null;
+  // Right after an explicit sign-out the provider usually still has a
+  // session, so forwarding to it would sign the person straight back in.
+  // Show the signed-out confirmation and wait for them to choose to sign in.
+  const autoRedirectV2Provider = signedOut ? null : singleV2Provider;
 
   React.useEffect(() => {
-    if (singleV2Provider) {
+    if (autoRedirectV2Provider && !hasSignedOutLogin()) {
       const target =
         returnTo && returnTo !== "/"
-          ? `/oauth/${singleV2Provider.id}/login?redirect_url=${encodeURIComponent(returnTo)}`
-          : `/oauth/${singleV2Provider.id}/login`;
+          ? `/oauth/${autoRedirectV2Provider.id}/login?redirect_url=${encodeURIComponent(returnTo)}`
+          : `/oauth/${autoRedirectV2Provider.id}/login`;
       window.location.href = target;
     }
-  }, [singleV2Provider, returnTo]);
+  }, [autoRedirectV2Provider, returnTo]);
 
   const [showRequestModal, setShowRequestModal] = React.useState(
     () => locationState?.showRequestSubmittedModal ?? false,
@@ -86,14 +101,12 @@ export default function LoginPage() {
     navigate(location.pathname, { replace: true, state: {} });
   };
 
-  // Redirect OSS mode users to home
   React.useEffect(() => {
     if (!config.isLoading && config.data?.app_mode === "oss") {
       navigate("/", { replace: true });
     }
   }, [config.isLoading, config.data?.app_mode, navigate]);
 
-  // Redirect authenticated users away from login page
   // Preserve login_method param so useAuthCallback can store it for auto-login
   React.useEffect(() => {
     if (!isAuthLoading && isAuthed) {
@@ -111,7 +124,7 @@ export default function LoginPage() {
     isAuthLoading ||
     config.isLoading ||
     (enableOauthV2Login && v2ProvidersLoading) ||
-    singleV2Provider
+    autoRedirectV2Provider
   ) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-base">
@@ -120,7 +133,6 @@ export default function LoginPage() {
     );
   }
 
-  // Don't render login content if user is authenticated or in OSS mode
   if (isAuthed || config.data?.app_mode === "oss") {
     return null;
   }
@@ -146,6 +158,7 @@ export default function LoginPage() {
           buildOAuthStateData={buildOAuthStateData}
           v2IdpProviders={enableOauthV2Login ? (v2IdpProviders ?? []) : null}
           v2ReturnTo={returnTo}
+          signedOut={signedOut && !!singleV2Provider}
         />
       </main>
 

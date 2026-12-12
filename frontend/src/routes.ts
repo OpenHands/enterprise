@@ -21,6 +21,9 @@ export default [
   route("integrations-hub/*", "routes/cross-app-redirect.tsx", {
     id: "routes/integrations-hub-cross-app-redirect",
   }),
+  route("external-mcp/*", "routes/cross-app-redirect.tsx", {
+    id: "routes/external-mcp-cross-app-redirect",
+  }),
   layout("routes/root-layout.tsx", [
     index("routes/root-landing.tsx"),
     route("accept-tos", "routes/accept-tos.tsx"),
@@ -55,7 +58,9 @@ export default [
       route("secrets", "routes/secrets-settings.tsx"),
       route("api-keys", "routes/api-keys.tsx"),
       route("org-members", "routes/manage-organization-members.tsx"),
+      route("audit-log", "routes/audit-log.tsx"),
       route("service-accounts", "routes/service-accounts.tsx"),
+      route("sandbox-specs", "routes/org-sandbox-specs.tsx"),
       route("org", "routes/manage-org.tsx"),
       route("usage-monitoring", "routes/usage-monitoring.tsx"),
       route("admin-dashboard", "routes/admin-dashboard.tsx"),
@@ -79,6 +84,20 @@ export default [
       route(
         "auth-providers/:providerId/users",
         "routes/super-admin-auth-provider-users.tsx",
+      ),
+      route("proxy-allowlist", "routes/super-admin-proxy-allowlist.tsx"),
+      route("sandbox-specs", "routes/super-admin-sandbox-specs.tsx"),
+      route("sandbox-specs/new", "routes/super-admin-sandbox-spec-edit.tsx", {
+        id: "super-admin-sandbox-spec-new",
+      }),
+      route(
+        "sandbox-specs/edit/:name",
+        "routes/super-admin-sandbox-spec-edit.tsx",
+        { id: "super-admin-sandbox-spec-edit" },
+      ),
+      route(
+        "sandbox-specs/permissions/:name",
+        "routes/super-admin-sandbox-spec-permissions.tsx",
       ),
       route("license", "routes/super-admin-license.tsx"),
     ]),

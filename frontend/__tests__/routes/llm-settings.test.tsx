@@ -367,8 +367,8 @@ async function renderLlmSettingsScreen({
   });
 
   if (view === "form") {
-    // Edit the seeded active profile: Add Profile now opens a blank create
-    // form, while these tests exercise the form against persisted settings.
+    // Edit the seeded active profile: Add Profile opens a blank create form,
+    // while these tests exercise the form against persisted settings.
     await userEvent.click(await screen.findByTestId("profile-menu-trigger"));
     await userEvent.click(await screen.findByTestId("profile-edit"));
   } else if (view === "create") {
@@ -559,8 +559,8 @@ describe("LlmSettingsScreen", () => {
     expect(screen.getByTestId("sdk-section-all-toggle")).toBeInTheDocument();
   });
 
-  it("keeps Advanced visible but hides All in SaaS mode for the default LLM route schema", async () => {
-    vi.spyOn(organizationService, "getOrganizationSettings").mockResolvedValue(
+  it("keeps Advanced visible but hides All on personal settings in SaaS mode for the default LLM route schema", async () => {
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
       buildSettings({
         agent_settings: {
           llm: {
@@ -570,7 +570,7 @@ describe("LlmSettingsScreen", () => {
       }),
     );
 
-    await renderLlmSettingsScreen({ appMode: "saas", scope: "org" });
+    await renderLlmSettingsScreen({ appMode: "saas" });
 
     await screen.findByTestId("llm-settings-screen");
     expect(
@@ -2777,8 +2777,7 @@ describe("LlmSettingsScreen", () => {
   //
   // Adding a new profile starts from a clean slate: the form opens on the
   // basic view with blank fields instead of inheriting the active/org
-  // settings (which previously dropped users with a custom model or base
-  // URL straight into a pre-filled advanced form).
+  // settings.
 
   describe("Add Profile (create flow)", () => {
     const settingsWithCustomModelAndBaseUrl = () =>
@@ -3324,6 +3323,146 @@ describe("LlmSettingsScreen", () => {
     });
   });
 
+  describe("All view on org defaults", () => {
+    const orgSettings = (llm: Record<string, SettingsValue>) =>
+      buildSettings({
+        agent_settings: { llm: { model: "openai/gpt-4o", ...llm } },
+      });
+
+    const renderOrgDefaults = (view: "form" | "create" = "form") =>
+      renderLlmSettingsScreen({
+        appMode: "saas",
+        scope: "org",
+        organizationId: "3",
+        meData: buildOrganizationMember({ org_id: "3", role: "admin" }),
+        view,
+      });
+
+    it("shows minor fields but not secret or object ones in the All view", async () => {
+      const schema = structuredClone(
+        MOCK_DEFAULT_USER_SETTINGS.agent_settings_schema!,
+      );
+      const minorField = {
+        section: "llm",
+        section_label: "LLM",
+        default: null,
+        choices: [],
+        depends_on: [],
+        prominence: "minor" as const,
+        required: false,
+      };
+      schema.sections
+        .find((section) => section.key === "llm")
+        ?.fields.push(
+          {
+            ...minorField,
+            key: "llm.aws_secret_access_key",
+            label: "AWS secret access key",
+            value_type: "string",
+            secret: true,
+          },
+          {
+            ...minorField,
+            key: "llm.extra_headers",
+            label: "Extra headers",
+            value_type: "object",
+            secret: false,
+          },
+        );
+      vi.spyOn(
+        organizationService,
+        "getOrganizationSettings",
+      ).mockResolvedValue(
+        buildSettings({
+          agent_settings_schema: schema,
+          agent_settings: { llm: { model: "openai/gpt-4o" } },
+        }),
+      );
+
+      await renderOrgDefaults();
+      await userEvent.click(
+        await screen.findByTestId("sdk-section-all-toggle"),
+      );
+
+      expect(
+        screen.getByTestId("sdk-settings-llm.temperature"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByTestId("sdk-settings-llm.aws_secret_access_key"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("sdk-settings-llm.extra_headers"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("opens edit on the All view with the profile's own values", async () => {
+      vi.spyOn(
+        organizationService,
+        "getOrganizationSettings",
+      ).mockResolvedValue(orgSettings({ temperature: 0.7 }));
+      vi.mocked(OrgProfilesService.getProfile).mockResolvedValue({
+        name: "openai_gpt-4o",
+        llm: { model: "openai/gpt-4o", temperature: 0.2 },
+      });
+
+      await renderOrgDefaults();
+
+      expect(
+        await screen.findByTestId("sdk-settings-llm.temperature"),
+      ).toHaveValue(0.2);
+    });
+
+    it("saves the profile's untouched values from the All view", async () => {
+      vi.spyOn(
+        organizationService,
+        "getOrganizationSettings",
+      ).mockResolvedValue(orgSettings({ temperature: 0.7 }));
+      vi.mocked(OrgProfilesService.getProfile).mockResolvedValue({
+        name: "openai_gpt-4o",
+        llm: { model: "openai/gpt-4o", temperature: 0.2 },
+      });
+      const saveOrganizationSettingsSpy = vi
+        .spyOn(organizationService, "saveOrganizationSettings")
+        .mockResolvedValue({
+          agent_settings: {},
+          conversation_settings: {},
+          search_api_key: undefined,
+          llm_api_key_set: false,
+        });
+
+      await renderOrgDefaults();
+      await userEvent.click(await screen.findByTestId("save-button"));
+
+      await waitFor(() => {
+        expect(saveOrganizationSettingsSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            settings: expect.objectContaining({
+              agent_settings_diff: expect.objectContaining({
+                llm: expect.objectContaining({ temperature: 0.2 }),
+              }),
+            }),
+          }),
+        );
+      });
+    });
+
+    it("starts the create form from schema defaults in the All view", async () => {
+      vi.spyOn(
+        organizationService,
+        "getOrganizationSettings",
+      ).mockResolvedValue(orgSettings({ temperature: 0.7 }));
+
+      await renderOrgDefaults("create");
+      await userEvent.click(
+        await screen.findByTestId("sdk-section-all-toggle"),
+      );
+
+      expect(screen.getByTestId("sdk-settings-llm.temperature")).toHaveValue(
+        null,
+      );
+    });
+  });
+
   describe("managed LLM configuration gating (allow_user_llm_configuration=false)", () => {
     const MANAGED_FLAGS = { allow_user_llm_configuration: false };
 
@@ -3423,6 +3562,9 @@ describe("LlmSettingsScreen", () => {
       expect(screen.getByTestId("llm-model-input")).toBeInTheDocument();
       expect(
         screen.queryByTestId("sdk-section-advanced-toggle"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("sdk-section-all-toggle"),
       ).not.toBeInTheDocument();
       expect(
         screen.queryByTestId("llm-custom-model-input"),
@@ -3699,6 +3841,86 @@ describe("LlmSettingsScreen", () => {
         base_url: null,
       });
       expect(llm).not.toHaveProperty("api_key");
+    });
+  });
+
+  describe("no default model warning (self-hosted, empty profile list)", () => {
+    const selfHosted = { deployment_mode: "self_hosted" };
+
+    it.each([
+      ["personal", "admin", "SETTINGS$NO_DEFAULT_MODEL_ADMIN_HINT"],
+      ["org", "admin", "SETTINGS$NO_DEFAULT_MODEL_ADMIN_HINT"],
+      ["org", "member", "SETTINGS$NO_DEFAULT_MODEL_MEMBER_HINT"],
+    ] as const)(
+      "warns in the %s view for a self-hosted %s when conversations can't start",
+      async (scope, role, hint) => {
+        vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
+          buildSettings({ no_default_model: true }),
+        );
+
+        await renderLlmSettingsScreen({
+          appMode: "saas",
+          scope,
+          meData: buildOrganizationMember({ role }),
+          featureFlags: selfHosted,
+          view: "profiles",
+        });
+
+        expect(await screen.findByTestId("no-default-model")).toBeVisible();
+        expect(screen.getByText(hint)).toBeInTheDocument();
+      },
+    );
+
+    // An admin launching on an org default, a member on their saved model.
+    it.each([
+      ["personal", "admin"],
+      ["org", "admin"],
+      ["personal", "member"],
+      ["org", "member"],
+    ] as const)(
+      "does not warn in the %s view for a self-hosted %s whose launch has a model",
+      async (scope, role) => {
+        const getSettings = vi
+          .spyOn(SettingsService, "getSettings")
+          .mockResolvedValue(buildSettings({ no_default_model: false }));
+
+        await renderLlmSettingsScreen({
+          appMode: "saas",
+          scope,
+          meData: buildOrganizationMember({ role }),
+          featureFlags: selfHosted,
+          view: "profiles",
+        });
+
+        expect(
+          await screen.findByText("SETTINGS$PROFILES_EMPTY"),
+        ).toBeInTheDocument();
+        expect(getSettings).toHaveBeenCalled();
+        expect(screen.queryByTestId("no-default-model")).toBeNull();
+      },
+    );
+
+    it.each([
+      ["an older API", () => Promise.resolve(buildSettings())],
+      ["an error", () => Promise.reject(new Error("unavailable"))],
+    ])("does not warn while the status is unknown (%s)", async (_, load) => {
+      const getSettings = vi
+        .spyOn(SettingsService, "getSettings")
+        .mockImplementation(load);
+
+      await renderLlmSettingsScreen({
+        appMode: "saas",
+        scope: "org",
+        meData: buildOrganizationMember({ role: "member" }),
+        featureFlags: selfHosted,
+        view: "profiles",
+      });
+
+      await waitFor(() => expect(getSettings).toHaveBeenCalled());
+      expect(
+        await screen.findByText("SETTINGS$PROFILES_EMPTY"),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("no-default-model")).toBeNull();
     });
   });
 });

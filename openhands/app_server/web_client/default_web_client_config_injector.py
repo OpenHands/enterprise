@@ -10,6 +10,7 @@ from openhands.app_server.integrations.jira_dc.config import (
 )
 from openhands.app_server.integrations.provider import ProviderHandler
 from openhands.app_server.integrations.service_types import ProviderType
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.slack_config import is_slack_configured
 from openhands.app_server.web_client.email_change_config import (
     is_email_change_enabled,
@@ -227,12 +228,15 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     (Settings > Agent) visible on SaaS and existing installs, matching Agent
     Canvas. Set ENABLE_ACP=false to hide it.
 
-    enable_billing and enable_service_accounts here are only the env-var
+    enable_billing, enable_service_accounts and
+    github_scope_repo_search_to_installations here are only the env-var
     fallbacks: ``get_web_client_config`` re-resolves them against the
     DB-backed default flags on every request
     (see ``_resolve_flag``). The three Agent Profiles flags and
     enable_org_mcp_servers are re-resolved as well: the value here applies
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
+    enable_factories has no env input: only its ENABLE_FACTORIES database
+    flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -255,6 +259,7 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         == 'true',
         enable_acp=os.getenv('ENABLE_ACP', 'true') == 'true',
         enable_automations=os.getenv('ENABLE_AUTOMATIONS', 'true') == 'true',
+        enable_sandbox_selector=_env_flag_enabled('ENABLE_SANDBOX_SELECTOR'),
         enable_agent_canvas_banner=_env_flag_enabled('ENABLE_AGENT_CANVAS_BANNER'),
         enable_byor_export=_env_flag_enabled('ENABLE_BYOR_EXPORT'),
         enable_super_admin=_env_flag_enabled('ENABLE_SUPER_ADMIN'),
@@ -266,6 +271,9 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         enable_org_mcp_servers=_env_flag_enabled('ENABLE_ORG_MCP_SERVERS'),
         enable_model_router=_env_flag_enabled('ENABLE_MODEL_ROUTER'),
         enable_service_accounts=_env_flag_enabled('ENABLE_SERVICE_ACCOUNTS'),
+        github_scope_repo_search_to_installations=_env_flag_enabled(
+            'GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS'
+        ),
     )
 
 
@@ -418,7 +426,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
         # rather than at injector init time. The Agent Profiles and
         # Organization MCP Servers flags follow their Super Admin switch
         # (ENABLE_AGENT_PROFILES, ENABLE_ORG_MCP_SERVERS) once it has a
-        # database row; until then each keeps its own env value.
+        # database row; until then each keeps its own env value. Factories and
+        # Agent Canvas Apps are database-only: off until a Super Admin sets
+        # ENABLE_FACTORIES or ENABLE_CANVAS_APPS.
         feature_flags = self.feature_flags.model_copy(
             update={
                 'enable_billing': await _resolve_flag(
@@ -427,6 +437,10 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_service_accounts': await _resolve_flag(
                     'ENABLE_SERVICE_ACCOUNTS',
                     self.feature_flags.enable_service_accounts,
+                ),
+                'github_scope_repo_search_to_installations': await _resolve_flag(
+                    'GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS',
+                    self.feature_flags.github_scope_repo_search_to_installations,
                 ),
                 'enable_agent_profiles_page': await _resolve_flag_or_env(
                     'ENABLE_AGENT_PROFILES',
@@ -444,7 +458,24 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                     'ENABLE_ORG_MCP_SERVERS',
                     self.feature_flags.enable_org_mcp_servers,
                 ),
+                'enable_factories': await _resolve_flag_or_env(
+                    'ENABLE_FACTORIES', False
+                ),
+                'enable_canvas_apps': await _resolve_flag_or_env(
+                    'ENABLE_CANVAS_APPS', False
+                ),
+                'enable_org_sandbox_specs': await _resolve_flag_or_env(
+                    'ENABLE_ORG_SANDBOX_SPECS', False
+                ),
+                'enable_audit_log': await _resolve_flag_or_env(
+                    'ENABLE_AUDIT_LOG', False
+                ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
+                # The Super Admin Instance switch only. Whether the current
+                # organization may use the beta is per org and per request:
+                # GET /api/v1/secrets/proxy-delivery.
+                'enable_secret_proxy': await secret_proxy_hooks.instance_switch_on(),
+                'secret_proxy_transport_configured': secret_proxy_hooks.enabled(),
                 'enable_litellm': enable_litellm,
                 # LiteLLM off means BYOK is the only LLM source; force it on
                 # regardless of OH_ALLOW_USER_LLM_CONFIGURATION.

@@ -41,12 +41,14 @@ from abc import ABC
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from typing import Any, Literal
+from uuid import UUID
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from pydantic import (
+    BaseModel,
     Field,
     SecretStr,
     SerializationInfo,
@@ -171,6 +173,19 @@ class AuthProviderDetails(DiscriminatedUnionMixin, ABC):
     """Base class for protocol-specific ``auth_providers.details`` payloads."""
 
 
+class GroupOrgMapping(BaseModel):
+    """An identity provider group whose members join an organization when they
+    log in -- see ``server.auth.provider_identity.add_user_to_mapped_orgs``.
+
+    ``group`` is compared, exactly, with each entry of the ``groups`` claim
+    (OAuth2/OIDC) or ``groups`` attribute (SAML) the provider sends: a group
+    name for Okta, a group object id for Microsoft Entra.
+    """
+
+    group: str = Field(min_length=1)
+    org_id: UUID
+
+
 GIT_PROVIDER_TYPES: frozenset[ProviderType] = frozenset(
     {
         ProviderType.GITHUB,
@@ -205,11 +220,13 @@ class OAuthProviderDetails(AuthProviderDetails):
     # ``enterprise_sso``): their ``token_url``/credentials are Keycloak's own
     # and Keycloak routes to that brand's federated identity via
     # ``kc_idp_hint``, but its OIDC response only carries a Keycloak token.
-    # The value is the brand whose real token must additionally be fetched
-    # from Keycloak's identity-brokering endpoint
-    # (``TokenManager.get_idp_tokens_from_keycloak``) and stored under the
-    # git-provider row of that ``provider_type``.
-    legacy_keycloak_type: ProviderType | None = None
+    # The value is the ``AuthProvider.id`` of the git-provider row whose real
+    # token must additionally be fetched from Keycloak's identity-brokering
+    # endpoint (``TokenManager.get_idp_tokens_from_keycloak``) and stored under
+    # that row. It is an id, not a ``provider_type``, because several git
+    # providers can share a type (e.g. GitHub Cloud and GitHub Enterprise
+    # Server).
+    legacy_keycloak_git_provider_id: int | None = None
     # Name of the conversation secret that exposes a linked user's access
     # token for this provider to the sandbox (with OAuth v2 login enabled).
     # ``None`` keeps the token out of the sandbox. Several rows may share a
@@ -221,15 +238,9 @@ class OAuthProviderDetails(AuthProviderDetails):
     # aren't OIDC-shaped (e.g. Jira Data Center's ``key`` / ``emailAddress``).
     # See ``server.auth.provider_identity.map_oauth_claims``.
     attribute_mapping: dict[str, str] = Field(default_factory=dict)
-
-    @field_validator('legacy_keycloak_type')
-    @classmethod
-    def _legacy_keycloak_type_is_git_provider(
-        cls, value: ProviderType | None
-    ) -> ProviderType | None:
-        if value is not None and value not in GIT_PROVIDER_TYPES:
-            raise ValueError('legacy_keycloak_type must be a git provider')
-        return value
+    # A user who logs in through this row is added to the organization of
+    # every entry whose group the provider's ``groups`` claim lists.
+    group_org_mappings: list[GroupOrgMapping] = Field(default_factory=list)
 
     @field_validator('named_secret', mode='before')
     @classmethod
@@ -243,9 +254,9 @@ class OAuthProviderDetails(AuthProviderDetails):
     @model_validator(mode='after')
     def _no_named_secret_for_keycloak_tokens(self) -> OAuthProviderDetails:
         # The token stored under such a row is Keycloak's own session token.
-        if self.named_secret and self.legacy_keycloak_type:
+        if self.named_secret and self.legacy_keycloak_git_provider_id is not None:
             raise ValueError(
-                'named_secret cannot be set on a row with legacy_keycloak_type'
+                'named_secret cannot be set on a row with legacy_keycloak_git_provider_id'
             )
         return self
 
@@ -325,6 +336,9 @@ class SamlProviderDetails(AuthProviderDetails):
     sp_x509_cert: str | None = None
     name_id_format: str | None = None
     attribute_mapping: dict[str, str] = Field(default_factory=dict)
+    # A user who logs in through this row is added to the organization of
+    # every entry whose group the assertion's ``groups`` attribute lists.
+    group_org_mappings: list[GroupOrgMapping] = Field(default_factory=list)
 
     @field_validator('sp_private_key', mode='before')
     @classmethod

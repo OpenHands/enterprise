@@ -13,6 +13,13 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
 
+from openhands.app_server.settings.provider_connections import (
+    ProviderConnectionNotFoundError,
+)
+from openhands.app_server.settings.verification_requirement import (
+    ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.user_auth import get_user_id
 from openhands.sdk.settings import ConversationSettings, OpenHandsAgentSettings
 from server.licensing.limits import OrgLimitReachedError
@@ -47,10 +54,13 @@ from server.routes.orgs import (
     org_conversation_service_dependency,
     org_router,
     remove_org_member,
+    update_org,
     update_org_defaults_settings,
     update_org_member,
 )
 from storage.org import Org
+from storage.org_member import OrgMember
+from storage.role import Role
 
 # Test user ID constant (must be a valid UUID string)
 TEST_USER_ID = str(uuid.uuid4())
@@ -354,6 +364,43 @@ async def test_create_org_invalid_email(mock_app, grant_create_organization):
 
     # Assert
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('contact_email', [None, ''], ids=['null', 'empty'])
+async def test_create_org_still_requires_contact_email(
+    mock_app, grant_create_organization, contact_email
+):
+    """
+    GIVEN: A create request whose contact_email is null or empty
+    WHEN: POST /api/organizations is called
+    THEN: 422 and no org is created; organization responses may carry a null
+        contact_email, but creating one still requires an address
+    """
+    # Arrange
+    request_data = {
+        'name': 'Test Organization',
+        'contact_name': 'John Doe',
+        'contact_email': contact_email,
+    }
+
+    with patch(
+        'server.routes.orgs.OrgService.create_org_with_owner',
+        AsyncMock(),
+    ) as create_org_mock:
+        client = TestClient(mock_app)
+
+        # Act
+        response = client.post('/api/organizations', json=request_data)
+        missing_response = client.post(
+            '/api/organizations',
+            json={'name': 'Test Organization', 'contact_name': 'John Doe'},
+        )
+
+    # Assert
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert missing_response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    create_org_mock.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1718,6 +1765,77 @@ async def test_list_user_orgs_all_fields_present(mock_app_list):
         assert org_data['credits'] is None
 
 
+@pytest.mark.asyncio
+async def test_list_user_orgs_with_null_contact_email_returns_all_workspaces(
+    mock_app_list, session_maker, async_session_maker, create_org, create_user
+):
+    """
+    GIVEN: A user with a personal workspace whose contact_email is NULL in the
+        database, and a shared workspace that is the selected org
+    WHEN: GET /api/organizations is called against the real route, service and
+        store
+    THEN: 200 with both workspaces, and the missing email is returned as null
+        rather than failing the whole list
+    """
+    # Arrange: rows in the real database, as on an install where the personal
+    # workspace's contact email was never set.
+    user_id = uuid.UUID(mock_app_list.state.test_user_id)
+    personal_org = create_org(
+        id=user_id,
+        name='personal-workspace',
+        contact_name='Personal User',
+        contact_email=None,
+    )
+    shared_org = create_org(
+        name='shared-workspace',
+        contact_name='Shared Contact',
+        contact_email='shared@example.com',
+    )
+    create_user(id=user_id, current_org_id=shared_org.id)
+    with session_maker() as session:
+        owner_role = Role(name='owner', rank=10)
+        session.add(owner_role)
+        session.flush()
+        for org in (personal_org, shared_org):
+            session.add(
+                OrgMember(
+                    org_id=org.id,
+                    user_id=user_id,
+                    role_id=owner_role.id,
+                    status='active',
+                    llm_api_key='synthetic-test-key',
+                )
+            )
+        session.commit()
+
+    with (
+        patch('storage.user_store.a_session_maker', async_session_maker),
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch('server.routes.orgs._hide_personal_workspaces', return_value=False),
+    ):
+        client = TestClient(mock_app_list)
+
+        # Act
+        response = client.get('/api/organizations')
+
+    # Assert
+    assert response.status_code == status.HTTP_200_OK, response.text
+    response_data = response.json()
+    assert response_data['current_org_id'] == str(shared_org.id)
+    items_by_id = {item['id']: item for item in response_data['items']}
+    assert set(items_by_id) == {str(personal_org.id), str(shared_org.id)}
+
+    personal = items_by_id[str(personal_org.id)]
+    assert personal['is_personal'] is True
+    assert 'contact_email' in personal
+    assert personal['contact_email'] is None
+    assert personal['contact_name'] == 'Personal User'
+
+    shared = items_by_id[str(shared_org.id)]
+    assert shared['is_personal'] is False
+    assert shared['contact_email'] == 'shared@example.com'
+
+
 @pytest.fixture
 def mock_app_with_get_user_id(app_db_session):
     """Create a test FastAPI app with organization routes and mocked get_user_id auth."""
@@ -1892,6 +2010,92 @@ async def test_update_org_defaults_settings_forwards_through_org_service():
         user_id=TEST_USER_ID,
     )
     assert response.agent_settings.llm.model == 'openhands/claude-3.5-sonnet'
+
+
+_SYNTHETIC_INTERNAL_DETAIL = 'internal: org 7f3c row conversation_settings={...}'
+
+
+@pytest.mark.asyncio
+async def test_update_org_defaults_settings_verification_refusal_uses_static_detail():
+    """A Require-confirmation refusal returns 422 with fixed admin copy, never
+    the exception's own text."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_defaults_settings(
+                org_id=uuid.uuid4(),
+                settings=OrgUpdate(require_verification_confirmation=True),
+                user_id=TEST_USER_ID,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_update_org_verification_refusal_uses_static_detail():
+    """Same boundary on PATCH /api/organizations/{org_id}: 422, fixed copy, not
+    the 404 not-found mapping the ValueError base class would get."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=VerificationRequirementError(_SYNTHETIC_INTERNAL_DETAIL)),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org(
+                org_id=uuid.uuid4(),
+                update_data=OrgUpdate(
+                    conversation_settings_diff={'confirmation_mode': False}
+                ),
+                user_id=TEST_USER_ID,
+                settings_store=None,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_update_org_defaults_settings_missing_provider_connection_is_422():
+    """Linking the org default LLM to a connection that does not exist is a
+    422 naming the id, not the generic 500 database-failure mapping."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_defaults_settings(
+                org_id=uuid.uuid4(),
+                settings=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=TEST_USER_ID,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_update_org_missing_provider_connection_is_422():
+    """Same boundary on PATCH /api/organizations/{org_id}."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org(
+                org_id=uuid.uuid4(),
+                update_data=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=TEST_USER_ID,
+                settings_store=None,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
@@ -4347,6 +4551,36 @@ async def test_update_org_app_settings_zero_max_budget(
 
 
 @pytest.mark.asyncio
+async def test_update_org_app_settings_missing_provider_connection_is_422(
+    mock_app_with_get_user_id, mock_member_role
+):
+    """
+    GIVEN: The store refuses a default LLM linked to a missing connection
+    WHEN: POST /api/organizations/app is called
+    THEN: 422 naming the connection is returned, not the generic 500
+    """
+    with (
+        patch(
+            'server.auth.authorization.get_user_org_role',
+            AsyncMock(return_value=mock_member_role),
+        ),
+        patch(
+            'server.routes.orgs.OrgAppSettingsService.update_org_app_settings',
+            AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+        ),
+    ):
+        client = TestClient(mock_app_with_get_user_id)
+
+        response = client.post(
+            '/api/organizations/app',
+            json={'enable_proactive_conversation_starters': False},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in response.json()['detail']
+
+
+@pytest.mark.asyncio
 async def test_update_org_app_settings_not_found(
     mock_app_with_get_user_id, mock_member_role
 ):
@@ -4660,6 +4894,31 @@ async def test_own_budget_includes_the_organization_figures(own_budget_api, org_
     assert response.status_code == status.HTTP_200_OK
     assert response.json()['org_monthly_limit'] == 1000.0
     assert response.json()['org_current_spend'] == 912.4
+
+
+@pytest.mark.asyncio
+async def test_own_budget_includes_the_admins_limit_reached_instructions(
+    own_budget_api, org_id
+):
+    """
+    GIVEN: The admin wrote instructions for members who reach a budget
+    WHEN: GET /api/organizations/{org_id}/budgets/me is called
+    THEN: The instructions are returned with the member's budget
+    """
+    # Arrange
+    client, budget_service, _ = own_budget_api
+    budget_service.get_my_budget.return_value = {
+        'enabled': True,
+        'monthly_limit': 50.0,
+        'limit_reached_instructions': 'Contact #it-help',
+    }
+
+    # Act
+    response = client.get(f'/api/organizations/{org_id}/budgets/me')
+
+    # Assert
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()['limit_reached_instructions'] == 'Contact #it-help'
 
 
 @pytest.mark.asyncio

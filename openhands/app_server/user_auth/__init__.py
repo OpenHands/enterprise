@@ -65,6 +65,15 @@ async def get_auth_type(request: Request) -> AuthType | None:
     return user_auth.get_auth_type()
 
 
+async def allows_sandbox_credentials(request: Request) -> bool:
+    """Route dependency: whether the response may carry a sandbox session key.
+
+    See ``UserAuth.allows_sandbox_credentials``.
+    """
+    user_auth = await get_user_auth(request)
+    return user_auth.allows_sandbox_credentials()
+
+
 async def reject_service_account(request: Request) -> None:
     """Route dependency: answer 403 when the caller is a service account.
 

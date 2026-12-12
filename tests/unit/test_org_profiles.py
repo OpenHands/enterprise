@@ -1699,6 +1699,10 @@ class TestOrgDefaultsLinkedConnectionReachesMembers:
         """A linked org default whose connection row is gone must not send the
         member's key to the provider's default host; settings still load."""
         from server.routes.org_models import OrgUpdate
+        from server.routes.org_provider_connections import (
+            ProviderConnectionCreateRequest,
+            create_provider_connection,
+        )
         from storage.org_store import OrgStore
 
         org_id = patch_route_db
@@ -1724,13 +1728,33 @@ class TestOrgDefaultsLinkedConnectionReachesMembers:
             )
             await session.commit()
 
+        async def _fake_get_org(org_id, user_id):  # noqa: ARG001
+            async with async_session_maker() as session:
+                result = await session.execute(select(Org).where(Org.id == org_id))
+                return result.scalars().first()
+
         with (
             patch('storage.org_store.a_session_maker', async_session_maker),
             patch('storage.user_store.a_session_maker', async_session_maker),
             patch('storage.saas_settings_store.a_session_maker', async_session_maker),
+            patch(
+                'server.routes.org_provider_connections.a_session_maker',
+                async_session_maker,
+            ),
+            patch(
+                'server.routes.org_provider_connections.OrgService.get_org_by_id',
+                side_effect=_fake_get_org,
+            ),
         ):
-            # The delete route blocks a referenced connection (409), so a
-            # dangling id comes from a row that is gone or failed validation.
+            # Link the org default to a real connection: the org-defaults write
+            # refuses a link to a connection that does not exist.
+            created = await create_provider_connection(
+                org_id=org_id,
+                request=ProviderConnectionCreateRequest(
+                    display_name='Azure', api_key='sk-connection-key'
+                ),
+                user_id=str(ADMIN_USER_ID),
+            )
             await OrgStore.update_org(
                 org_id=org_id,
                 update_data=OrgUpdate(
@@ -1738,12 +1762,20 @@ class TestOrgDefaultsLinkedConnectionReachesMembers:
                         'llm': {
                             'model': 'azure/gpt-4o',
                             'base_url': None,
-                            'provider_connection_id': 'gone',
+                            'provider_connection_id': created.id,
                         }
                     }
                 ),
                 user_id=str(ADMIN_USER_ID),
             )
+
+            # The delete route blocks a referenced connection (409), so a
+            # dangling id comes from a row that is gone or failed validation:
+            # drop the connection at the storage boundary.
+            async with async_session_maker() as session:
+                org = await session.get(Org, org_id)
+                org.provider_connections = {'connections': {}}
+                await session.commit()
 
             member = await SaasSettingsStore(str(MEMBER_USER_ID)).load()
 

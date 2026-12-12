@@ -123,6 +123,9 @@ class Permission(str, Enum):
     # from retained history (Admin/Owner only). Not granted to any super role.
     READ_CONVERSATION_USAGE_DETAIL = 'read_conversation_usage_detail'
 
+    # Read the organization's audit log (Admin/Owner only)
+    VIEW_AUDIT_LOG = 'view_audit_log'
+
     # Instance-level super-role administration: grant/revoke the super-admin
     # role (``user.role_id``) on other users. This is deliberately a distinct,
     # explicit permission -- it is NOT implied by any org-scoped role and is
@@ -153,6 +156,15 @@ class Permission(str, Enum):
     # it is NOT implied by any org-scoped role, so an org owner cannot
     # reconfigure instance-wide OAuth/OIDC endpoints.
     MANAGE_OAUTH_PROVIDERS = 'manage_oauth_providers'
+
+    # Instance-level administration of runtime-api's warm runtime configs
+    # (image, environment, resources, timeouts). Granted only to the
+    # ``superadmin`` super role.
+    MANAGE_WARM_RUNTIMES = 'manage_warm_runtimes'
+
+    # Instance-level administration of the MCP servers the app server may
+    # connect to (OHE-4336). Granted only to the ``superadmin`` super role.
+    MANAGE_PROXY_ALLOWLIST = 'manage_proxy_allowlist'
 
 
 class RoleName(str, Enum):
@@ -233,6 +245,8 @@ ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.READ_CONVERSATION_USAGE_DETAIL,
             # Integration provider setup (Admin/Owner only)
             Permission.MANAGE_INTEGRATION_PROVIDERS,
+            # Audit log (Admin/Owner only)
+            Permission.VIEW_AUDIT_LOG,
         ]
     ),
     RoleName.ADMIN: frozenset(
@@ -270,6 +284,8 @@ ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.READ_CONVERSATION_USAGE_DETAIL,
             # Integration provider setup (Admin/Owner only)
             Permission.MANAGE_INTEGRATION_PROVIDERS,
+            # Audit log (Admin/Owner only)
+            Permission.VIEW_AUDIT_LOG,
         ]
     ),
     RoleName.MEMBER: frozenset(
@@ -323,6 +339,8 @@ SUPER_ROLE_PERMISSIONS: dict[RoleName, frozenset[Permission]] = {
             Permission.MANAGE_ORG_QUOTA,
             Permission.CREATE_SIGNUP_LINK,
             Permission.MANAGE_OAUTH_PROVIDERS,
+            Permission.MANAGE_WARM_RUNTIMES,
+            Permission.MANAGE_PROXY_ALLOWLIST,
         ]
     ),
     RoleName.MEMBER: frozenset(),

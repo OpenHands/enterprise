@@ -1,4 +1,4 @@
-x-app-image: &app-image ${APP_IMAGE:-ghcr.io/openhands/enterprise-server:1.94.1} # x-release-please-version
+x-app-image: &app-image ${APP_IMAGE:-ghcr.io/openhands/enterprise-server:1.112.0} # x-release-please-version
 
 services:
   db:
@@ -37,10 +37,13 @@ services:
         condition: service_healthy
     expose:
       - '3000'
-    # The Docker socket lets the app start sandbox containers.
+    # The Docker socket lets the app start sandbox containers. Set DOCKER_SOCKET to use a Podman socket.
     volumes: &app-volumes
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
       - app-filestore:/.openhands
+    # Turns off SELinux labeling so the app can use the socket on SELinux hosts.
+    security_opt: &app-security-opt
+      - label=disable
     extra_hosts: &app-extra-hosts
       - 'host.docker.internal:host-gateway'
     env_file: &dot-env
@@ -65,7 +68,12 @@ services:
       # The app uses its own password login, so Keycloak is not needed.
       ENABLE_INTEGRATED_IDP: 'true'
       ENABLE_OAUTH_V2_LOGIN: '1'
+      # Azure DevOps repository picker: discover the connected account's organizations.
+      # OPENHANDS_AZURE_DEVOPS_SERVICE_CLS in .env still takes precedence.
+      OPENHANDS_AZURE_DEVOPS_DEFAULT_SERVICE_CLS: integrations.azure_devops.azure_devops_service.ComposeAzureDevOpsService
       ENABLE_SUPER_ADMIN: ${ENABLE_SUPER_ADMIN:-1}
+      # Emails in this list (comma separated) are made super admins. If unset, the first user to sign in is automatically made super admins.
+      SUPER_ADMIN_EMAILS: ${SUPER_ADMIN_EMAILS:-}
       # Personal workspaces are hidden once a user belongs to an organization.
       HIDE_PERSONAL_WORKSPACES: ${HIDE_PERSONAL_WORKSPACES:-true}
       # Each user adds their own LLM key in Settings, so no LiteLLM proxy is needed.
@@ -75,8 +83,8 @@ services:
       ENABLE_BILLING: 'false'
       # Rate limiting adds nothing for a single evaluator.
       RATE_LIMITING_ENABLED: ${RATE_LIMITING_ENABLED:-false}
-      ENABLE_POSTHOG_ANALYTICS: ${ENABLE_POSTHOG_ANALYTICS:-true}
-      POSTHOG_CLIENT_KEY: ${POSTHOG_CLIENT_KEY-phc_BgzfxKdgsYMLFTmJqt424ZoyVHvKFfrwttLimzdYTKFK}
+      ENABLE_POSTHOG_ANALYTICS: ${ENABLE_POSTHOG_ANALYTICS:-false}
+      POSTHOG_CLIENT_KEY: ${POSTHOG_CLIENT_KEY:-}
       SANDBOX_HOST_PORT: ${APP_PORT:-9043}
       SANDBOX_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME}_default
       # The app pauses its sandboxes as it stops, so `docker compose down` leaves none running.
@@ -109,7 +117,7 @@ services:
     restart: unless-stopped
 
   automation-server:
-    image: ${AUTOMATION_IMAGE:-ghcr.io/openhands/automation:1.32.1}
+    image: ${AUTOMATION_IMAGE:-ghcr.io/openhands/automation:1.39.3}
     command:
       ['uvicorn', 'openhands.automation.app:app', '--host', '0.0.0.0', '--port', '8000']
     depends_on:
@@ -143,7 +151,8 @@ services:
       # The service reaches sandboxes through the proxy on the Docker network.
       AUTOMATION_SANDBOX_INTERNAL_URL: http://proxy
       AUTOMATION_CORS_ORIGINS: ${AUTOMATION_CORS_ORIGINS:-http://localhost:${APP_PORT:-9043}}
-      AUTOMATION_POSTHOG_API_KEY: ${POSTHOG_CLIENT_KEY-phc_BgzfxKdgsYMLFTmJqt424ZoyVHvKFfrwttLimzdYTKFK}
+      AUTOMATION_POSTHOG_API_KEY: ${POSTHOG_CLIENT_KEY:-}
+      AUTOMATION_POSTHOG_ENABLED: ${ENABLE_POSTHOG_ANALYTICS:-false}
       AUTOMATION_TELEMETRY_DEPLOYMENT_MODE: self_hosted
     healthcheck:
       test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
@@ -153,7 +162,7 @@ services:
     restart: unless-stopped
 
   canvas-server:
-    image: ${AGENT_CANVAS_IMAGE:-ghcr.io/openhands/agent-canvas:1.41.0}
+    image: ${AGENT_CANVAS_IMAGE:-ghcr.io/openhands/agent-canvas:1.53.0}
     init: true
     # The image includes other servers, but this stack only needs its static file server.
     entrypoint: ['node', '/opt/agent-canvas/static-server.mjs']
@@ -203,6 +212,7 @@ services:
     command: ['python', '-m', 'openhands.app_server.worker']
     depends_on: *app-depends-on
     volumes: *app-volumes
+    security_opt: *app-security-opt
     extra_hosts: *app-extra-hosts
     env_file: *dot-env
     environment:
@@ -227,6 +237,12 @@ configs:
         @internal path /api/service /api/service/*
         handle @internal {
           respond 404
+        }
+
+        # VS Code serves under its full /runtime/<sandbox>/8001/ path, so the proxy keeps the prefix.
+        @vscode path_regexp vscode ^/runtime/(oh-agent-server-[A-Za-z0-9]+)/8001(/.*)?$$
+        handle @vscode {
+          reverse_proxy {re.vscode.1}:8001
         }
 
         # Requests to /runtime/<sandbox>/<port>/ go to that port on the sandbox container.

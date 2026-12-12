@@ -33,6 +33,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartRequest,
     AppConversationStartTask,
     AppConversationStartTaskStatus,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
     AppConversationService,
@@ -50,21 +51,22 @@ from openhands.app_server.app_conversation.skill_loader import (
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
+from openhands.app_server.settings.verification_requirement import (
+    build_confirmation_policy,
+)
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils.git import (
     configure_git_user_settings,
     ensure_valid_git_branch_name,
 )
+from openhands.app_server.utils.public_extension_policy import public_skills_enabled
 from openhands.sdk import Agent, LLMSummarizingCondenser
 from openhands.sdk.context import AgentContext
 from openhands.sdk.llm import LLM
 from openhands.sdk.secret import SecretSource
 from openhands.sdk.security import (
-    AlwaysConfirm,
     ConfirmationPolicyBase,
-    ConfirmRisky,
     LLMSecurityAnalyzer,
-    NeverConfirm,
     SecurityAnalyzerBase,
 )
 from openhands.sdk.skills import Skill
@@ -254,6 +256,27 @@ _GIT_CREDENTIAL_TOKEN_SUBDIR = '.openhands/git-credentials'
 _GIT_CREDENTIAL_TOKEN_DIR = f'$HOME/{_GIT_CREDENTIAL_TOKEN_SUBDIR}'
 _GIT_CREDENTIAL_HELPER = '$HOME/.openhands/git-credential-helper'
 
+# Brokered GitLab (OHE-4328): the relay lease lives only in memory, and a
+# helper scoped to the relay's origin hands it to git. Nothing GitLab-bound is
+# persisted: the remote stays the plain project URL.
+_GITLAB_RELAY_LEASE_DIR = '/dev/shm/openhands-gitlab-relay'
+_GITLAB_RELAY_LEASE_FILE = f'{_GITLAB_RELAY_LEASE_DIR}/lease'
+_GITLAB_RELAY_HELPER = '$HOME/.openhands/gitlab-relay-credential-helper'
+_GITLAB_RELAY_USERNAME = 'openhands-relay'
+_GITLAB_RELAY_HELPER_SCRIPT = f"""#!/bin/sh
+if [ "$1" != "get" ]; then
+  exit 0
+fi
+cat > /dev/null
+lease_file="{_GITLAB_RELAY_LEASE_FILE}"
+if [ ! -r "$lease_file" ]; then
+  echo "openhands: no GitLab relay lease in this sandbox" >&2
+  exit 0
+fi
+printf 'username=%s\\n' "{_GITLAB_RELAY_USERNAME}"
+printf 'password=%s\\n' "$(cat "$lease_file")"
+"""
+
 # The git username each provider pairs with a token. Bitbucket tokens stored as
 # ``user:secret`` carry their own username, which the helper uses instead.
 _GIT_CREDENTIAL_USERNAMES = {
@@ -433,13 +456,14 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 project_dir=project_dir,
                 org_configs=org_configs,
                 sandbox_config=sandbox_config,
-                load_public=True,
+                load_public=public_skills_enabled(),
                 load_user=True,
                 # Without a primary the project folder is the parent of the
                 # clones; their skills load per repository below instead.
                 load_project=bool(selected_repository) or not additional_repositories,
                 load_org=True,
                 registered_marketplaces=registered_marketplaces,
+                load_registered_marketplaces=True,
             )
 
             cloned = [
@@ -593,6 +617,16 @@ class AppConversationServiceBase(AppConversationService, ABC):
         task._git_credential_prefixes = await self._configure_git_credential_helpers(
             workspace, getattr(task, '_git_credential_access_tokens', None)
         )
+        # A brokered GitLab sandbox reaches its project only through the relay
+        # (OHE-4328), the initial clone included.
+        relay_url = getattr(task, '_gitlab_relay_url', None)
+        if isinstance(relay_url, str):
+            await self._configure_gitlab_relay(
+                workspace,
+                relay_url,
+                task._gitlab_relay_clone_url,
+                task._gitlab_relay_lease,
+            )
         await self.clone_or_init_git_repo(task, workspace, sandbox)
 
         # Deliver this conversation's Azure DevOps credential (per conversation,
@@ -936,11 +970,18 @@ class AppConversationServiceBase(AppConversationService, ABC):
             return
 
         user_info = await self.user_context.get_user_info()
-        remote_repo_url: str = await self.user_context.get_authenticated_git_url(
-            request.selected_repository,
-            specified_provider=request.git_provider,
-            git_provider_id=request.git_provider_id,
-        )
+        relay_clone_url = getattr(task, '_gitlab_relay_clone_url', None)
+        remote_repo_url: str
+        if isinstance(relay_clone_url, str):
+            # The plain GitLab URL: the sandbox's git rewrites it to the relay,
+            # and the remote it persists carries no credential (OHE-4328).
+            remote_repo_url = relay_clone_url
+        else:
+            remote_repo_url = await self.user_context.get_authenticated_git_url(
+                request.selected_repository,
+                specified_provider=request.git_provider,
+                git_provider_id=request.git_provider_id,
+            )
         if not remote_repo_url:
             raise ValueError('Missing either Git token or valid repository')
 
@@ -1045,6 +1086,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 return False
             if clean_url is not None:
                 await self._strip_origin_credentials(workspace, git_dir, prefixes)
+            # A conversation started in the workspace of another one keeps the
+            # checkout as it is: its branch and uncommitted changes stay.
+            if (
+                task is not None
+                and task.request.sandbox_workspace == SandboxWorkspace.SAME
+            ):
+                return True
 
         # Checkout the appropriate branch
         if branch:
@@ -1190,6 +1238,83 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 'Git remote set-url failed: '
                 f'{redact_url_credentials_in_text(result.stderr)}'
             )
+
+    async def _configure_gitlab_relay(
+        self,
+        workspace: AsyncRemoteWorkspace,
+        relay_url: str | None,
+        clone_url: str | None,
+        lease: str | None,
+    ) -> None:
+        """Route the brokered project's git through the relay (OHE-4328).
+
+        The lease goes to a mode-600 file in memory (``/dev/shm``), never into
+        a command, a URL or ``.git/config``. A credential helper scoped to the
+        relay's origin hands it to git; ``url.<relay>.insteadOf`` rewrites the
+        exact project URL, so clone, fetch and push all take the relay while
+        the remote git persists stays the plain GitLab URL. Both live in the
+        global config under ``$HOME``, which a paused sandbox loses: an owner
+        resume delivers them again with a new lease. Raises on any failure: a
+        brokered sandbox has no other way to reach the project.
+        """
+        if not relay_url or not clone_url or not lease:
+            raise ValueError('Brokered GitLab setup is incomplete')
+        import os
+
+        # OHE-4328: CA file for the relay URL only. Unset keeps git's trust.
+        ca_file = os.environ.get('GITLAB_RELAY_SANDBOX_CA_FILE', '').strip()
+        if ca_file and (
+            not ca_file.startswith('/')
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in ca_file)
+        ):
+            raise ValueError('GITLAB_RELAY_SANDBOX_CA_FILE must be an absolute path')
+        parsed = urlsplit(relay_url)
+        relay_origin = urlunsplit((parsed.scheme, parsed.netloc, '', '', ''))
+        setup = [
+            f'lease_dir={shlex.quote(_GITLAB_RELAY_LEASE_DIR)}',
+            'mkdir -p "$lease_dir"',
+            'chmod 700 "$lease_dir"',
+            'mkdir -p "$HOME/.openhands"',
+            f'helper="{_GITLAB_RELAY_HELPER}"',
+            f'printf %s {shlex.quote(_GITLAB_RELAY_HELPER_SCRIPT)} > "$helper"',
+            'chmod 700 "$helper"',
+        ]
+        result = await workspace.execute_command(' && '.join(setup), '/')
+        if result.exit_code:
+            raise ValueError('Brokered GitLab helper setup failed')
+        if not await self._upload_secret_file(
+            workspace, _GITLAB_RELAY_LEASE_FILE, lease
+        ):
+            raise ValueError('Brokered GitLab lease delivery failed')
+        helper_key = shlex.quote(f'credential.{relay_origin}.helper')
+        commands = [
+            f'chmod 600 {shlex.quote(_GITLAB_RELAY_LEASE_FILE)}',
+            f'helper="{_GITLAB_RELAY_HELPER}"',
+            # An empty entry first drops any helper inherited for the origin.
+            f'{{ git config --global --unset-all {helper_key} || true; }}',
+            f"git config --global --add {helper_key} ''",
+            f'git config --global --add {helper_key} "!\\"$helper\\""',
+            'git config --global '
+            f'{shlex.quote(f"credential.{relay_origin}.username")} '
+            f'{_GITLAB_RELAY_USERNAME}',
+            'git config --global '
+            f'{shlex.quote(f"http.{relay_origin}/.followRedirects")} false',
+            'git config --global --replace-all '
+            f'{shlex.quote(f"url.{relay_url}.insteadOf")} {shlex.quote(clone_url)}',
+        ]
+        if ca_file:
+            # Trust the relay CA for the relay repository URL only, before any
+            # clone, fetch or push. A missing mounted file fails the setup.
+            # (A sandbox-wide GIT_SSL_CAINFO would override this; the chart
+            # rejects one that differs.)
+            commands += [
+                f'test -r {shlex.quote(ca_file)}',
+                'git config --global --replace-all '
+                f'{shlex.quote(f"http.{relay_url}.sslCAInfo")} {shlex.quote(ca_file)}',
+            ]
+        result = await workspace.execute_command(' && '.join(commands), '/')
+        if result.exit_code:
+            raise ValueError('Brokered GitLab git configuration failed')
 
     async def _upload_secret_file(
         self, workspace: AsyncRemoteWorkspace, path: str, content: str
@@ -1670,15 +1795,11 @@ class AppConversationServiceBase(AppConversationService, ABC):
     def _select_confirmation_policy(
         self, confirmation_mode: bool, security_analyzer: str | None
     ) -> ConfirmationPolicyBase:
-        """Choose confirmation policy using only mode flag and analyzer string."""
-        if not confirmation_mode:
-            return NeverConfirm()
+        """Choose confirmation policy using only mode flag and analyzer string.
 
-        analyzer_kind = (security_analyzer or '').lower()
-        if analyzer_kind == 'llm':
-            return ConfirmRisky()
-
-        return AlwaysConfirm()
+        Same mapping as launch and the org verification floor.
+        """
+        return build_confirmation_policy(confirmation_mode, security_analyzer)
 
     async def _set_security_analyzer_from_settings(
         self,

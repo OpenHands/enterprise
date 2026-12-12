@@ -8,11 +8,18 @@
 """Utilities for getting system resource statistics."""
 
 import importlib.metadata
+import os
 import time
 
 import psutil
 
 from openhands.app_server.version import get_version
+
+APP_SERVER_CAPABILITIES = [
+    'conversation_configuration_additions_v1',
+    'conversation_mcp_install_v1',
+    'conversation_model_router_routes_v1',
+]
 
 _start_time = time.time()
 _last_execution_time = time.time()
@@ -25,6 +32,18 @@ def get_sdk_version() -> str:
         return 'unknown'
 
 
+def get_enterprise_release() -> str | None:
+    """Read the customer-facing release supplied by installation packaging.
+
+    This is the release number published for customers (e.g. the Enterprise
+    release notes), not derived from this package's own version or any Helm
+    chart's own ``version``/``appVersion`` — those can legitimately differ
+    from the customer-facing release. Packaging (Helm, a verified Compose
+    bundle, etc.) must set it explicitly; it is never inferred.
+    """
+    return os.environ.get('OPENHANDS_ENTERPRISE_RELEASE') or None
+
+
 def get_system_info() -> dict[str, object]:
     current_time = time.time()
     uptime = current_time - _start_time
@@ -34,6 +53,7 @@ def get_system_info() -> dict[str, object]:
         'idle_time': idle_time,
         'app_version': get_version(),
         'sdk_version': get_sdk_version(),
+        'capabilities': APP_SERVER_CAPABILITIES,
         'resources': get_system_stats(),
     }
 
