@@ -343,9 +343,11 @@ async def sandbox_conversation(
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     async with get_app_conversation_info_service(state) as service:
         app_conversation_info = await service.get_app_conversation_info(conversation_id)
-    if not app_conversation_info:
-        if not allow_missing:
+        if not app_conversation_info and not allow_missing:
+            if await service.is_app_conversation_deleted(conversation_id):
+                raise HTTPException(status.HTTP_410_GONE, 'Conversation was deleted')
             raise HTTPException(status.HTTP_404_NOT_FOUND, 'Conversation not found')
+    if not app_conversation_info:
         # Conversation does not yet exist - create a stub
         return AppConversationInfo(
             id=conversation_id,
