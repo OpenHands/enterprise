@@ -125,16 +125,43 @@ describe("Audit log route", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows the name of an action it has no label for", async () => {
+  it.each([
+    ["org.member.role_changed", "AUDIT_LOG$ACTION_ORG_MEMBER_ROLE_CHANGED"],
+    ["org.member.removed", "AUDIT_LOG$ACTION_ORG_MEMBER_REMOVED"],
+    ["org.member.invited", "AUDIT_LOG$ACTION_ORG_MEMBER_INVITED"],
+    ["org.member.joined", "AUDIT_LOG$ACTION_ORG_MEMBER_JOINED"],
+    ["org.invitation.revoked", "AUDIT_LOG$ACTION_ORG_INVITATION_REVOKED"],
+    ["org.invitation.accepted", "AUDIT_LOG$ACTION_ORG_INVITATION_ACCEPTED"],
+    ["user.provisioned", "AUDIT_LOG$ACTION_USER_PROVISIONED"],
+    ["org.created", "AUDIT_LOG$ACTION_ORG_CREATED"],
+    ["org.updated", "AUDIT_LOG$ACTION_ORG_UPDATED"],
+    ["org.deleted", "AUDIT_LOG$ACTION_ORG_DELETED"],
+    ["org.git_claim.added", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED"],
+    ["org.git_claim.removed", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED"],
+  ])("shows a label for the %s action", async (action, label) => {
     // Arrange
-    serveEvents([auditEvent({ action: "org.member.role_changed" })]);
+    serveEvents([auditEvent({ action })]);
 
     // Act
     renderPage();
 
     // Assert
     const row = within(await screen.findByTestId("audit-event-row"));
-    expect(row.getByText("org.member.role_changed")).toBeInTheDocument();
+    expect(row.getByText(label)).toBeInTheDocument();
+  });
+
+  it("shows the name of an action it has no label for", async () => {
+    // Arrange
+    serveEvents([auditEvent({ action: "instance.proxy_allowlist.created" })]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(
+      row.getByText("instance.proxy_allowlist.created"),
+    ).toBeInTheDocument();
   });
 
   it("loads older events on demand until there are no more", async () => {

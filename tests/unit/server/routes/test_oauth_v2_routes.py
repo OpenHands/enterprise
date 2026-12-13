@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
@@ -1682,6 +1682,31 @@ def test_callback_login_adds_the_user_to_the_orgs_mapped_to_their_groups(
     add_to_orgs.assert_awaited_once_with(
         GROUP_ORG_MAPPINGS, str(fake_user.id), ['Everyone', 'Platform']
     )
+
+
+def test_callback_login_records_each_org_joined_through_a_mapped_group(client, jwt_svc):
+    fake_user = MagicMock()
+    fake_user.id = uuid4()
+    fake_user.accepted_tos = datetime.now(timezone.utc)
+    platform, operations = uuid4(), uuid4()
+
+    with (
+        patch.object(
+            oauth_v2,
+            '_add_user_to_mapped_orgs',
+            new=AsyncMock(return_value=[platform, operations]),
+        ),
+        patch.object(oauth_v2, 'record_member_joined', new=AsyncMock()) as joined,
+    ):
+        response, _ = _login_callback(
+            client, jwt_svc, _group_mapped_provider(), GROUPS_USERINFO, fake_user
+        )
+
+    assert response.status_code == 302
+    assert joined.await_args_list == [
+        call(ANY, fake_user, platform, 'member'),
+        call(ANY, fake_user, operations, 'member'),
+    ]
 
 
 def test_callback_login_does_not_add_a_disabled_user_to_mapped_orgs(client, jwt_svc):

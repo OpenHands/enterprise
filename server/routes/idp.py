@@ -131,6 +131,11 @@ from server.routes.org_invitation_models import (
     InvitationInvalidError,
     UserAlreadyMemberError,
 )
+from server.services.audit_service import (
+    record_default_org_change,
+    record_invitation_accepted,
+    record_member_joined,
+)
 from server.services.integrated_idp_user_service import (
     IntegratedIdpUserConflictError,
     IntegratedIdpUserDisabledError,
@@ -147,7 +152,7 @@ from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import PasswordProviderDetails
 from storage.auth_provider_store import AuthProviderStore
 from storage.auth_provider_user_store import AuthProviderUserStore
-from storage.default_org_service import DefaultOrgBootstrapService
+from storage.default_org_service import DefaultOrgBootstrapService, MembershipOutcome
 from storage.org_member_store import OrgMemberStore
 from storage.org_service import OrgService
 from storage.org_store import OrgStore
@@ -1066,6 +1071,8 @@ async def idp_invite_accept(
         )
     elif link.org_id is not None:
         added = await _ensure_org_membership(link.org_id, user, link.role)
+        if added:
+            await record_member_joined(request, user, link.org_id, link.role)
         # Land the recipient in the org when still parked on their personal
         # workspace -- the same rule as ``_accept_invitation_for_new_user``.
         if added and user.current_org_id == user.id:
@@ -1073,7 +1080,9 @@ async def idp_invite_accept(
             user = await UserStore.get_user_by_id(str(user.id)) or user
 
     if link.invitation_token is not None:
-        user = await _accept_invitation_for_new_user(user, link.invitation_token)
+        user = await _accept_invitation_for_new_user(
+            request, user, link.invitation_token
+        )
 
     return await _complete_idp_login(
         request=request,
@@ -1084,7 +1093,9 @@ async def idp_invite_accept(
     )
 
 
-async def _accept_invitation_for_new_user(user: User, invitation_token: str) -> User:
+async def _accept_invitation_for_new_user(
+    request: Request, user: User, invitation_token: str
+) -> User:
     """Accept the organization invitation a sign-up link was minted from.
 
     Mirrors the invitation step of the Keycloak callback
@@ -1098,6 +1109,9 @@ async def _accept_invitation_for_new_user(user: User, invitation_token: str) -> 
     try:
         invitation = await OrgInvitationService.accept_invitation(
             invitation_token, user.id
+        )
+        await record_invitation_accepted(
+            request, str(user.id), invitation, signing_in=user
         )
         if user.current_org_id == user.id:
             await UserStore.update_current_org(str(user.id), invitation.org_id)
@@ -1434,9 +1448,18 @@ async def _complete_idp_login(
     # Apply default org bootstrap for new users (mirrors the Keycloak callback).
     if is_new_user:
         try:
-            user = await DefaultOrgBootstrapService.apply_for_user(
-                user, is_new_user=True
-            )
+            (
+                user,
+                default_org,
+                outcome,
+            ) = await DefaultOrgBootstrapService.apply_for_user(user, is_new_user=True)
+            if default_org and outcome is not MembershipOutcome.UNCHANGED:
+                await record_default_org_change(
+                    request,
+                    user,
+                    default_org,
+                    created=outcome is MembershipOutcome.CREATED,
+                )
         except Exception:
             logger.exception(
                 'idp:default_org_bootstrap_failed',

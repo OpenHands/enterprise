@@ -4,7 +4,8 @@ import type {
   AuditEventPage,
 } from "#/api/organization-service/audit-events.api";
 
-const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
+const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
+  Partial<AuditEvent>)[] = [
   { action: "org.secret.created", target_name: "STRIPE_KEY", changes: [] },
   {
     action: "org.secret.updated",
@@ -26,6 +27,38 @@ const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
     ],
   },
   { action: "org.secret.deleted", target_name: "OLD_TOKEN", changes: [] },
+  {
+    action: "org.member.role_changed",
+    category: "member",
+    target_type: "org_member",
+    target_name: "carol@acme.org",
+    changes: [{ field: "role", old: "member", new: "admin" }],
+  },
+  {
+    action: "org.member.invited",
+    category: "member",
+    target_type: "org_invitation",
+    target_name: "dave@acme.org",
+    changes: [{ field: "role", old: null, new: "member" }],
+  },
+  // A person who joins while signing in is the actor, and has no session yet.
+  {
+    action: "org.member.joined",
+    category: "member",
+    target_type: "org_member",
+    target_name: "erin@acme.org",
+    changes: [{ field: "role", old: null, new: "member" }],
+    actor_email: "erin@acme.org",
+    actor_role: "member",
+    auth_method: null,
+  },
+  {
+    action: "org.updated",
+    category: "organization",
+    target_type: "org",
+    target_name: "Acme Corp",
+    changes: [{ field: "name", old: "Acme", new: "Acme Corp" }],
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);
@@ -35,7 +68,6 @@ const HOUR_MS = 60 * 60 * 1000;
 const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
   { length: 60 },
   (_, index) => ({
-    ...SAMPLES[index % SAMPLES.length],
     event_id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
     occurred_at: new Date(NEWEST - index * HOUR_MS).toISOString(),
     category: "secret",
@@ -51,6 +83,7 @@ const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
     ip: "203.0.113.9",
     user_agent: "Mozilla/5.0",
     source: "app",
+    ...SAMPLES[index % SAMPLES.length],
   }),
 );
 
