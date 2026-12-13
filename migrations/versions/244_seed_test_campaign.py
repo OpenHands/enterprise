@@ -1,9 +1,9 @@
 """Seed a $17 test campaign and two eligible grants.
 
 Adds a ``cloud_test_17`` campaign ($17) and eligible, ungranted
-``promotional_credit_grant`` rows for two test emails. Lets us verify
-end-to-end that the granted amount comes from the campaign row, not the
-global default.
+``promotional_credit_grant`` rows for two placeholder test emails. Lets us
+verify end-to-end that the granted amount comes from the campaign row,
+not the global default.
 
 This is a data-only migration: the schema was created in 243. Separating
 the seed from 243 ensures it runs on databases where 243 was applied
@@ -29,7 +29,7 @@ depends_on: str | Sequence[str] | None = None
 
 _TEST_CAMPAIGN_NAME = 'cloud_test_17'
 _TEST_CAMPAIGN_AMOUNT = 17.0
-_TEST_EMAILS = ('neubig@gmail.com', 'juan@juan.com.uy')
+_TEST_EMAILS = ('preview-test-1@openhands.dev', 'preview-test-2@openhands.dev')
 
 
 def upgrade() -> None:
