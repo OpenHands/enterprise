@@ -377,7 +377,6 @@ class OrgUpdate(BaseModel):
             return
 
         self._lift_and_mask_llm_api_key(llm_diff)
-        self._resolve_agent_llm_base_url(llm_diff)
 
     def _get_agent_llm_diff(self) -> dict[str, Any] | None:
         """Return the nested ``llm`` diff when present and dictionary-shaped."""
@@ -402,19 +401,51 @@ class OrgUpdate(BaseModel):
         if nested_key is not None:
             llm_diff['api_key'] = MASKED_API_KEY
 
-    def _resolve_agent_llm_base_url(self, llm_diff: dict[str, Any]) -> None:
-        """Fill provider-default base URLs for sparse LLM diffs when needed."""
-        if llm_diff.get('provider_connection_id'):
-            # A linked LLM takes its base_url from the provider connection at
-            # load time; don't infer a provider default underneath the link.
-            return
+    def resolve_llm_defaults(self, current_settings: dict[str, Any]) -> 'OrgUpdate':
+        """Resolve provider defaults against the saved settings before merging."""
+        llm_diff = self._get_agent_llm_diff()
+        if not llm_diff or not llm_diff.get('model'):
+            return self
+
+        saved_llm = current_settings.get('llm')
+        if not isinstance(saved_llm, dict):
+            saved_llm = {}
+        if llm_diff.get(
+            'provider_connection_id', saved_llm.get('provider_connection_id')
+        ):
+            return self
+
+        # A sparse model edit must preserve a configured gateway. A saved
+        # provider default can be recalculated for the new model.
+        saved_base_url = saved_llm.get('base_url')
+        if (
+            'base_url' not in llm_diff
+            and isinstance(saved_base_url, str)
+            and saved_base_url
+        ):
+            old_default = resolve_llm_base_url(
+                model=saved_llm.get('model'),
+                base_url=None,
+                managed_proxy_url=LITE_LLM_API_URL,
+            )
+            if saved_base_url.rstrip('/') != (old_default or '').rstrip('/'):
+                return self
+
         resolved_base_url = resolve_llm_base_url(
-            model=llm_diff.get('model'),
+            model=llm_diff['model'],
             base_url=llm_diff.get('base_url'),
             managed_proxy_url=LITE_LLM_API_URL,
         )
-        if resolved_base_url is not None:
-            llm_diff['base_url'] = resolved_base_url
+        if resolved_base_url is None or resolved_base_url == llm_diff.get('base_url'):
+            return self
+        return self.model_copy(
+            update={
+                'agent_settings_diff': {
+                    **(self.agent_settings_diff or {}),
+                    'llm': {**llm_diff, 'base_url': resolved_base_url},
+                },
+            }
+        )
 
     def _cleanup_empty_diff(
         self,

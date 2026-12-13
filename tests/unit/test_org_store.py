@@ -223,6 +223,77 @@ async def _stored_agent_settings(async_session_maker, org_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('saved_url', 'llm_diff', 'expected_url'),
+    [
+        (
+            'https://gateway.example.test',
+            {'model': 'anthropic/claude-haiku-4-5-20251001'},
+            'https://gateway.example.test',
+        ),
+        (
+            'https://gateway.example.test',
+            {'model': 'openai/gpt-4o'},
+            'https://gateway.example.test',
+        ),
+        (
+            'https://gateway.example.test',
+            {'model': 'openai/gpt-4o', 'base_url': None},
+            None,
+        ),
+        (
+            'https://gateway.example.test',
+            {'model': 'openai/gpt-4o', 'base_url': 'https://other.example.test'},
+            'https://other.example.test',
+        ),
+        (
+            'https://api.anthropic.com',
+            {'model': 'openai/gpt-4o'},
+            None,
+        ),
+        (None, {'model': 'openai/gpt-4o'}, None),
+    ],
+)
+async def test_org_model_update_respects_saved_gateway(
+    async_session_maker, saved_url, llm_diff, expected_url
+):
+    org_id = await _seed_linked_org(
+        async_session_maker,
+        {'llm': {'model': 'anthropic/claude-3-5-sonnet', 'base_url': saved_url}},
+    )
+
+    await _update_org_defaults(async_session_maker, org_id, {'llm': llm_diff})
+
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    assert stored['llm']['model'] == llm_diff['model']
+    assert stored['llm']['base_url'] == expected_url
+
+
+@pytest.mark.asyncio
+async def test_org_model_update_keeps_existing_provider_connection(async_session_maker):
+    org_id = await _seed_linked_org(
+        async_session_maker,
+        {
+            'llm': {
+                'model': 'anthropic/claude-3-5-sonnet',
+                'provider_connection_id': 'c1',
+            }
+        },
+        'c1',
+    )
+
+    await _update_org_defaults(
+        async_session_maker,
+        org_id,
+        {'llm': {'model': 'anthropic/claude-haiku-4-5-20251001'}},
+    )
+
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    assert stored['llm']['provider_connection_id'] == 'c1'
+    assert stored['llm'].get('base_url') is None
+
+
+@pytest.mark.asyncio
 async def test_update_org_rejects_default_linked_to_missing_connection(
     async_session_maker, mock_litellm_api
 ):

@@ -62,7 +62,7 @@ def test_normalize_agent_settings_masks_api_key_in_json_on_empty_and_real_keys()
     assert empty_key.agent_settings_diff['llm']['api_key'] == MASKED_API_KEY
 
 
-def test_normalize_agent_settings_fills_base_url_for_all_providers():
+def test_resolve_llm_defaults_fills_base_url_for_all_providers():
     """Managed and BYOR providers should keep usable base URLs in diffs."""
     openhands_null = OrgUpdate.model_validate(
         {
@@ -82,21 +82,23 @@ def test_normalize_agent_settings_fills_base_url_for_all_providers():
         }
     )
 
-    openhands_null_diff = openhands_null.agent_settings_diff
+    openhands_null_diff = openhands_null.resolve_llm_defaults({}).agent_settings_diff
     assert openhands_null_diff is not None
     assert openhands_null_diff['llm']['model'] == 'openhands/claude-3'
     assert openhands_null_diff['llm']['base_url'].rstrip('/') == (
         LITE_LLM_API_URL.rstrip('/')
     )
 
-    openhands_missing_diff = openhands_missing.agent_settings_diff
+    openhands_missing_diff = openhands_missing.resolve_llm_defaults(
+        {}
+    ).agent_settings_diff
     assert openhands_missing_diff is not None
     assert openhands_missing_diff['llm']['model'] == 'openhands/claude-3'
     assert openhands_missing_diff['llm']['base_url'].rstrip('/') == (
         LITE_LLM_API_URL.rstrip('/')
     )
 
-    anthropic_diff = anthropic_null.agent_settings_diff
+    anthropic_diff = anthropic_null.resolve_llm_defaults({}).agent_settings_diff
     assert anthropic_diff is not None
     anthropic_base = anthropic_diff['llm']['base_url']
     assert isinstance(anthropic_base, str)
