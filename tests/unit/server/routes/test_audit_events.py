@@ -7,15 +7,19 @@ what an Admin opening the audit log would see.
 
 import json
 import logging
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import text
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user_auth import get_user_id
@@ -26,6 +30,7 @@ from server.routes import audit_events
 from server.routes.org_secrets import org_secrets_router
 from storage.org_secrets_store import OrgSecretsStore
 
+COMPOSE_FILE = Path(__file__).resolve().parents[4] / 'docker-compose.yml'
 USER_ID = str(uuid4())
 SECRET_VALUE = 'canary-secret-value'
 DESCRIPTION = 'canary-description'
@@ -66,6 +71,7 @@ async def audit(monkeypatch, async_session_maker, create_org):
     app.dependency_overrides[get_user_id] = lambda: USER_ID
     with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
         yield SimpleNamespace(
+            app=app,
             client=client,
             role=role,
             user_auth=user_auth,
@@ -88,6 +94,23 @@ def _create_secret(audit, name='STRIPE_KEY', description=None):
     response = audit.client.post(
         f'{audit.base}/secrets',
         json={'name': name, 'value': SECRET_VALUE, 'description': description},
+    )
+    assert response.status_code == 201, response.text
+
+
+def _create_secret_through_compose(audit, peer, forwarded_for):
+    """Create a secret from ``peer``, the app trusting what a stock Compose install trusts."""
+    setting = yaml.safe_load(COMPOSE_FILE.read_text())['services']['app'][
+        'environment'
+    ]['FORWARDED_ALLOW_IPS']
+    trusted = re.sub(r'\$\{\w+:?-([^}]*)\}', r'\1', setting)
+    client = TestClient(
+        ProxyHeadersMiddleware(audit.app, trusted_hosts=trusted), client=(peer, 50000)
+    )
+    response = client.post(
+        f'{audit.base}/secrets',
+        json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE},
+        headers={'X-Forwarded-For': forwarded_for},
     )
     assert response.status_code == 201, response.text
 
@@ -382,3 +405,36 @@ async def test_changes_are_recorded_while_the_audit_log_is_turned_off(audit):
     # Assert
     audit.flag.return_value = True
     assert _actions(audit) == ['org.secret.created']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'forwarded_for',
+    ['203.0.113.7', '203.0.113.7, 172.18.0.3'],
+    ids=['proxy', 'https-then-proxy'],
+)
+async def test_a_compose_install_records_the_callers_address_not_the_proxys(
+    audit, forwarded_for
+):
+    # Act
+    _create_secret_through_compose(
+        audit, peer='172.18.0.5', forwarded_for=forwarded_for
+    )
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['ip'] == '203.0.113.7'
+
+
+@pytest.mark.asyncio
+async def test_a_compose_install_ignores_a_forwarded_address_from_outside_its_proxies(
+    audit,
+):
+    # Act
+    _create_secret_through_compose(
+        audit, peer='198.51.100.9', forwarded_for='203.0.113.7'
+    )
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['ip'] == '198.51.100.9'
