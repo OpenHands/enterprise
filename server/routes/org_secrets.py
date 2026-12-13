@@ -37,6 +37,7 @@ from server.services.audit_service import (
     ORG_SECRET_DELETED,
     ORG_SECRET_UPDATED,
     TARGET_ORG_SECRET,
+    audit_attempt,
     record_audit_event,
 )
 from storage.org_secrets_store import (
@@ -132,6 +133,9 @@ async def list_org_secrets(
     '/{org_id}/secrets',
     status_code=status.HTTP_201_CREATED,
     response_model=EditResponse,
+    dependencies=[
+        Depends(audit_attempt(ORG_SECRET_CREATED, CATEGORY_SECRET, TARGET_ORG_SECRET))
+    ],
 )
 async def create_org_secret(
     request: Request,
@@ -177,6 +181,13 @@ async def create_org_secret(
 @org_secrets_router.put(
     '/{org_id}/secrets/{secret_name}',
     response_model=EditResponse,
+    dependencies=[
+        Depends(
+            audit_attempt(
+                ORG_SECRET_UPDATED, CATEGORY_SECRET, TARGET_ORG_SECRET, 'secret_name'
+            )
+        )
+    ],
 )
 async def update_org_secret(
     request: Request,
@@ -286,6 +297,13 @@ async def update_org_secret_delivery(
 @org_secrets_router.delete(
     '/{org_id}/secrets/{secret_name}',
     response_model=EditResponse,
+    dependencies=[
+        Depends(
+            audit_attempt(
+                ORG_SECRET_DELETED, CATEGORY_SECRET, TARGET_ORG_SECRET, 'secret_name'
+            )
+        )
+    ],
 )
 async def delete_org_secret(
     request: Request,

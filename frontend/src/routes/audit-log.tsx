@@ -78,6 +78,14 @@ function AuditEventRow({ event }: { event: AuditEvent }) {
         <div className="truncate text-content-2">
           {actionLabel ? t(actionLabel) : event.action}
         </div>
+        {event.outcome !== "success" && (
+          <span
+            data-testid="audit-event-outcome"
+            className="mt-1 inline-block rounded-md bg-red-500/15 px-2 py-0.5 text-xs font-medium text-red-400 capitalize"
+          >
+            {event.outcome}
+          </span>
+        )}
         {changeSummary && (
           <div className="truncate text-xs text-muted" title={changeSummary}>
             {changeSummary}

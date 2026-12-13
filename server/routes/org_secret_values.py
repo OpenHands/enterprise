@@ -22,6 +22,7 @@ from server.services.audit_service import (
     CATEGORY_SECRET,
     ORG_SECRET_VALUE_REPLACED,
     TARGET_ORG_SECRET,
+    audit_attempt,
     record_audit_event,
 )
 from storage.org_secrets_store import (
@@ -87,7 +88,18 @@ async def get_org_secret_value_version(
 
 
 @org_secret_values_router.put(
-    '/{org_id}/secrets/{secret_name}/value', response_model=OrgSecretValueVersion
+    '/{org_id}/secrets/{secret_name}/value',
+    response_model=OrgSecretValueVersion,
+    dependencies=[
+        Depends(
+            audit_attempt(
+                ORG_SECRET_VALUE_REPLACED,
+                CATEGORY_SECRET,
+                TARGET_ORG_SECRET,
+                'secret_name',
+            )
+        )
+    ],
 )
 async def replace_org_secret_value(
     request: Request,
