@@ -252,6 +252,21 @@ async def _stored_agent_settings(async_session_maker, org_id):
             None,
         ),
         (None, {'model': 'openai/gpt-4o'}, None),
+        (
+            'https://gateway.example.test',
+            {'base_url': None},
+            'https://api.anthropic.com',
+        ),
+        (
+            'https://gateway.example.test',
+            {'model': 'custom-provider/custom-model'},
+            'https://gateway.example.test',
+        ),
+        (
+            'https://api.anthropic.com',
+            {'model': 'custom-provider/custom-model'},
+            None,
+        ),
     ],
 )
 async def test_org_model_update_respects_saved_gateway(
@@ -265,8 +280,55 @@ async def test_org_model_update_respects_saved_gateway(
     await _update_org_defaults(async_session_maker, org_id, {'llm': llm_diff})
 
     stored = await _stored_agent_settings(async_session_maker, org_id)
-    assert stored['llm']['model'] == llm_diff['model']
-    assert stored['llm']['base_url'] == expected_url
+    assert stored['llm']['model'] == llm_diff.get(
+        'model', 'anthropic/claude-3-5-sonnet'
+    )
+    assert stored['llm'].get('base_url') == expected_url
+
+
+@pytest.mark.asyncio
+async def test_org_model_update_propagates_cleared_provider_default(
+    async_session_maker,
+):
+    old_llm = {
+        'model': 'anthropic/claude-3-5-sonnet',
+        'base_url': 'https://api.anthropic.com',
+    }
+    org_id = await _seed_linked_org(async_session_maker, {'llm': old_llm})
+    user_id = uuid.uuid4()
+    async with async_session_maker() as session:
+        role = Role(name='member', rank=2)
+        session.add_all([role, User(id=user_id, current_org_id=org_id)])
+        await session.flush()
+        session.add(
+            OrgMember(
+                org_id=org_id,
+                user_id=user_id,
+                role_id=role.id,
+                llm_api_key='test-key',
+                agent_settings_diff={'llm': old_llm},
+            )
+        )
+        await session.commit()
+
+    model = 'custom-provider/custom-model'
+    update = OrgUpdate(agent_settings_diff={'llm': {'model': model}})
+    with (
+        patch('storage.org_store.a_session_maker', async_session_maker),
+        patch(
+            'storage.org_store.OrgStore._ensure_managed_llm_key_for_user',
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        await OrgStore.update_org_defaults_async(org_id, update, str(user_id))
+
+    stored = await _stored_agent_settings(async_session_maker, org_id)
+    assert stored['llm']['model'] == model
+    assert stored['llm'].get('base_url') is None
+    async with async_session_maker() as session:
+        member = await session.get(OrgMember, (org_id, user_id))
+        assert member is not None
+        assert member.agent_settings_diff['llm'] == {'model': model}
 
 
 @pytest.mark.asyncio

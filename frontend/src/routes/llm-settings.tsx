@@ -747,8 +747,8 @@ export function LlmSettingsScreen({
         !isLinkedToConnection &&
         (llm.model !== undefined || profileFormMode === "edit")
       ) {
-        // Basic hides the URL. Keep the edited profile's inline endpoint
-        // unless the user switches providers.
+        // Basic hides the URL, so switching providers explicitly resets it.
+        // A sparse API update can omit the URL to keep a shared gateway.
         const previousModel = editingProfile?.model ?? "";
         const previousProvider =
           extractModelAndProvider(previousModel).provider;

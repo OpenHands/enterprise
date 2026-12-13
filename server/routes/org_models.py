@@ -404,12 +404,19 @@ class OrgUpdate(BaseModel):
     def resolve_llm_defaults(self, current_settings: dict[str, Any]) -> 'OrgUpdate':
         """Resolve provider defaults against the saved settings before merging."""
         llm_diff = self._get_agent_llm_diff()
-        if not llm_diff or not llm_diff.get('model'):
+        if (
+            not llm_diff
+            or ('base_url' not in llm_diff and not llm_diff.get('model'))
+            or llm_diff.get('base_url') is not None
+        ):
             return self
 
         saved_llm = current_settings.get('llm')
         if not isinstance(saved_llm, dict):
             saved_llm = {}
+        model = llm_diff.get('model', saved_llm.get('model'))
+        if not model:
+            return self
         if llm_diff.get(
             'provider_connection_id', saved_llm.get('provider_connection_id')
         ):
@@ -432,11 +439,13 @@ class OrgUpdate(BaseModel):
                 return self
 
         resolved_base_url = resolve_llm_base_url(
-            model=llm_diff['model'],
-            base_url=llm_diff.get('base_url'),
+            model=model,
+            base_url=None,
             managed_proxy_url=LITE_LLM_API_URL,
         )
-        if resolved_base_url is None or resolved_base_url == llm_diff.get('base_url'):
+        # Clear a previously inferred endpoint even when the new model has no
+        # known default. Leaving the URL out would retain it during the merge.
+        if resolved_base_url is None and ('base_url' in llm_diff or not saved_base_url):
             return self
         return self.model_copy(
             update={
