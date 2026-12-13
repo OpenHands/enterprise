@@ -50,6 +50,7 @@ const auditEvent = (overrides: Partial<AuditEvent> = {}): AuditEvent => ({
   metadata: {},
   ip: "203.0.113.9",
   user_agent: "Mozilla/5.0",
+  request_id: "4f2a91c0d7e84b1f9a3c5e6b7d8f0a12",
   source: "app",
   ...overrides,
 });
@@ -216,6 +217,25 @@ describe("Audit log route", () => {
     expect(drawer.getByText("success")).toBeInTheDocument();
     expect(drawer.getByText("org.secret.created")).toBeInTheDocument();
     expect(drawer.getByText("event-1")).toBeInTheDocument();
+    expect(
+      drawer.getByText("4f2a91c0d7e84b1f9a3c5e6b7d8f0a12"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no request ID for an event recorded without one", async () => {
+    // Arrange
+    serveEvents([auditEvent({ request_id: null })]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(
+      drawer.getByText("AUDIT_LOG$REQUEST_ID").nextElementSibling,
+    ).toHaveTextContent(/^-$/);
   });
 
   it("opens an event from the keyboard", async () => {

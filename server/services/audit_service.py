@@ -24,7 +24,7 @@ from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import get_user_org_role
 from server.auth.saas_user_auth import SaasUserAuth
-from server.logger import setup_json_logger
+from server.logger import request_id_var, setup_json_logger
 from storage.audit_event_store import AuditEventStore
 from storage.org_store import OrgStore
 
@@ -130,6 +130,7 @@ async def record_audit_event(
             'metadata': metadata,
             'ip': request.client.host if request.client else None,
             'user_agent': request.headers.get('User-Agent'),
+            'request_id': request_id_var.get(),
             'source': 'app',
         }
         # Stdout first: it is the record if the insert fails.

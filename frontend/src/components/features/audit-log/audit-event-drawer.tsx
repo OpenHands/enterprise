@@ -152,6 +152,9 @@ export function AuditEventDrawer({
           <DetailRow label={t(I18nKey.AUDIT_LOG$EVENT_ID)}>
             <span className="font-mono text-xs">{event.event_id}</span>
           </DetailRow>
+          <DetailRow label={t(I18nKey.AUDIT_LOG$REQUEST_ID)}>
+            <span className="font-mono text-xs">{event.request_id ?? "-"}</span>
+          </DetailRow>
         </dl>
 
         <BrandButton

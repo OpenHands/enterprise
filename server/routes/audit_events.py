@@ -57,6 +57,7 @@ class AuditEventItem(BaseModel):
     metadata: dict[str, Any] = Field(validation_alias='event_metadata')
     ip: str | None
     user_agent: str | None
+    request_id: str | None
     source: str
 
 

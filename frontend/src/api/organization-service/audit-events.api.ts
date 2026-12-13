@@ -29,6 +29,8 @@ export interface AuditEvent {
   metadata: Record<string, unknown>;
   ip: string | null;
   user_agent: string | null;
+  /** Also on the server log lines of the request. Null on older events. */
+  request_id: string | null;
   source: string;
 }
 

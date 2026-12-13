@@ -50,6 +50,7 @@ const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
     metadata: {},
     ip: "203.0.113.9",
     user_agent: "Mozilla/5.0",
+    request_id: String(index).padStart(32, "0"),
     source: "app",
   }),
 );
