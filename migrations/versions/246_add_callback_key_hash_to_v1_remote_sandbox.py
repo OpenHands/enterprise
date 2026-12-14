@@ -5,8 +5,8 @@ endpoints, so the session key is not the credential a callback is checked
 against. Only the hash of the key is stored. Existing rows stay NULL: those
 sandboxes keep authenticating their webhooks with the session key.
 
-Revision ID: 245
-Revises: 244
+Revision ID: 246
+Revises: 245
 Create Date: 2026-12-14
 """
 
@@ -15,8 +15,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '245'
-down_revision: str | None = '244'
+revision: str = '246'
+down_revision: str | None = '245'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
