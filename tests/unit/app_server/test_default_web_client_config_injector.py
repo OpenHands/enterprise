@@ -1949,15 +1949,19 @@ class TestInstanceFeatureSwitches:
         )
 
         # Act
-        with patch(
-            'server.services.feature_flag_service.FeatureFlagStore.get_flag',
-            new_callable=AsyncMock,
-            side_effect=RuntimeError('db down'),
+        with (
+            patch(
+                'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+                new_callable=AsyncMock,
+                side_effect=RuntimeError('db down'),
+            ),
+            patch.object(mod.logger, 'warning') as warning,
         ):
             result = await mod._is_flag_switched_on('ENABLE_CANVAS_APPS')
 
         # Assert
         assert result is False
+        assert 'ENABLE_CANVAS_APPS' in warning.call_args.args[0]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('env_value', [True, False])

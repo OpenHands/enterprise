@@ -11,6 +11,7 @@ from openhands.app_server.integrations.jira_dc.config import (
 from openhands.app_server.integrations.provider import ProviderHandler
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.utils import secret_proxy_hooks
+from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.app_server.utils.slack_config import is_slack_configured
 from openhands.app_server.web_client.email_change_config import (
     is_email_change_enabled,
@@ -349,6 +350,9 @@ async def _is_flag_switched_on(key: str) -> bool:
     try:
         return await feature_flag_service.is_switched_on(key)
     except Exception:
+        logger.warning(
+            f'Could not read the {key} switch; reporting it off', exc_info=True
+        )
         return False
 
 
