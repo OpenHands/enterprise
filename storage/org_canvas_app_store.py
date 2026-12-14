@@ -151,28 +151,37 @@ class OrgCanvasAppStore:
                 )
             await session.commit()
 
-    async def get_bundle_sha256(self, name: str) -> str | None:
-        """The SHA-256 of the app's entrypoint, without loading the entrypoint."""
-        async with a_session_maker() as session:
-            return (
-                await session.execute(
-                    select(StoredOrgCanvasApp.bundle_sha256).where(
-                        StoredOrgCanvasApp.org_id == self.org_id,
-                        StoredOrgCanvasApp.name == name,
-                    )
-                )
-            ).scalar_one_or_none()
+    async def get_bundle_sha256(self, name: str) -> tuple[str, str] | None:
+        """The SHA-256 of the app's entrypoint and the app's source.
 
-    async def get_bundle(self, name: str) -> tuple[str, bytes] | None:
+        The entrypoint itself is not loaded.
+        """
         async with a_session_maker() as session:
             row = (
                 await session.execute(
                     select(
-                        StoredOrgCanvasApp.bundle_sha256, StoredOrgCanvasApp.bundle
+                        StoredOrgCanvasApp.bundle_sha256, StoredOrgCanvasApp.source
                     ).where(
                         StoredOrgCanvasApp.org_id == self.org_id,
                         StoredOrgCanvasApp.name == name,
                     )
                 )
             ).one_or_none()
-            return None if row is None else (row.bundle_sha256, row.bundle)
+            return None if row is None else (row.bundle_sha256, row.source)
+
+    async def get_bundle(self, name: str) -> tuple[str, bytes, str] | None:
+        """The SHA-256 of the app's entrypoint, the entrypoint and the app's source."""
+        async with a_session_maker() as session:
+            row = (
+                await session.execute(
+                    select(
+                        StoredOrgCanvasApp.bundle_sha256,
+                        StoredOrgCanvasApp.bundle,
+                        StoredOrgCanvasApp.source,
+                    ).where(
+                        StoredOrgCanvasApp.org_id == self.org_id,
+                        StoredOrgCanvasApp.name == name,
+                    )
+                )
+            ).one_or_none()
+            return None if row is None else (row.bundle_sha256, row.bundle, row.source)

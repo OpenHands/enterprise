@@ -144,7 +144,7 @@ async def test_the_stored_entrypoint_is_served_until_the_app_is_removed(store):
     await store.delete('board')
 
     # Assert
-    assert stored == (BUNDLE_SHA256, BUNDLE)
+    assert stored == (BUNDLE_SHA256, BUNDLE, 'github:acme/canvas-apps')
     assert await store.get_bundle('board') is None
 
 

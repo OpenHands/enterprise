@@ -133,7 +133,7 @@ class OrgCanvasAppStorageStore:
             return row.value
 
     async def put(self, key: str, value: Any, size: int) -> None:
-        """Store ``value``; ``size`` is its bytes as compact UTF-8 JSON.
+        """Store ``value``; ``size`` is the bytes of its JSON as the database stores it.
 
         A write that does not grow the storage is never refused.
         """

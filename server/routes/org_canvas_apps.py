@@ -88,7 +88,7 @@ from storage.org_store import OrgStore
 # into the page, and it is stored in the database.
 MAX_BUNDLE_BYTES: Final = 16 * 1024 * 1024
 
-# Measured as compact UTF-8 JSON.
+# Measured as compact UTF-8 JSON, as Agent Canvas measures it.
 MAX_STORAGE_VALUE_BYTES: Final = 1024 * 1024
 
 _STORAGE_KEY: Final = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
@@ -199,6 +199,25 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
     the entrypoint must each resolve inside it, whatever symlinks it carries.
     """
     root = clone_dir.resolve()
+    # The source names a repository, but the Git connection picks the host: a
+    # GitHub Enterprise Server token sends github:owner/repo to that server.
+    # The fetched remote holds the URL without its credentials.
+    origin = subprocess.run(
+        ['git', '-C', str(root), 'remote', 'get-url', 'origin'],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    ).stdout.strip()
+    if canonical_source(origin) not in _allowed_app_sources():
+        logger.warning('Refused canvas app: it was fetched from %r', origin)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                'The source was fetched from a repository that is not allowed '
+                'here. Check which Git provider connection reads it.'
+            ),
+        )
     package_dir = (root / repo_path).resolve() if repo_path else root
     if not package_dir.is_relative_to(root) or not package_dir.is_dir():
         raise FileNotFoundError(repo_path)
@@ -493,14 +512,20 @@ async def get_org_canvas_app_bundle(
     """Serve an approved app's stored entrypoint. Available to all org members.
 
     The URL names no revision, so it is revalidated by ETag, never ``immutable``.
+    An app approved before its source left the allowlist is not served.
     """
     store = OrgCanvasAppStore(org_id)
+    allowed = _allowed_app_sources()
     if if_none_match is not None:
-        sha256 = await store.get_bundle_sha256(name)
-        if sha256 is not None and _none_match(if_none_match, sha256):
+        stored = await store.get_bundle_sha256(name)
+        if (
+            stored is not None
+            and canonical_source(stored[1]) in allowed
+            and _none_match(if_none_match, stored[0])
+        ):
             return Response(
                 status_code=status.HTTP_304_NOT_MODIFIED,
-                headers=_cache_headers(sha256),
+                headers=_cache_headers(stored[0]),
             )
     bundle = await store.get_bundle(name)
     if bundle is None:
@@ -509,7 +534,15 @@ async def get_org_canvas_app_bundle(
             detail=f"Canvas extension '{name}' bundle not found",
         )
     # The ETag comes from the same read as the content, so they always agree.
-    sha256, content = bundle
+    sha256, content, source = bundle
+    if canonical_source(source) not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Canvas extension '{name}' comes from a source this deployment "
+                'does not allow. A Super Admin can remove it.'
+            ),
+        )
     return Response(
         content=content,
         media_type='text/javascript',
@@ -664,8 +697,11 @@ async def put_org_canvas_app_storage_value(
                 f'{MAX_STORAGE_VALUE_BYTES // (1024 * 1024)} MiB.'
             ),
         )
+    # The quotas count what the database stores: SQLAlchemy writes the default
+    # json.dumps form, which is ASCII.
+    stored_bytes = len(json.dumps(body.value))
     try:
-        await _storage(org_id, name, scope, user_id).put(key, body.value, len(encoded))
+        await _storage(org_id, name, scope, user_id).put(key, body.value, stored_bytes)
     except OrgCanvasAppNotFoundError:
         raise _app_not_installed(name) from None
     except OrgCanvasAppStorageFullError as exc:

@@ -21,7 +21,7 @@ import pytest
 from fastapi import FastAPI, Request, status
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import insert
+from sqlalchemy import insert, text
 
 from openhands.app_server.middleware import CacheControlMiddleware
 from openhands.app_server.user_auth import get_user_id
@@ -201,6 +201,9 @@ def _new_clone(path: Path) -> ClonedRepo:
     (repo.package / 'canvas-extension.json').write_text(json.dumps(MANIFEST))
     (repo.package / 'extension.js').write_text(BUNDLE)
     _git(repo.path, 'init', '--quiet')
+    _git(
+        repo.path, 'remote', 'add', 'origin', 'https://github.com/acme/canvas-apps.git'
+    )
     return repo
 
 
@@ -407,7 +410,13 @@ class TestInstallOrgCanvasApp:
             json.dumps({**MANIFEST, 'entrypoint': '.git/config'})
         )
         clone.commit()
-        _git(clone.path, 'remote', 'add', 'origin', 'https://ghp_token@github.com/a/b')
+        _git(
+            clone.path,
+            'remote',
+            'set-url',
+            'origin',
+            'https://ghp_token@github.com/acme/canvas-apps',
+        )
         store = _store(create=AsyncMock())
 
         # Act
@@ -423,6 +432,36 @@ class TestInstallOrgCanvasApp:
         # Assert
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
         assert '.git directory' in response.json()['detail']
+        store.create.assert_not_called()
+
+    def test_an_allowed_source_fetched_from_another_host_is_refused(
+        self, mock_app, org_id, clone
+    ):
+        """A GitHub Enterprise Server connection fetches github: sources there."""
+        # Arrange
+        clone.commit()
+        _git(
+            clone.path,
+            'remote',
+            'set-url',
+            'origin',
+            'https://ghes.acme.example/acme/canvas-apps.git',
+        )
+        store = _store(create=AsyncMock())
+
+        # Act
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_store(store),
+            _patch_clone(clone.path),
+        ):
+            response = _install(mock_app, org_id)
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert 'not allowed' in response.json()['detail']
         store.create.assert_not_called()
 
     @pytest.mark.parametrize(
@@ -678,10 +717,10 @@ class TestOrgCanvasAppBundle:
             headers=headers,
         )
 
-    def _store(self) -> MagicMock:
+    def _store(self, source: str = 'github:acme/canvas-apps') -> MagicMock:
         return _store(
-            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
-            get_bundle=AsyncMock(return_value=(BUNDLE_SHA256, BUNDLE.encode())),
+            get_bundle_sha256=AsyncMock(return_value=(BUNDLE_SHA256, source)),
+            get_bundle=AsyncMock(return_value=(BUNDLE_SHA256, BUNDLE.encode(), source)),
         )
 
     def test_member_loads_the_stored_entrypoint_as_javascript(self, mock_app, org_id):
@@ -800,7 +839,9 @@ class TestOrgCanvasAppBundle:
     ):
         # Arrange
         store = _store(
-            get_bundle_sha256=AsyncMock(return_value=BUNDLE_SHA256),
+            get_bundle_sha256=AsyncMock(
+                return_value=(BUNDLE_SHA256, 'github:acme/canvas-apps')
+            ),
             get_bundle=AsyncMock(return_value=None),
         )
 
@@ -810,6 +851,22 @@ class TestOrgCanvasAppBundle:
 
         # Assert
         assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    @pytest.mark.parametrize('if_none_match', [None, ETAG])
+    def test_app_whose_source_is_no_longer_allowed_is_not_served(
+        self, mock_app, org_id, if_none_match
+    ):
+        # Arrange: approved before its source left the allowlist.
+        store = self._store(source='github:acme/retired-apps')
+
+        # Act
+        with _patch_role('member'), _patch_store(store):
+            response = self._get(mock_app, org_id, if_none_match)
+
+        # Assert
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert 'does not allow' in response.json()['detail']
+        assert 'etag' not in response.headers
 
 
 # --- What an app stores ---
@@ -1172,6 +1229,20 @@ class TestOrgCanvasAppStorage:
         else:
             assert '1 MiB' in put.json()['detail']
             assert got.status_code == status.HTTP_404_NOT_FOUND
+
+    async def test_the_quotas_count_the_json_as_the_database_stores_it(
+        self, storage_client, session_maker, org_id
+    ):
+        """It escapes non-ASCII: the CJK character takes 6 bytes, the emoji 12."""
+        # Act
+        await storage_client.put(_url(org_id, 'k'), json={'value': '\u753b\U0001f600'})
+
+        # Assert
+        with session_maker() as session:
+            size, stored = session.execute(
+                text('SELECT size, value::text FROM org_canvas_app_storage')
+            ).one()
+        assert size == len(stored.encode()) == 20
 
     @pytest.mark.parametrize(
         'body',
