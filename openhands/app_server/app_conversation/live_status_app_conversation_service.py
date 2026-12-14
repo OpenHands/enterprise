@@ -1039,8 +1039,6 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         from server.licensing.limits import require_can_start_conversation
 
         await require_can_start_conversation(user_id)
-        if request.sandbox_spec_id is not None:
-            await self._require_selectable_sandbox_spec(request.sandbox_spec_id)
 
         # Validate and inherit from parent conversation if provided
         if request.parent_conversation_id:
@@ -1084,6 +1082,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             if _gitlab_access_planning_needed(request)
             else None
         )
+
+        # Source and parent starts may have supplied a sandbox above. A brokered
+        # launch always allocates a new one, even when a sandbox ID is present.
+        if request.sandbox_spec_id is not None and (
+            not request.sandbox_id or gitlab_broker_scope is not None
+        ):
+            await self._require_selectable_sandbox_spec(request.sandbox_spec_id)
 
         # Resolved once: validation, the build and provenance must see one revision.
         user = await self.user_context.get_user_info(

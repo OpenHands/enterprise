@@ -96,12 +96,14 @@ export default function OrgSandboxAccessScreen() {
     });
 
   const handleSave = () => {
-    if (!current || !canSave) return;
+    if (!data || !current || !canSave) return;
+    const keepAllowAll =
+      !data.restricted && specs.every((spec) => current.allowed.has(spec.id));
     save.mutate({
-      // Saved in the order shown, so the stored list reads like the page.
-      allowed_sandbox_spec_names: specs
-        .map((spec) => spec.id)
-        .filter((id) => current.allowed.has(id)),
+      // A default-only edit keeps an unrestricted policy open to future grants.
+      allowed_sandbox_spec_names: keepAllowAll
+        ? null
+        : specs.map((spec) => spec.id).filter((id) => current.allowed.has(id)),
       default_sandbox_spec_name: current.defaultName,
     });
   };

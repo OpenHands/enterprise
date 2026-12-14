@@ -62,7 +62,7 @@ function serve(access: SandboxAccess) {
       const body = (await request.json()) as SandboxAccessUpdate;
       puts.push(body);
       return HttpResponse.json({
-        restricted: true,
+        restricted: body.allowed_sandbox_spec_names !== null,
         default_sandbox_spec_name: body.default_sandbox_spec_name,
         specs: access.specs.map((spec) => ({
           ...spec,
@@ -185,6 +185,33 @@ describe("Org sandbox access route", () => {
     await waitFor(() => expect(checkbox("data-science")).not.toBeChecked());
   });
 
+  it.each([false, true])(
+    "preserves the saved restriction when only the default changes (restricted=%s)",
+    async (restricted) => {
+      const puts = serve({ ...UNSAVED, restricted });
+      const user = userEvent.setup();
+      renderPage();
+      await screen.findByTestId("org-sandbox-access-table");
+
+      await user.click(screen.getByTestId("org-sandbox-access-default"));
+      await user.click(
+        await screen.findByRole("option", { name: "Build Tools" }),
+      );
+      await user.click(screen.getByTestId("org-sandbox-access-save"));
+
+      await waitFor(() =>
+        expect(puts).toEqual([
+          {
+            allowed_sandbox_spec_names: restricted
+              ? ["build-tools", "data-science", "standard"]
+              : null,
+            default_sandbox_spec_name: "build-tools",
+          },
+        ]),
+      );
+    },
+  );
+
   it("lets the default be excluded once another is chosen", async () => {
     // Arrange
     const puts = serve(UNSAVED);
@@ -194,7 +221,9 @@ describe("Org sandbox access route", () => {
 
     // Act
     await user.click(screen.getByTestId("org-sandbox-access-default"));
-    await user.click(await screen.findByRole("option", { name: "Build Tools" }));
+    await user.click(
+      await screen.findByRole("option", { name: "Build Tools" }),
+    );
     await waitFor(() => expect(checkbox("standard")).toBeEnabled());
     await user.click(checkbox("standard"));
     await user.click(screen.getByTestId("org-sandbox-access-save"));
