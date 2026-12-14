@@ -201,9 +201,9 @@ def _read_package(clone_dir: Path, repo_path: str | None) -> _FetchedApp:
     root = clone_dir.resolve()
     # The source names a repository, but the Git connection picks the host: a
     # GitHub Enterprise Server token sends github:owner/repo to that server.
-    # The fetched remote holds the URL without its credentials.
+    # The fetched remote holds the URL it was given, without its credentials.
     origin = subprocess.run(
-        ['git', '-C', str(root), 'remote', 'get-url', 'origin'],
+        ['git', '-C', str(root), 'config', '--get', 'remote.origin.url'],
         capture_output=True,
         text=True,
         check=True,
