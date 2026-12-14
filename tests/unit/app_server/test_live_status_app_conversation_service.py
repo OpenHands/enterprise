@@ -6230,7 +6230,10 @@ class TestLiveStatusAppConversationService:
             f'Could not clone additional repositories: org/lib\n{warning}'
         )
         workspace.start_command.assert_awaited_once()
-        assert 'bash ' in workspace.start_command.call_args.args[0]
+        assert workspace.start_command.call_args.args[0] == (
+            'if [ -f /test/workspace/.openhands/setup.sh ]; then '
+            'bash /test/workspace/.openhands/setup.sh </dev/null >/dev/null 2>&1; fi'
+        )
         workspace.stop_command.assert_not_awaited()
         suffix = self.service._build_start_conversation_request_for_user.call_args.args[
             4

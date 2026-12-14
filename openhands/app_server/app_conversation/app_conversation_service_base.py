@@ -1626,7 +1626,11 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         The agent server runs commands with /bin/sh, so the script is run by
         bash explicitly (it may use bash syntax and need not be executable).
-        A repository without the script is a no-op.
+        A repository without the script is a no-op. Its output is never read,
+        so bash gets /dev/null for stdin, stdout and stderr: a process the
+        script leaves running in the background then holds none of the agent
+        server's output pipes, which the server waits on before it reports the
+        exit code.
 
         The command is started and polled with cooperative waits, so a long
         script does not hold the event loop. One monotonic deadline bounds the
@@ -1644,7 +1648,10 @@ class AppConversationServiceBase(AppConversationService, ABC):
             exit code, never its output. Cancellation propagates.
         """
         setup_script = shlex.quote(f'{project_dir}/{SETUP_SCRIPT}')
-        command = f'if [ -f {setup_script} ]; then bash {setup_script}; fi'
+        command = (
+            f'if [ -f {setup_script} ]; then '
+            f'bash {setup_script} </dev/null >/dev/null 2>&1; fi'
+        )
         deadline = asyncio.timeout(SETUP_SCRIPT_TIMEOUT_SECONDS)
         command_id: str | None = None
         exit_code: Any = None
@@ -1659,13 +1666,18 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 exit_code = await self._wait_for_setup_script_exit(
                     workspace, command_id
                 )
-        except Exception:
+        except Exception as e:
             if deadline.expired():
                 return (
                     f'{SETUP_SCRIPT} did not finish within '
                     f'{SETUP_SCRIPT_TIMEOUT_SECONDS} seconds.'
                 )
-            # The start or the output reads failed: no result to report.
+            # The start or the output reads failed: no result to report. Only
+            # the type is logged; the message can carry a URL or a response.
+            _logger.info(
+                'No result from the repository setup script',
+                extra={'error_type': type(e).__name__},
+            )
             return f'No result was received from {SETUP_SCRIPT}.'
         finally:
             if command_id is not None and exit_code is None:

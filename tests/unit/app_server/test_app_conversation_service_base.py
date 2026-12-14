@@ -7,7 +7,9 @@ and the recent bug fixes for git checkout operations.
 import asyncio
 import inspect
 import os
+import shlex
 import shutil
+import signal
 import stat
 import subprocess
 from pathlib import Path
@@ -3467,6 +3469,41 @@ class ShWorkspace:
         return {'exit_code': self.exit_codes[command_id], 'stdout': 'output'}
 
 
+class PipedShWorkspace:
+    """Run the started command as SDK 1.68.0's agent server does: /bin/sh in a
+    new session with piped output, reporting the exit code only once the
+    process has exited and both pipes have closed."""
+
+    def __init__(self):
+        self.exit_codes: dict[str, int] = {}
+        self.runs: list[asyncio.Task] = []
+        self.start_command = AsyncMock(side_effect=self._start_command)
+        self.get_command_output = AsyncMock(side_effect=self._get_command_output)
+        self.stop_command = AsyncMock()
+
+    async def _start_command(self, command, cwd=None, timeout=None):
+        process = await asyncio.create_subprocess_shell(
+            command,
+            cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        command_id = f'command-{len(self.runs)}'
+
+        async def run():
+            await asyncio.gather(
+                process.stdout.read(), process.stderr.read(), process.wait()
+            )
+            self.exit_codes[command_id] = process.returncode
+
+        self.runs.append(asyncio.create_task(run()))
+        return command_id
+
+    async def _get_command_output(self, command_id):
+        return {'exit_code': self.exit_codes.get(command_id)}
+
+
 def _command_workspace(get_command_output) -> Mock:
     """A workspace whose started command reports what ``get_command_output`` says."""
     workspace = Mock()
@@ -3522,12 +3559,48 @@ async def test_setup_script_with_bash_syntax_runs_from_sh(tmp_path):
 
     assert warning is None
     assert (repo / 'setup-ran').read_text().strip()
+    script = shlex.quote(f'{repo}/.openhands/setup.sh')
+    assert workspace.start_command.call_args.args == (
+        f'if [ -f {script} ]; then bash {script} </dev/null >/dev/null 2>&1; fi',
+    )
     assert workspace.start_command.call_args.kwargs == {
         'cwd': str(repo),
         # The agent server's limit is later than the app server's deadline.
         'timeout': 630,
     }
     workspace.stop_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which('bash') is None, reason='bash not available')
+async def test_setup_script_that_leaves_a_background_process_finishes_at_once(
+    tmp_path, fast_setup_script
+):
+    """A process the script leaves running does not hold the agent server's
+    output pipes, so the exit code arrives at once and the process survives."""
+    _write_setup_script(tmp_path, 'sleep 30 &\necho $! > background.pid\necho done\n')
+    workspace = PipedShWorkspace()
+    background_pid = None
+    try:
+        warning = await _setup_script_service().maybe_run_setup_script(
+            workspace, str(tmp_path)
+        )
+        background_pid = int((tmp_path / 'background.pid').read_text())
+
+        assert warning is None
+        workspace.stop_command.assert_not_awaited()
+        os.kill(background_pid, 0)  # Still running.
+    finally:
+        if background_pid is None and (tmp_path / 'background.pid').exists():
+            background_pid = int((tmp_path / 'background.pid').read_text())
+        if background_pid is not None:
+            try:
+                os.kill(background_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for run in workspace.runs:
+            run.cancel()
+        await asyncio.gather(*workspace.runs, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -3670,6 +3743,40 @@ async def test_failed_setup_script_start_is_not_retried(fast_setup_script):
     workspace.start_command.assert_awaited_once()
     workspace.get_command_output.assert_not_awaited()
     workspace.stop_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unavailable_setup_result_logs_only_the_error_type(fast_setup_script):
+    workspace = _command_workspace(lambda command_id: {'exit_code': 0})
+    workspace.start_command = AsyncMock(
+        side_effect=httpx.ConnectError('refused by https://sandbox/?token=secret')
+    )
+
+    with patch(
+        'openhands.app_server.app_conversation.app_conversation_service_base._logger'
+    ) as logger:
+        await _setup_script_service().maybe_run_setup_script(workspace, '/workspace')
+
+    logger.info.assert_called_once_with(
+        'No result from the repository setup script',
+        extra={'error_type': 'ConnectError'},
+    )
+    assert 'secret' not in str(logger.mock_calls)
+
+
+@pytest.mark.asyncio
+async def test_setup_script_deadline_logs_no_error_type(fast_setup_script):
+    workspace = _command_workspace(lambda command_id: {'exit_code': None})
+
+    with patch(
+        'openhands.app_server.app_conversation.app_conversation_service_base._logger'
+    ) as logger:
+        warning = await _setup_script_service().maybe_run_setup_script(
+            workspace, '/workspace'
+        )
+
+    assert warning == '.openhands/setup.sh did not finish within 0.5 seconds.'
+    logger.info.assert_not_called()
 
 
 @pytest.mark.asyncio
