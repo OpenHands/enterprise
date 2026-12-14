@@ -47,7 +47,9 @@ async def test_no_capture_while_no_terms_are_in_force(capture_configured, create
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('user_id', [None, 'not-a-uuid', str(uuid.uuid4())])
+@pytest.mark.parametrize(
+    'user_id', [None, 'not-a-uuid', '00000000-0000-4000-8000-000000000001']
+)
 async def test_no_capture_for_a_missing_or_unknown_user(capture_configured, user_id):
     assert await turn_capture_env(user_id) == {}
 
