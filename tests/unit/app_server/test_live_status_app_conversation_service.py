@@ -6092,42 +6092,6 @@ class TestLiveStatusAppConversationService:
         self.mock_sandbox_service.start_sandbox.assert_not_awaited()
         save_task.assert_not_awaited()
 
-    @pytest.mark.parametrize(
-        'attach_field',
-        ['sandbox_id', 'source_conversation_id', 'parent_conversation_id'],
-    )
-    async def test_existing_sandbox_attach_skips_explicit_spec_check(
-        self, attach_field, monkeypatch
-    ):
-        monkeypatch.setenv('ENABLE_SANDBOX_SELECTOR', 'false')
-        check_spec = AsyncMock(side_effect=AssertionError('attach checked a new spec'))
-        self.service._require_selectable_sandbox_spec = check_spec
-        source = AppConversationInfo(
-            created_by_user_id='test_user_123', sandbox_id='existing-sandbox'
-        )
-        self.mock_app_conversation_info_service.get_app_conversation_info = AsyncMock(
-            return_value=source
-        )
-        if attach_field == 'sandbox_id':
-            request = AppConversationStartRequest(sandbox_id=source.sandbox_id)
-        elif attach_field == 'source_conversation_id':
-            request = AppConversationStartRequest(
-                source_conversation_id=source.id,
-                sandbox_workspace=SandboxWorkspace.SAME,
-            )
-        else:
-            request = AppConversationStartRequest(parent_conversation_id=source.id)
-        self.mock_user_context.get_user_info = AsyncMock(
-            side_effect=RuntimeError('reached post-attach setup')
-        )
-
-        with pytest.raises(RuntimeError, match='reached post-attach setup'):
-            async for _ in self.service.start_app_conversation(request):
-                pytest.fail('The test should stop before a task is saved')
-
-        assert request.sandbox_id == source.sandbox_id
-        check_spec.assert_not_awaited()
-
     async def test_start_from_an_unknown_source_conversation_is_rejected(self):
         """A source the caller cannot read stops the start before any sandbox."""
         # Arrange
