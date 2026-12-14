@@ -7,7 +7,9 @@ Audit log page.
 
 A request that signs a user in has no session to read the actor from. The
 routes that handle one record through ``record_member_joined``,
-``record_invitation_accepted`` and ``record_default_org_change``.
+``record_invitation_accepted`` and ``record_default_org_change``, and record
+the sign-in itself through ``record_auth_event`` and ``record_sign_in_refused``.
+A sign-out is recorded through ``record_sign_out``.
 
 Secret values never reach this module. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
@@ -31,13 +33,14 @@ from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import ROLE_MEMBER
 from server.logger import setup_json_logger
 from storage.audit_event_store import AuditEventStore
+from storage.database import a_session_maker
 from storage.org_store import OrgStore
 from storage.role_store import RoleStore
+from storage.user import User
 
 if TYPE_CHECKING:
     from storage.org import Org
     from storage.org_invitation import OrgInvitation
-    from storage.user import User
 
 CATEGORY_SECRET = 'secret'
 TARGET_ORG_SECRET = 'org_secret'
@@ -49,6 +52,8 @@ TARGET_ORG_INVITATION = 'org_invitation'
 CATEGORY_ORGANIZATION = 'organization'
 TARGET_ORG = 'org'
 TARGET_ORG_GIT_CLAIM = 'org_git_claim'
+CATEGORY_AUTH = 'auth'
+TARGET_USER = 'user'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -72,6 +77,11 @@ ORG_UPDATED = 'org.updated'
 ORG_DELETED = 'org.deleted'
 ORG_GIT_CLAIM_ADDED = 'org.git_claim.added'
 ORG_GIT_CLAIM_REMOVED = 'org.git_claim.removed'
+
+AUTH_LOGIN_SUCCEEDED = 'auth.login.succeeded'
+AUTH_LOGIN_FAILED = 'auth.login.failed'
+AUTH_LOGOUT = 'auth.logout'
+AUTH_PASSWORD_SET = 'auth.password.set'
 
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
@@ -109,18 +119,20 @@ def _sanitize_changes(
 async def record_audit_event(
     request: Request,
     *,
-    user_id: str,
+    user_id: str | None,
     org_id: UUID | None,
     action: str,
     category: str,
     target_type: str,
-    target_id: str,
-    target_name: str,
+    target_id: str | None,
+    target_name: str | None,
     changes: list[dict[str, Any]] | None = None,
     event_id: UUID | None = None,
+    outcome: str = 'success',
     signing_in: User | None = None,
     org_name: str | None = None,
     actor_role: str | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> None:
     """Record one change made by ``user_id`` in ``org_id``.
 
@@ -135,12 +147,19 @@ async def record_audit_event(
     session yet, so the actor is taken from that user. Pass ``org_name`` and
     ``actor_role`` when ``org_id`` was just deleted: neither can be read any
     more.
+
+    ``user_id`` is ``None`` when nobody is signed in: the event then has no
+    actor. ``outcome`` is ``failure`` for an attempt that did not go through.
+    ``metadata`` is stored with the event as given.
     """
     try:
         actor_type = 'user'
+        actor_email: str | None = None
         auth_method = None
-        metadata: dict[str, Any] = {}
-        if signing_in:
+        metadata = dict(metadata or {})
+        if user_id is None:
+            actor_type = 'anonymous'
+        elif signing_in:
             actor_email = signing_in.email
         else:
             user_auth = await get_user_auth(request)
@@ -152,22 +171,20 @@ async def record_audit_event(
             if auth_type:
                 auth_method = _AUTH_METHODS.get(auth_type)
             if saas_auth and auth_type == AuthType.BEARER:
-                metadata = {
-                    'api_key_id': saas_auth.api_key_id,
-                    'api_key_name': saas_auth.api_key_name,
-                }
-        role = await get_user_org_role(user_id, org_id) if org_id else None
+                metadata['api_key_id'] = saas_auth.api_key_id
+                metadata['api_key_name'] = saas_auth.api_key_name
+        role = await get_user_org_role(user_id, org_id) if user_id and org_id else None
         org = await OrgStore.get_org_by_id(org_id) if org_id else None
         event: dict[str, Any] = {
             'event_id': event_id or uuid4(),
             'occurred_at': datetime.now(UTC),
             'action': action,
             'category': category,
-            'outcome': 'success',
+            'outcome': outcome,
             'org_id': org_id,
             'org_name': org.name if org else org_name,
             'actor_type': actor_type,
-            'actor_user_id': UUID(user_id),
+            'actor_user_id': UUID(user_id) if user_id else None,
             'actor_email': actor_email,
             'actor_role': role.name if role else actor_role,
             'auth_method': auth_method,
@@ -267,4 +284,89 @@ async def record_default_org_change(
         target_name=org.name,
         changes=[{'field': 'owner', 'old': None, 'new': user.email}],
         signing_in=user,
+    )
+
+
+async def record_auth_event(
+    request: Request,
+    action: str,
+    user: User,
+    *,
+    signing_in: bool = False,
+    provider: str | None = None,
+) -> None:
+    """Record ``action`` on ``user``'s own account: a sign-in, a sign-out or a
+    new password.
+
+    The user is both the actor and the target, and the event goes to the
+    organization the user has selected. Pass ``signing_in`` when the request
+    has no session for the user yet, and ``provider``, the identity provider's
+    name, for a sign-in.
+    """
+    await record_audit_event(
+        request,
+        user_id=str(user.id),
+        org_id=user.current_org_id,
+        action=action,
+        category=CATEGORY_AUTH,
+        target_type=TARGET_USER,
+        target_id=str(user.id),
+        target_name=user.email or str(user.id),
+        signing_in=user if signing_in else None,
+        metadata={'identity_provider': provider} if provider else None,
+    )
+
+
+async def _find_user(user_id: str) -> User | None:
+    """The row of ``user_id``, or ``None`` when there is none or it cannot be read.
+
+    Reads only, where ``UserStore.get_user_by_id`` would migrate a user who has
+    no row yet. Never raises, like ``record_audit_event``.
+    """
+    try:
+        async with a_session_maker() as session:
+            return await session.get(User, UUID(user_id))
+    except Exception:
+        logger.exception(
+            'audit_event_write_failed', extra={'org_id': None, 'user_id': user_id}
+        )
+        return None
+
+
+async def record_sign_out(request: Request, user_id: str) -> None:
+    """Record that ``user_id`` ended their browser session."""
+    user = await _find_user(user_id)
+    if user:
+        await record_auth_event(request, AUTH_LOGOUT, user)
+
+
+async def record_sign_in_refused(
+    request: Request,
+    provider: str,
+    reason: str,
+    *,
+    user: User | None = None,
+    user_id: str | None = None,
+    email: str | None = None,
+) -> None:
+    """Record a sign-in through ``provider`` that was refused for ``reason``.
+
+    Nobody is signed in, so the event has no actor. Its target is the attempted
+    account: ``user``, or the account of ``user_id``, when there is one, else
+    the ``email`` that was tried. The event goes to the organization that
+    account has selected, or to none.
+    """
+    if user is None and user_id:
+        user = await _find_user(user_id)
+    await record_audit_event(
+        request,
+        user_id=None,
+        org_id=user.current_org_id if user else None,
+        action=AUTH_LOGIN_FAILED,
+        category=CATEGORY_AUTH,
+        target_type=TARGET_USER,
+        target_id=str(user.id) if user else None,
+        target_name=(user.email if user else None) or email,
+        outcome='failure',
+        metadata={'identity_provider': provider, 'reason': reason},
     )

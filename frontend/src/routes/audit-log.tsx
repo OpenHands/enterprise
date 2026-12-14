@@ -49,6 +49,10 @@ const ACTION_LABELS: Record<string, I18nKey> = {
   "org.deleted": I18nKey.AUDIT_LOG$ACTION_ORG_DELETED,
   "org.git_claim.added": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED,
   "org.git_claim.removed": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED,
+  "auth.login.succeeded": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_SUCCEEDED,
+  "auth.login.failed": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED,
+  "auth.logout": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGOUT,
+  "auth.password.set": I18nKey.AUDIT_LOG$ACTION_AUTH_PASSWORD_SET,
 };
 
 const cellClassName = cn(
@@ -67,6 +71,18 @@ function AuditEventRow({ event }: { event: AuditEvent }) {
 
   const actionLabel = ACTION_LABELS[event.action];
   const changeSummary = event.changes.map(describeChange).join(" · ");
+  // A sign-in changes nothing: its summary is the identity provider and, when
+  // the sign-in was refused, the reason.
+  const summary =
+    changeSummary ||
+    [event.metadata.identity_provider, event.metadata.reason]
+      .filter((value) => typeof value === "string")
+      .join(" · ");
+  // A refused sign-in has no actor.
+  const actor =
+    event.actor_type === "anonymous"
+      ? t(I18nKey.AUDIT_LOG$ACTOR_NOT_SIGNED_IN)
+      : (event.actor_email ?? "-");
 
   return (
     <tr data-testid="audit-event-row" className={settingsListTableRowClassName}>
@@ -78,7 +94,7 @@ function AuditEventRow({ event }: { event: AuditEvent }) {
           className="truncate text-content-2"
           title={event.actor_email ?? undefined}
         >
-          {event.actor_email ?? "-"}
+          {actor}
         </div>
         {event.actor_role && (
           <div className="text-xs text-muted capitalize">
@@ -90,9 +106,9 @@ function AuditEventRow({ event }: { event: AuditEvent }) {
         <div className="truncate text-content-2">
           {actionLabel ? t(actionLabel) : event.action}
         </div>
-        {changeSummary && (
-          <div className="truncate text-xs text-muted" title={changeSummary}>
-            {changeSummary}
+        {summary && (
+          <div className="truncate text-xs text-muted" title={summary}>
+            {summary}
           </div>
         )}
       </td>

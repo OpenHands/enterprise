@@ -56,6 +56,7 @@ async def test_logout_does_not_restore_a_refreshed_cookie(oauth_v2_cookie):
     )
     user_auth = MagicMock(spec=SaasUserAuth)
     user_auth.auth_type = AuthType.COOKIE
+    user_auth.user_id = 'user-1'
     user_auth.refreshed = True
     user_auth.oauth_v2_cookie = oauth_v2_cookie
     user_auth.refresh_token = SecretStr('cookie-refresh-token')

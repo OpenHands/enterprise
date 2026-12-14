@@ -59,6 +59,35 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
     target_name: "Acme Corp",
     changes: [{ field: "name", old: "Acme", new: "Acme Corp" }],
   },
+  // A sign-in names the identity provider. A refused one has no actor.
+  {
+    action: "auth.login.succeeded",
+    category: "auth",
+    target_type: "user",
+    target_name: "erin@acme.org",
+    changes: [],
+    actor_email: "erin@acme.org",
+    actor_role: "member",
+    auth_method: null,
+    metadata: { identity_provider: "Okta" },
+  },
+  {
+    action: "auth.login.failed",
+    category: "auth",
+    outcome: "failure",
+    target_type: "user",
+    target_name: "dave@acme.org",
+    changes: [],
+    actor_type: "anonymous",
+    actor_user_id: null,
+    actor_email: null,
+    actor_role: null,
+    auth_method: null,
+    metadata: {
+      identity_provider: "Login with Password",
+      reason: "invalid_credentials",
+    },
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);
