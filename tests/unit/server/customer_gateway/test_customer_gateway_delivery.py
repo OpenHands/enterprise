@@ -5,10 +5,12 @@ Only relay delivery has a driver today. ``_DirectDriver`` stands in for the firs
 direct-delivered one, so the refusal path runs through the real registry and hooks.
 """
 
+import re
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import HTTPException
 from starlette.requests import Request
 
 from openhands.app_server.utils import customer_gateway_hooks
@@ -81,17 +83,37 @@ async def test_relay_delivery_binds_to_the_relay():
 
 
 @pytest.mark.usefixtures('on', 'remote_runtime')
-async def test_hooks_refuse_a_delivery_they_cannot_bind():
+@pytest.mark.parametrize(
+    'kind, raw, refusal',
+    [
+        (_DirectDriver.kind, RAW, "'direct'"),
+        ('not_a_known_kind', RAW, 'misconfigured'),
+        (
+            'openai_compatible',
+            {**RAW, 'base_url': 'ftp://gw.example/v1'},
+            'misconfigured',
+        ),
+    ],
+    ids=['direct-delivery', 'unknown-kind', 'invalid-config'],
+)
+async def test_hooks_refuse_a_gateway_they_cannot_bind(kind, raw, refusal):
     sb = _sandbox()
     org = sb.credential_org_id
-    with _store_returns(_stored(org, _DirectDriver.kind)):
+    stored = OrgGateway(org, 'gw', raw, datetime(2026, 11, 14, tzinfo=UTC), kind=kind)
+    with _store_returns(stored):
         for call in (
             lambda: service.bind_start_request(_request(), sb, 'gui'),
             lambda: service.bind_profile_llm(LLM(model='deepseek', usage_id='x'), sb),
             lambda: service.sandbox_env_overrides(org, dict(MANAGED_ENV)),
         ):
-            with pytest.raises(service.CustomerGatewayLaunchError, match="'direct'"):
+            with pytest.raises(service.CustomerGatewayLaunchError, match=refusal):
                 await call()
+        with pytest.raises(HTTPException) as refused:
+            await customer_gateway_hooks.select_launch_default_llm(
+                LLM(model='deepseek', usage_id='x'), org, sb.created_by_user_id, 'gui'
+            )
+    assert refused.value.status_code == 409
+    assert re.search(refusal, refused.value.detail)
 
 
 @pytest.mark.usefixtures('on')

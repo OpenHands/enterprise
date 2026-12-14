@@ -2,12 +2,10 @@ import os
 from datetime import datetime, timezone
 
 TERMS_OF_SERVICE = 'terms_of_service'
-FREE_CREDITS_PROMOTION_TERMS = 'free_credits_promotion_terms'
 PRIVACY_POLICY = 'privacy_policy'
 
 CLOUD_LEGAL_DOCUMENT_VERSIONS: dict[str, str] = {
     TERMS_OF_SERVICE: '2026-12-10',
-    FREE_CREDITS_PROMOTION_TERMS: '2026-12-10',
     PRIVACY_POLICY: '2026-12-10',
 }
 

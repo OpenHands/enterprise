@@ -39,7 +39,6 @@ from server.llm_gateway.contract import (
     CallContext,
     GatewayClient,
     ResolvedCallTarget,
-    SupportsCatalogue,
 )
 from storage.customer_gateway_store import CustomerGatewayDenied as Denied
 from storage.customer_gateway_store import MemberResolution
@@ -209,6 +208,10 @@ class InferenceRelay:
             )
         except Denied as d:
             return _deny(403, d.reason)
+        # Grants are OHE's policy, not the gateway's: enforced here whatever the driver
+        # checks. After the driver, so a model outside the catalog still says so.
+        if alias not in res.allowed_models:
+            return _deny(403, 'model_not_permitted')
         if body.get('stream') and 'stream' not in target.capabilities:
             return _deny(400, 'capability_stream_unsupported')
         if (
@@ -310,14 +313,7 @@ class InferenceRelay:
             # Retryable: the sandbox's live status is unknown right now (e.g. a
             # transient runtime-API error), not confirmed inactive.
             return _sandbox_status_unknown()
-        if isinstance(gateway, SupportsCatalogue):
-            ctx = CallContext(request_id=uuid.uuid4().hex, credential=res)
-            try:
-                ids = sorted(m.id for m in await gateway.list_catalogue(ctx))
-            except Denied as d:
-                return _deny(403, d.reason)
-        else:
-            ids = sorted(m for m in catalog(gateway).models if m in res.allowed_models)
+        ids = sorted(m for m in catalog(gateway).models if m in res.allowed_models)
         return JSONResponse(
             {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in ids]}
         )

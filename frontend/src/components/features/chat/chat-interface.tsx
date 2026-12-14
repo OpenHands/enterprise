@@ -23,6 +23,7 @@ import { displayErrorToast } from "#/utils/custom-toast-handlers";
 import { useErrorMessageStore } from "#/stores/error-message-store";
 import { useOptimisticUserMessageStore } from "#/stores/optimistic-user-message-store";
 import { ErrorMessageBanner } from "./error-message-banner";
+import { MarketplaceWarningBanner } from "./marketplace-warning-banner";
 import { Messages as V1Messages } from "#/components/v1/chat";
 import { useUnifiedUploadFiles } from "#/hooks/mutation/use-unified-upload-files";
 import { validateFiles } from "#/utils/file-validation";
@@ -303,6 +304,8 @@ export function ChatInterface() {
 
             {!hitBottom && <ScrollToBottomButton onClick={scrollDomToBottom} />}
           </div>
+
+          <MarketplaceWarningBanner conversationId={params.conversationId} />
 
           {errorMessage && (
             <ErrorMessageBanner
