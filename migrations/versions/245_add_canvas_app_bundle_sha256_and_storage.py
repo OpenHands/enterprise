@@ -1,7 +1,7 @@
 """Add the Agent Canvas App entrypoint SHA-256 and the Apps' storage table.
 
-Revision ID: 241
-Revises: 240
+Revision ID: 245
+Revises: 244
 Create Date: 2026-12-09
 """
 
@@ -10,8 +10,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '241'
-down_revision: str | None = '240'
+revision: str = '245'
+down_revision: str | None = '244'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -60,6 +60,11 @@ def upgrade() -> None:
         ['org_id', 'name', 'key'],
         unique=True,
         postgresql_where=sa.text('user_id IS NULL'),
+    )
+    op.create_index(
+        'ix_org_canvas_app_storage_org_name',
+        'org_canvas_app_storage',
+        ['org_id', 'name'],
     )
 
 

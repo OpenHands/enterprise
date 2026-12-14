@@ -98,6 +98,9 @@ class StoredOrgCanvasAppStorage(Base):
             unique=True,
             postgresql_where=text('user_id IS NULL'),
         ),
+        # The per-app total and org-wide deletes match rows of every owner,
+        # which neither partial index covers.
+        Index('ix_org_canvas_app_storage_org_name', 'org_id', 'name'),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
@@ -109,7 +112,7 @@ class StoredOrgCanvasAppStorage(Base):
     user_id: Mapped[UUID | None] = mapped_column(nullable=True)
     key: Mapped[str] = mapped_column(String, nullable=False)
     value: Mapped[Any] = mapped_column(JSON, nullable=False)
-    # Bytes of ``value`` as compact UTF-8 JSON, counted against the quotas.
+    # Bytes of ``value``'s JSON as stored, counted against the quotas.
     size: Mapped[int] = mapped_column(Integer, nullable=False)
     # ``canonical_source`` of the app that stored the key.
     source: Mapped[str] = mapped_column(String, nullable=False)
