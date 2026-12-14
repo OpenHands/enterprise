@@ -82,6 +82,7 @@ from openhands.app_server.settings.settings_models import (
     grouped_workspace_dir,
 )
 from openhands.app_server.trajectory_archive import trajectory_upload_env
+from openhands.app_server.turn_capture import turn_capture_env
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils import customer_gateway_hooks
@@ -770,6 +771,7 @@ class RemoteSandboxService(SandboxService):
 
             # Prepare environment variables
             environment = await self._init_environment(sandbox_spec, sandbox_id)
+            environment.update(await turn_capture_env(user_id))
             environment = await customer_gateway_hooks.sandbox_environment(
                 credential_org_id, environment
             )

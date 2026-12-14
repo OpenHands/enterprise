@@ -917,6 +917,30 @@ class TestSandboxLifecycle:
         assert stored.sandbox_image == expected_image
 
     @pytest.mark.asyncio
+    async def test_start_sandbox_adds_the_turn_capture_env_of_its_user(
+        self, remote_sandbox_service
+    ):
+        mock_response = MagicMock()
+        mock_response.json.return_value = create_runtime_data()
+        remote_sandbox_service.httpx_client.request.return_value = mock_response
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        remote_sandbox_service.db_session.add = MagicMock()
+        capture = AsyncMock(return_value={'TURN_CAPTURE_ENABLED': '1'})
+
+        with (
+            patch('base62.encodebytes', return_value='test-sandbox-123'),
+            patch(
+                'openhands.app_server.sandbox.remote_sandbox_service.turn_capture_env',
+                capture,
+            ),
+        ):
+            await remote_sandbox_service.start_sandbox()
+
+        capture.assert_awaited_once_with('test-user-123')
+        body = remote_sandbox_service.httpx_client.request.call_args.kwargs['json']
+        assert body['environment']['TURN_CAPTURE_ENABLED'] == '1'
+
+    @pytest.mark.asyncio
     async def test_start_sandbox_spec_not_found(
         self, remote_sandbox_service, mock_sandbox_spec_service
     ):
