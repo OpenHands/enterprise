@@ -12,13 +12,15 @@ from storage.instance_settings import InstanceSettings
 
 PositiveSetting = Annotated[int, Field(strict=True, ge=1, le=2147483647)]
 DailySandboxQuota = Annotated[int, Field(strict=True, ge=-1, le=2147483647)]
+# Keep the service response within Automation's supported token lifetime.
+AutomationRunDuration = Annotated[int, Field(strict=True, ge=1, le=86_400)]
 
 
 class AutomationPolicy(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    max_run_duration: PositiveSetting | None = None
-    default_run_duration: PositiveSetting | None = None
+    max_run_duration: AutomationRunDuration | None = None
+    default_run_duration: AutomationRunDuration | None = None
 
     @model_validator(mode='after')
     def validate_timeout_order(self) -> Self:
