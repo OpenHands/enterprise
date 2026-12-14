@@ -5,6 +5,7 @@ Callers validate keys and values and authorize the member.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any, Final
 from uuid import UUID
@@ -132,11 +133,11 @@ class OrgCanvasAppStorageStore:
                 raise OrgCanvasAppStorageKeyNotFoundError(key)
             return row.value
 
-    async def put(self, key: str, value: Any, size: int) -> None:
-        """Store ``value``; ``size`` is the bytes of its JSON as the database stores it.
-
-        A write that does not grow the storage is never refused.
-        """
+    async def put(self, key: str, value: Any) -> None:
+        """Store ``value``. A write that does not grow the storage is never refused."""
+        # The quotas count what the database stores: SQLAlchemy writes the JSON
+        # column with the default json.dumps, which escapes non-ASCII.
+        size = len(json.dumps(value))
         async with a_session_maker() as session:
             # Serialize writes of the app on its row, or two could each count
             # 999 keys and both insert.

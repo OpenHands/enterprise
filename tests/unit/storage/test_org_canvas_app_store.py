@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import hashlib
-import json
 from datetime import UTC, datetime
 from unittest.mock import patch
 from uuid import UUID
@@ -195,13 +194,6 @@ def _storage(user_id: UUID | None, name: str = 'board') -> OrgCanvasAppStorageSt
     return OrgCanvasAppStorageStore(ORG_ID, name, user_id)
 
 
-def _size(value) -> int:
-    """Bytes of ``value`` as compact UTF-8 JSON, as the route passes them."""
-    return len(
-        json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    )
-
-
 @pytest.fixture
 async def board(store, members, async_session_maker):
     """The ``board`` app approved for ``ORG_ID``; its storage on the test DB."""
@@ -255,7 +247,7 @@ async def test_a_value_is_stored_read_listed_and_deleted(board, user_id):
     value = {'title': 'Sprint', 'cards': [1, 2.5, 'three', None, True]}
 
     # Act
-    await storage.put('boards/sprint', value, _size(value))
+    await storage.put('boards/sprint', value)
     read = await storage.get('boards/sprint')
     listed = await storage.list_keys()
     await storage.delete('boards/sprint')
@@ -270,10 +262,10 @@ async def test_a_value_is_stored_read_listed_and_deleted(board, user_id):
 
 async def test_storing_a_key_again_replaces_its_value(board):
     # Arrange
-    await _storage(ALICE).put('k', [1], _size([1]))
+    await _storage(ALICE).put('k', [1])
 
     # Act
-    await _storage(ALICE).put('k', {'two': 2}, _size({'two': 2}))
+    await _storage(ALICE).put('k', {'two': 2})
 
     # Assert
     assert await _storage(ALICE).get('k') == {'two': 2}
@@ -283,8 +275,8 @@ async def test_storing_a_key_again_replaces_its_value(board):
 @pytest.mark.parametrize('value', [None, 0, '', [], {}, 'a\u0000b'])
 async def test_any_json_value_is_stored_as_is(board, value):
     # Act
-    await _storage(ALICE).put('k', value, _size(value))
-    await _storage(ALICE).put('k', value, _size(value))
+    await _storage(ALICE).put('k', value)
+    await _storage(ALICE).put('k', value)
 
     # Assert
     assert await _storage(ALICE).get('k') == value
@@ -292,9 +284,9 @@ async def test_any_json_value_is_stored_as_is(board, value):
 
 async def test_a_member_sees_only_their_own_keys_and_the_orgs(board):
     # Act
-    await _storage(ALICE).put('k', 'alice', _size('alice'))
-    await _storage(BOB).put('k', 'bob', _size('bob'))
-    await _storage(None).put('k', 'org', _size('org'))
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(BOB).put('k', 'bob')
+    await _storage(None).put('k', 'org')
     await _storage(BOB).delete('k')
 
     # Assert
@@ -314,7 +306,7 @@ async def test_an_absent_key_cannot_be_deleted(board):
     [
         lambda storage: storage.list_keys(),
         lambda storage: storage.get('k'),
-        lambda storage: storage.put('k', 1, _size(1)),
+        lambda storage: storage.put('k', 1),
         lambda storage: storage.delete('k'),
     ],
     ids=['list', 'get', 'put', 'delete'],
@@ -334,7 +326,7 @@ async def test_an_app_the_org_has_not_approved_stores_nothing(
 async def test_keys_are_listed_by_prefix_in_code_point_order(board):
     # Arrange
     for key in ['b', 'a_b', 'B', 'a/x', 'a.b', 'ab', 'a-b', 'A', 'a/x/y']:
-        await _storage(ALICE).put(key, key, _size(key))
+        await _storage(ALICE).put(key, key)
 
     # Act
     everything = await _storage(ALICE).list_keys()
@@ -355,11 +347,11 @@ async def test_keys_are_listed_by_prefix_in_code_point_order(board):
 async def test_a_new_key_past_the_limit_is_refused(board, session_maker):
     # Arrange
     _fill(session_maker, ALICE, MAX_STORAGE_KEYS - 1)
-    await _storage(ALICE).put('last', 1, _size(1))
+    await _storage(ALICE).put('last', 1)
 
     # Act / Assert
     with pytest.raises(OrgCanvasAppStorageFullError):
-        await _storage(ALICE).put('one-too-many', 1, _size(1))
+        await _storage(ALICE).put('one-too-many', 1)
     assert len(await _storage(ALICE).list_keys()) == MAX_STORAGE_KEYS
 
 
@@ -370,9 +362,9 @@ async def test_a_key_can_still_be_replaced_or_deleted_at_the_limit(
     _fill(session_maker, ALICE, MAX_STORAGE_KEYS)
 
     # Act
-    await _storage(ALICE).put('fill/0000', 'replaced', _size('replaced'))
+    await _storage(ALICE).put('fill/0000', 'replaced')
     await _storage(ALICE).delete('fill/0001')
-    await _storage(ALICE).put('new', 'fits again', _size('fits again'))
+    await _storage(ALICE).put('new', 'fits again')
 
     # Assert
     assert await _storage(ALICE).get('fill/0000') == 'replaced'
@@ -387,13 +379,13 @@ async def test_the_limit_counts_each_owner_and_app_separately(
     _fill(session_maker, ALICE, MAX_STORAGE_KEYS)
 
     # Act
-    await _storage(BOB).put('k', 1, _size(1))
-    await _storage(None).put('k', 1, _size(1))
-    await _storage(ALICE, 'notes').put('k', 1, _size(1))
+    await _storage(BOB).put('k', 1)
+    await _storage(None).put('k', 1)
+    await _storage(ALICE, 'notes').put('k', 1)
 
     # Assert
     with pytest.raises(OrgCanvasAppStorageFullError):
-        await _storage(ALICE).put('k', 1, _size(1))
+        await _storage(ALICE).put('k', 1)
 
 
 @pytest.mark.parametrize('user_id', [ALICE, None], ids=['user', 'org'])
@@ -405,8 +397,8 @@ async def test_a_write_past_the_owners_byte_limit_is_refused(
 
     # Act / Assert
     with pytest.raises(OrgCanvasAppStorageFullError, match='25 MiB here'):
-        await _storage(user_id).put('k', 'ab', _size('ab'))
-    await _storage(user_id).put('k', 1, _size(1))
+        await _storage(user_id).put('k', 'ab')
+    await _storage(user_id).put('k', 1)
     assert await _storage(user_id).get('k') == 1
 
 
@@ -415,7 +407,7 @@ async def test_a_write_that_does_not_grow_the_storage_works_past_the_limit(
 ):
     # Arrange: ``fill/0000`` counts 2 bytes, and Alice is past her limit.
     _fill(session_maker, ALICE, 1, size=2)
-    await _storage(ALICE).put('big', 0, _size(0))
+    await _storage(ALICE).put('big', 0)
     with session_maker() as session:
         session.execute(
             text("UPDATE org_canvas_app_storage SET size = :size WHERE key = 'big'"),
@@ -424,13 +416,13 @@ async def test_a_write_that_does_not_grow_the_storage_works_past_the_limit(
         session.commit()
 
     # Act: the same size, then smaller.
-    await _storage(ALICE).put('fill/0000', 22, _size(22))
-    await _storage(ALICE).put('fill/0000', 3, _size(3))
+    await _storage(ALICE).put('fill/0000', 22)
+    await _storage(ALICE).put('fill/0000', 3)
 
     # Assert
     assert await _storage(ALICE).get('fill/0000') == 3
     with pytest.raises(OrgCanvasAppStorageFullError):
-        await _storage(ALICE).put('fill/0000', 'grows', _size('grows'))
+        await _storage(ALICE).put('fill/0000', 'grows')
 
 
 async def test_a_write_past_the_apps_byte_limit_in_the_org_is_refused(
@@ -441,8 +433,8 @@ async def test_a_write_past_the_apps_byte_limit_in_the_org_is_refused(
 
     # Act / Assert
     with pytest.raises(OrgCanvasAppStorageFullError, match='in this organization'):
-        await _storage(BOB).put('k', 'ab', _size('ab'))
-    await _storage(BOB).put('k', 1, _size(1))
+        await _storage(BOB).put('k', 'ab')
+    await _storage(BOB).put('k', 1)
 
 
 @pytest.fixture
@@ -478,8 +470,8 @@ async def test_two_new_keys_written_at_once_cannot_pass_the_limit(
 
     # Act
     results = await asyncio.gather(
-        _storage(user_id).put('x', 1, _size(1)),
-        _storage(user_id).put('y', 1, _size(1)),
+        _storage(user_id).put('x', 1),
+        _storage(user_id).put('y', 1),
         return_exceptions=True,
     )
 
@@ -499,8 +491,8 @@ async def test_two_owners_writing_at_once_cannot_pass_the_apps_byte_limit(
 
     # Act
     results = await asyncio.gather(
-        _storage(BOB).put('x', 1, _size(1)),
-        _storage(None).put('y', 1, _size(1)),
+        _storage(BOB).put('x', 1),
+        _storage(None).put('y', 1),
         return_exceptions=True,
     )
 
@@ -525,8 +517,8 @@ async def test_storage_outlives_removing_and_approving_the_app_again(
     board, store, source
 ):
     # Arrange: ``board`` came from ``github:acme/canvas-apps``.
-    await _storage(ALICE).put('k', 'alice', _size('alice'))
-    await _storage(None).put('k', 'org', _size('org'))
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(None).put('k', 'org')
     again = _app('board')
     again.source = source
 
@@ -555,8 +547,8 @@ async def test_an_app_approved_from_elsewhere_under_the_name_starts_empty(
     board, store, session_maker, change
 ):
     # Arrange
-    await _storage(ALICE).put('k', 'alice', _size('alice'))
-    await _storage(None).put('k', 'org', _size('org'))
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(None).put('k', 'org')
     await store.delete('board')
     other = _app('board')
     for column, value in change.items():
@@ -574,7 +566,7 @@ async def test_a_failed_approval_under_a_taken_name_keeps_the_storage(
     board, store, session_maker
 ):
     # Arrange
-    await _storage(ALICE).put('k', 'alice', _size('alice'))
+    await _storage(ALICE).put('k', 'alice')
     other = _app('board')
     other.source = 'github:mallory/canvas-apps'
 
@@ -588,9 +580,9 @@ async def test_a_failed_approval_under_a_taken_name_keeps_the_storage(
 
 async def test_a_member_leaving_takes_only_their_own_keys(board, session_maker):
     # Arrange
-    await _storage(ALICE).put('k', 'alice', _size('alice'))
-    await _storage(BOB).put('k', 'bob', _size('bob'))
-    await _storage(None).put('k', 'org', _size('org'))
+    await _storage(ALICE).put('k', 'alice')
+    await _storage(BOB).put('k', 'bob')
+    await _storage(None).put('k', 'org')
 
     # Act
     with session_maker() as session:
@@ -610,10 +602,8 @@ async def test_deleting_the_org_takes_its_keys(
 ):
     # Arrange
     await other_store.create(_app('board', other_store.org_id), BUNDLE)
-    await OrgCanvasAppStorageStore(other_store.org_id, 'board', None).put(
-        'k', 1, _size(1)
-    )
-    await _storage(None).put('k', 'kept', _size('kept'))
+    await OrgCanvasAppStorageStore(other_store.org_id, 'board', None).put('k', 1)
+    await _storage(None).put('k', 'kept')
 
     # Act
     with session_maker() as session:

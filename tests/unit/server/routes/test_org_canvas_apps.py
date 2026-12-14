@@ -867,6 +867,8 @@ class TestOrgCanvasAppBundle:
         assert response.status_code == status.HTTP_403_FORBIDDEN
         assert 'does not allow' in response.json()['detail']
         assert 'etag' not in response.headers
+        if if_none_match is not None:
+            store.get_bundle.assert_not_called()
 
 
 # --- What an app stores ---

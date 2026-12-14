@@ -518,15 +518,15 @@ async def get_org_canvas_app_bundle(
     allowed = _allowed_app_sources()
     if if_none_match is not None:
         stored = await store.get_bundle_sha256(name)
-        if (
-            stored is not None
-            and canonical_source(stored[1]) in allowed
-            and _none_match(if_none_match, stored[0])
-        ):
-            return Response(
-                status_code=status.HTTP_304_NOT_MODIFIED,
-                headers=_cache_headers(stored[0]),
-            )
+        if stored is not None:
+            sha256, source = stored
+            if canonical_source(source) not in allowed:
+                raise _source_not_allowed(name)
+            if _none_match(if_none_match, sha256):
+                return Response(
+                    status_code=status.HTTP_304_NOT_MODIFIED,
+                    headers=_cache_headers(sha256),
+                )
     bundle = await store.get_bundle(name)
     if bundle is None:
         raise HTTPException(
@@ -536,13 +536,7 @@ async def get_org_canvas_app_bundle(
     # The ETag comes from the same read as the content, so they always agree.
     sha256, content, source = bundle
     if canonical_source(source) not in allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                f"Canvas extension '{name}' comes from a source this deployment "
-                'does not allow. A Super Admin can remove it.'
-            ),
-        )
+        raise _source_not_allowed(name)
     return Response(
         content=content,
         media_type='text/javascript',
@@ -608,6 +602,16 @@ def _check_storage_key(key: str) -> None:
                 "Only the last segment may end in '.json'."
             ),
         )
+
+
+def _source_not_allowed(name: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            f"Canvas extension '{name}' comes from a source this deployment "
+            'does not allow. A Super Admin can remove it.'
+        ),
+    )
 
 
 def _app_not_installed(name: str) -> HTTPException:
@@ -697,11 +701,8 @@ async def put_org_canvas_app_storage_value(
                 f'{MAX_STORAGE_VALUE_BYTES // (1024 * 1024)} MiB.'
             ),
         )
-    # The quotas count what the database stores: SQLAlchemy writes the default
-    # json.dumps form, which is ASCII.
-    stored_bytes = len(json.dumps(body.value))
     try:
-        await _storage(org_id, name, scope, user_id).put(key, body.value, stored_bytes)
+        await _storage(org_id, name, scope, user_id).put(key, body.value)
     except OrgCanvasAppNotFoundError:
         raise _app_not_installed(name) from None
     except OrgCanvasAppStorageFullError as exc:
