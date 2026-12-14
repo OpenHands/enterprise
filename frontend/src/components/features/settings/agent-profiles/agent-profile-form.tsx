@@ -12,12 +12,7 @@ import { SettingsInput } from "#/components/features/settings/settings-input";
 import { SettingsSwitch } from "#/components/features/settings/settings-switch";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
 import { I18nKey } from "#/i18n/declaration";
-import {
-  SandboxGroupingStrategyOptions,
-  type SandboxGroupingStrategy,
-  type SettingsFieldSchema,
-  type SettingsSchema,
-} from "#/types/settings";
+import type { SettingsFieldSchema, SettingsSchema } from "#/types/settings";
 import { Typography } from "#/ui/typography";
 import { CUSTOM_PRESET, detectPreset } from "#/utils/acp-agent-form";
 import {
@@ -34,6 +29,7 @@ import {
   isToolSelectionMissing,
   type AgentProfileFormState,
   type ProfileScopeMode,
+  type SandboxOption,
   type SystemPromptMode,
 } from "./agent-profile-form-state";
 import { standardToolNames, toolTogglesFromNames } from "./agent-profile-tools";
@@ -44,8 +40,11 @@ import {
 import { ProfileScopeList, type ProfileScopeItem } from "./profile-scope-list";
 
 // Sentinel dropdown key for "the deployment default": real spec ids are image
-// references, and no grouping strategy is named this.
+// references.
 const DEPLOYMENT_DEFAULT_KEY = "__deployment_default__";
+
+// The sandbox options a profile offers, in the order they are listed.
+const SANDBOX_OPTIONS: SandboxOption[] = ["NO_GROUPING", "GROUP_BY_NEWEST"];
 
 interface AgentProfileFormProps {
   state: AgentProfileFormState;
@@ -308,37 +307,29 @@ export function AgentProfileForm({
         </Typography.Text>
       </section>
 
-      {/* How new conversations share running sandboxes; empty = the deployment default */}
+      {/* Where a new conversation starts: a new sandbox, or a running one */}
       <section className="grid gap-4 xl:grid-cols-2">
         <SettingsDropdownInput
           testId="agent-profile-sandbox-grouping-strategy"
           name="agent-profile-sandbox-grouping-strategy"
           label={t(I18nKey.SETTINGS$SANDBOX_GROUPING_STRATEGY)}
-          items={[
-            {
-              key: DEPLOYMENT_DEFAULT_KEY,
-              label: t(
-                I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER,
-              ),
-            },
-            ...Object.keys(SandboxGroupingStrategyOptions).map((key) => ({
-              key,
-              label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
-              description: t(
-                `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION` as I18nKey,
-              ),
-            })),
-          ]}
-          selectedKey={state.sandboxGroupingStrategy ?? DEPLOYMENT_DEFAULT_KEY}
+          items={SANDBOX_OPTIONS.map((key) => ({
+            key,
+            label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
+            description: t(
+              `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION` as I18nKey,
+            ),
+          }))}
+          selectedKey={state.sandboxGroupingStrategy}
           isDisabled={isDisabled}
-          onSelectionChange={(key) =>
-            onChange({
-              sandboxGroupingStrategy:
-                key && key !== DEPLOYMENT_DEFAULT_KEY
-                  ? (String(key) as SandboxGroupingStrategy)
-                  : null,
-            })
-          }
+          onSelectionChange={(key) => {
+            // Clearing the field keeps the current option: there is no third.
+            if (key) {
+              onChange({
+                sandboxGroupingStrategy: String(key) as SandboxOption,
+              });
+            }
+          }}
         />
       </section>
 
