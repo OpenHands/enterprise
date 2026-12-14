@@ -3,7 +3,7 @@
 - /api/customer-gateway/v1/{chat/completions,models}: relay; accepts only inference tokens.
 - /api/customer-gateway/token: sandbox-authenticated (X-Session-API-Key) re-mint for the
   agent-server refresh-on-401 hook. Returns an inference token, never a customer key.
-There is deliberately no HTTP route that writes or reads customer keys (operator CLI only)."""
+Admins set keys through server.llm_gateway.admin_routes; no route returns one."""
 
 from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse

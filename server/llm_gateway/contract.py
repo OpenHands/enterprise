@@ -169,6 +169,14 @@ class SupportsCatalogue(Protocol):
     async def list_catalogue(self, ctx: CallContext) -> list[GatewayModel]: ...
 
 
+@runtime_checkable
+class SupportsCredentialCheck(Protocol):
+    """Checks a member credential with one harmless call before the admin API saves
+    it (D11). Never raises; ``ok`` is False when the gateway refuses the key."""
+
+    async def check_credential(self, key: str) -> ProbeResult: ...
+
+
 class SpendScope(BaseModel):
     """An org, or one member within it when ``member_id`` is set."""
 

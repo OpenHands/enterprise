@@ -68,7 +68,12 @@ async def main(argv: list[str]) -> int:
         elif a.cmd == 'set-key':
             key = sys.stdin.readline().strip()
             v = await admin_service.set_member_key(
-                a.org, a.user, key, a.models.split(','), actor=_actor()
+                a.org,
+                a.user,
+                key,
+                a.models.split(','),
+                actor=_actor(),
+                check_with_gateway=False,
             )
             print(json.dumps({'user': str(a.user), 'credential_version': v}))
         elif a.cmd in ('disable', 'enable'):

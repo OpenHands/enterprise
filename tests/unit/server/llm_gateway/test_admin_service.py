@@ -68,7 +68,12 @@ async def test_sets_a_key_with_stripped_aliases_and_its_actor(
     configured, session_maker
 ):
     version = await admin_service.set_member_key(
-        configured.id, configured.member, KEY, [' alias-a', 'alias-b '], actor=ACTOR
+        configured.id,
+        configured.member,
+        KEY,
+        [' alias-a', 'alias-b '],
+        actor=ACTOR,
+        check_with_gateway=False,
     )
     row = _credential_row(session_maker, configured.id, configured.member)
     assert version == 1
@@ -91,7 +96,12 @@ async def test_refuses_a_key_without_saving(
 ):
     with pytest.raises(GatewayAdminError, match=problem):
         await admin_service.set_member_key(
-            configured.id, configured.member, key, models, actor=ACTOR
+            configured.id,
+            configured.member,
+            key,
+            models,
+            actor=ACTOR,
+            check_with_gateway=False,
         )
     assert _credential_row(session_maker, configured.id, configured.member) is None
 
@@ -99,7 +109,12 @@ async def test_refuses_a_key_without_saving(
 async def test_refuses_a_key_when_the_org_has_no_gateway(gateway_org, session_maker):
     with pytest.raises(GatewayAdminError, match='no gateway config found'):
         await admin_service.set_member_key(
-            gateway_org.id, gateway_org.member, KEY, ['alias-a'], actor=ACTOR
+            gateway_org.id,
+            gateway_org.member,
+            KEY,
+            ['alias-a'],
+            actor=ACTOR,
+            check_with_gateway=False,
         )
     assert _credential_row(session_maker, gateway_org.id, gateway_org.member) is None
 
@@ -108,7 +123,12 @@ async def test_disabling_bumps_the_policy_version_and_records_its_actor(
     configured, session_maker
 ):
     await admin_service.set_member_key(
-        configured.id, configured.member, KEY, ['alias-a'], actor='setup'
+        configured.id,
+        configured.member,
+        KEY,
+        ['alias-a'],
+        actor='setup',
+        check_with_gateway=False,
     )
     before = _credential_row(session_maker, configured.id, configured.member)
     version = await admin_service.set_member_enabled(
@@ -121,7 +141,12 @@ async def test_disabling_bumps_the_policy_version_and_records_its_actor(
 
 async def test_status_never_carries_the_key(configured):
     await admin_service.set_member_key(
-        configured.id, configured.member, KEY, ['alias-a'], actor=ACTOR
+        configured.id,
+        configured.member,
+        KEY,
+        ['alias-a'],
+        actor=ACTOR,
+        check_with_gateway=False,
     )
     [status] = await admin_service.member_status(configured.id)
     assert status['user_id'] == configured.member
