@@ -25,6 +25,7 @@ from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
 )
 from openhands.app_server.sandbox.sandbox_models import (
+    ExposedUrl,
     SandboxInfo,
     SandboxStartedBy,
     SandboxStatus,
@@ -48,6 +49,7 @@ from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
 )
 from openhands.app_server.settings.agent_profiles import AgentProfiles
 from openhands.app_server.user.user_models import UserInfo
+from openhands.app_server.user_auth import allows_sandbox_credentials
 from openhands.app_server.utils.dependencies import check_session_api_key
 from openhands.sdk.profiles import (
     OpenHandsAgentProfile,
@@ -206,6 +208,7 @@ def _call(
     org_default=ORG_DEFAULT,
     profiles_enabled=True,
     sandbox_to_share=None,
+    sandbox_credentials_allowed=None,
 ):
     user_context = _LaunchUserContext(org, PERSONAL, profiles_enabled)
     specs = ScopedSandboxSpecService(
@@ -222,6 +225,10 @@ def _call(
         sandbox_service
     )
     app.dependency_overrides[sandbox_spec_service_dependency.dependency] = lambda: specs
+    if sandbox_credentials_allowed is not None:
+        app.dependency_overrides[allows_sandbox_credentials] = lambda: (
+            sandbox_credentials_allowed
+        )
     app.include_router(sandbox_router, prefix='/api/v1')
     license_check = AsyncMock()
     conversations = MagicMock(spec=LiveStatusAppConversationService)
@@ -348,6 +355,38 @@ def test_a_sharing_profile_gets_the_running_sandbox_a_launch_would_join(org_a):
     assert response.json()['shared'] is True
     assert response.json()['reused'] is True
     start.assert_not_awaited()
+
+
+def test_a_joined_sandbox_withholds_its_session_key_from_a_caller_without_sandbox_access(
+    org_a,
+):
+    # Arrange: the sandbox a launch would join is running, so it has a key.
+    org, ids = org_a
+    running = SandboxInfo(
+        id='sb-running',
+        created_by_user_id='user-1',
+        agent_profile_id=ids['shared'],
+        sandbox_spec_id=SMALL,
+        status=SandboxStatus.RUNNING,
+        session_api_key='session-key',
+        exposed_urls=[
+            ExposedUrl(
+                name='VSCODE', url='https://vscode.example/?tkn=session-key', port=8001
+            )
+        ],
+    )
+
+    # Act
+    response, _start_sandbox, _seen = _share(
+        org, ids['shared'], sandbox_to_share=running, sandbox_credentials_allowed=False
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json()['id'] == 'sb-running'
+    assert response.json()['reused'] is True
+    assert response.json()['session_api_key'] is None
+    assert response.json()['exposed_urls'] is None
 
 
 def test_a_sharing_profile_starts_a_sandbox_later_launches_can_join(org_a):
