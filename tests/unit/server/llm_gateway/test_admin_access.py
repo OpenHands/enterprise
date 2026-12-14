@@ -2,7 +2,8 @@
 
 Org owners and admins, signed in or with an ``org_admin`` API key. Refused even for
 an admin: a full-access key (every sandbox holds its owner's), a key with another
-access level, a sandbox session key and auth derived from a sandbox. API keys go
+access level, a sandbox session key and auth derived from a sandbox. Neither of the
+last can mint an ``org_admin`` key through ``POST /api/keys`` instead. API keys go
 through the real bearer path: ``SaasUserAuth``, ``ApiKeyStore`` and access levels.
 """
 
@@ -24,6 +25,8 @@ from server.auth.auth_error import AuthError
 from server.auth.saas_user_auth import SaasUserAuth
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_access import require_llm_gateway_admin
+from server.routes import api_keys
+from storage.api_key import ApiKey
 from storage.api_key_store import ApiKeyStore
 from storage.gateway_config import StoredGatewayConfig
 from tests.unit.server.llm_gateway.conftest import GATEWAY_CONFIG
@@ -49,6 +52,8 @@ def _app(preset_auth: SaasUserAuth | None = None) -> FastAPI:
             org_id, 'gw-1', GATEWAY_CONFIG, enabled=False, actor=actor
         )
         return {'actor': actor}
+
+    app.include_router(api_keys.api_router)
 
     @app.exception_handler(AuthError)
     async def unauthenticated(request: Request, exc: AuthError) -> JSONResponse:
@@ -82,6 +87,28 @@ async def _put(org, headers=None, preset_auth=None) -> httpx.Response:
     transport = httpx.ASGITransport(app=_app(preset_auth))
     async with httpx.AsyncClient(transport=transport, base_url='http://t') as client:
         return await client.put(ROUTE.format(org_id=org.id), headers=headers or {})
+
+
+async def _mint(org, token_role, headers=None, preset_auth=None) -> httpx.Response:
+    """Create a key through the real ``POST /api/keys`` route."""
+    transport = httpx.ASGITransport(app=_app(preset_auth))
+    async with httpx.AsyncClient(transport=transport, base_url='http://t') as client:
+        return await client.post(
+            '/api/keys',
+            headers=headers or {},
+            json={'name': 'minted', 'org_id': str(org.id), 'token_role': token_role},
+        )
+
+
+def _minted(session_maker, user_id) -> list:
+    with session_maker() as s:
+        return list(
+            s.execute(
+                select(ApiKey.token_role).where(
+                    ApiKey.user_id == str(user_id), ApiKey.name == 'minted'
+                )
+            ).scalars()
+        )
 
 
 async def _key(org, user_id, token_role):
@@ -164,15 +191,62 @@ async def test_a_sandbox_session_key_is_refused(org, session_maker):
     assert _saved_by(session_maker, org.id) is None
 
 
-async def test_auth_derived_from_an_admins_sandbox_is_refused(org, session_maker):
-    sandbox = SandboxInfo(
-        id='sandbox-1',
-        created_by_user_id=str(org.admin),
-        credential_org_id=org.id,
-        sandbox_spec_id='spec',
-        status=SandboxStatus.RUNNING,
-        session_api_key='sandbox-session-key-0123',
+async def _sandbox_auth(org):
+    return await SaasUserAuth.get_for_sandbox(
+        SandboxInfo(
+            id='sandbox-1',
+            created_by_user_id=str(org.admin),
+            credential_org_id=org.id,
+            sandbox_spec_id='spec',
+            status=SandboxStatus.RUNNING,
+            session_api_key='sandbox-session-key-0123',
+        )
     )
-    response = await _put(org, preset_auth=await SaasUserAuth.get_for_sandbox(sandbox))
+
+
+async def test_auth_derived_from_an_admins_sandbox_is_refused(org, session_maker):
+    response = await _put(org, preset_auth=await _sandbox_auth(org))
     assert response.status_code == 403
     assert _saved_by(session_maker, org.id) is None
+
+
+@pytest.mark.parametrize(
+    'caller', ['full-access key', 'full-access key as X-Session-API-Key', 'sandbox']
+)
+async def test_what_a_sandbox_holds_cannot_mint_an_org_admin_key(
+    org, session_maker, caller
+):
+    """The one-hop route around the full-access refusal: mint an org_admin key."""
+    if caller == 'sandbox':
+        response = await _mint(org, 'org_admin', preset_auth=await _sandbox_auth(org))
+    else:
+        key = await _key(org, org.admin, None)
+        header = (
+            {'Authorization': f'Bearer {key}'}
+            if caller == 'full-access key'
+            else {'X-Session-API-Key': key}
+        )
+        response = await _mint(org, 'org_admin', header)
+    assert response.status_code == 403, response.text
+    assert 'signed-in session' in response.json()['detail']
+    assert _minted(session_maker, org.admin) == []
+
+
+async def test_a_full_access_key_still_mints_keys_without_the_gateway_scope(
+    org, session_maker
+):
+    key = await _key(org, org.admin, None)
+    response = await _mint(org, 'read_only', {'Authorization': f'Bearer {key}'})
+    assert response.status_code == 200, response.text
+    assert _minted(session_maker, org.admin) == ['read_only']
+
+
+async def test_a_signed_in_admin_mints_an_org_admin_key_that_administers(
+    org, session_maker
+):
+    minted = await _mint(org, 'org_admin', preset_auth=_session(org.admin))
+    assert minted.status_code == 200, minted.text
+    key = minted.json()['key']
+    response = await _put(org, {'Authorization': f'Bearer {key}'})
+    assert response.status_code == 200, response.text
+    assert _saved_by(session_maker, org.id).startswith(f'user:{org.admin} via api-key:')

@@ -8,8 +8,10 @@ An org owner or admin, signed in, or using an API key whose access level grants
 * a key with any other access level;
 * a sandbox session key, or auth derived from a sandbox.
 
-So an agent can never change the gateway or read member keys. Instance admins get
-no access here; the deployment default is theirs.
+``POST /api/keys`` mints a key that grants ``org:llm_gateway:admin`` only for a
+signed-in session, so a full-access key cannot obtain one either. So an agent can
+never change the gateway or read member keys. Instance admins get no access here;
+the deployment default is theirs.
 """
 
 from fastapi import Depends, HTTPException, Request, status
