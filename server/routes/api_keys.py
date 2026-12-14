@@ -14,6 +14,9 @@ from openhands.app_server.user_auth import (
     reject_service_account,
 )
 from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.user_auth.user_auth import (
+    get_for_sandbox as get_user_auth_for_sandbox,
+)
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.access_levels import ACCESS_LEVELS, FULL_ACCESS
@@ -676,17 +679,15 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
     the original 401 to surface instead of masking it.
     """
     sandbox = await validate_session_key(request.headers.get('X-Session-API-Key'))
-    user_id = sandbox.created_by_user_id
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='Sandbox has no owning user',
-        )
+    # Authorize the persisted launch principal and org on every call, so a
+    # suspended owner, inactive member or suspended org gets no key, cached or
+    # rotated. Raises 403 and rejects a sandbox with no owner or org binding.
+    await get_user_auth_for_sandbox(sandbox)
+    user_id = cast(str, sandbox.created_by_user_id)
+    org_id = cast(UUID, sandbox.credential_org_id)
     if (
         customer_gateway_hooks.deployment_switch_on()
-        and await customer_gateway_hooks.gateway_enabled_for_org(
-            sandbox.credential_org_id
-        )
+        and await customer_gateway_hooks.gateway_enabled_for_org(org_id)
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -694,7 +695,9 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
         )
 
     try:
-        settings_store = await SaasSettingsStore.get_instance(user_id)
+        settings_store = await SaasSettingsStore.get_instance(
+            user_id, effective_org_id=org_id
+        )
         key = await settings_store.resolve_valid_managed_llm_key()
     except Exception:
         logger.exception(
