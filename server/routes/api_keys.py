@@ -25,6 +25,15 @@ from server.auth.authorization import (
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import BYOR_KEY_ALIAS_PATTERN
+from server.services.audit_service import (
+    API_KEY_DELETED,
+    CATEGORY_API_KEY,
+    LLM_KEY_ROTATED,
+    TARGET_API_KEY,
+    TARGET_LLM_KEY,
+    record_api_key_created,
+    record_audit_event,
+)
 from storage.api_key import ApiKey
 from storage.api_key_store import ApiKeyStore
 from storage.lite_llm_manager import LiteLlmManager
@@ -304,6 +313,22 @@ async def refuse_customer_gateway_org(
         )
 
 
+async def _record_llm_key_rotated(
+    request: Request, user_id: str, org_id: UUID, kind: str
+) -> None:
+    """Record that the user rotated their ``managed`` or ``byor`` LLM key."""
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=LLM_KEY_ROTATED,
+        category=CATEGORY_API_KEY,
+        target_type=TARGET_LLM_KEY,
+        target_id=kind,
+        target_name=kind,
+    )
+
+
 @api_router.get('/llm/byor/permitted', tags=['Keys'])
 async def check_byor_permitted(
     user_id: str = Depends(get_user_id),
@@ -327,6 +352,7 @@ async def check_byor_permitted(
 
 @api_router.post('', tags=['Keys'], dependencies=[Depends(reject_service_account)])
 async def create_api_key(
+    request: Request,
     key_data: ApiKeyCreate,
     user_id: str = Depends(get_user_id),
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
@@ -416,6 +442,17 @@ async def create_api_key(
                 except Exception:
                     logger.exception('analytics:api_key_created:failed')
 
+                # An unbound key has no org: record it where the user acts.
+                await record_api_key_created(
+                    request,
+                    user_id=user_id,
+                    org_id=target_org_id or effective_org_id,
+                    key_id=key.id,
+                    name=key.name,
+                    token_role=token_role,
+                    expires_at=key.expires_at,
+                )
+
                 return ApiKeyCreateResponse(
                     id=key.id,
                     name=key.name,
@@ -460,6 +497,7 @@ async def list_api_keys(
     dependencies=[Depends(reject_service_account)],
 )
 async def delete_api_key(
+    request: Request,
     key_id: int,
     user_id: str = Depends(get_user_id),
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
@@ -489,6 +527,17 @@ async def delete_api_key(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail='Failed to delete API key',
             )
+        # The key was bound to the effective org or to none (see the lookup).
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=effective_org_id,
+            action=API_KEY_DELETED,
+            category=CATEGORY_API_KEY,
+            target_type=TARGET_API_KEY,
+            target_id=str(key_id),
+            target_name=key_to_delete.name or str(key_id),
+        )
         return MessageResponse(message='API key deleted successfully')
     except HTTPException:
         raise
@@ -554,6 +603,7 @@ async def get_current_api_key(
     dependencies=[Depends(reject_service_account)],
 )
 async def refresh_managed_llm_api_key(
+    request: Request,
     user_id: str = Depends(get_user_id),
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
 ) -> ManagedLlmApiKeyRefreshResponse:
@@ -634,6 +684,7 @@ async def refresh_managed_llm_api_key(
                     },
                 )
 
+        await _record_llm_key_rotated(request, user_id, effective_org_id, 'managed')
         logger.info(
             'Managed LLM API key refresh completed successfully',
             extra={'user_id': user_id, 'org_id': str(effective_org_id)},
@@ -807,6 +858,7 @@ async def get_llm_api_key_for_byor(
     ],
 )
 async def refresh_llm_api_key_for_byor(
+    request: Request,
     user_id: str = Depends(get_user_id),
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
 ) -> LlmApiKeyResponse:
@@ -860,6 +912,7 @@ async def refresh_llm_api_key_for_byor(
 
         # Store the key in the database
         await store_byor_key_in_db(user_id, effective_org_id, key)
+        await _record_llm_key_rotated(request, user_id, effective_org_id, 'byor')
 
         logger.info(
             'BYOR LLM API key refresh completed successfully',

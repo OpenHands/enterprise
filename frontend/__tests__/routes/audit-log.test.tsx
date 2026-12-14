@@ -125,6 +125,43 @@ describe("Audit log route", () => {
     ).toBeInTheDocument();
   });
 
+  it.each([
+    ["api_key.created", "AUDIT_LOG$ACTION_API_KEY_CREATED"],
+    ["api_key.deleted", "AUDIT_LOG$ACTION_API_KEY_DELETED"],
+    ["llm_key.rotated", "AUDIT_LOG$ACTION_LLM_KEY_ROTATED"],
+    ["service_account.created", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_CREATED"],
+    ["service_account.renamed", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_RENAMED"],
+    ["service_account.disabled", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DISABLED"],
+    ["service_account.enabled", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_ENABLED"],
+    ["service_account.deleted", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DELETED"],
+    [
+      "service_account.secret.set",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_SET",
+    ],
+    [
+      "service_account.secret.deleted",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_DELETED",
+    ],
+    [
+      "service_account.git_connection.set",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_SET",
+    ],
+    [
+      "service_account.git_connection.deleted",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_DELETED",
+    ],
+  ])("shows a label for the %s action", async (action, label) => {
+    // Arrange
+    serveEvents([auditEvent({ action })]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(row.getByText(label)).toBeInTheDocument();
+  });
+
   it("shows the name of an action it has no label for", async () => {
     // Arrange
     serveEvents([auditEvent({ action: "org.member.role_changed" })]);

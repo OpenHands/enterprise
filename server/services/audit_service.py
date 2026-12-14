@@ -22,6 +22,7 @@ from fastapi import Request
 from openhands.app_server.user_auth import get_user_auth
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.auth.access_levels import FULL_ACCESS
 from server.auth.authorization import get_user_org_role
 from server.auth.saas_user_auth import SaasUserAuth
 from server.logger import setup_json_logger
@@ -32,6 +33,11 @@ CATEGORY_SECRET = 'secret'
 TARGET_ORG_SECRET = 'org_secret'
 CATEGORY_PROXY = 'proxy'
 TARGET_PROXY_ALLOWLIST_ENTRY = 'proxy_allowlist_entry'
+CATEGORY_API_KEY = 'api_key'
+TARGET_API_KEY = 'api_key'
+TARGET_LLM_KEY = 'llm_key'
+CATEGORY_SERVICE_ACCOUNT = 'service_account'
+TARGET_SERVICE_ACCOUNT = 'service_account'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -42,12 +48,30 @@ PROXY_ALLOWLIST_CREATED = 'instance.proxy_allowlist.created'
 PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
 PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
 
+API_KEY_CREATED = 'api_key.created'
+API_KEY_DELETED = 'api_key.deleted'
+LLM_KEY_ROTATED = 'llm_key.rotated'
+
+SERVICE_ACCOUNT_CREATED = 'service_account.created'
+SERVICE_ACCOUNT_RENAMED = 'service_account.renamed'
+SERVICE_ACCOUNT_DISABLED = 'service_account.disabled'
+SERVICE_ACCOUNT_ENABLED = 'service_account.enabled'
+SERVICE_ACCOUNT_DELETED = 'service_account.deleted'
+SERVICE_ACCOUNT_SECRET_SET = 'service_account.secret.set'
+SERVICE_ACCOUNT_SECRET_DELETED = 'service_account.secret.deleted'
+SERVICE_ACCOUNT_GIT_CONNECTION_SET = 'service_account.git_connection.set'
+SERVICE_ACCOUNT_GIT_CONNECTION_DELETED = 'service_account.git_connection.deleted'
+
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
     TARGET_ORG_SECRET: frozenset({'name', 'value_version'}),
     TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
         {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
+    ),
+    TARGET_API_KEY: frozenset({'token_role', 'expires_at'}),
+    TARGET_SERVICE_ACCOUNT: frozenset(
+        {'name', 'provider', 'host', 'github_app_id', 'github_installation_id'}
     ),
 }
 
@@ -140,3 +164,37 @@ async def record_audit_event(
             'audit_event_write_failed',
             extra={'org_id': str(org_id) if org_id else None, 'user_id': user_id},
         )
+
+
+async def record_api_key_created(
+    request: Request,
+    *,
+    user_id: str,
+    org_id: UUID | None,
+    key_id: int,
+    name: str | None,
+    token_role: str | None,
+    expires_at: datetime | None,
+) -> None:
+    """Record that ``user_id`` created an API key, in the log of ``org_id``.
+
+    The key is identified by its id and name; its value is never passed here.
+    """
+    changes: list[dict[str, Any]] = [
+        {'field': 'token_role', 'old': None, 'new': token_role or FULL_ACCESS}
+    ]
+    if expires_at:
+        changes.append(
+            {'field': 'expires_at', 'old': None, 'new': expires_at.isoformat()}
+        )
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=API_KEY_CREATED,
+        category=CATEGORY_API_KEY,
+        target_type=TARGET_API_KEY,
+        target_id=str(key_id),
+        target_name=name or str(key_id),
+        changes=changes,
+    )

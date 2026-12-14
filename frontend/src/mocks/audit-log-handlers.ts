@@ -4,7 +4,8 @@ import type {
   AuditEventPage,
 } from "#/api/organization-service/audit-events.api";
 
-const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
+const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
+  Partial<AuditEvent>)[] = [
   { action: "org.secret.created", target_name: "STRIPE_KEY", changes: [] },
   {
     action: "org.secret.updated",
@@ -26,6 +27,38 @@ const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
     ],
   },
   { action: "org.secret.deleted", target_name: "OLD_TOKEN", changes: [] },
+  {
+    action: "service_account.created",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  {
+    action: "service_account.disabled",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  // A service account secret is named, and its value is never recorded.
+  {
+    action: "service_account.secret.set",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [{ field: "GITHUB_TOKEN" }],
+  },
+  {
+    action: "api_key.created",
+    category: "api_key",
+    target_type: "api_key",
+    target_name: "ci-deploy",
+    changes: [
+      { field: "token_role", old: null, new: "read_only" },
+      { field: "expires_at", old: null, new: "2027-03-01T00:00:00+00:00" },
+    ],
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);
@@ -35,7 +68,6 @@ const HOUR_MS = 60 * 60 * 1000;
 const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
   { length: 60 },
   (_, index) => ({
-    ...SAMPLES[index % SAMPLES.length],
     event_id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
     occurred_at: new Date(NEWEST - index * HOUR_MS).toISOString(),
     category: "secret",
@@ -51,6 +83,7 @@ const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
     ip: "203.0.113.9",
     user_agent: "Mozilla/5.0",
     source: "app",
+    ...SAMPLES[index % SAMPLES.length],
   }),
 );
 
