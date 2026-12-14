@@ -36,6 +36,9 @@ from openhands.app_server.app_conversation.app_conversation_router import (
     list_conversation_files,
     read_conversation_file,
 )
+from openhands.app_server.app_conversation.app_conversation_service_base import (
+    get_project_dir,
+)
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxStatus
 from tests.unit.app_server.test_app_conversation_router import (
@@ -395,25 +398,27 @@ class TestComputePlanPath:
             '/workspace/project/abc123/enterprise/.agents_tmp/PLAN.md'
         )
 
-    def test_matches_launch_compute(self):
-        """The router's resolver and the launch service agree on the path."""
-        from openhands.app_server.app_conversation.live_status_app_conversation_service import (
-            LiveStatusAppConversationService,
-        )
 
-        service = LiveStatusAppConversationService.__new__(
-            LiveStatusAppConversationService
-        )
-        project_dir = '/workspace/project/abc123/enterprise'
-        for provider in (
-            None,
-            ProviderType.GITHUB,
-            ProviderType.GITLAB,
-            ProviderType.AZURE_DEVOPS,
-        ):
-            assert service._compute_plan_path(project_dir, provider) == (
-                compute_plan_path(project_dir, provider)
-            )
+@pytest.mark.parametrize('grouped', [False, True])
+@pytest.mark.parametrize('selected_repository', [None, 'OpenHands/enterprise'])
+def test_plan_root_matches_launch_project_dir(grouped, selected_repository):
+    conversation_id = uuid4()
+    sandbox_working_dir = '/workspace/project'
+    launch_working_dir = (
+        f'{sandbox_working_dir}/{conversation_id.hex}'
+        if grouped
+        else sandbox_working_dir
+    )
+    ctx = _make_agent_server_context(
+        conversation_id,
+        working_dir=sandbox_working_dir,
+        selected_repository=selected_repository,
+        archive_workspace_path=launch_working_dir,
+    )
+
+    assert _select_root(ctx, None).path == get_project_dir(
+        launch_working_dir, selected_repository
+    )
 
 
 @pytest.mark.asyncio
