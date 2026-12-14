@@ -27,6 +27,7 @@ from pydantic import AnyUrl
 from redis.asyncio import Redis
 
 from server.auth.org_access import OrgNotUsableError, assert_org_usable_for_product
+from server.auth.terms_of_service import has_accepted_current_tos
 from server.constants import REQUIRE_VERIFIED_EMAILS
 from server.services.feature_flag_service import feature_flag_service
 from storage.org_member_store import OrgMemberStore
@@ -330,7 +331,7 @@ class ExternalMcpOAuth(OAuthProvider):
                 user is None
                 or user.is_disabled
                 or user.deletion_pending
-                or user.accepted_tos is None
+                or not has_accepted_current_tos(user.accepted_tos)
                 or (REQUIRE_VERIFIED_EMAILS and not user.email_verified)
             ):
                 return False
