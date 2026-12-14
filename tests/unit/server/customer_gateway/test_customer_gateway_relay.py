@@ -1,6 +1,7 @@
 """Relay + token endpoint through the real authorizer. Sandbox service and DB-backed store calls are
 stubbed at their module boundary; store behaviour itself is covered in tests/unit/storage."""
 
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -16,6 +17,9 @@ from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.customer_gateway import routes, service
 from server.customer_gateway.relay import InferenceRelay, RelayConfig
 from server.customer_gateway.tokens import mint_inference_token
+from server.llm_gateway import registry
+from server.llm_gateway.contract import CallContext
+from server.llm_gateway.openai_compatible import OpenAICompatibleGatewayClient
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
     MemberResolution,
@@ -34,6 +38,7 @@ GW = OrgGateway(
         'base_url': 'https://gw.customer.example/v1',
         'models': {'deepseek': 'deepseek/chat', 'sonnet': 'anthropic/sonnet'},
     },
+    kind='openai_compatible',
 )
 RES = MemberResolution(KEY, 'fp', 2, 5, frozenset({'deepseek'}))
 SB = dict(
@@ -70,14 +75,20 @@ def _token(**kw):
     return mint_inference_token(JWT, **a)
 
 
-def _client(upstream_seen, sandbox=SB, gw=GW, resolve=None, get_sandbox=None):
+def _ok(req):
+    return httpx.Response(
+        200,
+        stream=httpx.ByteStream(b'{"ok":true}'),
+        headers={'content-type': 'application/json'},
+    )
+
+
+def _client(
+    upstream_seen, sandbox=SB, gw=GW, resolve=None, get_sandbox=None, respond=_ok
+):
     def upstream(req):
         upstream_seen.append(req)
-        return httpx.Response(
-            200,
-            stream=httpx.ByteStream(b'{"ok":true}'),
-            headers={'content-type': 'application/json'},
-        )
+        return respond(req)
 
     relay = InferenceRelay(
         RelayConfig(),
@@ -244,6 +255,116 @@ async def test_models_sandbox_lookup_failure_is_retryable_not_denied():
     assert r.json()['error']['code'] == 'sandbox_status_unknown'
 
 
+async def test_models_lists_catalog_models_granted_to_the_member():
+    res = MemberResolution(KEY, 'fp', 2, 5, frozenset({'deepseek', 'retired'}))
+    c, patches = _client([], resolve=AsyncMock(return_value=res))
+    try:
+        r = await c.get(
+            '/api/customer-gateway/v1/models',
+            headers={'Authorization': f'Bearer {_token()}'},
+        )
+    finally:
+        for p in patches:
+            p.stop()
+    assert r.status_code == 200
+    assert r.json() == {
+        'object': 'list',
+        'data': [{'id': 'deepseek', 'object': 'model'}],
+    }
+
+
+class _OrgKeyDriver(OpenAICompatibleGatewayClient):
+    kind = 'org_key_test'
+
+    def _credential_headers(self, key):
+        return {**super()._credential_headers(key), 'x-org-key': 'org-secret-4242'}
+
+
+async def test_upstream_error_redacts_every_credential_header(monkeypatch):
+    monkeypatch.setitem(registry.DRIVERS, _OrgKeyDriver.kind, _OrgKeyDriver)
+
+    def echo_credentials(req):
+        return httpx.Response(
+            400,
+            json={
+                'error': f'bad org key {req.headers["x-org-key"]}',
+                'auth': req.headers['authorization'],
+                'key': KEY,
+            },
+        )
+
+    seen = []
+    r = await _post(
+        seen,
+        {'Authorization': f'Bearer {_token()}'},
+        gw=OrgGateway(ORG, 'gw', GW.config, kind=_OrgKeyDriver.kind),
+        respond=echo_credentials,
+    )
+    assert r.status_code == 400 and seen
+    assert 'org-secret-4242' not in r.text and KEY not in r.text
+    assert r.json() == {
+        'error': 'bad org key [redacted]',
+        'auth': '[redacted]',
+        'key': '[redacted]',
+    }
+
+
+class _GrantBlindDriver(OpenAICompatibleGatewayClient):
+    """A driver that forgets to check the member's grants."""
+
+    kind = 'grant_blind_test'
+
+    async def resolve_call_target(self, *, member_id, org_id, model, ctx):
+        everything = replace(
+            ctx.credential, allowed_models=frozenset(self.config.models)
+        )
+        return await super().resolve_call_target(
+            member_id=member_id,
+            org_id=org_id,
+            model=model,
+            ctx=CallContext(request_id=ctx.request_id, credential=everything),
+        )
+
+
+async def test_relay_enforces_grants_whatever_the_driver_checks(monkeypatch):
+    monkeypatch.setitem(registry.DRIVERS, _GrantBlindDriver.kind, _GrantBlindDriver)
+    seen = []
+    r = await _post(
+        seen,
+        {'Authorization': f'Bearer {_token()}'},
+        {'model': 'sonnet', 'messages': []},
+        gw=OrgGateway(ORG, 'gw', GW.config, kind=_GrantBlindDriver.kind),
+    )
+    assert r.status_code == 403, r.text
+    assert r.json()['error']['code'] == 'model_not_permitted'
+    assert not seen
+
+
+MISCONFIGURED = [
+    OrgGateway(ORG, 'gw', GW.config, kind='not_a_known_kind'),
+    OrgGateway(
+        ORG, 'gw', {**GW.config, 'base_url': 'ftp://gw.example/v1'}, kind=GW.kind
+    ),
+]
+
+
+@pytest.mark.parametrize('gw', MISCONFIGURED, ids=['unknown-kind', 'invalid-config'])
+async def test_misconfigured_gateway_is_a_typed_refusal(gw):
+    headers = {'Authorization': f'Bearer {_token()}'}
+    seen = []
+    chat = await _post(seen, headers, gw=gw)
+    c, patches = _client([], gw=gw)
+    try:
+        models = await c.get('/api/customer-gateway/v1/models', headers=headers)
+    finally:
+        for p in patches:
+            p.stop()
+    for r in (chat, models):
+        assert r.status_code == 403, r.text
+        assert r.json()['error']['code'] == 'gateway_misconfigured'
+    assert not seen
+
+
 async def test_model_not_permitted_for_member():
     seen = []
     r = await _post(
@@ -326,3 +447,11 @@ async def test_token_endpoint_responses_are_never_cacheable():
             pv=AsyncMock(side_effect=CustomerGatewayDenied('credential_disabled')),
         )
     )
+
+
+@pytest.mark.parametrize('gw', MISCONFIGURED, ids=['unknown-kind', 'invalid-config'])
+async def test_token_endpoint_refuses_a_misconfigured_gateway(gw):
+    r = await _token_endpoint(SimpleNamespace(**SB), gw=gw)
+    assert r.status_code == 409, r.text
+    assert 'misconfigured' in r.json()['detail']
+    _assert_no_store(r)
