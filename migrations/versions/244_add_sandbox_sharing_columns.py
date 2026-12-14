@@ -9,8 +9,8 @@ resolved no profile.
 that asked to share a sandbox had to start a new one. Existing rows stay NULL:
 they did not ask.
 
-Revision ID: 238
-Revises: 237
+Revision ID: 244
+Revises: 243
 Create Date: 2026-12-09
 """
 
@@ -19,8 +19,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '238'
-down_revision: str | None = '237'
+revision: str = '244'
+down_revision: str | None = '243'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -1,4 +1,4 @@
-"""Real-DB test for migration 238: the profile a sandbox was started with, and
+"""Real-DB test for migration 244: the profile a sandbox was started with, and
 whether a start task's launch fell back to a new sandbox."""
 
 from sqlalchemy import inspect, text
@@ -16,7 +16,7 @@ def test_upgrade_adds_nullable_columns_that_existing_rows_leave_empty(
 ):
     # Arrange
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '237'
+        test_database.server, test_database.name, 'downgrade', '243'
     )
     with engine.begin() as conn:
         conn.execute(
@@ -34,7 +34,7 @@ def test_upgrade_adds_nullable_columns_that_existing_rows_leave_empty(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '238'
+        test_database.server, test_database.name, 'upgrade', '244'
     )
 
     # Assert
@@ -54,7 +54,7 @@ def test_downgrade_drops_both_columns(
 ):
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '237'
+        test_database.server, test_database.name, 'downgrade', '243'
     )
 
     # Assert
