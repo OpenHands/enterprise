@@ -37,6 +37,7 @@ GW = OrgGateway(
         'models': {'deepseek': 'deepseek/chat'},
     },
     datetime(2026, 11, 14, tzinfo=UTC),
+    kind='openai_compatible',
 )
 SB = SimpleNamespace(
     id='sb1',
