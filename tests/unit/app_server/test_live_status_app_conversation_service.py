@@ -121,6 +121,7 @@ from openhands.sdk.settings import (
     OpenHandsAgentSettings,
     validate_agent_settings,
 )
+from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.tool import ClientToolSpec, Tool
 from openhands.sdk.workspace.remote.async_remote_workspace import AsyncRemoteWorkspace
@@ -6396,7 +6397,7 @@ class TestLiveStatusAppConversationService:
         self.mock_httpx_client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
-    @pytest.mark.usefixtures('public_skills_allowed')
+    @pytest.mark.parametrize('allow_public', [True, False])
     @pytest.mark.parametrize('selected_repository', [None, 'owner/repo'])
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
@@ -6409,6 +6410,9 @@ class TestLiveStatusAppConversationService:
         mock_conversation_info_class,
         mock_remote_workspace_class,
         selected_repository,
+        allow_public,
+        public_skills_allowed,
+        monkeypatch,
     ):
         self._arrange_start_app_conversation(
             uuid4(), mock_conversation_info_class, mock_remote_workspace_class
@@ -6434,7 +6438,25 @@ class TestLiveStatusAppConversationService:
             return_value=(LLM(model='gpt-4', api_key=SecretStr('test-key')), {})
         )
         self.service._resolve_registered_marketplaces = AsyncMock(return_value=[])
-        self.service.load_and_merge_all_skills = AsyncMock(return_value=[])
+        public_skills_allowed.return_value = allow_public
+        monkeypatch.setenv('EXTENSIONS_PATH', '/test/first-party')
+        self.mock_user.agent_settings = self.mock_user.agent_settings.model_copy(
+            update={
+                'agent_context': AgentContext(
+                    skills=[
+                        Skill(name='explicit', content='Explicit workspace guidance.'),
+                        Skill(
+                            name='cached-catalog',
+                            content='Previously resolved catalog guidance.',
+                            source='/test/first-party/skills/cached-catalog/SKILL.md',
+                        ),
+                    ]
+                )
+            }
+        )
+        self.service.load_and_merge_all_skills = AsyncMock(
+            return_value=[Skill(name='workspace', content='Workspace guidance.')]
+        )
         workspace = mock_remote_workspace_class.return_value
         workspace.working_dir = '/test/workspace'
         workspace.execute_command = AsyncMock(
@@ -6459,7 +6481,18 @@ class TestLiveStatusAppConversationService:
             ]
             == []
         )
+        assert (
+            self.service.load_and_merge_all_skills.call_args.kwargs['load_public']
+            is allow_public
+        )
         self.mock_httpx_client.post.assert_awaited_once()
+        payload = self.mock_httpx_client.post.call_args.kwargs['json']
+        context = payload['agent']['agent_context']
+        assert not context['load_public_skills']
+        expected = {'explicit', 'workspace'}
+        if allow_public:
+            expected.add('cached-catalog')
+        assert {skill['name'] for skill in context['skills']} == expected
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'

@@ -61,6 +61,7 @@ from openhands.app_server.utils.git import (
 )
 from openhands.app_server.utils.public_extension_policy import (
     instance_public_skills_enabled,
+    is_public_catalog_skill_source,
 )
 from openhands.sdk import Agent, LLMSummarizingCondenser
 from openhands.sdk.context import AgentContext
@@ -612,19 +613,25 @@ class AppConversationServiceBase(AppConversationService, ABC):
             disabled_set = set(disabled_skills)
             all_skills = [s for s in all_skills if s.name not in disabled_set]
 
-        # Update agent with skills
-        agent = self._create_agent_with_skills(agent, all_skills)
-        # A new conversation may re-use a sandbox from before the policy changed.
-        # Suppress SDK discovery there as well as in our app-server skills request.
+        # Preserve explicit and workspace skills while removing public catalog
+        # entries materialized by older versions of the settings loader.
         if agent.agent_context is not None and not load_public:
+            context = agent.agent_context
             agent = agent.model_copy(
                 update={
-                    'agent_context': agent.agent_context.model_copy(
-                        update={'load_public_skills': False}
+                    'agent_context': context.model_copy(
+                        update={
+                            'load_public_skills': False,
+                            'skills': [
+                                skill
+                                for skill in context.skills
+                                if not is_public_catalog_skill_source(skill.source)
+                            ],
+                        }
                     )
                 }
             )
-        return agent
+        return self._create_agent_with_skills(agent, all_skills)
 
     async def run_setup_scripts(
         self,
