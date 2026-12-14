@@ -12,6 +12,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     SandboxSpecInfo,
     SandboxSpecInfoPage,
+    spec_egress_group,
 )
 from openhands.app_server.services.injector import Injector
 from openhands.sdk.utils.models import DiscriminatedUnionMixin
@@ -74,6 +75,14 @@ class SandboxSpecService(ABC):
             raise SandboxError('No sandbox specs available!')
         return page.items[0]
 
+    async def has_egress_groups(self) -> bool:
+        """Whether any spec this service offers names an egress group (PRD-224).
+
+        Lets callers skip resolving a spec's group on deployments without any.
+        Only the runtime-api backed spec service can return True.
+        """
+        return False
+
     async def is_sandbox_spec_accessible(self, sandbox_spec_id: str) -> bool:
         """Whether a new sandbox may use, or an existing one be reused on, this spec.
 
@@ -133,16 +142,53 @@ async def resolve_sandbox_spec(
     sandbox_spec_service: SandboxSpecService,
     logger: logging.Logger,
     profile_spec_lookup: ProfileSpecLookup | None = None,
+    supports_egress_groups: bool = False,
+    profile_spec_fallback: bool = False,
 ) -> SandboxSpecInfo:
     """Return the SandboxSpecInfo to use for a new sandbox.
 
     Resolution order:
     1. ``sandbox_spec_id`` (caller-explicit) — not found is a hard error.
     2. ``profile_spec_lookup()`` (the Agent Profile's sandbox spec), awaited
-       only when no explicit spec was given — if missing, log a warning and
-       fall through.
-    3. System default (first spec returned by the service).
+       only when no explicit spec was given — a spec the profile assigns that
+       no longer resolves is refused (422, ``agent_profile_spec_unavailable``),
+       never replaced by the default. ``profile_spec_fallback`` keeps the
+       behavior from before egress groups instead (warn, then the default);
+       pass it only for a backend known unable to apply egress groups
+       (``SandboxService.egress_group_support is False``).
+    3. System default (first spec returned by the service), when the profile
+       assigns none.
+
+    A spec that names an egress group (PRD-224) is refused unless the caller's
+    backend can honor it (``supports_egress_groups``; only the runtime-api
+    backend can). The refusal comes before anything is allocated, and there is
+    no fallback to another, less restricted spec.
     """
+    spec = await _resolve_sandbox_spec(
+        sandbox_spec_id,
+        sandbox_spec_service,
+        logger,
+        profile_spec_lookup,
+        profile_spec_fallback,
+    )
+    group = spec_egress_group(spec)
+    if group and not supports_egress_groups:
+        raise SandboxError(
+            f'Sandbox spec {spec.id!r} names egress group {group!r}, but this '
+            'sandbox backend cannot apply egress groups. Egress groups need the '
+            'Kubernetes runtime-api backend.',
+            status_code=409,
+        )
+    return spec
+
+
+async def _resolve_sandbox_spec(
+    sandbox_spec_id: str | None,
+    sandbox_spec_service: SandboxSpecService,
+    logger: logging.Logger,
+    profile_spec_lookup: ProfileSpecLookup | None,
+    profile_spec_fallback: bool,
+) -> SandboxSpecInfo:
     if sandbox_spec_id is not None:
         spec = await sandbox_spec_service.get_sandbox_spec(sandbox_spec_id)
         if spec is None:
@@ -154,11 +200,38 @@ async def resolve_sandbox_spec(
         spec = await sandbox_spec_service.get_sandbox_spec(profile_spec_id)
         if spec is not None:
             return spec
-        logger.warning(
-            'Agent profile sandbox spec %r not found; falling back.',
-            profile_spec_id,
-        )
+        if profile_spec_fallback:
+            # A backend that cannot apply egress groups: the lost spec cannot
+            # have given this launch a group, so keep the old fallback.
+            logger.warning(
+                'Agent profile sandbox spec %r not found; falling back.',
+                profile_spec_id,
+            )
+            return await sandbox_spec_service.get_default_sandbox_spec()
+        # The assigned spec may have named an egress group (PRD-224): never
+        # put the launch on the default instead.
+        logger.warning('Agent profile sandbox spec %r not found.', profile_spec_id)
+        raise agent_profile_spec_unavailable(profile_spec_id)
     return await sandbox_spec_service.get_default_sandbox_spec()
+
+
+def agent_profile_spec_unavailable(spec_id: str) -> SandboxError:
+    """The refusal for an Agent Profile whose assigned sandbox spec no longer
+    resolves for the caller: deleted, renamed, or not shared with the org.
+
+    422 with the same ``detail`` the profile sandbox start route has always
+    returned, so every launch path reports it alike.
+    """
+    return SandboxError(
+        {
+            'code': 'agent_profile_sandbox_spec_unavailable',
+            'message': (
+                f'Sandbox spec {spec_id!r} of the selected Agent Profile is not '
+                'available. Choose another sandbox spec for the profile.'
+            ),
+        },
+        status_code=422,
+    )
 
 
 def agent_profile_spec_lookup(

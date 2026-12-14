@@ -51,11 +51,13 @@ import {
   SuperAdminUserMemberships,
   USER_TABLE_CELL_CLASS_NAME,
 } from "./super-admin-chrome";
+import { DirectoryUuid } from "./directory-uuid";
 import { SuperAdminDashboard } from "./super-admin-dashboard";
 import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
 import { OrgSandboxSpecLimitsSetting } from "./org-sandbox-spec-limits-setting";
+import { InstanceGitLabRelaySetting } from "./instance-gitlab-relay-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
 import { CreatePasswordUserModal } from "./create-password-user-modal";
@@ -225,19 +227,23 @@ export function SuperAdminOrganizations() {
             key: "name",
             header: t(I18nKey.ORG$ORGANIZATION_NAME),
             className: "w-[28%]",
-            render: (row) =>
-              canViewOrg(row.id, row.isPersonal === true) ? (
-                <button
-                  type="button"
-                  data-testid={`super-admin-org-open-${row.id}`}
-                  className="block max-w-full truncate text-left hover:underline"
-                  onClick={() => viewOrg(row.id, row.name)}
-                >
-                  {row.name}
-                </button>
-              ) : (
-                <span className="block truncate">{row.name}</span>
-              ),
+            render: (row) => (
+              <div className="min-w-0">
+                {canViewOrg(row.id, row.isPersonal === true) ? (
+                  <button
+                    type="button"
+                    data-testid={`super-admin-org-open-${row.id}`}
+                    className="block max-w-full truncate text-left hover:underline"
+                    onClick={() => viewOrg(row.id, row.name)}
+                  >
+                    {row.name}
+                  </button>
+                ) : (
+                  <span className="block truncate">{row.name}</span>
+                )}
+                <DirectoryUuid uuid={row.id} />
+              </div>
+            ),
           },
           {
             key: "members",
@@ -506,7 +512,12 @@ export function SuperAdminUsers() {
             key: "name",
             header: t(I18nKey.SUPER_ADMIN$COL_NAME),
             className: cn("w-[20%]", USER_TABLE_CELL_CLASS_NAME),
-            render: (row) => <span className="block truncate">{row.name}</span>,
+            render: (row) => (
+              <div className="min-w-0">
+                <span className="block truncate">{row.name}</span>
+                {!row.isPendingInvite && <DirectoryUuid uuid={row.id} />}
+              </div>
+            ),
           },
           {
             key: "email",
@@ -979,6 +990,7 @@ export function SuperAdminInstance() {
           {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH_HINT)}
         </p>
       </div>
+      <InstanceGitLabRelaySetting />
     </div>
   );
 }

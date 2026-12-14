@@ -17,6 +17,7 @@ import httpx
 import pytest
 from docker.errors import APIError, DockerException, NotFound
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.errors import (
     AuthError,
@@ -197,6 +198,40 @@ def service(
     db_session,
 ):
     """Create DockerSandboxService instance for testing."""
+    return DockerSandboxService(
+        sandbox_spec_service=mock_sandbox_spec_service,
+        user_context=mock_user_context,
+        db_session=db_session,
+        container_name_prefix='oh-test-',
+        host_port=3000,
+        container_url_pattern='http://localhost:{port}',
+        mounts=[
+            VolumeMount(host_path='/tmp/test', container_path='/workspace', mode='rw')
+        ],
+        exposed_ports=[
+            ExposedPort(
+                name=AGENT_SERVER, description='Agent server', container_port=8000
+            ),
+            ExposedPort(name=VSCODE, description='VSCode server', container_port=8001),
+        ],
+        health_check_path='/health',
+        httpx_client=mock_httpx_client,
+        max_num_sandboxes=3,
+        docker_client=mock_docker_client,
+    )
+
+
+@pytest.fixture
+def service_on_mocked_session(
+    mock_sandbox_spec_service,
+    mock_httpx_client,
+    mock_docker_client,
+    mock_user_context,
+):
+    """``service`` on a mocked AsyncSession instead of a test database, for a
+    test that only needs the start path to add and flush its row."""
+    db_session = MagicMock(spec=AsyncSession)
+    db_session.flush = AsyncMock()
     return DockerSandboxService(
         sandbox_spec_service=mock_sandbox_spec_service,
         user_context=mock_user_context,
@@ -2281,6 +2316,43 @@ class TestDockerSandboxServiceOwnership:
             'profile-image'
         )
         mock_sandbox_spec_service.get_default_sandbox_spec.assert_not_called()
+
+    @patch('openhands.app_server.sandbox.docker_sandbox_service.base62.encodebytes')
+    @patch('os.urandom')
+    async def test_start_sandbox_falls_back_from_a_missing_profile_image(
+        self,
+        mock_urandom,
+        mock_encodebytes,
+        service_on_mocked_session,
+        mock_sandbox_spec_service,
+        mock_running_container,
+    ):
+        """Docker cannot apply egress groups (PRD-224), so a profile image that
+        no longer resolves keeps the old fallback to the default."""
+        service = service_on_mocked_session
+        mock_urandom.side_effect = [b'container_id', b'session_key']
+        mock_encodebytes.side_effect = ['test_container_id', 'test_session_key']
+        service.docker_client.containers.run.return_value = mock_running_container
+        mock_sandbox_spec_service.get_sandbox_spec.return_value = None
+
+        with (
+            patch.object(service, '_find_unused_port', side_effect=[12345, 12346]),
+            patch.object(service, 'pause_old_sandboxes', return_value=[]),
+        ):
+            await service.start_sandbox(
+                profile_sandbox=AgentProfileSandboxSpec(spec_id='retired-image')
+            )
+
+        assert type(service).egress_group_support is False
+        mock_sandbox_spec_service.get_sandbox_spec.assert_called_once_with(
+            'retired-image'
+        )
+        mock_sandbox_spec_service.get_default_sandbox_spec.assert_called_once()
+        service.docker_client.containers.run.assert_called_once()
+        # The row records the default spec, on the mocked session.
+        stored = service.db_session.add.call_args.args[0]
+        assert stored.sandbox_spec_id == 'test-image:latest'
+        service.db_session.flush.assert_awaited_once()
 
     @pytest.mark.parametrize(
         ('profile_sandbox', 'expected_lookup'),

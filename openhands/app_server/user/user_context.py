@@ -167,6 +167,10 @@ class UserContext(ABC):
         """
         return ProviderConnections()
 
+    def check_provider_token(self, provider: ProviderType) -> None:
+        """Report a known refresh failure for a missing provider token."""
+        return None
+
     async def get_provider_handler(
         self, git_provider_id: int | None = None
     ) -> ProviderHandler:

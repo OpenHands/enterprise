@@ -350,6 +350,18 @@ export const useSetOrgSandboxSpecsEnabled = () =>
     configFlags: ["enable_org_sandbox_specs"],
   });
 
+/**
+ * Writes the switch of the ``ENABLE_GITLAB_RELAY`` database flag. On its own
+ * it enables no organization: the organizations are added one at a time
+ * through ``/api/admin/gitlab-relay``. No web-client config flag follows it.
+ */
+export const useSetGitLabRelayEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_GITLAB_RELAY",
+    description: "Enable GitLab HTTPS Relay (beta) for chosen organizations",
+    configFlags: [],
+  });
+
 /** Writes the ``ENABLE_AUDIT_LOG`` database flag. */
 export const useSetAuditLogEnabled = () =>
   useSetInstanceFeatureFlag({

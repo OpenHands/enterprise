@@ -19,7 +19,7 @@ export interface SuperAdminListParams {
 /** The largest page the backend serves. */
 export const SUPER_ADMIN_MAX_PAGE_SIZE = 100;
 
-function listQuery(
+export function listQuery(
   { page = 1, limit = 20, q }: SuperAdminListParams,
   extra: Record<string, boolean | undefined> = {},
 ) {

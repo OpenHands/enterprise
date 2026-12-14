@@ -4,6 +4,7 @@ import OrgProfilesService, {
 } from "#/api/organization-service/org-profiles-service.api";
 import { ORG_LLM_PROFILES_QUERY_KEY } from "#/hooks/query/use-org-llm-profiles";
 import { LLM_PROFILES_QUERY_KEY } from "#/hooks/query/use-llm-profiles";
+import { AGENT_PROFILES_QUERY_KEY } from "#/hooks/query/use-agent-profiles";
 import { SETTINGS_QUERY_KEYS } from "#/hooks/query/query-keys";
 
 // The chat-layer switch button and /model command read the personal
@@ -52,7 +53,12 @@ export function useDeleteOrgLlmProfile(orgId: string | null | undefined) {
     },
     onSuccess: () => {
       invalidateProfileCaches(queryClient, orgId);
+      // The delete moves personal agent profiles that used this profile to
+      // the organization's default LLM profile.
+      queryClient.invalidateQueries({ queryKey: [AGENT_PROFILES_QUERY_KEY] });
     },
+    // The delete dialog shows the error itself.
+    meta: { disableToast: true },
   });
 }
 

@@ -14,7 +14,7 @@ from typing import Literal, cast, get_args
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from openhands.app_server.app_conversation.live_status_app_conversation_service import (
     SECRET_LOOKUP_PATH,
@@ -25,10 +25,13 @@ from openhands.app_server.utils.auth import secrets_equal
 from openhands.app_server.utils.env_var_validation import validate_env_var_name
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.services.secret_lookup_service import (
+    CONSUMER_CLAIM,
     DEFAULT_TTL_SECONDS,
     MAX_NAMES,
     MAX_TTL_SECONDS,
+    SecretLookupConsumer,
     SecretLookupKind,
+    bind_gitlab_provider_target,
     is_active_org_member,
     resolve_secret_names,
     sandbox_secret_lookup_url,
@@ -424,9 +427,14 @@ class SecretLookupsRequest(BaseModel):
 
     names: list[str] = Field(min_length=1, max_length=MAX_NAMES)
     ttl_seconds: int = Field(default=DEFAULT_TTL_SECONDS, ge=1, le=MAX_TTL_SECONDS)
-    # For the audit log only.
+    # Legacy request metadata retained for compatibility with callers.
     purpose: str | None = Field(default=None, max_length=64)
     automation_id: str | None = Field(default=None, max_length=64)
+    # Who will redeem GitLab provider references (OHE-4328): the automations
+    # service itself, or the agent server of ``sandbox_id``. Without it,
+    # references are unbound and keep the existing GitLab policy.
+    automation_consumer: SecretLookupConsumer | None = None
+    sandbox_id: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator('names')
     @classmethod
@@ -435,12 +443,23 @@ class SecretLookupsRequest(BaseModel):
             validate_env_var_name(name, field_name='secret name')
         return list(dict.fromkeys(names))
 
+    @model_validator(mode='after')
+    def validate_consumer(self) -> 'SecretLookupsRequest':
+        if (self.automation_consumer == 'sandbox') != (self.sandbox_id is not None):
+            raise ValueError(
+                'sandbox_id is required with automation_consumer "sandbox" '
+                'and not allowed otherwise'
+            )
+        return self
+
 
 class SecretLookupReference(BaseModel):
     """A reference to one secret: send ``headers`` to the lookup URL."""
 
     kind: SecretLookupKind
     provider: str | None = None
+    # Set only on a reference bound to its redeemer (OHE-4328).
+    consumer: SecretLookupConsumer | None = None
     headers: dict[str, str]
 
 
@@ -452,6 +471,9 @@ class SecretLookupsResponse(BaseModel):
     expires_at: datetime
     secrets: dict[str, SecretLookupReference]
     missing: list[str]
+    # Echoes ``automation_consumer``: this server understood the binding. A
+    # server that predates it omits the field, and its references are unbound.
+    consumer_binding: SecretLookupConsumer | None = None
 
 
 jwt_dependency = depends_jwt_service()
@@ -481,6 +503,12 @@ async def create_secret_lookups(
     token, unless a custom secret has that exact name. Names that resolve to
     nothing are listed in ``missing``.
 
+    With ``automation_consumer``, each provider-backed GitLab reference (a
+    GitLab provider type or a GitLab named OAuth secret) is also signed with
+    its redeemer (OHE-4328): ``service`` must present the service key when it
+    redeems, ``sandbox`` the session key of ``sandbox_id``. Other references
+    are signed as before.
+
     Errors:
         401: the service key is missing or wrong.
         404: the user does not exist or is disabled, or is not an active member
@@ -488,7 +516,7 @@ async def create_secret_lookups(
         503: service authentication is not configured, or sandboxes have no
             URL to reach the lookup endpoint.
     """
-    service_id = await validate_service_api_key(x_service_api_key)
+    await validate_service_api_key(x_service_api_key)
 
     # Only an active membership of an active user gets references, and the
     # lookup handler checks the same rule again for each redemption. A missing
@@ -514,34 +542,39 @@ async def create_secret_lookups(
     user_auth = await user_auth_for_org(principal_id, org_id)
     targets, missing = await resolve_secret_names(user_auth, request.names)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=request.ttl_seconds)
-    references = {
-        name: SecretLookupReference(
+    consumer = request.automation_consumer
+    references: dict[str, SecretLookupReference] = {}
+    bound_count = 0
+    for name, target in targets.items():
+        signed = await bind_gitlab_provider_target(
+            target, consumer, sandbox_id=request.sandbox_id
+        )
+        is_bound = CONSUMER_CLAIM in signed.claims
+        if is_bound:
+            bound_count += 1
+        references[name] = SecretLookupReference(
             kind=target.kind,
             provider=target.provider,
+            consumer=consumer if is_bound else None,
             headers={
                 'X-Access-Token': sign_secret_lookup(
                     jwt_service,
                     user_id=principal_id,
                     org_id=org_id,
-                    target=target,
+                    target=signed,
                     ttl_seconds=request.ttl_seconds,
                 )
             },
         )
-        for name, target in targets.items()
-    }
 
     logger.info(
         'service:secret_lookups_signed',
         extra={
-            'service_id': service_id,
             'user_id': principal_id,
             'org_id': str(org_id),
-            'secret_names': sorted(references),
-            'missing': missing,
-            'ttl_seconds': request.ttl_seconds,
-            'purpose': request.purpose,
-            'automation_id': request.automation_id,
+            'secret_count': len(references),
+            'missing_count': len(missing),
+            'bound_count': bound_count,
         },
     )
 
@@ -551,6 +584,7 @@ async def create_secret_lookups(
         expires_at=expires_at,
         secrets=references,
         missing=missing,
+        consumer_binding=consumer,
     )
 
 

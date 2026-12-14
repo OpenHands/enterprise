@@ -1470,6 +1470,21 @@ class TestSoftDelete:
         assert await service.delete_app_conversation_info(uuid4()) is False
 
     @pytest.mark.asyncio
+    async def test_only_soft_deleted_conversations_read_as_deleted(
+        self,
+        service: SQLAppConversationInfoService,
+        sample_conversation_info: AppConversationInfo,
+    ):
+        cid = sample_conversation_info.id
+        assert await service.is_app_conversation_deleted(cid) is False
+
+        await service.save_app_conversation_info(sample_conversation_info)
+        assert await service.is_app_conversation_deleted(cid) is False
+
+        assert await service.delete_app_conversation_info(cid) is True
+        assert await service.is_app_conversation_deleted(cid) is True
+
+    @pytest.mark.asyncio
     async def test_resave_does_not_resurrect_soft_deleted(
         self,
         service: SQLAppConversationInfoService,

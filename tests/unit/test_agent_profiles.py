@@ -43,6 +43,7 @@ from openhands.sdk.profiles import (
     find_referrers,
     save_profile_preserving_identity,
 )
+from server.verified_models.verified_model_service import StoredVerifiedModel
 from storage.org import Org
 from storage.org_mcp_servers import OrgMcpServer, dump_org_mcp_servers
 from storage.org_member import OrgMember
@@ -793,6 +794,39 @@ async def _set_title_llm_profile(async_session_maker, org_id, name):
         await session.commit()
 
 
+async def _set_llm_profiles(async_session_maker, org_id, names, active):
+    """Replace the org's LLM profiles with copies of the seeded ``Default``."""
+    async with async_session_maker() as session:
+        org = (
+            (await session.execute(select(Org).where(Org.id == org_id)))
+            .scalars()
+            .first()
+        )
+        llm = org.llm_profiles['profiles']['Default']
+        org.llm_profiles = {
+            'profiles': {name: llm for name in names},
+            'active': active,
+        }
+        await session.commit()
+
+
+async def _save_personal_profile(name, llm_profile_ref):
+    await save_agent_profile(
+        name=name,
+        body={'llm_profile_ref': llm_profile_ref},
+        scope='personal',
+        effective_org_id=ORG_ID,
+        user_id=str(USER_ID),
+    )
+
+
+async def _personal_llm_profile_ref(name):
+    detail = await get_agent_profile(
+        name=name, scope='personal', effective_org_id=ORG_ID, user_id=str(USER_ID)
+    )
+    return detail.profile.llm_profile_ref
+
+
 class TestLLMProfileFKGuard:
     @pytest.mark.asyncio
     async def test_delete_clears_member_title_profile_pointer(
@@ -822,6 +856,69 @@ class TestLLMProfileFKGuard:
             await delete_profile(org_id=org_id, name='Default', user_id=str(USER_ID))
         assert exc.value.status_code == 409
         assert 'reviewer' in str(exc.value.detail)
+
+    @pytest.mark.asyncio
+    async def test_delete_moves_personal_agent_profiles_to_default_llm_profile(
+        self, async_session_maker, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange
+        org_id = patch_org_profile_routes
+        # A saved LLM profile name is not held to the agent profile name
+        # pattern, so the default may contain a space.
+        await _set_llm_profiles(
+            async_session_maker, org_id, ['retired', 'Team default'], 'Team default'
+        )
+        await _save_personal_profile('mine', llm_profile_ref='retired')
+
+        # Act
+        await delete_profile(org_id=org_id, name='retired', user_id=str(USER_ID))
+
+        # Assert
+        assert await _personal_llm_profile_ref('mine') == 'Team default'
+
+    @pytest.mark.asyncio
+    async def test_delete_moves_personal_agent_profiles_to_live_default_llm_profile(
+        self, async_session_maker, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange: no stored profile is left to be the default, but the
+        # deployment serves a live ``Default``.
+        org_id = patch_org_profile_routes
+        await _set_llm_profiles(async_session_maker, org_id, ['retired'], 'retired')
+        async with async_session_maker() as session:
+            session.add(
+                StoredVerifiedModel(
+                    model_name='managed-default',
+                    provider='openhands',
+                    is_enabled=True,
+                    is_verified=True,
+                    is_free=True,
+                    is_default=True,
+                )
+            )
+            await session.commit()
+        await _save_personal_profile('mine', llm_profile_ref='retired')
+
+        # Act
+        await delete_profile(org_id=org_id, name='retired', user_id=str(USER_ID))
+
+        # Assert
+        assert await _personal_llm_profile_ref('mine') == 'Default'
+
+    @pytest.mark.asyncio
+    async def test_delete_refused_when_personal_agent_profiles_have_no_default_left(
+        self, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange: the seeded org's only LLM profile is its default.
+        org_id = patch_org_profile_routes
+        await _save_personal_profile('mine', llm_profile_ref='Default')
+
+        # Act
+        with pytest.raises(HTTPException) as exc:
+            await delete_profile(org_id=org_id, name='Default', user_id=str(USER_ID))
+
+        # Assert
+        assert exc.value.status_code == 409
+        assert 'Set another LLM profile as the default first' in exc.value.detail
 
     @pytest.mark.asyncio
     async def test_rename_cascades_to_agent_profile_ref(

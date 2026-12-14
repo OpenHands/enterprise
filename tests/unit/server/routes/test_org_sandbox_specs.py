@@ -614,6 +614,110 @@ async def test_delete_removes_the_spec_and_its_access_rule(
         assert await session.get(StoredSandboxSpecAccess, 'team') is None
 
 
+async def _org_spec_a_super_admin_grouped(client, runtime_api, org) -> None:
+    with acting_as(org_role='admin'):
+        created = await client.post(base(org.id), json=BODY)
+    assert created.status_code == 201, created.text
+    runtime_api.state.egress_groups = ['restricted']
+    with acting_as(super_role='admin'):
+        grouped = await client.put(
+            f'{ADMIN_BASE}/team', json=fields(count=0, egress_group='restricted')
+        )
+    assert grouped.status_code == 200, grouped.text
+
+
+async def test_an_org_admin_cannot_delete_a_grouped_spec(
+    client, runtime_api, create_org, async_session_maker
+):
+    # Arrange: deleting would let the stable name come back without the group.
+    org = create_org()
+    await _org_spec_a_super_admin_grouped(client, runtime_api, org)
+
+    # Act
+    with acting_as(org_role='admin'):
+        resp = await client.delete(f'{base(org.id)}/team')
+
+    # Assert
+    assert resp.status_code == 409
+    assert 'restricted' in resp.json()['detail']
+    assert 'Super Admin' in resp.json()['detail']
+    assert runtime_api.state.configs['team']['egress_group'] == 'restricted'
+    async with async_session_maker() as session:
+        assert await session.get(StoredSandboxSpecAccess, 'team') is not None
+
+
+async def test_an_org_admin_deletes_the_spec_once_its_group_is_removed(
+    client, runtime_api, create_org, async_session_maker
+):
+    # Arrange
+    org = create_org()
+    await _org_spec_a_super_admin_grouped(client, runtime_api, org)
+    with acting_as(super_role='admin'):
+        ungrouped = await client.put(f'{ADMIN_BASE}/team', json=fields(count=0))
+    assert ungrouped.status_code == 200, ungrouped.text
+
+    # Act
+    with acting_as(org_role='admin'):
+        resp = await client.delete(f'{base(org.id)}/team')
+
+    # Assert
+    assert resp.status_code == 204
+    assert 'team' not in runtime_api.state.configs
+    async with async_session_maker() as session:
+        assert await session.get(StoredSandboxSpecAccess, 'team') is None
+
+
+async def test_the_group_is_read_from_runtime_api_on_every_delete(
+    client, runtime_api, create_org
+):
+    # Arrange: the group is set in runtime-api after anything Enterprise saw.
+    org = create_org()
+    with acting_as(org_role='admin'):
+        await client.post(base(org.id), json=BODY)
+        await client.get(base(org.id))
+    runtime_api.state.configs['team']['egress_group'] = 'restricted'
+
+    # Act
+    with acting_as(org_role='admin'):
+        resp = await client.delete(f'{base(org.id)}/team')
+
+    # Assert
+    assert resp.status_code == 409
+    assert 'team' in runtime_api.state.configs
+
+
+async def test_another_org_still_gets_not_found_for_a_grouped_spec(
+    client, runtime_api, create_org
+):
+    # Arrange
+    owner, other = create_org(), create_org()
+    await _org_spec_a_super_admin_grouped(client, runtime_api, owner)
+
+    # Act
+    with acting_as(org_role='admin'):
+        resp = await client.delete(f'{base(other.id)}/team')
+
+    # Assert: ownership is checked first, so the group is not disclosed.
+    assert resp.status_code == 404
+    assert 'team' in runtime_api.state.configs
+
+
+async def test_a_super_admin_can_still_delete_a_grouped_spec(
+    client, runtime_api, create_org
+):
+    # Arrange
+    org = create_org()
+    await _org_spec_a_super_admin_grouped(client, runtime_api, org)
+
+    # Act
+    with acting_as(super_role='admin'):
+        resp = await client.delete(f'{ADMIN_BASE}/team')
+
+    # Assert
+    assert resp.status_code == 204
+    assert 'team' not in runtime_api.state.configs
+
+
 async def test_super_admins_are_not_limited(client, runtime_api):
     # Arrange
     await set_limits(client, max_specs=0, max_warm_instances=1, max_cpu='2')

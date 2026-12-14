@@ -44,6 +44,10 @@ from server.constants import (
     is_in_cluster_url,
 )
 from server.routes.org_models import OrgUpdate, OrphanedUserError
+from storage.agent_profile_resolution import (
+    check_org_default_provider_connection,
+    org_default_provider_connection_id,
+)
 from storage.daily_sandbox_usage import DailySandboxUsage
 from storage.database import a_session_maker
 from storage.lite_llm_manager import (
@@ -191,22 +195,7 @@ class OrgStore:
             to_update AS (
                 SELECT
                     id,
-                    category,
-                    jsonb_set(
-                        jsonb_set(
-                            settings,
-                            '{condenser}',
-                            CASE
-                                WHEN jsonb_typeof(settings -> 'condenser') = 'object'
-                                    THEN settings -> 'condenser'
-                                ELSE '{"condenser_kind":"llm_summarizing"}'::jsonb
-                            END,
-                            true
-                        ),
-                        '{condenser,max_tokens}',
-                        to_jsonb(CAST(:max_tokens AS integer)),
-                        true
-                    ) AS new_settings
+                    category
                 FROM classified
                 WHERE category IN ('applicable', 'malformed_applicable')
                   AND (
@@ -218,10 +207,33 @@ class OrgStore:
                     ) IS NULL)
                   )
             ),
+            -- Only the condenser subtree is written, built from the target
+            -- row itself: under READ COMMITTED an UPDATE that waited on a
+            -- concurrent writer evaluates SET against the row it committed, so
+            -- the rest of agent_settings (e.g. an unlinked provider connection)
+            -- is never replaced by the snapshot ``candidate`` read.
             updated AS (
                 UPDATE org AS o
                 SET
-                    agent_settings = to_update.new_settings::json,
+                    agent_settings = jsonb_set(
+                        COALESCE(o.agent_settings::jsonb, '{}'::jsonb),
+                        '{condenser}',
+                        CASE
+                            WHEN jsonb_typeof(o.agent_settings::jsonb -> 'condenser')
+                                = 'object'
+                                THEN jsonb_set(
+                                    o.agent_settings::jsonb -> 'condenser',
+                                    '{max_tokens}',
+                                    to_jsonb(CAST(:max_tokens AS integer)),
+                                    true
+                                )
+                            ELSE jsonb_build_object(
+                                'condenser_kind', 'llm_summarizing',
+                                'max_tokens', CAST(:max_tokens AS integer)
+                            )
+                        END,
+                        true
+                    )::json,
                     updated_at = now()
                 FROM to_update
                 WHERE o.id = to_update.id
@@ -653,8 +665,32 @@ class OrgStore:
 
         org_kwargs = dict(org_kwargs)
 
+        # Pop the diff-style kwargs before the setattr loop — otherwise
+        # ``hasattr(org, 'agent_settings')`` is True and the loop would
+        # *overwrite* the JSON column instead of deep-merging into it.
+        agent_settings_diff = (
+            update_data.agent_settings_diff
+            if update_data is not None
+            else org_kwargs.pop('agent_settings_diff', None)
+        )
+        conversation_settings_diff = (
+            update_data.conversation_settings_diff
+            if update_data is not None
+            else org_kwargs.pop('conversation_settings_diff', None)
+        )
+
         async with a_session_maker() as session:
-            result = await session.execute(select(Org).filter(Org.id == org_id))
+            query = select(Org).filter(Org.id == org_id)
+            if agent_settings_diff is not None:
+                # ``agent_settings`` is rewritten whole from the row read here,
+                # so read it under the row lock the provider-connection router
+                # holds: a concurrent unlink and connection delete then either
+                # commits first and is read back, or waits for this write and
+                # is checked against it. Without the lock an unrelated edit (or
+                # the version repair) could write back a link read before the
+                # unlink.
+                query = query.with_for_update()
+            result = await session.execute(query)
             org = result.scalars().first()
             if not org:
                 return None
@@ -664,29 +700,20 @@ class OrgStore:
             if 'id' in org_kwargs:
                 org_kwargs.pop('id')
 
-            # Pop the diff-style kwargs before the setattr loop — otherwise
-            # ``hasattr(org, 'agent_settings')`` is True and the loop would
-            # *overwrite* the JSON column instead of deep-merging into it.
-            agent_settings_diff = (
-                update_data.agent_settings_diff
-                if update_data is not None
-                else org_kwargs.pop('agent_settings_diff', None)
-            )
-            conversation_settings_diff = (
-                update_data.conversation_settings_diff
-                if update_data is not None
-                else org_kwargs.pop('conversation_settings_diff', None)
-            )
             for key, value in org_kwargs.items():
                 if hasattr(org, key):
                     setattr(org, key, value)
 
             if agent_settings_diff is not None:
+                previous_connection_id = org_default_provider_connection_id(
+                    org.agent_settings
+                )
                 org.agent_settings = OrgStore._merge_and_validate_settings(
                     org.agent_settings,
                     agent_settings_diff,
                     OpenHandsAgentSettings,
                 ).model_dump(mode='json', exclude_unset=True)
+                check_org_default_provider_connection(org, previous_connection_id)
 
             if conversation_settings_diff is not None:
                 org.conversation_settings = OrgStore._merge_and_validate_settings(

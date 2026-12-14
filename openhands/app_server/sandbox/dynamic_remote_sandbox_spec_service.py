@@ -19,6 +19,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
     RemoteSandboxSpecInfo,
     SandboxSpecInfo,
     SandboxSpecInfoPage,
+    spec_egress_group,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
@@ -86,6 +87,8 @@ class DynamicRemoteSandboxSpecService(SandboxSpecService):
                     config.get('run_as_group'), DEFAULT_RUN_AS_GROUP
                 ),
                 fs_group=_default_if_none(config.get('fs_group'), DEFAULT_FS_GROUP),
+                # Absent from runtime-api versions without egress groups.
+                egress_group=config.get('egress_group') or None,
             )
             specs.append(spec)
             name_to_spec[config['name']] = spec
@@ -123,6 +126,9 @@ class DynamicRemoteSandboxSpecService(SandboxSpecService):
             (s for s in matches if s.id == self.default_spec_name),
             matches[0] if matches else None,
         )
+
+    async def has_egress_groups(self) -> bool:
+        return any(spec_egress_group(spec) for spec in await self._fetch_specs())
 
     async def get_default_sandbox_spec(self) -> SandboxSpecInfo:
         specs = await self._fetch_specs()

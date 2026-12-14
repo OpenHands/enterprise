@@ -476,3 +476,141 @@ async def test_a_sandbox_that_is_not_a_test_cannot_be_stopped(
 
     assert resp.status_code == 422
     assert runtime_api.state.runtimes['abc123']['status'] == 'running'
+
+
+# --- Named egress groups (PRD-224) -----------------------------------------
+
+GROUPED = {**BODY, 'count': 0, 'egress_group': 'restricted'}
+
+
+async def test_egress_groups_lists_the_runtime_api_catalog(
+    client, as_super_admin, runtime_api
+):
+    runtime_api.state.egress_groups = ['restricted', 'partner-apis']
+
+    resp = await client.get(f'{BASE}/egress-groups')
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        'supported': True,
+        'groups': ['restricted', 'partner-apis'],
+        'label_key': 'sandbox.openhands.dev/egress-group',
+    }
+
+
+async def test_egress_groups_unsupported_by_an_older_runtime_api(
+    client, as_super_admin
+):
+    resp = await client.get(f'{BASE}/egress-groups')
+
+    assert resp.status_code == 200
+    assert resp.json()['supported'] is False
+    assert resp.json()['groups'] == []
+
+
+async def test_egress_groups_is_super_admin_only(client, runtime_api):
+    with patch(
+        'server.auth.authorization.get_user_org_role', AsyncMock(return_value=None)
+    ):
+        resp = await client.get(f'{BASE}/egress-groups')
+
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize('group', ['restricted', 'partner-apis'])
+async def test_grouped_spec_is_saved_with_its_group(
+    client, as_super_admin, runtime_api, group
+):
+    runtime_api.state.egress_groups = ['restricted', 'partner-apis']
+
+    resp = await client.post(BASE, json={**GROUPED, 'egress_group': group})
+
+    assert resp.status_code == 201
+    assert resp.json()['egress_group'] == group
+    assert runtime_api.state.configs['large']['egress_group'] == group
+    assert runtime_api.state.configs['large']['count'] == 0
+
+
+async def test_grouped_spec_without_a_count_keeps_no_warm_pool(
+    client, as_super_admin, runtime_api
+):
+    runtime_api.state.egress_groups = ['restricted']
+    body = {k: v for k, v in GROUPED.items() if k != 'count'}
+
+    resp = await client.post(BASE, json=body)
+
+    assert resp.status_code == 201
+    assert runtime_api.state.configs['large']['count'] == 0
+
+
+async def test_ungrouped_spec_save_is_unchanged(client, as_super_admin, runtime_api):
+    # No catalog, no egress group endpoint: an ungrouped save never asks.
+    resp = await client.post(BASE, json=BODY)
+
+    assert resp.status_code == 201
+    assert resp.json()['egress_group'] is None
+    assert 'egress_group' not in runtime_api.state.configs['large']
+    assert runtime_api.state.configs['large']['count'] == 1
+
+
+@pytest.mark.parametrize(
+    'override,status',
+    [
+        ({'count': 1}, 422),
+        ({'fuse_s3_mount': True}, 422),
+        ({'egress_group': 'unknown'}, 422),
+        ({'egress_group': 'Not A Label'}, 422),
+    ],
+)
+async def test_invalid_grouped_specs_are_refused_before_saving(
+    client, as_super_admin, runtime_api, override, status
+):
+    runtime_api.state.egress_groups = ['restricted']
+
+    resp = await client.post(BASE, json={**GROUPED, **override})
+
+    assert resp.status_code == status
+    assert runtime_api.state.configs == {}
+
+
+async def test_grouped_spec_refused_when_runtime_api_cannot_label(
+    client, as_super_admin, runtime_api
+):
+    resp = await client.post(BASE, json=GROUPED)
+
+    assert resp.status_code == 409
+    assert runtime_api.state.configs == {}
+
+
+async def test_grouped_spec_refused_when_runtime_api_has_no_groups(
+    client, as_super_admin, runtime_api
+):
+    runtime_api.state.egress_groups = []
+
+    resp = await client.post(BASE, json=GROUPED)
+
+    assert resp.status_code == 422
+    assert runtime_api.state.configs == {}
+
+
+async def test_group_dropped_by_runtime_api_is_an_error(
+    client, as_super_admin, runtime_api
+):
+    runtime_api.state.egress_groups = ['restricted']
+    runtime_api.state.drop_egress_group = True
+
+    resp = await client.post(BASE, json=GROUPED)
+
+    assert resp.status_code == 502
+    assert 'egress group' in resp.json()['detail']
+
+
+async def test_update_can_add_a_group(client, as_super_admin, runtime_api):
+    runtime_api.state.egress_groups = ['restricted']
+    await client.post(BASE, json={**BODY, 'count': 0})
+    update = {k: v for k, v in GROUPED.items() if k != 'name'}
+
+    resp = await client.put(f'{BASE}/large', json=update)
+
+    assert resp.status_code == 200
+    assert runtime_api.state.configs['large']['egress_group'] == 'restricted'

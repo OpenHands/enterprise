@@ -30,16 +30,25 @@ from storage.org_store import OrgStore
 
 CATEGORY_SECRET = 'secret'
 TARGET_ORG_SECRET = 'org_secret'
+CATEGORY_PROXY = 'proxy'
+TARGET_PROXY_ALLOWLIST_ENTRY = 'proxy_allowlist_entry'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
 ORG_SECRET_VALUE_REPLACED = 'org.secret.value_replaced'
 ORG_SECRET_DELETED = 'org.secret.deleted'
 
+PROXY_ALLOWLIST_CREATED = 'instance.proxy_allowlist.created'
+PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
+PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
+
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
     TARGET_ORG_SECRET: frozenset({'name', 'value_version'}),
+    TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
+        {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
+    ),
 }
 
 _AUTH_METHODS = {AuthType.COOKIE: 'session', AuthType.BEARER: 'api_key'}
@@ -67,7 +76,7 @@ async def record_audit_event(
     request: Request,
     *,
     user_id: str,
-    org_id: UUID,
+    org_id: UUID | None,
     action: str,
     category: str,
     target_type: str,
@@ -78,6 +87,9 @@ async def record_audit_event(
 ) -> None:
     """Record one change made by ``user_id`` in ``org_id``.
 
+    ``org_id`` is ``None`` for an instance-wide change by a super admin who is
+    acting in no organization.
+
     Never raises: a failed audit write must not fail the change it describes.
     Pass ``event_id`` when the same change can be reported twice (a retried
     request); the second report is then dropped.
@@ -86,8 +98,8 @@ async def record_audit_event(
         user_auth = await get_user_auth(request)
         saas_auth = user_auth if isinstance(user_auth, SaasUserAuth) else None
         auth_type = user_auth.get_auth_type()
-        role = await get_user_org_role(user_id, org_id)
-        org = await OrgStore.get_org_by_id(org_id)
+        role = await get_user_org_role(user_id, org_id) if org_id else None
+        org = await OrgStore.get_org_by_id(org_id) if org_id else None
         metadata: dict[str, Any] = {}
         if saas_auth and auth_type == AuthType.BEARER:
             metadata = {
@@ -126,5 +138,5 @@ async def record_audit_event(
     except Exception:
         logger.exception(
             'audit_event_write_failed',
-            extra={'org_id': str(org_id), 'user_id': user_id},
+            extra={'org_id': str(org_id) if org_id else None, 'user_id': user_id},
         )

@@ -14,7 +14,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AsyncGenerator
+from typing import AsyncGenerator, ClassVar
 
 import base62
 import httpx
@@ -84,6 +84,8 @@ class ProcessSandboxService(SandboxService):
     - Listening on a unique port
     - Having its own session API key
     """
+
+    egress_group_support: ClassVar[bool | None] = False
 
     user_id: str | None
     sandbox_spec_service: SandboxSpecService
@@ -330,6 +332,7 @@ class ProcessSandboxService(SandboxService):
             self.sandbox_spec_service,
             _logger,
             agent_profile_spec_lookup(None, profile_sandbox),
+            profile_spec_fallback=self.egress_group_support is False,
         )
 
         # Generate unique sandbox ID and session API key

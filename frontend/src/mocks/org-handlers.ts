@@ -8,6 +8,10 @@ import {
 } from "#/types/org";
 import { requestWantsFreshSa } from "./mock-fresh-sa";
 import {
+  conversationSortValue,
+  sortRows,
+} from "#/components/features/admin-dashboard/usage-dashboard-utils";
+import {
   OrgMcpServerCreate,
   OrgMcpServerItem,
   OrgMcpServerUpdate,
@@ -1686,6 +1690,12 @@ export const ORG_HANDLERS = [
     if (sandboxStatus) {
       items = items.filter((item) => item.sandbox_status === sandboxStatus);
     }
+    const sortBy = url.searchParams.get("sort_by") ?? "updated_at";
+    items = sortRows(
+      items,
+      (item) => conversationSortValue(item, sortBy),
+      url.searchParams.get("sort_order") === "asc" ? "asc" : "desc",
+    );
 
     const totalItems = items.length;
     const totalPages = Math.max(1, Math.ceil(totalItems / perPage));

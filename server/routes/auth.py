@@ -24,7 +24,7 @@ from keycloak.exceptions import (
     KeycloakError,
 )
 from pydantic import BaseModel, SecretStr, ValidationError
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from openhands.analytics import get_analytics_service
@@ -51,12 +51,16 @@ from server.auth.cookie_chunking import (
 from server.auth.gitlab_sync import schedule_gitlab_repo_sync
 from server.auth.recaptcha_service import recaptcha_service
 from server.auth.saas_user_auth import SaasUserAuth
+from server.auth.terms_of_service import (
+    CLOUD_LEGAL_DOCUMENT_VERSIONS,
+    has_accepted_current_tos,
+)
 from server.auth.token_manager import TokenManager
 from server.auth.user.user_authorizer import (
     UserAuthorizer,
     depends_user_authorizer,
 )
-from server.constants import IS_FEATURE_ENV
+from server.constants import DEPLOYMENT_MODE, IS_FEATURE_ENV
 from server.licensing.limits import UserLimitReachedError
 from server.services.org_invitation_service import (
     EmailMismatchError,
@@ -75,6 +79,7 @@ from storage.auth_provider_details import GIT_PROVIDER_TYPES
 from storage.database import a_session_maker
 from storage.default_org_service import DefaultOrgBootstrapService
 from storage.instance_settings import InstanceSettings
+from storage.legal_document_acceptance import LegalDocumentAcceptance
 from storage.role import Role
 from storage.user import User
 from storage.user_store import UserStore
@@ -441,7 +446,7 @@ async def keycloak_callback(
             keycloak_access_token=keycloak_access_token,
             keycloak_refresh_token=keycloak_refresh_token,
             secure=True if web_url.startswith('https') else False,
-            accepted_tos=user.accepted_tos is not None,
+            accepted_tos=has_accepted_current_tos(user.accepted_tos),
         )
         return response
 
@@ -670,7 +675,7 @@ async def keycloak_callback(
             f'?{param_str}'
         )
 
-    has_accepted_tos = user.accepted_tos is not None
+    has_accepted_tos = has_accepted_current_tos(user.accepted_tos)
 
     # Process invitation token if present (after email verification but before TOS)
     if invitation_token:
@@ -1073,6 +1078,14 @@ def _parse_signup_attribution(body: dict) -> tuple[str, dict[str, str]]:
     return source, campaign
 
 
+def _lists_every_cloud_legal_document(documents: object) -> bool:
+    return (
+        isinstance(documents, list)
+        and all(isinstance(document, str) for document in documents)
+        and set(documents) == set(CLOUD_LEGAL_DOCUMENT_VERSIONS)
+    )
+
+
 @api_router.post('/accept_tos')
 async def accept_tos(request: Request):
     user_auth = cast(SaasUserAuth, await get_user_auth(request))
@@ -1110,6 +1123,14 @@ async def accept_tos(request: Request):
 
     # Get redirect URL from request body
     body = await request.json()
+    records_legal_documents = DEPLOYMENT_MODE == 'cloud'
+    if records_legal_documents and not _lists_every_cloud_legal_document(
+        body.get('accepted_documents')
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={'error': 'Every legal document must be accepted'},
+        )
     web_url = get_web_url(request)
     redirect_url = body.get('redirect_url', str(web_url))
 
@@ -1129,6 +1150,19 @@ async def accept_tos(request: Request):
             )
         first_acceptance = user.accepted_tos is None
         user.accepted_tos = accepted_tos
+        if records_legal_documents:
+            await session.execute(
+                insert(LegalDocumentAcceptance),
+                [
+                    {
+                        'user_id': uuid.UUID(user_id),
+                        'document': document,
+                        'version': version,
+                        'accepted_at': accepted_tos,
+                    }
+                    for document, version in CLOUD_LEGAL_DOCUMENT_VERSIONS.items()
+                ],
+            )
         # SaaS users consent to analytics via Terms of Service acceptance
         user.user_consents_to_analytics = True
         await session.commit()

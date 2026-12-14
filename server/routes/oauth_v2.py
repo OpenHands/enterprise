@@ -87,6 +87,7 @@ from server.auth.provider_identity import (
     set_oauth_v2_cookie as _set_oauth_v2_cookie,
 )
 from server.auth.saas_user_auth import _idp_token_host
+from server.auth.terms_of_service import has_accepted_current_tos
 from server.auth.token_manager import TokenManager
 from server.licensing.limits import UserLimitReachedError
 from server.services.automation_event_service import invalidate_user_id_cache
@@ -822,7 +823,9 @@ async def oauth_v2_callback(
         # redirect to the TOS page when it has not been accepted yet.
         user = await UserStore.get_user_by_id(user_id)
         await UserStore.grant_super_admin_if_listed(user)
-        has_accepted_tos = user is not None and user.accepted_tos is not None
+        has_accepted_tos = user is not None and has_accepted_current_tos(
+            user.accepted_tos
+        )
         if not has_accepted_tos:
             encoded_redirect_url = quote(redirect_url, safe='')
             redirect_url = f'{web_url}/accept-tos?redirect_url={encoded_redirect_url}'
