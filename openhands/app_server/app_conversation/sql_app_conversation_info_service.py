@@ -1009,6 +1009,14 @@ class SQLAppConversationInfoService(AppConversationInfoService):
             value = value.replace(tzinfo=UTC)
         return value
 
+    async def is_app_conversation_deleted(self, conversation_id: UUID) -> bool:
+        deleted_at = await self.db_session.scalar(
+            select(StoredConversationMetadata.deleted_at).where(
+                StoredConversationMetadata.conversation_id == str(conversation_id)
+            )
+        )
+        return deleted_at is not None
+
     async def delete_app_conversation_info(self, conversation_id: UUID) -> bool:
         """Soft-delete a conversation by marking ``deleted_at`` instead of removing the row.
 

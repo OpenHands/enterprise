@@ -9,12 +9,9 @@ import {
   agentProfileFormStateFromProfile,
   buildAgentProfileSaveInput,
   newAgentProfileFormState,
+  type SandboxOption,
 } from "#/components/features/settings/agent-profiles/agent-profile-form-state";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
-import {
-  SandboxGroupingStrategyOptions,
-  type SandboxGroupingStrategy,
-} from "#/types/settings";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -178,7 +175,7 @@ describe("Agent Profile sandbox grouping strategy", () => {
     isSaving: false,
   };
 
-  function renderForm(sandboxGroupingStrategy: SandboxGroupingStrategy | null) {
+  function renderForm(sandboxGroupingStrategy: SandboxOption) {
     const onChange = vi.fn();
     render(
       <AgentProfileForm
@@ -207,34 +204,39 @@ describe("Agent Profile sandbox grouping strategy", () => {
     return user;
   }
 
-  it("round-trips the stored strategy and clears it to the deployment default", () => {
-    const state = agentProfileFormStateFromProfile(
-      {
-        agent_kind: "openhands",
+  it.each([
+    { stored: undefined, option: "NO_GROUPING" },
+    { stored: "FEWEST_CONVERSATIONS" as const, option: "GROUP_BY_NEWEST" },
+  ])(
+    "edits a profile stored with $stored as $option and saves that option",
+    ({ stored, option }) => {
+      // Arrange: a profile that has not chosen starts a new sandbox; one that
+      // chose an earlier way of sharing sandboxes still shares them.
+      const profile = {
+        agent_kind: "openhands" as const,
         id: "p1",
         name: "reviewer",
         revision: 1,
         llm_profile_ref: "Default",
-        sandbox_grouping_strategy: "GROUP_BY_NEWEST",
-      },
-      deps,
-    );
+        sandbox_grouping_strategy: stored,
+      };
 
-    expect(state.sandboxGroupingStrategy).toBe("GROUP_BY_NEWEST");
-    expect(
-      buildAgentProfileSaveInput(state, deps).sandbox_grouping_strategy,
-    ).toBe("GROUP_BY_NEWEST");
-    expect(
-      buildAgentProfileSaveInput(
-        { ...state, sandboxGroupingStrategy: null },
-        deps,
-      ).sandbox_grouping_strategy,
-    ).toBeNull();
-  });
+      // Act
+      const state = agentProfileFormStateFromProfile(profile, deps);
 
-  it("sets the strategy picked from the dropdown", async () => {
-    const onChange = renderForm(null);
+      // Assert
+      expect(state.sandboxGroupingStrategy).toBe(option);
+      expect(
+        buildAgentProfileSaveInput(state, deps).sandbox_grouping_strategy,
+      ).toBe(option);
+    },
+  );
 
+  it("sets the option picked from the dropdown", async () => {
+    // Arrange
+    const onChange = renderForm("NO_GROUPING");
+
+    // Act
     const user = await openDropdown();
     await user.click(
       await screen.findByRole("option", {
@@ -242,34 +244,27 @@ describe("Agent Profile sandbox grouping strategy", () => {
       }),
     );
 
+    // Assert
     expect(onChange).toHaveBeenCalledWith({
       sandboxGroupingStrategy: "GROUP_BY_NEWEST",
     });
   });
 
-  it("offers a deployment-default option that resets the strategy", async () => {
-    const onChange = renderForm("GROUP_BY_NEWEST");
+  it("offers the two sandbox options, each with a description", async () => {
+    // Arrange
+    renderForm("NO_GROUPING");
 
-    const user = await openDropdown();
-    await user.click(
-      await screen.findByRole("option", {
-        name: "SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER",
-      }),
-    );
-
-    expect(onChange).toHaveBeenCalledWith({ sandboxGroupingStrategy: null });
-  });
-
-  it("describes each sandbox grouping strategy option", async () => {
-    renderForm(null);
-
+    // Act
     await openDropdown();
 
-    Object.keys(SandboxGroupingStrategyOptions).forEach((key) => {
-      const option = screen.getByRole("option", {
-        name: `SETTINGS$SANDBOX_GROUPING_${key}`,
-      });
-      expect(option).toHaveAccessibleDescription(
+    // Assert
+    expect(screen.getAllByRole("option")).toHaveLength(2);
+    ["NO_GROUPING", "GROUP_BY_NEWEST"].forEach((key) => {
+      expect(
+        screen.getByRole("option", {
+          name: `SETTINGS$SANDBOX_GROUPING_${key}`,
+        }),
+      ).toHaveAccessibleDescription(
         `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION`,
       );
     });
