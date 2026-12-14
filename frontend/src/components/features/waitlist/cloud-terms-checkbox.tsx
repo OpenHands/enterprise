@@ -2,7 +2,6 @@ import React from "react";
 import { Trans } from "react-i18next";
 import { I18nKey } from "#/i18n/declaration";
 import {
-  FREE_CREDITS_PROMOTION_TERMS_URL,
   PRIVACY_POLICY_URL,
   TERMS_OF_SERVICE_URL,
 } from "#/constants/legal-links";
@@ -38,7 +37,6 @@ export function CloudTermsCheckbox({ onChange }: { onChange: () => void }) {
           i18nKey={I18nKey.TOS$ACCEPT_CLOUD_TERMS}
           components={{
             tos: <LegalLink href={TERMS_OF_SERVICE_URL} />,
-            promotion: <LegalLink href={FREE_CREDITS_PROMOTION_TERMS_URL} />,
             privacy: <LegalLink href={PRIVACY_POLICY_URL} />,
           }}
         />

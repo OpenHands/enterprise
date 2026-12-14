@@ -259,11 +259,12 @@ export const clientLoader = async ({ request }: Route.ClientLoaderArgs) => {
     }
 
     if (adminOnlyPermission) {
-      if (
-        !user ||
-        !permissions.includes(adminOnlyPermission) ||
-        isPersonalOrg
-      ) {
+      // A user without the permission is redirected, except on the Audit Log
+      // page, which shows its own no-access state.
+      const redirectForPermission =
+        !permissions.includes(adminOnlyPermission) &&
+        pathname !== "/settings/audit-log";
+      if (!user || redirectForPermission || isPersonalOrg) {
         return replace("/settings");
       }
     }

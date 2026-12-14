@@ -1,6 +1,6 @@
 """Sandbox-facing LLM-config export surfaces while ON: no stored managed LLM key leaves the app.
 
-Native handlers are called directly; only the sandbox/session lookup and the store are stubbed."""
+Native handlers are called directly; only the sandbox/session lookup, sandbox authorization and the store are stubbed."""
 
 import json
 from types import SimpleNamespace
@@ -144,6 +144,7 @@ async def _managed_current(gw):
     store.resolve_valid_managed_llm_key = AsyncMock(return_value=CANARY)
     with (
         patch.object(api_keys, 'validate_session_key', AsyncMock(return_value=SB)),
+        patch.object(api_keys, 'get_user_auth_for_sandbox', AsyncMock()),
         patch.object(
             api_keys.SaasSettingsStore, 'get_instance', AsyncMock(return_value=store)
         ),
