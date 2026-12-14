@@ -7,6 +7,7 @@ and unmasked ``llm_api_key`` to release.
 """
 
 import hashlib
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -36,6 +37,11 @@ DOCKER_BACKEND = 'docker'
 E2B_BACKEND = 'e2b'
 K8S_AGENT_SANDBOX_BACKEND = 'k8s-agent-sandbox'
 
+# The header a sandbox's webhook spec carries its webhook key in. Not
+# ``X-Session-API-Key``: the agent server overwrites that one with the session
+# key whenever it holds one.
+CALLBACK_KEY_HEADER = 'X-Callback-Key'
+
 
 class SandboxGitLabAccess(StrEnum):
     """How a sandbox reaches GitLab (OHE-4328). Fixed when the row is created.
@@ -64,6 +70,24 @@ class LifecycleState(StrEnum):
 def hash_session_api_key(session_api_key: str) -> str:
     """Hash a session API key using SHA-256."""
     return hashlib.sha256(session_api_key.encode()).hexdigest()
+
+
+def generate_callback_key() -> str:
+    """A random webhook key for one sandbox.
+
+    It is a separate random value from the session API key, so the two are
+    never equal or derived from one another.
+    """
+    return secrets.token_urlsafe(32)
+
+
+def hash_callback_key(callback_key: str) -> str:
+    """Hash a webhook key using SHA-256.
+
+    The prefix keeps the hash of a webhook key from ever matching the hash of
+    the same string used as a session API key.
+    """
+    return hashlib.sha256(f'callback:{callback_key}'.encode()).hexdigest()
 
 
 class StoredSandbox(Base):
@@ -131,6 +155,13 @@ class StoredSandbox(Base):
     )
     session_api_key: Mapped[SecretStr | None] = mapped_column(
         StoredSecretStr, nullable=True
+    )
+    # Hash of the key the sandbox presents on the webhook endpoints
+    # (``X-Callback-Key``). NULL for a sandbox that authenticates its webhooks
+    # with its session key: rows older than the column, and sandboxes whose
+    # runtime did not take a webhook spec. The key itself is never stored.
+    callback_key_hash: Mapped[str | None] = mapped_column(
+        String, nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(
         UtcDateTime, server_default=func.now(), index=True
@@ -256,6 +287,21 @@ async def get_stored_sandbox_by_session_api_key(
     stmt = await secure_select(user_context, backend)
     stmt = stmt.where(
         StoredSandbox.session_api_key_hash == hash_session_api_key(session_api_key)
+    )
+    result = await db_session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+async def get_stored_sandbox_by_callback_key(
+    db_session: AsyncSession,
+    user_context: UserContext,
+    backend: str,
+    callback_key: str,
+) -> StoredSandbox | None:
+    """Get a sandbox by its webhook key, on the hash index."""
+    stmt = await secure_select(user_context, backend)
+    stmt = stmt.where(
+        StoredSandbox.callback_key_hash == hash_callback_key(callback_key)
     )
     result = await db_session.execute(stmt)
     return result.scalar_one_or_none()

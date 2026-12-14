@@ -52,6 +52,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     DOCKER_BACKEND,
     REMOTE_BACKEND,
     StoredSandbox,
+    hash_callback_key,
 )
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 from openhands.app_server.user.specifiy_user_context import ADMIN
@@ -4101,3 +4102,135 @@ async def test_start_records_the_agent_profile_the_sandbox_was_started_with(
         stored = await session.get(StoredSandbox, sandbox.id)
         assert stored.agent_profile_id == 'profile-1'
         assert sandbox.agent_profile_id == 'profile-1'
+
+
+class TestSandboxWebhookKey:
+    """A sandbox gets a webhook key of its own at start (OHE-4435)."""
+
+    @staticmethod
+    async def _start(service, runtime_fields=None, sandbox_id='test-sandbox-123'):
+        response = MagicMock()
+        response.json.return_value = {**create_runtime_data(), **(runtime_fields or {})}
+        service.httpx_client.request.return_value = response
+        service.pause_old_sandboxes = AsyncMock(return_value=[])
+        service.db_session.add = MagicMock()
+        with patch('base62.encodebytes', return_value=sandbox_id):
+            await service.start_sandbox()
+        body = service.httpx_client.request.call_args.kwargs['json']
+        return body, service.db_session.add.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_start_request_carries_a_webhook_spec_with_the_key(
+        self, remote_sandbox_service
+    ):
+        body, _ = await self._start(remote_sandbox_service)
+
+        [spec] = body['webhooks']
+        assert spec['base_url'] == 'https://web.example.com/api/v1/webhooks'
+        assert list(spec['headers']) == ['X-Callback-Key']
+        assert len(spec['headers']['X-Callback-Key']) >= 32
+
+    @pytest.mark.asyncio
+    async def test_each_sandbox_gets_its_own_key_and_it_is_not_the_session_key(
+        self, remote_sandbox_service
+    ):
+        first, _ = await self._start(remote_sandbox_service, sandbox_id='sbx-1')
+        second, _ = await self._start(remote_sandbox_service, sandbox_id='sbx-2')
+
+        keys = [
+            body['webhooks'][0]['headers']['X-Callback-Key'] for body in (first, second)
+        ]
+        assert keys[0] != keys[1]
+        assert 'test-session-key' not in keys
+        assert not any(
+            key in str(body['environment']) for body in (first, second) for key in keys
+        )
+
+    @pytest.mark.asyncio
+    async def test_only_the_hash_is_stored_and_the_key_is_not_logged(
+        self, remote_sandbox_service, caplog
+    ):
+        with caplog.at_level('DEBUG'):
+            body, stored = await self._start(
+                remote_sandbox_service, {'webhooks_configured': True}
+            )
+
+        key = body['webhooks'][0]['headers']['X-Callback-Key']
+        assert stored.callback_key_hash == hash_callback_key(key)
+        assert key not in str(stored.__dict__)
+        assert key not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_no_hash_is_stored_when_the_runtime_did_not_take_the_spec(
+        self, remote_sandbox_service
+    ):
+        _, stored = await self._start(remote_sandbox_service)
+        _, declined = await self._start(
+            remote_sandbox_service, {'webhooks_configured': False}
+        )
+
+        assert stored.callback_key_hash is None
+        assert declined.callback_key_hash is None
+
+    @pytest.mark.asyncio
+    async def test_no_spec_is_sent_without_a_public_url(self, remote_sandbox_service):
+        remote_sandbox_service.web_url = None
+
+        body, stored = await self._start(
+            remote_sandbox_service, {'webhooks_configured': True}
+        )
+
+        assert 'webhooks' not in body
+        assert stored.callback_key_hash is None
+
+    @pytest.mark.asyncio
+    async def test_resume_sends_no_spec_and_keeps_the_stored_hash(
+        self, remote_sandbox_service
+    ):
+        stored = create_stored_sandbox()
+        stored.callback_key_hash = hash_callback_key('the-key')
+        remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+        remote_sandbox_service._get_runtime = AsyncMock(
+            return_value=create_runtime_data(status='paused')
+        )
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {'session_api_key': 'new-session-key'}
+        remote_sandbox_service.httpx_client.request.return_value = response
+
+        assert await remote_sandbox_service.resume_sandbox('test-sandbox-123') is True
+
+        sent = remote_sandbox_service.httpx_client.request.call_args.kwargs['json']
+        assert sent == {'runtime_id': 'runtime-456'}
+        assert stored.callback_key_hash == hash_callback_key('the-key')
+        assert stored.session_api_key_hash == _hash_session_api_key('new-session-key')
+
+    @pytest.mark.asyncio
+    async def test_records_say_whether_the_sandbox_has_a_webhook_key(
+        self, remote_sandbox_service
+    ):
+        with_key = create_stored_sandbox()
+        with_key.callback_key_hash = hash_callback_key('the-key')
+        without_key = create_stored_sandbox()
+        result = MagicMock()
+        remote_sandbox_service.db_session.execute = AsyncMock(return_value=result)
+
+        result.scalar_one_or_none.return_value = with_key
+        by_callback = await remote_sandbox_service.get_sandbox_record_by_callback_key(
+            'the-key'
+        )
+        by_session = await remote_sandbox_service.get_sandbox_record_by_session_api_key(
+            'a-session-key'
+        )
+        result.scalar_one_or_none.return_value = without_key
+        legacy = await remote_sandbox_service.get_sandbox_record_by_session_api_key(
+            'a-session-key'
+        )
+        result.scalar_one_or_none.return_value = None
+        unknown = await remote_sandbox_service.get_sandbox_record_by_callback_key('x')
+
+        assert by_callback is not None and by_callback.has_callback_key is True
+        assert by_session is not None and by_session.has_callback_key is True
+        assert legacy is not None and legacy.has_callback_key is False
+        assert unknown is None

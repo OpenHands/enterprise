@@ -32,6 +32,7 @@ from openhands.app_server.event.google_cloud_event_service import (
     GoogleCloudEventServiceInjector,
 )
 from openhands.app_server.event_callback import trajectory_router, webhook_router
+from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 
 ROWS = (
     (Path(__file__).parent / 'fixtures' / 'trajectory' / 'capture.ndjson')
@@ -185,9 +186,7 @@ def bucket(request, monkeypatch):
 @pytest.fixture
 def world(monkeypatch):
     world = SimpleNamespace(
-        sandboxes={
-            SESSION_KEY: SimpleNamespace(id='sandbox', created_by_user_id=OWNER)
-        },
+        sandboxes={SESSION_KEY: SandboxRecord(id='sandbox', created_by_user_id=OWNER)},
         conversations={},
         deleted=set(),
         lookups=[],
@@ -733,9 +732,7 @@ async def test_conversation_without_owner_answers_410(
     stub_store, client, world, monkeypatch
 ):
     monkeypatch.setattr(webhook_router, 'app_mode', AppMode.OPENHANDS)
-    world.sandboxes[SESSION_KEY] = SimpleNamespace(
-        id='sandbox', created_by_user_id=None
-    )
+    world.sandboxes[SESSION_KEY] = SandboxRecord(id='sandbox', created_by_user_id=None)
     conversation = uuid4()
     world.conversations[conversation] = AppConversationInfo(
         id=conversation, sandbox_id='sandbox', created_by_user_id=None
