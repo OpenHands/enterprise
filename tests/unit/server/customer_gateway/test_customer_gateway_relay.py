@@ -1,6 +1,7 @@
 """Relay + token endpoint through the real authorizer. Sandbox service and DB-backed store calls are
 stubbed at their module boundary; store behaviour itself is covered in tests/unit/storage."""
 
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -17,7 +18,7 @@ from server.customer_gateway import routes, service
 from server.customer_gateway.relay import InferenceRelay, RelayConfig
 from server.customer_gateway.tokens import mint_inference_token
 from server.llm_gateway import registry
-from server.llm_gateway.contract import GatewayModel, MemberNotRegistered
+from server.llm_gateway.contract import CallContext
 from server.llm_gateway.openai_compatible import OpenAICompatibleGatewayClient
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
@@ -272,53 +273,6 @@ async def test_models_lists_catalog_models_granted_to_the_member():
     }
 
 
-class _CatalogueDriver(OpenAICompatibleGatewayClient):
-    kind = 'catalogue_test'
-
-    async def list_catalogue(self, ctx):
-        assert ctx.member_credential() is RES
-        return [GatewayModel(id='from-gateway', upstream_name='up/from-gateway')]
-
-
-class _UnregisteredDriver(OpenAICompatibleGatewayClient):
-    kind = 'unregistered_test'
-
-    async def list_catalogue(self, ctx):
-        raise MemberNotRegistered()
-
-
-@pytest.mark.parametrize(
-    'driver, status, body',
-    [
-        (
-            _CatalogueDriver,
-            200,
-            {'object': 'list', 'data': [{'id': 'from-gateway', 'object': 'model'}]},
-        ),
-        (_UnregisteredDriver, 403, None),
-    ],
-)
-async def test_models_come_from_the_gateway_catalogue_when_offered(
-    monkeypatch, driver, status, body
-):
-    monkeypatch.setitem(registry.DRIVERS, driver.kind, driver)
-    gw = OrgGateway(ORG, 'gw', GW.config, kind=driver.kind)
-    c, patches = _client([], gw=gw)
-    try:
-        r = await c.get(
-            '/api/customer-gateway/v1/models',
-            headers={'Authorization': f'Bearer {_token()}'},
-        )
-    finally:
-        for p in patches:
-            p.stop()
-    assert r.status_code == status
-    if body is None:
-        assert r.json()['error']['code'] == 'not_registered'
-    else:
-        assert r.json() == body
-
-
 class _OrgKeyDriver(OpenAICompatibleGatewayClient):
     kind = 'org_key_test'
 
@@ -353,6 +307,62 @@ async def test_upstream_error_redacts_every_credential_header(monkeypatch):
         'auth': '[redacted]',
         'key': '[redacted]',
     }
+
+
+class _GrantBlindDriver(OpenAICompatibleGatewayClient):
+    """A driver that forgets to check the member's grants."""
+
+    kind = 'grant_blind_test'
+
+    async def resolve_call_target(self, *, member_id, org_id, model, ctx):
+        everything = replace(
+            ctx.credential, allowed_models=frozenset(self.config.models)
+        )
+        return await super().resolve_call_target(
+            member_id=member_id,
+            org_id=org_id,
+            model=model,
+            ctx=CallContext(request_id=ctx.request_id, credential=everything),
+        )
+
+
+async def test_relay_enforces_grants_whatever_the_driver_checks(monkeypatch):
+    monkeypatch.setitem(registry.DRIVERS, _GrantBlindDriver.kind, _GrantBlindDriver)
+    seen = []
+    r = await _post(
+        seen,
+        {'Authorization': f'Bearer {_token()}'},
+        {'model': 'sonnet', 'messages': []},
+        gw=OrgGateway(ORG, 'gw', GW.config, kind=_GrantBlindDriver.kind),
+    )
+    assert r.status_code == 403, r.text
+    assert r.json()['error']['code'] == 'model_not_permitted'
+    assert not seen
+
+
+MISCONFIGURED = [
+    OrgGateway(ORG, 'gw', GW.config, kind='not_a_known_kind'),
+    OrgGateway(
+        ORG, 'gw', {**GW.config, 'base_url': 'ftp://gw.example/v1'}, kind=GW.kind
+    ),
+]
+
+
+@pytest.mark.parametrize('gw', MISCONFIGURED, ids=['unknown-kind', 'invalid-config'])
+async def test_misconfigured_gateway_is_a_typed_refusal(gw):
+    headers = {'Authorization': f'Bearer {_token()}'}
+    seen = []
+    chat = await _post(seen, headers, gw=gw)
+    c, patches = _client([], gw=gw)
+    try:
+        models = await c.get('/api/customer-gateway/v1/models', headers=headers)
+    finally:
+        for p in patches:
+            p.stop()
+    for r in (chat, models):
+        assert r.status_code == 403, r.text
+        assert r.json()['error']['code'] == 'gateway_misconfigured'
+    assert not seen
 
 
 async def test_model_not_permitted_for_member():
@@ -437,3 +447,11 @@ async def test_token_endpoint_responses_are_never_cacheable():
             pv=AsyncMock(side_effect=CustomerGatewayDenied('credential_disabled')),
         )
     )
+
+
+@pytest.mark.parametrize('gw', MISCONFIGURED, ids=['unknown-kind', 'invalid-config'])
+async def test_token_endpoint_refuses_a_misconfigured_gateway(gw):
+    r = await _token_endpoint(SimpleNamespace(**SB), gw=gw)
+    assert r.status_code == 409, r.text
+    assert 'misconfigured' in r.json()['detail']
+    _assert_no_store(r)

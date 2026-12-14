@@ -261,7 +261,7 @@ async def test_on_env_rewires_refresh_only_for_gateway_org(monkeypatch):
     for k, v in ON_ENV.items():
         monkeypatch.setenv(k, v)
     org = uuid4()
-    gw = OrgGateway(org, 'gw', {}, kind='openai_compatible')
+    gw = _gw(org)
     with patch.object(
         service.CustomerGatewayStore,
         'get_enabled_org_gateway',

@@ -87,13 +87,6 @@ def pilot_org(session_maker, async_session_maker, create_org, create_user, monke
         yield org_id, user_id
 
 
-def _rerun_242(test_database):
-    for direction, rev in (('downgrade', '241'), ('upgrade', 'head')):
-        postgres_testdb.run_alembic(
-            test_database.server, test_database.name, direction, rev
-        )
-
-
 def _relay_app(upstream_seen):
     def upstream(req):
         upstream_seen.append(req)
@@ -141,7 +134,7 @@ async def test_migrated_pilot_org_serves_across_the_migration(pilot_org, test_da
         ttl=timedelta(minutes=5),
     )
 
-    _rerun_242(test_database)
+    postgres_testdb.rerun_migration(test_database, '242')
 
     seen: list[httpx.Request] = []
     with patch.object(service, 'get_sandbox', AsyncMock(return_value=sandbox)):

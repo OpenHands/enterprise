@@ -7,6 +7,7 @@ for orgs without an enabled gateway, so managed and BYOK launches are unchanged.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
@@ -32,7 +33,7 @@ from server.customer_gateway.tokens import (
     mint_inference_token,
     verify_inference_token,
 )
-from server.llm_gateway.contract import GatewayClient
+from server.llm_gateway.contract import GatewayClient, GatewayConfigError
 from server.llm_gateway.registry import get_gateway
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
@@ -40,6 +41,8 @@ from storage.customer_gateway_store import (
     MemberResolution,
     OrgGateway,
 )
+
+logger = logging.getLogger('customer_gateway.service')
 
 REFRESH_URL_ENV = 'OH_LLM_API_KEY_REFRESH_URL'
 REFRESH_HEADERS_ENV = 'OH_LLM_API_KEY_REFRESH_HEADERS'
@@ -101,6 +104,26 @@ async def org_gateway_enabled(org_id: UUID | None) -> bool:
     return await _enabled_row(org_id) is not None
 
 
+async def _load_gateway(org_id: UUID, *, allow_http: bool) -> GatewayClient | None:
+    """The org's enabled driver with its stored config already validated, so a bad
+    config is refused here rather than partway through a launch or a relayed call.
+
+    Raises:
+        GatewayConfigError: the row names an unknown kind or holds an invalid config.
+    """
+    try:
+        gateway = await get_gateway(org_id, allow_http=allow_http)
+        if gateway is not None:
+            gateway.config  # noqa: B018 - drivers validate their config on first use
+    except GatewayConfigError as exc:
+        logger.warning(
+            'customer_gateway_misconfigured',
+            extra={'org_id': str(org_id), 'error': str(exc)},
+        )
+        raise
+    return gateway
+
+
 async def org_gateway(org_id: UUID | None) -> GatewayClient | None:
     """The org's enabled gateway, for binding a launch. None, before any database access,
     while the relay switch is off.
@@ -112,7 +135,12 @@ async def org_gateway(org_id: UUID | None) -> GatewayClient | None:
     settings = get_settings()
     if settings is None or org_id is None:
         return None
-    gateway = await get_gateway(org_id, allow_http=settings.allow_http)
+    try:
+        gateway = await _load_gateway(org_id, allow_http=settings.allow_http)
+    except GatewayConfigError as exc:
+        raise CustomerGatewayLaunchError(
+            "the organization's LLM gateway is misconfigured; ask an org admin to fix it"
+        ) from exc
     if gateway is not None and gateway.delivery != 'relay':
         raise CustomerGatewayLaunchError(
             f'{gateway.kind!r} gateways deliver credentials {gateway.delivery!r}, '
@@ -189,7 +217,10 @@ async def authorize_inference(
         org_id, user_id = UUID(p.org_id), UUID(p.user_id)
     except ValueError as exc:
         raise InvalidInferenceToken('claim format') from exc
-    gateway = await get_gateway(org_id, allow_http=settings.allow_http)
+    try:
+        gateway = await _load_gateway(org_id, allow_http=settings.allow_http)
+    except GatewayConfigError as exc:
+        raise CustomerGatewayDenied('gateway_misconfigured') from exc
     if gateway is None or gateway.gateway_id != p.gateway_id:
         raise CustomerGatewayDenied('gateway_disabled')
     if gateway.delivery != 'relay':
