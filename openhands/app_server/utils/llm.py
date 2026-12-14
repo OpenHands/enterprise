@@ -1,6 +1,7 @@
 import warnings
 
 from pydantic import BaseModel
+from pydantic_core import PydanticCustomError
 
 with warnings.catch_warnings():
     warnings.simplefilter('ignore')
@@ -120,6 +121,36 @@ def is_openhands_model(model: str | None) -> bool:
 # this as the single source of truth for "a key exists but its value is
 # intentionally hidden."
 MASKED_API_KEY = '**********'
+
+# Prefix of OpenHands REST API keys. LLM keys (LiteLLM virtual keys or a
+# third-party provider's key) never carry it.
+OPENHANDS_API_KEY_PREFIX = 'sk-oh-'
+
+OPENHANDS_API_KEY_AS_LLM_KEY_ERROR = (
+    "This looks like an OpenHands API key (it starts with 'sk-oh-'), not an LLM "
+    'API key. Enter the LLM API Key instead. In OpenHands Cloud it is shown on '
+    'the API Keys settings page, https://app.all-hands.dev/settings/api-keys.'
+)
+
+
+def reject_openhands_api_key_as_llm_key(api_key: object) -> None:
+    """Raise when ``api_key`` is an OpenHands REST API key.
+
+    ``PydanticCustomError`` is a ``ValueError`` whose message pydantic shows
+    without a "Value error, " prefix, so the 422 body reads cleanly in the UI.
+
+    The LLM proxy does not know these keys, so saving one succeeds but the
+    first conversation fails with "LLM API key appears to be invalid or has
+    expired".
+    """
+    if hasattr(api_key, 'get_secret_value'):
+        api_key = api_key.get_secret_value()
+    if isinstance(api_key, str) and api_key.strip().startswith(
+        OPENHANDS_API_KEY_PREFIX
+    ):
+        raise PydanticCustomError(
+            'openhands_api_key_as_llm_key', OPENHANDS_API_KEY_AS_LLM_KEY_ERROR
+        )
 
 
 def resolve_llm_base_url(

@@ -220,11 +220,13 @@ class OAuthProviderDetails(AuthProviderDetails):
     # ``enterprise_sso``): their ``token_url``/credentials are Keycloak's own
     # and Keycloak routes to that brand's federated identity via
     # ``kc_idp_hint``, but its OIDC response only carries a Keycloak token.
-    # The value is the brand whose real token must additionally be fetched
-    # from Keycloak's identity-brokering endpoint
-    # (``TokenManager.get_idp_tokens_from_keycloak``) and stored under the
-    # git-provider row of that ``provider_type``.
-    legacy_keycloak_type: ProviderType | None = None
+    # The value is the ``AuthProvider.id`` of the git-provider row whose real
+    # token must additionally be fetched from Keycloak's identity-brokering
+    # endpoint (``TokenManager.get_idp_tokens_from_keycloak``) and stored under
+    # that row. It is an id, not a ``provider_type``, because several git
+    # providers can share a type (e.g. GitHub Cloud and GitHub Enterprise
+    # Server).
+    legacy_keycloak_git_provider_id: int | None = None
     # Name of the conversation secret that exposes a linked user's access
     # token for this provider to the sandbox (with OAuth v2 login enabled).
     # ``None`` keeps the token out of the sandbox. Several rows may share a
@@ -240,15 +242,6 @@ class OAuthProviderDetails(AuthProviderDetails):
     # every entry whose group the provider's ``groups`` claim lists.
     group_org_mappings: list[GroupOrgMapping] = Field(default_factory=list)
 
-    @field_validator('legacy_keycloak_type')
-    @classmethod
-    def _legacy_keycloak_type_is_git_provider(
-        cls, value: ProviderType | None
-    ) -> ProviderType | None:
-        if value is not None and value not in GIT_PROVIDER_TYPES:
-            raise ValueError('legacy_keycloak_type must be a git provider')
-        return value
-
     @field_validator('named_secret', mode='before')
     @classmethod
     def _validate_named_secret(cls, value: Any) -> str | None:
@@ -261,9 +254,9 @@ class OAuthProviderDetails(AuthProviderDetails):
     @model_validator(mode='after')
     def _no_named_secret_for_keycloak_tokens(self) -> OAuthProviderDetails:
         # The token stored under such a row is Keycloak's own session token.
-        if self.named_secret and self.legacy_keycloak_type:
+        if self.named_secret and self.legacy_keycloak_git_provider_id is not None:
             raise ValueError(
-                'named_secret cannot be set on a row with legacy_keycloak_type'
+                'named_secret cannot be set on a row with legacy_keycloak_git_provider_id'
             )
         return self
 

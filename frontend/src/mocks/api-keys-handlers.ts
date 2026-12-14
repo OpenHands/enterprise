@@ -1,5 +1,9 @@
 import { http, HttpResponse } from "msw";
-import { ApiKey, CreateApiKeyResponse } from "#/api/api-keys";
+import {
+  ApiKey,
+  ApiKeyAccessLevel,
+  CreateApiKeyResponse,
+} from "#/api/api-keys";
 
 let nextId = 2;
 
@@ -13,6 +17,7 @@ const DEFAULT_API_KEYS: ApiKey[] = [
     not_before: null,
     expires_at: null,
     org_id: null,
+    token_role: "read_only",
   },
   {
     id: "2",
@@ -45,6 +50,7 @@ interface CreateApiKeyBody {
   not_before?: string;
   expires_at?: string;
   org_id?: string | null;
+  token_role?: ApiKeyAccessLevel;
 }
 
 export const API_KEYS_HANDLERS = [
@@ -82,6 +88,7 @@ export const API_KEYS_HANDLERS = [
       not_before: body.not_before ?? null,
       expires_at: body.expires_at ?? null,
       org_id: orgId,
+      token_role: body.token_role ?? "full_access",
     };
     apiKeys.set(id, newKey);
 
@@ -94,6 +101,7 @@ export const API_KEYS_HANDLERS = [
       not_before: newKey.not_before,
       expires_at: newKey.expires_at,
       org_id: orgId,
+      token_role: newKey.token_role,
     };
 
     return HttpResponse.json(response);

@@ -223,6 +223,41 @@ describe("MCP Server Mutation Hooks", () => {
         },
       });
     });
+
+    it("saves a remote server with the credential of its authentication method", async () => {
+      // Arrange
+      vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+        agent_settings: { mcp_config: {} },
+      } as unknown as Settings);
+      const saveSettingsSpy = vi
+        .spyOn(SettingsService, "saveSettings")
+        .mockResolvedValue(true);
+      const { result } = renderHook(() => useAddMcpServer(), {
+        wrapper: createWrapper(),
+      });
+      const auth = {
+        strategy: "header" as const,
+        headers: { "X-API-Key": "secret" },
+      };
+
+      // Act
+      result.current.mutate({
+        type: "shttp",
+        name: "tools",
+        url: "https://tools.example.com/mcp",
+        auth,
+      });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+      // Assert
+      expect(saveSettingsSpy).toHaveBeenCalledWith({
+        agent_settings_diff: {
+          mcp_config: {
+            tools: { url: "https://tools.example.com/mcp", auth },
+          },
+        },
+      });
+    });
   });
 
   describe("useAddMcpServer remote server names", () => {
@@ -690,6 +725,115 @@ describe("MCP Server Mutation Hooks", () => {
         headers: { "X-Tenant": "**********" },
       });
     });
+
+    describe("authentication method", () => {
+      const url = "https://server.example.com";
+
+      async function saveEdit(
+        storedCredential: Record<string, unknown>,
+        edit: Parameters<
+          ReturnType<typeof useUpdateMcpServer>["mutate"]
+        >[0]["server"],
+      ) {
+        vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+          agent_settings: {
+            mcp_config: { myserver: { url, ...storedCredential } },
+          },
+        } as unknown as Settings);
+        const saveSettingsSpy = vi
+          .spyOn(SettingsService, "saveSettings")
+          .mockResolvedValue(true);
+        const { result } = renderHook(() => useUpdateMcpServer(), {
+          wrapper: createWrapper(),
+        });
+
+        result.current.mutate({ serverId: "shttp-0", server: edit });
+        await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+        const payload = saveSettingsSpy.mock.calls[0][0] as {
+          agent_settings_diff: {
+            mcp_config: Record<string, { auth?: unknown; headers?: unknown }>;
+          };
+        };
+        return payload.agent_settings_diff.mcp_config.myserver;
+      }
+
+      it("replaces the stored credential when another method is chosen", async () => {
+        // Arrange
+        const auth = {
+          strategy: "header" as const,
+          headers: { "X-API-Key": "secret" },
+        };
+
+        // Act
+        const saved = await saveEdit(
+          { auth: { strategy: "bearer", value: "**********" } },
+          { type: "shttp", url, auth },
+        );
+
+        // Assert
+        expect(saved.auth).toEqual(auth);
+      });
+
+      it.each([
+        { strategy: "header", headers: { "X-API-Key": "secret" } },
+        { strategy: "oauth2", authentication: { type: "oauth" } },
+      ] as const)(
+        "drops a key stored as an Authorization header when $strategy authentication replaces it",
+        async (auth) => {
+          // Act
+          const saved = await saveEdit(
+            {
+              headers: {
+                Authorization: "**********",
+                "X-Tenant": "**********",
+              },
+            },
+            { type: "shttp", url, auth },
+          );
+
+          // Assert
+          expect(saved).toEqual({
+            url,
+            auth,
+            headers: { "X-Tenant": "**********" },
+          });
+        },
+      );
+
+      it.each([
+        { strategy: "header", headers: { "X-API-Key": "**********" } },
+        {
+          strategy: "oauth2",
+          state: { tokens: { access_token: "**********" } },
+        },
+      ])("removes $strategy auth when None is chosen", async (storedAuth) => {
+        // Act
+        const saved = await saveEdit(
+          { auth: storedAuth },
+          { type: "shttp", url, auth: { strategy: "none" } },
+        );
+
+        // Assert
+        expect(saved).toHaveProperty("auth", null);
+      });
+
+      it("saves a key as a bearer token for a server that had header authentication", async () => {
+        // Act
+        const saved = await saveEdit(
+          {
+            auth: {
+              strategy: "header",
+              headers: { Authorization: "**********", "X-Org": "**********" },
+            },
+          },
+          { type: "shttp", url, api_key: "new-key" },
+        );
+
+        // Assert
+        expect(saved.auth).toEqual({ strategy: "bearer", value: "new-key" });
+      });
+    });
   });
 
   describe("useUpdateMcpServer renames", () => {
@@ -990,6 +1134,32 @@ describe("MCP Server Mutation Hooks", () => {
           url: "https://mcp-jira.example.com/mcp",
           auth: null,
         }),
+      });
+    });
+
+    it("tests a new remote server with the credential of its authentication method", async () => {
+      // Arrange
+      const testSpy = vi
+        .spyOn(McpService, "testServer")
+        .mockResolvedValue({ ok: true, tools: [] });
+      const { result } = renderHook(() => useTestMcpServer(), {
+        wrapper: createWrapper(),
+      });
+      const auth = {
+        strategy: "header" as const,
+        headers: { "X-API-Key": "secret" },
+      };
+
+      // Act
+      result.current.mutate({
+        server: { type: "shttp", url: "https://mcp.example.com/mcp", auth },
+      });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+      // Assert
+      expect(testSpy).toHaveBeenCalledWith({
+        name: "shttp",
+        server: { url: "https://mcp.example.com/mcp", auth },
       });
     });
   });

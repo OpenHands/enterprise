@@ -817,6 +817,56 @@ describe("Git provider connections in SaaS mode", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("should offer to connect Bitbucket Data Center when it is not connected", async () => {
+    // Arrange
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue({
+      ...VALID_SAAS_CONFIG,
+      providers_configured: ["github", "bitbucket_data_center"],
+    });
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      provider_tokens_set: { github: null },
+    });
+
+    // Act
+    renderGitSettingsScreen();
+
+    // Assert
+    expect(
+      await screen.findByTestId("connect-bitbucket_data_center-button"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("disconnect-bitbucket_data_center-button"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("should offer to disconnect Bitbucket Data Center when it is connected", async () => {
+    // Arrange
+    useSelectedOrganizationStore.setState({ organizationId: "org-1" });
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue({
+      ...VALID_SAAS_CONFIG,
+      providers_configured: ["github", "bitbucket_data_center"],
+    });
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      provider_tokens_set: {
+        github: "github.com",
+        bitbucket_data_center: "bitbucket.example.com",
+      },
+    });
+
+    // Act
+    renderGitSettingsScreen();
+
+    // Assert
+    expect(
+      await screen.findByTestId("disconnect-bitbucket_data_center-button"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("connect-bitbucket_data_center-button"),
+    ).not.toBeInTheDocument();
+  });
+
   it("should show an error toast when returning from a failed provider link", async () => {
     // Arrange
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(VALID_SAAS_CONFIG);

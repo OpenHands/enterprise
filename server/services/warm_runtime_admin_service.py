@@ -91,6 +91,20 @@ class WarmRuntimeAdminService:
         )
         return response.json()
 
+    async def list_egress_groups(self) -> list[str] | None:
+        """The egress groups runtime-api may label sandboxes with (PRD-224).
+
+        None when runtime-api has no egress group endpoint: that version would
+        drop a spec's group, so callers must not save or start one.
+        """
+        try:
+            response = await self._request('GET', '/api/egress-groups')
+        except WarmRuntimeAdminError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return list(response.json().get('groups') or [])
+
     async def delete_config(self, name: str) -> None:
         await self._request('DELETE', f'/api/admin/warm-runtime-configs/{name}')
 

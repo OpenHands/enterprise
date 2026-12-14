@@ -37,6 +37,10 @@ from openhands.app_server.settings.settings_models import (
     Settings,
 )
 from openhands.app_server.settings.settings_store import SettingsStore
+from openhands.app_server.settings.verification_requirement import (
+    MEMBER_VERIFICATION_REQUIRED_MESSAGE,
+    VerificationRequirementError,
+)
 from openhands.app_server.shared import server_config
 from openhands.app_server.user_auth import (
     get_provider_tokens,
@@ -52,6 +56,7 @@ from openhands.app_server.utils.llm import (
     MASKED_API_KEY,
     get_provider_api_base,
     is_openhands_model,
+    reject_openhands_api_key_as_llm_key,
     resolve_llm_base_url,
 )
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -122,6 +127,15 @@ router = APIRouter(
     tags=['Settings'],
     dependencies=get_dependencies(),
 )
+
+
+def _reject_openhands_api_key_payload(payload: dict[str, Any]) -> None:
+    """Raise when the payload sets an OpenHands API key as the LLM key."""
+    reject_openhands_api_key_as_llm_key(payload.get('llm_api_key'))
+    diff = payload.get('agent_settings_diff')
+    llm_diff = diff.get('llm') if isinstance(diff, dict) else None
+    if isinstance(llm_diff, dict):
+        reject_openhands_api_key_as_llm_key(llm_diff.get('api_key'))
 
 
 def _post_merge_llm_fixups(settings: Settings) -> None:
@@ -427,6 +441,7 @@ async def store_settings(
         return cloud_analytics_consent_error
 
     try:
+        _reject_openhands_api_key_payload(payload)
         existing_settings = await settings_store.load()
         settings = existing_settings.model_copy() if existing_settings else Settings()
         settings.update(payload)
@@ -497,6 +512,17 @@ async def store_settings(
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={'message': 'Settings stored'},
+        )
+    except VerificationRequirementError as e:
+        # The org's *Require confirmation* floor: a member may not save weaker
+        # verification settings than the organization default. Static public
+        # copy only; the exception text is never returned.
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                'error': MEMBER_VERIFICATION_REQUIRED_MESSAGE,
+                'code': e.code,
+            },
         )
     except ValueError as e:
         # Validation errors (e.g., invalid marketplace data) return 400

@@ -29,6 +29,7 @@ type CreateOrganizationPermission = "create_organization";
 type ProvisionUserPermission = "provision_user";
 type ManageSuperAdminsPermission = "manage_super_admins";
 type ManageServiceAccountsPermission = "manage_service_accounts";
+type ViewAuditLogPermission = "view_audit_log";
 
 /**
  * Permission keys the frontend checks. Values match the backend
@@ -59,7 +60,8 @@ export type PermissionKey =
   | CreateOrganizationPermission
   | ProvisionUserPermission
   | ManageSuperAdminsPermission
-  | ManageServiceAccountsPermission;
+  | ManageServiceAccountsPermission
+  | ViewAuditLogPermission;
 
 /** Instance-level permissions that identify a Super Admin in the FE.
 

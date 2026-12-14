@@ -14,6 +14,12 @@ reverts to the ConfigMap. Only ``db`` configs can be deleted.
 
 A saved config can be tested: the ``/{name}/test`` routes start a sandbox from
 it, report whether it started and why not, and stop it.
+
+A config can name an egress group (PRD-224). The catalog of groups is
+deployment configuration on runtime-api (``SANDBOX_EGRESS_GROUPS``), which is
+also what labels a grouped sandbox's pod; ``/egress-groups`` reads it. Saving a
+grouped config checks the group against it and requires ``count`` 0, since a
+grouped sandbox is always started on a fresh pod.
 """
 
 from __future__ import annotations
@@ -25,6 +31,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    EGRESS_GROUP_LABEL,
+    EGRESS_GROUP_NAME_PATTERN,
+)
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
 from server.services.warm_runtime_admin_service import (
@@ -110,6 +120,14 @@ class WarmRuntimeFields(BaseModel):
         default=None,
         description='Names of image pull secrets in the sandbox namespace.',
     )
+    egress_group: str | None = Field(
+        default=None,
+        pattern=EGRESS_GROUP_NAME_PATTERN,
+        description=(
+            'Named egress group from the runtime-api catalog. Sandboxes of this '
+            'config are started on a fresh pod labelled with it.'
+        ),
+    )
 
 
 class WarmRuntimeResponse(WarmRuntimeFields):
@@ -144,6 +162,14 @@ class WarmRuntimeAccessUpdate(BaseModel):
         default_factory=list,
         description='Orgs that may use the runtime. Ignored when it is not private.',
     )
+
+
+class EgressGroupsResponse(BaseModel):
+    supported: bool = Field(
+        description='False when runtime-api cannot label sandboxes by group.'
+    )
+    groups: list[str]
+    label_key: str = EGRESS_GROUP_LABEL
 
 
 class WarmRuntimeTestStarted(BaseModel):
@@ -215,13 +241,63 @@ def _payload(fields: WarmRuntimeFields) -> dict[str, Any]:
     return fields.model_dump(exclude={'name'}, exclude_none=True)
 
 
+async def _check_egress_group(fields: WarmRuntimeFields) -> None:
+    """Refuse a grouped config runtime-api would not honor (PRD-224).
+
+    runtime-api checks the same rules on save; checking here first means an
+    older runtime-api, which would silently drop the group, is never sent one.
+    """
+    group = fields.egress_group
+    if not group:
+        return
+    if fields.count:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            'A sandbox spec with an egress group cannot keep warm instances: '
+            'grouped sandboxes always start on a fresh pod. Set warm instances to 0.',
+        )
+    if fields.fuse_s3_mount:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            'A sandbox spec with an egress group cannot use a fuse S3 mount.',
+        )
+    try:
+        groups = await warm_runtime_admin_service.list_egress_groups()
+    except WarmRuntimeAdminError as exc:
+        raise _to_http_error(exc) from exc
+    if groups is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            'This runtime-api does not support egress groups.',
+        )
+    if group not in groups:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f'Egress group "{group}" is not configured on runtime-api.',
+        )
+
+
 async def _save(
     name: str, fields: WarmRuntimeFields, caller_user_id: str, operation: str
 ) -> WarmRuntimeResponse:
+    await _check_egress_group(fields)
+    if fields.egress_group and fields.count is None:
+        # runtime-api keeps a default warm pool for a config without a count.
+        fields = fields.model_copy(update={'count': 0})
     try:
         saved = await warm_runtime_admin_service.save_config(name, _payload(fields))
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
+    if (saved.get('egress_group') or None) != fields.egress_group:
+        # Never report a spec as grouped when runtime-api did not keep the group.
+        logger.error(
+            'warm_runtimes:egress_group_not_saved',
+            extra={'caller_user_id': caller_user_id, 'runtime_name': name},
+        )
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            'runtime-api did not save the egress group of this sandbox spec.',
+        )
     logger.info(
         'warm_runtimes:saved',
         extra={
@@ -239,6 +315,18 @@ async def _existing() -> dict[str, dict[str, Any]]:
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
     return {config['name']: config for config in configs}
+
+
+@warm_runtime_admin_router.get('/egress-groups')
+async def list_egress_groups(
+    _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> EgressGroupsResponse:
+    """The egress groups a sandbox spec may name, from runtime-api."""
+    try:
+        groups = await warm_runtime_admin_service.list_egress_groups()
+    except WarmRuntimeAdminError as exc:
+        raise _to_http_error(exc) from exc
+    return EgressGroupsResponse(supported=groups is not None, groups=groups or [])
 
 
 @warm_runtime_admin_router.get('')

@@ -247,7 +247,14 @@ export function OrgSandboxSpecForm({
             </p>
           }
           onChange={setField("count")}
-          error={integerError("count")}
+          error={
+            integerError("count") ??
+            // A Super Admin put this spec in an egress group, which keeps
+            // no warm instances.
+            (errors.egressGroup === "warm"
+              ? t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_EGRESS_GROUP_WARM_INVALID)
+              : undefined)
+          }
           showOptionalTag
           autoComplete="off"
         />

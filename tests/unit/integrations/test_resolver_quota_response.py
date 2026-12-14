@@ -36,6 +36,7 @@ from server.services.daily_sandbox_quota_service import (
     DailySandboxLimitReached,
     DailySandboxQuotaService,
 )
+from storage.slack_conversation import SlackConversation
 
 HOST = 'https://app.example.com'
 QUOTA_LINK = f'[quota settings]({HOST}/settings/quota)'
@@ -312,7 +313,28 @@ async def _start_jira_dc(module):
 async def _start_slack(module):
     view = MagicMock()
     view._get_instructions = AsyncMock(return_value=('do it', 'context'))
-    await SlackNewConversationView._create_v1_conversation(view, MagicMock())
+    # The thread-claim boundaries: the thread is claimed, the start task is
+    # recorded, and the start never reaches its create checkpoint.
+    claim = SlackConversation(
+        id=1,
+        conversation_id='synthetic-claim',
+        channel_id='C0SYNTH',
+        keycloak_user_id='kc-alice',
+        parent_id='1700000000.000100',
+    )
+    view._claim_thread = AsyncMock(return_value=claim)
+    view._record_start_task = AsyncMock()
+    view._begin_create = AsyncMock()
+    view._settle_claim = AsyncMock()
+    try:
+        await SlackNewConversationView._create_v1_conversation(view, MagicMock())
+    finally:
+        view._claim_thread.assert_awaited_once()
+        view._record_start_task.assert_awaited_once()
+        # The start stopped before asking for a conversation, so the thread
+        # is freed and never allowed to create one.
+        view._begin_create.assert_not_awaited()
+        view._settle_claim.assert_awaited_once_with(claim, started=False)
 
 
 VIEW_STARTS = [

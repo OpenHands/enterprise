@@ -10,6 +10,7 @@ from openhands.app_server.integrations.service_types import (
     OwnerType,
     ProviderType,
     Repository,
+    UnknownException,
     User,
 )
 from openhands.app_server.types import AppMode
@@ -481,6 +482,65 @@ async def test_github_search_repositories_non_saas_searches_user_repos():
 
     queries = [c[0][1]['q'] for c in mock_request.call_args_list]
     assert queries == ['in:name openhands user:testuser']
+
+
+def _search_response(status_code: int, items: list | None = None) -> httpx.Response:
+    request = httpx.Request('GET', 'https://api.github.com/search/repositories')
+    return httpx.Response(status_code, json={'items': items or []}, request=request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'public, query',
+    [
+        (False, 'missing-org/repo'),
+        (True, 'https://github.com/missing-org/repo'),
+    ],
+    ids=['private_org_query', 'public_url_query'],
+)
+async def test_github_search_repositories_unknown_org_returns_no_results(public, query):
+    """GitHub answers 422 for an org it cannot find or the token cannot see."""
+    service = GitHubService(user_id='test-user', token=SecretStr('test-token'))
+
+    with patch.object(
+        service,
+        'execute_request',
+        new=AsyncMock(return_value=_search_response(422)),
+    ):
+        repositories = await service.search_repositories(
+            query=query,
+            per_page=10,
+            sort='stars',
+            order='desc',
+            public=public,
+            app_mode=AppMode.OPENHANDS,
+        )
+
+    assert repositories == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mock_kwargs',
+    [
+        {'return_value': _search_response(500)},
+        {'side_effect': httpx.ConnectError('connection refused')},
+    ],
+    ids=['http_500', 'connection_error'],
+)
+async def test_github_search_repositories_other_errors_still_raise(mock_kwargs):
+    service = GitHubService(user_id='test-user', token=SecretStr('test-token'))
+
+    with patch.object(service, 'execute_request', new=AsyncMock(**mock_kwargs)):
+        with pytest.raises(UnknownException):
+            await service.search_repositories(
+                query='some-org/repo',
+                per_page=10,
+                sort='stars',
+                order='desc',
+                public=False,
+                app_mode=AppMode.OPENHANDS,
+            )
 
 
 @pytest.mark.asyncio

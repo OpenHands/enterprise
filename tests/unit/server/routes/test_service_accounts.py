@@ -686,6 +686,173 @@ async def test_delete_missing_secret_returns_404(client, as_admin, svc, secrets_
     assert resp.status_code == 404
 
 
+# --- Git connection ---
+
+
+@pytest.fixture
+def git_connection_service():
+    service = MagicMock()
+    service.get = AsyncMock(return_value=None)
+    service.upsert = AsyncMock()
+    service.delete = AsyncMock(return_value=True)
+    with patch(f'{MODULE}.ServiceAccountGitConnectionService', return_value=service):
+        yield service
+
+
+def _git_connection_url() -> str:
+    return _url('/git-connection')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'body'),
+    [
+        ('GET', None),
+        (
+            'PUT',
+            {
+                'provider': 'bitbucket_data_center',
+                'host': 'bitbucket.example.com',
+                'token': 'secret-token',
+            },
+        ),
+        ('DELETE', None),
+    ],
+)
+async def test_git_connection_routes_require_manage_service_accounts(
+    client, svc, git_connection_service, method, body
+):
+    with patch(
+        'server.auth.authorization.get_user_org_role',
+        AsyncMock(return_value=_role('member')),
+    ):
+        async with client as c:
+            response = await c.request(method, _git_connection_url(), json=body)
+
+    assert response.status_code == 403
+    git_connection_service.get.assert_not_awaited()
+    git_connection_service.upsert.assert_not_awaited()
+    git_connection_service.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_put_bitbucket_git_connection_never_echoes_token(
+    client, as_admin, svc, git_connection_service
+):
+    git_connection_service.upsert.return_value = {
+        'provider': 'bitbucket_data_center',
+        'host': 'bitbucket.example.com',
+        'github_app_id': None,
+        'github_installation_id': None,
+    }
+
+    async with client as c:
+        response = await c.put(
+            _git_connection_url(),
+            json={
+                'provider': 'bitbucket_data_center',
+                'host': 'https://bitbucket.example.com',
+                'token': 'secret-token',
+            },
+        )
+
+    assert response.status_code == 200
+    assert 'secret-token' not in response.text
+    body = git_connection_service.upsert.await_args.args[2]
+    assert body.token.get_secret_value() == 'secret-token'
+
+
+@pytest.mark.asyncio
+async def test_put_github_app_connection_never_echoes_private_key(
+    client, as_admin, svc, git_connection_service
+):
+    git_connection_service.upsert.return_value = {
+        'provider': 'github',
+        'host': None,
+        'github_app_id': 123,
+        'github_installation_id': 456,
+    }
+
+    async with client as c:
+        response = await c.put(
+            _git_connection_url(),
+            json={
+                'provider': 'github',
+                'app_id': 123,
+                'installation_id': 456,
+                'private_key': 'private-key',
+            },
+        )
+
+    assert response.status_code == 200
+    assert 'private-key' not in response.text
+    body = git_connection_service.upsert.await_args.args[2]
+    assert body.private_key.get_secret_value() == 'private-key'
+
+
+@pytest.mark.asyncio
+async def test_invalid_git_connection_provider_never_echoes_credentials(
+    client, as_admin, svc, git_connection_service
+):
+    async with client as c:
+        response = await c.put(
+            _git_connection_url(),
+            json={
+                'provider': 'unsupported',
+                'host': 'git.example.com',
+                'token': 'secret-token',
+                'private_key': 'private-key',
+            },
+        )
+
+    assert response.status_code == 422
+    assert 'secret-token' not in response.text
+    assert 'private-key' not in response.text
+    assert '"input"' not in response.text
+    git_connection_service.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'body',
+    [
+        {
+            'provider': 'github',
+            'app_id': 123,
+            'installation_id': 456,
+            'private_key': 'k' * 16385,
+        },
+        {
+            'provider': 'bitbucket_data_center',
+            'host': 'bitbucket.example.com',
+            'token': 't' * 4097,
+        },
+    ],
+)
+async def test_oversized_git_credentials_are_rejected_without_echo(
+    client, as_admin, svc, git_connection_service, body
+):
+    async with client as c:
+        response = await c.put(_git_connection_url(), json=body)
+
+    assert response.status_code == 422
+    assert [error['type'] for error in response.json()['detail']] == ['too_long']
+    assert 'kkkk' not in response.text
+    assert 'tttt' not in response.text
+    git_connection_service.upsert.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_git_connection_revokes_it(
+    client, as_admin, svc, git_connection_service
+):
+    async with client as c:
+        response = await c.delete(_git_connection_url())
+
+    assert response.status_code == 204
+    git_connection_service.delete.assert_awaited_once_with(ORG_ID, SA_ID)
+
+
 # --- Feature flag ---
 
 FLAG = 'ENABLE_SERVICE_ACCOUNTS'
@@ -694,6 +861,18 @@ GATED_ROUTES = ALL_ROUTES + [
     ('GET', True, '/secrets', None),
     ('PUT', True, '/secrets/A', {'value': 'v'}),
     ('DELETE', True, '/secrets/A', None),
+    ('GET', True, '/git-connection', None),
+    (
+        'PUT',
+        True,
+        '/git-connection',
+        {
+            'provider': 'bitbucket_data_center',
+            'host': 'bitbucket.example.com',
+            'token': 'v',
+        },
+    ),
+    ('DELETE', True, '/git-connection', None),
 ]
 
 

@@ -4,7 +4,9 @@ export interface Organization {
   id: string;
   name: string;
   contact_name: string;
-  contact_email: string;
+  // Null when the organization has no contact email (e.g. some personal
+  // workspaces). CreateOrganizationRequest still requires one.
+  contact_email: string | null;
   conversation_expiration: number;
   remote_runtime_resource_factor: number;
   billing_margin: number;

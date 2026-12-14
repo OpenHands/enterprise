@@ -113,33 +113,20 @@ def test_sp_private_key_empty_string_normalizes_to_none():
     assert details.sp_private_key is None
 
 
-def test_legacy_keycloak_type_defaults_to_none():
+def test_legacy_keycloak_git_provider_id_defaults_to_none():
     details = OAuthProviderDetails(
         provider_type=ProviderType.ENTERPRISE_SSO, client_id='cid'
     )
-    assert details.legacy_keycloak_type is None
+    assert details.legacy_keycloak_git_provider_id is None
 
 
-def test_legacy_keycloak_type_accepts_a_git_provider():
+def test_legacy_keycloak_git_provider_id_accepts_an_id():
     details = OAuthProviderDetails(
         provider_type=ProviderType.ENTERPRISE_SSO,
         client_id='cid',
-        legacy_keycloak_type=ProviderType.GITHUB,
+        legacy_keycloak_git_provider_id=7,
     )
-    assert details.legacy_keycloak_type == ProviderType.GITHUB
-
-
-@pytest.mark.parametrize(
-    'non_git_type',
-    [ProviderType.ENTERPRISE_SSO, ProviderType.JIRA, ProviderType.JIRA_DC],
-)
-def test_legacy_keycloak_type_rejects_non_git_providers(non_git_type):
-    with pytest.raises(ValidationError):
-        OAuthProviderDetails(
-            provider_type=ProviderType.ENTERPRISE_SSO,
-            client_id='cid',
-            legacy_keycloak_type=non_git_type,
-        )
+    assert details.legacy_keycloak_git_provider_id == 7
 
 
 def test_jira_dc_login_row_with_attribute_mapping_round_trips():
@@ -185,12 +172,12 @@ def test_named_secret_rejects_invalid_or_reserved_names(name):
         )
 
 
-def test_named_secret_rejected_with_legacy_keycloak_type():
+def test_named_secret_rejected_with_legacy_keycloak_git_provider_id():
     with pytest.raises(ValidationError):
         OAuthProviderDetails(
             provider_type=ProviderType.ENTERPRISE_SSO,
             client_id='cid',
-            legacy_keycloak_type=ProviderType.GITHUB,
+            legacy_keycloak_git_provider_id=7,
             named_secret='GITHUB_TOKEN',
         )
 

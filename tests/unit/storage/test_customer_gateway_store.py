@@ -1,6 +1,7 @@
 """CustomerGatewayStore on PostgreSQL (shared fixtures; migration 219 applied via template)."""
 
-from datetime import timedelta
+import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -13,7 +14,13 @@ from sqlalchemy.exc import IntegrityError
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.encryption_key import EncryptionKey
 from storage.customer_gateway import CustomerGatewayMemberCredential
-from storage.customer_gateway_store import CustomerGatewayDenied, CustomerGatewayStore
+from storage.customer_gateway_store import (
+    CustomerGatewayDenied,
+    CustomerGatewayStore,
+    OrgGateway,
+)
+from storage.encrypt_utils import decrypt_value
+from storage.gateway_config import StoredGatewayConfig
 from storage.org_member import OrgMember
 from storage.role import Role
 
@@ -349,10 +356,73 @@ async def test_enabled_since_moves_only_on_off_to_on(store, session_maker):
     await store.set_org_gateway(ORG_ID, 'gw', edited, False, 'op')
     with session_maker() as s:
         assert (
-            s.execute(
-                text('select enabled_since from customer_gateway_org_config')
-            ).scalar_one()
+            s.execute(text('select enabled_since from gateway_config')).scalar_one()
             is None
         )
     await store.set_org_gateway(ORG_ID, 'gw', edited, True, 'op')
     assert (await store.get_enabled_org_gateway(ORG_ID)).enabled_since > first
+
+
+def _both_rows(session_maker) -> tuple:
+    with session_maker() as s:
+        row = s.execute(
+            text(
+                'select kind, gateway_id, config, enabled, enabled_since, updated_by '
+                'from gateway_config where org_id = :o'
+            ),
+            {'o': ORG_ID},
+        ).one()
+        legacy = s.execute(
+            text(
+                'select gateway_id, profile, enabled, enabled_since, updated_by '
+                'from customer_gateway_org_config where org_id = :o'
+            ),
+            {'o': ORG_ID},
+        ).one()
+    return row, legacy
+
+
+async def test_org_gateway_is_written_to_both_tables(store, session_maker):
+    edited = {**PROFILE, 'models': {'sonnet': 'anthropic/sonnet'}}
+    for profile, enabled, actor in (
+        (PROFILE, True, 'op'),
+        (edited, True, 'op2'),
+        (edited, False, 'op3'),
+    ):
+        await store.set_org_gateway(ORG_ID, 'gw', profile, enabled, actor)
+        row, legacy = _both_rows(session_maker)
+        assert row.kind == 'openai_compatible'
+        assert 'gw.customer.example' not in row.config
+        assert json.loads(decrypt_value(row.config)) == profile
+        assert (
+            row.gateway_id,
+            profile,
+            row.enabled,
+            row.enabled_since,
+            row.updated_by,
+        ) == tuple(legacy)
+        assert legacy.enabled is enabled
+
+
+async def test_reads_a_row_as_migration_242_leaves_it(store, session_maker):
+    enabled_since = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    with session_maker() as s:
+        s.add(
+            StoredGatewayConfig(
+                org_id=ORG_ID,
+                kind='openai_compatible',
+                gateway_id='gw-legacy',
+                config=PROFILE,
+                enabled=True,
+                enabled_since=enabled_since,
+                updated_by='migration',
+            )
+        )
+        s.commit()
+    expected = OrgGateway(ORG_ID, 'gw-legacy', PROFILE, enabled_since)
+    assert await store.get_enabled_org_gateway(ORG_ID) == expected
+    assert await store.get_org_gateway(ORG_ID) == expected
+
+    await store.set_org_gateway(ORG_ID, 'gw-legacy', PROFILE, False, 'op')
+    assert await store.get_enabled_org_gateway(ORG_ID) is None
+    assert (await store.get_org_gateway(ORG_ID)).gateway_id == 'gw-legacy'

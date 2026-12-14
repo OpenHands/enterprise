@@ -4,16 +4,16 @@ import asyncio
 import os
 import re
 import shutil
-import subprocess
 import tempfile
-from collections.abc import Mapping
-from pathlib import Path
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Annotated, Literal, cast
 from urllib.parse import urlparse
 
 import yaml
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel
 
 from openhands.app_server.app_conversation.skill_loader import (
@@ -34,8 +34,18 @@ from openhands.app_server.integrations.provider import (
     ProviderHandler,
     ProviderType,
 )
+from openhands.app_server.integrations.service_types import Repository
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.utils.bounded_git import (
+    FileTooLargeError,
+    GitError,
+    GitRefError,
+    GitTimeoutError,
+    clone_tree,
+    list_files,
+    write_files,
+)
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.app_server.utils.public_extension_policy import public_skills_enabled
@@ -59,8 +69,28 @@ USER_SKILLS_DIR = Path.home() / '.openhands' / 'microagents'
 # Same rule as the SDK's cached clones: only a full SHA needs full history.
 _FULL_SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 
+# A marketplace is read through its metadata files, never cloned in full. The
+# directory listings of a 100k-file repository are about 3 MB; everything else
+# a request may download is bounded by these limits.
+_MAX_TREE_BYTES = 64 * 1024 * 1024
+_MAX_FETCHED_BYTES = 16 * 1024 * 1024
+_MAX_FETCHED_FILES = 2000
+_PREVIEW_MAX_FILE_BYTES = 1024 * 1024
+_GIT_TIMEOUT_SECONDS = 120
+_MAX_MARKETPLACES_PER_REQUEST = 25
+_CLONE_SLOTS = asyncio.Semaphore(4)
+
+_SKILL_METADATA_NAMES = frozenset(
+    {'skill.md', '.mcp.json', 'marketplace.json', 'plugin.json'}
+)
+
 # Preview error for a repository a conversation would load nothing from.
 _NOTHING_TO_LOAD = 'no marketplace manifest or skill folders found'
+
+# Preview errors for a URL the server refuses to clone: the user has no
+# connected account on its host, or their account could not resolve it.
+_NO_ACCOUNT_FOR_HOST = 'No connected account for this host'
+_REPOSITORY_NOT_REACHABLE = 'Could not open this repository with your connected account'
 
 # How conversations read a repository: through its marketplace manifest, as a
 # plain folder of skills, or as a plugin without a marketplace manifest, in
@@ -150,6 +180,12 @@ class MarketplaceCheckResponse(BaseModel):
     skill_count: int = 0
     # How a repository that passed will be read, so the client can explain it.
     layout: MarketplaceLayout | None = None
+    # With ``ok``: the repository's visibility as the git provider reports it
+    # for the checking user; ``private`` means not public (private or
+    # internal). ``None`` when the provider could not confirm it, so a client
+    # never calls a repository private on a guess. A private
+    # marketplace loads only for members whose own Git access can read it.
+    visibility: Literal['public', 'private'] | None = None
 
 
 def _parse_skill_frontmatter(file_path: Path) -> dict | None:
@@ -426,6 +462,14 @@ async def search_skills(
     return SkillPage(items=page, next_page_id=next_page_id)
 
 
+def _is_preview_file(path: str) -> bool:
+    """Whether the preview reads a file: manifests, SKILL.md files and what they load."""
+    p = PurePosixPath(path)
+    if p.name.lower() in _SKILL_METADATA_NAMES:
+        return True
+    return p.suffix.lower() == '.md' and p.parent.name in ('skills', '.skills')
+
+
 def _bearer_auth_git_env(
     clone_url: str, bearer_token: str | None
 ) -> dict[str, str] | None:
@@ -450,15 +494,97 @@ def _bearer_auth_git_env(
     }
 
 
+@dataclass(frozen=True)
+class _CloneResolution:
+    """The repository an authenticated marketplace clone actually fetched."""
+
+    provider: ProviderType
+    host: str
+    full_name: str
+    is_public: bool
+
+
+async def _resolve_repository(
+    handler: ProviderHandler, repo: str, provider: ProviderType | None
+) -> Repository:
+    """Resolve ``repo`` on ``provider``, or on the first provider that has it.
+
+    Like ``ProviderHandler.verify_repo_provider``, but it never logs: provider
+    exception text can echo request URLs, headers or response bodies.
+    """
+    if provider is not None:
+        return await handler.get_service(
+            provider
+        ).get_repository_details_from_repo_name(repo)
+    for candidate in handler.provider_tokens:
+        try:
+            return await handler.get_service(
+                candidate
+            ).get_repository_details_from_repo_name(repo)
+        except Exception:  # noqa: BLE001 - try the next provider
+            continue
+    raise LookupError('no connected provider resolved the repository')
+
+
+async def _authenticated_clone_target(
+    handler: ProviderHandler, repo: str, provider: ProviderType | None
+) -> tuple[str, Repository]:
+    """The authenticated clone URL and the repository it points at.
+
+    The URL is built for the resolved repository's own provider and canonical
+    name, so the reported repository is the one git fetches.
+    """
+    repository = await _resolve_repository(handler, repo, provider)
+    return await handler.get_authenticated_git_url_for_repository(
+        repository
+    ), repository
+
+
+def _url_credentials_git_env(
+    clone_url: str, env: Mapping[str, str] | None
+) -> tuple[str, Mapping[str, str] | None]:
+    """Move the credentials in ``clone_url`` out of the URL git is given.
+
+    Git stores that URL as the clone's ``origin`` remote, so a token in it
+    would sit in ``.git/config`` for every later reader of the clone. Git gets
+    the URL without credentials instead, plus a GIT_CONFIG_*
+    ``url.<clone_url>.insteadOf`` that rewrites it back on each request.
+    """
+    parsed = urlparse(clone_url)
+    if '@' not in parsed.netloc:
+        return clone_url, env
+    remote_url = parsed._replace(netloc=parsed.netloc.rpartition('@')[2]).geturl()
+    base = os.environ if env is None else env
+    n = int(base.get('GIT_CONFIG_COUNT') or 0)
+    return remote_url, {
+        **base,
+        'GIT_CONFIG_COUNT': str(n + 1),
+        f'GIT_CONFIG_KEY_{n}': f'url.{clone_url}.insteadOf',
+        f'GIT_CONFIG_VALUE_{n}': remote_url,
+    }
+
+
 async def _clone_marketplace_repo(
     marketplace: MarketplaceRegistration,
     user_context: UserContext,
+    select: Callable[[str], bool] = _is_preview_file,
+    expand: Callable[[Path], Iterable[str]] | None = None,
+    max_file_bytes: int = _PREVIEW_MAX_FILE_BYTES,
+    *,
+    clone_resolutions: dict[str, _CloneResolution] | None = None,
 ) -> tuple[Path | None, str]:
-    """Clone a marketplace repository to a temporary directory.
+    """Fetch a marketplace repository's metadata files into a temporary directory.
+
+    The repository is not cloned: only the files ``select`` picks are
+    downloaded, so the directory holds those files and no history.
 
     Args:
         marketplace: MarketplaceRegistration with source, ref, and repo_path
         user_context: UserContext for accessing provider tokens
+        select: Whether a file, as a path relative to ``repo_path``, is fetched
+        expand: Paths to fetch in a second round, from the files already fetched
+        max_file_bytes: Largest file that may be fetched
+        clone_resolutions: Optional metadata for successful authenticated fetches
 
     Returns:
         Tuple of (cloned_path or None, error_message or '')
@@ -474,13 +600,17 @@ async def _clone_marketplace_repo(
     # credentials. Non-URL owner/repo sources fall through to the public path.
     authenticated_url = None
     bearer_token = None
+    resolved_repository: Repository | None = None
+    resolving_provider: ProviderType | None = None
+    matched = None
     try:
         matched = await _match_url_source_to_provider(marketplace.source, user_context)
         if matched is not None:
             matched_provider, matched_repo = matched
+            resolving_provider = matched_provider
             handler = await user_context.get_provider_handler()
-            authenticated_url = await handler.get_authenticated_git_url(
-                matched_repo, specified_provider=matched_provider
+            authenticated_url, resolved_repository = await _authenticated_clone_target(
+                handler, matched_repo, matched_provider
             )
             # Entra tokens are not embedded in the URL; send them as a header.
             if matched_provider == ProviderType.AZURE_DEVOPS:
@@ -490,12 +620,16 @@ async def _clone_marketplace_repo(
         ) is not None:
             # github:owner/repo or a public provider URL: resolve only against
             # that provider; without its token, clone the public source.
+            resolving_provider = named_provider
             named_handler = await provider_handler_with_token(
                 user_context, named_provider
             )
             if named_handler is not None:
-                authenticated_url = await named_handler.get_authenticated_git_url(
-                    repo_path, specified_provider=named_provider
+                (
+                    authenticated_url,
+                    resolved_repository,
+                ) = await _authenticated_clone_target(
+                    named_handler, repo_path, named_provider
                 )
                 if named_provider == ProviderType.AZURE_DEVOPS:
                     bearer_token = await get_azure_devops_bearer_token(user_context)
@@ -508,11 +642,20 @@ async def _clone_marketplace_repo(
                     provider_tokens=MappingProxyType(typed_provider_tokens),
                     external_auth_id=await user_context.get_user_id(),
                 )
-                authenticated_url = await client.get_authenticated_git_url(repo_path)
+                (
+                    authenticated_url,
+                    resolved_repository,
+                ) = await _authenticated_clone_target(client, repo_path, None)
     except Exception as e:
+        # Only the provider and the exception class: provider client errors
+        # can echo request URLs, headers or response bodies.
+        authenticated_url = None
+        resolved_repository = None
+        bearer_token = None
         logger.warning(
-            f'Failed to get authenticated URL for {repo_path}: {e}, '
-            'will try unauthenticated clone'
+            'Failed to get an authenticated marketplace URL '
+            f'(provider={resolving_provider.value if resolving_provider else "any"}, '
+            f'error={type(e).__name__}), will try unauthenticated clone'
         )
 
     if authenticated_url:
@@ -524,7 +667,16 @@ async def _clone_marketplace_repo(
         # attacker-controlled) host (SSRF). Recognized public domains
         # (github.com/gitlab.com/bitbucket.org) reduce to owner/repo above and
         # fall through to the public clone below regardless of login provider.
-        return None, f'Unsupported marketplace host: {marketplace.source}'
+        if matched is not None:
+            return None, (
+                f'{_REPOSITORY_NOT_REACHABLE}: {marketplace.source}. Use the '
+                "repository's clone URL and check that your connected account "
+                'can read it.'
+            )
+        return None, (
+            f'{_NO_ACCOUNT_FOR_HOST}: {marketplace.source}. Connect that git '
+            'provider under Settings > Integrations, then add the marketplace again.'
+        )
     else:
         # Public bare owner/repo, recognized provider prefix, or a recognized
         # public-domain URL: clone from the public domain, no auth needed.
@@ -537,68 +689,125 @@ async def _clone_marketplace_repo(
             f'https://{provider_domain_map.get(provider, "github.com")}/{repo_path}.git'
         )
 
-    # Create unique temporary directory for this clone using tempfile.mkdtemp
+    # Run git without a shell (argv form); reject a leading '-' so a source or
+    # ref can never be parsed as a git option (argument injection).
+    if clone_url.startswith('-'):
+        return None, f'Invalid clone URL: {clone_url}'
+    ref = marketplace.ref
+    if ref and ref.startswith('-'):
+        return None, f'Invalid ref: {ref}'
+    pinned_sha = ref if ref and _FULL_SHA_RE.fullmatch(ref) else None
+
+    clone_dir = Path(
+        tempfile.mkdtemp(prefix=f'openhands_marketplace_{marketplace.name}_')
+    )
     try:
-        clone_dir = Path(
-            tempfile.mkdtemp(prefix=f'openhands_marketplace_{marketplace.name}_')
-        )
-
-        # Run git without a shell (argv form) and use ``--`` so a source/ref
-        # that begins with '-' can never be parsed as a git option (argument
-        # injection). Reject leading-'-' values outright as defense in depth.
-        if clone_url.startswith('-'):
-            _cleanup_clone_dir(clone_dir)
-            return None, f'Invalid clone URL: {clone_url}'
-
-        ref = marketplace.ref
-        if ref and ref.startswith('-'):
-            _cleanup_clone_dir(clone_dir)
-            return None, f'Invalid ref: {ref}'
-        # Clone like the agent-server does: shallow for a branch or tag, full
-        # history only when a commit SHA must be checked out.
-        pinned_sha = ref if ref and _FULL_SHA_RE.fullmatch(ref) else None
-        clone_args = ['git', 'clone']
-        if not pinned_sha:
-            clone_args += ['--depth', '1']
-            if ref:
-                clone_args += ['--branch', ref]
-        result = subprocess.run(
-            [*clone_args, '--', clone_url, str(clone_dir)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            env=_bearer_auth_git_env(clone_url, bearer_token),
-        )
-
-        if result.returncode != 0:
-            _cleanup_clone_dir(clone_dir)
-            return None, f'Git clone failed: {result.stderr}'
-
-        if pinned_sha:
-            checkout_result = subprocess.run(
-                ['git', '-C', str(clone_dir), 'checkout', pinned_sha],
-                capture_output=True,
-                text=True,
-                timeout=60,
+        async with _CLONE_SLOTS:
+            await _fetch_marketplace_files(
+                clone_url=clone_url,
+                ref=ref,
+                pinned_sha=pinned_sha,
+                env=_bearer_auth_git_env(clone_url, bearer_token),
+                dest=clone_dir,
+                repo_path=marketplace.repo_path,
+                select=select,
+                expand=expand,
+                max_file_bytes=max_file_bytes,
             )
-            if checkout_result.returncode != 0:
-                _cleanup_clone_dir(clone_dir)
-                return None, f'Git checkout failed: {checkout_result.stderr}'
-
-        # Navigate to repo_path if specified
-        if marketplace.repo_path:
-            skills_path = clone_dir / marketplace.repo_path
-            if not skills_path.exists():
-                _cleanup_clone_dir(clone_dir)
-                return None, f'Repo path not found: {marketplace.repo_path}'
-            return skills_path, ''
-
-        return clone_dir, ''
-
-    except subprocess.TimeoutExpired:
+    except GitTimeoutError:
+        _cleanup_clone_dir(clone_dir)
         return None, 'Git clone timed out'
-    except Exception as e:
-        return None, f'Clone failed: {str(e)}'
+    except _RepoPathNotFoundError:
+        _cleanup_clone_dir(clone_dir)
+        return None, f'Repo path not found: {marketplace.repo_path}'
+    except GitRefError as e:
+        _cleanup_clone_dir(clone_dir)
+        return None, f'Git checkout failed: {e}'
+    except FileTooLargeError as e:
+        _cleanup_clone_dir(clone_dir)
+        return None, str(e)
+    except GitError as e:
+        _cleanup_clone_dir(clone_dir)
+        return None, f'Git clone failed: {e}'
+    except BaseException as e:
+        _cleanup_clone_dir(clone_dir)
+        if isinstance(e, Exception):
+            return None, f'Clone failed: {str(e)}'
+        raise
+
+    if clone_resolutions is not None and resolved_repository is not None:
+        host = (urlparse(clone_url).hostname or '').lower()
+        if host:
+            clone_resolutions[marketplace.name] = _CloneResolution(
+                provider=resolved_repository.git_provider,
+                host=host,
+                full_name=resolved_repository.full_name,
+                is_public=resolved_repository.is_public,
+            )
+    if marketplace.repo_path:
+        return clone_dir / marketplace.repo_path, ''
+    return clone_dir, ''
+
+
+class _RepoPathNotFoundError(Exception):
+    pass
+
+
+async def _fetch_marketplace_files(
+    *,
+    clone_url: str,
+    ref: str | None,
+    pinned_sha: str | None,
+    env: Mapping[str, str] | None,
+    dest: Path,
+    repo_path: str | None,
+    select: Callable[[str], bool],
+    expand: Callable[[Path], Iterable[str]] | None,
+    max_file_bytes: int,
+) -> None:
+    """Fill ``dest`` with the files ``select`` picks from the repository.
+
+    Only commit and directory data is downloaded up front; each picked file is
+    fetched afterwards, within ``max_file_bytes`` per file and
+    ``_MAX_FETCHED_BYTES`` in total. ``select`` and ``expand`` see paths
+    relative to ``repo_path``.
+    """
+    clone_url, env = _url_credentials_git_env(clone_url, env)
+    await clone_tree(
+        clone_url,
+        dest,
+        ref=ref,
+        pinned_sha=pinned_sha,
+        env=env,
+        timeout=_GIT_TIMEOUT_SECONDS,
+        max_bytes=_MAX_TREE_BYTES,
+    )
+    prefix = f'{repo_path.strip("/")}/' if repo_path else ''
+    in_scope = {
+        f.path[len(prefix) :]: f
+        for f in await list_files(dest)
+        if f.path.startswith(prefix)
+    }
+    if prefix and not in_scope:
+        raise _RepoPathNotFoundError
+    (dest / prefix).mkdir(parents=True, exist_ok=True)
+
+    async def write(relative_paths: Iterable[str]) -> None:
+        picked = [in_scope[p] for p in relative_paths if p in in_scope]
+        if len(picked) > _MAX_FETCHED_FILES:
+            raise GitError(f'More than {_MAX_FETCHED_FILES} files to read')
+        await write_files(
+            dest,
+            picked,
+            env=env,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            max_file_bytes=max_file_bytes,
+            max_total_bytes=_MAX_FETCHED_BYTES,
+        )
+
+    await write([p for p in in_scope if select(p)])
+    if expand is not None:
+        await write(expand(dest / prefix))
 
 
 def _cleanup_clone_dir(clone_dir: Path) -> None:
@@ -615,7 +824,9 @@ def _cleanup_clone_dir(clone_dir: Path) -> None:
     response_model=MarketplaceSkillsPreviewResponse,
 )
 async def get_marketplace_skills(
-    marketplaces: list[MarketplaceRegistration],
+    marketplaces: Annotated[
+        list[MarketplaceRegistration], Body(max_length=_MAX_MARKETPLACES_PER_REQUEST)
+    ],
     user_context: UserContext = user_context_dependency,
 ) -> MarketplaceSkillsPreviewResponse:
     """Get skills from marketplace repositories.
@@ -624,9 +835,9 @@ async def get_marketplace_skills(
     without requiring an active sandbox session. Useful for previewing what
     skills a marketplace provides before or after adding it.
 
-    Each call clones the marketplace repos fresh; this endpoint is admin-only
-    and low-traffic, so caching the git clones here would buy little for the
-    cross-user / pod-local complexity a shared cache introduces.
+    Each call fetches the marketplace metadata fresh; any signed-in user can
+    reach this endpoint, so it downloads only manifests and SKILL.md files,
+    within fixed size limits, and never a whole repository.
 
     Args:
         marketplaces: List of marketplace registrations to fetch skills from.
@@ -634,6 +845,15 @@ async def get_marketplace_skills(
     Returns:
         MarketplaceSkillsPreviewResponse with skill metadata and any errors.
     """
+    return await _preview_marketplace_skills(marketplaces, user_context)
+
+
+async def _preview_marketplace_skills(
+    marketplaces: list[MarketplaceRegistration],
+    user_context: UserContext,
+    *,
+    clone_resolutions: dict[str, _CloneResolution] | None = None,
+) -> MarketplaceSkillsPreviewResponse:
     all_skills: list[SkillInfo] = []
     plugins: list[MarketplacePluginPreview] = []
     marketplace_skills: dict[str, list[str]] = {}
@@ -650,7 +870,9 @@ async def get_marketplace_skills(
     try:
         for marketplace in marketplaces:
             # Clone the marketplace repo
-            clone_path, error = await _clone_marketplace_repo(marketplace, user_context)
+            clone_path, error = await _clone_marketplace_repo(
+                marketplace, user_context, clone_resolutions=clone_resolutions
+            )
 
             if error:
                 errors.append(f'{marketplace.name}: {error}')
@@ -793,9 +1015,8 @@ def _check_failure(error: str) -> MarketplaceCheckResponse:
             'Git clone failed',
             'Invalid repository path',
             'Invalid clone URL',
-            # The host matched a connected provider, but resolving its
-            # authenticated URL failed.
-            'Unsupported marketplace host',
+            _REPOSITORY_NOT_REACHABLE,
+            _NO_ACCOUNT_FOR_HOST,
         )
     ):
         return MarketplaceCheckResponse(status='error', reason='not_found')
@@ -822,6 +1043,43 @@ async def _unconnected_named_provider(
     if isinstance(provider_tokens, Mapping) and provider in provider_tokens:
         return None
     return provider
+
+
+# Providers whose repository details carry the visibility the provider itself
+# reports. Azure DevOps does not read project visibility. Forgejo's repository
+# details do not establish that a non-private repo is readable outside its org.
+_VISIBILITY_REPORTING_PROVIDERS = frozenset(
+    {
+        ProviderType.GITHUB,
+        ProviderType.GITLAB,
+        ProviderType.BITBUCKET,
+        ProviderType.BITBUCKET_DATA_CENTER,
+    }
+)
+
+
+def _clone_visibility(
+    source: str, resolution: _CloneResolution | None
+) -> Literal['public', 'private'] | None:
+    """The visibility of the repository the check's clone fetched, if known.
+
+    ``'private'`` means the provider reports the repository as not public
+    (private, or GitHub/GitLab internal), so it loads only for members whose
+    own Git access can read it. It is taken only from the repository the
+    authenticated clone resolved and fetched, and for a URL source only when
+    the clone went to the URL's own host. Anything else (a public or
+    anonymous clone, a lookup that failed, a provider that does not report
+    visibility, a clone on a different host) is ``None``: unknown, never
+    "private".
+    """
+    if resolution is None:
+        return None
+    if resolution.provider not in _VISIBILITY_REPORTING_PROVIDERS:
+        return None
+    split = _split_git_url_source(source)
+    if split is not None and split[0].lower() != resolution.host:
+        return None
+    return 'public' if resolution.is_public else 'private'
 
 
 @router.post('/marketplace-check', response_model=MarketplaceCheckResponse)
@@ -855,8 +1113,11 @@ async def check_marketplace(
     ):
         return MarketplaceCheckResponse(status='unchecked', reason='unknown_host')
 
+    resolutions: dict[str, _CloneResolution] = {}
     try:
-        preview = await get_marketplace_skills([marketplace], user_context=user_context)
+        preview = await _preview_marketplace_skills(
+            [marketplace], user_context, clone_resolutions=resolutions
+        )
     except HTTPException:
         return MarketplaceCheckResponse(status='unchecked', reason='failed')
     if preview.errors:
@@ -878,4 +1139,7 @@ async def check_marketplace(
         plugin_count=len(preview.plugins),
         skill_count=len(preview.skills),
         layout=preview.marketplace_layouts.get(marketplace.name),
+        visibility=_clone_visibility(
+            marketplace.source, resolutions.get(marketplace.name)
+        ),
     )

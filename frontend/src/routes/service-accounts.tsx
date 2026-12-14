@@ -4,9 +4,10 @@ import { useTranslation } from "react-i18next";
 import { Plus } from "lucide-react";
 import { ServiceAccount } from "#/api/organization-service/service-accounts.api";
 import { BrandButton } from "#/components/features/settings/brand-button";
+import { ServiceAccountBudget } from "#/components/features/service-accounts/service-account-budget";
+import { ServiceAccountGitConnection } from "#/components/features/service-accounts/service-account-git-connection";
 import { ServiceAccountNameModal } from "#/components/features/service-accounts/service-account-name-modal";
 import { ServiceAccountSecrets } from "#/components/features/service-accounts/service-account-secrets";
-import { ServiceAccountBudget } from "#/components/features/service-accounts/service-account-budget";
 import { OrgModal } from "#/components/shared/modals/org-modal";
 import { useServiceAccounts } from "#/hooks/query/use-service-accounts";
 import { useConfig } from "#/hooks/query/use-config";
@@ -279,6 +280,9 @@ export default function ServiceAccountsScreen() {
                       data-testid="service-account-details"
                       className="flex flex-col gap-6 border-t border-[var(--oh-border)] p-4"
                     >
+                      <ServiceAccountGitConnection
+                        serviceAccountId={account.id}
+                      />
                       <ServiceAccountSecrets saId={account.id} />
                       {showBudget && <ServiceAccountBudget account={account} />}
                     </div>

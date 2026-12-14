@@ -278,6 +278,7 @@ export function AgentProfilesView() {
         name: secret.name,
         description: secret.description ?? null,
         scope: secret.scope,
+        delivery: secret.delivery,
       })),
     [secretsQuery.data],
   );
@@ -289,6 +290,7 @@ export function AgentProfilesView() {
         name: secret.name,
         description: secret.description ?? null,
         scope: "organization" as const,
+        delivery: secret.delivery,
       })),
     [orgSecrets.data],
   );

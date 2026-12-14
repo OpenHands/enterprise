@@ -14,7 +14,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AsyncGenerator
+from typing import AsyncGenerator, ClassVar
 
 import base62
 import httpx
@@ -65,6 +65,7 @@ class ProcessInfo(BaseModel):
     created_at: datetime
     sandbox_spec_id: str
     started_by: SandboxStartedBy | None = None
+    agent_profile_id: str | None = None
 
     model_config = ConfigDict(frozen=True)
 
@@ -83,6 +84,8 @@ class ProcessSandboxService(SandboxService):
     - Listening on a unique port
     - Having its own session API key
     """
+
+    egress_group_support: ClassVar[bool | None] = False
 
     user_id: str | None
     sandbox_spec_service: SandboxSpecService
@@ -239,6 +242,7 @@ class ProcessSandboxService(SandboxService):
             id=sandbox_id,
             created_by_user_id=process_info.user_id,
             started_by=process_info.started_by,
+            agent_profile_id=process_info.agent_profile_id,
             sandbox_spec_id=process_info.sandbox_spec_id,
             status=status,
             session_api_key=session_api_key,
@@ -328,6 +332,7 @@ class ProcessSandboxService(SandboxService):
             self.sandbox_spec_service,
             _logger,
             agent_profile_spec_lookup(None, profile_sandbox),
+            profile_spec_fallback=self.egress_group_support is False,
         )
 
         # Generate unique sandbox ID and session API key
@@ -362,6 +367,7 @@ class ProcessSandboxService(SandboxService):
             created_at=utc_now(),
             sandbox_spec_id=sandbox_spec.id,
             started_by=started_by,
+            agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
         )
         _processes[sandbox_id] = process_info
 

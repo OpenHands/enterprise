@@ -10,6 +10,11 @@ import { LoginContent } from "#/components/features/auth/login-content";
 import { EmailVerificationModal } from "#/components/features/waitlist/email-verification-modal";
 import { RequestSubmittedModal } from "#/components/features/onboarding/request-submitted-modal";
 import { navigateOrHardRedirect } from "#/utils/cross-app-redirect";
+import {
+  hasSignedOutLogin,
+  isSignedOutLogin,
+  subscribeSignedOutLogin,
+} from "#/utils/signed-out-login";
 
 interface LocationState {
   showRequestSubmittedModal?: boolean;
@@ -55,6 +60,14 @@ export default function LoginPage() {
 
   const enableOauthV2Login =
     !!config.data?.feature_flags?.enable_oauth_v2_login;
+  const signedOutInBrowser = React.useSyncExternalStore(
+    subscribeSignedOutLogin,
+    hasSignedOutLogin,
+    () => false,
+  );
+  const signedOut =
+    enableOauthV2Login &&
+    (isSignedOutLogin(searchParams) || signedOutInBrowser);
   const { data: v2IdpProviders, isLoading: v2ProvidersLoading } =
     usePublicIdpProviders(enableOauthV2Login);
 
@@ -64,16 +77,20 @@ export default function LoginPage() {
     enableOauthV2Login && v2IdpProviders?.length === 1
       ? v2IdpProviders[0]
       : null;
+  // Right after an explicit sign-out the provider usually still has a
+  // session, so forwarding to it would sign the person straight back in.
+  // Show the signed-out confirmation and wait for them to choose to sign in.
+  const autoRedirectV2Provider = signedOut ? null : singleV2Provider;
 
   React.useEffect(() => {
-    if (singleV2Provider) {
+    if (autoRedirectV2Provider && !hasSignedOutLogin()) {
       const target =
         returnTo && returnTo !== "/"
-          ? `/oauth/${singleV2Provider.id}/login?redirect_url=${encodeURIComponent(returnTo)}`
-          : `/oauth/${singleV2Provider.id}/login`;
+          ? `/oauth/${autoRedirectV2Provider.id}/login?redirect_url=${encodeURIComponent(returnTo)}`
+          : `/oauth/${autoRedirectV2Provider.id}/login`;
       window.location.href = target;
     }
-  }, [singleV2Provider, returnTo]);
+  }, [autoRedirectV2Provider, returnTo]);
 
   const [showRequestModal, setShowRequestModal] = React.useState(
     () => locationState?.showRequestSubmittedModal ?? false,
@@ -107,7 +124,7 @@ export default function LoginPage() {
     isAuthLoading ||
     config.isLoading ||
     (enableOauthV2Login && v2ProvidersLoading) ||
-    singleV2Provider
+    autoRedirectV2Provider
   ) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-base">
@@ -141,6 +158,7 @@ export default function LoginPage() {
           buildOAuthStateData={buildOAuthStateData}
           v2IdpProviders={enableOauthV2Login ? (v2IdpProviders ?? []) : null}
           v2ReturnTo={returnTo}
+          signedOut={signedOut && !!singleV2Provider}
         />
       </main>
 

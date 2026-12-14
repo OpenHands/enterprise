@@ -58,6 +58,7 @@ export default [
       route("secrets", "routes/secrets-settings.tsx"),
       route("api-keys", "routes/api-keys.tsx"),
       route("org-members", "routes/manage-organization-members.tsx"),
+      route("audit-log", "routes/audit-log.tsx"),
       route("service-accounts", "routes/service-accounts.tsx"),
       route("sandbox-specs", "routes/org-sandbox-specs.tsx"),
       route("org", "routes/manage-org.tsx"),
@@ -84,6 +85,7 @@ export default [
         "auth-providers/:providerId/users",
         "routes/super-admin-auth-provider-users.tsx",
       ),
+      route("proxy-allowlist", "routes/super-admin-proxy-allowlist.tsx"),
       route("sandbox-specs", "routes/super-admin-sandbox-specs.tsx"),
       route("sandbox-specs/new", "routes/super-admin-sandbox-spec-edit.tsx", {
         id: "super-admin-sandbox-spec-new",

@@ -344,6 +344,30 @@ class TestInstallOrgCanvasApp:
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
         store.create.assert_not_called()
 
+    def test_entrypoint_in_the_git_data_is_not_read(self, mock_app, org_id, clone):
+        # Arrange: the clone's git data holds the authenticated remote URL.
+        (clone.path / 'canvas-extension.json').write_text(
+            json.dumps({**MANIFEST, 'entrypoint': '.git/config'})
+        )
+        clone.commit()
+        _git(clone.path, 'remote', 'add', 'origin', 'https://ghp_token@github.com/a/b')
+        store = _store(create=AsyncMock())
+
+        # Act
+        with (
+            _patch_role(None),
+            _patch_super_admin(),
+            _patch_org(),
+            _patch_store(store),
+            _patch_clone(clone.path),
+        ):
+            response = _install(mock_app, org_id, {**INSTALL_BODY, 'repo_path': None})
+
+        # Assert
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert '.git directory' in response.json()['detail']
+        store.create.assert_not_called()
+
     def test_source_with_embedded_credentials_is_refused(self, mock_app, org_id):
         # Arrange
         body = {**INSTALL_BODY, 'source': 'https://ghp_token@github.com/acme/apps'}

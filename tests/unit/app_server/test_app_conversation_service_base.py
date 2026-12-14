@@ -23,6 +23,7 @@ from openhands.app_server.app_conversation.additional_repositories import (
 from openhands.app_server.app_conversation.app_conversation_models import (
     AgentType,
     AppConversationStartRequest,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
@@ -1129,6 +1130,41 @@ async def test_clone_into_an_existing_checkout_keeps_using_it():
     ]
     assert len(checkouts) == 1
     assert checkouts[0].args[1] == Path('/workspace/project') / 'repo'
+
+
+@pytest.mark.asyncio
+async def test_same_workspace_start_leaves_an_existing_checkout_on_its_branch():
+    """A conversation started in another's workspace must not move its branch."""
+    # Arrange
+    service, mock_user_context = _create_service_with_mock_user_context(
+        MockUserInfo(),
+        bind_methods=(
+            'clone_or_init_git_repo',
+            '_get_azure_devops_bearer_token_for_git',
+        ),
+    )
+    service.init_git_in_empty_workspace = True
+    mock_user_context.get_authenticated_git_url = AsyncMock(
+        return_value='https://github.com/owner/repo.git'
+    )
+    workspace = _workspace_with_failing_clone(
+        "fatal: destination path 'repo' already exists and is not an empty directory.",
+        repository_present=True,
+    )
+    task = Mock()
+    task.request = Mock(
+        selected_repository='owner/repo',
+        selected_branch='main',
+        git_provider=ProviderType.GITHUB,
+        sandbox_workspace=SandboxWorkspace.SAME,
+    )
+
+    # Act
+    await service.clone_or_init_git_repo(task, workspace)
+
+    # Assert
+    commands = [call.args[0] for call in workspace.execute_command.call_args_list]
+    assert not any(command.startswith('git checkout') for command in commands)
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,10 @@ import {
 } from "#/types/org";
 import { Settings, MarketplaceRegistration, Provider } from "#/types/settings";
 import { openHands } from "../open-hands-axios";
-import { CustomSecretPage } from "#/api/secrets-service.types";
+import {
+  CustomSecretPage,
+  SecretDeliverySettings,
+} from "#/api/secrets-service.types";
 import {
   OrgMcpServerCreate,
   OrgMcpServerPage,
@@ -25,6 +28,7 @@ type OrganizationSettingsResponse = Pick<
   | "conversation_settings"
   | "search_api_key"
   | "llm_api_key_set"
+  | "require_verification_confirmation"
 >;
 
 export type OrganizationAppSettingsResponse = {
@@ -586,7 +590,11 @@ export const organizationService = {
 
   createOrgSecret: async (
     orgId: string,
-    payload: { name: string; value: string; description?: string },
+    payload: {
+      name: string;
+      value: string;
+      description?: string;
+    } & Partial<SecretDeliverySettings>,
   ) => {
     const { status } = await openHands.post(
       `/api/organizations/${orgId}/secrets`,
@@ -607,12 +615,27 @@ export const organizationService = {
     return status === 200;
   },
 
+  // updateOrgSecret never changes how the secret reaches sandboxes.
+  updateOrgSecretDelivery: async (
+    orgId: string,
+    secretName: string,
+    delivery: SecretDeliverySettings,
+  ) => {
+    await openHands.put(
+      `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}/delivery`,
+      delivery,
+    );
+  },
+
   // updateOrgSecret never changes the value. A replacement is conditional on
   // the version read just before it, so a concurrent one is rejected (409).
+  // With proxyHosts the secret is delivered through the secret proxy to those
+  // hosts from the same write on: the only way to add an approved host.
   replaceOrgSecretValue: async (
     orgId: string,
     secretName: string,
     value: string,
+    proxyHosts?: string[],
   ) => {
     const url = `/api/organizations/${orgId}/secrets/${encodeURIComponent(secretName)}`;
     const { data } = await openHands.get<{ version: string }>(`${url}/version`);
@@ -620,6 +643,7 @@ export const organizationService = {
       value,
       expected_version: data.version,
       request_id: randomUUID(),
+      proxy_hosts: proxyHosts,
     });
   },
 

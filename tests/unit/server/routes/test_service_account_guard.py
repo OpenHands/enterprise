@@ -214,6 +214,10 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     ): 'sandbox callback, authenticated by session key',
     (
         'POST',
+        '/api/v1/webhooks/trajectories/{conversation_id}/{capture_id}',
+    ): 'sandbox callback, authenticated by session key',
+    (
+        'POST',
         '/api/v1/webhooks/mcp-oauth-state',
     ): 'sandbox callback, authenticated by session key',
     (

@@ -10,15 +10,27 @@ that only need an on/off answer for a context should use
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
 from server.auth.authorization import Permission, require_permission
+from server.secret_proxy.eligibility import SECRET_PROXY_FLAG
 from server.services.feature_flag_service import feature_flag_service
 from storage.feature_flag import FeatureFlagRuleEffect
 from storage.feature_flag_store import FeatureFlagStore
 
+logger = logging.getLogger(__name__)
+
 feature_flag_router = APIRouter(prefix='/api/admin/feature-flags', tags=['Admin'])
+
+# Set on a change to the ENABLE_SECRET_PROXY switch or allowlist: how many
+# live grants were revoked and whether the secret proxy may keep applying them
+# until its next periodic poll (``open``) or was told to pull at once
+# (``closed``).
+SECRET_PROXY_REVOKED_HEADER = 'X-Secret-Proxy-Revoked-Grants'
+SECRET_PROXY_WINDOW_HEADER = 'X-Secret-Proxy-Revoke-Window'
 
 
 class FlagRuleModel(BaseModel):
@@ -77,6 +89,32 @@ class EvaluateRequest(BaseModel):
 
 class EvaluateResponse(BaseModel):
     enabled: bool
+
+
+async def _after_flag_change(key: str, response: Response | None = None) -> None:
+    """Revoke secret proxy grants an ENABLE_SECRET_PROXY change made ineligible.
+
+    The flag change is already committed. A failure here is logged, not
+    raised: the proxy's next sync applies the same revocation.
+    """
+    if key != SECRET_PROXY_FLAG:
+        return
+    from server.secret_proxy import service as secret_proxy_service
+
+    if not secret_proxy_service.enabled():
+        return
+    try:
+        revocation = await secret_proxy_service.revoke_ineligible_grants()
+    except Exception:
+        logger.exception('secret_proxy:revoke_after_flag_change_failed')
+        if response is not None:
+            response.headers[SECRET_PROXY_WINDOW_HEADER] = 'unknown'
+        return
+    if response is not None:
+        response.headers[SECRET_PROXY_REVOKED_HEADER] = str(revocation.revoked_grants)
+        response.headers[SECRET_PROXY_WINDOW_HEADER] = (
+            'open' if revocation.revoke_window_open else 'closed'
+        )
 
 
 def _rule_to_model(rule) -> FlagRuleModel:
@@ -140,6 +178,7 @@ async def get_flag(
 )
 async def create_flag(
     body: CreateFlagRequest,
+    response: Response,
     _: str = Depends(require_permission(Permission.MANAGE_FEATURE_FLAGS)),
 ) -> FlagModel:
     """Create a new flag."""
@@ -152,6 +191,7 @@ async def create_flag(
             status_code=status.HTTP_409_CONFLICT, detail=str(exc)
         ) from exc
     feature_flag_service.invalidate(body.key)
+    await _after_flag_change(body.key, response)
     return await _flag_to_model(body.key)
 
 
@@ -159,6 +199,7 @@ async def create_flag(
 async def update_flag(
     key: str,
     body: UpdateFlagRequest,
+    response: Response,
     _: str = Depends(require_permission(Permission.MANAGE_FEATURE_FLAGS)),
 ) -> FlagModel:
     """Update a flag's description and/or enabled state."""
@@ -170,12 +211,14 @@ async def update_flag(
             status_code=status.HTTP_404_NOT_FOUND, detail='Flag not found'
         )
     feature_flag_service.invalidate(key)
+    await _after_flag_change(key, response)
     return await _flag_to_model(key)
 
 
 @feature_flag_router.delete('/{key}', status_code=status.HTTP_204_NO_CONTENT)
 async def delete_flag(
     key: str,
+    response: Response,
     _: str = Depends(require_permission(Permission.MANAGE_FEATURE_FLAGS)),
 ) -> None:
     """Delete a flag and all its rules."""
@@ -185,6 +228,7 @@ async def delete_flag(
             status_code=status.HTTP_404_NOT_FOUND, detail='Flag not found'
         )
     feature_flag_service.invalidate(key)
+    await _after_flag_change(key, response)
 
 
 @feature_flag_router.post(
@@ -193,6 +237,7 @@ async def delete_flag(
 async def create_rule(
     key: str,
     body: CreateRuleRequest,
+    response: Response,
     _: str = Depends(require_permission(Permission.MANAGE_FEATURE_FLAGS)),
 ) -> FlagModel:
     """Add a targeting rule to a flag."""
@@ -211,6 +256,7 @@ async def create_rule(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
     feature_flag_service.invalidate(key)
+    await _after_flag_change(key, response)
     return await _flag_to_model(key)
 
 
@@ -218,6 +264,7 @@ async def create_rule(
 async def delete_rule(
     key: str,
     rule_id: int,
+    response: Response,
     _: str = Depends(require_permission(Permission.MANAGE_FEATURE_FLAGS)),
 ) -> FlagModel:
     """Remove a targeting rule from a flag."""
@@ -227,6 +274,7 @@ async def delete_rule(
             status_code=status.HTTP_404_NOT_FOUND, detail='Rule not found'
         )
     feature_flag_service.invalidate(key)
+    await _after_flag_change(key, response)
     return await _flag_to_model(key)
 
 

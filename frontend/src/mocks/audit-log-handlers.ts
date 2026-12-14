@@ -1,0 +1,69 @@
+import { http, HttpResponse } from "msw";
+import type {
+  AuditEvent,
+  AuditEventPage,
+} from "#/api/organization-service/audit-events.api";
+
+const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
+  { action: "org.secret.created", target_name: "STRIPE_KEY", changes: [] },
+  {
+    action: "org.secret.updated",
+    target_name: "API_TOKEN",
+    changes: [
+      { field: "name", old: "OLD_TOKEN", new: "API_TOKEN" },
+      { field: "description" },
+    ],
+  },
+  {
+    action: "org.secret.value_replaced",
+    target_name: "OPENAI_API_KEY",
+    changes: [
+      {
+        field: "value_version",
+        old: "7c1e2a90-5b1d-4f0e-9d3a-0c7b1f2e4a11",
+        new: "b2f94c07-1e63-4a58-8f2b-6d9e0a3c5b22",
+      },
+    ],
+  },
+  { action: "org.secret.deleted", target_name: "OLD_TOKEN", changes: [] },
+];
+
+const NEWEST = Date.UTC(2026, 11, 1, 20, 41);
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Sixty events, newest first: more than one page. */
+const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
+  { length: 60 },
+  (_, index) => ({
+    ...SAMPLES[index % SAMPLES.length],
+    event_id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    occurred_at: new Date(NEWEST - index * HOUR_MS).toISOString(),
+    category: "secret",
+    outcome: "success",
+    actor_type: "user",
+    actor_user_id: "99",
+    actor_email: index % 3 === 0 ? "bob@acme.org" : "alice@acme.org",
+    actor_role: index % 3 === 0 ? "owner" : "admin",
+    auth_method: "session",
+    target_type: "org_secret",
+    target_id: SAMPLES[index % SAMPLES.length].target_name,
+    metadata: {},
+    ip: "203.0.113.9",
+    user_agent: "Mozilla/5.0",
+    source: "app",
+  }),
+);
+
+export const AUDIT_LOG_HANDLERS = [
+  // The mock pages by offset; the real API pages by the last event's id.
+  http.get("/api/organizations/:orgId/audit-events", ({ request }) => {
+    const { searchParams } = new URL(request.url);
+    const start = Number(searchParams.get("page_id") ?? 0);
+    const end = start + Number(searchParams.get("limit") ?? 50);
+    const page: AuditEventPage = {
+      items: MOCK_AUDIT_EVENTS.slice(start, end),
+      next_page_id: end < MOCK_AUDIT_EVENTS.length ? String(end) : null,
+    };
+    return HttpResponse.json(page);
+  }),
+];

@@ -329,14 +329,8 @@ class TestSendMessageToConversation:
         assert exc_info.value.status_code == status.HTTP_409_CONFLICT
         assert 'starting' in exc_info.value.detail.lower()
 
-    async def test_returns_502_on_agent_server_http_error(self):
-        """Test that 502 is returned when agent server returns HTTP error.
-
-        Arrange: Create running conversation but mock agent server to return 500
-        Act: Call send_message_to_conversation
-        Assert: HTTPException with 502 is raised
-        """
-        # Arrange
+    async def test_returns_504_on_agent_server_5xx(self):
+        """A 5xx from the agent server may come after it saved the message."""
         conversation_id = uuid4()
         sandbox_id = str(uuid4())
         conversation = _make_mock_conversation(
@@ -346,17 +340,8 @@ class TestSendMessageToConversation:
 
         mock_conversation_service = _make_mock_conversation_service(conversation)
         mock_sandbox_service = _make_mock_sandbox_service(sandbox)
+        mock_httpx_client = _make_mock_httpx_client(status_code=500)
 
-        # Create a mock response that will raise HTTPStatusError
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.text = 'Internal Server Error'
-        error = httpx.HTTPStatusError(
-            'Server error', request=MagicMock(), response=mock_response
-        )
-        mock_httpx_client = _make_mock_httpx_client(raise_error=error)
-
-        # Act & Assert
         with pytest.raises(HTTPException) as exc_info:
             await send_message_to_conversation(
                 conversation_id=conversation_id,
@@ -366,8 +351,9 @@ class TestSendMessageToConversation:
                 httpx_client=mock_httpx_client,
             )
 
-        assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
-        assert 'agent server error' in exc_info.value.detail.lower()
+        assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
+        assert 'agent server error: 500' in exc_info.value.detail.lower()
+        assert 'may have been saved' in exc_info.value.detail
 
     async def test_returns_502_on_connection_error(self):
         """Test that 502 is returned when can't connect to agent server.
@@ -402,6 +388,7 @@ class TestSendMessageToConversation:
 
         assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
         assert 'failed to reach agent server' in exc_info.value.detail.lower()
+        assert 'not sent' in exc_info.value.detail
 
     async def test_sends_correct_headers_and_payload(self):
         """Test that correct headers and payload are sent to agent server.
@@ -533,3 +520,87 @@ class TestAppSendMessageRequestValidation:
             ]
         )
         assert len(request.content) == 2
+
+
+async def _send(httpx_client):
+    conversation_id = uuid4()
+    sandbox_id = str(uuid4())
+    return await send_message_to_conversation(
+        conversation_id=conversation_id,
+        request=_make_mock_request(),
+        app_conversation_service=_make_mock_conversation_service(
+            _make_mock_conversation(
+                conversation_id=conversation_id, sandbox_id=sandbox_id
+            )
+        ),
+        sandbox_service=_make_mock_sandbox_service(
+            _make_mock_sandbox(sandbox_id=sandbox_id)
+        ),
+        httpx_client=httpx_client,
+    )
+
+
+@pytest.mark.asyncio
+class TestSendMessageDeliveryStatus:
+    @pytest.mark.parametrize(
+        'error',
+        [
+            httpx.ReadTimeout('timed out'),
+            httpx.RemoteProtocolError('Server disconnected'),
+            httpx.ReadError('connection reset'),
+        ],
+    )
+    async def test_no_answer_after_forwarding_returns_504(self, error):
+        client = _make_mock_httpx_client(raise_error=error)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _send(client)
+
+        assert exc_info.value.status_code == status.HTTP_504_GATEWAY_TIMEOUT
+        assert 'may have been saved' in exc_info.value.detail
+
+    @pytest.mark.parametrize(
+        'error',
+        [
+            httpx.ConnectError('Connection refused'),
+            httpx.ConnectTimeout('timed out'),
+            httpx.PoolTimeout('pool full'),
+        ],
+    )
+    async def test_request_never_sent_returns_502(self, error):
+        client = _make_mock_httpx_client(raise_error=error)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _send(client)
+
+        assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
+        assert 'not sent' in exc_info.value.detail
+
+    async def test_run_limit_429_reports_message_saved(self):
+        client = _make_mock_httpx_client(status_code=429)
+
+        result = await _send(client)
+
+        assert result.success is True
+        assert 'Message saved' in result.message
+        assert 'Do not resend' in result.message
+
+    async def test_agent_server_409_returns_409_not_saved(self):
+        client = _make_mock_httpx_client(status_code=409)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _send(client)
+
+        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+        assert 'not saved' in exc_info.value.detail
+
+    @pytest.mark.parametrize('status_code', [401, 404, 422])
+    async def test_agent_server_4xx_returns_502_not_saved(self, status_code):
+        client = _make_mock_httpx_client(status_code=status_code)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await _send(client)
+
+        assert exc_info.value.status_code == status.HTTP_502_BAD_GATEWAY
+        assert f'Agent server error: {status_code}' in exc_info.value.detail
+        assert 'not saved' in exc_info.value.detail

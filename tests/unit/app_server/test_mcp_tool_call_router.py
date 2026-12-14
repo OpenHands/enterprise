@@ -29,6 +29,8 @@ from openhands.app_server.utils.dependencies import check_session_api_key
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.secret import StaticSecret
 
+pytestmark = pytest.mark.usefixtures('approved_mcp_hosts')
+
 SERVER_NAME = 'atlassian-rovo'
 CALL_TOOL_URL = f'/api/v1/mcp/servers/{SERVER_NAME}/call-tool'
 STORED_ACCESS_TOKEN = 'stored-access-token'
@@ -135,7 +137,7 @@ def resolve():
     with patch(
         'openhands.app_server.mcp.mcp_test_router._resolve_probe_addresses'
     ) as mock:
-        mock.return_value = [ip_address('203.0.113.10')]
+        mock.return_value = [ip_address('93.184.216.34')]
         yield mock
 
 
@@ -154,6 +156,18 @@ def test_calls_the_tool_on_a_connected_server_with_its_stored_credentials(probe)
     assert request.tool_call.arguments == TOOL_CALL['arguments']
     seeded = request.resolved_server.initial_oauth_state()
     assert seeded.tokens.access_token.get_secret_value() == STORED_ACCESS_TOKEN
+
+
+def test_refuses_a_stored_server_that_is_not_on_the_allowlist(probe):
+    store = _store()
+    store.settings.agent_settings.mcp_config[SERVER_NAME] = MCPServer(
+        url='https://unlisted.example.org/mcp'
+    )
+
+    response = _client(store).post(CALL_TOOL_URL, json=TOOL_CALL)
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    probe.assert_not_called()
 
 
 @pytest.mark.parametrize(

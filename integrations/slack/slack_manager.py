@@ -15,7 +15,11 @@ from integrations.mentioned_repositories import (
     verify_mentioned_repos,
 )
 from integrations.models import Message, SourceType
-from integrations.slack.slack_errors import SlackError, SlackErrorCode
+from integrations.slack.slack_errors import (
+    SLACK_THREAD_ROUTING_ERRORS,
+    SlackError,
+    SlackErrorCode,
+)
 from integrations.slack.slack_types import (
     SlackMessageView,
     SlackTrigger,
@@ -994,7 +998,10 @@ class SlackManager(Manager[SlackViewInterface]):
 
             await self.send_message(msg_info, slack_view)
 
-        except Exception:
+        except Exception as e:
+            if isinstance(e, SlackError) and e.code in SLACK_THREAD_ROUTING_ERRORS:
+                # Shown to the requester only, by receive_message's error handler.
+                raise
             logger.exception('[Slack]: Error starting job', stack_info=True)
             await self.send_message(
                 'Uh oh! There was an unexpected error starting the job :(', slack_view

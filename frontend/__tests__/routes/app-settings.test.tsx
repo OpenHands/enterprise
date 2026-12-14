@@ -9,7 +9,6 @@ import OptionService from "#/api/option-service/option-service.api";
 import { MOCK_DEFAULT_USER_SETTINGS } from "#/mocks/handlers";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { AvailableLanguages } from "#/i18n";
-import { SandboxGroupingStrategyOptions } from "#/types/settings";
 import * as CaptureConsent from "#/utils/handle-capture-consent";
 import * as ToastHandlers from "#/utils/custom-toast-handlers";
 import { useSelectedOrganizationStore } from "#/stores/selected-organization-store";
@@ -133,6 +132,16 @@ describe("Content", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("should not offer a sandbox grouping strategy", async () => {
+    renderAppSettingsScreen();
+
+    await screen.findByTestId("enable-sound-notifications-switch");
+
+    expect(
+      screen.queryByTestId("sandbox-grouping-strategy-input"),
+    ).not.toBeInTheDocument();
+  });
+
   it("should render the language options", async () => {
     renderAppSettingsScreen();
 
@@ -142,24 +151,6 @@ describe("Content", () => {
     AvailableLanguages.forEach((lang) => {
       const option = screen.getByText(lang.label);
       expect(option).toBeInTheDocument();
-    });
-  });
-
-  it("should describe each sandbox grouping strategy option", async () => {
-    renderAppSettingsScreen();
-
-    const strategy = await screen.findByTestId(
-      "sandbox-grouping-strategy-input",
-    );
-    await userEvent.click(strategy);
-
-    Object.keys(SandboxGroupingStrategyOptions).forEach((key) => {
-      const option = screen.getByRole("option", {
-        name: `SETTINGS$SANDBOX_GROUPING_${key}`,
-      });
-      expect(option).toHaveAccessibleDescription(
-        `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION`,
-      );
     });
   });
 
@@ -214,6 +205,25 @@ describe("Form submission", () => {
         user_consents_to_analytics: true,
         enable_sound_notifications: true,
       }),
+    );
+  });
+
+  it("should not send a sandbox grouping strategy", async () => {
+    const saveSettingsSpy = vi.spyOn(SettingsService, "saveSettings");
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue({
+      ...MOCK_DEFAULT_USER_SETTINGS,
+      sandbox_grouping_strategy: "GROUP_BY_NEWEST",
+    });
+    renderAppSettingsScreen();
+
+    await userEvent.click(
+      await screen.findByTestId("enable-sound-notifications-switch"),
+    );
+    await userEvent.click(await screen.findByTestId("submit-button"));
+
+    await waitFor(() => expect(saveSettingsSpy).toHaveBeenCalled());
+    expect(saveSettingsSpy.mock.calls[0][0]).not.toHaveProperty(
+      "sandbox_grouping_strategy",
     );
   });
 

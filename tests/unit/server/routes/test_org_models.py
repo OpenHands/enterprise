@@ -15,8 +15,12 @@
 from unittest.mock import MagicMock, PropertyMock
 from uuid import uuid4
 
+import pytest
+from pydantic import ValidationError
+
+from openhands.app_server.utils.llm import OPENHANDS_API_KEY_AS_LLM_KEY_ERROR
 from server.auth.authorization import RoleName
-from server.routes.org_models import MeResponse
+from server.routes.org_models import MeResponse, OrgUpdate
 from storage.org_member import OrgMember
 
 
@@ -148,3 +152,34 @@ class TestMeResponseFromOrgMember:
 
         assert result.llm_api_key == '****-key'
         assert result.llm_api_key_for_byor == '****-key'
+
+
+class TestOrgUpdateRejectsOpenHandsApiKeyAsLlmKey:
+    """An OpenHands REST key (``sk-oh-``) saved as the LLM key fails at first use."""
+
+    def test_rejects_nested_agent_settings_key(self):
+        with pytest.raises(ValidationError) as exc_info:
+            OrgUpdate(
+                agent_settings_diff={
+                    'llm': {
+                        'model': 'openhands/claude-sonnet-5',
+                        'api_key': 'sk-oh-abc',
+                    }
+                }
+            )
+
+        assert exc_info.value.errors()[0]['msg'] == OPENHANDS_API_KEY_AS_LLM_KEY_ERROR
+
+    def test_rejects_top_level_llm_api_key(self):
+        with pytest.raises(ValidationError) as exc_info:
+            OrgUpdate(llm_api_key='  sk-oh-abc  ')
+
+        assert exc_info.value.errors()[0]['msg'] == OPENHANDS_API_KEY_AS_LLM_KEY_ERROR
+
+    @pytest.mark.parametrize('key', ['sk-abc123', 'sk-ant-api03-xyz', '**********'])
+    def test_accepts_llm_keys_and_the_masked_placeholder(self, key):
+        update = OrgUpdate(
+            agent_settings_diff={'llm': {'model': 'openhands/m', 'api_key': key}}
+        )
+
+        assert update.agent_settings_diff is not None

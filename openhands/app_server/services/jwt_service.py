@@ -64,6 +64,8 @@ class JwtService:
         Raises:
             ValueError: If no keys are provided and config is not available
         """
+        if any(key.active and not key.verify_signatures for key in keys):
+            raise ValueError('Decrypt-only keys cannot be active')
         active_keys = [key for key in keys if key.active]
         if not active_keys:
             raise ValueError('At least one active key is required')
@@ -115,6 +117,8 @@ class JwtService:
 
         if key_id not in self._keys:
             raise ValueError(f"Key ID '{key_id}' not found")
+        if not self._keys[key_id].active:
+            raise ValueError(f"Key ID '{key_id}' is not active")
 
         # Add standard JWT claims
         now = utc_now()
@@ -161,23 +165,48 @@ class JwtService:
             ValueError: If token is invalid or key_id is not found
             jwt.InvalidTokenError: If token verification fails
         """
-        if key_id is None:
-            # Try to extract key_id from the token's kid header
-            try:
-                unverified_header = jwt.get_unverified_header(token)
-                key_id = unverified_header.get('kid')
-                if not key_id:
-                    # Legacy tokens created before key rotation support
-                    # don't carry a kid header — fall back to the default key.
-                    key_id = self._default_key_id
-            except jwt.DecodeError:
-                raise ValueError('Invalid JWT token format')
-
-        if key_id not in self._keys:
+        if key_id is not None and key_id not in self._keys:
             raise ValueError(f"Key ID '{key_id}' not found")
 
-        # Use the raw key for JWT verification
-        secret_key = self._keys[key_id].key.get_secret_value()
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.DecodeError:
+            raise ValueError('Invalid JWT token format')
+
+        if 'kid' in header:
+            token_key_id = header['kid']
+            if not isinstance(token_key_id, str) or token_key_id not in self._keys:
+                raise ValueError('JWT token has an unknown key ID')
+            if key_id is not None and key_id != token_key_id:
+                raise jwt.InvalidTokenError('Token verification failed')
+            key_id = token_key_id
+
+        if key_id is not None:
+            if not self._keys[key_id].verify_signatures:
+                raise jwt.InvalidTokenError('Token verification failed')
+            candidates = [self._keys[key_id]]
+        else:
+            candidates = [self._keys[self._default_key_id]] + [
+                key
+                for key in self._keys.values()
+                if key.verify_signatures and key.id != self._default_key_id
+            ]
+
+        for key in candidates:
+            try:
+                return self._verify_jws_signature(token, key, audience, accept_unscoped)
+            except jwt.InvalidSignatureError:
+                continue
+        raise jwt.InvalidTokenError('Token verification failed')
+
+    def _verify_jws_signature(
+        self,
+        token: str,
+        key: EncryptionKey,
+        audience: JwtAudience,
+        accept_unscoped: Callable[[dict[str, Any]], bool] | None,
+    ) -> dict[str, Any]:
+        secret_key = key.key.get_secret_value()
 
         try:
             return jwt.decode(
@@ -186,6 +215,8 @@ class JwtService:
         except jwt.MissingRequiredClaimError as e:
             if e.claim != 'aud' or accept_unscoped is None:
                 raise jwt.InvalidTokenError('Token verification failed') from e
+        except jwt.InvalidSignatureError:
+            raise
         except jwt.InvalidTokenError as e:
             raise jwt.InvalidTokenError('Token verification failed') from e
 
@@ -229,6 +260,8 @@ class JwtService:
 
         if key_id not in self._keys:
             raise ValueError(f"Key ID '{key_id}' not found")
+        if not self._keys[key_id].active:
+            raise ValueError(f"Key ID '{key_id}' is not active")
 
         # Add standard JWT claims
         now = utc_now()

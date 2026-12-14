@@ -10,6 +10,6 @@ export function isSsoProvider(details: AuthProviderDetails): boolean {
   return (
     details.kind === "OAuthProviderDetails" &&
     details.provider_type === "enterprise_sso" &&
-    details.legacy_keycloak_type === null
+    details.legacy_keycloak_git_provider_id === null
   );
 }

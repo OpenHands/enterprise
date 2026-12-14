@@ -3,7 +3,7 @@
 import os
 import subprocess
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import pytest
 from playwright.sync_api import Page, expect
@@ -71,6 +71,7 @@ def run_compose_usage_report() -> WorkerRelease:
     )
 
 
+_COMPOSE_PROJECT_NAME = os.getenv('COMPOSE_PROJECT_NAME', '')
 _ACCOUNT_URL = os.getenv('CUSTOMER_CENTER_E2E_ACCOUNT_URL', '')
 _STAFF_EMAIL = os.getenv('CUSTOMER_CENTER_E2E_STAFF_EMAIL', '')
 _STAFF_PASSWORD = os.getenv('CUSTOMER_CENTER_E2E_STAFF_PASSWORD', '')
@@ -96,3 +97,43 @@ def test_staff_see_the_compose_workers_release(page: Page):
     install = page.get_by_role('region', name=release.instance_id, exact=True)
     version = install.get_by_text('Current version', exact=True).locator('..')
     expect(version.get_by_text(release.version, exact=True)).to_be_visible()
+
+
+@pytest.mark.skipif(
+    not (
+        _COMPOSE_PROJECT_NAME
+        and _STAFF_EMAIL
+        and _STAFF_PASSWORD
+        and urlsplit(_ACCOUNT_URL).hostname in ('localhost', '127.0.0.1', '::1')
+    ),
+    reason='Set an isolated Compose project and local Customer Center staff settings.',
+)
+def test_staff_see_the_compose_worker_go_from_healthy_to_degraded(page: Page):
+    page.goto(urljoin(_ACCOUNT_URL, '/signin'))
+    page.get_by_label('Work email').fill(_STAFF_EMAIL)
+    page.get_by_label('Password', exact=True).fill(_STAFF_PASSWORD)
+    page.get_by_role('button', name='Sign in', exact=True).click()
+    expect(page.get_by_role('link', name='Accounts', exact=True)).to_be_visible()
+
+    release = run_compose_usage_report()
+    page.goto(_ACCOUNT_URL)
+    install = page.get_by_role('region', name=release.instance_id, exact=True)
+    health = install.get_by_text('Health', exact=True).locator('..')
+    expect(health).to_contain_text('Healthy')
+
+    compose = ['docker', 'compose', '--project-name', _COMPOSE_PROJECT_NAME]
+    cwd = Path(__file__).resolve().parents[2]
+    try:
+        subprocess.run([*compose, 'stop', 'redis'], cwd=cwd, check=True, timeout=40)
+        degraded = run_compose_usage_report()
+        assert degraded.instance_id == release.instance_id
+        page.reload()
+        expect(health).to_contain_text('Degraded')
+        expect(install.get_by_text('Reporting', exact=True)).to_be_visible()
+    finally:
+        subprocess.run(
+            [*compose, 'up', '-d', '--wait', '--wait-timeout', '30', 'redis'],
+            cwd=cwd,
+            check=True,
+            timeout=45,
+        )
