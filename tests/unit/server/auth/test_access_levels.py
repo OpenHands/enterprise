@@ -230,6 +230,7 @@ def test_routes_that_read_the_sandbox_filesystem_need_sandbox_access():
         ('GET', f'{conversation}/files'),
         ('GET', f'{conversation}/git/changes'),
         ('GET', f'{conversation}/git/diff'),
+        ('GET', f'{conversation}/plan'),
     ]
 
     # Act
