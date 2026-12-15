@@ -17,6 +17,9 @@ import { useOptimisticUserMessageStore } from "#/stores/optimistic-user-message-
 import { useBrowserStore } from "#/stores/browser-store";
 import { useCommandStore } from "#/stores/command-store";
 import { useErrorMessageStore } from "#/stores/error-message-store";
+import { useMarketplaceWarningStore } from "#/stores/marketplace-warning-store";
+import type { V1AppConversation } from "#/api/conversation-service/v1-conversation-service.types";
+import sdkMarketplaceLoadErrorEvent from "./fixtures/marketplace-load-error-event.json";
 import {
   createMockMessageEvent,
   createMockUserMessageEvent,
@@ -57,6 +60,29 @@ vi.mock("#/hooks/query/use-user-conversation", () => ({
 
 const { wsLink, server: mswServer } = conversationWebSocketTestSetup();
 
+// The setup's default handler also calls server.connect() for every socket.
+// No real server listens on localhost:3000, so shortly after the mocked events
+// the socket errors and the provider sets "Failed to connect to server". A
+// test about how events change the banner must therefore check the sequence
+// of banner values the events produced, not whatever the store holds once
+// that unrelated connection error has landed.
+const CONNECTION_ERROR = "Failed to connect to server";
+
+function recordErrorMessages() {
+  const values: (string | null)[] = [];
+  const unsubscribe = useErrorMessageStore.subscribe((state) => {
+    values.push(state.errorMessage);
+  });
+  return {
+    // Every banner value up to the unrelated connection error.
+    beforeConnectionError: () => {
+      const end = values.indexOf(CONNECTION_ERROR);
+      return end === -1 ? [...values] : values.slice(0, end);
+    },
+    unsubscribe,
+  };
+}
+
 beforeAll(() => {
   // The global MSW server from vitest.setup.ts is already running
   // We just need to start our WebSocket-specific server
@@ -73,6 +99,11 @@ afterEach(() => {
   // Reset stores to prevent state leakage between tests
   useErrorMessageStore.getState().removeErrorMessage();
   useEventStore.getState().clearEvents();
+  useMarketplaceWarningStore.setState({
+    warningsByConversation: {},
+    seenEventIdsByConversation: {},
+  });
+  localStorage.clear();
 });
 
 afterAll(async () => {
@@ -89,6 +120,7 @@ function renderWithWebSocketContext(
   conversationId = "test-conversation-default",
   conversationUrl = "http://localhost:3000/api/conversations/test-conversation-default",
   sessionApiKey: string | null = null,
+  subConversations?: V1AppConversation[],
 ) {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -108,6 +140,7 @@ function renderWithWebSocketContext(
                 conversationId={conversationId}
                 conversationUrl={conversationUrl}
                 sessionApiKey={sessionApiKey}
+                subConversations={subConversations}
               >
                 {children}
               </ConversationWebSocketProvider>
@@ -299,6 +332,261 @@ describe("Conversation WebSocket Handler", () => {
       });
     });
 
+    describe("marketplace load warnings", () => {
+      // The agent-server reports each auto-load marketplace it could not load
+      // (e.g. a private repo this member cannot read) as a non-fatal
+      // ConversationErrorEvent, credentials redacted; the conversation keeps
+      // running. These warnings have their own per-conversation state, apart
+      // from the error banner.
+      const CONVERSATION = "test-conversation-default";
+      const sdkDetail = (name: string, source: string) =>
+        `Marketplace '${name}' (${source}) could not be loaded, so its plugin ` +
+        "skills, agents and hooks are unavailable: Failed to fetch plugin " +
+        `from ${source}`;
+      const marketplaceError = (id: string, name: string, source: string) =>
+        createMockConversationErrorEvent({
+          id,
+          code: "MarketplaceLoadError",
+          detail: sdkDetail(name, source),
+        });
+      const warnings = () =>
+        useMarketplaceWarningStore.getState().warningsByConversation[
+          CONVERSATION
+        ] ?? [];
+      const sendOnConnect = (events: object[]) =>
+        mswServer.use(
+          wsLink.addEventListener("connection", ({ client, server }) => {
+            server.connect();
+            events.forEach((event) => client.send(JSON.stringify(event)));
+          }),
+        );
+
+      it.each([
+        ["GitHub", "https://****@github.com/acme/private-skills.git"],
+        [
+          "GitLab self-managed",
+          "https://****@gitlab.example.com/acme/skills.git",
+        ],
+        [
+          "Bitbucket Data Center",
+          "https://****@bitbucket.example.com/scm/acme/skills.git",
+        ],
+        ["Azure DevOps", "https://dev.azure.com/acme/Platform/_git/skills"],
+      ])(
+        "records a %s marketplace failure as a warning, not as the error",
+        async (_provider, source) => {
+          sendOnConnect([marketplaceError("mp-1", "acme", source)]);
+          const recorded = recordErrorMessages();
+
+          renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+          await waitFor(() => {
+            expect(warnings()).toEqual([
+              {
+                eventId: "mp-1",
+                name: "acme",
+                detail: sdkDetail("acme", source),
+              },
+            ]);
+          });
+          recorded.unsubscribe();
+          // The error banner never shows it.
+          expect(
+            recorded.beforeConnectionError().filter((v) => v !== null),
+          ).toEqual([]);
+        },
+      );
+
+      it("reads the event exactly as the pinned SDK emits it", async () => {
+        // Produced by the SDK's own auto-load path; the backend contract
+        // test regenerates it and fails if the shape or redaction changes.
+        sendOnConnect([sdkMarketplaceLoadErrorEvent]);
+
+        renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+        await waitFor(() => {
+          expect(warnings()).toEqual([
+            {
+              eventId: sdkMarketplaceLoadErrorEvent.id,
+              name: "acme",
+              detail: sdkMarketplaceLoadErrorEvent.detail,
+            },
+          ]);
+        });
+      });
+
+      it("keeps the warning through later tool, server and socket errors", async () => {
+        const source = "https://****@gitlab.example.com/acme/skills.git";
+        sendOnConnect([
+          marketplaceError("mp-1", "acme", source),
+          createMockUserMessageEvent({ id: "user-1" }),
+          createMockAgentErrorEvent({ id: "tool-error-1" }),
+          createMockConversationErrorEvent({
+            id: "conversation-error-1",
+            detail: "Synthetic conversation error",
+          }),
+          createMockServerErrorEvent({
+            id: "server-error-1",
+            detail: "Synthetic server error",
+          }),
+          createMockMessageEvent({ id: "agent-1" }),
+        ]);
+        const recorded = recordErrorMessages();
+
+        renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+        // The unrelated upstream connection fails after the events: the
+        // socket's own error reaches the error banner...
+        await waitFor(() => {
+          expect(useErrorMessageStore.getState().errorMessage).toBe(
+            CONNECTION_ERROR,
+          );
+        });
+        recorded.unsubscribe();
+        // ...and the ordinary errors were shown, in order, and cleared by
+        // the agent's next event as before; the warning is never written to
+        // the error banner.
+        const values = recorded.beforeConnectionError();
+        expect(values.filter((v) => v !== null)).toEqual([
+          "Failed to execute command: Permission denied",
+          "Synthetic conversation error",
+          "Synthetic server error",
+        ]);
+        expect(values.at(-1)).toBeNull();
+        expect(warnings().map((w) => w.eventId)).toEqual(["mp-1"]);
+      });
+
+      it("shows one warning per failed marketplace", async () => {
+        sendOnConnect([
+          marketplaceError(
+            "mp-1",
+            "acme",
+            "https://****@github.com/acme/skills.git",
+          ),
+          marketplaceError(
+            "mp-2",
+            "platform",
+            "https://****@gitlab.example.com/platform/skills.git",
+          ),
+          createMockMessageEvent({ id: "agent-1" }),
+        ]);
+
+        renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+        await waitFor(() => {
+          expect(useEventStore.getState().events.length).toBe(3);
+        });
+        expect(warnings().map((w) => [w.eventId, w.name])).toEqual([
+          ["mp-1", "acme"],
+          ["mp-2", "platform"],
+        ]);
+      });
+
+      it("keeps a dismissed warning dismissed when the events are replayed", async () => {
+        const event = marketplaceError(
+          "mp-1",
+          "acme",
+          "https://****@github.com/acme/skills.git",
+        );
+        // The agent-server replays every event on each connection, so the
+        // same event (same id) arrives on the first connection and again
+        // after the reconnect below; it is sent twice here as well.
+        const marker = createMockMessageEvent({ id: "after-replay" });
+        sendOnConnect([event, event, marker]);
+
+        const first = renderWithWebSocketContext(
+          <ErrorMessageStoreComponent />,
+        );
+        await waitFor(() => {
+          expect(
+            useEventStore
+              .getState()
+              .events.map((e) => ("id" in e ? e.id : null)),
+          ).toContain("after-replay");
+        });
+        expect(warnings().map((w) => w.eventId)).toEqual(["mp-1"]);
+
+        act(() => {
+          useMarketplaceWarningStore
+            .getState()
+            .dismissMarketplaceWarning(CONVERSATION, "mp-1");
+        });
+        expect(warnings()).toEqual([]);
+        first.unmount();
+        useEventStore.getState().clearEvents();
+
+        // Reconnect: the replay brings the dismissed event back.
+        renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+        await waitFor(() => {
+          expect(
+            useEventStore
+              .getState()
+              .events.map((e) => ("id" in e ? e.id : null)),
+          ).toContain("after-replay");
+        });
+        expect(warnings()).toEqual([]);
+        expect(
+          JSON.parse(
+            localStorage.getItem(`conversation-state-${CONVERSATION}`) ?? "{}",
+          ).dismissedMarketplaceWarnings,
+        ).toEqual(["mp-1"]);
+      });
+
+      it("records a warning from the planning agent's socket", async () => {
+        mswServer.use(
+          wsLink.addEventListener("connection", ({ client, server }) => {
+            server.connect();
+            if (client.url.pathname.endsWith("/planning-conversation")) {
+              client.send(
+                JSON.stringify(
+                  marketplaceError(
+                    "planning-mp-1",
+                    "acme",
+                    "https://****@github.com/acme/skills.git",
+                  ),
+                ),
+              );
+            }
+          }),
+        );
+        const recorded = recordErrorMessages();
+
+        renderWithWebSocketContext(
+          <ErrorMessageStoreComponent />,
+          CONVERSATION,
+          `http://localhost:3000/api/conversations/${CONVERSATION}`,
+          null,
+          [
+            {
+              id: "planning-conversation",
+              conversation_url:
+                "http://localhost:3000/api/conversations/planning-conversation",
+            } as V1AppConversation,
+          ],
+        );
+
+        await waitFor(() => {
+          expect(warnings().map((w) => w.eventId)).toEqual(["planning-mp-1"]);
+        });
+        recorded.unsubscribe();
+        expect(
+          recorded.beforeConnectionError().filter((v) => v !== null),
+        ).toEqual([]);
+      });
+
+      it("shows no warning when every marketplace loaded", async () => {
+        // A member who can read the org marketplace gets no error event.
+        sendOnConnect([createMockMessageEvent({ id: "loaded-ok" })]);
+
+        renderWithWebSocketContext(<ErrorMessageStoreComponent />);
+
+        await waitFor(() => {
+          expect(useEventStore.getState().events.length).toBe(1);
+        });
+        expect(warnings()).toEqual([]);
+      });
+    });
+
     it("should update error message store on ServerErrorEvent", async () => {
       // ServerErrorEvent represents server-side errors (e.g., MCP configuration errors)
       // that should be shown as a banner to the user.
@@ -372,6 +660,7 @@ describe("Conversation WebSocket Handler", () => {
       );
 
       expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+      const recorded = recordErrorMessages();
 
       renderWithWebSocketContext(
         <ConnectionStatusComponent />,
@@ -393,10 +682,14 @@ describe("Conversation WebSocket Handler", () => {
       await waitFor(
         () => {
           expect(useEventStore.getState().events.length).toBe(2);
-          expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+          const values = recorded.beforeConnectionError();
+          const set = values.indexOf(createMockServerErrorEvent().detail);
+          expect(set).toBeGreaterThanOrEqual(0);
+          expect(values.slice(set + 1)).toContain(null);
         },
         { timeout: 5000 },
       );
+      recorded.unsubscribe();
     });
 
     it("should show friendly i18n message for budget ConversationErrorEvent", async () => {
@@ -688,6 +981,7 @@ describe("Conversation WebSocket Handler", () => {
       );
 
       expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+      const recorded = recordErrorMessages();
 
       renderWithWebSocketContext(
         <ConnectionStatusComponent />,
@@ -705,8 +999,12 @@ describe("Conversation WebSocket Handler", () => {
       // then cleared by the second successful event (MessageEvent).
       await waitFor(() => {
         expect(useEventStore.getState().events.length).toBe(2);
-        expect(useErrorMessageStore.getState().errorMessage).toBeNull();
+        const values = recorded.beforeConnectionError();
+        const set = values.indexOf(createMockConversationErrorEvent().detail);
+        expect(set).toBeGreaterThanOrEqual(0);
+        expect(values.slice(set + 1)).toContain(null);
       });
+      recorded.unsubscribe();
     });
 
     it("should not create duplicate events when WebSocket reconnects with resend_all=true", async () => {

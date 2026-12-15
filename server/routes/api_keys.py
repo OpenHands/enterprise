@@ -14,9 +14,17 @@ from openhands.app_server.user_auth import (
     reject_service_account,
 )
 from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.user_auth.user_auth import (
+    get_for_sandbox as get_user_auth_for_sandbox,
+)
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.logger import openhands_logger as logger
-from server.auth.authorization import get_user_super_role
+from server.auth.access_levels import ACCESS_LEVELS, FULL_ACCESS
+from server.auth.authorization import (
+    get_user_org_role,
+    get_user_super_role,
+    has_permission,
+)
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import BYOR_KEY_ALIAS_PATTERN
@@ -146,6 +154,15 @@ class ApiKeyCreate(BaseModel):
     # header or, as a fallback, the caller's ``user.current_org_id``. When
     # set, the caller must be a member of the requested org.
     org_id: UUID | None = None
+    # Access level of the key (see ``server/auth/access_levels.py``). Omitted
+    # or ``full_access`` creates a key that can do everything its owner can.
+    token_role: str | None = None
+
+    @field_validator('token_role')
+    def validate_token_role(cls, v):
+        if v is not None and v != FULL_ACCESS and v not in ACCESS_LEVELS:
+            raise ValueError('Unknown access level')
+        return v
 
     @field_validator('expires_at')
     def validate_expiration(cls, v):
@@ -173,6 +190,7 @@ class ApiKeyResponse(BaseModel):
     expires_at: datetime | None = None
     # ``None`` denotes an unbound key (scoped per-request via ``X-Org-Id``).
     org_id: UUID | None = None
+    token_role: str = FULL_ACCESS
 
 
 class ApiKeyCreateResponse(ApiKeyResponse):
@@ -250,6 +268,30 @@ def api_key_to_response(key: ApiKey) -> ApiKeyResponse:
         not_before=key.not_before,
         expires_at=key.expires_at,
         org_id=key.org_id,
+        token_role=key.token_role or FULL_ACCESS,
+    )
+
+
+async def _require_role_for_access_level(
+    user_id: str, token_role: str, org_id: UUID
+) -> None:
+    """Answer 403 when the caller's role cannot use the access level.
+
+    A key never does more than its owner's role allows, so such a key would
+    be refused on every route the level adds.
+    """
+    required = ACCESS_LEVELS[token_role].required_permission
+    if required is None:
+        return
+    role = await get_user_org_role(user_id, org_id)
+    if role and has_permission(role, required):
+        return
+    super_role = await get_user_super_role(user_id)
+    if super_role and has_permission(super_role, required, is_super=True):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=f"Your role cannot create a key with access level '{token_role}'",
     )
 
 
@@ -338,6 +380,12 @@ async def create_api_key(
                     detail='User is not a member of the requested organization',
                 )
 
+    token_role = None if key_data.token_role == FULL_ACCESS else key_data.token_role
+    if token_role is not None:
+        await _require_role_for_access_level(
+            user_id, token_role, target_org_id or effective_org_id
+        )
+
     try:
         api_key = await api_key_store.create_api_key(
             user_id,
@@ -349,6 +397,7 @@ async def create_api_key(
             # unbound, the supplied UUID, or the effective org when omitted)
             # so disable the store's current-org fallback.
             use_current_org_fallback=False,
+            token_role=token_role,
         )
         # Look up the row we just inserted so the response reflects the
         # persisted ``org_id`` (which may be ``None`` for unbound keys).
@@ -379,6 +428,7 @@ async def create_api_key(
                     not_before=key.not_before,
                     expires_at=key.expires_at,
                     org_id=key.org_id,
+                    token_role=token_role or FULL_ACCESS,
                 )
     except HTTPException:
         raise
@@ -629,17 +679,15 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
     the original 401 to surface instead of masking it.
     """
     sandbox = await validate_session_key(request.headers.get('X-Session-API-Key'))
-    user_id = sandbox.created_by_user_id
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='Sandbox has no owning user',
-        )
+    # Authorize the persisted launch principal and org on every call, so a
+    # suspended owner, inactive member or suspended org gets no key, cached or
+    # rotated. Raises 403 and rejects a sandbox with no owner or org binding.
+    await get_user_auth_for_sandbox(sandbox)
+    user_id = cast(str, sandbox.created_by_user_id)
+    org_id = cast(UUID, sandbox.credential_org_id)
     if (
         customer_gateway_hooks.deployment_switch_on()
-        and await customer_gateway_hooks.gateway_enabled_for_org(
-            sandbox.credential_org_id
-        )
+        and await customer_gateway_hooks.gateway_enabled_for_org(org_id)
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -647,7 +695,9 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
         )
 
     try:
-        settings_store = await SaasSettingsStore.get_instance(user_id)
+        settings_store = await SaasSettingsStore.get_instance(
+            user_id, effective_org_id=org_id
+        )
         key = await settings_store.resolve_valid_managed_llm_key()
     except Exception:
         logger.exception(

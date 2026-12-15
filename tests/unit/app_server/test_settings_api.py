@@ -278,6 +278,30 @@ async def test_store_settings_rejects_legacy_nested_payload_keys(test_client):
     }
 
 
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {'agent_settings_diff': {'llm': {'api_key': 'sk-oh-abc'}}},
+        {'llm_api_key': 'sk-oh-abc'},
+    ],
+)
+def test_store_settings_rejects_openhands_api_key_as_llm_key(test_client, payload):
+    response = test_client.post('/api/v1/settings', json=payload)
+
+    assert response.status_code == 400
+    assert 'starts with' in response.json()['error']
+    assert 'sk-oh-' in response.json()['error']
+
+
+def test_store_settings_accepts_llm_key(test_client):
+    response = test_client.post(
+        '/api/v1/settings',
+        json={'agent_settings_diff': {'llm': {'api_key': 'sk-abc123'}}},
+    )
+
+    assert response.status_code == 200
+
+
 def test_store_settings_verification_refusal_returns_static_public_error(
     test_client,
 ):

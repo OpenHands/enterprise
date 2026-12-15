@@ -45,6 +45,7 @@ from openhands.sdk.profiles import (
     find_referrers,
     save_profile_preserving_identity,
 )
+from server.verified_models.verified_model_service import StoredVerifiedModel
 from storage.org import Org
 from storage.org_mcp_servers import OrgMcpServer, dump_org_mcp_servers
 from storage.org_member import OrgMember
@@ -796,6 +797,39 @@ async def _set_title_llm_profile(async_session_maker, org_id, name):
         await session.commit()
 
 
+async def _set_llm_profiles(async_session_maker, org_id, names, active):
+    """Replace the org's LLM profiles with copies of the seeded ``Default``."""
+    async with async_session_maker() as session:
+        org = (
+            (await session.execute(select(Org).where(Org.id == org_id)))
+            .scalars()
+            .first()
+        )
+        llm = org.llm_profiles['profiles']['Default']
+        org.llm_profiles = {
+            'profiles': {name: llm for name in names},
+            'active': active,
+        }
+        await session.commit()
+
+
+async def _save_personal_profile(name, llm_profile_ref):
+    await save_agent_profile(
+        name=name,
+        body={'llm_profile_ref': llm_profile_ref},
+        scope='personal',
+        effective_org_id=ORG_ID,
+        user_id=str(USER_ID),
+    )
+
+
+async def _personal_llm_profile_ref(name):
+    detail = await get_agent_profile(
+        name=name, scope='personal', effective_org_id=ORG_ID, user_id=str(USER_ID)
+    )
+    return detail.profile.llm_profile_ref
+
+
 class TestLLMProfileFKGuard:
     @pytest.mark.asyncio
     async def test_delete_clears_member_title_profile_pointer(
@@ -825,6 +859,69 @@ class TestLLMProfileFKGuard:
             await delete_profile(org_id=org_id, name='Default', user_id=str(USER_ID))
         assert exc.value.status_code == 409
         assert 'reviewer' in str(exc.value.detail)
+
+    @pytest.mark.asyncio
+    async def test_delete_moves_personal_agent_profiles_to_default_llm_profile(
+        self, async_session_maker, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange
+        org_id = patch_org_profile_routes
+        # A saved LLM profile name is not held to the agent profile name
+        # pattern, so the default may contain a space.
+        await _set_llm_profiles(
+            async_session_maker, org_id, ['retired', 'Team default'], 'Team default'
+        )
+        await _save_personal_profile('mine', llm_profile_ref='retired')
+
+        # Act
+        await delete_profile(org_id=org_id, name='retired', user_id=str(USER_ID))
+
+        # Assert
+        assert await _personal_llm_profile_ref('mine') == 'Team default'
+
+    @pytest.mark.asyncio
+    async def test_delete_moves_personal_agent_profiles_to_live_default_llm_profile(
+        self, async_session_maker, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange: no stored profile is left to be the default, but the
+        # deployment serves a live ``Default``.
+        org_id = patch_org_profile_routes
+        await _set_llm_profiles(async_session_maker, org_id, ['retired'], 'retired')
+        async with async_session_maker() as session:
+            session.add(
+                StoredVerifiedModel(
+                    model_name='managed-default',
+                    provider='openhands',
+                    is_enabled=True,
+                    is_verified=True,
+                    is_free=True,
+                    is_default=True,
+                )
+            )
+            await session.commit()
+        await _save_personal_profile('mine', llm_profile_ref='retired')
+
+        # Act
+        await delete_profile(org_id=org_id, name='retired', user_id=str(USER_ID))
+
+        # Assert
+        assert await _personal_llm_profile_ref('mine') == 'Default'
+
+    @pytest.mark.asyncio
+    async def test_delete_refused_when_personal_agent_profiles_have_no_default_left(
+        self, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange: the seeded org's only LLM profile is its default.
+        org_id = patch_org_profile_routes
+        await _save_personal_profile('mine', llm_profile_ref='Default')
+
+        # Act
+        with pytest.raises(HTTPException) as exc:
+            await delete_profile(org_id=org_id, name='Default', user_id=str(USER_ID))
+
+        # Assert
+        assert exc.value.status_code == 409
+        assert 'Set another LLM profile as the default first' in exc.value.detail
 
     @pytest.mark.asyncio
     async def test_rename_cascades_to_agent_profile_ref(
@@ -1348,8 +1445,9 @@ class TestPersistedVsResolvedSettingsView:
     async def test_resolved_load_carries_the_profile_grouping_strategy(
         self, async_session_maker, patch_agent_routes
     ):
-        """The launch view carries the active profile's sandbox grouping
-        strategy; the persisted view never does."""
+        """The launch view carries the active profile's sandbox option, a
+        retired sharing strategy as the one sharing option; the persisted view
+        never does."""
         org_id = patch_agent_routes
         await self._setup_active_profile(
             async_session_maker,
@@ -1369,7 +1467,7 @@ class TestPersistedVsResolvedSettingsView:
         assert persisted is not None
         assert (
             resolved.active_agent_profile_sandbox_grouping_strategy
-            == SandboxGroupingStrategy.LEAST_RECENTLY_USED
+            == SandboxGroupingStrategy.GROUP_BY_NEWEST
         )
         assert persisted.active_agent_profile_sandbox_grouping_strategy is None
 
@@ -2654,7 +2752,7 @@ class TestProfileSandboxGroupingStrategy:
     async def test_save_keeps_a_grouping_strategy_without_a_sandbox_spec(
         self, patch_agent_routes, scope
     ):
-        await _save('reviewer', scope=scope, grouping_strategy='FEWEST_CONVERSATIONS')
+        await _save('reviewer', scope=scope, grouping_strategy='GROUP_BY_NEWEST')
 
         detail = await get_agent_profile(
             name='reviewer',
@@ -2663,8 +2761,22 @@ class TestProfileSandboxGroupingStrategy:
             user_id=str(USER_ID),
         )
 
-        assert detail.profile.sandbox_grouping_strategy == 'FEWEST_CONVERSATIONS'
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
         assert detail.profile.sandbox is None
+
+    @pytest.mark.asyncio
+    async def test_save_stores_a_retired_sharing_strategy_as_the_sharing_option(
+        self, patch_agent_routes
+    ):
+        # Arrange / Act: a client that edits an older profile sends its stored
+        # strategy back.
+        await _save('reviewer', grouping_strategy='FEWEST_CONVERSATIONS')
+
+        # Assert
+        detail = await get_agent_profile(
+            name='reviewer', effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
 
     @pytest.mark.asyncio
     async def test_save_rejects_a_grouping_strategy_the_deployment_does_not_know(

@@ -15,6 +15,15 @@ export const useSuperAdminSandboxSpecAccess = (name: string) =>
     queryFn: () => sandboxSpecsService.getSandboxSpecAccess(name),
   });
 
+export const useSuperAdminEgressGroups = () =>
+  useQuery({
+    queryKey: [...SANDBOX_SPECS_QUERY_KEY, "egress-groups"],
+    queryFn: () => sandboxSpecsService.getEgressGroups(),
+    // Deployment configuration: it changes only when runtime-api restarts.
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+  });
+
 export const useSuperAdminSandboxSpecs = () =>
   useQuery({
     queryKey: SANDBOX_SPECS_QUERY_KEY,

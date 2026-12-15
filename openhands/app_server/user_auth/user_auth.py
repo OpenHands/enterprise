@@ -74,6 +74,10 @@ class UserAuth(ABC):
         Implementations that cannot tell connected providers apart ignore it.
         """
 
+    def check_provider_token(self, provider: ProviderType) -> None:
+        """Report a known refresh failure for a missing provider token."""
+        return None
+
     async def select_git_provider(
         self, git_provider: ProviderType | None, git_provider_id: int | None
     ) -> GitProviderSelection:
@@ -162,6 +166,14 @@ class UserAuth(ABC):
         account-level routes; see ``reject_service_account``.
         """
         return False
+
+    def allows_sandbox_credentials(self) -> bool:
+        """Whether responses may carry a sandbox's session key to the caller.
+
+        The session key is shell access to the sandbox. Enterprise withholds it
+        from API keys whose access level does not include that.
+        """
+        return True
 
     @abstractmethod
     async def get_mcp_api_key(self) -> str | None:

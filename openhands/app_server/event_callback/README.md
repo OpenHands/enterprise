@@ -48,8 +48,9 @@ is not registered yet.
 Warm runtime configs must carry the same two variables, or warm runtimes stop
 matching start requests.
 
-Known gap: pausing or deleting a sandbox revokes its session key before the pod
-stops, so the agent server's final upload gets 401. A resumed sandbox sends the
-rest. A deleted one, or one paused and never resumed, loses the rows since its
-last upload and `capture_end`, so its capture is exported as open
-(OpenHands/software-agent-sdk#7437).
+Pausing or deleting a running sandbox revokes its session key, so the app first
+calls the agent server's `POST /api/conversations/unload`: it closes every loaded
+conversation and uploads the rest of each journal, `capture_end` included, while
+the key is still valid. Agent servers without the endpoint answer 404 or 405; for
+them, a deleted sandbox (or one paused and never resumed) loses the rows since its
+last upload.

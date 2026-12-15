@@ -408,6 +408,29 @@ describe("LoginPage", () => {
       );
     });
 
+    it("should load the Slack link callback from the server for authenticated users", async () => {
+      // Arrange
+      const linkCallback = "/slack/link-callback?state=signed-state";
+      const replace = vi.fn();
+      vi.stubGlobal("location", { origin: "https://example.com", replace });
+      vi.spyOn(AuthService, "authenticate").mockResolvedValue(true);
+
+      // Act
+      render(
+        <RouterStub
+          initialEntries={[
+            `/login?returnTo=${encodeURIComponent(linkCallback)}`,
+          ]}
+        />,
+        { wrapper: createWrapper() },
+      );
+
+      // Assert
+      await waitFor(() => {
+        expect(replace).toHaveBeenCalledWith(linkCallback);
+      });
+    });
+
     it("should redirect OSS mode users to home", async () => {
       // @ts-expect-error - partial mock for testing
       vi.spyOn(OptionService, "getConfig").mockResolvedValue({

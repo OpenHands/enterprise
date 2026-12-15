@@ -53,6 +53,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationUpdateRequest,
     ConversationTitleGeneration,
     ConversationTrigger,
+    GitLabBrokerRequest,
     PluginSpec,
     SandboxGroupingStrategy,
     SandboxWorkspace,
@@ -149,14 +150,21 @@ from openhands.app_server.sandbox.sandbox_service import (
 from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     SandboxSpecInfo,
+    spec_egress_group,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
+    agent_profile_spec_lookup,
+    agent_profile_spec_unavailable,
     is_custom_sandbox_spec,
     looks_like_image_reference,
+    resolve_sandbox_spec,
     sandbox_selector_enabled,
 )
-from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
+from openhands.app_server.sandbox.sandbox_store import (
+    SandboxGitLabAccess,
+    get_credential_org_id,
+)
 from openhands.app_server.secrets.provider_token_secrets import (
     get_provider_token_secret_specs,
 )
@@ -175,12 +183,16 @@ from openhands.app_server.settings.provider_connections import (
 )
 from openhands.app_server.settings.settings_models import (
     MarketplaceRegistration,
+    canonical_sandbox_grouping_strategy,
     grouped_workspace_dir,
 )
 from openhands.app_server.settings.verification_requirement import (
     assert_request_meets_requirement,
 )
-from openhands.app_server.user.auth_user_context import AuthUserContext
+from openhands.app_server.user.auth_user_context import (
+    AuthUserContext,
+    is_broker_withheld_secret_name,
+)
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth.user_auth import AuthType
@@ -318,6 +330,114 @@ async def _mint_azure_devops_access_token_for_user(
         return None
 
 
+def _gitlab_relay_enabled() -> bool:
+    from server.gitlab_relay.config import is_gitlab_relay_enabled
+
+    return is_gitlab_relay_enabled()
+
+
+def _requests_brokered_gitlab(request: Any) -> bool:
+    """Whether a start explicitly asks for brokered GitLab (OHE-4328)."""
+    return isinstance(getattr(request, 'gitlab_broker', None), GitLabBrokerRequest)
+
+
+def _gitlab_access_planning_needed(request: Any) -> bool:
+    """Whether a start's GitLab access mode needs deciding (OHE-4328).
+
+    Not with the beta off and no brokered choice: such a start makes exactly
+    the calls it made before the beta. A brokered choice is still decided
+    (and refused) with the beta off, never silently started direct.
+    """
+    return _gitlab_relay_enabled() or _requests_brokered_gitlab(request)
+
+
+def _gitlab_grant_claims(user_context: UserContext) -> dict[str, str]:
+    """Claims a GitLab grant carries for the brokered-GitLab policy (OHE-4328).
+
+    The sandbox it was minted for, once the context is bound to one, so the
+    exchange honors it only for a direct sandbox. Bound (and so claimed) with
+    the deployment switch off too: the grant must keep naming its sandbox for
+    the exchange to tell a direct sandbox from a brokered one. Empty for a
+    context bound to no sandbox.
+    """
+    from server.gitlab_relay.policy import SANDBOX_CLAIM
+
+    sandbox_id = getattr(user_context, 'gitlab_sandbox_id', None)
+    if not isinstance(sandbox_id, str):
+        return {}
+    return {SANDBOX_CLAIM: sandbox_id}
+
+
+async def _is_brokered_sandbox(sandbox_id: str) -> bool:
+    """Whether a sandbox was created brokered (OHE-4328).
+
+    Read from the persisted access mode whatever ``GITLAB_RELAY_ENABLED``
+    says, so turning the beta off never lets a brokered sandbox be reused or
+    joined. True when the row cannot be read. A missing row counts as
+    brokered only with the beta on: with it off it was never created brokered.
+    """
+    try:
+        from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+        record = await GitLabRelayLeaseStore.get_sandbox_record(sandbox_id)
+    except Exception:
+        _logger.warning('gitlab_relay:sandbox_mode_lookup_failed', exc_info=True)
+        return True
+    if record is None:
+        return _gitlab_relay_enabled()
+    return record.gitlab_access != SandboxGitLabAccess.DIRECT.value
+
+
+GITLAB_RELAY_LEASE_MASK_KEY = 'gitlab-relay'
+
+
+def _with_gitlab_relay_lease(
+    tokens: Mapping[str, str], lease: str | None
+) -> Mapping[str, str]:
+    """``tokens`` plus the relay lease, for output masking only (OHE-4328).
+
+    Masked under ``OH_GIT_CREDENTIAL_ACCESS_TOKEN_GITLAB_RELAY``; no
+    credential helper is configured from this mapping.
+    """
+    if not lease:
+        return tokens
+    return {**tokens, GITLAB_RELAY_LEASE_MASK_KEY: lease}
+
+
+def _without_broker_withheld_secrets(secrets: dict, user_context: UserContext) -> dict:
+    """Keep raw GitLab credentials and full user keys out of restricted sandboxes.
+
+    The merged launch secrets may come from saved settings, integrations or
+    inline API values. Apply this before adding proxy-delivered secrets.
+    """
+    if getattr(user_context, 'gitlab_credentials_suppressed', False) is not True:
+        return secrets
+    return {
+        name: source
+        for name, source in secrets.items()
+        if not is_broker_withheld_secret_name(name)
+    }
+
+
+async def _scope_gitlab_credentials(user_context: UserContext, sandbox_id: str) -> None:
+    """Bind ``user_context``'s GitLab handling to ``sandbox_id`` (OHE-4328).
+
+    A brokered sandbox, or any sandbox of a broker-only org, then receives no
+    GitLab credential through this context. Fails closed: a context that
+    cannot withhold them must not serve such a sandbox. Applies with the beta
+    off too: the sandbox's persisted access mode decides.
+    """
+    from server.gitlab_relay.policy import (
+        GitLabCredentialScopeError,
+        scope_user_context_to_sandbox,
+    )
+
+    try:
+        await scope_user_context_to_sandbox(user_context, sandbox_id)
+    except GitLabCredentialScopeError as exc:
+        raise SandboxError(str(exc)) from exc
+
+
 async def _mint_git_credential_access_tokens_for_user(
     user_context: UserContext,
     jwt_service: JwtService,
@@ -343,6 +463,7 @@ async def _mint_git_credential_access_tokens_for_user(
         user_id = await user_context.get_user_id()
         if not user_id:
             return {}
+        gitlab_claims = _gitlab_grant_claims(user_context)
         tokens: dict[str, str] = {}
         for git_provider_id in (None, *dict.fromkeys(git_provider_ids)):
             provider_handler = await user_context.get_provider_handler(git_provider_id)
@@ -353,6 +474,8 @@ async def _mint_git_credential_access_tokens_for_user(
                     'user_id': user_id,
                     'provider_type': provider.value,
                 }
+                if provider == ProviderType.GITLAB:
+                    payload.update(gitlab_claims)
                 scoped_id = provider_handler.auth_provider_ids.get(provider)
                 if scoped_id is not None:
                     payload['git_provider_id'] = scoped_id
@@ -578,8 +701,8 @@ def _apply_profile_secret_scope(
 ) -> dict[str, Any]:
     """Filter secrets by the resolved profile allow-list.
 
-    The system-managed ``OPENHANDS_API_KEY`` is never filtered: the sandbox
-    needs it to call back to OpenHands whatever the profile lists.
+    The profile allow-list preserves ``OPENHANDS_API_KEY`` for OpenHands
+    callbacks. Sandbox credential restrictions are applied separately.
     """
     refs = getattr(user, 'active_agent_profile_secret_refs', None)
     if refs is None:
@@ -723,9 +846,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     export_lock_refresh_interval_seconds: int = 30
     export_lock_required: bool | None = None
     enable_child_conversation_launcher: bool = False
-    # Deployment-configured default grouping strategy, used when the launched
-    # Agent Profile sets no ``sandbox_grouping_strategy``. See
-    # ``_get_sandbox_grouping_strategy``.
+    # Deployment-configured default grouping strategy, used only by a launch
+    # that resolved no Agent Profile. See ``_get_sandbox_grouping_strategy``.
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = None
 
     def _maybe_append_shallow_clone_context(
@@ -811,16 +933,22 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     async def _get_sandbox_grouping_strategy(
         self, profile_sandbox: AgentProfileSandboxSpec | None = None
     ) -> SandboxGroupingStrategy:
-        """Get the effective sandbox grouping strategy.
+        """Get the effective sandbox option, one of the two.
 
-        Precedence: the strategy of the Agent Profile the launch resolved
-        (``profile_sandbox``), else this service's deployment-configured
-        default (``self.sandbox_grouping_strategy``, set via
-        ``LiveStatusAppConversationServiceInjector``), else ``NO_GROUPING``.
+        A launch that resolved an Agent Profile (``profile_sandbox`` carries
+        its id) uses that profile's option, and a profile that has not chosen
+        starts a new sandbox. Only a launch that resolved no profile uses this
+        service's deployment-configured default
+        (``self.sandbox_grouping_strategy``, set via
+        ``LiveStatusAppConversationServiceInjector``). Either way the result is
+        ``NO_GROUPING`` or ``GROUP_BY_NEWEST``.
         """
+        if profile_sandbox is not None and profile_sandbox.profile_id is not None:
+            chosen = profile_sandbox.grouping_strategy
+        else:
+            chosen = self.sandbox_grouping_strategy
         return (
-            (profile_sandbox.grouping_strategy if profile_sandbox else None)
-            or self.sandbox_grouping_strategy
+            canonical_sandbox_grouping_strategy(chosen)
             or SandboxGroupingStrategy.NO_GROUPING
         )
 
@@ -952,6 +1080,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
         await self._select_git_providers(request)
+        # Refused before anything is allocated: a brokered GitLab choice that
+        # cannot be honored, or direct GitLab where only brokered is allowed.
+        gitlab_broker_scope = (
+            await self._plan_gitlab_access(request)
+            if _gitlab_access_planning_needed(request)
+            else None
+        )
 
         # Resolved once: validation, the build and provenance must see one revision.
         user = await self.user_context.get_user_info(
@@ -1146,6 +1281,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_grouping_strategy = getattr(
                 user, 'active_agent_profile_sandbox_grouping_strategy', None
             )
+            launched_profile = getattr(user, 'active_agent_profile_id', None)
             profile_sandbox = AgentProfileSandboxSpec(
                 spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None,
                 grouping_strategy=(
@@ -1153,9 +1289,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     if isinstance(profile_grouping_strategy, SandboxGroupingStrategy)
                     else None
                 ),
+                profile_id=(
+                    launched_profile
+                    if isinstance(launched_profile, str) and launched_profile
+                    else None
+                ),
             )
+            wait_options: dict[str, Any] = {'profile_sandbox': profile_sandbox}
+            if gitlab_broker_scope is not None:
+                wait_options['gitlab_brokered'] = True
             async for updated_task in self._wait_for_sandbox_start(
-                task, profile_sandbox=profile_sandbox
+                task, **wait_options
             ):
                 yield updated_task
 
@@ -1164,6 +1308,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             assert sandbox_id is not None
             sandbox = await self.sandbox_service.get_sandbox(sandbox_id)
             assert sandbox is not None
+            # From here on this context hands the sandbox no GitLab credential
+            # when it is brokered or in a broker-only org (OHE-4328).
+            await _scope_gitlab_credentials(self.user_context, sandbox.id)
             agent_server_url = self._get_agent_server_url(sandbox)
             runtime = await self._ensure_profile_runtime(
                 agent_server_url, sandbox.session_api_key, agent_settings
@@ -1204,6 +1351,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         'recorded. Start a new workspace in its sandbox instead.'
                     )
                 working_dir = source_working_dir
+
+            # A brokered sandbox's lease, bound to its pod, before setup clones
+            # the project through the relay (OHE-4328).
+            if gitlab_broker_scope is not None:
+                await self._issue_gitlab_relay_lease(
+                    task, gitlab_broker_scope, sandbox.id, conversation_id
+                )
 
             # Mint this conversation's Azure DevOps credential-helper token
             # before setup runs (the setup flow writes it to the sandbox and the
@@ -1268,7 +1422,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     client_tools=request.client_tools,
                     api_secrets=request.secrets,
                     azure_devops_access_token=task._azure_devops_access_token,
-                    git_credential_access_tokens=task._git_credential_access_tokens,
+                    # The relay lease is masked like the helper JWTs.
+                    git_credential_access_tokens=_with_gitlab_relay_lease(
+                        task._git_credential_access_tokens,
+                        getattr(task, '_gitlab_relay_lease', None),
+                    ),
                     system_prompt=request.system_prompt,
                     disabled_skills=request.disabled_skills,
                     browser_available=browser_available,
@@ -1777,10 +1935,170 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 result[stored_conversation.sandbox_id].append(stored_conversation.id)
         return result
 
+    async def find_sandbox_to_share(
+        self, profile_sandbox: AgentProfileSandboxSpec
+    ) -> SandboxInfo | None:
+        """The running sandbox a launch with this profile would join, if any.
+
+        For a caller that needs the sandbox before it starts a conversation,
+        such as the sandbox API. None when the profile starts a new sandbox, or
+        when no running sandbox is compatible.
+        """
+        return await self._find_running_sandbox_for_user(profile_sandbox)
+
+    async def _selected_egress_group(
+        self, profile_sandbox: AgentProfileSandboxSpec | None
+    ) -> str | None:
+        """The egress group of the spec a new sandbox would start on (PRD-224).
+
+        The same resolution ``start_sandbox`` uses (Agent Profile spec, then the
+        default). Skipped on deployments whose specs name no group. Raises if
+        the spec cannot be resolved; the caller then does not reuse.
+        """
+        service = self.sandbox_spec_service
+        if not await service.has_egress_groups():
+            return None
+        spec = await resolve_sandbox_spec(
+            None,
+            service,
+            _logger,
+            agent_profile_spec_lookup(self.user_context, profile_sandbox),
+            supports_egress_groups=True,
+            profile_spec_fallback=self._profile_spec_falls_back(),
+        )
+        return spec_egress_group(spec)
+
+    def _profile_spec_falls_back(self) -> bool:
+        """Whether an Agent Profile spec that no longer resolves falls back to
+        the default for this launch, as it did before egress groups (PRD-224).
+
+        Only when the sandbox backend is known unable to apply egress groups
+        (``SandboxService.egress_group_support is False``); runtime-api and a
+        backend that does not say refuse it, whatever the spec catalog shows.
+        """
+        return getattr(self.sandbox_service, 'egress_group_support', None) is False
+
+    async def _require_profile_spec_available(
+        self,
+        request: AppConversationStartRequest,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+        sandbox_id: str | None = None,
+    ) -> None:
+        """Refuse a launch whose Agent Profile assigns a spec that no longer
+        resolves for the caller (PRD-224).
+
+        ``resolve_sandbox_spec`` refuses it when a sandbox is started. This
+        check runs earlier, before a running sandbox is reused or an explicit
+        ``sandbox_id`` attached: neither path starts a sandbox, and the reuse
+        lookup turns any error into "start a new one". The assigned spec may
+        have named an egress group, so its loss is never read as "use the
+        default". A child conversation on its parent's sandbox is exempt: that
+        sandbox's spec was chosen by the parent's start. So is a backend known
+        unable to apply egress groups, which keeps the old fallback to the
+        default (``_profile_spec_falls_back``).
+        """
+        service = self.sandbox_spec_service
+        spec_id = await agent_profile_spec_lookup(self.user_context, profile_sandbox)()
+        if not isinstance(spec_id, str):
+            return
+        if await service.get_sandbox_spec(spec_id) is not None:
+            return
+        if self._profile_spec_falls_back():
+            return
+        if sandbox_id is not None and await self._inherits_parent_sandbox(
+            request, sandbox_id
+        ):
+            return
+        raise agent_profile_spec_unavailable(spec_id)
+
+    async def _require_attached_sandbox_egress_group(
+        self,
+        request: AppConversationStartRequest,
+        sandbox: SandboxInfo,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+    ) -> None:
+        """Refuse an explicit ``sandbox_id`` outside the request's egress group.
+
+        The request's effective sandbox spec resolves as for a new sandbox,
+        with the same organization scoping: the Agent Profile's spec, then the
+        default (``sandbox_id`` cannot be combined with ``sandbox_spec_id``).
+        A child conversation on its parent's sandbox uses the spec that
+        sandbox was started from, which its parent's start selected. The
+        sandbox's own group comes from the backend's records, never from the
+        request, and must equal the spec's group (both may be none). A group
+        that cannot be verified is refused. This runs before the sandbox is
+        resumed or any agent work starts (PRD-224).
+
+        Deployments whose specs name no group are unchanged when the sandbox
+        claims none either.
+        """
+        service = self.sandbox_spec_service
+        claimed = getattr(sandbox, 'egress_group', None)
+        claimed = claimed if isinstance(claimed, str) and claimed else None
+        groups_in_use = (
+            isinstance(service, SandboxSpecService)
+            and await service.has_egress_groups()
+        )
+        if not groups_in_use and claimed is None:
+            return
+        if not isinstance(service, SandboxSpecService):
+            raise SandboxError(
+                f'Cannot check the egress group of sandbox {sandbox.id!r}',
+                status_code=409,
+            )
+        spec: SandboxSpecInfo | None
+        if await self._inherits_parent_sandbox(request, sandbox.id):
+            spec = (
+                await service.get_sandbox_spec(sandbox.sandbox_spec_id)
+                if sandbox.sandbox_spec_id
+                else None
+            )
+        else:
+            spec = await resolve_sandbox_spec(
+                None,
+                service,
+                _logger,
+                agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                supports_egress_groups=True,
+                profile_spec_fallback=self._profile_spec_falls_back(),
+            )
+        selected = spec_egress_group(spec) if spec is not None else None
+        actual = await self.sandbox_service.get_verified_egress_group(sandbox.id)
+        if actual != selected:
+            raise SandboxError(
+                f'Sandbox {sandbox.id!r} is '
+                + (f'in egress group {actual!r}' if actual else 'in no egress group')
+                + ', but the sandbox spec of this conversation '
+                + (
+                    f'requires egress group {selected!r}'
+                    if selected
+                    else 'names no egress group'
+                )
+                + '. Start in a new sandbox, or choose an Agent Profile '
+                'whose sandbox spec uses the same egress group.',
+                status_code=409,
+            )
+
+    async def _inherits_parent_sandbox(
+        self, request: AppConversationStartRequest, sandbox_id: str
+    ) -> bool:
+        if request.parent_conversation_id is None:
+            return False
+        parent_info = (
+            await self.app_conversation_info_service.get_app_conversation_info(
+                request.parent_conversation_id
+            )
+        )
+        return parent_info is not None and parent_info.sandbox_id == sandbox_id
+
     async def _find_running_sandbox_for_user(
         self, profile_sandbox: AgentProfileSandboxSpec | None = None
     ) -> SandboxInfo | None:
-        """Find a running sandbox for the current user based on the grouping strategy.
+        """Find the running sandbox a launch joins, when its option is to share.
+
+        A start whose spec names an egress group never reuses a sandbox: it
+        always gets a fresh one (PRD-224). Other starts never reuse a sandbox
+        that has a group.
 
         Args:
             profile_sandbox: The launch's resolved Agent Profile, which may set
@@ -1809,6 +2127,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # client that started it (an automation run, the SDK), which may
             # delete it at any moment, along with any conversation packed into
             # it. Sandboxes that predate ``started_by`` stay eligible.
+            # Only a sandbox started with the same Agent Profile is compatible:
+            # the profile decides the image. A launch without a profile joins
+            # only sandboxes started without one.
+            profile_id = profile_sandbox.profile_id if profile_sandbox else None
             running_sandboxes = []
             page_id = None
             while True:
@@ -1822,6 +2144,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         and sandbox.created_by_user_id == user_id
                         and sandbox.credential_org_id == credential_org_id
                         and sandbox.started_by != SandboxStartedBy.SANDBOX_API
+                        and sandbox.agent_profile_id == profile_id
+                        # A brokered GitLab sandbox is never shared (OHE-4328).
+                        and not await _is_brokered_sandbox(sandbox.id)
                     ):
                         running_sandboxes.append(sandbox)
 
@@ -1829,13 +2154,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     break
                 page_id = page.next_page_id
 
+            # Sandboxes with an egress group are only ever used by the start
+            # that created them.
+            running_sandboxes = [
+                sandbox
+                for sandbox in running_sandboxes
+                if not isinstance(getattr(sandbox, 'egress_group', None), str)
+                or not sandbox.egress_group
+            ]
             if not running_sandboxes:
                 return None
+            if await self._selected_egress_group(profile_sandbox):
+                return None
 
-            # Apply the grouping strategy
-            return await self._select_sandbox_by_strategy(
-                running_sandboxes, sandbox_grouping_strategy
-            )
+            return await self._select_newest_usable_sandbox(running_sandboxes)
 
         except Exception as e:
             _logger.warning(
@@ -1843,20 +2175,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
             return None
 
-    async def _select_sandbox_by_strategy(
-        self,
-        running_sandboxes: list[SandboxInfo],
-        sandbox_grouping_strategy: SandboxGroupingStrategy,
+    async def _select_newest_usable_sandbox(
+        self, running_sandboxes: list[SandboxInfo]
     ) -> SandboxInfo | None:
-        """Select a sandbox from the list based on the configured grouping strategy.
+        """Select the newest of the sandboxes a new conversation can still join.
 
         Args:
-            running_sandboxes: List of running sandboxes for the user
-            sandbox_grouping_strategy: The strategy to use for selection
+            running_sandboxes: Running sandboxes the launch is compatible with
 
         Returns:
-            Selected sandbox based on the strategy, or None if no sandbox is available
-            (e.g., all sandboxes have reached max_num_conversations_per_sandbox)
+            The most recently created sandbox with room, or None if no sandbox
+            is available (e.g., all sandboxes have reached
+            max_num_conversations_per_sandbox)
         """
         # Get conversation counts for filtering by max_num_conversations_per_sandbox
         sandbox_conversation_counts = await self._get_conversation_counts_by_sandbox(
@@ -1891,28 +2221,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if current_sandboxes:
             available_sandboxes = current_sandboxes
 
-        if sandbox_grouping_strategy == SandboxGroupingStrategy.ADD_TO_ANY:
-            # Return the first available sandbox
-            return available_sandboxes[0]
-
-        elif sandbox_grouping_strategy == SandboxGroupingStrategy.GROUP_BY_NEWEST:
-            # Return the most recently created sandbox
-            return max(available_sandboxes, key=lambda s: s.created_at)
-
-        elif sandbox_grouping_strategy == SandboxGroupingStrategy.LEAST_RECENTLY_USED:
-            # Return the least recently created sandbox (oldest)
-            return min(available_sandboxes, key=lambda s: s.created_at)
-
-        elif sandbox_grouping_strategy == SandboxGroupingStrategy.FEWEST_CONVERSATIONS:
-            # Return the one with fewest conversations
-            return min(
-                available_sandboxes,
-                key=lambda s: sandbox_conversation_counts.get(s.id, 0),
-            )
-
-        else:
-            # Default fallback - return first sandbox
-            return available_sandboxes[0]
+        return max(available_sandboxes, key=lambda s: s.created_at)
 
     async def _get_conversation_counts_by_sandbox(
         self, sandbox_ids: list[str]
@@ -2016,19 +2325,57 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         self,
         task: AppConversationStartTask,
         profile_sandbox: AgentProfileSandboxSpec | None = None,
+        gitlab_brokered: bool = False,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
-        """Wait for sandbox to start and return info."""
-        # Get or create the sandbox
-        if not task.request.sandbox_id:
+        """Wait for sandbox to start and return info.
+
+        A brokered GitLab start (OHE-4328) always gets a new sandbox, created
+        brokered; no other start ever lands in a brokered sandbox.
+        """
+        # Get or create the sandbox. Declared once: a reused sandbox may be
+        # absent until a new one is started; every branch ends with one.
+        sandbox: SandboxInfo | None
+        if gitlab_brokered:
             requested_spec_id = task.request.sandbox_spec_id
             if requested_spec_id is not None:
                 await self._require_selectable_sandbox_spec(requested_spec_id)
+            if not isinstance(self.sandbox_service, RemoteSandboxService):
+                raise SandboxError('Brokered GitLab needs the Runtime API backend')
+            sandbox = await self.sandbox_service.start_sandbox(
+                sandbox_spec_id=requested_spec_id,
+                sandbox_id=(
+                    task.request.conversation_id.hex
+                    if task.request.conversation_id is not None
+                    else None
+                ),
+                started_by=SandboxStartedBy.APP_CONVERSATION,
+                profile_sandbox=profile_sandbox,
+                gitlab_access=SandboxGitLabAccess.BROKERED,
+            )
+            task.sandbox_from_warm_pool = sandbox.from_warm_pool
+            task.sandbox_id = sandbox.id
+        elif not task.request.sandbox_id:
+            requested_spec_id = task.request.sandbox_spec_id
+            if requested_spec_id is not None:
+                await self._require_selectable_sandbox_spec(requested_spec_id)
+            else:
+                # Before reuse, whose errors only skip reuse.
+                await self._require_profile_spec_available(
+                    task.request, profile_sandbox
+                )
             # An explicit spec never reuses a grouped sandbox.
             sandbox = (
                 await self._find_running_sandbox_for_user(profile_sandbox)
                 if requested_spec_id is None
                 else None
             )
+            if requested_spec_id is None and (
+                await self._get_sandbox_grouping_strategy(profile_sandbox)
+                != SandboxGroupingStrategy.NO_GROUPING
+            ):
+                # The launch asked to share: say whether it had to start a new
+                # sandbox instead, so the user can be told.
+                task.sandbox_reuse_fallback = sandbox is None
             if sandbox is None:
                 # No running sandbox found, start a new one
 
@@ -2060,6 +2407,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 raise SandboxError(
                     'Sandbox is not available in the requested organization'
                 )
+            if await _is_brokered_sandbox(sandbox_info.id):
+                # Its one conversation owns it; another start (a child
+                # conversation included) would bring its own credentials.
+                raise SandboxError(
+                    'A brokered GitLab sandbox hosts only its own conversation'
+                )
+            await self._require_profile_spec_available(
+                task.request, profile_sandbox, sandbox_info.id
+            )
+            await self._require_attached_sandbox_egress_group(
+                task.request, sandbox_info, profile_sandbox
+            )
             sandbox = sandbox_info
 
         # Update the listener with sandbox info
@@ -2158,7 +2517,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
 
     async def restore_git_credentials_after_resume(
-        self, sandbox: SandboxInfo, workspace: AsyncRemoteWorkspace
+        self,
+        sandbox: SandboxInfo,
+        workspace: AsyncRemoteWorkspace,
+        resumer_user_id: str | None = None,
+        pod_changed: bool = True,
     ) -> None:
         """Re-deliver this user's git credential helpers to a resumed sandbox.
 
@@ -2173,7 +2536,25 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         ``run_setup_scripts`` does, and register the JWTs for output masking
         in every conversation the sandbox hosts, like the request builders do
         at start. The caller treats a failure as best effort.
+
+        A brokered GitLab sandbox (OHE-4328) gets no GitLab helper. When its
+        owner resumed it, the project and the owner's role are confirmed
+        again and a new lease, bound to the new pod, is delivered. After a
+        no-op resume (``pod_changed`` False: the runtime was already starting
+        or running) its lease is still bound to the running pod, so it is
+        neither revoked, re-checked nor re-minted. A brokered sandbox gets no
+        GitLab helper whatever ``GITLAB_RELAY_ENABLED`` says; only a new
+        lease needs the beta on.
         """
+        relay_lease = (
+            await self._reissue_gitlab_relay_lease_after_resume(
+                sandbox, workspace, resumer_user_id
+            )
+            if pod_changed and _gitlab_relay_enabled()
+            else None
+        )
+        # After the re-check above, which needs the owner's GitLab connection.
+        await _scope_gitlab_credentials(self.user_context, sandbox.id)
         git_provider_ids = await self._sandbox_git_provider_ids(sandbox)
         tokens = await _mint_git_credential_access_tokens_for_user(
             self.user_context,
@@ -2184,16 +2565,74 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         azure_devops_token = await _mint_azure_devops_access_token_for_user(
             self.user_context, self.jwt_service, self.web_url
         )
-        if not tokens and not azure_devops_token:
+        if not tokens and not azure_devops_token and not relay_lease:
             return
         await self._configure_git_credential_helpers(workspace, tokens)
         await self._configure_azure_devops_git_credentials(
             workspace, azure_devops_token, None
         )
         secrets: dict[str, StaticSecret] = {}
-        self._register_git_credential_access_token_secrets(secrets, tokens)
+        self._register_git_credential_access_token_secrets(
+            secrets, _with_gitlab_relay_lease(tokens, relay_lease)
+        )
         self._register_azure_devops_access_token_secret(secrets, azure_devops_token)
         await self._mask_secrets_in_sandbox_conversations(sandbox, secrets)
+
+    async def _reissue_gitlab_relay_lease_after_resume(
+        self,
+        sandbox: SandboxInfo,
+        workspace: AsyncRemoteWorkspace,
+        resumer_user_id: str | None,
+    ) -> str | None:
+        """A brokered sandbox's new lease after its owner resumed it, or None.
+
+        Revokes the old lease first. Mints only once the project, the owner's
+        role and org membership are confirmed and the Runtime API reports the
+        new pod; the owner's existing GitLab authorization serves, so no new
+        sign-in is needed. Any failure leaves the sandbox without a lease
+        (the relay then refuses it) and is logged, never raised.
+        """
+        from server.gitlab_relay.config import gitlab_relay_base_url
+
+        if not _gitlab_relay_enabled():
+            return None
+        from server.gitlab_relay.launch import (
+            gitlab_project_url,
+            mint_lease_for_current_pod,
+            reconfirm_after_owner_resume,
+            relay_project_url,
+        )
+        from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+        try:
+            confirmed = await reconfirm_after_owner_resume(
+                self.user_context, sandbox.id, resumer_user_id
+            )
+            base_url = gitlab_relay_base_url()
+            if confirmed is None or base_url is None:
+                return None
+            scope, conversation_id = confirmed
+            lease, _ = await mint_lease_for_current_pod(
+                scope, sandbox.id, conversation_id
+            )
+            try:
+                await self._configure_gitlab_relay(
+                    workspace,
+                    relay_project_url(base_url, scope.project_id, scope.project_path),
+                    gitlab_project_url(scope.gitlab_host, scope.project_path),
+                    lease,
+                )
+            except Exception:
+                await GitLabRelayLeaseStore.revoke_for_sandbox(sandbox.id)
+                raise
+            return lease
+        except Exception:
+            _logger.warning(
+                'gitlab_relay:resume_reissue_failed',
+                extra={'sandbox_id': sandbox.id},
+                exc_info=True,
+            )
+            return None
 
     async def _sandbox_git_provider_ids(self, sandbox: SandboxInfo) -> list[int]:
         """The connected git providers the sandbox's stored conversations use.
@@ -2602,6 +3041,79 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
                 item.git_provider_id = item_selection.git_provider_id
 
+    async def _plan_gitlab_access(self, request: AppConversationStartRequest) -> Any:
+        """Validate the start's GitLab access mode (OHE-4328).
+
+        Returns the confirmed ``BrokeredScope`` of a brokered GitLab choice,
+        None for a direct start. Refuses a brokered choice the deployment or
+        the project cannot honor, and a direct start naming GitLab in an org
+        where only brokered GitLab is allowed.
+        """
+        from server.gitlab_relay.config import is_broker_enforced_for_org
+        from server.gitlab_relay.launch import (
+            GitLabBrokerError,
+            plan_brokered_launch,
+            refuse_direct_gitlab_in_enforced_org,
+        )
+
+        if not _gitlab_access_planning_needed(request):
+            return None
+        try:
+            org_id = await get_credential_org_id(self.user_context)
+            if _requests_brokered_gitlab(request):
+                return await plan_brokered_launch(request, self.user_context, org_id)
+            if not is_broker_enforced_for_org(org_id):
+                return None
+            providers: list[ProviderType | None] = [request.git_provider]
+            providers += [
+                item.git_provider for item in request.additional_repositories or []
+            ]
+            if request.selected_repository and request.git_provider is None:
+                providers.append(
+                    await self._resolve_git_provider(
+                        request.selected_repository, request.git_provider_id
+                    )
+                )
+            refuse_direct_gitlab_in_enforced_org(org_id, providers)
+            return None
+        except GitLabBrokerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={'code': exc.code, 'message': exc.message},
+            ) from exc
+
+    async def _issue_gitlab_relay_lease(
+        self,
+        task: AppConversationStartTask,
+        scope: Any,
+        sandbox_id: str,
+        conversation_id: UUID,
+    ) -> None:
+        """Bind the new brokered sandbox's pod and mint its lease (OHE-4328).
+
+        The setup flow writes the lease to the sandbox's memory and clones the
+        project through the relay. Any failure fails the start: a brokered
+        sandbox has no other way to reach GitLab.
+        """
+        from server.gitlab_relay.config import gitlab_relay_base_url
+        from server.gitlab_relay.launch import (
+            gitlab_project_url,
+            mint_lease_for_current_pod,
+            relay_project_url,
+        )
+
+        base_url = gitlab_relay_base_url()
+        if base_url is None:
+            raise SandboxError('Brokered GitLab access is not available')
+        lease, _ = await mint_lease_for_current_pod(scope, sandbox_id, conversation_id)
+        task._gitlab_relay_lease = lease
+        task._gitlab_relay_url = relay_project_url(
+            base_url, scope.project_id, scope.project_path
+        )
+        task._gitlab_relay_clone_url = gitlab_project_url(
+            scope.gitlab_host, scope.project_path
+        )
+
     def _compute_plan_path(
         self,
         working_dir: str,
@@ -2772,6 +3284,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         token and named secret come from that row.
         """
         secrets: dict[str, SecretSource] = {}
+        # A brokered sandbox's context has no GitLab token, so no GitLab spec
+        # comes back below; a direct one's GitLab grants name their sandbox.
+        gitlab_claims = _gitlab_grant_claims(self.user_context)
         for spec in await get_provider_token_secret_specs(
             self.user_context, git_provider_id
         ):
@@ -2781,8 +3296,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     payload['provider_type'] = spec.provider_type.value
                     if spec.git_provider_id is not None:
                         payload['git_provider_id'] = spec.git_provider_id
+                    if spec.provider_type == ProviderType.GITLAB:
+                        payload.update(gitlab_claims)
                 else:
                     payload['oauth_provider_id'] = spec.oauth_provider_id
+                    # Any named OAuth secret may be a GitLab one.
+                    payload.update(gitlab_claims)
                 secrets[spec.name] = self._lookup_secret(
                     lookup_url, payload, spec.description
                 )
@@ -3260,7 +3779,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             mcp_servers: Dictionary to add servers to
             conversation_id: Conversation ID forwarded to the OpenHands MCP server
         """
-        if not self.web_url:
+        if (
+            not self.web_url
+            or getattr(self.user_context, 'gitlab_credentials_suppressed', False)
+            is True
+        ):
+            # The built-in server embeds a full user key in its MCP headers.
             return
 
         headers = {'X-OpenHands-ServerConversation-ID': SecretStr(str(conversation_id))}
@@ -3891,6 +4415,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
         secrets = _apply_profile_secret_scope(secrets, user)
+        secrets = _without_broker_withheld_secrets(secrets, self.user_context)
         await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
@@ -4313,6 +4838,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
 
         secrets = _apply_profile_secret_scope(secrets, user)
+        secrets = _without_broker_withheld_secrets(secrets, self.user_context)
         await self._add_proxy_delivered_secrets(secrets, user, sandbox, conversation_id)
         # Setup already wrote this credential-helper token to the sandbox.
         # Keep it registered for output masking even with a scoped profile.
@@ -5110,9 +5636,10 @@ class LiveStatusAppConversationServiceInjector(AppConversationServiceInjector):
     sandbox_grouping_strategy: SandboxGroupingStrategy | None = Field(
         default=None,
         description=(
-            'Deployment-wide default sandbox grouping strategy, used when the '
-            'launched Agent Profile does not set one. Falls back to '
-            'NO_GROUPING when unset.'
+            'Deployment-wide default sandbox grouping strategy, used by a '
+            'launch that resolves no Agent Profile. Falls back to NO_GROUPING '
+            'when unset. Any strategy other than NO_GROUPING means '
+            'GROUP_BY_NEWEST.'
         ),
     )
 

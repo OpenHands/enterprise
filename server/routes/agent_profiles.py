@@ -79,6 +79,7 @@ from openhands.app_server.settings.agent_profiles import (
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     Settings,
+    canonical_sandbox_grouping_strategy,
     normalize_member_agent_settings_diff,
 )
 from openhands.app_server.user_auth import (
@@ -690,8 +691,14 @@ async def _reject_unknown_sandbox_spec(
 ) -> None:
     """422 unless the profile's sandbox spec is one this deployment offers.
 
-    A spec retired after the save is tolerated at launch (it falls through to
-    the next spec source); only a new save must name a current one.
+    Only a save is checked here. A spec that stops resolving after the save
+    is refused at conversation launch (422
+    ``agent_profile_sandbox_spec_unavailable``) unless the sandbox backend is
+    known unable to apply egress groups (``SandboxService.egress_group_support
+    is False``), which keeps the earlier warning and fallback to the default;
+    see ``resolve_sandbox_spec``. ``POST
+    /api/v1/sandboxes/start-with-agent-profile`` refuses it with that 422 on
+    every backend, as it always has.
     """
     if profile.sandbox is None:
         return
@@ -711,6 +718,21 @@ def _reject_unknown_sandbox_grouping_strategy(profile: AgentProfile) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Sandbox grouping strategy '{strategy}' is not supported",
         )
+
+
+def _with_canonical_sandbox_grouping_strategy(profile: AgentProfile) -> AgentProfile:
+    """The profile with its sandbox option reduced to one of the two.
+
+    A retired sharing strategy is still accepted, because a client that edits
+    a profile sends its stored value back, and is saved as ``GROUP_BY_NEWEST``.
+    """
+    strategy = profile.sandbox_grouping_strategy
+    if strategy is None:
+        return profile
+    canonical = canonical_sandbox_grouping_strategy(SandboxGroupingStrategy(strategy))
+    if canonical is None or canonical.value == strategy:
+        return profile
+    return profile.model_copy(update={'sandbox_grouping_strategy': canonical.value})
 
 
 def _validate_profile_body(name: str, body: dict[str, Any]) -> AgentProfile:
@@ -1016,12 +1038,14 @@ async def save_agent_profile(
     member's personal collection for an org save). 422 when ``sandbox.spec_id``
     names a sandbox spec this deployment does not offer, or when
     ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value.
+    A retired sharing strategy is saved as ``GROUP_BY_NEWEST``.
     """
     # Validation needs no row lock, and the secret-name lookup opens its own
     # session, so both run before the collection is locked.
     profile = _validate_profile_body(name, body)
     await _reject_unknown_sandbox_spec(profile, sandbox_spec_service)
     _reject_unknown_sandbox_grouping_strategy(profile)
+    profile = _with_canonical_sandbox_grouping_strategy(profile)
     if scope == 'org':
         await _enforce_org_profile_constraints(profile, effective_org_id)
     async with _scoped_transaction(scope, effective_org_id, user_id) as (

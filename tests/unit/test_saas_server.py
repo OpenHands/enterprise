@@ -422,3 +422,45 @@ def test_git_provider_webhook_routes_follow_oauth_v2_flag(
     if not expect_mounted:
         expected = dict.fromkeys(expected, 'dist')
     assert matches == expected
+
+
+def test_the_web_listener_never_serves_the_gitlab_relay(tmp_path):
+    """OHE-4328: the relay is served only by ``server.gitlab_relay.asgi:app``."""
+    frontend_build = tmp_path / 'frontend' / 'build'
+    frontend_build.mkdir(parents=True)
+    (frontend_build / 'index.html').write_text('<html></html>')
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=f'{repo_root}:{env.get("PYTHONPATH", "")}',
+        OPENHANDS_SUPPRESS_BANNER='1',
+        POSTHOG_CLIENT_KEY='test-posthog-key',
+        SERVE_FRONTEND='false',
+        FRONTEND_DIRECTORY=str(frontend_build),
+        GITLAB_RELAY_ENABLED='true',
+        GITLAB_RELAY_DIRECT_LISTENER='true',
+    )
+    script = textwrap.dedent(
+        """
+        from fastapi.routing import APIRoute
+        import saas_server
+
+        relay = [
+            route.path for route in saas_server.app.router.routes
+            if isinstance(route, APIRoute)
+            and (
+                route.path.startswith('/api/git-relay')
+                or route.endpoint.__module__ == 'server.routes.gitlab_relay'
+            )
+        ]
+        assert relay == [], relay
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, '-c', script],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

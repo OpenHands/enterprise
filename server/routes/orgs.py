@@ -9,6 +9,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.exc import IntegrityError
 
 from openhands.analytics import get_analytics_service
+from openhands.app_server.settings.provider_connections import (
+    ProviderConnectionNotFoundError,
+)
 from openhands.app_server.settings.settings_models import agent_llm
 from openhands.app_server.settings.settings_store import SettingsStore
 from openhands.app_server.settings.verification_requirement import (
@@ -462,6 +465,11 @@ async def update_org_defaults_settings(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=ADMIN_VERIFICATION_REQUIRED_MESSAGE,
         ) from e
+    except ProviderConnectionNotFoundError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=e.org_default_detail,
+        ) from e
     except OrgDatabaseError:
         logger.exception(
             'Database error updating organization defaults settings',
@@ -637,6 +645,8 @@ async def update_org_app_settings(
         HTTPException: 403 if user lacks the required permission
         HTTPException: 404 if current organization not found
         HTTPException: 409 if a concurrent modification is detected
+        HTTPException: 422 if the default LLM is linked to a missing provider
+            connection
         HTTPException: 400 if validation errors occur (e.g. duplicate names)
         HTTPException: 500 if update fails
     """
@@ -653,6 +663,11 @@ async def update_org_app_settings(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(e),
+        ) from e
+    except ProviderConnectionNotFoundError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=e.org_default_detail,
         ) from e
     except OrgNotFoundError:
         raise HTTPException(
@@ -961,6 +976,11 @@ async def update_org(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=ADMIN_VERIFICATION_REQUIRED_MESSAGE,
+        ) from e
+    except ProviderConnectionNotFoundError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=e.org_default_detail,
         ) from e
     except ValueError as e:
         # Organization not found

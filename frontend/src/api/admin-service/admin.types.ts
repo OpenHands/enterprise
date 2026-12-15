@@ -17,3 +17,9 @@ export interface AdminFeatureFlag {
   description: string | null;
   enabled: boolean;
 }
+
+/** The GitLab HTTPS Relay switch and its organizations (``/api/admin/gitlab-relay``). */
+export interface GitLabRelayTargets {
+  enabled: boolean;
+  org_ids: string[];
+}

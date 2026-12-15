@@ -4,6 +4,7 @@ import type {
   UpdateSandboxSpecAccessParams,
   SandboxSpec,
   SandboxSpecAccess,
+  SandboxSpecEgressGroups,
   SandboxSpecFields,
   SandboxSpecList,
   SandboxSpecTest,
@@ -15,6 +16,13 @@ export const sandboxSpecsService = {
       "/api/admin/warm-runtimes",
     );
     return data.configs;
+  },
+
+  getEgressGroups: async () => {
+    const { data } = await openHands.get<SandboxSpecEgressGroups>(
+      "/api/admin/warm-runtimes/egress-groups",
+    );
+    return data;
   },
 
   createSandboxSpec: async (params: CreateSandboxSpecParams) => {

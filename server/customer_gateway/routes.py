@@ -11,6 +11,7 @@ from fastapi.responses import PlainTextResponse
 from openhands.app_server.sandbox.session_auth import validate_session_key
 from server.customer_gateway.relay import InferenceRelay, RelayConfig
 from server.customer_gateway.service import (
+    CustomerGatewayLaunchError,
     authorize_inference,
     mint_for_sandbox,
     org_gateway_for_sandbox,
@@ -42,7 +43,10 @@ def build_router() -> APIRouter:
             sandbox = await validate_session_key(
                 request.headers.get('X-Session-API-Key')
             )
-            gw = await org_gateway_for_sandbox(sandbox)
+            try:
+                gw = await org_gateway_for_sandbox(sandbox)
+            except CustomerGatewayLaunchError as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
             if gw is None:
                 raise HTTPException(
                     status.HTTP_404_NOT_FOUND,

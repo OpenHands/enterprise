@@ -356,6 +356,22 @@ class AppConversationPage(BaseModel):
     next_page_id: str | None = None
 
 
+class GitLabBrokerRequest(BaseModel):
+    """Opt in to brokered GitLab access for one exact private project (OHE-4328).
+
+    The sandbox then never holds a GitLab credential: its git reaches only
+    ``project`` through the GitLab relay, read-only unless ``access`` is
+    ``read_write``.
+    """
+
+    project: str = Field(
+        min_length=3,
+        max_length=1024,
+        description='The project path with namespace, exactly as GitLab names it.',
+    )
+    access: Literal['read', 'read_write'] = 'read'
+
+
 class AppConversationStartRequest(OpenHandsModel):
     """Start conversation request object.
 
@@ -452,6 +468,15 @@ class AppConversationStartRequest(OpenHandsModel):
         description=(
             'Fail the start when any additional repository cannot be cloned, '
             'instead of starting without it.'
+        ),
+    )
+    gitlab_broker: GitLabBrokerRequest | None = Field(
+        default=None,
+        description=(
+            'Brokered GitLab access (beta, interactive only): the conversation '
+            'starts in a new sandbox that reaches only this GitLab project, '
+            'through the relay, and holds no GitLab credential. Refused unless '
+            'the deployment supports it.'
         ),
     )
     suggested_task: SuggestedTask | None = None
@@ -682,6 +707,15 @@ class AppConversationStartTask(OpenHandsModel):
             'the provider does not report it.'
         ),
     )
+    sandbox_reuse_fallback: bool | None = Field(
+        default=None,
+        description=(
+            'Set when the launch asked for a new workspace in an existing '
+            'sandbox. True when no running sandbox was compatible and a new '
+            'one was started; False when it joined one. None when the launch '
+            'did not ask to share a sandbox.'
+        ),
+    )
     agent_server_url: str | None = Field(
         default=None, description='The agent server url, if READY'
     )
@@ -714,6 +748,12 @@ class AppConversationStartTask(OpenHandsModel):
     # workspace (OHE-3812); every other clone keeps the authenticated URL.
     # Empty until the helpers are set up.
     _git_credential_prefixes: set[str] = PrivateAttr(default_factory=set)
+    # Brokered GitLab (OHE-4328), in-memory only: the relay URL of the
+    # project, the plain GitLab URL the clone keeps as its remote, and the
+    # opaque lease written to the sandbox's memory. All None for a direct start.
+    _gitlab_relay_url: str | None = PrivateAttr(default=None)
+    _gitlab_relay_clone_url: str | None = PrivateAttr(default=None)
+    _gitlab_relay_lease: str | None = PrivateAttr(default=None)
     # Clone results of the request's additional repositories, saved on the
     # conversation once it starts.
     _additional_repositories: list[AdditionalRepository] = PrivateAttr(

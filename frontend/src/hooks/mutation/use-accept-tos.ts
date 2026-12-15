@@ -8,6 +8,7 @@ import { clearSignupEntry, getSignupEntry } from "#/utils/signup-attribution";
 
 interface AcceptTosVariables {
   redirectUrl: string;
+  acceptedDocuments?: string[];
 }
 
 interface AcceptTosResponse {
@@ -19,9 +20,13 @@ export const useAcceptTos = () => {
   const navigate = useNavigate();
 
   return useMutation({
-    mutationFn: async ({ redirectUrl }: AcceptTosVariables) =>
+    mutationFn: async ({
+      redirectUrl,
+      acceptedDocuments,
+    }: AcceptTosVariables) =>
       openHands.post<AcceptTosResponse>("/api/accept_tos", {
         redirect_url: redirectUrl,
+        ...(acceptedDocuments && { accepted_documents: acceptedDocuments }),
         ...(getSignupEntry() ?? {}),
       }),
     onSuccess: (response, { redirectUrl }) => {

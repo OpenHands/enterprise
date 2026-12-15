@@ -13,6 +13,9 @@ from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
 
+from openhands.app_server.settings.provider_connections import (
+    ProviderConnectionNotFoundError,
+)
 from openhands.app_server.settings.verification_requirement import (
     ADMIN_VERIFICATION_REQUIRED_MESSAGE,
     VerificationRequirementError,
@@ -2051,6 +2054,48 @@ async def test_update_org_verification_refusal_uses_static_detail():
 
     assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
     assert exc_info.value.detail == ADMIN_VERIFICATION_REQUIRED_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_update_org_defaults_settings_missing_provider_connection_is_422():
+    """Linking the org default LLM to a connection that does not exist is a
+    422 naming the id, not the generic 500 database-failure mapping."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org_defaults_settings(
+                org_id=uuid.uuid4(),
+                settings=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=TEST_USER_ID,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in exc_info.value.detail
+
+
+@pytest.mark.asyncio
+async def test_update_org_missing_provider_connection_is_422():
+    """Same boundary on PATCH /api/organizations/{org_id}."""
+    with patch(
+        'server.routes.orgs.OrgService.update_org_with_permissions',
+        AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_org(
+                org_id=uuid.uuid4(),
+                update_data=OrgUpdate(
+                    agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
+                ),
+                user_id=TEST_USER_ID,
+                settings_store=None,
+            )
+
+    assert exc_info.value.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in exc_info.value.detail
 
 
 @pytest.mark.asyncio
@@ -4503,6 +4548,36 @@ async def test_update_org_app_settings_zero_max_budget(
 
         # Assert
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+
+@pytest.mark.asyncio
+async def test_update_org_app_settings_missing_provider_connection_is_422(
+    mock_app_with_get_user_id, mock_member_role
+):
+    """
+    GIVEN: The store refuses a default LLM linked to a missing connection
+    WHEN: POST /api/organizations/app is called
+    THEN: 422 naming the connection is returned, not the generic 500
+    """
+    with (
+        patch(
+            'server.auth.authorization.get_user_org_role',
+            AsyncMock(return_value=mock_member_role),
+        ),
+        patch(
+            'server.routes.orgs.OrgAppSettingsService.update_org_app_settings',
+            AsyncMock(side_effect=ProviderConnectionNotFoundError('missing')),
+        ),
+    ):
+        client = TestClient(mock_app_with_get_user_id)
+
+        response = client.post(
+            '/api/organizations/app',
+            json={'enable_proactive_conversation_starters': False},
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "provider connection 'missing'" in response.json()['detail']
 
 
 @pytest.mark.asyncio

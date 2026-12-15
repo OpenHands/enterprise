@@ -13,7 +13,7 @@ from typing import Any, AsyncGenerator
 from uuid import UUID
 
 from fastapi import Request
-from sqlalchemy import ColumnElement, and_, case, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, and_, case, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.sandbox.sandbox_models import AGENT_SERVER, SandboxInfo
@@ -1736,6 +1736,16 @@ class OrgConversationService:
                     metadata.execution_status = previous_status
                     await self.db_session.commit()
                     raise
+
+                # The sandbox reports its conversation paused while it unloads.
+                await self.db_session.execute(
+                    update(StoredConversationMetadata)
+                    .where(
+                        StoredConversationMetadata.conversation_id == conversation_id
+                    )
+                    .values(execution_status='deleting')
+                )
+                await self.db_session.commit()
 
                 logger.info(
                     'Stopping sandbox for org conversation',
