@@ -51,7 +51,7 @@ class AuditEventStore:
 
         This is the retention job's delete, the only one the database allows:
         a trigger rejects a DELETE on ``audit_event`` unless its transaction
-        has set ``audit_event.retention_purge`` (migration 243).
+        has set ``audit_event.retention_purge`` (migration 247).
         """
         async with a_session_maker() as session:
             await session.execute(text("SET LOCAL audit_event.retention_purge = 'on'"))
