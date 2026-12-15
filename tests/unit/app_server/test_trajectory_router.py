@@ -52,6 +52,7 @@ MINIO_IMAGE = (
 S3_USER = 'trajectory-test'
 S3_SECRET = 'trajectory-test-secret'
 SESSION_KEY = 'sandbox-session-key'
+CALLBACK_KEY = 'sandbox-callback-key'
 OWNER = 'owner-1'
 
 
@@ -187,6 +188,7 @@ def bucket(request, monkeypatch):
 def world(monkeypatch):
     world = SimpleNamespace(
         sandboxes={SESSION_KEY: SandboxRecord(id='sandbox', created_by_user_id=OWNER)},
+        callback_sandboxes={},
         conversations={},
         deleted=set(),
         lookups=[],
@@ -198,7 +200,14 @@ def world(monkeypatch):
             world.lookups.append('sandbox')
             return world.sandboxes.get(key)
 
-        yield SimpleNamespace(get_sandbox_record_by_session_api_key=by_key)
+        async def by_callback_key(key):
+            world.lookups.append('sandbox')
+            return world.callback_sandboxes.get(key)
+
+        yield SimpleNamespace(
+            get_sandbox_record_by_session_api_key=by_key,
+            get_sandbox_record_by_callback_key=by_callback_key,
+        )
 
     @asynccontextmanager
     async def conversation_service(_state):
@@ -781,6 +790,59 @@ async def test_sandbox_must_own_the_conversation(
         assert response.status_code == status
         if status == 503:
             assert response.headers['Retry-After'] == '5'
+
+
+@pytest.fixture
+def keyed_sandbox(world):
+    record = SandboxRecord(
+        id='sandbox', created_by_user_id=OWNER, has_callback_key=True
+    )
+    world.sandboxes[SESSION_KEY] = record
+    world.callback_sandboxes[CALLBACK_KEY] = record
+
+
+async def test_sandbox_with_a_callback_key_uploads_with_it(
+    bucket, client, capture, keyed_sandbox
+):
+    headers = {'X-Callback-Key': CALLBACK_KEY, 'X-Session-API-Key': ''}
+
+    posted = await client.post(
+        capture.url, params={'first': 1}, content=rows(1, 2), headers=headers
+    )
+    acked = await client.get(capture.url, headers=headers)
+
+    assert posted.status_code == 200
+    assert acked.json() == {'acked_through': 2}
+
+
+async def test_callback_key_alone_is_enough(bucket, client, capture, keyed_sandbox):
+    client.headers.pop('X-Session-API-Key')
+
+    response = await client.get(capture.url, headers={'X-Callback-Key': CALLBACK_KEY})
+
+    assert response.status_code == 200
+
+
+async def test_sandbox_with_a_callback_key_is_refused_its_session_key(
+    stub_store, client, capture, keyed_sandbox, monkeypatch
+):
+    no_storage(monkeypatch)
+
+    assert (await client.get(capture.url)).status_code == 401
+    assert (await post(client, capture, 1, rows(1, 1))).status_code == 401
+
+
+async def test_wrong_callback_key_is_not_rescued_by_a_valid_session_key(
+    stub_store, client, capture, monkeypatch
+):
+    no_storage(monkeypatch)
+    headers = {'X-Callback-Key': 'wrong-key'}
+
+    assert (await client.get(capture.url, headers=headers)).status_code == 401
+    response = await client.post(
+        capture.url, params={'first': 1}, content=rows(1, 1), headers=headers
+    )
+    assert response.status_code == 401
 
 
 def no_storage(monkeypatch) -> None:
