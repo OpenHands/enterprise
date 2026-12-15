@@ -68,7 +68,6 @@ from openhands.app_server.app_conversation.app_conversation_service import (
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
     azure_devops_repositories,
-    compute_plan_path,
     credential_helper_key,
     get_project_dir,
     request_git_provider_ids,
@@ -92,6 +91,7 @@ from openhands.app_server.app_conversation.conversation_secret_enricher import (
 from openhands.app_server.app_conversation.hook_loader import (
     load_hooks_from_agent_server,
 )
+from openhands.app_server.app_conversation.plan_artifact import compute_plan_path
 from openhands.app_server.app_conversation.skill_loader import (
     azure_devops_user_orgs,
     get_azure_devops_bearer_token,
