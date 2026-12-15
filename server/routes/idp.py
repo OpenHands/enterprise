@@ -58,9 +58,12 @@ bootstrap super admin exists, every *subsequent* account is created
 out-of-band, and any account's password can be reset the same way: a super
 admin calls ``POST /api/idp/signup-links`` (gated by the instance-level
 ``CREATE_SIGNUP_LINK`` permission) to mint a link naming a target email and
-a ``role`` to grant, carried as a signed, 72-hour-expiring JWT — no
-server-side state, so there is nothing to revoke or clean up, and no
-password ever passes through the admin. The recipient follows the link to
+a ``role`` to grant, carried as a signed, ``SIGNUP_LINK_EXPIRY_HOURS``-hour
+JWT — no server-side state, so there is nothing to clean up, and no
+password ever passes through the admin. A link works once: it names the
+credential state of the account when it was minted (see
+``_credential_state``), and setting the password changes that state. The
+recipient follows the link to
 ``GET``/``POST /oauth/idp/invite``, which verifies the token and lets them
 choose their own password before logging in. If the email belongs to an
 existing account, this **resets that account's password** (even if it
@@ -90,6 +93,7 @@ super-admin-created accounts rather than open self-service signup.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import uuid
 from dataclasses import dataclass
@@ -123,6 +127,7 @@ from server.constants import (
     ROLE_ADMIN,
     ROLE_MEMBER,
     ROLE_OWNER,
+    SIGNUP_LINK_EXPIRY_HOURS,
 )
 from server.licensing.limits import UserLimitReachedError, check_can_add_user
 from server.routes.org_invitation_models import (
@@ -171,12 +176,6 @@ IDP_SIGNUP_PATH = 'idp/signup'
 # section below for the full design.
 IDP_INVITE_PATH = 'idp/invite'
 
-# How long an admin-issued sign-up link (``IDP_INVITE_PATH``) remains valid.
-# Encoded as the JWT's ``exp`` claim by ``_create_signup_link_token`` —
-# verification (``JwtService.verify_jws_token``) rejects the token outright
-# once this elapses, so there is no separate expiry check to get wrong.
-SIGNUP_LINK_EXPIRY_HOURS = 72
-
 # ``purpose`` claim embedded in sign-up link tokens, checked by
 # ``_verify_signup_link_token`` so a token minted for some other purpose
 # (e.g. a future use of the shared ``JwtService``) can never be replayed
@@ -214,6 +213,31 @@ class SignupLinkPayload:
     # password (``idp_invite_accept``). Such links never carry an ``org_id``
     # -- the invitation holds the org and role.
     invitation_token: str | None = None
+    # ``_credential_state`` of the account when the link was minted. ``None``
+    # for links minted before this claim existed, which are not checked.
+    credential_state: str | None = None
+
+
+# ``_credential_state`` values for an email with no account and for an account
+# that has no password yet; any other value fingerprints a password hash.
+_CREDENTIAL_STATE_NO_ACCOUNT = 'new'
+_CREDENTIAL_STATE_NO_PASSWORD = 'nopw'
+
+
+def _credential_state(user: User | None) -> str:
+    """What a sign-up link has to find to still be valid.
+
+    Embedded in the link as the ``sv`` claim when it is minted and compared
+    when it is used (the scheme of Django's password-reset tokens). Setting a
+    password changes the account's state, so the link that did it, and every
+    other link minted for the same account earlier, stop working without any
+    server-side record of used links.
+    """
+    if user is None:
+        return _CREDENTIAL_STATE_NO_ACCOUNT
+    if user.password_hash is None:
+        return _CREDENTIAL_STATE_NO_PASSWORD
+    return hashlib.sha256(user.password_hash.encode()).hexdigest()[:32]
 
 
 def _create_signup_link_token(
@@ -221,6 +245,9 @@ def _create_signup_link_token(
     org_id: uuid.UUID | None = None,
     role: str = ROLE_MEMBER,
     invitation_token: str | None = None,
+    *,
+    credential_state: str,
+    expires_in: timedelta = timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS),
 ) -> str:
     """Sign a JWT for an admin-issued sign-up link.
 
@@ -230,8 +257,9 @@ def _create_signup_link_token(
     super-admin role instead), and a ``purpose`` claim, plus the standard
     ``iat``/``exp`` claims added by ``JwtService.create_jws_token``.
     ``invitation_token`` ties a link minted for an organization invitation
-    to that invitation (see ``SignupLinkPayload``).
-    Expires after ``SIGNUP_LINK_EXPIRY_HOURS`` — enforced by
+    to that invitation (see ``SignupLinkPayload``). ``credential_state`` is
+    the ``_credential_state`` of the account the link is for.
+    Expires after ``expires_in`` — enforced by
     ``JwtService.verify_jws_token`` (via the underlying ``jwt.decode``),
     not by any separate check here.
     """
@@ -241,6 +269,7 @@ def _create_signup_link_token(
         'purpose': _SIGNUP_LINK_PURPOSE,
         'email': email,
         'role': role,
+        'sv': credential_state,
     }
     if org_id is not None:
         payload['org_id'] = str(org_id)
@@ -248,7 +277,7 @@ def _create_signup_link_token(
         payload['invitation_token'] = invitation_token
     return get_jwt_service().create_jws_token(
         payload,
-        expires_in=timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS),
+        expires_in=expires_in,
         audience=JwtAudience.SIGNUP_LINK,
     )
 
@@ -272,8 +301,6 @@ def _verify_signup_link_token(token: str) -> SignupLinkPayload:
         payload = get_jwt_service().verify_jws_token(
             token,
             audience=JwtAudience.SIGNUP_LINK,
-            # TODO(OHE-3812): remove after 2026-12-15, see JwtService.verify_jws_token.
-            accept_unscoped=lambda p: p.get('purpose') == _SIGNUP_LINK_PURPOSE,
         )
     except (ValueError, pyjwt.InvalidTokenError) as exc:
         raise ValueError('Invalid or expired sign-up link') from exc
@@ -299,11 +326,24 @@ def _verify_signup_link_token(token: str) -> SignupLinkPayload:
     if invitation_token is not None and not isinstance(invitation_token, str):
         raise ValueError('Invalid sign-up link')
 
+    credential_state = payload.get('sv')
+    if credential_state is not None and not isinstance(credential_state, str):
+        raise ValueError('Invalid sign-up link')
+
     return SignupLinkPayload(
         email=email.strip().lower(),
         org_id=org_id,
         role=role,
         invitation_token=invitation_token,
+        credential_state=credential_state,
+    )
+
+
+def _signup_link_already_used(link: SignupLinkPayload, existing: User | None) -> bool:
+    """Whether the account no longer is what the link was minted for."""
+    return (
+        link.credential_state is not None
+        and link.credential_state != _credential_state(existing)
     )
 
 
@@ -362,6 +402,9 @@ _ERROR_MESSAGES = {
     'link_invalid': (
         'This sign-up link is invalid or has expired. '
         'Please ask an administrator for a new one.'
+    ),
+    'link_used': (
+        'This link has already been used. Please ask an administrator for a new one.'
     ),
     'user_limit_reached': 'This install has reached its license user limit.',
 }
@@ -858,15 +901,17 @@ async def idp_signup(
 # password exists, see the module docstring). This path carries no
 # server-side state of its own: the link *is* the credential, a signed JWT
 # (``_create_signup_link_token`` / ``_verify_signup_link_token``) naming the
-# target email and expiring after ``SIGNUP_LINK_EXPIRY_HOURS`` (72h).
+# target email and expiring after ``SIGNUP_LINK_EXPIRY_HOURS``.
 #
-# Unlike ``idp_signup``'s one-shot bootstrap guard, there is no "already
-# used" check here: if the named email belongs to an existing account, this
-# resets its password (whether or not it already had one) rather than
-# refusing — minting the link is itself the admin action that authorizes
-# the reset, and it's also this IDP's only password-reset path. A link is
-# therefore valid, and reusable, for its whole 72-hour window; nothing
-# tracks whether it's been used before.
+# If the named email belongs to an existing account, this resets its
+# password (whether or not it already had one) rather than refusing —
+# minting the link is itself the admin action that authorizes the reset, and
+# it's also this IDP's only password-reset path. A link works once: its
+# ``sv`` claim must still match the account's ``_credential_state``, and
+# setting the password changes it. The password write is a compare-and-swap
+# (``UserStore.set_password_hash_if_unchanged``), so two simultaneous uses of
+# one link cannot both succeed. Links minted before ``sv`` existed carry no
+# claim and are not checked.
 #
 # The token also names a ``role``. For an org-scoped role (``member`` /
 # ``admin`` / ``owner``), ``_ensure_org_membership`` adds the recipient to
@@ -888,7 +933,10 @@ def _invite_form_redirect(web_url: str, *, token: str, error: str) -> RedirectRe
 
 
 async def signup_link_url_for_invitation(
-    request: Request, email: str, invitation_token: str
+    request: Request,
+    email: str,
+    invitation_token: str,
+    invitation_expires_at: datetime,
 ) -> str | None:
     """URL of the set-password form for an organization invitation, or ``None``.
 
@@ -905,7 +953,9 @@ async def signup_link_url_for_invitation(
     is not available or ``email`` already belongs to an account: an existing
     user signs in with their password and the frontend accepts the
     invitation, and an invitation link must never double as a password
-    reset the way a super-admin-issued link does.
+    reset the way a super-admin-issued link does. The link never outlives the
+    invitation (``invitation_expires_at``, naive UTC): past that the invitation
+    could no longer be accepted, leaving an account with no membership.
     """
     provider = await _get_integrated_idp_provider()
     if provider is None:
@@ -915,7 +965,15 @@ async def signup_link_url_for_invitation(
         return None
     if await _find_existing_user(provider, email_str) is not None:
         return None
-    token = _create_signup_link_token(email_str, invitation_token=invitation_token)
+    remaining = invitation_expires_at - datetime.now(timezone.utc).replace(tzinfo=None)
+    if remaining <= timedelta(0):
+        return None
+    token = _create_signup_link_token(
+        email_str,
+        invitation_token=invitation_token,
+        credential_state=_CREDENTIAL_STATE_NO_ACCOUNT,
+        expires_in=min(timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS), remaining),
+    )
     return (
         f'{get_web_url(request)}/oauth/{IDP_INVITE_PATH}?{urlencode({"token": token})}'
     )
@@ -934,7 +992,7 @@ async def idp_invite_form(
     valid token to carry forward, unlike the login/sign-up forms' error
     redirects.
     """
-    await _require_idp_available()
+    provider = await _require_idp_available()
     web_url = get_web_url(request)
     try:
         link = _verify_signup_link_token(token)
@@ -942,6 +1000,19 @@ async def idp_invite_form(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=_ERROR_MESSAGES['link_invalid'],
+        )
+    # An invitation link whose account already exists is handed over to the
+    # regular sign-in by ``idp_invite_accept``, so it still gets its form.
+    if (
+        link.credential_state is not None
+        and link.invitation_token is None
+        and _signup_link_already_used(
+            link, await _find_existing_user(provider, link.email)
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_ERROR_MESSAGES['link_used'],
         )
     html = _render_invite_form(
         web_url=web_url, token=token, email=link.email, error=error
@@ -1013,13 +1084,20 @@ async def idp_invite_accept(
             status_code=302,
         )
 
+    if _signup_link_already_used(link, existing):
+        logger.warning('idp:signup_link_replayed', extra={'email': email_str})
+        return _invite_form_redirect(web_url, token=token, error='link_used')
+
     hashed = hash_password(password)
 
     user: User | None
     credential_was_reset = False
     if existing is not None:
         credential_was_reset = existing.password_hash is not None
-        await _set_password_hash(str(existing.id), hashed)
+        if not await _set_password_hash_if_unchanged(
+            str(existing.id), hashed, existing.password_hash
+        ):
+            return _invite_form_redirect(web_url, token=token, error='link_used')
         user = existing
         is_new_user = False
     else:
@@ -1040,7 +1118,8 @@ async def idp_invite_accept(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail='Failed to create user',
             )
-        await _set_password_hash(str(user.id), hashed)
+        if not await _set_password_hash_if_unchanged(str(user.id), hashed, None):
+            return _invite_form_redirect(web_url, token=token, error='link_used')
         is_new_user = True
 
     # credential_was_reset distinguishes "reset an existing credential" from
@@ -1250,7 +1329,7 @@ def _idp_invite_router() -> APIRouter:
         # Availability (404) is checked before authentication/permission so
         # the feature's existence leaks no information when disabled --
         # same ordering as the self-service password endpoints above.
-        await _require_idp_available()
+        provider = await _require_idp_available()
         if not user_id:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1283,16 +1362,22 @@ def _idp_invite_router() -> APIRouter:
                 )
 
         email_str = body.email.strip().lower()
+        existing = await _find_existing_user(provider, email_str)
         # A link for an existing account only resets its password, so only a
         # link for a new email needs a free seat.
-        if await UserStore.get_user_by_email(email_str) is None:
+        if existing is None:
             try:
                 await check_can_add_user()
             except UserLimitReachedError as e:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN, detail=str(e)
                 ) from e
-        token = _create_signup_link_token(email_str, org_id=body.org_id, role=body.role)
+        token = _create_signup_link_token(
+            email_str,
+            org_id=body.org_id,
+            role=body.role,
+            credential_state=_credential_state(existing),
+        )
         expires_at = datetime.now(timezone.utc) + timedelta(
             hours=SIGNUP_LINK_EXPIRY_HOURS
         )
@@ -1663,6 +1748,15 @@ def _set_idp_cookie(
 async def _set_password_hash(user_id: str, password_hash: str) -> None:
     """Persist the Argon2id hash of a dev IDP account's password."""
     await UserStore.set_password_hash(user_id, password_hash)
+
+
+async def _set_password_hash_if_unchanged(
+    user_id: str, password_hash: str, expected_hash: str | None
+) -> bool:
+    """``_set_password_hash`` that does nothing if the hash was changed meanwhile."""
+    return await UserStore.set_password_hash_if_unchanged(
+        user_id, password_hash, expected_hash
+    )
 
 
 async def _record_signup_link_minted(email: str) -> None:

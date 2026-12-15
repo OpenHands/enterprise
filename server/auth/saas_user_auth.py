@@ -1683,17 +1683,6 @@ async def saas_user_auth_from_cookie(request: Request) -> SaasUserAuth | None:
         raise CookieError from exc
 
 
-def _is_unscoped_oauth_v2_cookie(payload: dict) -> bool:
-    # Every cookie create_oauth_v2_cookie_payload has ever minted carries both
-    # keys; the other tokens this service used to sign without an audience
-    # (git-token lookups, credential helpers, quota emails) carry neither.
-    return 'accepted_tos' in payload and 'access_token_expires_at' in payload
-
-
-def _is_unscoped_keycloak_auth_cookie(payload: dict) -> bool:
-    return 'access_token' in payload and 'refresh_token' in payload
-
-
 def decode_oauth_v2_cookie(signed_token: str) -> dict:
     """Verify an ``openhands_auth`` cookie and return its claims."""
     from storage.encrypt_utils import get_jwt_service
@@ -1701,8 +1690,6 @@ def decode_oauth_v2_cookie(signed_token: str) -> dict:
     return get_jwt_service().verify_jws_token(
         signed_token,
         audience=JwtAudience.SESSION,
-        # TODO(OHE-3812): remove after 2026-12-15, see JwtService.verify_jws_token.
-        accept_unscoped=_is_unscoped_oauth_v2_cookie,
     )
 
 
@@ -1713,8 +1700,6 @@ def decode_keycloak_auth_cookie(signed_token: str) -> dict:
     return get_jwt_service().verify_jws_token(
         signed_token,
         audience=JwtAudience.KEYCLOAK_SESSION,
-        # TODO(OHE-3812): remove after 2026-12-15, see JwtService.verify_jws_token.
-        accept_unscoped=_is_unscoped_keycloak_auth_cookie,
     )
 
 

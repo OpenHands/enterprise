@@ -1136,6 +1136,28 @@ class UserStore:
             await session.commit()
 
     @staticmethod
+    async def set_password_hash_if_unchanged(
+        user_id: str, password_hash: str, expected_hash: str | None
+    ) -> bool:
+        """Persist ``password_hash`` only if the stored hash is ``expected_hash``.
+
+        ``expected_hash=None`` means "no password yet". Returns ``False`` when
+        the stored hash differs or the user does not exist, so a one-time link
+        that lost a race to another use of itself changes nothing.
+        """
+        async with a_session_maker() as session:
+            result = await session.execute(
+                sa.update(User)
+                .where(
+                    User.id == uuid.UUID(user_id),
+                    User.password_hash.is_not_distinct_from(expected_hash),
+                )
+                .values(password_hash=password_hash)
+            )
+            await session.commit()
+            return result.rowcount == 1
+
+    @staticmethod
     async def grant_super_admin(user_id: str) -> Optional[User]:
         """Grant the instance-level super-admin role to an existing user.
 
