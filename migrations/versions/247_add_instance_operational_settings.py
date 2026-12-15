@@ -1,15 +1,15 @@
 """Store Super Admin operational overrides.
 
-Revision ID: 245
-Revises: 244
+Revision ID: 247
+Revises: 246
 """
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision = '245'
-down_revision = '244'
+revision = '247'
+down_revision = '246'
 branch_labels = None
 depends_on = None
 

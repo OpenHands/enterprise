@@ -64,6 +64,11 @@ def write(repo: Path, files: dict[str, str | int]) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
+@pytest.fixture(autouse=True)
+def allowed_app_sources(monkeypatch):
+    monkeypatch.setenv('CANVAS_APPS_ALLOWED_SOURCES', 'github.com/acme/skills')
+
+
 @pytest.fixture
 def remote(tmp_path, monkeypatch) -> Path:
     repo = tmp_path / 'remote'
