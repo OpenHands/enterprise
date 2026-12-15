@@ -16,7 +16,7 @@ import json
 from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import httpx
@@ -1027,15 +1027,7 @@ class TestSandboxLifecycle:
             'POST',
             'https://api.example.com/resume',
             headers={'X-API-Key': 'test-api-key'},
-            json={
-                'runtime_id': 'runtime-456',
-                'webhooks': [
-                    {
-                        'base_url': 'https://web.example.com/api/v1/webhooks',
-                        'headers': {'X-Callback-Key': ANY},
-                    }
-                ],
-            },
+            json={'runtime_id': 'runtime-456'},
         )
 
     @pytest.mark.asyncio
@@ -4216,31 +4208,8 @@ class TestSandboxWebhookKey:
         assert stored.session_api_key_hash == _hash_session_api_key('new-session-key')
 
     @pytest.mark.asyncio
-    async def test_resume_gives_a_sandbox_without_a_key_one_and_keeps_it_when_taken(
-        self, remote_sandbox_service
-    ):
-        stored = create_stored_sandbox()
-        remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
-        remote_sandbox_service._get_runtime = AsyncMock(
-            return_value=create_runtime_data(status='paused')
-        )
-        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
-        response = MagicMock()
-        response.status_code = 200
-        response.json.return_value = {'webhooks_configured': True}
-        remote_sandbox_service.httpx_client.request.return_value = response
-
-        await remote_sandbox_service.resume_sandbox('test-sandbox-123')
-
-        [spec] = remote_sandbox_service.httpx_client.request.call_args.kwargs['json'][
-            'webhooks'
-        ]
-        key = spec['headers']['X-Callback-Key']
-        assert stored.callback_key_hash == hash_callback_key(key)
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize('status_code', [200, 500])
-    async def test_resume_clears_the_hash_when_the_key_did_not_take_effect(
+    async def test_resume_leaves_a_legacy_sandbox_without_a_key(
         self, remote_sandbox_service, status_code
     ):
         stored = create_stored_sandbox()
@@ -4254,7 +4223,7 @@ class TestSandboxWebhookKey:
         remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
         response = MagicMock()
         response.status_code = status_code
-        response.json.return_value = {'webhooks_configured': False}
+        response.json.return_value = {'webhooks_configured': True}
         remote_sandbox_service.httpx_client.request.return_value = response
 
         if status_code == 200:
@@ -4263,27 +4232,9 @@ class TestSandboxWebhookKey:
             with pytest.raises(SandboxError):
                 await remote_sandbox_service.resume_sandbox('test-sandbox-123')
 
+        sent = remote_sandbox_service.httpx_client.request.call_args.kwargs['json']
+        assert sent == {'runtime_id': 'runtime-456'}
         assert stored.callback_key_hash is None
-
-    @pytest.mark.asyncio
-    async def test_start_and_resume_store_the_key_with_the_same_code(
-        self, remote_sandbox_service
-    ):
-        service = remote_sandbox_service
-        service._store_callback_key = AsyncMock(wraps=service._store_callback_key)
-        await self._start(service)
-        service._get_stored_sandbox = AsyncMock(return_value=create_stored_sandbox())
-        service._get_runtime = AsyncMock(
-            return_value=create_runtime_data(status='paused')
-        )
-        response = MagicMock()
-        response.status_code = 200
-        response.json.return_value = {}
-        service.httpx_client.request.return_value = response
-
-        await service.resume_sandbox('test-sandbox-123')
-
-        assert service._store_callback_key.await_count == 2
 
     @pytest.mark.asyncio
     async def test_records_say_whether_the_sandbox_has_a_webhook_key(
@@ -4367,7 +4318,7 @@ class TestWebhookKeyIsStoredBeforeTheRuntimeCall:
         assert record is not None and record.id == 'early-webhook'
 
     @pytest.mark.asyncio
-    async def test_a_resumed_sandbox_accepts_the_new_key_during_the_runtime_call(
+    async def test_a_resumed_legacy_sandbox_stays_on_the_session_key_path(
         self, remote_sandbox_service, async_session_maker
     ):
         service = remote_sandbox_service
@@ -4382,23 +4333,26 @@ class TestWebhookKeyIsStoredBeforeTheRuntimeCall:
         service._get_runtime = AsyncMock(
             return_value=create_runtime_data(status='paused')
         )
-        seen = []
+        bodies = []
 
-        async def webhook_posted_by_the_new_pod(body):
-            key = body['webhooks'][0]['headers']['X-Callback-Key']
-            seen.append(
-                await self._lookup(service, async_session_maker, callback_key=key)
-            )
+        async def record_body(body):
+            bodies.append(body)
 
         self._runtime_api_answering(
-            service, {'webhooks_configured': True}, webhook_posted_by_the_new_pod
+            service,
+            {'webhooks_configured': True, 'session_api_key': 'new-session-key'},
+            record_body,
         )
         async with async_session_maker() as session:
             service.db_session = session
             await service.resume_sandbox('resumed')
+            await session.commit()
 
-        [record] = seen
-        assert record is not None and record.id == 'resumed'
+        assert bodies == [{'runtime_id': 'runtime-456'}]
+        record = await self._lookup(
+            service, async_session_maker, session_api_key='new-session-key'
+        )
+        assert record is not None and record.has_callback_key is False
 
     @pytest.mark.asyncio
     async def test_the_hash_is_cleared_when_the_runtime_took_no_webhook_spec(
