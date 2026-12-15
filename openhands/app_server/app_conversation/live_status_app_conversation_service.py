@@ -775,6 +775,15 @@ class SandboxRuntime(NamedTuple):
     sdk_version: str | None
 
 
+class ProfileSeedResult(NamedTuple):
+    """What one mirror of the saved LLM profiles into a sandbox achieved."""
+
+    loaded: bool
+    """False when the saved profiles could not be read: nothing was sent."""
+    seeded: int = 0
+    failed: tuple[str, ...] = ()
+
+
 def _profile_runtime_requirement(
     agent_settings: OpenHandsAgentSettings | ACPAgentSettings,
 ) -> str | None:
@@ -2769,7 +2778,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         agent_server_url: str,
         session_api_key: str | None,
         sandbox: SandboxInfo | None = None,
-    ) -> None:
+    ) -> ProfileSeedResult:
         """Mirror the user's saved LLM profiles into the sandbox profile store.
 
         The agent's built-in ``switch_llm`` tool resolves profiles from the
@@ -2777,7 +2786,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         the tool sees none. Upserts the current profiles (so adds/edits/renames
         land) and prunes ones deleted on the app-server, keeping the sandbox in
         sync. Best-effort: failures are logged, never raised, so they can't block
-        the conversation.
+        the conversation; the result says what was achieved.
         """
         # Imported lazily: settings_router transitively imports this service, so
         # a module-level import would be circular.
@@ -2801,8 +2810,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 agent_server_url,
                 stack_info=True,
             )
-            return
+            return ProfileSeedResult(loaded=False)
 
+        seeded = 0
+        failed: list[str] = []
         # Upsert each profile independently so one failure can't dark the rest.
         for name, profile_llm in profiles.items():
             # Org profile names aren't character-restricted, so skip any the
@@ -2837,7 +2848,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     timeout=30.0,
                 )
                 response.raise_for_status()
+                seeded += 1
             except Exception:
+                failed.append(name)
                 _logger.warning(
                     'Failed to seed LLM profile %r into sandbox', name, exc_info=True
                 )
@@ -2856,6 +2869,45 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
         except Exception:
             _logger.warning('Failed to prune sandbox profiles', exc_info=True)
+        return ProfileSeedResult(True, seeded, tuple(failed))
+
+    async def restore_llm_profiles_after_resume(self, sandbox: SandboxInfo) -> None:
+        """Re-seed this user's saved LLM profiles into a resumed sandbox.
+
+        The sandbox profile store lives under ``$HOME``, which a paused
+        Kubernetes sandbox loses: resume gives it a new pod on the same
+        volumes, and the session key the stored profile secrets were sealed
+        with is rotated. Seeds exactly as a conversation start does (current
+        provider connections, refreshed managed key, customer gateway binding)
+        with the sandbox's current session key. The caller runs this only
+        after a pod change, as the sandbox owner in its credential org.
+
+        An incomplete seed is logged, never raised: the conversation keeps
+        working on its own LLM, and lookups of the affected profiles (a
+        ``model: <profile>`` sub-agent, ``switch_llm``, a fallback profile)
+        may fail.
+        """
+        result = await self._seed_sandbox_profiles(
+            self._get_agent_server_url(sandbox),
+            sandbox.session_api_key,
+            sandbox=sandbox,
+        )
+        if result.loaded and not result.failed:
+            _logger.info(
+                'llm_profiles:restored_after_resume',
+                extra={'sandbox_id': sandbox.id, 'seeded': result.seeded},
+            )
+            return
+        _logger.warning(
+            'llm_profiles:resume_restore_incomplete: lookups of the affected '
+            'profiles may fail',
+            extra={
+                'sandbox_id': sandbox.id,
+                'profiles_loaded': result.loaded,
+                'seeded': result.seeded,
+                'failed': list(result.failed),
+            },
+        )
 
     async def _activate_codex_credential_binding(
         self,

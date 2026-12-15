@@ -4,6 +4,7 @@ import asyncio
 import copy
 import io
 import json
+import logging
 import os
 import sys
 import types
@@ -214,6 +215,10 @@ def _build_test_user_agent_settings(user: SimpleNamespace) -> OpenHandsAgentSett
 
     return Settings(agent_settings=agent_vals).agent_settings
 
+
+_SERVICE_LOGGER = (
+    'openhands.app_server.app_conversation.live_status_app_conversation_service'
+)
 
 _CODEX_AUTH = json.dumps(
     {'auth_mode': 'chatgpt', 'tokens': {'refresh_token': 'r0', 'access_token': 'a0'}}
@@ -741,6 +746,137 @@ class TestLiveStatusAppConversationService:
         )
         assert 'provider_connection_id' not in pushed[f'{base}/Eval']
         assert 'api_key' not in pushed[f'{base}/Dangling']
+
+    def _profile_owner(self, **profiles: LLM) -> SimpleNamespace:
+        user = SimpleNamespace(
+            id='test_user_123',
+            llm_profiles=LLMProfiles(profiles=profiles),
+            agent_settings=SimpleNamespace(
+                llm=LLM(model='openhands/gpt-5.5', api_key=SecretStr('managed-key'))
+            ),
+        )
+        self.mock_user_context.get_user_info = AsyncMock(return_value=user)
+        self.service._maybe_refresh_managed_llm_key = AsyncMock(
+            return_value=user.agent_settings.llm
+        )
+        return user
+
+    @pytest.mark.asyncio
+    async def test_restore_llm_profiles_after_resume_seeds_with_the_current_key(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """A resumed pod's profile store is empty and its session key rotated:
+        every saved profile is seeded again, through the customer gateway
+        binding, with the key the resumed sandbox now has."""
+        self._profile_owner(
+            **{
+                'synthetic-implement': LLM(
+                    model='litellm_proxy/minimax-m2.7', usage_id='p'
+                ),
+                'synthetic-review': LLM(
+                    model='anthropic/claude-sonnet-4-6', api_key='byor', usage_id='p'
+                ),
+            }
+        )
+        resumed = self._sandbox(SandboxStatus.RUNNING, 'rotated-session-key')
+        ok = Mock(raise_for_status=Mock())
+        listing = Mock(raise_for_status=Mock())
+        listing.json = Mock(return_value={'profiles': []})
+        self.mock_httpx_client.post = AsyncMock(return_value=ok)
+        self.mock_httpx_client.get = AsyncMock(return_value=listing)
+        self.mock_httpx_client.delete = AsyncMock(return_value=ok)
+        bound_to = []
+
+        async def bind(llm, sandbox):
+            bound_to.append(sandbox)
+            return llm
+
+        with (
+            patch(
+                'openhands.app_server.app_conversation.live_status_app_conversation_service.customer_gateway_hooks.bind_profile_llm',
+                new=bind,
+            ),
+            caplog.at_level(logging.INFO, logger=_SERVICE_LOGGER),
+        ):
+            await self.service.restore_llm_profiles_after_resume(resumed)
+
+        base = f'{self.service._get_agent_server_url(resumed)}/api/profiles'
+        posted = {
+            call.args[0]: call.kwargs['headers']
+            for call in self.mock_httpx_client.post.call_args_list
+        }
+        assert set(posted) == {
+            f'{base}/synthetic-implement',
+            f'{base}/synthetic-review',
+        }
+        assert all(
+            headers == {'X-Session-API-Key': 'rotated-session-key'}
+            for headers in posted.values()
+        )
+        assert bound_to == [resumed, resumed]
+        # The store was empty: nothing sandbox-only to prune.
+        self.mock_httpx_client.delete.assert_not_awaited()
+        assert 'llm_profiles:restored_after_resume' in caplog.text
+        assert 'resume_restore_incomplete' not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_restore_llm_profiles_after_resume_reports_a_partial_seed(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """One profile the agent server refuses is reported by name; the rest
+        are still seeded and nothing is raised to the resume task."""
+        self._profile_owner(
+            **{
+                'synthetic-ok': LLM(model='openai/gpt-4o', api_key='k', usage_id='p'),
+                'synthetic-bad': LLM(model='openai/gpt-4o', api_key='k', usage_id='p'),
+            }
+        )
+
+        async def post(url, **kwargs):
+            if url.endswith('/synthetic-bad'):
+                raise httpx.ConnectError('refused')
+            return Mock(raise_for_status=Mock())
+
+        listing = Mock(raise_for_status=Mock())
+        listing.json = Mock(return_value={'profiles': [{'name': 'synthetic-ok'}]})
+        self.mock_httpx_client.post = AsyncMock(side_effect=post)
+        self.mock_httpx_client.get = AsyncMock(return_value=listing)
+
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            await self.service.restore_llm_profiles_after_resume(
+                self._sandbox(SandboxStatus.RUNNING, 'rotated-session-key')
+            )
+
+        assert self.mock_httpx_client.post.await_count == 2
+        incomplete = [
+            r for r in caplog.records if 'resume_restore_incomplete' in r.getMessage()
+        ]
+        assert len(incomplete) == 1
+        assert incomplete[0].failed == ['synthetic-bad']
+        assert incomplete[0].seeded == 1
+        assert incomplete[0].sandbox_id == 'sb-1'
+
+    @pytest.mark.asyncio
+    async def test_restore_llm_profiles_after_resume_sends_nothing_without_profiles(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """When the owner's profiles cannot be read, nothing is sent to the
+        sandbox (no direct key is pushed in their place) and the gap is
+        reported."""
+        self.mock_user_context.get_user_info = AsyncMock(
+            side_effect=RuntimeError('settings down')
+        )
+        self.mock_httpx_client.post = AsyncMock()
+        self.mock_httpx_client.delete = AsyncMock()
+
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            await self.service.restore_llm_profiles_after_resume(
+                self._sandbox(SandboxStatus.RUNNING, 'rotated-session-key')
+            )
+
+        self.mock_httpx_client.post.assert_not_awaited()
+        self.mock_httpx_client.delete.assert_not_awaited()
+        assert 'llm_profiles:resume_restore_incomplete' in caplog.text
 
     def test_apply_suggested_task_sets_prompt_and_trigger(self):
         """Test suggested task prompts populate initial message and trigger."""
