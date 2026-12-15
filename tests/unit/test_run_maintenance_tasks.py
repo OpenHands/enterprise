@@ -386,3 +386,17 @@ async def test_main_reruns_an_abandoned_task_instead_of_failing_it(session_maker
         stored = _get(session_maker, task_id)
         assert stored.status == MaintenanceTaskStatus.COMPLETED
         assert stored.info == {'processed': True}
+
+
+def test_budget_claim_skips_expired_unrelated_task(session_maker):
+    other = _add_task(
+        session_maker,
+        processor_type='test.other',
+        status=MaintenanceTaskStatus.WORKING,
+        claimed_at=datetime.now(timezone.utc) - LEASE - timedelta(minutes=1),
+    )
+
+    assert claim_next_task(uuid.uuid4(), LEASE, 'test.processor') is None
+    assert _get(session_maker, other).status == MaintenanceTaskStatus.WORKING
+    task = claim_next_task(uuid.uuid4(), LEASE)
+    assert task is not None and task.id == other
