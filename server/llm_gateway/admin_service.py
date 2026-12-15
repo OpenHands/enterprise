@@ -78,32 +78,27 @@ async def probe_config(org_id: UUID, config: dict[str, Any]) -> ProbeResult:
     return await _unsaved(org_id, 'unsaved', config).probe()
 
 
-async def save_org_gateway(
-    org_id: UUID, config: dict[str, Any], *, enabled: bool, actor: str
-) -> None:
-    """Probe, then save. Keeps the org's ``gateway_id``, so a config edit does not end
-    running conversations; a new gateway gets a generated one."""
-    stored = await CustomerGatewayStore.get_org_gateway(org_id)
-    gateway_id = stored.gateway_id if stored else f'gw-{uuid4().hex[:12]}'
-    result = await _unsaved(org_id, gateway_id, config).probe()
-    if not result.ok:
-        raise GatewayCheckFailed(result)
-    await CustomerGatewayStore.set_org_gateway(
-        org_id, gateway_id, config, enabled, actor
-    )
-
-
 async def set_org_gateway(
     org_id: UUID,
-    gateway_id: str,
     config: dict[str, Any],
     *,
     enabled: bool,
     actor: str,
-) -> None:
-    """The CLI's write: validates the config but does not call the gateway."""
-    _parse(config)
-    await CustomerGatewayStore.set_org_gateway(
+    check_with_gateway: bool,
+) -> str:
+    """Save the org's gateway configuration. Returns its ``gateway_id``.
+
+    With ``check_with_gateway``, the gateway is probed first and nothing is saved if
+    the probe fails. A new gateway gets a generated id; an existing one keeps its id.
+    """
+    gateway_id = f'gw-{uuid4().hex[:12]}'
+    if check_with_gateway:
+        result = await _unsaved(org_id, gateway_id, config).probe()
+        if not result.ok:
+            raise GatewayCheckFailed(result)
+    else:
+        _parse(config)
+    return await CustomerGatewayStore.set_org_gateway(
         org_id, gateway_id, config, enabled, actor
     )
 
@@ -130,6 +125,8 @@ async def set_member_key(
         )
     if not key.strip():
         raise GatewayAdminError('the key is empty')
+    # Before the gateway call, so a key for someone who may not hold one never leaves.
+    await CustomerGatewayStore.require_key_holder(org_id, user_id)
     stored = await CustomerGatewayStore.get_org_gateway(org_id)
     if stored is None:
         raise GatewayAdminError(f'no gateway config found for org {org_id}')

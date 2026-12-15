@@ -106,22 +106,28 @@ class CustomerGatewayStore:
     @staticmethod
     async def set_org_gateway(
         org_id: UUID,
-        gateway_id: str,
+        new_gateway_id: str,
         config: dict[str, Any],
         enabled: bool,
         actor: str,
-    ) -> None:
+    ) -> str:
+        """Insert or update the org's gateway. Returns its ``gateway_id``.
+
+        ``new_gateway_id`` names a new row only. An existing row keeps its id, because
+        inference tokens carry it and changing it ends every running conversation.
+        """
         values = dict(
             org_id=org_id,
             kind='openai_compatible',
-            gateway_id=gateway_id,
             config=config,
             enabled=enabled,
             updated_by=actor,
         )
         table = StoredGatewayConfig
         stmt = insert(table).values(
-            **values, enabled_since=func.now() if enabled else None
+            **values,
+            gateway_id=new_gateway_id,
+            enabled_since=func.now() if enabled else None,
         )
         upsert = stmt.on_conflict_do_update(
             index_elements=['org_id'],
@@ -134,18 +140,14 @@ class CustomerGatewayStore:
                     else_=table.enabled_since,
                 ),
             },
-        ).returning(table.enabled_since)
+        ).returning(table.gateway_id, table.enabled_since)
         # Code from before migration 242 reads only the legacy table, so it must stay
         # identical until dropped; otherwise a rollback re-enables a disabled gateway.
         legacy = CustomerGatewayOrgConfig
-        legacy_values = dict(
-            gateway_id=gateway_id,
-            profile=config,
-            enabled=enabled,
-            updated_by=actor,
-        )
+        legacy_values = dict(profile=config, enabled=enabled, updated_by=actor)
         async with a_session_maker() as session:
-            enabled_since = (await session.execute(upsert)).scalar_one()
+            gateway_id, enabled_since = (await session.execute(upsert)).one()
+            legacy_values['gateway_id'] = gateway_id
             legacy_stmt = insert(legacy).values(
                 org_id=org_id, enabled_since=enabled_since, **legacy_values
             )
@@ -167,24 +169,12 @@ class CustomerGatewayStore:
             gateway_id=gateway_id,
             enabled=enabled,
         )
+        return gateway_id
 
     @staticmethod
-    async def set_member_credential(
-        org_id: UUID,
-        user_id: UUID,
-        key: str,
-        allowed_models: list[str],
-        actor: str,
-        *,
-        validated: bool = False,
-    ) -> int:
-        """Insert or atomically rotate one member's key; identity stays (org_id, user_id).
-
-        ``validated`` says the gateway accepted this key just now. A key saved without
-        that check clears ``last_validated_at``, since the earlier check was of another key.
-        """
-        if not key.strip():
-            raise ValueError('empty key')
+    async def require_key_holder(org_id: UUID, user_id: UUID) -> None:
+        """Raise ``CustomerGatewayDenied`` unless the user is an active human member
+        of the org, the only principals that may hold a gateway key."""
         async with a_session_maker() as session:
             user = (
                 await session.execute(
@@ -208,6 +198,25 @@ class CustomerGatewayStore:
         if user.account_type != ACCOUNT_TYPE_HUMAN:
             raise CustomerGatewayDenied('service_account')
         _require_active_user(user.is_disabled, user.deletion_pending)
+
+    @staticmethod
+    async def set_member_credential(
+        org_id: UUID,
+        user_id: UUID,
+        key: str,
+        allowed_models: list[str],
+        actor: str,
+        *,
+        validated: bool = False,
+    ) -> int:
+        """Insert or atomically rotate one member's key; identity stays (org_id, user_id).
+
+        ``validated`` says the gateway accepted this key just now. A key saved without
+        that check clears ``last_validated_at``, since the earlier check was of another key.
+        """
+        if not key.strip():
+            raise ValueError('empty key')
+        await CustomerGatewayStore.require_key_holder(org_id, user_id)
         fp = fingerprint(key)
         table = CustomerGatewayMemberCredential
         stmt = insert(table).values(

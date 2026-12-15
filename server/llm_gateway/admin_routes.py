@@ -102,8 +102,12 @@ def build_router() -> APIRouter:
     ) -> OrgGatewayResponse:
         """Probe the gateway, then save. Turning the gateway on sets ``enabled_since``."""
         try:
-            await admin_service.save_org_gateway(
-                org_id, body.config, enabled=body.enabled, actor=actor
+            await admin_service.set_org_gateway(
+                org_id,
+                body.config,
+                enabled=body.enabled,
+                actor=actor,
+                check_with_gateway=True,
             )
         except GatewayAdminError as exc:
             raise _refused(exc) from None

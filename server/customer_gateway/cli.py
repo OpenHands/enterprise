@@ -4,7 +4,7 @@ The admin API at /api/organizations/{org_id}/llm-gateway is the supported path. 
 CLI calls the same service (server.llm_gateway.admin_service) and is kept for
 operators. Keys are read from stdin, never argv.
 
-  python -m server.customer_gateway.cli set-org --org ORG --gateway-id ID --profile-file F [--disable]
+  python -m server.customer_gateway.cli set-org --org ORG --profile-file F [--disable]
   python -m server.customer_gateway.cli set-key --org ORG --user USER --models a,b  < key
   python -m server.customer_gateway.cli disable|enable --org ORG --user USER
   python -m server.customer_gateway.cli status --org ORG
@@ -12,6 +12,8 @@ operators. Keys are read from stdin, never argv.
 --profile-file holds the gateway configuration JSON (the flag keeps its documented
 name). It may name an optional "default_alias" (one of its "models" keys) for
 member launches that select no model; members still need a key granting that alias.
+A new gateway gets a generated gateway_id; an existing one keeps its id, because
+changing it ends running conversations.
 """
 
 import argparse
@@ -42,7 +44,6 @@ async def main(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest='cmd', required=True)
     o = sub.add_parser('set-org')
     o.add_argument('--org', type=UUID, required=True)
-    o.add_argument('--gateway-id', required=True)
     o.add_argument('--profile-file', required=True)
     o.add_argument('--disable', action='store_true')
     k = sub.add_parser('set-key')
@@ -61,10 +62,22 @@ async def main(argv: list[str]) -> int:
         if a.cmd == 'set-org':
             with open(a.profile_file) as f:
                 raw = json.load(f)
-            await admin_service.set_org_gateway(
-                a.org, a.gateway_id, raw, enabled=not a.disable, actor=_actor()
+            gateway_id = await admin_service.set_org_gateway(
+                a.org,
+                raw,
+                enabled=not a.disable,
+                actor=_actor(),
+                check_with_gateway=False,
             )
-            print(json.dumps({'org': str(a.org), 'enabled': not a.disable}))
+            print(
+                json.dumps(
+                    {
+                        'org': str(a.org),
+                        'gateway_id': gateway_id,
+                        'enabled': not a.disable,
+                    }
+                )
+            )
         elif a.cmd == 'set-key':
             key = sys.stdin.readline().strip()
             v = await admin_service.set_member_key(

@@ -75,6 +75,22 @@ async def test_org_gateway_default_off_and_toggle(store):
     assert await store.get_enabled_org_gateway(ORG_ID) is None
 
 
+async def test_an_existing_gateway_keeps_its_id_in_both_tables(store, session_maker):
+    assert await store.set_org_gateway(ORG_ID, 'first-id', PROFILE, True, 'op') == (
+        'first-id'
+    )
+    kept = await store.set_org_gateway(ORG_ID, 'cli-typed-id', PROFILE, True, 'op')
+    assert kept == 'first-id'
+    with session_maker() as s:
+        legacy = s.execute(
+            text(
+                'select gateway_id from customer_gateway_org_config where org_id = :o'
+            ),
+            {'o': ORG_ID},
+        ).scalar_one()
+    assert (await store.get_org_gateway(ORG_ID)).gateway_id == legacy == 'first-id'
+
+
 async def test_rotation_keeps_identity_and_policy_version(store, async_session_maker):
     assert (
         await store.set_member_credential(

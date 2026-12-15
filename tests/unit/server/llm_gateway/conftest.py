@@ -92,10 +92,15 @@ async def api_key(org, user_id, token_role) -> str:
 
 
 class _FakeGateway(BaseHTTPRequestHandler):
-    """Answers ``GET /v1/models``: 200 for ``GATEWAY_KEY`` or no key, 401 for any other."""
+    """Answers ``GET /v1/models``: 200 for ``GATEWAY_KEY`` or no key, 401 for any other.
+    ``keys_seen`` records every key sent to it."""
+
+    keys_seen: list[str]
 
     def do_GET(self) -> None:
         auth = self.headers.get('Authorization')
+        if auth is not None:
+            self.keys_seen.append(auth.removeprefix('Bearer '))
         accepted = auth is None or auth == f'Bearer {GATEWAY_KEY}'
         self.send_response(200 if accepted else 401)
         self.send_header('Content-Length', '0')
@@ -106,10 +111,17 @@ class _FakeGateway(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def fake_gateway(monkeypatch) -> Iterator[str]:
+def gateway_keys_seen() -> list[str]:
+    """Every key ``fake_gateway`` received, in order."""
+    return []
+
+
+@pytest.fixture
+def fake_gateway(monkeypatch, gateway_keys_seen) -> Iterator[str]:
     """The base_url of a local gateway; plain http on loopback is allowed for it."""
     monkeypatch.setenv('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY', 'true')
-    server = ThreadingHTTPServer(('127.0.0.1', 0), _FakeGateway)
+    handler = type('Gateway', (_FakeGateway,), {'keys_seen': gateway_keys_seen})
+    server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield f'http://127.0.0.1:{server.server_address[1]}/v1'

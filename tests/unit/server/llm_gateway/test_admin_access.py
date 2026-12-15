@@ -47,7 +47,11 @@ def _app(preset_auth: SaasUserAuth | None = None) -> FastAPI:
         org_id: UUID, actor: str = Depends(require_llm_gateway_admin)
     ) -> dict:
         await admin_service.set_org_gateway(
-            org_id, 'gw-1', GATEWAY_CONFIG, enabled=False, actor=actor
+            org_id,
+            GATEWAY_CONFIG,
+            enabled=False,
+            actor=actor,
+            check_with_gateway=False,
         )
         return {'actor': actor}
 

@@ -221,7 +221,7 @@ async def test_a_stored_config_that_no_longer_validates_is_reported_not_hidden(
 
 
 async def test_a_key_the_gateway_accepts_is_saved_and_marked_validated(
-    configured, admin, session_maker
+    configured, admin, session_maker, gateway_keys_seen
 ):
     response = await _set_key(configured, admin)
     assert response.status_code == 200, response.text
@@ -234,6 +234,7 @@ async def test_a_key_the_gateway_accepts_is_saved_and_marked_validated(
     assert status['enabled'] is True
     assert status['last_validated_at'] is not None
     assert GATEWAY_KEY not in response.text
+    assert gateway_keys_seen == [GATEWAY_KEY]
     [row] = _credentials(session_maker, configured.id)
     assert row.updated_by == f'user:{configured.admin} via session'
 
@@ -276,15 +277,18 @@ async def test_an_invalid_key_request_is_refused_before_the_gateway_is_called(
     assert _credentials(session_maker, configured.id) == []
 
 
-async def test_only_a_member_of_the_org_can_hold_a_key(
-    configured, admin, create_user, session_maker
+async def test_a_key_for_a_non_member_is_refused_before_it_reaches_the_gateway(
+    configured, admin, create_user, session_maker, gateway_keys_seen
 ):
     outsider = create_user()
-    response = await _set_key(configured, admin, user=outsider.id)
+    response = await _set_key(
+        configured, admin, key='sk-gateway-would-refuse', user=outsider.id
+    )
     assert response.status_code == 422
     assert response.json()['detail'] == (
         'the member cannot hold a gateway key: not_a_member'
     )
+    assert gateway_keys_seen == []
     assert _credentials(session_maker, configured.id) == []
 
 
