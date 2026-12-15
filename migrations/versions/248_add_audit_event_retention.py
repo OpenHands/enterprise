@@ -5,8 +5,8 @@ keeps audit events; NULL is the default. A trigger rejects every DELETE on
 ``audit_event`` unless its transaction has set ``audit_event.retention_purge``,
 which only the retention job does (``AuditEventStore.purge_before``).
 
-Revision ID: 247
-Revises: 246
+Revision ID: 248
+Revises: 247
 Create Date: 2026-12-12
 """
 
@@ -15,8 +15,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '247'
-down_revision: str | None = '246'
+revision: str = '248'
+down_revision: str | None = '247'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
