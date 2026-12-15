@@ -1,3 +1,4 @@
+import re
 from typing import Callable, cast
 
 import jwt
@@ -31,6 +32,30 @@ from server.utils.url_utils import get_cookie_domain, get_cookie_samesite
 
 # The small JWT cookie set by the OAuth v2 login flow (Phase 2).
 OAUTH_V2_COOKIE_NAME = 'openhands_auth'
+
+# The only routes where X-Callback-Key alone gets a request past the credentials
+# check. The callback key can leak from the sandbox, so it is limited to what the
+# sandbox itself calls; the route still has to authenticate it. Adding a route
+# here widens what a leaked key can reach: review it as a security change.
+CALLBACK_KEY_ROUTES: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = (
+    (frozenset({'GET'}), re.compile(r'^/api/keys/llm/managed/current$')),
+    (frozenset({'GET'}), re.compile(r'^/api/customer-gateway/token$')),
+    (
+        frozenset({'GET'}),
+        re.compile(r'^/api/v1/sandboxes/[^/]+/settings/secrets(/[^/]+)?$'),
+    ),
+    (
+        frozenset({'GET', 'PUT'}),
+        re.compile(r'^/api/v1/sandboxes/[^/]+/credential-bindings/CODEX_AUTH_JSON$'),
+    ),
+)
+
+
+def _is_callback_key_route(request: Request) -> bool:
+    return any(
+        request.method in methods and pattern.match(request.url.path)
+        for methods, pattern in CALLBACK_KEY_ROUTES
+    )
 
 
 class SetAuthCookieMiddleware:
@@ -185,8 +210,13 @@ class SetAuthCookieMiddleware:
         mcp_auth_header = request.headers.get('X-Session-API-Key')
         api_auth_header = request.headers.get('X-Access-Token')
         api_key_cookie = request.cookies.get('api_key')
-        # Only lets the request past this check; the route authenticates it.
-        callback_key_header = request.headers.get(CALLBACK_KEY_HEADER)
+        # Only lets the request past this check, and only on CALLBACK_KEY_ROUTES;
+        # the route authenticates it.
+        callback_key_header = (
+            request.headers.get(CALLBACK_KEY_HEADER)
+            if _is_callback_key_route(request)
+            else None
+        )
         accepted_tos: bool | None = False
         if (
             v2_cookie is None
