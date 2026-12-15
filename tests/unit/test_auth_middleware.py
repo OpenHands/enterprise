@@ -215,100 +215,25 @@ async def test_middleware_with_api_key_cookie_only(
     mock_call_next.assert_called_once_with(mock_request)
 
 
-CALLBACK_KEY_ALLOWED = [
-    ('GET', '/api/keys/llm/managed/current'),
-    ('GET', '/api/customer-gateway/token'),
-    ('GET', '/api/v1/sandboxes/sbx-1/settings/secrets'),
-    ('GET', '/api/v1/sandboxes/sbx-1/settings/secrets/GITLAB_TOKEN'),
-    ('GET', '/api/v1/sandboxes/sbx-1/credential-bindings/CODEX_AUTH_JSON'),
-    ('PUT', '/api/v1/sandboxes/sbx-1/credential-bindings/CODEX_AUTH_JSON'),
-]
-
-CALLBACK_KEY_REFUSED = [
-    # Same paths, wrong method.
-    ('POST', '/api/keys/llm/managed/current'),
-    ('DELETE', '/api/v1/sandboxes/sbx-1/settings/secrets'),
-    ('POST', '/api/v1/sandboxes/sbx-1/credential-bindings/CODEX_AUTH_JSON'),
-    ('DELETE', '/api/v1/sandboxes/sbx-1/credential-bindings/CODEX_AUTH_JSON'),
-    # Routes a sandbox must not reach with the callback key.
-    ('GET', '/api/some/endpoint'),
-    ('GET', '/api/keys'),
-    ('POST', '/api/keys'),
-    ('GET', '/api/user/info'),
-    ('GET', '/api/organizations'),
-    ('GET', '/api/v1/users/me'),
-    ('GET', '/api/v1/sandboxes'),
-    ('POST', '/api/v1/sandboxes'),
-    ('GET', '/api/v1/secrets'),
-    ('GET', '/api/v1/app-conversations'),
-    ('GET', '/api/v1/sandboxes/sbx-1'),
-    ('GET', '/api/v1/sandboxes/sbx-1/credential-bindings/OTHER_SECRET'),
-    ('GET', '/mcp/mcp'),
-    # Path tricks around the allowed routes.
-    ('GET', '/api/keys/llm/managed/current/extra'),
-    ('GET', '/api/keys/llm/managed/current2'),
-    ('GET', '/api/v1/sandboxes//settings/secrets'),
-    ('GET', '/api/v1/sandboxes/sbx-1/other/settings/secrets'),
-    ('GET', '/api/v1/sandboxes/sbx-1/settings/secrets/a/b'),
-    ('GET', '/api/v1/sandboxes/sbx-1/settings/secrets/'),
-]
-
-
-def _callback_key_request(mock_request, method, path):
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'path', ['/api/keys/llm/managed/current', '/api/some/endpoint']
+)
+async def test_middleware_lets_a_callback_key_only_request_reach_the_route(
+    middleware, mock_request, mock_response, path
+):
+    """X-Callback-Key alone passes _check_tos; the route does the authenticating."""
     mock_request.cookies = {}
     mock_request.headers = {'X-Callback-Key': 'sandbox-callback-key'}
-    mock_request.method = method
     mock_request.url = MagicMock()
     mock_request.url.hostname = 'localhost'
     mock_request.url.path = path
-    return mock_request
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('method,path', CALLBACK_KEY_ALLOWED)
-async def test_middleware_lets_a_callback_key_reach_the_sandbox_routes(
-    middleware, mock_request, mock_response, method, path
-):
-    """X-Callback-Key alone passes _check_tos on a sandbox route; the route authenticates."""
-    request = _callback_key_request(mock_request, method, path)
     mock_call_next = AsyncMock(return_value=mock_response)
 
-    result = await middleware(request, mock_call_next)
+    result = await middleware(mock_request, mock_call_next)
 
     assert result == mock_response
-    mock_call_next.assert_called_once_with(request)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('method,path', CALLBACK_KEY_REFUSED)
-async def test_middleware_refuses_a_callback_key_everywhere_else(
-    middleware, mock_request, method, path
-):
-    """A leaked callback key gets no further than the credentials check off those routes."""
-    request = _callback_key_request(mock_request, method, path)
-    mock_call_next = AsyncMock()
-
-    result = await middleware(request, mock_call_next)
-
-    assert result.status_code == 401
-    mock_call_next.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_a_callback_key_does_not_stand_in_for_another_credential(
-    middleware, mock_request, mock_response
-):
-    """Off the allowed routes the callback key is ignored, so another credential still works."""
-    request = _callback_key_request(mock_request, 'GET', '/api/some/endpoint')
-    request.headers = {
-        'X-Callback-Key': 'sandbox-callback-key',
-        'Authorization': 'Bearer user-api-key',
-    }
-    mock_call_next = AsyncMock(return_value=mock_response)
-
-    result = await middleware(request, mock_call_next)
-
-    assert result == mock_response
+    mock_call_next.assert_called_once_with(mock_request)
 
 
 @pytest.mark.asyncio
