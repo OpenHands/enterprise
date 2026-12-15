@@ -78,6 +78,8 @@ from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
+    CloudAgentProfile,
+    validate_cloud_agent_profile,
 )
 from openhands.app_server.settings.profile_skill_catalog import (
     ProfileSkillOption,
@@ -106,7 +108,6 @@ from openhands.sdk.profiles import (
     build_seed_profile,
     safe_validation_error_detail,
     save_profile_preserving_identity,
-    validate_agent_profile,
 )
 from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
 from openhands.sdk.settings import apply_agent_settings_diff
@@ -207,7 +208,7 @@ class AgentProfileDetailResponse(BaseModel):
     # The stored profile, secret-free at rest. Typed as the SDK discriminated
     # union (not ``dict``) so the OpenAPI schema matches the ``AgentProfile``
     # the ts-client consumes.
-    profile: AgentProfile
+    profile: CloudAgentProfile
     scope: AgentProfileScope = 'org'
 
 
@@ -749,7 +750,7 @@ def _with_canonical_sandbox_grouping_strategy(profile: AgentProfile) -> AgentPro
 
 def _validate_profile_body(name: str, body: dict[str, Any]) -> AgentProfile:
     try:
-        return validate_agent_profile({**body, 'name': name})
+        return validate_cloud_agent_profile({**body, 'name': name})
     except ValidationError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -1018,7 +1019,9 @@ async def get_agent_profile(
     """
     org, member = await _get_org_and_member(effective_org_id, user_id)
     profile, found_scope = _load_named_profile(scope, org, member, name)
-    return AgentProfileDetailResponse(name=name, profile=profile, scope=found_scope)
+    return AgentProfileDetailResponse(
+        name=name, profile=validate_cloud_agent_profile(profile), scope=found_scope
+    )
 
 
 @router.post(

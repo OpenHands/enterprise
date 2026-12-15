@@ -5,6 +5,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from openhands.app_server.settings.agent_profiles import (
+    AgentProfiles,
+    validate_cloud_agent_profile,
+)
 from openhands.app_server.settings.marketplace_composition import compose_marketplaces
 from openhands.app_server.settings.profile_skill_catalog import (
     agent_profile_skill_allowlist_enabled,
@@ -61,6 +65,57 @@ def _write_skill(folder: Path, name: str) -> None:
     (folder / 'SKILL.md').write_text(
         f'---\nname: {name}\ndescription: About {name}\n---\nNot returned in metadata.\n'
     )
+
+
+@pytest.mark.parametrize('refs', [None, [], ['public:review']])
+def test_cloud_profile_round_trips_skill_refs(refs):
+    profile = validate_cloud_agent_profile(
+        {'name': 'reviewer', 'llm_profile_ref': 'default', 'skill_refs': refs}
+    )
+    profiles = AgentProfiles()
+    profiles.save(profile)
+    dumped = profiles.model_dump(mode='json')
+    payload = dumped['profiles'][str(profile.id)]
+    if refs is None:
+        assert 'skill_refs' not in payload
+    else:
+        assert payload['skill_refs'] == refs
+    restored = AgentProfiles.model_validate(dumped).load('reviewer')
+    assert getattr(restored, 'skill_refs', None) == refs
+
+
+async def test_enterprise_seeds_only_the_selected_source(monkeypatch, tmp_path):
+    repo = tmp_path / 'catalog'
+    _write_skill(repo / 'skills' / 'review', 'review')
+    registration = MarketplaceRegistration(
+        scope='org', name='team', source='github:acme/skills', auto_load=False
+    )
+    reference = f'marketplace:{marketplace_skill_registration_id(registration)}::review'
+    context = Mock()
+    clone = AsyncMock(return_value=(repo, None))
+    monkeypatch.setattr(skills_router, '_clone_marketplace_repo', clone)
+    monkeypatch.setattr(
+        skills_router,
+        '_load_instance_public_skills',
+        AsyncMock(return_value=[Skill(name='review', content='Public version')]),
+    )
+
+    assert (
+        await skills_router.resolve_profile_skills([], context, [registration], [])
+        == []
+    )
+    assert (
+        await skills_router.resolve_profile_skills([reference], context, [], []) == []
+    )
+    clone.assert_not_awaited()
+
+    [seed] = await skills_router.resolve_profile_skills(
+        [reference, 'public:review'], context, [registration], []
+    )
+    assert seed.name == 'review'
+    assert 'Not returned in metadata.' in seed.content
+    assert seed.source is None and seed.resources is None and seed.mcp_tools is None
+    clone.assert_awaited_once_with(registration, context)
 
 
 async def test_catalog_keeps_exact_scope_and_plugin_identity(monkeypatch, tmp_path):

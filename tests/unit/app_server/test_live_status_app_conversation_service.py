@@ -2676,6 +2676,51 @@ class TestLiveStatusAppConversationService:
         assert set(kwargs['disabled_skills']) == {'member-skill', 'profile-skill'}
 
     @pytest.mark.asyncio
+    async def test_build_request_seeds_skills_without_runtime_discovery(
+        self, monkeypatch
+    ):
+        self.mock_user.active_agent_profile_skill_refs = ['public:review']
+        self.mock_user.agent_settings = OpenHandsAgentSettings(
+            llm=LLM(model='gpt-4', api_key=SecretStr('test-key')),
+            agent_context=AgentContext(
+                skills=[Skill(name='unselected', content='Not part of the profile')]
+            ),
+        )
+        self.mock_user_context.get_user_info.return_value = self.mock_user
+        self.service._setup_secrets_for_git_providers = AsyncMock(return_value={})
+        self.service._configure_llm_and_mcp = AsyncMock(
+            return_value=(LLM(model='gpt-4', api_key=SecretStr('test-key')), {})
+        )
+        self.service._load_skills_onto_request = AsyncMock()
+        monkeypatch.setattr(
+            'openhands.app_server.user.skills_router.load_public_skills',
+            lambda: [Skill(name='review', content='Selected profile skill')],
+        )
+        monkeypatch.setattr(
+            'openhands.app_server.user.skills_router.instance_public_skills_enabled',
+            AsyncMock(return_value=True),
+        )
+
+        request = await self.service._build_start_conversation_request_for_user(
+            user=self.mock_user,
+            sandbox=self.mock_sandbox,
+            conversation_id=uuid4(),
+            initial_message=None,
+            system_message_suffix=None,
+            git_provider=None,
+            working_dir='/test/dir',
+        )
+
+        assert request.agent is not None
+        context = request.agent.agent_context
+        assert context is not None
+        assert [skill.name for skill in context.skills] == ['review']
+        assert not context.load_public_skills
+        assert not context.load_user_skills
+        assert not context.load_project_skills
+        self.service._load_skills_onto_request.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_build_request_unions_request_disabled_skills_into_skill_loading(
         self,
     ):

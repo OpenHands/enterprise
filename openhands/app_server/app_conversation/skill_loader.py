@@ -804,8 +804,6 @@ async def load_skills_from_agent_server(
     load_org: bool = True,
     registered_marketplaces: list[MarketplaceRegistration] | None = None,
     load_registered_marketplaces: bool | None = None,
-    selected_skill_refs: list[str] | None = None,
-    marketplace_ref_ids: dict[str, str] | None = None,
 ) -> list[Skill]:
     """Load all skills from the agent-server.
 
@@ -858,10 +856,6 @@ async def load_skills_from_agent_server(
                 for reg in registered_marketplaces
             ]
 
-        if selected_skill_refs is not None:
-            payload['selected_skill_refs'] = selected_skill_refs
-            payload['marketplace_ref_ids'] = marketplace_ref_ids or {}
-
         # Build headers
         headers = {'Content-Type': 'application/json'}
         if session_api_key:
@@ -878,12 +872,6 @@ async def load_skills_from_agent_server(
             response.raise_for_status()
 
             data = response.json()
-
-        if (
-            selected_skill_refs is not None
-            and data.get('sources', {}).get('profile_selection') != 1
-        ):
-            raise RuntimeError('Sandbox does not support exact profile skill selection')
 
         # Convert response to Skill objects
         skills: list[Skill] = []
@@ -909,27 +897,15 @@ async def load_skills_from_agent_server(
         return skills
 
     except httpx.HTTPStatusError as e:
-        if selected_skill_refs is not None:
-            raise RuntimeError(
-                'Could not verify the selected-skill policy on this sandbox'
-            ) from None
         _logger.warning(
             f'Agent-server returned error status {e.response.status_code}: '
             f'{e.response.text}'
         )
         return []
     except httpx.RequestError as e:
-        if selected_skill_refs is not None:
-            raise RuntimeError(
-                'Could not verify the selected-skill policy on this sandbox'
-            ) from None
         _logger.warning(f'Failed to connect to agent-server: {e}')
         return []
     except Exception as e:
-        if selected_skill_refs is not None:
-            raise RuntimeError(
-                'Could not verify the selected-skill policy on this sandbox'
-            ) from None
         _logger.warning(f'Failed to load skills from agent-server: {e}')
         return []
 
