@@ -24,15 +24,33 @@ from fastapi import HTTPException, status
 
 from openhands.app_server.config import get_global_config, get_sandbox_service
 from openhands.app_server.config_api.config_models import AppMode
-from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
+from openhands.app_server.sandbox.sandbox_models import (
+    SandboxInfo,
+    SandboxRecord,
+    SandboxStatus,
+)
 from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 
 if TYPE_CHECKING:
+    from openhands.app_server.sandbox.sandbox_service import SandboxService
     from openhands.app_server.user.user_context import UserContext
 
 _logger = logging.getLogger(__name__)
+
+
+def _require_owner(sandbox: SandboxInfo | SandboxRecord) -> None:
+    if not sandbox.created_by_user_id:
+        if get_global_config().app_mode == AppMode.SAAS:
+            _logger.error(
+                'Sandbox had no user specified',
+                extra={'sandbox_id': sandbox.id},
+            )
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED,
+                detail='Sandbox had no user specified',
+            )
 
 
 def _require_running_with_owner(sandbox_info: SandboxInfo) -> SandboxInfo:
@@ -52,17 +70,7 @@ def _require_running_with_owner(sandbox_info: SandboxInfo) -> SandboxInfo:
             detail='Sandbox is not running',
         )
 
-    if not sandbox_info.created_by_user_id:
-        if get_global_config().app_mode == AppMode.SAAS:
-            _logger.error(
-                'Sandbox had no user specified',
-                extra={'sandbox_id': sandbox_info.id},
-            )
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED,
-                detail='Sandbox had no user specified',
-            )
-
+    _require_owner(sandbox_info)
     return sandbox_info
 
 
@@ -144,11 +152,44 @@ async def validate_session_key_ownership(
         )
 
 
-async def validate_sandbox_credentials(
+async def _authenticate_record(
+    sandbox_service: SandboxService,
     callback_key: str | None,
     session_api_key: str | None,
-) -> SandboxInfo:
-    """Authenticate a call made by a sandbox itself and return the sandbox.
+) -> SandboxRecord:
+    if not callback_key and not session_api_key:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail=f'{CALLBACK_KEY_HEADER} header is required',
+        )
+
+    if callback_key:
+        record = await sandbox_service.get_sandbox_record_by_callback_key(callback_key)
+        if record is None:
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED, detail='Invalid callback key'
+            )
+        return record
+
+    assert session_api_key is not None
+    record = await sandbox_service.get_sandbox_record_by_session_api_key(
+        session_api_key
+    )
+    if record is None or record.has_callback_key:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, detail='Invalid session API key'
+        )
+    _logger.info(
+        'sandbox_auth:legacy_session_key_auth', extra={'sandbox_id': record.id}
+    )
+    return record
+
+
+async def validate_sandbox_record_credentials(
+    callback_key: str | None,
+    session_api_key: str | None,
+) -> SandboxRecord:
+    """Authenticate a call made by a sandbox itself, from the database only.
 
     The sandbox presents the callback key it was started with
     (``X-Callback-Key``). A sandbox without one still presents its session key,
@@ -158,46 +199,56 @@ async def validate_sandbox_credentials(
     arrive the callback key decides: a wrong one is not rescued by the session
     key.
 
-    This proves which sandbox is calling and nothing else. It sets no user
-    context, so a route that needs one builds it from the returned sandbox.
+    This makes no Runtime API call and does not check that the sandbox is
+    RUNNING. Use it for high-volume routes that must not depend on the Runtime
+    API; use ``validate_sandbox_credentials`` for routes that return secrets.
+
+    It proves which sandbox is calling and nothing else. It sets no user
+    context, so a route that needs one builds it from the returned record.
+
+    Raises:
+        HTTPException(401): if no credential is given, the credential is
+            invalid, or (in SAAS mode) the sandbox has no owning user.
+    """
+    state = InjectorState()
+    setattr(state, USER_CONTEXT_ATTR, ADMIN)
+
+    async with get_sandbox_service(state) as sandbox_service:
+        record = await _authenticate_record(
+            sandbox_service, callback_key, session_api_key
+        )
+
+    _require_owner(record)
+    return record
+
+
+async def validate_sandbox_credentials(
+    callback_key: str | None,
+    session_api_key: str | None,
+) -> SandboxInfo:
+    """Authenticate a call made by a sandbox itself and require it to be RUNNING.
+
+    Same credential rules as ``validate_sandbox_record_credentials``, then loads
+    the sandbox's live state and returns the same ``SandboxInfo`` as
+    ``validate_session_key``.
+
+    Cost: one Runtime API call (``GET /sessions/{id}``) and one extra database
+    read per request. If the Runtime API fails the sandbox reads as not running
+    and the request gets a 401. Use it for routes that return secrets, where
+    that cost is already paid today; do not use it for high-volume routes.
 
     Raises:
         HTTPException(401): if no credential is given, the credential is
             invalid, the sandbox is not RUNNING, or (in SAAS mode) it has no
             owning user.
     """
-    if not callback_key and not session_api_key:
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            detail=f'{CALLBACK_KEY_HEADER} header is required',
-        )
-
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
 
     async with get_sandbox_service(state) as sandbox_service:
-        if callback_key:
-            record = await sandbox_service.get_sandbox_record_by_callback_key(
-                callback_key
-            )
-            if record is None:
-                raise HTTPException(
-                    status.HTTP_401_UNAUTHORIZED, detail='Invalid callback key'
-                )
-        else:
-            assert session_api_key is not None
-            record = await sandbox_service.get_sandbox_record_by_session_api_key(
-                session_api_key
-            )
-            if record is None or record.has_callback_key:
-                raise HTTPException(
-                    status.HTTP_401_UNAUTHORIZED, detail='Invalid session API key'
-                )
-            _logger.info(
-                'sandbox_auth:legacy_session_key_auth',
-                extra={'sandbox_id': record.id},
-            )
-
+        record = await _authenticate_record(
+            sandbox_service, callback_key, session_api_key
+        )
         sandbox_info = await sandbox_service.get_sandbox(record.id)
 
     if sandbox_info is None:

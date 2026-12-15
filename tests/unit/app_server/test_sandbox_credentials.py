@@ -27,6 +27,7 @@ from openhands.app_server.sandbox.sandbox_store import (
 )
 from openhands.app_server.sandbox.session_auth import (
     validate_sandbox_credentials,
+    validate_sandbox_record_credentials,
     validate_session_key,
 )
 
@@ -61,6 +62,7 @@ class _Sandbox:
 class _FakeSandboxService:
     def __init__(self, *sandboxes: _Sandbox):
         self._sandboxes = sandboxes
+        self.runtime_lookups = 0
 
     def _by_session_key(self, key: str) -> _Sandbox | None:
         return next(
@@ -96,12 +98,13 @@ class _FakeSandboxService:
         return found.info() if found else None
 
     async def get_sandbox(self, sandbox_id):
+        self.runtime_lookups += 1
         found = next((s for s in self._sandboxes if s.id == sandbox_id), None)
         return found.info() if found else None
 
 
-def _install(*sandboxes: _Sandbox):
-    service = _FakeSandboxService(*sandboxes)
+def _install(*sandboxes: _Sandbox, service: _FakeSandboxService | None = None):
+    service = service or _FakeSandboxService(*sandboxes)
 
     @contextlib.asynccontextmanager
     async def _service_cm(state, request=None):
@@ -275,3 +278,80 @@ class TestClientSessionKeyAuthIsUnchanged:
         paused = _Sandbox('sbx-p', 's', status=SandboxStatus.PAUSED)
         with _install(paused):
             assert await _status_of(validate_session_key('s')) == 401
+
+
+@pytest.mark.asyncio
+class TestValidateSandboxRecordCredentials:
+    """The DB-only variant: same credential rules, no Runtime API, no RUNNING check."""
+
+    async def test_accepts_the_callback_key_without_a_runtime_lookup(self):
+        service = _FakeSandboxService(KEYED, LEGACY)
+        with _install(service=service):
+            record = await validate_sandbox_record_credentials('callback-keyed', None)
+
+        assert record.id == 'sbx-keyed'
+        assert service.runtime_lookups == 0
+
+    async def test_accepts_the_session_key_of_a_legacy_sandbox_without_a_runtime_lookup(
+        self,
+    ):
+        service = _FakeSandboxService(KEYED, LEGACY)
+        with _install(service=service):
+            record = await validate_sandbox_record_credentials(None, 'session-legacy')
+
+        assert record.id == 'sbx-legacy'
+        assert service.runtime_lookups == 0
+
+    @pytest.mark.parametrize(
+        'keys',
+        [
+            (None, 'session-keyed'),
+            ('session-keyed', None),
+            ('session-legacy', None),
+            (None, 'callback-keyed'),
+            ('wrong', 'session-legacy'),
+            (None, None),
+            ('', ''),
+        ],
+    )
+    async def test_applies_the_same_credential_rules(self, keys):
+        with _install(KEYED, LEGACY):
+            assert await _status_of(validate_sandbox_record_credentials(*keys)) == 401
+
+    async def test_does_not_check_that_the_sandbox_is_running(self):
+        paused = _Sandbox('sbx-p', 's', callback_key='c', status=SandboxStatus.PAUSED)
+        with _install(paused):
+            record = await validate_sandbox_record_credentials('c', None)
+
+        assert record.id == 'sbx-p'
+
+    async def test_rejects_a_sandbox_without_an_owner_in_saas_mode(self):
+        orphan = _Sandbox('sbx-orphan', 's', callback_key='c', user_id=None)
+        with (
+            _install(orphan),
+            patch(
+                'openhands.app_server.sandbox.session_auth.get_global_config'
+            ) as config,
+        ):
+            config.return_value.app_mode = AppMode.SAAS
+            assert (
+                await _status_of(validate_sandbox_record_credentials('c', None)) == 401
+            )
+
+
+@pytest.mark.asyncio
+class TestValidateSandboxCredentialsRuntimeCost:
+    async def test_makes_exactly_one_runtime_lookup(self):
+        service = _FakeSandboxService(KEYED)
+        with _install(service=service):
+            await validate_sandbox_credentials('callback-keyed', None)
+
+        assert service.runtime_lookups == 1
+
+    async def test_makes_no_runtime_lookup_for_a_rejected_credential(self):
+        service = _FakeSandboxService(KEYED)
+        with _install(service=service):
+            await _status_of(validate_sandbox_credentials('wrong', None))
+            await _status_of(validate_sandbox_credentials(None, 'session-keyed'))
+
+        assert service.runtime_lookups == 0
