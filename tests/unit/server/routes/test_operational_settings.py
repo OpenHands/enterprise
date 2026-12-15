@@ -75,23 +75,19 @@ async def test_admin_and_service_permissions(app):
         assert response.status_code == 401
 
 
-async def test_admin_and_service_enforce_automation_lifetime(admin_app):
+async def test_admin_and_service_use_automation_wire_range(admin_app):
     async with client(admin_app) as http:
         for field in ('max_run_duration', 'default_run_duration'):
-            response = await http.patch(ADMIN_PATH, json={field: 86_401})
+            response = await http.patch(ADMIN_PATH, json={field: 2_147_483_648})
             assert response.status_code == 422
-        response = await http.patch(
-            ADMIN_PATH,
-            json={'max_run_duration': 86_400, 'default_run_duration': 86_400},
-        )
-        assert response.status_code == 200
-        response = await http.get(
-            SERVICE_PATH, headers={'X-Service-API-Key': 'synthetic-service-key'}
-        )
-        assert response.json() == {
-            'max_run_duration': 86_400,
-            'default_run_duration': 86_400,
-        }
+        auth = {'X-Service-API-Key': 'synthetic-service-key'}
+        for maximum in (90_000, 2_147_483_647):
+            policy = {'max_run_duration': maximum, 'default_run_duration': 900}
+            response = await http.patch(ADMIN_PATH, json=policy)
+            assert response.status_code == 200
+            response = await http.get(SERVICE_PATH, headers=auth)
+            assert response.status_code == 200
+            assert response.json() == policy
 
 
 async def test_sparse_updates_and_service_readback(

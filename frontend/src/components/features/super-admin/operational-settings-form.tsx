@@ -151,7 +151,7 @@ export function OperationalSettingsForm({ category }: { category: Category }) {
                 value={fieldValue(key)}
                 placeholder={t(I18nKey.SUPER_ADMIN$POLICY_INHERIT)}
                 min={min}
-                max={category === "automations" ? 86_400 : 2147483647}
+                max={2147483647}
                 step={1}
                 isDisabled={save.isPending}
                 onChange={(value) => setField(key, value)}
