@@ -151,6 +151,12 @@ def conversation_roots(
     the default: it is the project folder of a repository-less conversation and
     the parent of the clones otherwise. Each cloned additional repository
     follows in request order; a failed clone has no folder to serve.
+
+    ``working_dir`` must be the conversation's *actual* working directory — the
+    one the runtime cloned into — not the bare sandbox-spec base. Under a
+    grouping strategy that directory is nested under the conversation id; pass
+    the launch-resolved value (the one pinned in the ``archiveworkspacepath``
+    tag), which the router reads via ``_conversation_working_dir``.
     """
     roots: list[ConversationRoot] = []
     if selected_repository:
