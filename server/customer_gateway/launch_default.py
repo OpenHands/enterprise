@@ -8,11 +8,11 @@ from __future__ import annotations
 from uuid import UUID
 
 from openhands.sdk import LLM
-from server.customer_gateway.config import get_settings
-from server.customer_gateway.profile import parse_profile
 from server.customer_gateway.service import (
     INTERACTIVE_TRIGGERS,
     CustomerGatewayLaunchError,
+    catalog,
+    org_gateway,
 )
 from storage.customer_gateway_store import CustomerGatewayDenied, CustomerGatewayStore
 
@@ -22,13 +22,12 @@ async def select_launch_default_llm(
 ) -> LLM | None:
     """``llm`` with the org's default alias, or None when none is configured or the
     gateway does not apply. Raises ``CustomerGatewayLaunchError`` when it is not granted."""
-    settings = get_settings()
-    if settings is None or credential_org_id is None or not user_id:
+    if credential_org_id is None or not user_id:
         return None
-    gw = await CustomerGatewayStore.get_enabled_org_gateway(credential_org_id)
+    gw = await org_gateway(credential_org_id)
     if gw is None or trigger not in INTERACTIVE_TRIGGERS:
         return None
-    alias = parse_profile(gw.profile, allow_http=settings.allow_http).default_alias
+    alias = catalog(gw).default_alias
     if alias is None:
         return None
     try:
