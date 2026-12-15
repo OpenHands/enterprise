@@ -707,6 +707,15 @@ class AppConversationStartTask(OpenHandsModel):
             'the provider does not report it.'
         ),
     )
+    sandbox_reuse_fallback: bool | None = Field(
+        default=None,
+        description=(
+            'Set when the launch asked for a new workspace in an existing '
+            'sandbox. True when no running sandbox was compatible and a new '
+            'one was started; False when it joined one. None when the launch '
+            'did not ask to share a sandbox.'
+        ),
+    )
     agent_server_url: str | None = Field(
         default=None, description='The agent server url, if READY'
     )
@@ -750,6 +759,8 @@ class AppConversationStartTask(OpenHandsModel):
     _additional_repositories: list[AdditionalRepository] = PrivateAttr(
         default_factory=list
     )
+    # Why the repository's setup script did not complete, given to the agent.
+    _setup_script_warning: str | None = PrivateAttr(default=None)
 
 
 class AppConversationStartTaskPage(OpenHandsModel):
