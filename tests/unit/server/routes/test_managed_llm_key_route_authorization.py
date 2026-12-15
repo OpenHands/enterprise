@@ -122,7 +122,7 @@ def stored_key(async_session_maker, seed):
 
 async def _call_sandbox_route(sandbox: SandboxInfo):
     with patch(
-        'server.routes.api_keys.validate_session_key',
+        'server.routes.api_keys.validate_sandbox_refresh_credentials',
         new=AsyncMock(return_value=sandbox),
     ):
         return await get_managed_llm_key_for_sandbox(_Request())

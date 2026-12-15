@@ -257,3 +257,21 @@ async def validate_sandbox_credentials(
         )
 
     return _require_running_with_owner(sandbox_info)
+
+
+async def validate_sandbox_refresh_credentials(
+    callback_key: str | None,
+    session_api_key: str | None,
+) -> SandboxInfo:
+    """Authenticate a sandbox's LLM credential refresh call.
+
+    The callback key (``X-Callback-Key``) goes through
+    ``validate_sandbox_credentials``. Without one, the session key is checked as
+    ``validate_session_key`` does, even for a sandbox that has a callback key:
+    ``OH_LLM_API_KEY_REFRESH_HEADERS`` still names the session key, so those
+    sandboxes keep refreshing until the header value moves to the callback key.
+    The callback key decides when both arrive.
+    """
+    if callback_key:
+        return await validate_sandbox_credentials(callback_key, None)
+    return await validate_session_key(session_api_key)
