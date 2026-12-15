@@ -62,12 +62,16 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     resolve_sandbox_spec,
 )
 from openhands.app_server.sandbox.sandbox_store import (
+    CALLBACK_KEY_HEADER,
     REMOTE_BACKEND,
     SandboxGitLabAccess,
     StoredSandbox,
+    generate_callback_key,
     get_credential_org_id,
     get_stored_sandbox,
+    get_stored_sandbox_by_callback_key,
     get_stored_sandbox_by_session_api_key,
+    hash_callback_key,
     sandbox_started_by,
     search_stored_sandboxes,
     secure_select,
@@ -117,6 +121,15 @@ class SandboxRuntimeLookupError(Exception):
     confirmed-inactive sandbox can still tell that case apart from "status
     unknown right now" and respond accordingly (e.g. a retryable error).
     """
+
+
+def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
+    return SandboxRecord(
+        id=stored_sandbox.id,
+        created_by_user_id=stored_sandbox.created_by_user_id,
+        credential_org_id=stored_sandbox.credential_org_id,
+        has_callback_key=stored_sandbox.callback_key_hash is not None,
+    )
 
 
 def _runtime_api_error_detail(response: httpx.Response) -> str | None:
@@ -612,11 +625,16 @@ class RemoteSandboxService(SandboxService):
         if stored_sandbox is None:
             return None
 
-        return SandboxRecord(
-            id=stored_sandbox.id,
-            created_by_user_id=stored_sandbox.created_by_user_id,
-            credential_org_id=stored_sandbox.credential_org_id,
+        return _to_sandbox_record(stored_sandbox)
+
+    async def get_sandbox_record_by_callback_key(
+        self, callback_key: str
+    ) -> SandboxRecord | None:
+        """Get persisted sandbox identity by its webhook key — DB lookup only."""
+        stored_sandbox = await get_stored_sandbox_by_callback_key(
+            self.db_session, self.user_context, REMOTE_BACKEND, callback_key
         )
+        return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
 
     async def _reserve_daily_sandbox_quota(self, user_id: str | None) -> bool:
         """Reserve one slot of the user's daily sandbox quota.
@@ -774,9 +792,12 @@ class RemoteSandboxService(SandboxService):
             if extra_env:
                 environment.update(extra_env)
 
-            # Prepare start request
+            # Prepare start request. The webhook key is held only here and in the
+            # request; the database gets its hash, and only when the runtime API
+            # confirms the sandbox will present it.
+            callback_key = generate_callback_key() if self.web_url else None
             start_request = await self.build_sandbox_start_request(
-                sandbox_spec, sandbox_id, environment
+                sandbox_spec, sandbox_id, environment, callback_key=callback_key
             )
 
             # Start the runtime
@@ -808,6 +829,8 @@ class RemoteSandboxService(SandboxService):
                 stored_sandbox.session_api_key_hash = _hash_session_api_key(
                     session_api_key
                 )
+            if callback_key and runtime_data.get('webhooks_configured'):
+                stored_sandbox.callback_key_hash = hash_callback_key(callback_key)
 
             # Log runtime assignment for observability
             runtime_id = runtime_data.get('runtime_id', 'unknown')
@@ -920,12 +943,18 @@ class RemoteSandboxService(SandboxService):
         sandbox_spec: SandboxSpecInfo,
         sandbox_id: str,
         environment: dict[str, str],
+        callback_key: str | None = None,
     ) -> dict[str, Any]:
         """Build the JSON payload sent to runtime-api's /start endpoint.
 
         Honours the pod security context fields on the spec when present
         (RemoteSandboxSpecInfo from runtime-api may include them); otherwise
         falls back to the legacy hardcoded default that the image was built for.
+
+        With a ``callback_key`` the request also carries a webhook spec whose
+        ``X-Callback-Key`` header holds it. runtime-api keeps the spec only for
+        a sandbox whose pod is initialised after it boots, and says so in its
+        response (``webhooks_configured``).
         """
         run_as_user = getattr(sandbox_spec, 'run_as_user', DEFAULT_RUN_AS_USER)
         run_as_group = getattr(sandbox_spec, 'run_as_group', DEFAULT_RUN_AS_GROUP)
@@ -946,6 +975,14 @@ class RemoteSandboxService(SandboxService):
         template_name = getattr(sandbox_spec, 'warm_runtime_config_name', None)
         if template_name:
             start_request['warm_runtime_config_name'] = template_name
+
+        if callback_key and self.web_url:
+            start_request['webhooks'] = [
+                {
+                    'base_url': f'{self.web_url}/api/v1/webhooks',
+                    'headers': {CALLBACK_KEY_HEADER: callback_key},
+                }
+            ]
 
         # Add runtime class if specified
         if self.runtime_class == 'sysbox':
