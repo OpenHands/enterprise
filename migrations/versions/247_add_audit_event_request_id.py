@@ -4,8 +4,8 @@ The application log lines of a request carry the same ID, so an audit event
 can be matched to them. Events recorded before this migration stay NULL: the
 table rejects every UPDATE.
 
-Revision ID: 243
-Revises: 242
+Revision ID: 247
+Revises: 246
 Create Date: 2026-12-13
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '243'
-down_revision: str | None = '242'
+revision: str = '247'
+down_revision: str | None = '246'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
