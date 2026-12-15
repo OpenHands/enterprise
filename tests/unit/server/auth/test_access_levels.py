@@ -207,7 +207,7 @@ def test_read_only_key_cannot_reach_reads_kept_out_of_the_read_levels():
         ('GET', '/api/v1/app-conversations/start-tasks/search'),
         ('GET', '/api/v1/sandbox-specs'),
         ('GET', '/api/v1/sandbox-specs/search'),
-        ('GET', '/api/organizations/{org_id}/sandbox-specs'),
+        ('GET', '/api/organizations/{org_id}/sandbox-access'),
         ('GET', '/api/admin/warm-runtimes'),
         ('GET', '/api/organizations/{org_id}/members/invite'),
     ]
@@ -366,3 +366,22 @@ def test_reachable_routes_that_return_sandbox_credentials_filter_them(app_routes
         'has no sandbox access. Depend on allows_sandbox_credentials and '
         f'withhold it, as the sandbox router does: {unfiltered}'
     )
+
+
+def test_org_admins_have_no_sandbox_spec_crud_routes(app_routes):
+    # OHE-4441: only Super Admins create, edit or delete sandbox specs. The
+    # org-owned spec CRUD of OHE-4265 is gone whatever the instance flag says;
+    # Org Admins only read and save which granted specs their org allows.
+    registered = {(row['method'], row['path']) for row in app_routes}
+
+    org_spec_routes = {
+        route
+        for route in registered
+        if route[1].startswith('/api/organizations/{org_id}/sandbox-')
+        or route[1].startswith('/api/admin/org-sandbox-spec-limits')
+    }
+
+    assert org_spec_routes == {
+        ('GET', '/api/organizations/{org_id}/sandbox-access'),
+        ('PUT', '/api/organizations/{org_id}/sandbox-access'),
+    }

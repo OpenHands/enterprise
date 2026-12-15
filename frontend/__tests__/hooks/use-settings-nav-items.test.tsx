@@ -373,7 +373,7 @@ describe("useSettingsNavItems", () => {
       ).toBeDefined();
     });
 
-    it("shows sandbox specs only with edit_org_settings in a team org", async () => {
+    it("shows sandbox access only with edit_org_settings in a team org", async () => {
       mockConfigWithFeatureFlags("saas", { enable_org_sandbox_specs: true });
       mockOrgTypeAndAccess.isTeamOrg = true;
       mockOrgTypeAndAccess.organizationId = "org-123";
@@ -385,7 +385,7 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         expect(
-          findItemByPath(result.current, "/settings/sandbox-specs"),
+          findItemByPath(result.current, "/settings/sandbox-access"),
         ).toBeDefined();
       });
 
@@ -397,7 +397,7 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         expect(
-          findItemByPath(result.current, "/settings/sandbox-specs"),
+          findItemByPath(result.current, "/settings/sandbox-access"),
         ).toBeUndefined();
       });
     });

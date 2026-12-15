@@ -95,9 +95,8 @@ from server.routes.org_profiles import router as org_profiles_router  # noqa: E4
 from server.routes.org_provider_connections import (  # noqa: E402
     router as org_provider_connections_router,
 )
-from server.routes.org_sandbox_specs import (  # noqa: E402
-    org_sandbox_spec_limits_router,
-    org_sandbox_specs_router,
+from server.routes.org_sandbox_access import (  # noqa: E402
+    org_sandbox_access_router,
 )
 from server.routes.org_secrets import org_secrets_router  # noqa: E402
 from server.routes.orgs import org_router  # noqa: E402
@@ -293,11 +292,8 @@ base_app.include_router(
     warm_runtime_admin_router
 )  # Add routes for runtime-api warm runtime configs CRUD (super-admin-only)
 base_app.include_router(
-    org_sandbox_spec_limits_router
-)  # Limits for the sandbox specs Org Admins manage (super-admin-only)
-base_app.include_router(
-    org_sandbox_specs_router
-)  # Sandbox specs Org Admins manage for their own org
+    org_sandbox_access_router
+)  # Which granted sandbox specs an org allows, and its default (OHE-4441)
 if USER_PROVISIONING_ENABLED:
     # Privileged admin route — registered only when the
     # USER_PROVISIONING_ENABLED env var (driven by Helm value

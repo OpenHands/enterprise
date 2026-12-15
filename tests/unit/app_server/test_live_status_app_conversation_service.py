@@ -4892,10 +4892,12 @@ class TestLiveStatusAppConversationService:
             request=AppConversationStartRequest(sandbox_spec_id='private'),
         )
 
-        with pytest.raises(SandboxError, match="'private' is not available"):
+        with pytest.raises(SandboxError, match="'private' is not available") as exc:
             async for _ in self.service._wait_for_sandbox_start(task):
                 pass
 
+        assert exc.value.status_code == 422
+        assert exc.value.detail['code'] == 'sandbox_spec_unavailable'
         self.mock_sandbox_service.start_sandbox.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -6069,6 +6071,26 @@ class TestLiveStatusAppConversationService:
         assert tasks[-1].status == AppConversationStartTaskStatus.ERROR
         assert 'workspace' in tasks[-1].detail
         self.mock_httpx_client.post.assert_not_awaited()
+
+    async def test_new_start_rejects_an_excluded_spec_before_saving_a_task(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv('ENABLE_SANDBOX_SELECTOR', 'true')
+        self.mock_sandbox_spec_service.get_sandbox_spec = AsyncMock(return_value=None)
+        self.mock_sandbox_service.start_sandbox = AsyncMock()
+        save_task = AsyncMock()
+        self.service.app_conversation_start_task_service.save_app_conversation_start_task = save_task
+
+        with pytest.raises(SandboxError) as exc:
+            async for _ in self.service.start_app_conversation(
+                AppConversationStartRequest(sandbox_spec_id='excluded')
+            ):
+                pytest.fail('The invalid start emitted a task')
+
+        assert exc.value.status_code == 422
+        assert exc.value.detail['code'] == 'sandbox_spec_unavailable'
+        self.mock_sandbox_service.start_sandbox.assert_not_awaited()
+        save_task.assert_not_awaited()
 
     async def test_start_from_an_unknown_source_conversation_is_rejected(self):
         """A source the caller cannot read stops the start before any sandbox."""

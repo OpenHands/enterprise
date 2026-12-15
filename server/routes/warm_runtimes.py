@@ -355,11 +355,13 @@ async def create_warm_runtime(
     body: CreateWarmRuntimeRequest,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeResponse:
-    if body.name in await _existing():
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, f'Warm runtime "{body.name}" already exists'
-        )
-    return await _save(body.name, body, caller_user_id, 'create')
+    async with a_session_maker() as session:
+        await sandbox_spec_access_store.lock_spec_policy_changes(session)
+        if body.name in await _existing():
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, f'Warm runtime "{body.name}" already exists'
+            )
+        return await _save(body.name, body, caller_user_id, 'create')
 
 
 @warm_runtime_admin_router.put('/{name}')
@@ -380,27 +382,28 @@ async def delete_warm_runtime(
     name: RuntimeName,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> Response:
-    existing = (await _existing()).get(name)
-    if existing is None:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
-        )
-    if existing.get('source') == 'file':
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            f'Warm runtime "{name}" is defined in the runtime-api ConfigMap and '
-            'cannot be deleted here',
-        )
-    try:
-        await warm_runtime_admin_service.delete_config(name)
-    except WarmRuntimeAdminError as exc:
-        raise _to_http_error(exc) from exc
-    # Deleting a saved override can bring back the ConfigMap runtime of the same
-    # name, which must keep its access rule.
-    if name not in await _existing():
-        async with a_session_maker() as session:
+    async with a_session_maker() as session:
+        await sandbox_spec_access_store.lock_spec_policy_changes(session)
+        existing = (await _existing()).get(name)
+        if existing is None:
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
+            )
+        if existing.get('source') == 'file':
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f'Warm runtime "{name}" is defined in the runtime-api ConfigMap and '
+                'cannot be deleted here',
+            )
+        try:
+            await warm_runtime_admin_service.delete_config(name)
+        except WarmRuntimeAdminError as exc:
+            raise _to_http_error(exc) from exc
+        # Deleting a saved override can bring back the ConfigMap runtime of the same
+        # name, which must keep its access rule.
+        if name not in await _existing():
             await sandbox_spec_access_store.delete_rule(session, name)
-            await session.commit()
+        await session.commit()
     logger.info(
         'warm_runtimes:deleted',
         extra={'caller_user_id': caller_user_id, 'runtime_name': name},
@@ -444,12 +447,13 @@ async def update_warm_runtime_access(
     body: WarmRuntimeAccessUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeAccessResponse:
-    if name not in await _existing():
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
-        )
     org_ids = set(body.org_ids) if body.is_private else set()
     async with a_session_maker() as session:
+        await sandbox_spec_access_store.lock_spec_policy_changes(session)
+        if name not in await _existing():
+            raise HTTPException(
+                status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
+            )
         names = await sandbox_spec_access_store.get_org_names(session, org_ids)
         unknown = org_ids - names.keys()
         if unknown:

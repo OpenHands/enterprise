@@ -160,6 +160,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     looks_like_image_reference,
     resolve_sandbox_spec,
     sandbox_selector_enabled,
+    sandbox_spec_unavailable,
 )
 from openhands.app_server.sandbox.sandbox_store import (
     SandboxGitLabAccess,
@@ -1101,6 +1102,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             else None
         )
 
+        # Source and parent starts may have supplied a sandbox above. A brokered
+        # launch always allocates a new one, even when a sandbox ID is present.
+        if request.sandbox_spec_id is not None and (
+            not request.sandbox_id or gitlab_broker_scope is not None
+        ):
+            await self._require_selectable_sandbox_spec(request.sandbox_spec_id)
+
         # Resolved once: validation, the build and provenance must see one revision.
         user = await self.user_context.get_user_info(
             resolve_agent_profile=True,
@@ -2018,7 +2026,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             return
         if await service.get_sandbox_spec(spec_id) is not None:
             return
-        if self._profile_spec_falls_back():
+        if self._profile_spec_falls_back() and await service.is_sandbox_spec_accessible(
+            spec_id
+        ):
             return
         if sandbox_id is not None and await self._inherits_parent_sandbox(
             request, sandbox_id
@@ -2327,14 +2337,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     async def _require_selectable_sandbox_spec(self, sandbox_spec_id: str) -> None:
         if not sandbox_selector_enabled():
             raise SandboxError(
-                'Choosing a sandbox spec is not enabled. Start without sandbox_spec_id.'
+                'Choosing a sandbox spec is not enabled. Start without sandbox_spec_id.',
+                status_code=422,
             )
         if await self.sandbox_spec_service.get_sandbox_spec(sandbox_spec_id) is None:
-            raise SandboxError(
-                f'Sandbox spec {sandbox_spec_id!r} is not available. '
-                'Choose one from GET /api/v1/sandbox-specs/search or start with '
-                'the default.'
-            )
+            raise sandbox_spec_unavailable(sandbox_spec_id)
 
     async def _wait_for_sandbox_start(
         self,
