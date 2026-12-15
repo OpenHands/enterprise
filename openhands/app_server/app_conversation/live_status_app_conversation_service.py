@@ -195,7 +195,6 @@ from openhands.app_server.user.auth_user_context import (
     AuthUserContext,
     is_broker_withheld_secret_name,
 )
-from openhands.app_server.user.skills_router import resolve_profile_skills
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth.user_auth import AuthType
@@ -4543,6 +4542,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             ),
         }
         if skill_refs is not None:
+            # Router construction reads global config, which imports this service.
+            from openhands.app_server.user.skills_router import resolve_profile_skills
+
             agent_context_update.update(
                 skills=await resolve_profile_skills(
                     skill_refs,
