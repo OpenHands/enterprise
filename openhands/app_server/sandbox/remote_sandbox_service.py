@@ -947,8 +947,7 @@ class RemoteSandboxService(SandboxService):
         """Give the sandbox a new webhook key and commit its hash; return the key.
 
         Returns None, storing nothing, for a sandbox that already has a key or
-        when there is no public URL for the sandbox to post to. Used by start and
-        resume alike.
+        when there is no public URL for the sandbox to post to.
 
         Call this BEFORE the runtime API call that hands the key to the sandbox.
         A fuse runtime initialises its pod inside that call, so the sandbox can
@@ -1220,70 +1219,55 @@ class RemoteSandboxService(SandboxService):
             owner_user_id=stored_sandbox.created_by_user_id,
         )
 
-        # Only a sandbox without a webhook key gets one here: runtime-api refuses
-        # a webhook spec for a runtime that already holds one.
-        callback_key = await self._store_callback_key(stored_sandbox)
-        resume_request: dict[str, Any] = {'runtime_id': runtime_data['runtime_id']}
-        if callback_key:
-            resume_request['webhooks'] = self._webhook_specs(callback_key)
-        settled = False
+        # Resume never sends a webhook spec: a sandbox started before webhook keys
+        # stays on the session-key path until its runtime times out.
         try:
-            try:
-                response = await self._send_runtime_api_request(
-                    'POST',
-                    '/resume',
-                    json=resume_request,
-                )
-            except httpx.HTTPError as e:
-                if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                    return SandboxResumeOutcome.RESUMED
-                raise SandboxError(
-                    status_code=502,
-                    detail=f'Runtime API resume failed for sandbox {sandbox_id}',
-                ) from e
-
-            if response.status_code == 404:
-                return SandboxResumeOutcome.NOT_FOUND
-            if response.status_code == 409:
-                if await self._resolve_resume_conflict(sandbox_id, response):
-                    return SandboxResumeOutcome.ALREADY_ACTIVE
-                return SandboxResumeOutcome.NOT_FOUND
-            if response.status_code >= 400:
-                _logger.warning(
-                    f'Runtime API resume failed for sandbox {sandbox_id}: '
-                    f'HTTP {response.status_code}'
-                )
-                if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
-                    return SandboxResumeOutcome.RESUMED
-                raise SandboxError(
-                    status_code=502,
-                    detail=(
-                        f'Runtime API resume failed for sandbox {sandbox_id} '
-                        f'({response.status_code})'
-                    ),
-                )
-
-            # Security: Update stored session_api_key with the new key returned
-            # by the runtime-api. The old key was invalidated on resume.
-            response_data = response.json()
-            new_session_api_key = response_data.get('session_api_key')
-            if new_session_api_key:
-                stored_sandbox.session_api_key_hash = _hash_session_api_key(
-                    new_session_api_key
-                )
-                _logger.info(
-                    f'Updated session_api_key_hash for sandbox {sandbox_id} after resume'
-                )
-            await self._settle_callback_key(
-                stored_sandbox,
-                callback_key,
-                bool(response_data.get('webhooks_configured')),
+            response = await self._send_runtime_api_request(
+                'POST',
+                '/resume',
+                json={'runtime_id': runtime_data['runtime_id']},
             )
-            settled = True
-            return SandboxResumeOutcome.RESUMED
-        finally:
-            if not settled:
-                await self._settle_callback_key(stored_sandbox, callback_key, False)
+        except httpx.HTTPError as e:
+            if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
+                return SandboxResumeOutcome.RESUMED
+            raise SandboxError(
+                status_code=502,
+                detail=f'Runtime API resume failed for sandbox {sandbox_id}',
+            ) from e
+
+        if response.status_code == 404:
+            return SandboxResumeOutcome.NOT_FOUND
+        if response.status_code == 409:
+            if await self._resolve_resume_conflict(sandbox_id, response):
+                return SandboxResumeOutcome.ALREADY_ACTIVE
+            return SandboxResumeOutcome.NOT_FOUND
+        if response.status_code >= 400:
+            _logger.warning(
+                f'Runtime API resume failed for sandbox {sandbox_id}: '
+                f'HTTP {response.status_code}'
+            )
+            if await self._resume_completed_upstream(sandbox_id, stored_sandbox):
+                return SandboxResumeOutcome.RESUMED
+            raise SandboxError(
+                status_code=502,
+                detail=(
+                    f'Runtime API resume failed for sandbox {sandbox_id} '
+                    f'({response.status_code})'
+                ),
+            )
+
+        # Security: Update stored session_api_key with the new key returned
+        # by the runtime-api. The old key was invalidated on resume.
+        response_data = response.json()
+        new_session_api_key = response_data.get('session_api_key')
+        if new_session_api_key:
+            stored_sandbox.session_api_key_hash = _hash_session_api_key(
+                new_session_api_key
+            )
+            _logger.info(
+                f'Updated session_api_key_hash for sandbox {sandbox_id} after resume'
+            )
+        return SandboxResumeOutcome.RESUMED
 
     async def pause_sandbox(self, sandbox_id: str) -> bool:
         """Pause a running sandbox.
