@@ -116,7 +116,7 @@ dependencies = [
   "termcolor==3.4.0",
   "toml==0.10.2",
   "tornado==6.6.2",
-  "tree-sitter-language-pack>=1.29.0",
+  "tree-sitter-language-pack>=2.0.0",
   "types-toml",
   "urllib3==2.8.0",
   "uvicorn",
