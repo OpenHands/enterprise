@@ -29,10 +29,9 @@ def _naive_utc(delta: timedelta = timedelta()) -> datetime:
 
 def _add_task(session_maker, **fields) -> int:
     fields.setdefault('status', MaintenanceTaskStatus.PENDING)
+    fields.setdefault('processor_type', 'test.processor')
     with session_maker() as session:
-        task = MaintenanceTask(
-            processor_type='test.processor', processor_json='{}', **fields
-        )
+        task = MaintenanceTask(processor_json='{}', **fields)
         session.add(task)
         session.commit()
         return task.id
@@ -275,6 +274,45 @@ async def test_run_tasks_processes_pending_tasks_in_order(session_maker):
         assert stored.status == MaintenanceTaskStatus.COMPLETED
         assert stored.info == {'processed': True}
         assert stored.updated_at.tzinfo is None
+
+
+def test_claim_with_a_processor_type_skips_other_tasks(session_maker):
+    other = _add_task(
+        session_maker,
+        created_at=_naive_utc(-timedelta(hours=2)),
+        processor_type='test.other',
+    )
+    wanted = _add_task(session_maker, created_at=_naive_utc(-timedelta(hours=1)))
+
+    task = claim_next_task(uuid.uuid4(), LEASE, 'test.processor')
+
+    assert task is not None
+    assert task.id == wanted
+    assert _get(session_maker, other).status == MaintenanceTaskStatus.PENDING
+    assert claim_next_task(uuid.uuid4(), LEASE, 'test.processor') is None
+
+
+async def test_run_tasks_with_a_processor_type_leaves_other_tasks_pending(
+    session_maker,
+):
+    failing = _add_task(
+        session_maker,
+        created_at=_naive_utc(-timedelta(hours=2)),
+        processor_type='test.failing',
+    )
+    wanted = _add_task(session_maker, created_at=_naive_utc(-timedelta(hours=1)))
+    seen: list[int] = []
+
+    async def processor(task):
+        seen.append(task.id)
+        return {'processed': True}
+
+    with patch.object(MaintenanceTask, 'get_processor', return_value=processor):
+        assert await run_tasks('test.processor') == 0
+
+    assert seen == [wanted]
+    assert _get(session_maker, wanted).status == MaintenanceTaskStatus.COMPLETED
+    assert _get(session_maker, failing).status == MaintenanceTaskStatus.PENDING
 
 
 async def test_run_tasks_records_a_processor_error(session_maker):
