@@ -13,6 +13,7 @@ import { usePermission } from "#/hooks/organizations/use-permissions";
 import { useConfig } from "#/hooks/query/use-config";
 import { useSettings } from "#/hooks/query/use-settings";
 import { SettingsScope } from "#/types/settings";
+import { SettingsFormValues } from "#/utils/sdk-settings-schema";
 import { createPermissionGuard } from "#/utils/org/permission-guard";
 import { requireOrgDefaultsRedirect } from "#/utils/org/saas-redirect-to-org-defaults-guard";
 
@@ -60,6 +61,9 @@ export function VerificationSettingsScreen({
   const orgRequirementDirty =
     isOrgRequirementScope &&
     requireConfirmation !== (savedOrgRequirement === true);
+  // The switch is hidden while confirmation mode is off, so it can't be on then.
+  const effectiveRequirement = (values: SettingsFormValues) =>
+    requireConfirmation && values.confirmation_mode === true;
 
   // Where a locked member lands: in SaaS the clientLoader below redirects
   // personal Verification to Organization Defaults > Verification whenever an
@@ -79,24 +83,27 @@ export function VerificationSettingsScreen({
       savedOrgRequirement === true &&
       settings?.confirmation_mode === true);
 
-  const renderHeader = (headerProps: SdkSectionHeaderProps) => (
+  const renderHeader = () => (
     <>
       {renderTopContent?.()}
       {showRequiredNotice ? <RequiredByOrganizationNotice /> : null}
-      {canEditOrgRequirement ? (
-        <RequireConfirmationSwitch
-          isToggled={requireConfirmation}
-          isDisabled={headerProps.isDisabled}
-          needsConfirmationMode={
-            requireConfirmation && headerProps.values.confirmation_mode !== true
-          }
-          onToggle={setRequireConfirmation}
-        />
-      ) : null}
     </>
   );
-  const hasHeader =
-    !!renderTopContent || showRequiredNotice || canEditOrgRequirement;
+  const hasHeader = !!renderTopContent || showRequiredNotice;
+
+  const renderFieldAddon = (
+    fieldKey: string,
+    { values, isDisabled }: SdkSectionHeaderProps,
+  ) =>
+    canEditOrgRequirement &&
+    fieldKey === "confirmation_mode" &&
+    values.confirmation_mode === true ? (
+      <RequireConfirmationSwitch
+        isToggled={requireConfirmation}
+        isDisabled={isDisabled}
+        onToggle={setRequireConfirmation}
+      />
+    ) : null;
 
   return (
     <SdkSectionPage
@@ -113,6 +120,7 @@ export function VerificationSettingsScreen({
         },
       ]}
       header={hasHeader ? renderHeader : undefined}
+      renderFieldAddon={renderFieldAddon}
       lockedFieldKeys={
         isLockedByOrganization
           ? ORG_REQUIRED_VERIFICATION_FIELD_KEYS
@@ -121,19 +129,12 @@ export function VerificationSettingsScreen({
       extraDirty={orgRequirementDirty}
       buildPayload={
         isOrgRequirementScope
-          ? (payload) =>
-              orgRequirementDirty
-                ? {
-                    ...payload,
-                    require_verification_confirmation: requireConfirmation,
-                  }
-                : payload
-          : undefined
-      }
-      isSaveDisabled={
-        canEditOrgRequirement
-          ? ({ values }) =>
-              requireConfirmation && values.confirmation_mode !== true
+          ? (payload, { values }) => {
+              const next = effectiveRequirement(values);
+              return next !== (savedOrgRequirement === true)
+                ? { ...payload, require_verification_confirmation: next }
+                : payload;
+            }
           : undefined
       }
       loadingSkeleton={

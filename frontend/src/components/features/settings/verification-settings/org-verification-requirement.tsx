@@ -14,13 +14,10 @@ export const ORG_REQUIRED_VERIFICATION_FIELD_KEYS: ReadonlySet<string> =
 export function RequireConfirmationSwitch({
   isToggled,
   isDisabled,
-  needsConfirmationMode,
   onToggle,
 }: {
   isToggled: boolean;
   isDisabled: boolean;
-  /** The switch is on but the org's own confirmation mode is off. */
-  needsConfirmationMode: boolean;
   onToggle: (value: boolean) => void;
 }) {
   const { t } = useTranslation();
@@ -38,14 +35,6 @@ export function RequireConfirmationSwitch({
       <Typography.Paragraph className="text-tertiary-alt text-xs leading-5">
         {t(I18nKey.SETTINGS$VERIFICATION_REQUIRE_CONFIRMATION_HINT)}
       </Typography.Paragraph>
-      {needsConfirmationMode ? (
-        <Typography.Paragraph
-          testId="org-require-verification-confirmation-needs-mode"
-          className="text-danger text-xs leading-5"
-        >
-          {t(I18nKey.SETTINGS$VERIFICATION_REQUIRE_CONFIRMATION_NEEDS_MODE)}
-        </Typography.Paragraph>
-      ) : null}
     </div>
   );
 }
