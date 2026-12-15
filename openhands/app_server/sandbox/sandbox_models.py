@@ -65,6 +65,7 @@ class SandboxRecord(BaseModel):
     id: str
     created_by_user_id: str | None
     credential_org_id: UUID | None = None
+    has_callback_key: bool = False
 
 
 class SandboxTermination(BaseModel):

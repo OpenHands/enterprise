@@ -276,6 +276,16 @@ class SandboxService(ABC):
         Return None if no sandbox matches the key.
         """
 
+    async def get_sandbox_record_by_callback_key(
+        self, callback_key: str
+    ) -> SandboxRecord | None:
+        """Get persisted sandbox identity by its webhook key, without querying the runtime.
+
+        Only a backend that hands a sandbox a webhook spec of its own has such
+        keys. Every other backend has none, so no key matches.
+        """
+        return None
+
     async def batch_get_sandboxes(
         self, sandbox_ids: list[str]
     ) -> list[SandboxInfo | None]:
