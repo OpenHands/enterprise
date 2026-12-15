@@ -6,6 +6,10 @@ import {
   licenseService,
   type ConfiguredLicense,
 } from "#/api/license-service/license-service.api";
+import {
+  displayErrorToast,
+  displaySuccessToast,
+} from "#/utils/custom-toast-handlers";
 import { LicenseDetails } from "#/components/features/license/license-details";
 
 const VALID_KEY: ConfiguredLicense = {
@@ -14,6 +18,7 @@ const VALID_KEY: ConfiguredLicense = {
   key_hint: "ohe_lic_AbCd<secret-hidden>",
   last_checked_at: "2026-12-15T10:30:00Z",
   last_check_succeeded: true,
+  last_check_recorded: null,
   type: "paid",
   license_ends_at: "2027-06-30T12:00:00Z",
   features: { sso: true, worklogs: false },
@@ -31,9 +36,15 @@ function renderDetails(license: ConfiguredLicense) {
   );
 }
 
+vi.mock("#/utils/custom-toast-handlers", () => ({
+  displayErrorToast: vi.fn(),
+  displaySuccessToast: vi.fn(),
+}));
+
 describe("LicenseDetails", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.clearAllMocks();
   });
 
   it("shows the last check and that it succeeded", () => {
@@ -55,11 +66,28 @@ describe("LicenseDetails", () => {
     );
   });
 
+  it("warns when the check could not be saved to the database", () => {
+    renderDetails({ ...VALID_KEY, last_check_recorded: false });
+
+    expect(screen.getByTestId("license-check-not-saved")).toHaveTextContent(
+      "LICENSE$CHECK_NOT_SAVED",
+    );
+  });
+
+  it("shows no warning when the check was saved", () => {
+    renderDetails({ ...VALID_KEY, last_check_recorded: true });
+
+    expect(
+      screen.queryByTestId("license-check-not-saved"),
+    ).not.toBeInTheDocument();
+  });
+
   it("says when the license has not been checked yet", () => {
     renderDetails({
       ...VALID_KEY,
       last_checked_at: null,
       last_check_succeeded: null,
+      last_check_recorded: null,
     });
 
     expect(screen.getByTestId("license-last-check")).toHaveTextContent(
@@ -146,6 +174,40 @@ describe("LicenseDetails", () => {
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   });
 
+  it.each([
+    [
+      "the check failed",
+      { last_check_succeeded: false },
+      "LICENSE$REFRESH_FAILED",
+    ],
+    [
+      "the result could not be saved",
+      { last_check_recorded: false },
+      "LICENSE$REFRESH_NOT_SAVED",
+    ],
+    ["everything worked", { last_check_recorded: true }, "LICENSE$REFRESHED"],
+  ] as const)(
+    "tells the admin what happened when %s",
+    async (_, result, message) => {
+      const user = userEvent.setup();
+      vi.spyOn(licenseService, "refreshLicense").mockResolvedValue({
+        ...VALID_KEY,
+        ...result,
+      });
+      renderDetails(VALID_KEY);
+
+      await user.click(screen.getByTestId("license-refresh"));
+
+      await waitFor(() =>
+        expect(
+          message === "LICENSE$REFRESHED"
+            ? displaySuccessToast
+            : displayErrorToast,
+        ).toHaveBeenCalledWith(message),
+      );
+    },
+  );
+
   it("has no Customer Center check or refresh for an offline license", () => {
     renderDetails({
       ...VALID_KEY,
@@ -153,6 +215,7 @@ describe("LicenseDetails", () => {
       key_hint: null,
       last_checked_at: null,
       last_check_succeeded: null,
+      last_check_recorded: null,
     });
 
     expect(screen.queryByTestId("license-last-check")).not.toBeInTheDocument();

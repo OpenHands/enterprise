@@ -754,3 +754,99 @@ async def test_a_license_check_survives_a_failed_record(signer):
     # Assert
     assert status.state == 'valid'
     recorder.assert_awaited_once_with(NOW, True)
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_refresh_shows_the_check_it_ran_not_an_older_stored_one(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    await InstanceSettingsStore.record_license_check(NOW - timedelta(days=3), False)
+    service = _service(
+        signer,
+        valid_payload(),
+        check_recorder=InstanceSettingsStore.record_license_check,
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    body = response.json()
+    assert body['last_checked_at'].startswith('2026-11-01T12:00:00')
+    assert body['last_check_succeeded'] is True
+    assert body['last_check_recorded'] is True
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_refresh_reports_a_check_the_database_could_not_save(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    await InstanceSettingsStore.record_license_check(NOW - timedelta(days=3), False)
+    service = _service(
+        signer,
+        valid_payload(),
+        check_recorder=AsyncMock(side_effect=RuntimeError('database is down')),
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 200
+    assert body['last_checked_at'].startswith('2026-11-01T12:00:00')
+    assert body['last_check_succeeded'] is True
+    assert body['last_check_recorded'] is False
+    assert body['features'] == {'sso': True, 'worklogs': False}
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_a_failed_check_that_could_not_be_saved_still_shows_the_failure(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    service = _failing_service(
+        signer, check_recorder=AsyncMock(side_effect=RuntimeError('database is down'))
+    )
+    await service.check_now()
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    body = response.json()
+    assert body['last_check_succeeded'] is False
+    assert body['last_check_recorded'] is False
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_reading_the_license_does_not_report_whether_a_check_was_saved(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    service = _service(
+        signer,
+        valid_payload(),
+        check_recorder=InstanceSettingsStore.record_license_check,
+    )
+    await service.check_now()
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.get('/api/license')
+
+    # Assert
+    assert response.json()['last_check_recorded'] is None

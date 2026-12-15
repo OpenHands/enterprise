@@ -22,6 +22,8 @@ export const useRefreshLicense = () => {
       queryClient.invalidateQueries({ queryKey: LICENSE_QUERY_KEYS.usage });
       if (data.last_check_succeeded === false) {
         displayErrorToast(t(I18nKey.LICENSE$REFRESH_FAILED));
+      } else if (data.last_check_recorded === false) {
+        displayErrorToast(t(I18nKey.LICENSE$REFRESH_NOT_SAVED));
       } else {
         displaySuccessToast(t(I18nKey.LICENSE$REFRESHED));
       }

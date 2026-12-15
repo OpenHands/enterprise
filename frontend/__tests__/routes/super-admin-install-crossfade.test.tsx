@@ -33,6 +33,7 @@ describe("super admin install crossfade", () => {
       key_hint: null,
       last_checked_at: null,
       last_check_succeeded: null,
+      last_check_recorded: null,
       type: null,
       license_ends_at: null,
       features: null,

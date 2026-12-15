@@ -53,6 +53,9 @@ export interface ConfiguredLicense {
   // check.
   last_checked_at: string | null;
   last_check_succeeded: boolean | null;
+  // Set only by a refresh: whether its check was written to the database.
+  // False means other servers and the next page load will not show it.
+  last_check_recorded: boolean | null;
   // What the license grants. Null unless the license is valid.
   type: string | null;
   license_ends_at: string | null;

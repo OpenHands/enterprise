@@ -17,6 +17,7 @@ const LICENSE_KEY = `ohe_lic_AbCd1234${"x".repeat(24)}`;
 const NO_DETAILS = {
   last_checked_at: null,
   last_check_succeeded: null,
+  last_check_recorded: null,
   type: null,
   license_ends_at: null,
   features: null,

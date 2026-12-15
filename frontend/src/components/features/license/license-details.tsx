@@ -83,6 +83,14 @@ export function LicenseDetails({ license }: { license: ConfiguredLicense }) {
             </dd>
           </div>
         )}
+        {license.last_check_recorded === false ? (
+          <p
+            className="text-xs text-amber-200"
+            data-testid="license-check-not-saved"
+          >
+            {t(I18nKey.LICENSE$CHECK_NOT_SAVED)}
+          </p>
+        ) : null}
         {license.features || license.limits ? (
           <div className="flex gap-2" data-testid="license-expiration">
             <dt className="text-[var(--oh-muted)]">

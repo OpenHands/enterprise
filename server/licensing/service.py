@@ -127,6 +127,9 @@ class LicenseService:
         self._checked = False
         self._last_checked_at: datetime | None = None
         self._last_error: str | None = None
+        # Whether the last check was written to the database. None when no
+        # check was written or tried.
+        self._last_check_recorded: bool | None = None
         self._task: asyncio.Task[None] | None = None
 
     # Status
@@ -241,6 +244,7 @@ class LicenseService:
         self._checked = False
         self._last_checked_at = None
         self._last_error = None
+        self._last_check_recorded = None
         return True
 
     async def check_now(self) -> LicenseStatus:
@@ -273,15 +277,27 @@ class LicenseService:
         )
         return current
 
+    @property
+    def last_check_recorded(self) -> bool | None:
+        """Whether the last check was written to the database.
+
+        False means the write failed, so other replicas don't report this check.
+        """
+        return self._last_check_recorded
+
     async def _record_check(self, *, succeeded: bool) -> None:
         # The record only reports to the Super Admin page, so a failed write
         # must not change the check's result.
+        self._last_check_recorded = None
         if self._check_recorder is None or self._last_checked_at is None:
             return
         try:
             await self._check_recorder(self._last_checked_at, succeeded)
         except Exception:
+            self._last_check_recorded = False
             logger.warning('license_check_record_failed', exc_info=True)
+        else:
+            self._last_check_recorded = True
 
     async def _check_online(self, license_key: str) -> None:
         try:
