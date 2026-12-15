@@ -27,12 +27,14 @@ from openhands.app_server.app_conversation.codex_credential_binding import (
     reactivate_sandbox_codex_credential_bindings,
 )
 from openhands.app_server.config import (
+    depends_jwt_service,
     depends_sandbox_service,
     depends_sandbox_spec_service,
     depends_user_context,
     get_app_conversation_service,
     get_global_config,
     get_httpx_client,
+    get_jwt_service,
     get_sandbox_service,
     get_sandbox_spec_service,
 )
@@ -55,7 +57,11 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
     agent_profile_spec_unavailable,
 )
-from openhands.app_server.sandbox.session_auth import validate_session_key
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
+from openhands.app_server.sandbox.session_auth import (
+    validate_sandbox_access_token,
+    validate_sandbox_or_client_credentials,
+)
 from openhands.app_server.sandbox.verification_resume import (
     reapply_verification_requirement,
 )
@@ -63,6 +69,7 @@ from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.secrets.secrets_router import _secrets_write_lock
 from openhands.app_server.services.db_session import depends_db_session
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.specifiy_user_context import (
@@ -90,6 +97,7 @@ router = APIRouter(
     prefix='/sandboxes', tags=['Sandbox'], dependencies=get_dependencies()
 )
 sandbox_service_dependency = depends_sandbox_service()
+jwt_dependency = depends_jwt_service()
 sandbox_spec_service_dependency = depends_sandbox_spec_service()
 user_context_dependency = depends_user_context()
 db_session_dependency = depends_db_session()
@@ -464,6 +472,7 @@ async def _restore_git_user_settings_after_resume(
             get_sandbox_service(state) as sandbox_service,
             get_sandbox_spec_service(state) as sandbox_spec_service,
             get_httpx_client(state) as httpx_client,
+            get_jwt_service(state) as jwt_service,
         ):
             sandbox = await sandbox_service.wait_for_sandbox_running(
                 sandbox_id, httpx_client=httpx_client
@@ -475,7 +484,7 @@ async def _restore_git_user_settings_after_resume(
                 raise ValueError(f'Sandbox session key unavailable: {sandbox_id}')
 
             await _reactivate_codex_credential_bindings(
-                sandbox_service, httpx_client, sandbox
+                sandbox_service, httpx_client, jwt_service, sandbox
             )
             await _reapply_verification_requirement(
                 sandbox,
@@ -582,6 +591,7 @@ async def _reapply_verification_requirement(
 async def _reactivate_codex_credential_bindings(
     sandbox_service: SandboxService,
     httpx_client: httpx.AsyncClient,
+    jwt_service: JwtService,
     sandbox: SandboxInfo,
 ) -> None:
     """Re-send the Codex credential bindings a resumed agent server waits for."""
@@ -599,6 +609,7 @@ async def _reactivate_codex_credential_bindings(
         sandbox=sandbox,
         agent_server_url=sandbox_service._get_agent_server_url(sandbox),
         web_url=web_url,
+        jwt_service=jwt_service,
     )
 
 
@@ -617,27 +628,69 @@ async def delete_sandbox(
 
 
 # ---------------------------------------------------------------------------
-# Sandbox-scoped secrets (authenticated via X-Session-API-Key)
+# Sandbox-scoped secrets (authenticated via X-Callback-Key or X-Session-API-Key)
 # ---------------------------------------------------------------------------
 
 
-async def _valid_sandbox_from_session_key(
-    request: Request,
-    sandbox_id: str,
-    session_api_key: str = Depends(
-        APIKeyHeader(name='X-Session-API-Key', auto_error=False)
-    ),
-) -> SandboxInfo:
-    """Authenticate via ``X-Session-API-Key`` and verify sandbox ownership."""
-    sandbox_info = await validate_session_key(session_api_key)
-
+def _require_sandbox_match(sandbox_info: SandboxInfo, sandbox_id: str) -> SandboxInfo:
     if sandbox_info.id != sandbox_id:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
-            detail='Session API key does not match sandbox',
+            detail='Credential does not match sandbox',
         )
-
     return sandbox_info
+
+
+async def _valid_sandbox_from_credentials(
+    sandbox_id: str,
+    callback_key: str | None = Depends(
+        APIKeyHeader(name=CALLBACK_KEY_HEADER, auto_error=False)
+    ),
+    session_api_key: str | None = Depends(
+        APIKeyHeader(name='X-Session-API-Key', auto_error=False)
+    ),
+) -> SandboxInfo:
+    """Authenticate the sandbox's own call or a client's, and match ``sandbox_id``.
+
+    The sandbox presents its callback key. A client outside the sandbox (the
+    SDK's ``workspace.get_secrets()``) presents the plaintext session key it got
+    from the app API.
+    """
+    return _require_sandbox_match(
+        await validate_sandbox_or_client_credentials(callback_key, session_api_key),
+        sandbox_id,
+    )
+
+
+async def _valid_sandbox_for_credential_binding(
+    sandbox_id: str,
+    access_token: str | None = Depends(
+        APIKeyHeader(name='X-Access-Token', auto_error=False)
+    ),
+    callback_key: str | None = Depends(
+        APIKeyHeader(name=CALLBACK_KEY_HEADER, auto_error=False)
+    ),
+    session_api_key: str | None = Depends(
+        APIKeyHeader(name='X-Session-API-Key', auto_error=False)
+    ),
+    jwt_service: JwtService = jwt_dependency,
+) -> SandboxInfo:
+    """Authenticate a Codex credential binding call and match ``sandbox_id``.
+
+    The agent server sends the headers it was given when the binding was
+    activated: an access token Enterprise signed for the sandbox. Bindings
+    activated before that carry the session key, which keeps working until the
+    sandbox resumes and the binding is re-sent.
+    """
+    if access_token:
+        sandbox_info = await validate_sandbox_access_token(
+            access_token, jwt_service, JwtAudience.CODEX_CREDENTIAL_BINDING
+        )
+    else:
+        sandbox_info = await validate_sandbox_or_client_credentials(
+            callback_key, session_api_key
+        )
+    return _require_sandbox_match(sandbox_info, sandbox_id)
 
 
 async def _get_user_context(sandbox_info: SandboxInfo) -> AuthUserContext:
@@ -667,7 +720,7 @@ async def _get_sandbox_secrets_context(sandbox_info: SandboxInfo) -> AuthUserCon
 
 @router.get('/{sandbox_id}/settings/secrets')
 async def list_secret_names(
-    sandbox_info: SandboxInfo = Depends(_valid_sandbox_from_session_key),
+    sandbox_info: SandboxInfo = Depends(_valid_sandbox_from_credentials),
 ) -> SecretNamesResponse:
     """List available secret names (no raw values).
 
@@ -702,7 +755,7 @@ async def list_secret_names(
 @router.get('/{sandbox_id}/settings/secrets/{secret_name}')
 async def get_secret_value(
     secret_name: str,
-    sandbox_info: SandboxInfo = Depends(_valid_sandbox_from_session_key),
+    sandbox_info: SandboxInfo = Depends(_valid_sandbox_from_credentials),
 ) -> Response:
     """Return a single secret value as plain text.
 
@@ -738,7 +791,7 @@ async def get_secret_value(
 
 
 # ---------------------------------------------------------------------------
-# Codex credential binding callback (authenticated via X-Session-API-Key)
+# Codex credential binding callback (authenticated by the binding's access token)
 # ---------------------------------------------------------------------------
 
 _CODEX_CREDENTIAL_BINDING_PATH = (
@@ -751,7 +804,7 @@ _INVALID_CODEX_AUTH_DETAIL = (
 
 @router.get(_CODEX_CREDENTIAL_BINDING_PATH, include_in_schema=False)
 async def load_codex_credential(
-    sandbox_info: SandboxInfo = Depends(_valid_sandbox_from_session_key),
+    sandbox_info: SandboxInfo = Depends(_valid_sandbox_for_credential_binding),
 ) -> CredentialBindingValue:
     """Serve the saved ``CODEX_AUTH_JSON`` to the sandbox's credential binding.
 
@@ -778,7 +831,7 @@ async def load_codex_credential(
 @router.put(_CODEX_CREDENTIAL_BINDING_PATH, include_in_schema=False)
 async def replace_codex_credential(
     replacement: CredentialBindingReplacement,
-    sandbox_info: SandboxInfo = Depends(_valid_sandbox_from_session_key),
+    sandbox_info: SandboxInfo = Depends(_valid_sandbox_for_credential_binding),
 ) -> CredentialBindingVersion:
     """Persist a Codex credential the sandbox rotated.
 

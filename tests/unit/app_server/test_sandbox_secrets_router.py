@@ -6,12 +6,14 @@ Tests:
 - GET /api/v1/sandboxes/{sandbox_id}/settings/secrets/{secret_name}
 - GET/PUT /api/v1/sandboxes/{sandbox_id}/credential-bindings/CODEX_AUTH_JSON
 - Shared session_auth.validate_session_key()
+- Sandbox callback key (OHE-4461): the secrets routes and the Codex binding
 - Integration tests exercising the real auth validation stack via HTTP
 """
 
 import contextlib
 import hashlib
 import json
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -31,6 +33,7 @@ from openhands.app_server.integrations.provider import (
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import (
     SandboxInfo,
+    SandboxRecord,
     SandboxStatus,
     SecretNamesResponse,
 )
@@ -40,14 +43,21 @@ from openhands.app_server.sandbox.sandbox_router import (
     load_codex_credential,
     replace_codex_credential,
 )
+from openhands.app_server.sandbox.sandbox_store import (
+    CALLBACK_KEY_HEADER,
+    hash_callback_key,
+)
 from openhands.app_server.sandbox.session_auth import (
+    mint_sandbox_access_token,
     validate_session_key,
     validate_session_key_ownership,
 )
 from openhands.app_server.secrets.secrets_models import Secrets
+from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user.user_router import get_current_user
+from openhands.app_server.utils.encryption_key import EncryptionKey
 from openhands.sdk.llm import LLM
 from openhands.sdk.secret import StaticSecret
 from openhands.sdk.settings import OpenHandsAgentSettings
@@ -1243,3 +1253,275 @@ class TestProviderTokenNames:
             result = await list_secret_names(sandbox_info=_make_sandbox_info())
 
         assert [s.name for s in result.secrets] == ['GITHUB_TOKEN']
+
+
+# ---------------------------------------------------------------------------
+# Callback key and binding access token (OHE-4461)
+# ---------------------------------------------------------------------------
+
+CALLBACK_KEY = 'callback-key-of-sandbox'
+SESSION_KEY = 'session-key'
+SECRETS_URL = f'/api/v1/sandboxes/{SANDBOX_ID}/settings/secrets'
+BINDING_URL = f'/api/v1/sandboxes/{SANDBOX_ID}/credential-bindings/CODEX_AUTH_JSON'
+
+
+class _Sandboxes:
+    """The sandbox table: one sandbox that has a callback key."""
+
+    def __init__(self, info: SandboxInfo, callback_key: str | None = CALLBACK_KEY):
+        self.info = info
+        self.callback_key = callback_key
+
+    def _record(self) -> SandboxRecord:
+        return SandboxRecord(
+            id=self.info.id,
+            created_by_user_id=self.info.created_by_user_id,
+            has_callback_key=self.callback_key is not None,
+        )
+
+    async def get_sandbox_record_by_callback_key(self, key):
+        if self.callback_key and hash_callback_key(key) == hash_callback_key(
+            self.callback_key
+        ):
+            return self._record()
+        return None
+
+    async def get_sandbox_record_by_session_api_key(self, key):
+        return self._record() if key == self.info.session_api_key else None
+
+    async def get_sandbox_by_session_api_key(self, key):
+        return self.info if key == self.info.session_api_key else None
+
+    async def get_sandbox(self, sandbox_id):
+        return self.info if sandbox_id == self.info.id else None
+
+
+def _jwt_service() -> JwtService:
+    return JwtService(
+        [EncryptionKey(id='k1', key=SecretStr('test-signing-key-32-bytes-long!!'))]
+    )
+
+
+def _binding_token(
+    info: SandboxInfo | None = None,
+    audience: JwtAudience = JwtAudience.CODEX_CREDENTIAL_BINDING,
+) -> str:
+    return mint_sandbox_access_token(
+        _jwt_service(), info or _make_sandbox_info(), audience, timedelta(hours=1)
+    )
+
+
+def _sandbox_client(sandboxes: _Sandboxes):
+    from openhands.app_server.sandbox.sandbox_router import jwt_dependency
+
+    app = _build_integration_test_app()
+    app.dependency_overrides[jwt_dependency.dependency] = _jwt_service
+    client = TestClient(app, raise_server_exceptions=False)
+    patcher = patch(
+        'openhands.app_server.sandbox.session_auth.get_sandbox_service',
+        _create_sandbox_service_context_manager(sandboxes),
+    )
+    return client, patcher
+
+
+def _secrets_context(**secrets: str) -> AsyncMock:
+    ctx = AsyncMock()
+    ctx.get_secrets = AsyncMock(
+        return_value={
+            name: StaticSecret(value=SecretStr(v)) for name, v in secrets.items()
+        }
+    )
+    ctx.get_provider_tokens = AsyncMock(return_value=None)
+    return ctx
+
+
+def _patch_secrets_context(ctx: AsyncMock):
+    return patch(
+        'openhands.app_server.sandbox.sandbox_router._get_sandbox_secrets_context',
+        return_value=ctx,
+    )
+
+
+class TestSandboxSecretsWithCallbackKey:
+    """A dormant-init sandbox holds only its callback key."""
+
+    def test_the_callback_key_reads_the_secret_list(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher, _patch_secrets_context(_secrets_context(MY_SECRET='v')):
+            response = client.get(
+                SECRETS_URL, headers={CALLBACK_KEY_HEADER: CALLBACK_KEY}
+            )
+
+        assert response.status_code == 200
+        assert [item['name'] for item in response.json()['secrets']] == ['MY_SECRET']
+
+    def test_the_callback_key_reads_a_secret_value(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher, _patch_secrets_context(_secrets_context(MY_SECRET='the-value')):
+            response = client.get(
+                f'{SECRETS_URL}/MY_SECRET', headers={CALLBACK_KEY_HEADER: CALLBACK_KEY}
+            )
+
+        assert response.status_code == 200
+        assert response.text == 'the-value'
+
+    def test_the_callback_key_of_another_sandbox_is_refused(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info('other')))
+
+        with patcher:
+            response = client.get(
+                SECRETS_URL, headers={CALLBACK_KEY_HEADER: CALLBACK_KEY}
+            )
+
+        assert response.status_code == 403
+
+    def test_a_wrong_callback_key_is_not_rescued_by_the_session_key(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher:
+            response = client.get(
+                SECRETS_URL,
+                headers={
+                    CALLBACK_KEY_HEADER: 'wrong',
+                    'X-Session-API-Key': SESSION_KEY,
+                },
+            )
+
+        assert response.status_code == 401
+
+    def test_the_callback_key_is_not_accepted_as_a_session_key(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher:
+            response = client.get(
+                SECRETS_URL, headers={'X-Session-API-Key': CALLBACK_KEY}
+            )
+
+        assert response.status_code == 401
+
+    def test_a_client_keeps_reading_secrets_with_the_session_key(self):
+        """The SDK's ``workspace.get_secrets()`` runs outside the sandbox."""
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher, _patch_secrets_context(_secrets_context(MY_SECRET='the-value')):
+            listed = client.get(SECRETS_URL, headers={'X-Session-API-Key': SESSION_KEY})
+            value = client.get(
+                f'{SECRETS_URL}/MY_SECRET', headers={'X-Session-API-Key': SESSION_KEY}
+            )
+
+        assert listed.status_code == 200
+        assert value.text == 'the-value'
+
+    def test_no_credential_is_refused(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher:
+            response = client.get(SECRETS_URL)
+
+        assert response.status_code == 401
+        assert CALLBACK_KEY_HEADER in response.json()['detail'] or (
+            'X-Session-API-Key' in response.json()['detail']
+        )
+
+
+class TestCodexBindingCallbackAuth:
+    """The credential binding callback, called by the agent server inside the sandbox."""
+
+    def _get(self, client, headers):
+        with _patch_owner_secrets_store(_FakeSecretsStore(CODEX_AUTH)):
+            return client.get(BINDING_URL, headers=headers)
+
+    def test_the_binding_access_token_loads_the_credential(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher:
+            response = self._get(client, {'X-Access-Token': _binding_token()})
+
+        assert response.status_code == 200
+        assert response.json() == {
+            'value': CODEX_AUTH,
+            'version': _version(CODEX_AUTH),
+        }
+
+    def test_the_binding_access_token_replaces_the_credential(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+        store = _FakeSecretsStore(CODEX_AUTH)
+
+        with patcher, _patch_owner_secrets_store(store):
+            response = client.put(
+                BINDING_URL,
+                headers={'X-Access-Token': _binding_token()},
+                json={
+                    'expected_version': _version(CODEX_AUTH),
+                    'value': ROTATED_CODEX_AUTH,
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.json() == {'version': _version(ROTATED_CODEX_AUTH)}
+        assert store.stored
+
+    def test_a_token_of_another_sandbox_is_refused(self):
+        other = _make_sandbox_info('other-sandbox')
+        client, patcher = _sandbox_client(_Sandboxes(other))
+
+        with patcher:
+            response = self._get(client, {'X-Access-Token': _binding_token(other)})
+
+        assert response.status_code == 403
+
+    def test_a_token_minted_for_another_purpose_is_refused(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+        token = _binding_token(audience=JwtAudience.SECRET_LOOKUP)
+
+        with patcher:
+            response = self._get(client, {'X-Access-Token': token})
+
+        assert response.status_code == 401
+
+    def test_a_token_from_before_the_sandbox_resumed_is_refused(self):
+        before = _make_sandbox_info()
+        after = before.model_copy(update={'session_api_key': 'rotated-session-key'})
+        client, patcher = _sandbox_client(_Sandboxes(after))
+
+        with patcher:
+            response = self._get(client, {'X-Access-Token': _binding_token(before)})
+
+        assert response.status_code == 401
+
+    def test_a_paused_sandbox_is_refused(self):
+        paused = _make_sandbox_info().model_copy(
+            update={'status': SandboxStatus.PAUSED}
+        )
+        client, patcher = _sandbox_client(_Sandboxes(paused))
+
+        with patcher:
+            response = self._get(client, {'X-Access-Token': _binding_token(paused)})
+
+        assert response.status_code == 401
+
+    def test_a_binding_stored_with_the_session_key_keeps_working_until_resume(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher:
+            response = self._get(client, {'X-Session-API-Key': SESSION_KEY})
+
+        assert response.status_code == 200
+
+    def test_the_callback_key_loads_the_credential(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher:
+            response = self._get(client, {CALLBACK_KEY_HEADER: CALLBACK_KEY})
+
+        assert response.status_code == 200
+
+    def test_no_credential_is_refused(self):
+        client, patcher = _sandbox_client(_Sandboxes(_make_sandbox_info()))
+
+        with patcher:
+            response = self._get(client, {})
+
+        assert response.status_code == 401

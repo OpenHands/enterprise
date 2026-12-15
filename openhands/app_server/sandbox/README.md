@@ -31,6 +31,29 @@ Since agents can do things that may harm your system, they are typically run ins
 - Multiple sandbox backend support (Docker, Remote, E2B, Kubernetes agent-sandbox, Local)
 - User-scoped sandbox access control
 
+## Sandbox-scoped routes
+
+Routes the sandbox calls itself authenticate the sandbox, not the user, and
+must not need the plaintext session key (a sandbox may hold only its hash):
+
+- `GET /sandboxes/{id}/settings/secrets` and `.../secrets/{name}` (the
+  `LookupSecret` target) take `X-Callback-Key`. A client outside the sandbox
+  (the SDK's `workspace.get_secrets()`) keeps using the session key it got from
+  the app API. A wrong callback key is never rescued by a valid session key, and
+  the two keys are never interchangeable.
+- `GET` and `PUT /sandboxes/{id}/credential-bindings/CODEX_AUTH_JSON` take an
+  `X-Access-Token` that Enterprise signed for the sandbox
+  (`JwtAudience.CODEX_CREDENTIAL_BINDING`). The agent server stores a binding's
+  headers inside the sandbox, and Enterprise keeps only the hash of the callback
+  key, so the binding cannot carry either key. The token names the sandbox and
+  holds a fingerprint of its session key, so it stops working when the sandbox
+  resumes; the resume path re-sends the binding with a new token. A binding
+  stored before this change still sends the session key, which keeps working
+  until then.
+
+Every route checks that the credential belongs to the `{id}` in the path, and
+that the sandbox is RUNNING.
+
 ## Lifecycle
 
 For Docker, E2B and Kubernetes agent-sandbox, the app pauses and deletes
