@@ -29902,6 +29902,23 @@
     "tr": "Bağlanmak için herhangi bir Jira Data Center sorununda @openhands'ten bahsedin ya da hesabınızı şimdi bağlayın.",
     "uk": "Щоб підключитися, згадайте @openhands у будь-якій задачі Jira Data Center або прив'яжіть свій акаунт зараз."
   },
+  "PROJECT_MANAGEMENT$JIRA_DC_OAUTH_CONNECT_PROMPT": {
+    "en": "Sign in to Jira to connect your account. Until you do, OpenHands can't respond to your @openhands mentions on Jira Data Center issues.",
+    "ja": "Jira にサインインしてアカウントを接続してください。接続するまで、OpenHands は Jira Data Center 課題でのあなたの @openhands メンションに応答できません。",
+    "zh-CN": "请登录 Jira 以连接您的账户。在此之前，OpenHands 无法响应您在 Jira Data Center 问题中的 @openhands 提及。",
+    "zh-TW": "請登入 Jira 以連接您的帳戶。在此之前，OpenHands 無法回應您在 Jira Data Center 問題中的 @openhands 提及。",
+    "ko-KR": "Jira에 로그인하여 계정을 연결하세요. 연결하기 전까지 OpenHands는 Jira Data Center 이슈의 @openhands 멘션에 응답할 수 없습니다.",
+    "no": "Logg inn på Jira for å koble til kontoen din. Inntil da kan ikke OpenHands svare på @openhands-omtalene dine i Jira Data Center-saker.",
+    "ar": "سجّل الدخول إلى Jira لربط حسابك. إلى أن تفعل ذلك، لن يتمكن OpenHands من الرد على إشاراتك إلى @openhands في مشكلات Jira Data Center.",
+    "de": "Melde dich bei Jira an, um dein Konto zu verbinden. Bis dahin kann OpenHands nicht auf deine @openhands-Erwähnungen in Jira Data Center-Vorgängen antworten.",
+    "fr": "Connectez-vous à Jira pour lier votre compte. D'ici là, OpenHands ne peut pas répondre à vos mentions @openhands dans les tickets Jira Data Center.",
+    "it": "Accedi a Jira per collegare il tuo account. Fino ad allora, OpenHands non può rispondere alle tue menzioni @openhands nelle issue di Jira Data Center.",
+    "pt": "Entre no Jira para conectar sua conta. Até lá, o OpenHands não pode responder às suas menções @openhands em issues do Jira Data Center.",
+    "es": "Inicia sesión en Jira para conectar tu cuenta. Hasta entonces, OpenHands no puede responder a tus menciones de @openhands en incidencias de Jira Data Center.",
+    "ca": "Inicia la sessió a Jira per connectar el teu compte. Fins aleshores, OpenHands no pot respondre a les teves mencions d'@openhands en incidències de Jira Data Center.",
+    "tr": "Hesabınızı bağlamak için Jira'da oturum açın. O zamana kadar OpenHands, Jira Data Center sorunlarındaki @openhands bahsetmelerinize yanıt veremez.",
+    "uk": "Увійдіть у Jira, щоб підключити свій акаунт. Доки ви цього не зробите, OpenHands не зможе відповідати на ваші згадки @openhands у задачах Jira Data Center."
+  },
   "PROJECT_MANAGEMENT$JIRA_MEMBER_CONFIGURED_PROMPT": {
     "en": "Jira Cloud is connected for your organization. Mention @openhands on a Jira issue to start a conversation. Your Atlassian account email must match your OpenHands email and be visible to 'Anyone' in your Atlassian profile settings.",
     "ja": "Jira Cloud は組織に接続されています。Jira の課題で @openhands にメンションすると会話を開始できます。Atlassian アカウントのメールアドレスが OpenHands のメールアドレスと一致し、Atlassian プロフィール設定で公開範囲が「全員」に設定されている必要があります。",
