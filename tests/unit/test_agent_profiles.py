@@ -1009,7 +1009,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        resolved_id = result.profile_id
         assert resolved_id == pid
 
     def test_stale_pointer_rejects_the_launch(self):
@@ -1035,7 +1035,9 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, resolved_id, revision, _refs, _sandbox, _grouping = result
+        dump = result.settings
+        resolved_id = result.profile_id
+        revision = result.revision
         assert resolved_id == pid
         assert revision == 0
         assert dump['agent_kind'] == 'openhands'
@@ -1070,7 +1072,7 @@ class TestResolveActiveAgentProfile:
         )
 
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump = result.settings
         assert set(dump['mcp_config']) == {'shttp'}
         assert dump['mcp_config']['shttp']['auth'] == {
             'strategy': 'bearer',
@@ -1112,7 +1114,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump = result.settings
         assert dump['llm']['model'] == 'openhands/claude-opus-5'
         assert dump['llm'].get('base_url') is None
 
@@ -1129,7 +1131,7 @@ class TestResolveActiveAgentProfile:
             org, member, {}, None, override_agent_profile_id=pid
         )
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        resolved_id = result.profile_id
         assert resolved_id == pid
 
     def test_skips_a_grouping_strategy_the_deployment_no_longer_knows(self):
@@ -1940,7 +1942,7 @@ class TestProfileSecretScope:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, _id, _revision, refs, _sandbox, _grouping = result
+        refs = result.secret_refs
         assert refs == ['DATADOG_API_KEY']
 
 
@@ -1967,7 +1969,10 @@ class TestPersonalProfileLaunch:
         org, member, pid = self._personal()
         result = self._store()._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        settings, resolved_id, revision, refs, _sandbox, _grouping = result
+        settings = result.settings
+        resolved_id = result.profile_id
+        revision = result.revision
+        refs = result.secret_refs
         assert (resolved_id, revision, refs) == (pid, 0, ['allowed'])
         assert settings['tools'] == []
         assert settings['llm']['model'] == 'gpt-4o'
