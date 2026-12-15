@@ -138,6 +138,7 @@ class ResolvedAgentProfile(NamedTuple):
     profile_id: str
     revision: int
     secret_refs: list[str] | None
+    skill_refs: list[str] | None
     sandbox_spec_id: str | None
     sandbox_grouping_strategy: SandboxGroupingStrategy | None
 
@@ -407,6 +408,7 @@ class SaasSettingsStore(SettingsStore):
             str(profile.id),
             profile.revision,
             profile.secret_refs,
+            getattr(profile, 'skill_refs', None),
             profile.sandbox.spec_id if profile.sandbox is not None else None,
             # A saved strategy this deployment no longer knows is skipped, as
             # a retired sandbox spec is; the launch starts a new sandbox. One
@@ -826,6 +828,7 @@ class SaasSettingsStore(SettingsStore):
                 kwargs['active_agent_profile_id'] = resolved_id
                 kwargs['active_agent_profile_revision'] = resolved.revision
                 kwargs['active_agent_profile_secret_refs'] = resolved.secret_refs
+                kwargs['active_agent_profile_skill_refs'] = resolved.skill_refs
                 kwargs['active_agent_profile_sandbox_spec_id'] = (
                     resolved.sandbox_spec_id
                 )

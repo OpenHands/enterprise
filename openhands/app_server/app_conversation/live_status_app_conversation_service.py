@@ -93,8 +93,10 @@ from openhands.app_server.app_conversation.hook_loader import (
     load_hooks_from_agent_server,
 )
 from openhands.app_server.app_conversation.skill_loader import (
+    authenticate_marketplace_sources,
     azure_devops_user_orgs,
     get_azure_devops_bearer_token,
+    load_skills_from_agent_server,
 )
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
     SQLAppConversationInfoService,
@@ -180,6 +182,9 @@ from openhands.app_server.settings.llm_profiles import (
 from openhands.app_server.settings.marketplace_composition import (
     resolve_registered_marketplaces,
 )
+from openhands.app_server.settings.profile_skill_catalog import (
+    marketplace_skill_registration_id,
+)
 from openhands.app_server.settings.provider_connections import (
     ProviderConnectionNotFoundError,
 )
@@ -210,6 +215,9 @@ from openhands.app_server.utils.import_utils import get_impl
 from openhands.app_server.utils.llm_metadata import (
     get_llm_metadata,
     should_set_litellm_extra_body,
+)
+from openhands.app_server.utils.public_extension_policy import (
+    instance_public_skills_enabled,
 )
 from openhands.app_server.utils.redis_lock import (
     LockError,
@@ -4523,6 +4531,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     )
                 )
 
+        skill_refs = getattr(user, 'active_agent_profile_skill_refs', None)
+
         # --- build AgentSettings and create agent ---------------------------
         resolved_context = user.agent_settings.agent_context or AgentContext()
         # When enterprise persistent memory is enabled, stamp load_memory=True
@@ -4539,6 +4549,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 registered_marketplaces
             ),
         }
+        if skill_refs is not None:
+            agent_context_update.update(
+                skills=[],
+                load_public_skills=False,
+                load_user_skills=False,
+                load_project_skills=False,
+                load_plugin_skills=False,
+            )
         if getattr(user, 'enable_memory_context', False):
             agent_context_update['load_memory'] = True
         configured_agent_settings = user.agent_settings.model_copy(
@@ -4710,7 +4728,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
 
         # --- skills (require remote workspace) ------------------------------
-        if remote_workspace:
+        if skill_refs is not None:
+            if remote_workspace is None:
+                raise RuntimeError('Selected skills require a compatible Cloud sandbox')
+            if remote_workspace:
+                request = await self._load_exact_profile_skills(
+                    request,
+                    sandbox,
+                    remote_workspace,
+                    project_dir,
+                    skill_refs,
+                    effective_disabled_skills(user, disabled_skills),
+                    registered_marketplaces or [],
+                )
+        elif remote_workspace:
             request = await self._load_skills_onto_request(
                 request,
                 sandbox,
@@ -4723,6 +4754,61 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
 
         return request
+
+    async def _load_exact_profile_skills(
+        self,
+        request: StartConversationRequest,
+        sandbox: SandboxInfo,
+        workspace: AsyncRemoteWorkspace,
+        project_dir: str,
+        refs: list[str],
+        disabled_skills: list[str],
+        marketplaces: list[MarketplaceRegistration],
+    ) -> StartConversationRequest:
+        if request.agent is None or request.agent.agent_context is None:
+            return request
+        if not await instance_public_skills_enabled():
+            refs = [ref for ref in refs if not ref.startswith('public:')]
+        requested_registrations = {
+            parts[1]
+            for ref in refs
+            if len(parts := ref.split(':')) == 4 and parts[0] == 'marketplace'
+        }
+        selected_marketplaces = []
+        registration_ids = {}
+        for registration in marketplaces:
+            registration_id = marketplace_skill_registration_id(registration)
+            if registration_id in requested_registrations:
+                selected_marketplaces.append(registration)
+                registration_ids[registration.name] = registration_id
+        await self._configure_marketplace_git_credentials(
+            sandbox, workspace.host, project_dir, selected_marketplaces
+        )
+        registrations = await authenticate_marketplace_sources(
+            selected_marketplaces, self.user_context
+        )
+        skills = await load_skills_from_agent_server(
+            workspace.host,
+            sandbox.session_api_key,
+            project_dir,
+            load_public=False,
+            load_user=False,
+            load_project=False,
+            load_org=False,
+            registered_marketplaces=registrations,
+            load_registered_marketplaces=False,
+            selected_skill_refs=refs,
+            marketplace_ref_ids=registration_ids,
+        )
+        disabled = set(disabled_skills)
+        context = request.agent.agent_context.model_copy(
+            update={'skills': [skill for skill in skills if skill.name not in disabled]}
+        )
+        return request.model_copy(
+            update={
+                'agent': request.agent.model_copy(update={'agent_context': context})
+            }
+        )
 
     async def _resolve_registered_marketplaces(
         self, user: UserInfo

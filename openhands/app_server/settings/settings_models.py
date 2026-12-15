@@ -825,6 +825,7 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_revision',
         'active_agent_profile_scope',
         'active_agent_profile_secret_refs',
+        'active_agent_profile_skill_refs',
         'active_agent_profile_sandbox_spec_id',
         'active_agent_profile_sandbox_grouping_strategy',
         'org_user_managed_mcp_server_names',
@@ -906,6 +907,7 @@ class Settings(BaseModel):
     # only (OHE-3088). Same non-persisted contract as the two fields above.
     active_agent_profile_scope: Literal['personal', 'org'] | None = None
     active_agent_profile_secret_refs: list[str] | None = None
+    active_agent_profile_skill_refs: list[str] | None = None
     # The launched profile's sandbox spec (``AgentProfile.sandbox.spec_id``),
     # taken from the same snapshot as the id/revision above so the new
     # sandbox's spec matches the recorded provenance. Same non-persisted

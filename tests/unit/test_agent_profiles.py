@@ -28,6 +28,7 @@ from openhands.app_server.settings.agent_profiles import (
     AgentProfiles,
 )
 from openhands.app_server.settings.llm_profiles import LLMProfiles
+from openhands.app_server.settings.profile_skill_catalog import ProfileSkillOption
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     Settings,
@@ -2393,10 +2394,49 @@ class TestOrgMcpServerListings:
             with pytest.raises(ValueError, match='resolved Agent-Profile'):
                 await store.store(settings)
 
-    @pytest.mark.asyncio
-    async def test_launch_options_list_personal_and_org_resources(
-        self, async_session_maker, patch_agent_routes, monkeypatch
+    @pytest.mark.parametrize(
+        'flag, scope, detail',
+        [
+            ('false', 'personal', 'not enabled'),
+            ('true', 'org', 'only supported for personal'),
+        ],
+    )
+    @pytest.mark.parametrize('skill_refs', [[], ['public:review']])
+    async def test_skill_refs_save_guard(
+        self, monkeypatch, flag, scope, detail, skill_refs
     ):
+        monkeypatch.setenv('ENABLE_AGENT_PROFILE_SKILL_ALLOWLIST', flag)
+        with pytest.raises(HTTPException) as exc:
+            await save_agent_profile(
+                name='reviewer',
+                body={'llm_profile_ref': 'Default', 'skill_refs': skill_refs},
+                scope=scope,
+                effective_org_id=ORG_ID,
+                user_id=str(USER_ID),
+            )
+        assert exc.value.status_code == 422
+        assert detail in exc.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('skill_selection', [False, True])
+    async def test_launch_options_list_personal_and_org_resources(
+        self, async_session_maker, patch_agent_routes, monkeypatch, skill_selection
+    ):
+        monkeypatch.setenv(
+            'ENABLE_AGENT_PROFILE_SKILL_ALLOWLIST', str(int(skill_selection))
+        )
+        skill = ProfileSkillOption(
+            id='public:review',
+            name='review',
+            description='Reviewer',
+            source='public',
+            scope='instance',
+        )
+        catalog = AsyncMock(return_value=[skill])
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.list_profile_skill_options', catalog
+        )
+        user_context = MagicMock()
         org_id = patch_agent_routes
         uid = str(USER_ID)
         await _set_org_mcp_servers(async_session_maker, org_id, ORG_LISTINGS)
@@ -2447,9 +2487,27 @@ class TestOrgMcpServerListings:
         )
 
         options = await get_agent_profile_launch_options(
-            effective_org_id=org_id, user_id=uid, settings=settings
+            effective_org_id=org_id,
+            user_id=uid,
+            settings=settings,
+            user_context=user_context,
         )
 
+        assert options.capabilities.can_select_skills is skill_selection
+        if skill_selection:
+            catalog.assert_awaited_once_with(user_context)
+            assert options.model_dump(mode='json')['skills'] == [
+                {
+                    'id': 'public:review',
+                    'name': 'review',
+                    'description': 'Reviewer',
+                    'source': 'public',
+                    'scope': 'instance',
+                }
+            ]
+        else:
+            catalog.assert_not_called()
+            assert options.skills == []
         assert sorted((p.name, p.scope, p.editable) for p in options.llm_profiles) == [
             ('Default', 'org', False),
             ('Team Claude', 'org', False),
