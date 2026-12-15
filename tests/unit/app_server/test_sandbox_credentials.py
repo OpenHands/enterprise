@@ -28,6 +28,7 @@ from openhands.app_server.sandbox.sandbox_store import (
 from openhands.app_server.sandbox.session_auth import (
     validate_sandbox_credentials,
     validate_sandbox_record_credentials,
+    validate_sandbox_refresh_credentials,
     validate_session_key,
 )
 
@@ -355,3 +356,60 @@ class TestValidateSandboxCredentialsRuntimeCost:
             await _status_of(validate_sandbox_credentials(None, 'session-keyed'))
 
         assert service.runtime_lookups == 0
+
+
+@pytest.mark.asyncio
+class TestValidateSandboxRefreshCredentials:
+    async def test_accepts_the_callback_key(self):
+        with _install(KEYED, LEGACY):
+            info = await validate_sandbox_refresh_credentials('callback-keyed', None)
+
+        assert info.id == 'sbx-keyed'
+
+    async def test_accepts_the_session_key_of_a_sandbox_with_a_callback_key(self):
+        with _install(KEYED, LEGACY):
+            info = await validate_sandbox_refresh_credentials(None, 'session-keyed')
+
+        assert info.id == 'sbx-keyed'
+
+    async def test_accepts_the_session_key_of_a_sandbox_without_a_callback_key(self):
+        with _install(KEYED, LEGACY):
+            info = await validate_sandbox_refresh_credentials(None, 'session-legacy')
+
+        assert info.id == 'sbx-legacy'
+
+    async def test_a_wrong_callback_key_is_not_rescued_by_a_valid_session_key(self):
+        with _install(KEYED, LEGACY):
+            assert (
+                await _status_of(
+                    validate_sandbox_refresh_credentials('wrong', 'session-keyed')
+                )
+                == 401
+            )
+
+    async def test_the_callback_key_is_not_accepted_as_a_session_key(self):
+        with _install(KEYED, LEGACY):
+            assert (
+                await _status_of(
+                    validate_sandbox_refresh_credentials(None, 'callback-keyed')
+                )
+                == 401
+            )
+
+    @pytest.mark.parametrize('keys', [(None, None), ('', ''), (None, '')])
+    async def test_rejects_a_request_without_credentials(self, keys):
+        with _install(KEYED, LEGACY):
+            assert await _status_of(validate_sandbox_refresh_credentials(*keys)) == 401
+
+    @pytest.mark.parametrize(
+        'keys', [('callback-keyed', None), (None, 'session-keyed')]
+    )
+    async def test_rejects_a_sandbox_that_is_not_running(self, keys):
+        paused = _Sandbox(
+            'sbx-keyed',
+            session_key='session-keyed',
+            callback_key='callback-keyed',
+            status=SandboxStatus.PAUSED,
+        )
+        with _install(paused):
+            assert await _status_of(validate_sandbox_refresh_credentials(*keys)) == 401

@@ -29,13 +29,8 @@ from server.routes.api_keys import get_managed_llm_key_for_sandbox
 ORG_ID = uuid4()
 
 
-def _request() -> Request:
-    return Request(
-        {
-            'type': 'http',
-            'headers': [(b'x-session-api-key', b'sess-abc')],
-        }
-    )
+def _request(header: bytes = b'x-session-api-key', value: bytes = b'sess-abc'):
+    return Request({'type': 'http', 'headers': [(header, value)]})
 
 
 def _sandbox(user_id: str | None):
@@ -54,7 +49,7 @@ async def test_returns_key_as_plain_text_when_available():
     resolve = AsyncMock(return_value='the-managed-key')
     with (
         patch(
-            'server.routes.api_keys.validate_session_key',
+            'server.routes.api_keys.validate_sandbox_refresh_credentials',
             new=AsyncMock(return_value=_sandbox('user-1')),
         ),
         patch('server.routes.api_keys.get_user_auth_for_sandbox', new=AsyncMock()),
@@ -76,7 +71,7 @@ async def test_returns_404_when_no_managed_key():
     resolve = AsyncMock(return_value=None)
     with (
         patch(
-            'server.routes.api_keys.validate_session_key',
+            'server.routes.api_keys.validate_sandbox_refresh_credentials',
             new=AsyncMock(return_value=_sandbox('user-1')),
         ),
         patch('server.routes.api_keys.get_user_auth_for_sandbox', new=AsyncMock()),
@@ -97,7 +92,7 @@ async def test_returns_500_when_resolve_raises():
     resolve = AsyncMock(side_effect=RuntimeError('boom'))
     with (
         patch(
-            'server.routes.api_keys.validate_session_key',
+            'server.routes.api_keys.validate_sandbox_refresh_credentials',
             new=AsyncMock(return_value=_sandbox('user-1')),
         ),
         patch('server.routes.api_keys.get_user_auth_for_sandbox', new=AsyncMock()),
@@ -116,7 +111,7 @@ async def test_returns_500_when_resolve_raises():
 async def test_propagates_invalid_session_key_401():
     """An invalid/missing session key from validate_session_key stays a 401."""
     with patch(
-        'server.routes.api_keys.validate_session_key',
+        'server.routes.api_keys.validate_sandbox_refresh_credentials',
         new=AsyncMock(
             side_effect=HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -128,3 +123,24 @@ async def test_propagates_invalid_session_key_401():
             await get_managed_llm_key_for_sandbox(_request())
 
     assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.asyncio
+async def test_passes_the_callback_key_to_authentication():
+    validate = AsyncMock(return_value=_sandbox('user-1'))
+    with (
+        patch(
+            'server.routes.api_keys.validate_sandbox_refresh_credentials', new=validate
+        ),
+        patch('server.routes.api_keys.get_user_auth_for_sandbox', new=AsyncMock()),
+        patch(
+            'server.routes.api_keys.SaasSettingsStore.get_instance',
+            new=_get_instance(AsyncMock(return_value='the-managed-key')),
+        ),
+    ):
+        response = await get_managed_llm_key_for_sandbox(
+            _request(b'x-callback-key', b'cb-abc')
+        )
+
+    assert response.body == b'the-managed-key'
+    validate.assert_awaited_once_with('cb-abc', None)

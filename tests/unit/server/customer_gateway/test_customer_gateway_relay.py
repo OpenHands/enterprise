@@ -379,7 +379,7 @@ async def test_model_not_permitted_for_member():
     )
 
 
-async def _token_endpoint(sandbox_or_exc, gw=GW, pv=None):
+async def _token_endpoint(sandbox_or_exc, gw=GW, pv=None, headers=None, validate=None):
     pv = pv or AsyncMock(return_value=5)
     app = FastAPI()
     app.include_router(routes.build_router())
@@ -389,7 +389,7 @@ async def _token_endpoint(sandbox_or_exc, gw=GW, pv=None):
         else AsyncMock(return_value=sandbox_or_exc)
     )
     with (
-        patch.object(routes, 'validate_session_key', v),
+        patch.object(routes, 'validate_sandbox_refresh_credentials', validate or v),
         patch.object(
             service.CustomerGatewayStore,
             'get_enabled_org_gateway',
@@ -401,7 +401,8 @@ async def _token_endpoint(sandbox_or_exc, gw=GW, pv=None):
             transport=httpx.ASGITransport(app=app), base_url='http://app'
         ) as c:
             return await c.get(
-                '/api/customer-gateway/token', headers={'X-Session-API-Key': 'sess'}
+                '/api/customer-gateway/token',
+                headers=headers or {'X-Session-API-Key': 'sess'},
             )
 
 
@@ -415,6 +416,13 @@ async def test_token_endpoint_mints_sandbox_bound_token_not_key():
         'sb1',
         5,
     )
+
+
+async def test_token_endpoint_authenticates_with_the_callback_key():
+    validate = AsyncMock(return_value=SimpleNamespace(**SB))
+    r = await _token_endpoint(None, headers={'X-Callback-Key': 'cb'}, validate=validate)
+    assert r.status_code == 200
+    validate.assert_awaited_once_with('cb', None)
 
 
 async def test_token_endpoint_denials():
@@ -432,7 +440,7 @@ async def test_token_endpoint_denials():
 def _assert_no_store(r):
     assert r.headers['cache-control'] == 'no-store, private'
     assert r.headers['pragma'] == 'no-cache'
-    assert r.headers['vary'] == 'X-Session-API-Key'
+    assert r.headers['vary'] == 'X-Session-API-Key, X-Callback-Key'
 
 
 async def test_token_endpoint_responses_are_never_cacheable():
