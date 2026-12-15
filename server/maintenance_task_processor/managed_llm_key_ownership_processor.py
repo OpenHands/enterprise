@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from uuid import UUID
 
-import httpx
 from pydantic import BaseModel
 
 from openhands.app_server.settings.settings_models import (
@@ -119,20 +118,7 @@ class ManagedLlmKeyOwnershipProcessor(MaintenanceTaskProcessor):
                         skipped += 1
                         continue
 
-                    try:
-                        config = self._effective_managed_key_config(org, member)
-                    except Exception:
-                        logger.warning(
-                            'managed_llm_key_ownership_repair_skipped_invalid_settings',
-                            exc_info=True,
-                            extra={
-                                'org_id': target.org_id,
-                                'user_id': target.user_id,
-                            },
-                        )
-                        await session.rollback()
-                        skipped += 1
-                        continue
+                    config = self._effective_managed_key_config(org, member)
                     if (
                         org._llm_api_key
                         or member.has_custom_llm_api_key
@@ -172,29 +158,12 @@ class ManagedLlmKeyOwnershipProcessor(MaintenanceTaskProcessor):
                         target.org_id,
                     )
                     await LiteLlmManager.delete_key_by_alias_strict(key_alias=key_alias)
-                    try:
-                        new_key = await LiteLlmManager.generate_key(
-                            target.user_id,
-                            target.org_id,
-                            key_alias,
-                            {'type': 'openhands'} if config.openhands_type else None,
-                        )
-                    except httpx.HTTPStatusError as exc:
-                        if (
-                            exc.response.status_code == 400
-                            and 'Unable to find team object' in exc.response.text
-                        ):
-                            logger.warning(
-                                'managed_llm_key_ownership_repair_skipped_no_team',
-                                extra={
-                                    'org_id': target.org_id,
-                                    'user_id': target.user_id,
-                                },
-                            )
-                            await session.rollback()
-                            skipped += 1
-                            continue
-                        raise
+                    new_key = await LiteLlmManager.generate_key(
+                        target.user_id,
+                        target.org_id,
+                        key_alias,
+                        {'type': 'openhands'} if config.openhands_type else None,
+                    )
                     if not await LiteLlmManager.verify_existing_key_strict(
                         new_key,
                         target.user_id,

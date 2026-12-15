@@ -1,7 +1,6 @@
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-import httpx
 import pytest
 from sqlalchemy import select
 
@@ -470,123 +469,6 @@ async def test_processor_retries_when_generated_key_fails_ownership_verification
     assert member is not None
     assert member.managed_llm_key_ownership_version == 0
     assert member.llm_api_key.get_secret_value() == 'wrong-owner-key'
-
-
-async def _run_single_member_repair(
-    async_session_maker,
-    *,
-    org_settings: dict,
-    member_diff: dict | None = None,
-    generate_key: AsyncMock | None = None,
-):
-    org_id = uuid4()
-    user_id = uuid4()
-    async with async_session_maker() as session:
-        role = Role(name=f'key-repair-skip-{uuid4()}', rank=1)
-        session.add(role)
-        await session.flush()
-        session.add(
-            Org(
-                id=org_id, name=f'key-repair-skip-{org_id}', agent_settings=org_settings
-            )
-        )
-        await session.flush()
-        await _create_member(
-            session,
-            org_id=org_id,
-            user_id=user_id,
-            role_id=role.id,
-            key='stored-key',
-            agent_settings_diff=member_diff,
-        )
-        await session.commit()
-
-    processor = ManagedLlmKeyOwnershipProcessor(
-        targets=[ManagedLlmKeyOwnershipTarget(org_id=str(org_id), user_id=str(user_id))]
-    )
-    module = 'server.maintenance_task_processor.managed_llm_key_ownership_processor'
-    with (
-        patch(f'{module}.a_session_maker', async_session_maker),
-        patch(
-            f'{module}.LiteLlmManager.verify_existing_key_strict',
-            AsyncMock(return_value=False),
-        ),
-        patch(f'{module}.LiteLlmManager.delete_key_by_alias_strict', AsyncMock()),
-        patch(f'{module}.LiteLlmManager.generate_key', generate_key or AsyncMock()),
-    ):
-        result = await processor(_task())
-
-    async with async_session_maker() as session:
-        member = await session.get(OrgMember, {'org_id': org_id, 'user_id': user_id})
-    assert member is not None
-    return result, member
-
-
-@pytest.mark.asyncio
-async def test_processor_skips_member_whose_settings_have_no_model(
-    async_session_maker,
-):
-    generate_key = AsyncMock()
-    result, member = await _run_single_member_repair(
-        async_session_maker,
-        org_settings={'agent_kind': 'openhands', 'llm': {'model': 'openhands/m'}},
-        member_diff={'llm': {'model': ''}},
-        generate_key=generate_key,
-    )
-
-    assert result['error_count'] == 0
-    assert result['skipped'] == 1
-    generate_key.assert_not_awaited()
-    assert member.managed_llm_key_ownership_version == 0
-    assert member.llm_api_key.get_secret_value() == 'stored-key'
-
-
-@pytest.mark.asyncio
-async def test_processor_skips_member_whose_litellm_team_is_missing(
-    async_session_maker,
-):
-    response = httpx.Response(
-        400,
-        json={'error': {'message': 'Unable to find team object in database.'}},
-        request=httpx.Request('POST', 'https://llm-proxy.test/key/generate'),
-    )
-    result, member = await _run_single_member_repair(
-        async_session_maker,
-        org_settings={'agent_kind': 'openhands', 'llm': {'model': 'openhands/m'}},
-        generate_key=AsyncMock(
-            side_effect=httpx.HTTPStatusError(
-                'Bad Request', request=response.request, response=response
-            )
-        ),
-    )
-
-    assert result['error_count'] == 0
-    assert result['skipped'] == 1
-    assert member.managed_llm_key_ownership_version == 0
-    assert member.llm_api_key.get_secret_value() == 'stored-key'
-
-
-@pytest.mark.asyncio
-async def test_processor_still_fails_on_other_key_generation_errors(
-    async_session_maker,
-):
-    response = httpx.Response(
-        500,
-        text='boom',
-        request=httpx.Request('POST', 'https://llm-proxy.test/key/generate'),
-    )
-    result, member = await _run_single_member_repair(
-        async_session_maker,
-        org_settings={'agent_kind': 'openhands', 'llm': {'model': 'openhands/m'}},
-        generate_key=AsyncMock(
-            side_effect=httpx.HTTPStatusError(
-                'Server Error', request=response.request, response=response
-            )
-        ),
-    )
-
-    assert result['error_count'] == 1
-    assert member.managed_llm_key_ownership_version == 0
 
 
 @pytest.mark.asyncio
