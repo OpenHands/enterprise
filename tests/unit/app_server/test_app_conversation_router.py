@@ -50,6 +50,7 @@ from openhands.app_server.app_conversation.app_conversation_router import (
     add_conversation_secrets,
     batch_get_app_conversations,
     count_app_conversations,
+    download_conversation_file,
     export_conversation,
     get_conversation_git_changes,
     get_conversation_git_diff,
@@ -3348,6 +3349,221 @@ class TestReadConversationFile:
 
         assert result == '# Plan'
         assert workspace_type.call_args.kwargs['working_dir'] == '/workspace/project'
+
+
+PNG_BYTES = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd'
+
+
+class _FakeRemoteWorkspace:
+    """Stands in for the runtime: writes ``files[path]`` to the destination as
+    raw bytes, exactly like ``AsyncRemoteWorkspace.file_download``."""
+
+    def __init__(self, files):
+        self.files = files
+        self.requested = []
+
+    async def file_download(self, source_path, destination_path):
+        self.requested.append(source_path)
+        if source_path not in self.files:
+            return SimpleNamespace(success=False)
+        with open(destination_path, 'wb') as f:
+            f.write(self.files[source_path])
+        return SimpleNamespace(success=True)
+
+
+@pytest.mark.asyncio
+class TestBinarySafeConversationFile:
+    """``/file`` is text-only; ``/file/download`` must return bytes unchanged."""
+
+    def _services(self, sandbox_status=SandboxStatus.RUNNING, exposed=True):
+        conv_id = uuid4()
+        conv = MagicMock(
+            id=conv_id,
+            sandbox_id='sandbox-1',
+            selected_repository=None,
+            git_provider=None,
+            tags={},
+            additional_repositories=[],
+        )
+        sandbox = MagicMock(status=sandbox_status, sandbox_spec_id='spec-1')
+        sandbox.session_api_key = 'sess-key'
+        url = MagicMock()
+        url.name = AGENT_SERVER
+        url.url = 'http://localhost:8000'
+        sandbox.exposed_urls = [url] if exposed else []
+        spec = MagicMock(working_dir='/workspace')
+
+        app_service = MagicMock()
+        app_service.get_app_conversation = AsyncMock(return_value=conv)
+        sb_service = MagicMock()
+        sb_service.get_sandbox = AsyncMock(return_value=sandbox)
+        spec_service = MagicMock()
+        spec_service.resolve_existing_sandbox_spec = AsyncMock(return_value=spec)
+        return conv_id, {
+            'app_conversation_service': app_service,
+            'sandbox_service': sb_service,
+            'sandbox_spec_service': spec_service,
+        }
+
+    @staticmethod
+    def _patch_workspace(workspace):
+        return patch(
+            'openhands.app_server.app_conversation.app_conversation_router.'
+            'AsyncRemoteWorkspace',
+            return_value=workspace,
+        )
+
+    async def test_download_returns_binary_bytes_unchanged(self):
+        conv_id, services = self._services()
+        workspace = _FakeRemoteWorkspace({'/workspace/x.png': PNG_BYTES})
+
+        with self._patch_workspace(workspace):
+            response = await download_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/x.png', **services
+            )
+
+        assert response.body == PNG_BYTES
+        assert response.media_type == 'image/png'
+        assert response.headers['content-disposition'].startswith('inline')
+        assert response.headers['x-content-type-options'] == 'nosniff'
+
+    async def test_download_serves_pdf_inline(self):
+        conv_id, services = self._services()
+        pdf = b'%PDF-1.7\n%\xe2\xe3\xcf\xd3\n'
+        workspace = _FakeRemoteWorkspace({'/workspace/r.pdf': pdf})
+
+        with self._patch_workspace(workspace):
+            response = await download_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/r.pdf', **services
+            )
+
+        assert response.body == pdf
+        assert response.media_type == 'application/pdf'
+        assert response.headers['content-disposition'].startswith('inline')
+
+    async def test_download_forces_attachment_for_active_content(self):
+        conv_id, services = self._services()
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>'
+        workspace = _FakeRemoteWorkspace({'/workspace/a.svg': svg})
+
+        with self._patch_workspace(workspace):
+            response = await download_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/a.svg', **services
+            )
+
+        assert response.headers['content-disposition'].startswith('attachment')
+        assert response.headers['content-security-policy'] == 'sandbox'
+
+    async def test_download_unknown_extension_is_octet_stream_attachment(self):
+        conv_id, services = self._services()
+        workspace = _FakeRemoteWorkspace({'/workspace/blob.zzz': b'\x00\xff'})
+
+        with self._patch_workspace(workspace):
+            response = await download_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/blob.zzz', **services
+            )
+
+        assert response.media_type == 'application/octet-stream'
+        assert response.headers['content-disposition'].startswith('attachment')
+
+    async def test_download_missing_file_is_404(self):
+        conv_id, services = self._services()
+        workspace = _FakeRemoteWorkspace({})
+
+        with self._patch_workspace(workspace):
+            with pytest.raises(HTTPException) as exc:
+                await download_conversation_file(
+                    conversation_id=conv_id, file_path='/workspace/nope.png', **services
+                )
+
+        assert exc.value.status_code == 404
+
+    async def test_download_stopped_sandbox_is_409(self):
+        conv_id, services = self._services(sandbox_status=SandboxStatus.PAUSED)
+
+        with pytest.raises(HTTPException) as exc:
+            await download_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/x.png', **services
+            )
+
+        assert exc.value.status_code == 409
+
+    async def test_download_without_agent_server_is_503(self):
+        conv_id, services = self._services(exposed=False)
+
+        with pytest.raises(HTTPException) as exc:
+            await download_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/x.png', **services
+            )
+
+        assert exc.value.status_code == 503
+
+    async def test_download_unknown_conversation_is_404(self):
+        conv_id, services = self._services()
+        services['app_conversation_service'].get_app_conversation = AsyncMock(
+            return_value=None
+        )
+
+        with pytest.raises(HTTPException) as exc:
+            await download_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/x.png', **services
+            )
+
+        assert exc.value.status_code == 404
+
+    async def test_download_file_over_size_limit_is_413(self):
+        conv_id, services = self._services()
+        workspace = _FakeRemoteWorkspace({'/workspace/big.png': PNG_BYTES})
+
+        with (
+            self._patch_workspace(workspace),
+            patch(
+                'openhands.app_server.app_conversation.app_conversation_router.'
+                'MAX_CONVERSATION_FILE_DOWNLOAD_BYTES',
+                len(PNG_BYTES) - 1,
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await download_conversation_file(
+                    conversation_id=conv_id, file_path='/workspace/big.png', **services
+                )
+
+        assert exc.value.status_code == 413
+
+    async def test_download_outside_workspace_is_404(self):
+        conv_id, services = self._services()
+        workspace = _FakeRemoteWorkspace({'/etc/passwd': b'root'})
+
+        with self._patch_workspace(workspace):
+            with pytest.raises(HTTPException) as exc:
+                await download_conversation_file(
+                    conversation_id=conv_id, file_path='/etc/passwd', **services
+                )
+
+        assert exc.value.status_code == 404
+        assert workspace.requested == []
+
+    async def test_file_endpoint_still_returns_empty_for_binary(self):
+        conv_id, services = self._services()
+        workspace = _FakeRemoteWorkspace({'/workspace/x.png': PNG_BYTES})
+
+        with self._patch_workspace(workspace):
+            result = await read_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/x.png', **services
+            )
+
+        assert result == ''
+
+    async def test_file_endpoint_still_returns_text(self):
+        conv_id, services = self._services()
+        workspace = _FakeRemoteWorkspace({'/workspace/a.txt': 'héllo'.encode()})
+
+        with self._patch_workspace(workspace):
+            result = await read_conversation_file(
+                conversation_id=conv_id, file_path='/workspace/a.txt', **services
+            )
+
+        assert result == 'héllo'
 
 
 class TestFinalizeSandboxDelete:
