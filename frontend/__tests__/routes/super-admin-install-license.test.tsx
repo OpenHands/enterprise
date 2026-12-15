@@ -79,6 +79,12 @@ describe("super admin install license step", () => {
       source: null,
       kind: null,
       key_hint: null,
+      last_checked_at: null,
+      last_check_succeeded: null,
+      type: null,
+      license_ends_at: null,
+      features: null,
+      limits: null,
     });
   });
 
@@ -136,6 +142,12 @@ describe("super admin install license step", () => {
         source: "saved",
         kind: "key",
         key_hint: "ohe_lic_AbCd1234",
+        last_checked_at: null,
+        last_check_succeeded: null,
+        type: null,
+        license_ends_at: null,
+        features: null,
+        limits: null,
       });
     await renderLicenseStep();
 
@@ -161,6 +173,12 @@ describe("super admin install license step", () => {
       source: "saved",
       kind: "key",
       key_hint: "ohe_lic_AbCd1234",
+      last_checked_at: null,
+      last_check_succeeded: null,
+      type: null,
+      license_ends_at: null,
+      features: null,
+      limits: null,
     });
     let resolveStatus: (value: LicenseStatus) => void = () => {};
     vi.spyOn(licenseService, "getStatus").mockReturnValue(
@@ -199,6 +217,12 @@ describe("super admin install license step", () => {
       source: "saved",
       kind: "key",
       key_hint: "ohe_lic_AbCd1234",
+      last_checked_at: null,
+      last_check_succeeded: null,
+      type: null,
+      license_ends_at: null,
+      features: null,
+      limits: null,
     } as const;
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(
       createMockWebClientConfig({ app_mode: "saas" }),

@@ -303,6 +303,11 @@ def license_app(monkeypatch, signer, async_session_maker) -> FastAPI:
     return app
 
 
+def _identity(body: dict) -> dict:
+    """Which license is set, without what it grants."""
+    return {key: body[key] for key in ('source', 'kind', 'key_hint')}
+
+
 def _client(app: FastAPI) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
 
@@ -315,7 +320,11 @@ async def test_no_license_is_configured_before_one_is_saved(license_app):
 
     # Assert
     assert response.status_code == 200
-    assert response.json() == {'source': None, 'kind': None, 'key_hint': None}
+    assert _identity(response.json()) == {
+        'source': None,
+        'kind': None,
+        'key_hint': None,
+    }
 
 
 @pytest.mark.usefixtures('super_admin')
@@ -328,8 +337,8 @@ async def test_a_saved_license_key_is_the_configured_license(license_app):
     # Assert
     expected = {'source': 'saved', 'kind': 'key', 'key_hint': 'ohe_lic_AbCd1234'}
     assert saved.status_code == 200
-    assert saved.json() == expected
-    assert shown.json() == expected
+    assert _identity(saved.json()) == expected
+    assert _identity(shown.json()) == expected
 
 
 @pytest.mark.usefixtures('super_admin')
@@ -347,7 +356,11 @@ async def test_a_saved_offline_license_replaces_the_saved_key(license_app, signe
 
     # Assert
     assert saved.status_code == 200
-    assert shown.json() == {'source': 'saved', 'kind': 'offline', 'key_hint': None}
+    assert _identity(shown.json()) == {
+        'source': 'saved',
+        'kind': 'offline',
+        'key_hint': None,
+    }
 
 
 @pytest.mark.usefixtures('super_admin')
@@ -396,7 +409,7 @@ async def test_a_license_in_the_environment_cannot_be_replaced(
 
     # Assert
     assert saved.status_code == 409
-    assert shown.json() == {
+    assert _identity(shown.json()) == {
         'source': 'environment',
         'kind': 'key',
         'key_hint': 'ohe_lic_EnvKey12',
@@ -481,3 +494,163 @@ async def test_status_picks_up_a_license_saved_on_another_replica(
 
     # Assert
     assert status.json()['state'] == 'valid'
+
+
+def _failing_service(signer: Signer, **config) -> LicenseService:
+    """A service whose Customer Center answers 500 after the first check."""
+    answers = iter([200])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if next(answers, 500) == 200:
+            return httpx.Response(200, json=signer.sign(valid_payload()))
+        return httpx.Response(500)
+
+    return LicenseService(
+        LicenseConfig(
+            enforcement_enabled=True,
+            license_key=LICENSE_KEY,
+            license_server_url='https://cc.example',
+            check_interval_seconds=1800,
+            **config,
+        ),
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+        clock=lambda: NOW,
+    )
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_the_license_lists_its_last_check_and_what_it_grants(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    service = _service(signer, valid_payload())
+    await service.check_now()
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.get('/api/license')
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 200
+    assert body['last_checked_at'].startswith('2026-11-01T12:00:00')
+    assert body['last_check_succeeded'] is True
+    assert body['type'] == 'trial'
+    assert body['license_ends_at'].startswith('2026-11-11T12:00:00')
+    assert body['features'] == {'sso': True, 'worklogs': False}
+    assert body['limits'] == {
+        'users': 10,
+        'orgs': None,
+        'conversations': 5000,
+        'sandboxes': None,
+    }
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_refresh_checks_customer_center_at_once(license_app, monkeypatch, signer):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    service = _service(signer, valid_payload())
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 200
+    assert body['last_check_succeeded'] is True
+    assert body['last_checked_at'].startswith('2026-11-01T12:00:00')
+    assert body['features']['sso'] is True
+    assert service.status().state == 'valid'
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_a_failed_refresh_reports_the_failure_and_keeps_the_last_answer(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    service = _failing_service(signer)
+    await service.check_now()
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 200
+    assert body['last_check_succeeded'] is False
+    assert body['last_checked_at'] is not None
+    assert body['features'] == {'sso': True, 'worklogs': False}
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_an_offline_license_has_no_customer_center_check(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    contents = json.dumps(signer.sign(offline_payload()))
+    monkeypatch.setenv('OPENHANDS_OFFLINE_LICENSE', contents)
+    service = _service(
+        signer,
+        None,
+        license_key=None,
+        offline_license=contents,
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 200
+    assert body['kind'] == 'offline'
+    assert body['last_checked_at'] is None
+    assert body['last_check_succeeded'] is None
+    assert body['type'] == 'paid'
+    assert body['license_ends_at'].startswith('2026-12-01T12:00:00')
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_refresh_without_a_license_is_refused(license_app, monkeypatch, signer):
+    # Arrange
+    service = _service(
+        signer, None, config_loader=load_license_config, license_key=None
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    assert response.status_code == 409
+
+
+async def test_only_a_super_admin_can_refresh_the_license(license_app):
+    # Act
+    with (
+        patch(
+            'server.auth.authorization.get_user_org_role',
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            'server.auth.authorization.get_user_super_role',
+            AsyncMock(return_value=None),
+        ),
+    ):
+        async with _client(license_app) as client:
+            response = await client.post('/api/license/refresh')
+
+    # Assert
+    assert response.status_code == 403

@@ -59,6 +59,12 @@ describe("SuperAdminLicense", () => {
       source: null,
       kind: null,
       key_hint: null,
+      last_checked_at: null,
+      last_check_succeeded: null,
+      type: null,
+      license_ends_at: null,
+      features: null,
+      limits: null,
     });
     vi.spyOn(licenseService, "getStatus").mockResolvedValue({
       state: "disabled",

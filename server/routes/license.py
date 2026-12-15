@@ -125,6 +125,14 @@ async def get_license_usage(
     )
 
 
+class LicenseLimitsResponse(BaseModel):
+    # None means unlimited.
+    users: int | None = None
+    orgs: int | None = None
+    conversations: int | None = None
+    sandboxes: int | None = None
+
+
 class ConfiguredLicenseResponse(BaseModel):
     """The license this install uses, without its secret parts."""
 
@@ -134,6 +142,16 @@ class ConfiguredLicenseResponse(BaseModel):
     kind: Literal['key', 'offline'] | None = None
     # The start of the license key, as Customer Center shows it.
     key_hint: str | None = None
+    # When this process last checked the license with Customer Center, and
+    # whether the check got a trusted answer. Both are None for an offline
+    # license, which never calls Customer Center, and before the first check.
+    last_checked_at: datetime | None = None
+    last_check_succeeded: bool | None = None
+    # What the license grants. These are None unless the license is valid.
+    type: str | None = None
+    license_ends_at: datetime | None = None
+    features: LicenseFeaturesResponse | None = None
+    limits: LicenseLimitsResponse | None = None
 
 
 class LicenseUpdate(BaseModel):
@@ -145,6 +163,23 @@ class LicenseUpdate(BaseModel):
     )
 
 
+def _license_details() -> ConfiguredLicenseResponse:
+    """The last check and what the license grants, from the license service."""
+    service = get_license_service()
+    current = service.status()
+    details = ConfiguredLicenseResponse()
+    if not service.config.offline and current.last_checked_at is not None:
+        details.last_checked_at = current.last_checked_at
+        details.last_check_succeeded = current.last_error is None
+    payload = current.valid_payload
+    if payload is not None:
+        details.type = payload.type
+        details.license_ends_at = payload.license_ends_at
+        details.features = LicenseFeaturesResponse(**payload.features.model_dump())
+        details.limits = LicenseLimitsResponse(**payload.limits.model_dump())
+    return details
+
+
 async def _configured_license() -> ConfiguredLicenseResponse:
     config = await load_license_config()
     if not config.configured:
@@ -152,11 +187,14 @@ async def _configured_license() -> ConfiguredLicenseResponse:
     source: Literal['environment', 'saved'] = (
         'environment' if LicenseConfig.from_env().configured else 'saved'
     )
+    response = _license_details()
+    response.source = source
     if config.offline or config.license_key is None:
-        return ConfiguredLicenseResponse(source=source, kind='offline')
-    return ConfiguredLicenseResponse(
-        source=source, kind='key', key_hint=config.license_key[:KEY_HINT_LENGTH]
-    )
+        response.kind = 'offline'
+    else:
+        response.kind = 'key'
+        response.key_hint = config.license_key[:KEY_HINT_LENGTH]
+    return response
 
 
 @license_router.get('', response_model=ConfiguredLicenseResponse)
@@ -164,6 +202,33 @@ async def get_license(
     _: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> ConfiguredLicenseResponse:
     """The license this install uses. Requires ``MANAGE_SUPER_ADMINS``."""
+    service = get_license_service()
+    # A Super Admin may have saved a license on another replica.
+    if await service.reload():
+        await service.check_now()
+    return await _configured_license()
+
+
+@license_router.post('/refresh', response_model=ConfiguredLicenseResponse)
+async def refresh_license(
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> ConfiguredLicenseResponse:
+    """Check the license with Customer Center now, without waiting for the next
+    scheduled check. Requires ``MANAGE_SUPER_ADMINS``.
+
+    A check that fails is not an HTTP error. The answer has
+    ``last_check_succeeded`` false, and the install keeps its last trusted
+    answer. This refreshes the replica that gets the request.
+    """
+    service = get_license_service()
+    await service.reload()
+    if not service.config.configured:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='This install has no license to refresh.',
+        )
+    await service.check_now()
+    logger.info('admin:license:refresh', extra={'caller_user_id': caller_user_id})
     return await _configured_license()
 
 

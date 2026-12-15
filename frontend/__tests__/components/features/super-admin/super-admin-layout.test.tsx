@@ -121,7 +121,9 @@ function renderSuperAdmin(
 
 describe("SuperAdminLayout", () => {
   beforeEach(() => {
-    mockMe.data = { permissions: ["manage_super_admins", "create_organization"] };
+    mockMe.data = {
+      permissions: ["manage_super_admins", "create_organization"],
+    };
     mockMe.isLoading = false;
     mockMe.isPending = false;
     mockConfig.data = { feature_flags: { enable_super_admin: true } };
@@ -213,6 +215,12 @@ describe("SuperAdminLayout", () => {
       source: "saved",
       kind: "key",
       key_hint: "ohe_lic_AbCd1234",
+      last_checked_at: null,
+      last_check_succeeded: null,
+      type: null,
+      license_ends_at: null,
+      features: null,
+      limits: null,
     });
     renderSuperAdmin();
 
@@ -256,6 +264,8 @@ describe("SuperAdminLayout", () => {
     renderSuperAdmin();
 
     expect(screen.getByTestId("settings-fallback")).toBeInTheDocument();
-    expect(screen.queryByTestId("super-admin-dashboard")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("super-admin-dashboard"),
+    ).not.toBeInTheDocument();
   });
 });
