@@ -33,6 +33,14 @@ export interface LicenseUsage {
   customer_center_url: string;
 }
 
+export interface LicenseLimits {
+  // Null means unlimited.
+  users: number | null;
+  orgs: number | null;
+  conversations: number | null;
+  sandboxes: number | null;
+}
+
 export interface ConfiguredLicense {
   // Where the license is set: in the install's environment, or saved by a
   // Super Admin. Null without a license.
@@ -40,6 +48,19 @@ export interface ConfiguredLicense {
   kind: "key" | "offline" | null;
   // The start of the license key, as Customer Center shows it.
   key_hint: string | null;
+  // When this server last checked the license with Customer Center, and whether
+  // it got a trusted answer. Null for an offline license and before the first
+  // check.
+  last_checked_at: string | null;
+  last_check_succeeded: boolean | null;
+  // Set only by a refresh: whether its check was written to the database.
+  // False means other servers and the next page load will not show it.
+  last_check_recorded: boolean | null;
+  // What the license grants. Null unless the license is valid.
+  type: string | null;
+  license_ends_at: string | null;
+  features: { sso: boolean; worklogs: boolean } | null;
+  limits: LicenseLimits | null;
 }
 
 // A license key, or the contents of an offline license file.
@@ -57,6 +78,12 @@ export const licenseService = {
   },
   getLicense: async (): Promise<ConfiguredLicense> => {
     const { data } = await openHands.get<ConfiguredLicense>("/api/license");
+    return data;
+  },
+  refreshLicense: async (): Promise<ConfiguredLicense> => {
+    const { data } = await openHands.post<ConfiguredLicense>(
+      "/api/license/refresh",
+    );
     return data;
   },
   saveLicense: async (license: LicenseUpdate): Promise<ConfiguredLicense> => {
