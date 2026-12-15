@@ -82,6 +82,12 @@ export function JiraDcIntegrationPanel() {
   const isActiveIntegration = existingWorkspace
     ? existingWorkspace.status === "active"
     : integrationData?.status === "active";
+  // A link made by email match before the install switched to OAuth: mentions
+  // can't match it until the user connects through Jira.
+  const needsOAuthConnect =
+    !!jiraDcOAuthHost &&
+    isActiveIntegration &&
+    !!integrationData?.oauth_connect_required;
 
   // Setting up the connection is admin/owner-only; members just link their own
   // account. (In personal-org mode everyone is an owner, but that path is OAuth
@@ -214,6 +220,13 @@ export function JiraDcIntegrationPanel() {
     // OAuth mode only: the Connect button starts the per-user OAuth link.
     if (jiraDcOAuthHost) {
       validateMutation.mutate(jiraDcOAuthHost);
+    }
+  };
+
+  // The connection is already set up, so go straight to the Jira sign-in.
+  const handleOAuthConnect = () => {
+    if (jiraDcOAuthHost) {
+      linkMutation.mutate(jiraDcOAuthHost);
     }
   };
 
@@ -396,10 +409,13 @@ export function JiraDcIntegrationPanel() {
     ? I18nKey.PROJECT_MANAGEMENT$JIRA_DC_SVC_ACC_API_SAVED_PLACEHOLDER
     : I18nKey.PROJECT_MANAGEMENT$JIRA_DC_SVC_ACC_API_PLACEHOLDER;
 
-  const statusBadge = (active = isActiveIntegration) => {
+  const statusBadge = (active = isActiveIntegration, connected = true) => {
     let label: string;
     let classes: string;
-    if (active) {
+    if (!connected) {
+      label = t(I18nKey.PROJECT_MANAGEMENT$JIRA_DC_STATUS_NOT_CONNECTED);
+      classes = "bg-yellow-500/20 text-yellow-400";
+    } else if (active) {
       label = t(I18nKey.PROJECT_MANAGEMENT$ACTIVE_TOGGLE_LABEL);
       classes = "bg-green-500/20 text-green-400";
     } else {
@@ -415,6 +431,18 @@ export function JiraDcIntegrationPanel() {
 
   const sectionLabel = (key: I18nKey) => (
     <span className="text-sm font-medium text-white">{t(key)}</span>
+  );
+
+  const oauthConnectButton = (
+    <BrandButton
+      variant="primary"
+      onClick={handleOAuthConnect}
+      testId="jira-dc-connect-button"
+      type="button"
+      isDisabled={isBusy}
+    >
+      {t(I18nKey.PROJECT_MANAGEMENT$CONNECT_BUTTON_LABEL)}
+    </BrandButton>
   );
 
   const colHead = settingsListTableHeaderCellClassName;
@@ -655,7 +683,9 @@ export function JiraDcIntegrationPanel() {
   // ask-admin prompt in place of the generic line; an email-mode admin sees the
   // generic line plus the live-query note (folded in, no separate box).
   let subtitleKey = I18nKey.PROJECT_MANAGEMENT$JIRA_DC_PANEL_SUBTITLE;
-  if (memberStatusReady) {
+  if (needsOAuthConnect) {
+    subtitleKey = I18nKey.PROJECT_MANAGEMENT$JIRA_DC_OAUTH_CONNECT_PROMPT;
+  } else if (memberStatusReady) {
     subtitleKey = instanceConfigured
       ? I18nKey.PROJECT_MANAGEMENT$JIRA_DC_MEMBER_LINK_PROMPT
       : I18nKey.PROJECT_MANAGEMENT$JIRA_DC_ASK_ADMIN;
@@ -731,10 +761,13 @@ export function JiraDcIntegrationPanel() {
                     </Typography.Text>
                   )}
                 </td>
-                <td className="px-4 py-3">{statusBadge()}</td>
+                <td className="px-4 py-3">
+                  {statusBadge(isActiveIntegration, !needsOAuthConnect)}
+                </td>
                 <td className="px-4 py-3">
                   {isWorkspaceEditable ? (
                     <div className="flex flex-wrap items-center gap-2">
+                      {needsOAuthConnect && oauthConnectButton}
                       {isActiveIntegration ? (
                         <BrandButton
                           variant="danger"
@@ -761,6 +794,7 @@ export function JiraDcIntegrationPanel() {
                     </div>
                   ) : (
                     <div className="flex flex-col items-start gap-2">
+                      {needsOAuthConnect && oauthConnectButton}
                       <BrandButton
                         variant="secondary"
                         onClick={() => unlinkMutation.mutate(undefined)}
