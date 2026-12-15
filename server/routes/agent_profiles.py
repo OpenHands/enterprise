@@ -868,27 +868,15 @@ async def get_agent_profile_launch_options(
             detail='Organization member not found',
         )
 
-    llm_profiles: list[LaunchLlmProfileOption] = []
-    seen_llm: set[tuple[AgentProfileScope, str]] = set()
-    if settings is not None:
-        for summary in settings.llm_profiles.summaries(
-            managed_proxy_url=LITE_LLM_API_URL
-        ):
-            name = summary.get('name')
-            if isinstance(name, str):
-                seen_llm.add(('personal', name))
-                llm_profiles.append(
-                    _llm_option(
-                        scope='personal', name=name, summary=summary, editable=True
-                    )
-                )
-
-    for summary in load_llm_profiles(org).summaries(managed_proxy_url=LITE_LLM_API_URL):
-        name = summary.get('name')
-        if isinstance(name, str) and ('org', name) not in seen_llm:
-            llm_profiles.append(
-                _llm_option(scope='org', name=name, summary=summary, editable=False)
-            )
+    # SaaS settings already carry the org catalog with its materialized Default.
+    launch_llm_profiles = (
+        settings.llm_profiles if settings is not None else load_llm_profiles(org)
+    )
+    llm_profiles = [
+        _llm_option(scope='org', name=name, summary=summary, editable=False)
+        for summary in launch_llm_profiles.summaries(managed_proxy_url=LITE_LLM_API_URL)
+        if isinstance(name := summary.get('name'), str)
+    ]
 
     mcp_servers: list[LaunchMcpServerOption] = []
     for name, server in member_mcp_config(member).items():

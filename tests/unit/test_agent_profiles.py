@@ -2414,9 +2414,10 @@ class TestOrgMcpServerListings:
             )
             await session.commit()
 
-        settings = Settings()
+        # SaaS settings surface the same org profiles plus a materialized default.
+        settings = Settings(llm_profiles=profiles)
         settings.llm_profiles.save(
-            'Fast', LLM(model='openai/gpt-4o-mini', api_key='sk-personal')
+            'Default', LLM(model='openai/gpt-4o-mini', api_key='sk-test-default')
         )
 
         class PersonalSecrets:
@@ -2449,10 +2450,10 @@ class TestOrgMcpServerListings:
             effective_org_id=org_id, user_id=uid, settings=settings
         )
 
-        assert {(p.scope, p.name, p.editable) for p in options.llm_profiles} == {
-            ('personal', 'Fast', True),
-            ('org', 'Team Claude', False),
-        }
+        assert sorted((p.name, p.scope, p.editable) for p in options.llm_profiles) == [
+            ('Default', 'org', False),
+            ('Team Claude', 'org', False),
+        ]
         assert {(m.scope, m.name, m.editable) for m in options.mcp_servers} >= {
             ('personal', 'a', True),
             ('org', 'datadog-shared', False),
