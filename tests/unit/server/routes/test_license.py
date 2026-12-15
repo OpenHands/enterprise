@@ -15,6 +15,7 @@ from server.licensing.config import LicenseConfig, load_license_config
 from server.licensing.service import LicenseService
 from server.licensing.verification import license_key_sha256
 from server.routes.license import license_router
+from storage.instance_settings_store import InstanceSettingsStore
 from tests.unit.license_signing import (
     LICENSE_KEY,
     NOW,
@@ -29,7 +30,11 @@ SAVED_KEY = 'ohe_lic_AbCd1234' + 'x' * 24
 
 
 def _service(
-    signer: Signer, answer: dict | None, config_loader=None, **config
+    signer: Signer,
+    answer: dict | None,
+    config_loader=None,
+    check_recorder=None,
+    **config,
 ) -> LicenseService:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=signer.sign(answer or {}))
@@ -44,6 +49,7 @@ def _service(
     return LicenseService(
         LicenseConfig(**values),
         config_loader=config_loader,
+        check_recorder=check_recorder,
         http_client_factory=lambda: httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -496,7 +502,7 @@ async def test_status_picks_up_a_license_saved_on_another_replica(
     assert status.json()['state'] == 'valid'
 
 
-def _failing_service(signer: Signer, **config) -> LicenseService:
+def _failing_service(signer: Signer, check_recorder=None, **config) -> LicenseService:
     """A service whose Customer Center answers 500 after the first check."""
     answers = iter([200])
 
@@ -513,6 +519,7 @@ def _failing_service(signer: Signer, **config) -> LicenseService:
             check_interval_seconds=1800,
             **config,
         ),
+        check_recorder=check_recorder,
         http_client_factory=lambda: httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -526,7 +533,11 @@ async def test_the_license_lists_its_last_check_and_what_it_grants(
 ):
     # Arrange
     monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
-    service = _service(signer, valid_payload())
+    service = _service(
+        signer,
+        valid_payload(),
+        check_recorder=InstanceSettingsStore.record_license_check,
+    )
     await service.check_now()
     monkeypatch.setattr(service_module, '_license_service', service)
 
@@ -554,7 +565,11 @@ async def test_the_license_lists_its_last_check_and_what_it_grants(
 async def test_refresh_checks_customer_center_at_once(license_app, monkeypatch, signer):
     # Arrange
     monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
-    service = _service(signer, valid_payload())
+    service = _service(
+        signer,
+        valid_payload(),
+        check_recorder=InstanceSettingsStore.record_license_check,
+    )
     monkeypatch.setattr(service_module, '_license_service', service)
 
     # Act
@@ -576,7 +591,9 @@ async def test_a_failed_refresh_reports_the_failure_and_keeps_the_last_answer(
 ):
     # Arrange
     monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
-    service = _failing_service(signer)
+    service = _failing_service(
+        signer, check_recorder=InstanceSettingsStore.record_license_check
+    )
     await service.check_now()
     monkeypatch.setattr(service_module, '_license_service', service)
 
@@ -654,3 +671,86 @@ async def test_only_a_super_admin_can_refresh_the_license(license_app):
 
     # Assert
     assert response.status_code == 403
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_every_replica_reports_the_last_check_any_replica_made(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    checking_replica = _service(
+        signer,
+        valid_payload(),
+        check_recorder=InstanceSettingsStore.record_license_check,
+    )
+    await checking_replica.check_now()
+    # A replica that has not checked yet reads the same answer.
+    other_replica = _service(signer, valid_payload())
+    monkeypatch.setattr(service_module, '_license_service', other_replica)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.get('/api/license')
+
+    # Assert
+    body = response.json()
+    assert body['last_checked_at'].startswith('2026-11-01T12:00:00')
+    assert body['last_check_succeeded'] is True
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_a_failed_check_is_recorded_for_every_replica(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    checking_replica = _failing_service(
+        signer, check_recorder=InstanceSettingsStore.record_license_check
+    )
+    await checking_replica.check_now()
+    await checking_replica.check_now()
+    other_replica = _service(signer, valid_payload())
+    monkeypatch.setattr(service_module, '_license_service', other_replica)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.get('/api/license')
+
+    # Assert
+    assert response.json()['last_check_succeeded'] is False
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_saving_a_license_clears_the_last_check_of_the_old_one(
+    license_app, monkeypatch, signer
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    await _service(
+        signer,
+        valid_payload(),
+        check_recorder=InstanceSettingsStore.record_license_check,
+    ).check_now()
+    monkeypatch.delenv('OPENHANDS_LICENSE_KEY')
+    await InstanceSettingsStore.save_license(license_key=SAVED_KEY)
+
+    # Act
+    record = await InstanceSettingsStore.get_license_check()
+
+    # Assert
+    assert record.checked_at is None
+    assert record.succeeded is None
+
+
+async def test_a_license_check_survives_a_failed_record(signer):
+    # Arrange
+    recorder = AsyncMock(side_effect=RuntimeError('database is down'))
+    service = _service(signer, valid_payload(), check_recorder=recorder)
+
+    # Act
+    status = await service.check_now()
+
+    # Assert
+    assert status.state == 'valid'
+    recorder.assert_awaited_once_with(NOW, True)

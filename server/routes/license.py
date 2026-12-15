@@ -163,14 +163,19 @@ class LicenseUpdate(BaseModel):
     )
 
 
-def _license_details() -> ConfiguredLicenseResponse:
-    """The last check and what the license grants, from the license service."""
+async def _license_details() -> ConfiguredLicenseResponse:
+    """The last check, and what the license grants.
+
+    The last check is the one any replica recorded, so every replica reports
+    the same one. What the license grants is this replica's own answer.
+    """
     service = get_license_service()
     current = service.status()
     details = ConfiguredLicenseResponse()
-    if not service.config.offline and current.last_checked_at is not None:
-        details.last_checked_at = current.last_checked_at
-        details.last_check_succeeded = current.last_error is None
+    if not service.config.offline:
+        record = await InstanceSettingsStore.get_license_check()
+        details.last_checked_at = record.checked_at
+        details.last_check_succeeded = record.succeeded
     payload = current.valid_payload
     if payload is not None:
         details.type = payload.type
@@ -187,7 +192,7 @@ async def _configured_license() -> ConfiguredLicenseResponse:
     source: Literal['environment', 'saved'] = (
         'environment' if LicenseConfig.from_env().configured else 'saved'
     )
-    response = _license_details()
+    response = await _license_details()
     response.source = source
     if config.offline or config.license_key is None:
         response.kind = 'offline'
@@ -218,7 +223,8 @@ async def refresh_license(
 
     A check that fails is not an HTTP error. The answer has
     ``last_check_succeeded`` false, and the install keeps its last trusted
-    answer. This refreshes the replica that gets the request.
+    answer. This refreshes the replica that gets the request. The other
+    replicas keep their own answers until their next check.
     """
     service = get_license_service()
     await service.reload()

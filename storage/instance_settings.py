@@ -54,6 +54,13 @@ class InstanceSettings(Base):
     # in the environment is used instead. See ``storage.instance_settings_store``.
     license_key: Mapped[str | None] = mapped_column(String, nullable=True)
     offline_license: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The last license check with Customer Center by any replica, and whether it
+    # got a trusted answer. This only reports to the Super Admin page. Nothing
+    # enforces from it: each replica enforces from its own in-memory answer.
+    license_last_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    license_last_check_succeeded: Mapped[bool | None] = mapped_column(nullable=True)
     # Limits a Super Admin set on the org-created sandbox specs of OHE-4265.
     # Unused since OHE-4441 took those specs from Org Admins; kept, not
     # dropped, so a rollback to the earlier release finds them.

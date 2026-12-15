@@ -112,11 +112,13 @@ class LicenseService:
         config: LicenseConfig,
         *,
         config_loader: Callable[[], Awaitable[LicenseConfig]] | None = None,
+        check_recorder: Callable[[datetime, bool], Awaitable[None]] | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         clock: Callable[[], datetime] | None = None,
     ):
         self.config = config
         self._config_loader = config_loader
+        self._check_recorder = check_recorder
         self._http_client_factory = http_client_factory or (
             lambda: httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS)
         )
@@ -257,6 +259,8 @@ class LicenseService:
             return self.status()
         self._checked = True
         self._last_checked_at = self._clock()
+        if not self.config.offline:
+            await self._record_check(succeeded=self._last_error is None)
         current = self.status()
         logger.info(
             'license_check_finished',
@@ -268,6 +272,16 @@ class LicenseService:
             },
         )
         return current
+
+    async def _record_check(self, *, succeeded: bool) -> None:
+        # The record only reports to the Super Admin page, so a failed write
+        # must not change the check's result.
+        if self._check_recorder is None or self._last_checked_at is None:
+            return
+        try:
+            await self._check_recorder(self._last_checked_at, succeeded)
+        except Exception:
+            logger.warning('license_check_record_failed', exc_info=True)
 
     async def _check_online(self, license_key: str) -> None:
         try:
@@ -376,7 +390,9 @@ def get_license_service() -> LicenseService:
     global _license_service
     if _license_service is None:
         _license_service = LicenseService(
-            LicenseConfig.from_env(), config_loader=load_license_config
+            LicenseConfig.from_env(),
+            config_loader=load_license_config,
+            check_recorder=InstanceSettingsStore.record_license_check,
         )
     return _license_service
 
