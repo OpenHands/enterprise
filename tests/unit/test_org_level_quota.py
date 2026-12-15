@@ -72,6 +72,7 @@ async def test_falls_back_to_env_when_both_null():
     session.scalar.side_effect = [
         SimpleNamespace(daily_sandbox_limit=None),  # user
         SimpleNamespace(daily_sandbox_limit=None),  # org: not set
+        None,  # instance settings: inherit deployment
     ]
     with patch.dict('os.environ', {'OH_DAILY_CONVERSATION_LIMIT': '20'}):
         service = DailySandboxQuotaService(session)
@@ -85,6 +86,7 @@ async def test_falls_back_to_none_when_unset():
     session.scalar.side_effect = [
         SimpleNamespace(daily_sandbox_limit=None),  # user
         SimpleNamespace(daily_sandbox_limit=None),  # org
+        None,  # instance settings: inherit deployment
     ]
     with patch.dict('os.environ', {}, clear=True):
         service = DailySandboxQuotaService(session)

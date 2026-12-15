@@ -675,6 +675,14 @@ def _apply_mcp_config_update(
     return merged
 
 
+def _without_legacy_public_skill_discovery(data: Any) -> Any:
+    """Leave public catalog discovery to the server's policy-aware launch path."""
+    context = data.get('agent_context') if isinstance(data, dict) else None
+    if isinstance(context, dict) and 'load_public_skills' in context:
+        return {**data, 'agent_context': {**context, 'load_public_skills': False}}
+    return data
+
+
 def _load_persisted_agent_settings(
     data: Any,
 ) -> OpenHandsAgentSettings | ACPAgentSettings:
@@ -686,7 +694,9 @@ def _load_persisted_agent_settings(
     discriminated :data:`AgentSettingsConfig` union. Rows without a
     ``schema_version`` are migrated as legacy rows, not rejected as requests.
     """
-    return validate_agent_settings(data or {}, persisted=True)
+    return validate_agent_settings(
+        _without_legacy_public_skill_discovery(data or {}), persisted=True
+    )
 
 
 def agent_llm(agent_settings: AgentSettingsConfig) -> LLM | None:
@@ -1052,7 +1062,9 @@ class Settings(BaseModel):
             # The SDK owns the discriminated-union merge: replace on
             # ``agent_kind`` change, deep-merge within a variant. Cross-kind
             # config preservation tracked in OpenHands/OpenHands#14370.
-            new_settings = apply_agent_settings_diff(self.agent_settings, coerced)
+            new_settings = apply_agent_settings_diff(
+                self.agent_settings, _without_legacy_public_skill_discovery(coerced)
+            )
             if replace_mcp_config:
                 dumped = new_settings.model_dump(
                     mode='json', context={'expose_secrets': True}
@@ -1214,8 +1226,8 @@ class Settings(BaseModel):
                 _coerce_dict_secrets(agent_settings)
             ).model_dump(mode='json', context={'expose_secrets': True})
         elif isinstance(agent_settings, (OpenHandsAgentSettings, ACPAgentSettings)):
-            data['agent_settings'] = agent_settings.model_dump(
-                mode='json', context={'expose_secrets': True}
+            data['agent_settings'] = _without_legacy_public_skill_discovery(
+                agent_settings.model_dump(mode='json', context={'expose_secrets': True})
             )
 
         # --- Conversation settings: normalize ---
