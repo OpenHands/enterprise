@@ -12,7 +12,10 @@ tested where the route is tested.
 import json
 
 from server.services.audit_service import (
+    API_KEY_CREATED,
+    API_KEY_DELETED,
     AUDIT_LOG_RETENTION_UPDATED,
+    LLM_KEY_ROTATED,
     ORG_SECRET_CREATED,
     ORG_SECRET_DELETED,
     ORG_SECRET_UPDATED,
@@ -20,6 +23,15 @@ from server.services.audit_service import (
     PROXY_ALLOWLIST_CREATED,
     PROXY_ALLOWLIST_DELETED,
     PROXY_ALLOWLIST_UPDATED,
+    SERVICE_ACCOUNT_CREATED,
+    SERVICE_ACCOUNT_DELETED,
+    SERVICE_ACCOUNT_DISABLED,
+    SERVICE_ACCOUNT_ENABLED,
+    SERVICE_ACCOUNT_GIT_CONNECTION_DELETED,
+    SERVICE_ACCOUNT_GIT_CONNECTION_SET,
+    SERVICE_ACCOUNT_RENAMED,
+    SERVICE_ACCOUNT_SECRET_DELETED,
+    SERVICE_ACCOUNT_SECRET_SET,
 )
 from tests.unit.server.routes.test_service_account_guard import _scan_saas_routes
 
@@ -35,12 +47,49 @@ AUDITED: dict[tuple[str, str], str] = {
     ('PUT', '/api/admin/proxy-allowlist/{entry_id}'): PROXY_ALLOWLIST_UPDATED,
     ('DELETE', '/api/admin/proxy-allowlist/{entry_id}'): PROXY_ALLOWLIST_DELETED,
     ('PUT', '/api/admin/audit-log-retention'): AUDIT_LOG_RETENTION_UPDATED,
+    ('POST', '/api/keys'): API_KEY_CREATED,
+    ('DELETE', '/api/keys/{key_id}'): API_KEY_DELETED,
+    ('POST', '/api/keys/llm/byor/refresh'): LLM_KEY_ROTATED,
+    ('POST', '/api/keys/llm/managed/refresh'): LLM_KEY_ROTATED,
+    ('POST', '/oauth/device/verify-authenticated'): API_KEY_CREATED,
+    ('POST', '/api/organizations/{org_id}/service-accounts'): SERVICE_ACCOUNT_CREATED,
+    (
+        'PATCH',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}',
+    ): SERVICE_ACCOUNT_RENAMED,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}',
+    ): SERVICE_ACCOUNT_DELETED,
+    (
+        'POST',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/disable',
+    ): SERVICE_ACCOUNT_DISABLED,
+    (
+        'POST',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/enable',
+    ): SERVICE_ACCOUNT_ENABLED,
+    (
+        'PUT',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/git-connection',
+    ): SERVICE_ACCOUNT_GIT_CONNECTION_SET,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/git-connection',
+    ): SERVICE_ACCOUNT_GIT_CONNECTION_DELETED,
+    (
+        'PUT',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
+    ): SERVICE_ACCOUNT_SECRET_SET,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
+    ): SERVICE_ACCOUNT_SECRET_DELETED,
 }
 
 # Not recorded yet. The ticket in the reason adds the events, and that change
 # moves its routes from EXEMPT to AUDITED.
 _PHASE_2 = 'not recorded yet: member, invitation and org events (OHE-4404)'
-_PHASE_3 = 'not recorded yet: API key and service account events (OHE-4405)'
 _PHASE_4 = 'not recorded yet: sign-in events (OHE-4406)'
 _PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
 _PHASE_6 = 'not recorded yet: instance admin events (OHE-4409)'
@@ -75,38 +124,6 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('POST', '/api/organizations/{org_id}/git-claims'): _PHASE_2,
     ('DELETE', '/api/organizations/{org_id}/git-claims/{claim_id}'): _PHASE_2,
     ('POST', '/oauth/idp/invite'): _PHASE_2,
-    ('POST', '/api/keys'): _PHASE_3,
-    ('DELETE', '/api/keys/{key_id}'): _PHASE_3,
-    ('POST', '/api/keys/llm/byor/refresh'): _PHASE_3,
-    ('POST', '/api/keys/llm/managed/refresh'): _PHASE_3,
-    ('POST', '/oauth/device/verify-authenticated'): _PHASE_3,
-    ('POST', '/api/organizations/{org_id}/service-accounts'): _PHASE_3,
-    ('PATCH', '/api/organizations/{org_id}/service-accounts/{sa_id}'): _PHASE_3,
-    ('DELETE', '/api/organizations/{org_id}/service-accounts/{sa_id}'): _PHASE_3,
-    (
-        'POST',
-        '/api/organizations/{org_id}/service-accounts/{sa_id}/disable',
-    ): _PHASE_3,
-    (
-        'POST',
-        '/api/organizations/{org_id}/service-accounts/{sa_id}/enable',
-    ): _PHASE_3,
-    (
-        'PUT',
-        '/api/organizations/{org_id}/service-accounts/{sa_id}/git-connection',
-    ): _PHASE_3,
-    (
-        'DELETE',
-        '/api/organizations/{org_id}/service-accounts/{sa_id}/git-connection',
-    ): _PHASE_3,
-    (
-        'PUT',
-        '/api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
-    ): _PHASE_3,
-    (
-        'DELETE',
-        '/api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
-    ): _PHASE_3,
     ('POST', '/oauth/idp/login'): _PHASE_4,
     ('POST', '/saml/{provider_id}/acs'): _PHASE_4,
     ('POST', '/api/logout'): _PHASE_4,
