@@ -15,6 +15,9 @@ from server.services.audit_service import (
     API_KEY_CREATED,
     API_KEY_DELETED,
     AUDIT_LOG_RETENTION_UPDATED,
+    AUTH_LOGIN_SUCCEEDED,
+    AUTH_LOGOUT,
+    AUTH_PASSWORD_SET,
     LLM_KEY_ROTATED,
     ORG_BUDGET_OVERRIDE_REMOVED,
     ORG_BUDGET_OVERRIDE_SET,
@@ -134,11 +137,14 @@ AUDITED: dict[tuple[str, str], str] = {
         'DELETE',
         '/api/organizations/{org_id}/budgets/overrides/{user_id}',
     ): ORG_BUDGET_OVERRIDE_REMOVED,
+    ('POST', '/oauth/idp/login'): AUTH_LOGIN_SUCCEEDED,
+    ('POST', '/saml/{provider_id}/acs'): AUTH_LOGIN_SUCCEEDED,
+    ('POST', '/api/logout'): AUTH_LOGOUT,
+    ('POST', '/api/idp/password'): AUTH_PASSWORD_SET,
 }
 
 # Not recorded yet. The ticket in the reason adds the events, and that change
 # moves its routes from EXEMPT to AUDITED.
-_PHASE_4 = 'not recorded yet: sign-in events (OHE-4406)'
 _PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
 _PHASE_6 = 'not recorded yet: instance admin events (OHE-4409)'
 _PHASE_7 = 'not recorded yet: integration events (OHE-4410)'
@@ -157,10 +163,6 @@ EXEMPT: dict[tuple[str, str], str] = {
         'PUT',
         '/api/organizations/{org_id}/secrets/{secret_name}/delivery',
     ): 'not recorded yet: org secret delivery and approved hosts (OHE-4400)',
-    ('POST', '/oauth/idp/login'): _PHASE_4,
-    ('POST', '/saml/{provider_id}/acs'): _PHASE_4,
-    ('POST', '/api/logout'): _PHASE_4,
-    ('POST', '/api/idp/password'): _PHASE_4,
     ('POST', '/api/organizations/{org_id}/profiles/{name}'): _PHASE_5,
     ('DELETE', '/api/organizations/{org_id}/profiles/{name}'): _PHASE_5,
     ('POST', '/api/organizations/{org_id}/profiles/{name}/activate'): _PHASE_5,

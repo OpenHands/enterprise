@@ -63,8 +63,12 @@ from server.auth.user.user_authorizer import (
 from server.constants import DEPLOYMENT_MODE, IS_FEATURE_ENV
 from server.licensing.limits import UserLimitReachedError
 from server.services.audit_service import (
+    AUTH_LOGIN_SUCCEEDED,
+    record_auth_event,
     record_default_org_change,
     record_invitation_accepted,
+    record_sign_in_refused,
+    record_sign_out,
 )
 from server.services.org_invitation_service import (
     EmailMismatchError,
@@ -335,13 +339,29 @@ async def keycloak_callback(
             headers={'Retry-After': '1'},
         ) from exc
     logger.debug(f'user_info: {user_info}')
+    # The identity provider, as the audit log names it.
+    idp_name = user_info.identity_provider or 'keycloak'
     if ROLE_CHECK_ENABLED and user_info.roles is None:
+        await record_sign_in_refused(
+            request,
+            idp_name,
+            'missing_role',
+            user_id=user_info.sub,
+            email=user_info.email,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail='Missing required role'
         )
 
     authorization = await user_authorizer.authorize_user(user_info)
     if not authorization.success:
+        await record_sign_in_refused(
+            request,
+            idp_name,
+            authorization.error_detail or 'not_authorized',
+            user_id=user_info.sub,
+            email=user_info.email,
+        )
         # For duplicate_email errors, clean up the newly created Keycloak user
         # (only if they're not already in our UserStore, i.e., they're a new user)
         if authorization.error_detail == 'duplicate_email':
@@ -382,6 +402,9 @@ async def keycloak_callback(
         except UserLimitReachedError:
             logger.warning(
                 'keycloak_callback:user_limit_reached', extra={'user_id': user_id}
+            )
+            await record_sign_in_refused(
+                request, idp_name, 'user_limit_reached', email=email
             )
             return RedirectResponse(
                 f'{web_url}/login?user_limit_reached=true', status_code=302
@@ -466,6 +489,9 @@ async def keycloak_callback(
                     'email': email,
                 },
             )
+            await record_sign_in_refused(
+                request, idp_name, 'recaptcha_blocked', user=user
+            )
             error_url = f'{web_url}/login?recaptcha_blocked=true'
             return RedirectResponse(error_url, status_code=302)
 
@@ -496,6 +522,9 @@ async def keycloak_callback(
                         'user_id': user_id,
                     },
                 )
+                await record_sign_in_refused(
+                    request, idp_name, 'recaptcha_blocked', user=user
+                )
                 # Redirect to home with error parameter
                 error_url = f'{web_url}/login?recaptcha_blocked=true'
                 return RedirectResponse(error_url, status_code=302)
@@ -509,6 +538,7 @@ async def keycloak_callback(
     # Check email verification status
     email_verified = user_info.email_verified or False
     if not email_verified:
+        await record_sign_in_refused(request, idp_name, 'email_not_verified', user=user)
         # Send verification email with rate limiting to prevent abuse
         # Users who repeatedly login without verifying would otherwise trigger
         # unlimited verification emails
@@ -608,6 +638,9 @@ async def keycloak_callback(
                     'idp_token_store_failed_logout',
                     extra={'user_id': user_id, 'idp': idp},
                     stack_info=True,
+                )
+                await record_sign_in_refused(
+                    request, idp_name, 'git_provider_login_failed', user=user
                 )
                 try:
                     await token_manager.logout(keycloak_refresh_token)
@@ -800,6 +833,11 @@ async def keycloak_callback(
             },
             stack_info=True,
         )
+
+    # Recorded here, once the user's organization is final.
+    await record_auth_event(
+        request, AUTH_LOGIN_SUCCEEDED, user, signing_in=True, provider=idp_name
+    )
 
     # If the user hasn't accepted the TOS, redirect to the TOS page
     if not has_accepted_tos:
@@ -1308,6 +1346,10 @@ async def logout(request: Request):
     # different auth surface.
     try:
         user_auth = cast(SaasUserAuth, await get_user_auth(request))
+        # Recorded before the Keycloak logout, so that its failure does not
+        # lose the event: the browser session is over either way.
+        if user_auth and user_auth.auth_type == AuthType.COOKIE:
+            await record_sign_out(request, user_auth.user_id)
         if (
             user_auth
             and user_auth.refresh_token
