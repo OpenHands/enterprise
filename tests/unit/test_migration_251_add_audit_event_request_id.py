@@ -1,4 +1,4 @@
-"""Real-DB test for migration 248: the request ID of an audit event."""
+"""Real-DB test for migration 251: the request ID of an audit event."""
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
@@ -11,7 +11,7 @@ def test_events_recorded_before_the_migration_keep_no_request_id(
 ):
     # Arrange
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '247'
+        test_database.server, test_database.name, 'downgrade', '250'
     )
     with engine.begin() as conn:
         conn.execute(
@@ -25,7 +25,7 @@ def test_events_recorded_before_the_migration_keep_no_request_id(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '248'
+        test_database.server, test_database.name, 'upgrade', '251'
     )
 
     # Assert
