@@ -110,6 +110,8 @@ DOCKER_RESOURCES = {'cpu': '2', 'memory': '4Gi'}
 WORKER_1_PORT = 8011
 WORKER_2_PORT = 8012
 
+WEBHOOK_FLUSH_DELAY_SECONDS = 1.0
+
 STATUS_MAPPING = {
     SandboxState.PENDING: SandboxStatus.STARTING,
     SandboxState.RUNNING: SandboxStatus.RUNNING,
@@ -608,10 +610,13 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             body['allow_cors_origins'] = list(dict.fromkeys(cors_origins))
 
         if callback_key:
+            # A short flush delay tells the app quickly that a turn ended, which
+            # the pause-when-idle mode relies on.
             body['webhooks'] = [
                 {
                     'base_url': self._webhook_url(),
                     'headers': {CALLBACK_KEY_HEADER: callback_key},
+                    'flush_delay': WEBHOOK_FLUSH_DELAY_SECONDS,
                 }
             ]
         return body

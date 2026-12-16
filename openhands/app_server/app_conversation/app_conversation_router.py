@@ -725,6 +725,45 @@ async def _forward_message(
     )
 
 
+class QueueMessageResponse(BaseModel):
+    queued: bool = True
+    position: int
+
+
+@router.post(
+    '/{conversation_id}/queue-message',
+    responses={404: {'description': 'Conversation not found'}},
+)
+async def queue_message_to_conversation(
+    conversation_id: UUID,
+    request: AppSendMessageRequest,
+    user_context: UserContext = user_context_dependency,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+) -> QueueMessageResponse:
+    """Queue a message, resuming the sandbox first if it is paused.
+
+    Unlike send-message, this works whatever state the sandbox is in. Messages
+    are delivered in the order they were queued.
+    """
+    from openhands.app_server.app_conversation import auto_pause
+
+    conversation = await app_conversation_service.get_app_conversation(conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Conversation {conversation_id} not found',
+        )
+    position = await auto_pause.queue_message(
+        conversation_id,
+        await user_context.get_user_id(),
+        list(request.content),
+        request.role,
+    )
+    return QueueMessageResponse(position=position)
+
+
 @router.post(
     '/{conversation_id}/send-message',
     responses={
