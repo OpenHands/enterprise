@@ -81,6 +81,7 @@ from openhands.app_server.app_conversation.codex_credential_binding import (
     activate_codex_credential_binding,
     credential_binding_callback_url,
     iter_sandbox_conversations,
+    mint_codex_binding_access_token,
     reactivate_sandbox_codex_credential_bindings,
 )
 from openhands.app_server.app_conversation.conversation_links import (
@@ -2492,6 +2493,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 sandbox=running,
                 agent_server_url=self._get_agent_server_url(running),
                 web_url=self.web_url,
+                jwt_service=self.jwt_service,
             )
 
     async def _mint_azure_devops_access_token(
@@ -2908,6 +2910,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 agent_server_url=agent_server_url,
                 session_api_key=sandbox.session_api_key,
                 callback_url=credential_binding_callback_url(self.web_url, sandbox.id),
+                callback_access_token=mint_codex_binding_access_token(
+                    self.jwt_service, sandbox
+                ),
                 conversation_id=conversation_id,
             )
         except Exception:

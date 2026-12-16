@@ -498,6 +498,7 @@ class TestLiveStatusAppConversationService:
         conversation_id = uuid4()
         self._use_owner_secrets(_CODEX_AUTH)
         self.mock_httpx_client.put = AsyncMock(return_value=Mock())
+        self.mock_jwt_service.create_jws_token.return_value = 'binding-token'
 
         await self.service._activate_codex_credential_binding(
             AppConversationStartRequest(),
@@ -518,9 +519,13 @@ class TestLiveStatusAppConversationService:
                 'https://test.example.com/api/v1/sandboxes/sb-1'
                 '/credential-bindings/CODEX_AUTH_JSON'
             ),
-            'headers': {'X-Session-API-Key': 'session-key'},
+            'headers': {'X-Access-Token': 'binding-token'},
         }
         assert call.kwargs['headers'] == {'X-Session-API-Key': 'session-key'}
+        assert 'session-key' not in json.dumps(call.kwargs['json'])
+        minted = self.mock_jwt_service.create_jws_token.call_args
+        assert minted.kwargs['audience'] == JwtAudience.CODEX_CREDENTIAL_BINDING
+        assert minted.kwargs['payload']['sandbox_id'] == 'sb-1'
 
     @pytest.mark.asyncio
     async def test_activate_codex_credential_binding_skips_without_a_saved_credential(
@@ -595,6 +600,7 @@ class TestLiveStatusAppConversationService:
             sandbox=running,
             agent_server_url='http://agent-server:8000',
             web_url='https://test.example.com',
+            jwt_service=self.mock_jwt_service,
         )
 
     @pytest.mark.asyncio

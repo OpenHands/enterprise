@@ -147,6 +147,25 @@ describe("Audit log route", () => {
     expect(row.getByText("org.member.role_changed")).toBeInTheDocument();
   });
 
+  it("marks an attempt that was denied or failed", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({ event_id: "event-1", outcome: "denied" }),
+      auditEvent({ event_id: "event-2", outcome: "failure" }),
+      auditEvent({ event_id: "event-3" }),
+    ]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const [denied, failed, succeeded] =
+      await screen.findAllByTestId("audit-event-row");
+    expect(within(denied).getByText("denied")).toBeInTheDocument();
+    expect(within(failed).getByText("failure")).toBeInTheDocument();
+    expect(within(succeeded).queryByText("success")).not.toBeInTheDocument();
+  });
+
   it("loads older events on demand until there are no more", async () => {
     // Arrange
     const requestedPageIds: (string | null)[] = [];

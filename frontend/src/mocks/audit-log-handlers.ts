@@ -4,7 +4,8 @@ import type {
   AuditEventPage,
 } from "#/api/organization-service/audit-events.api";
 
-const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
+const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
+  Partial<AuditEvent>)[] = [
   { action: "org.secret.created", target_name: "STRIPE_KEY", changes: [] },
   {
     action: "org.secret.updated",
@@ -26,6 +27,22 @@ const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
     ],
   },
   { action: "org.secret.deleted", target_name: "OLD_TOKEN", changes: [] },
+  // Attempts that did not go through. A create is not named: the name is
+  // only in the request body.
+  {
+    action: "org.secret.created",
+    target_name: null,
+    changes: [],
+    outcome: "denied",
+    actor_email: "carol@acme.org",
+    actor_role: "member",
+  },
+  {
+    action: "org.secret.deleted",
+    target_name: "MISSING_TOKEN",
+    changes: [],
+    outcome: "failure",
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);
@@ -35,7 +52,6 @@ const HOUR_MS = 60 * 60 * 1000;
 const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
   { length: 60 },
   (_, index) => ({
-    ...SAMPLES[index % SAMPLES.length],
     event_id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
     occurred_at: new Date(NEWEST - index * HOUR_MS).toISOString(),
     category: "secret",
@@ -52,6 +68,7 @@ const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
     user_agent: "Mozilla/5.0",
     request_id: String(index).padStart(32, "0"),
     source: "app",
+    ...SAMPLES[index % SAMPLES.length],
   }),
 );
 

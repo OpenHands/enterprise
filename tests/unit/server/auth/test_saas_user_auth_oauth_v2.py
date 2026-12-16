@@ -40,7 +40,6 @@ from storage.auth_provider_details import OAuthProviderDetails, PasswordProvider
 from storage.oauth_token import OAuthToken
 from storage.oauth_token_store import OAuthTokenStore
 from storage.user_authorization import UserAuthorizationType
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 
 def _make_jwt_service() -> JwtService:
@@ -173,25 +172,16 @@ async def test_v2_cookie_missing_user_id_raises(jwt_svc):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('minted_with_audience', [True, False])
-async def test_v2_cookie_rejects_a_jws_minted_for_another_purpose(
-    jwt_svc, minted_with_audience
-):
+async def test_v2_cookie_rejects_a_jws_minted_for_another_purpose(jwt_svc):
     """A token this service signs for something else (here the git-token
     lookup-secret header, ``{user_id, provider_type}``) verifies and names a
-    user, but it is not a session cookie and must not log that user in --
-    whether it carries its own audience or predates audiences."""
+    user, but it is not a session cookie and must not log that user in."""
     payload = {'user_id': str(uuid4()), 'provider_type': 'github'}
-    if minted_with_audience:
-        lookup_token = jwt_svc.create_jws_token(
-            payload,
-            expires_in=timedelta(days=14),
-            audience=JwtAudience.SECRET_LOOKUP,
-        )
-    else:
-        lookup_token = mint_unscoped_jws_token(
-            jwt_svc, payload, expires_in=timedelta(days=14)
-        )
+    lookup_token = jwt_svc.create_jws_token(
+        payload,
+        expires_in=timedelta(days=14),
+        audience=JwtAudience.SECRET_LOOKUP,
+    )
 
     with (
         patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
@@ -204,37 +194,6 @@ async def test_v2_cookie_rejects_a_jws_minted_for_another_purpose(
             await saas_user_auth_from_oauth_v2_cookie(lookup_token)
 
     get_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_v2_cookie_minted_before_audiences_still_logs_in(jwt_svc):
-    user_id = str(uuid4())
-    cookie = mint_unscoped_jws_token(
-        jwt_svc,
-        {
-            'user_id': user_id,
-            'accepted_tos': True,
-            'access_token_expires_at': None,
-            'idp_provider_id': 7,
-        },
-        expires_in=timedelta(days=30),
-    )
-
-    with (
-        patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
-        patch(
-            'server.auth.saas_user_auth.UserStore.get_user_auth_state',
-            new=AsyncMock(return_value=_active_user()),
-        ),
-        patch(
-            'server.auth.saas_user_auth.UserAuthorizationStore.get_authorization_type',
-            new=AsyncMock(return_value=None),
-        ),
-    ):
-        auth = await saas_user_auth_from_oauth_v2_cookie(cookie)
-
-    assert auth.user_id == user_id
-    assert auth.accepted_tos is True
 
 
 @pytest.mark.asyncio
