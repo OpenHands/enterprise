@@ -68,6 +68,16 @@ async def main():
     except Exception:
         logger.exception('Failed to enqueue worklog orphan purge')
 
+    from server.maintenance_task_processor.audit_event_retention_processor import (
+        enqueue_audit_event_retention_task,
+    )
+
+    try:
+        if enqueue_audit_event_retention_task():
+            logger.info('Enqueued audit event retention purge')
+    except Exception:
+        logger.exception('Failed to enqueue audit event retention purge')
+
     failed_task_count = await run_tasks()
     if failed_task_count:
         logger.error(f'{failed_task_count} maintenance task(s) failed')

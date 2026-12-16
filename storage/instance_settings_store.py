@@ -4,12 +4,15 @@ from datetime import datetime
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from storage.database import a_session_maker
 from storage.encrypt_utils import decrypt_value, encrypt_value
 from storage.instance_settings import InstanceSettings
+
+# How many days audit events are kept until a Super Admin saves another value.
+DEFAULT_AUDIT_LOG_RETENTION_DAYS = 365
 
 
 class SavedLicense(NamedTuple):
@@ -149,3 +152,41 @@ class InstanceSettingsStore:
                 )
             )
             await session.commit()
+
+    @staticmethod
+    async def get_audit_log_retention_days() -> int:
+        """How many days audit events are kept: the saved value, or the default."""
+        async with a_session_maker() as session:
+            days = await session.scalar(
+                select(InstanceSettings.audit_log_retention_days).where(
+                    InstanceSettings.id == 1
+                )
+            )
+        return days if days is not None else DEFAULT_AUDIT_LOG_RETENTION_DAYS
+
+    @staticmethod
+    async def replace_audit_log_retention_days(days: int) -> int:
+        """Save how many days audit events are kept and return the value replaced.
+
+        The row is created if it does not exist yet, then locked while it is
+        read and written. Concurrent saves therefore run one after another,
+        and each returns what the save before it stored.
+        """
+        async with a_session_maker() as session:
+            await session.execute(
+                insert(InstanceSettings)
+                .values(id=1)
+                .on_conflict_do_nothing(index_elements=[InstanceSettings.id])
+            )
+            replaced = await session.scalar(
+                select(InstanceSettings.audit_log_retention_days)
+                .where(InstanceSettings.id == 1)
+                .with_for_update()
+            )
+            await session.execute(
+                update(InstanceSettings)
+                .where(InstanceSettings.id == 1)
+                .values(audit_log_retention_days=days)
+            )
+            await session.commit()
+        return replaced if replaced is not None else DEFAULT_AUDIT_LOG_RETENTION_DAYS
