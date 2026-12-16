@@ -44,6 +44,38 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
     outcome: "failure",
   },
   {
+    action: "service_account.created",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  {
+    action: "service_account.disabled",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  // A service account secret is named, and its value is never recorded.
+  {
+    action: "service_account.secret.set",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [{ field: "GITHUB_TOKEN" }],
+  },
+  {
+    action: "api_key.created",
+    category: "api_key",
+    target_type: "api_key",
+    target_name: "ci-deploy",
+    changes: [
+      { field: "token_role", old: null, new: "read_only" },
+      { field: "expires_at", old: null, new: "2027-03-01T00:00:00+00:00" },
+    ],
+  },
+  {
     action: "org.member.role_changed",
     category: "member",
     target_type: "org_member",

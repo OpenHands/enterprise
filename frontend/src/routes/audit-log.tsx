@@ -47,6 +47,22 @@ const ACTION_LABELS: Record<string, I18nKey> = {
   "org.secret.value_replaced":
     I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_VALUE_REPLACED,
   "org.secret.deleted": I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_DELETED,
+  "api_key.created": I18nKey.AUDIT_LOG$ACTION_API_KEY_CREATED,
+  "api_key.deleted": I18nKey.AUDIT_LOG$ACTION_API_KEY_DELETED,
+  "llm_key.rotated": I18nKey.AUDIT_LOG$ACTION_LLM_KEY_ROTATED,
+  "service_account.created": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_CREATED,
+  "service_account.renamed": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_RENAMED,
+  "service_account.disabled": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DISABLED,
+  "service_account.enabled": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_ENABLED,
+  "service_account.deleted": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DELETED,
+  "service_account.secret.set":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_SET,
+  "service_account.secret.deleted":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_DELETED,
+  "service_account.git_connection.set":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_SET,
+  "service_account.git_connection.deleted":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_DELETED,
   "org.member.role_changed": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_ROLE_CHANGED,
   "org.member.removed": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_REMOVED,
   "org.member.invited": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_INVITED,

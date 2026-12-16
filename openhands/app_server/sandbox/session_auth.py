@@ -17,9 +17,13 @@ Security Note:
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import secrets
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
+import jwt
 from fastapi import HTTPException, status
 
 from openhands.app_server.config import get_global_config, get_sandbox_service
@@ -31,6 +35,7 @@ from openhands.app_server.sandbox.sandbox_models import (
 )
 from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 
 if TYPE_CHECKING:
@@ -259,19 +264,100 @@ async def validate_sandbox_credentials(
     return _require_running_with_owner(sandbox_info)
 
 
+async def validate_sandbox_or_client_credentials(
+    callback_key: str | None,
+    session_api_key: str | None,
+) -> SandboxInfo:
+    """Authenticate a sandbox's own call, or a client's call with the session key.
+
+    The callback key (``X-Callback-Key``) goes through
+    ``validate_sandbox_credentials``. Without one, the session key is checked as
+    ``validate_session_key`` does, even for a sandbox that has a callback key.
+    A client outside the sandbox (the SDK's ``workspace.get_secrets()``) holds
+    the plaintext session key from the app API, and a sandbox's stored headers
+    may still name the session key until they are re-sent on resume. The
+    callback key decides when both arrive.
+    """
+    if callback_key:
+        return await validate_sandbox_credentials(callback_key, None)
+    return await validate_session_key(session_api_key)
+
+
 async def validate_sandbox_refresh_credentials(
     callback_key: str | None,
     session_api_key: str | None,
 ) -> SandboxInfo:
     """Authenticate a sandbox's LLM credential refresh call.
 
-    The callback key (``X-Callback-Key``) goes through
-    ``validate_sandbox_credentials``. Without one, the session key is checked as
-    ``validate_session_key`` does, even for a sandbox that has a callback key:
-    ``OH_LLM_API_KEY_REFRESH_HEADERS`` still names the session key, so those
-    sandboxes keep refreshing until the header value moves to the callback key.
-    The callback key decides when both arrive.
+    ``OH_LLM_API_KEY_REFRESH_HEADERS`` still names the session key for sandboxes
+    that have one, so those keep refreshing until the header value moves to the
+    callback key. See ``validate_sandbox_or_client_credentials``.
     """
-    if callback_key:
-        return await validate_sandbox_credentials(callback_key, None)
-    return await validate_session_key(session_api_key)
+    return await validate_sandbox_or_client_credentials(callback_key, session_api_key)
+
+
+def session_key_fingerprint(session_api_key: str) -> str:
+    """Identify one session key inside a signed token without revealing it.
+
+    The key rotates on resume, so a token that carries this stops working then.
+    """
+    return hashlib.sha256(f'sandbox-token:{session_api_key}'.encode()).hexdigest()[:32]
+
+
+def mint_sandbox_access_token(
+    jwt_service: JwtService,
+    sandbox: SandboxInfo,
+    audience: JwtAudience,
+    expires_in: timedelta,
+) -> str:
+    """Sign a token that lets a sandbox call back as itself, for one purpose.
+
+    For a call Enterprise has to configure inside the sandbox, where it may not
+    put the plaintext session key. The token works for ``audience`` only and
+    only while ``sandbox`` is RUNNING with the session key it has now.
+    """
+    assert sandbox.session_api_key
+    return jwt_service.create_jws_token(
+        payload={
+            'sandbox_id': sandbox.id,
+            'session_key': session_key_fingerprint(sandbox.session_api_key),
+        },
+        expires_in=expires_in,
+        audience=audience,
+    )
+
+
+async def validate_sandbox_access_token(
+    access_token: str,
+    jwt_service: JwtService,
+    audience: JwtAudience,
+) -> SandboxInfo:
+    """Authenticate a call that carries a token from ``mint_sandbox_access_token``.
+
+    Raises:
+        HTTPException(401): if the token is invalid, expired, or minted for
+            another purpose; or the sandbox is gone, not RUNNING, has a session
+            key other than the one the token was minted for (it was resumed),
+            or (in SAAS mode) has no owning user.
+    """
+    invalid = HTTPException(status.HTTP_401_UNAUTHORIZED, detail='Invalid access token')
+    try:
+        payload = jwt_service.verify_jws_token(access_token, audience=audience)
+    except (ValueError, jwt.InvalidTokenError) as exc:
+        raise invalid from exc
+    sandbox_id = payload.get('sandbox_id')
+    if not isinstance(sandbox_id, str) or not sandbox_id:
+        raise invalid
+
+    state = InjectorState()
+    setattr(state, USER_CONTEXT_ATTR, ADMIN)
+    async with get_sandbox_service(state) as sandbox_service:
+        sandbox_info = await sandbox_service.get_sandbox(sandbox_id)
+    if sandbox_info is None or not sandbox_info.session_api_key:
+        raise invalid
+    if not secrets.compare_digest(
+        str(payload.get('session_key')),
+        session_key_fingerprint(sandbox_info.session_api_key),
+    ):
+        raise invalid
+    return _require_running_with_owner(sandbox_info)

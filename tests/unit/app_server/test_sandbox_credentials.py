@@ -7,12 +7,15 @@ wrong header is rejected for the same reason it is in production.
 
 import contextlib
 from dataclasses import dataclass
+from datetime import timedelta
 from unittest.mock import patch
 
+import jwt
 import pytest
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import APIKeyHeader
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.sandbox.sandbox_models import (
@@ -26,11 +29,16 @@ from openhands.app_server.sandbox.sandbox_store import (
     hash_session_api_key,
 )
 from openhands.app_server.sandbox.session_auth import (
+    mint_sandbox_access_token,
+    validate_sandbox_access_token,
     validate_sandbox_credentials,
+    validate_sandbox_or_client_credentials,
     validate_sandbox_record_credentials,
     validate_sandbox_refresh_credentials,
     validate_session_key,
 )
+from openhands.app_server.services.jwt_service import JwtAudience, JwtService
+from openhands.app_server.utils.encryption_key import EncryptionKey
 
 USER_ID = 'user-1'
 
@@ -413,3 +421,181 @@ class TestValidateSandboxRefreshCredentials:
         )
         with _install(paused):
             assert await _status_of(validate_sandbox_refresh_credentials(*keys)) == 401
+
+
+@pytest.mark.asyncio
+class TestValidateSandboxOrClientCredentials:
+    async def test_accepts_the_callback_key(self):
+        with _install(KEYED, LEGACY):
+            info = await validate_sandbox_or_client_credentials('callback-keyed', None)
+
+        assert info.id == 'sbx-keyed'
+
+    async def test_accepts_the_session_key_a_client_holds_for_a_keyed_sandbox(self):
+        with _install(KEYED, LEGACY):
+            info = await validate_sandbox_or_client_credentials(None, 'session-keyed')
+
+        assert info.id == 'sbx-keyed'
+
+    async def test_accepts_the_session_key_of_a_legacy_sandbox(self):
+        with _install(KEYED, LEGACY):
+            info = await validate_sandbox_or_client_credentials(None, 'session-legacy')
+
+        assert info.id == 'sbx-legacy'
+
+    async def test_a_wrong_callback_key_is_not_rescued_by_a_valid_session_key(self):
+        with _install(KEYED, LEGACY):
+            assert (
+                await _status_of(
+                    validate_sandbox_or_client_credentials('wrong', 'session-keyed')
+                )
+                == 401
+            )
+
+    async def test_the_callback_key_is_not_accepted_as_a_session_key(self):
+        with _install(KEYED, LEGACY):
+            assert (
+                await _status_of(
+                    validate_sandbox_or_client_credentials(None, 'callback-keyed')
+                )
+                == 401
+            )
+
+    async def test_the_session_key_is_not_accepted_as_a_callback_key(self):
+        with _install(KEYED, LEGACY):
+            assert (
+                await _status_of(
+                    validate_sandbox_or_client_credentials('session-keyed', None)
+                )
+                == 401
+            )
+
+    @pytest.mark.parametrize(
+        'keys', [('callback-keyed', None), (None, 'session-keyed')]
+    )
+    async def test_rejects_a_sandbox_that_is_not_running(self, keys):
+        paused = _Sandbox(
+            'sbx-keyed',
+            session_key='session-keyed',
+            callback_key='callback-keyed',
+            status=SandboxStatus.PAUSED,
+        )
+        with _install(paused):
+            assert (
+                await _status_of(validate_sandbox_or_client_credentials(*keys)) == 401
+            )
+
+
+def _jwt_service() -> JwtService:
+    return JwtService(
+        [EncryptionKey(id='k1', key=SecretStr('test-signing-key-32-bytes-long!!'))]
+    )
+
+
+@pytest.mark.asyncio
+class TestSandboxAccessToken:
+    """The token that stands in for the session key in a binding's headers."""
+
+    AUDIENCE = JwtAudience.CODEX_CREDENTIAL_BINDING
+
+    def _mint(self, sandbox: _Sandbox = KEYED, **kwargs) -> str:
+        return mint_sandbox_access_token(
+            _jwt_service(),
+            sandbox.info(),
+            kwargs.get('audience', self.AUDIENCE),
+            kwargs.get('expires_in', timedelta(hours=1)),
+        )
+
+    async def _validate(self, token: str, audience=None) -> int:
+        return await _status_of(
+            validate_sandbox_access_token(
+                token, _jwt_service(), audience or self.AUDIENCE
+            )
+        )
+
+    def test_the_token_does_not_contain_the_session_key(self):
+        token = self._mint()
+
+        assert 'session-keyed' not in token
+        assert (
+            'session-keyed'
+            not in jwt.decode(token, options={'verify_signature': False}).values()
+        )
+
+    async def test_accepts_its_own_token(self):
+        with _install(KEYED):
+            info = await validate_sandbox_access_token(
+                self._mint(), _jwt_service(), self.AUDIENCE
+            )
+
+        assert info.id == 'sbx-keyed'
+
+    async def test_accepts_the_token_of_a_sandbox_without_a_callback_key(self):
+        with _install(LEGACY):
+            assert await self._validate(self._mint(LEGACY)) == 200
+
+    async def test_rejects_a_token_minted_for_another_purpose(self):
+        token = self._mint(audience=JwtAudience.SECRET_LOOKUP)
+
+        with _install(KEYED):
+            assert await self._validate(token) == 401
+
+    async def test_rejects_an_expired_token(self):
+        token = self._mint(expires_in=timedelta(seconds=-5))
+
+        with _install(KEYED):
+            assert await self._validate(token) == 401
+
+    async def test_rejects_a_token_signed_with_another_key(self):
+        other = JwtService(
+            [EncryptionKey(id='k1', key=SecretStr('another-signing-key-32-bytes!!!!'))]
+        )
+        token = mint_sandbox_access_token(
+            other, KEYED.info(), self.AUDIENCE, timedelta(hours=1)
+        )
+
+        with _install(KEYED):
+            assert await self._validate(token) == 401
+
+    async def test_rejects_garbage(self):
+        with _install(KEYED):
+            assert await self._validate('not-a-token') == 401
+
+    async def test_rejects_a_token_for_a_sandbox_that_is_gone(self):
+        token = self._mint()
+
+        with _install(LEGACY):
+            assert await self._validate(token) == 401
+
+    async def test_rejects_the_token_once_the_session_key_rotated_on_resume(self):
+        token = self._mint()
+        resumed = _Sandbox(
+            'sbx-keyed',
+            session_key='session-keyed-after-resume',
+            callback_key='callback-keyed',
+        )
+
+        with _install(resumed):
+            assert await self._validate(token) == 401
+
+    async def test_rejects_a_sandbox_that_is_not_running(self):
+        token = self._mint()
+        paused = _Sandbox(
+            'sbx-keyed',
+            session_key='session-keyed',
+            callback_key='callback-keyed',
+            status=SandboxStatus.PAUSED,
+        )
+
+        with _install(paused):
+            assert await self._validate(token) == 401
+
+    async def test_the_token_names_one_sandbox_only(self):
+        token = self._mint(KEYED)
+
+        with _install(KEYED, LEGACY):
+            info = await validate_sandbox_access_token(
+                token, _jwt_service(), self.AUDIENCE
+            )
+
+        assert info.id == 'sbx-keyed'
