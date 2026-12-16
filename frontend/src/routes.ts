@@ -74,6 +74,7 @@ export default [
       route("organizations", "routes/super-admin-organizations.tsx"),
       route("users", "routes/super-admin-users.tsx"),
       route("admins", "routes/super-admin-admins.tsx"),
+      route("audit-log", "routes/super-admin-audit-log.tsx"),
       route("usage", "routes/super-admin-usage.tsx"),
       route("instance", "routes/super-admin-instance.tsx"),
       route("automations", "routes/super-admin-automation-policy.tsx"),

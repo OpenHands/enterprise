@@ -194,15 +194,117 @@ const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
   }),
 );
 
+const MOCK_ORGANIZATIONS = [
+  { org_id: "2", org_name: "Acme Corp" },
+  { org_id: "4", org_name: "All Hands AI" },
+  { org_id: "3", org_name: "Beta LLC" },
+];
+
+/** What only a Super Admin does: it has no organization, or outlives its own. */
+const INSTANCE_SAMPLES: Partial<AuditEvent>[] = [
+  {
+    action: "instance.proxy_allowlist.created",
+    category: "proxy",
+    target_type: "proxy_allowlist_entry",
+    target_name: "https://mcp.corp.example:443/mcp",
+    changes: [{ field: "host_pattern", old: null, new: "mcp.corp.example" }],
+    org_id: null,
+    org_name: null,
+  },
+  {
+    action: "instance.audit_log_retention.updated",
+    category: "instance",
+    target_type: "instance_setting",
+    target_name: "Audit log retention",
+    changes: [{ field: "audit_log_retention_days", old: 365, new: 730 }],
+    org_id: null,
+    org_name: null,
+  },
+  // A deleted organization keeps the name it had.
+  {
+    action: "org.deleted",
+    category: "organization",
+    target_type: "org",
+    target_name: "Initech Sandbox",
+    changes: [],
+    org_id: "9",
+    org_name: "Initech Sandbox",
+  },
+];
+
+/** The events of every organization, with a Super Admin's own on top. */
+const MOCK_INSTANCE_AUDIT_EVENTS: AuditEvent[] = [
+  ...INSTANCE_SAMPLES.map((sample, index) => ({
+    ...MOCK_AUDIT_EVENTS[0],
+    event_id: `00000000-0000-4000-9000-${String(index).padStart(12, "0")}`,
+    actor_email: "root@acme.org",
+    actor_role: "superadmin",
+    target_id: sample.target_name ?? null,
+    ...sample,
+  })),
+  ...MOCK_AUDIT_EVENTS.map((event, index) => ({
+    ...event,
+    ...MOCK_ORGANIZATIONS[index % MOCK_ORGANIZATIONS.length],
+  })),
+];
+
+/** The filters both event lists of the real API take. */
+const matchesFilters = (event: AuditEvent, searchParams: URLSearchParams) => {
+  const from = searchParams.get("occurred_at__gte");
+  const before = searchParams.get("occurred_at__lt");
+  const actorEmail = searchParams.get("actor_email")?.toLowerCase();
+  const search = searchParams.get("search")?.toLowerCase();
+  const occurredAt = Date.parse(event.occurred_at);
+  return (
+    (
+      ["category", "action", "outcome", "target_type", "target_id"] as const
+    ).every(
+      (name) =>
+        !searchParams.get(name) || event[name] === searchParams.get(name),
+    ) &&
+    (!from || occurredAt >= Date.parse(from)) &&
+    (!before || occurredAt < Date.parse(before)) &&
+    (!actorEmail || event.actor_email?.toLowerCase() === actorEmail) &&
+    (!search ||
+      [event.actor_email, event.target_name].some((text) =>
+        text?.toLowerCase().includes(search),
+      ))
+  );
+};
+
 export const AUDIT_LOG_HANDLERS = [
-  // The mock pages by offset; the real API pages by the last event's id.
-  http.get("/api/organizations/:orgId/audit-events", ({ request }) => {
+  // The same offset paging as below, with the filters of the real API.
+  http.get("/api/admin/audit-events", ({ request }) => {
     const { searchParams } = new URL(request.url);
+    const orgId = searchParams.get("org_id");
+    const actorRole = searchParams.get("actor_role");
+    const events = MOCK_INSTANCE_AUDIT_EVENTS.filter(
+      (event) =>
+        (searchParams.get("instance_only") !== "true" || !event.org_id) &&
+        (!orgId || event.org_id === orgId) &&
+        (!actorRole || event.actor_role === actorRole) &&
+        matchesFilters(event, searchParams),
+    );
     const start = Number(searchParams.get("page_id") ?? 0);
     const end = start + Number(searchParams.get("limit") ?? 50);
     const page: AuditEventPage = {
-      items: MOCK_AUDIT_EVENTS.slice(start, end),
-      next_page_id: end < MOCK_AUDIT_EVENTS.length ? String(end) : null,
+      items: events.slice(start, end),
+      next_page_id: end < events.length ? String(end) : null,
+    };
+    return HttpResponse.json(page);
+  }),
+
+  // The mock pages by offset; the real API pages by the last event's id.
+  http.get("/api/organizations/:orgId/audit-events", ({ request }) => {
+    const { searchParams } = new URL(request.url);
+    const events = MOCK_AUDIT_EVENTS.filter((event) =>
+      matchesFilters(event, searchParams),
+    );
+    const start = Number(searchParams.get("page_id") ?? 0);
+    const end = start + Number(searchParams.get("limit") ?? 50);
+    const page: AuditEventPage = {
+      items: events.slice(start, end),
+      next_page_id: end < events.length ? String(end) : null,
     };
     return HttpResponse.json(page);
   }),
