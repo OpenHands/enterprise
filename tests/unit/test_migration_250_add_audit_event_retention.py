@@ -1,4 +1,4 @@
-"""Real-DB test for migration 248: the audit_event delete guard and the retention."""
+"""Real-DB test for migration 250: the audit_event delete guard and the retention."""
 
 import pytest
 from sqlalchemy import inspect, text
@@ -36,11 +36,11 @@ def test_migration_can_be_rolled_back_and_applied_again(
 ):
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '247'
+        test_database.server, test_database.name, 'downgrade', '249'
     )
     columns_after_downgrade = _instance_settings_columns(engine)
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '248'
+        test_database.server, test_database.name, 'upgrade', '250'
     )
 
     # Assert
