@@ -37,11 +37,19 @@ export interface AuditEventPage {
   next_page_id: string | null;
 }
 
+/** How many days audit events are kept before they are deleted. */
+export interface AuditLogRetention {
+  retention_days: number;
+}
+
 const PAGE_SIZE = 50;
+
+const RETENTION_PATH = "/api/admin/audit-log-retention";
 
 /**
  * The audit log of an organization. Needs the `view_audit_log` permission
- * and the `enable_audit_log` feature flag.
+ * and the `enable_audit_log` feature flag. The retention needs neither: any
+ * signed-in user can read it, and a Super Admin sets it.
  */
 export const auditEventsService = {
   /** One page of events, newest first. `pageId` is a previous page's `next_page_id`. */
@@ -51,6 +59,19 @@ export const auditEventsService = {
       {
         params: { limit: PAGE_SIZE, ...(pageId ? { page_id: pageId } : {}) },
       },
+    );
+    return data;
+  },
+
+  getRetention: async () => {
+    const { data } = await openHands.get<AuditLogRetention>(RETENTION_PATH);
+    return data;
+  },
+
+  updateRetention: async (retention: AuditLogRetention) => {
+    const { data } = await openHands.put<AuditLogRetention>(
+      RETENTION_PATH,
+      retention,
     );
     return data;
   },

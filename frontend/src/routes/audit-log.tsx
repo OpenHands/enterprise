@@ -9,7 +9,10 @@ import { formatDateTime } from "#/components/features/admin-dashboard/usage-dash
 import { AuditEventDrawer } from "#/components/features/audit-log/audit-event-drawer";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { HorizontalScrollFade } from "#/components/shared/horizontal-scroll-fade";
-import { useAuditEvents } from "#/hooks/query/use-audit-events";
+import {
+  useAuditEvents,
+  useAuditLogRetention,
+} from "#/hooks/query/use-audit-events";
 import { useMe } from "#/hooks/query/use-me";
 import { useOrgTypeAndAccess } from "#/hooks/use-org-type-and-access";
 import { I18nKey } from "#/i18n/declaration";
@@ -153,6 +156,7 @@ function AuditLogEvents() {
     isFetchingNextPage,
     fetchNextPage,
   } = useAuditEvents();
+  const { data: retention } = useAuditLogRetention();
 
   const events = data?.pages.flatMap((page) => page.items) ?? [];
   const selectedActionLabel =
@@ -160,6 +164,11 @@ function AuditLogEvents() {
 
   return (
     <div data-testid="audit-log-settings" className="flex flex-col gap-4">
+      {retention && (
+        <p data-testid="audit-log-retention" className="text-sm text-muted">
+          {t(I18nKey.AUDIT_LOG$RETENTION, { days: retention.retention_days })}
+        </p>
+      )}
       <div
         className={cn(
           settingsListContainerClassName,

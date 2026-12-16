@@ -66,4 +66,13 @@ export const AUDIT_LOG_HANDLERS = [
     };
     return HttpResponse.json(page);
   }),
+
+  http.get("/api/admin/audit-log-retention", () =>
+    HttpResponse.json({ retention_days: 365 }),
+  ),
+
+  // The mock answers with the value it was sent and does not keep it.
+  http.put("/api/admin/audit-log-retention", async ({ request }) =>
+    HttpResponse.json(await request.json()),
+  ),
 ];
