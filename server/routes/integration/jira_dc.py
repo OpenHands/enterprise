@@ -55,6 +55,11 @@ from server.auth.constants import (
 from server.auth.saas_user_auth import SaasUserAuth
 from server.auth.token_manager import TokenManager
 from server.constants import WEB_HOST
+from server.services.audit_service import (
+    TARGET_JIRA_DC_WORKSPACE,
+    record_workspace_saved,
+    record_workspace_unlinked,
+)
 from server.services.automation_event_service import AutomationEventService
 from storage.jira_dc_integration_store import (
     EMAIL_MATCH_JIRA_DC_USER_ID,
@@ -699,6 +704,13 @@ async def create_jira_dc_workspace(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail='A service account PAT is required when configuring a new workspace.',
             )
+        # Named, without their values, on the audit event of an existing
+        # workspace.
+        replaced_credentials = [
+            name
+            for name in ('webhook_secret', 'svc_acc_api_key')
+            if getattr(workspace_data, name)
+        ]
 
         if JIRA_DC_ENABLE_OAUTH:
             if existing_workspace:
@@ -724,6 +736,7 @@ async def create_jira_dc_workspace(
                 # Empty when editing without changing the PAT; the callback then
                 # keeps the workspace's stored token instead of overwriting it.
                 'svc_acc_api_key': provided_api_key,
+                'replaced_credentials': replaced_credentials,
                 'admin_api_key': workspace_data.admin_api_key,
                 'is_active': workspace_data.is_active,
                 'state': state,
@@ -843,11 +856,21 @@ async def create_jira_dc_workspace(
                 resolved_webhook_secret,
                 workspace.id,
             )
+            saved = workspace
             if workspace_data.admin_api_key and not webhook_enrolled:
-                await jira_dc_manager.integration_store.update_workspace(
+                saved = await jira_dc_manager.integration_store.update_workspace(
                     id=workspace.id,
                     status='inactive',
                 )
+            await record_workspace_saved(
+                request,
+                user_id=user_id,
+                target_type=TARGET_JIRA_DC_WORKSPACE,
+                old=existing_workspace,
+                new=saved,
+                replaced=replaced_credentials,
+                webhook_installed=webhook_enrolled,
+            )
 
             return JSONResponse(
                 content={
@@ -888,9 +911,16 @@ async def update_jira_dc_workspace_status(
             user_id, workspace_data.workspace_name
         )
         workspace_status = 'active' if workspace_data.is_active else 'inactive'
-        await jira_dc_manager.integration_store.update_workspace(
+        updated = await jira_dc_manager.integration_store.update_workspace(
             id=workspace.id,
             status=workspace_status,
+        )
+        await record_workspace_saved(
+            request,
+            user_id=user_id,
+            target_type=TARGET_JIRA_DC_WORKSPACE,
+            old=workspace,
+            new=updated,
         )
 
         return JSONResponse({'success': True, 'status': workspace_status})
@@ -1088,6 +1118,7 @@ async def jira_dc_callback(request: Request, code: str, state: str):
         workspace = await jira_dc_manager.integration_store.get_workspace_by_name(
             target_workspace
         )
+        existing_workspace = workspace
         session_org_id = integration_session.get('org_id')
         org_id = UUID(session_org_id) if session_org_id else None
         if not workspace:
@@ -1171,11 +1202,22 @@ async def jira_dc_callback(request: Request, code: str, state: str):
             integration_session['webhook_secret'],
             workspace.id,
         )
+        saved = workspace
         if integration_session.get('admin_api_key') and not webhook_enrolled:
-            await jira_dc_manager.integration_store.update_workspace(
+            saved = await jira_dc_manager.integration_store.update_workspace(
                 id=workspace.id,
                 status='inactive',
             )
+        await record_workspace_saved(
+            request,
+            user_id=user_id,
+            target_type=TARGET_JIRA_DC_WORKSPACE,
+            old=existing_workspace,
+            new=saved,
+            replaced=integration_session.get('replaced_credentials', ()),
+            webhook_installed=webhook_enrolled,
+            no_session=True,
+        )
 
         await jira_dc_manager.integration_store.update_user_oauth_tokens(
             keycloak_user_id=user_id,
@@ -1377,6 +1419,13 @@ async def unlink_workspace(request: Request):
             )
             await jira_dc_manager.integration_store.deactivate_workspace(
                 workspace_id=workspace.id,
+            )
+            await record_workspace_unlinked(
+                request,
+                user_id=user_id,
+                target_type=TARGET_JIRA_DC_WORKSPACE,
+                workspace=workspace,
+                webhook_removed=webhook_removed,
             )
         else:
             await jira_dc_manager.integration_store.update_user_integration_status(

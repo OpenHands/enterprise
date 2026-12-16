@@ -43,6 +43,11 @@ from server.auth.constants import (
     AUTOMATION_EVENT_FORWARDING_ENABLED,
     AZURE_DEVOPS_WEBHOOK_SECRET,
 )
+from server.services.audit_service import (
+    INTEGRATION_WEBHOOK_INSTALLED,
+    INTEGRATION_WEBHOOK_REMOVED,
+    record_webhook_event,
+)
 from storage.azure_devops_webhook import AzureDevOpsWebhook
 from storage.azure_devops_webhook_store import AzureDevOpsWebhookStore
 from storage.redis import get_redis_client_async
@@ -512,6 +517,7 @@ async def _delete_subscriptions_best_effort(
 
 @azure_devops_integration_router.post('/azure-devops/reinstall-webhook')
 async def reinstall_azure_devops_webhook(
+    request: Request,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
     organization: str | None = None,
 ) -> AzureDevOpsWebhookInstallationResult:
@@ -609,6 +615,13 @@ async def reinstall_azure_devops_webhook(
                 'automation_subscription_ids': automation_subscription_ids,
             },
         )
+        await record_webhook_event(
+            request,
+            user_id=user_id,
+            action=INTEGRATION_WEBHOOK_INSTALLED,
+            provider=ProviderType.AZURE_DEVOPS.value,
+            resource=service.organization,
+        )
 
         return AzureDevOpsWebhookInstallationResult(
             organization=service.organization,
@@ -637,6 +650,7 @@ async def reinstall_azure_devops_webhook(
 
 @azure_devops_integration_router.post('/azure-devops/uninstall-webhook')
 async def uninstall_azure_devops_webhook(
+    request: Request,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
     organization: str | None = None,
 ) -> AzureDevOpsWebhookInstallationResult:
@@ -681,6 +695,18 @@ async def uninstall_azure_devops_webhook(
                 'automation_subscription_ids': deleted_automation_subscription_ids,
             },
         )
+        if (
+            deleted_pr_subscription_id
+            or deleted_work_item_subscription_id
+            or deleted_automation_subscription_ids
+        ):
+            await record_webhook_event(
+                request,
+                user_id=user_id,
+                action=INTEGRATION_WEBHOOK_REMOVED,
+                provider=ProviderType.AZURE_DEVOPS.value,
+                resource=service.organization,
+            )
 
         return AzureDevOpsWebhookInstallationResult(
             organization=service.organization,

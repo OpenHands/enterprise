@@ -79,6 +79,18 @@ const ACTION_LABELS: Record<string, I18nKey> = {
   "auth.login.failed": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED,
   "auth.logout": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGOUT,
   "auth.password.set": I18nKey.AUDIT_LOG$ACTION_AUTH_PASSWORD_SET,
+  "integration.workspace.linked":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_LINKED,
+  "integration.workspace.updated":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UPDATED,
+  "integration.workspace.unlinked":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UNLINKED,
+  "integration.webhook.installed":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_INSTALLED,
+  "integration.webhook.updated":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_UPDATED,
+  "integration.webhook.removed":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED,
 };
 
 const cellClassName = cn(

@@ -176,6 +176,30 @@ describe("Audit log route", () => {
     ["auth.login.failed", "AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED"],
     ["auth.logout", "AUDIT_LOG$ACTION_AUTH_LOGOUT"],
     ["auth.password.set", "AUDIT_LOG$ACTION_AUTH_PASSWORD_SET"],
+    [
+      "integration.workspace.linked",
+      "AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_LINKED",
+    ],
+    [
+      "integration.workspace.updated",
+      "AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UPDATED",
+    ],
+    [
+      "integration.workspace.unlinked",
+      "AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UNLINKED",
+    ],
+    [
+      "integration.webhook.installed",
+      "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_INSTALLED",
+    ],
+    [
+      "integration.webhook.updated",
+      "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_UPDATED",
+    ],
+    [
+      "integration.webhook.removed",
+      "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED",
+    ],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
