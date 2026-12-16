@@ -52,6 +52,7 @@ _PERSONAL = 'changes only the settings, secrets or connections of the caller'
 _CALLBACK = 'callback from a sandbox or an outside service; no signed-in user'
 _SERVICE = 'called by the automations service or one of its runs; no signed-in user'
 _WORKLOG = 'worklog content, not a setting'
+_APP_STORAGE = 'data a Canvas App stores, not a setting'
 _CHECK = 'changes nothing: a read, check, probe or dry run sent as POST'
 
 EXEMPT: dict[tuple[str, str], str] = {
@@ -146,9 +147,7 @@ EXEMPT: dict[tuple[str, str], str] = {
         'DELETE',
         '/api/organizations/{org_id}/canvas-extensions/installed/{name}',
     ): _PHASE_5,
-    ('POST', '/api/organizations/{org_id}/sandbox-specs'): _PHASE_5,
-    ('PUT', '/api/organizations/{org_id}/sandbox-specs/{name}'): _PHASE_5,
-    ('DELETE', '/api/organizations/{org_id}/sandbox-specs/{name}'): _PHASE_5,
+    ('PUT', '/api/organizations/{org_id}/sandbox-access'): _PHASE_5,
     ('POST', '/api/agent-profiles/{name}'): _PHASE_5,
     ('DELETE', '/api/agent-profiles/{name}'): _PHASE_5,
     ('POST', '/api/agent-profiles/{name}/rename'): _PHASE_5,
@@ -169,7 +168,9 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('POST', '/api/admin/directory/users/{user_id}/groups'): _PHASE_6,
     ('PATCH', '/api/admin/organizations/{org_id}'): _PHASE_6,
     ('DELETE', '/api/admin/organizations/{org_id}'): _PHASE_6,
+    ('DELETE', '/api/admin/organizations/{org_id}/sandbox-access'): _PHASE_6,
     ('PATCH', '/api/admin/instance-settings'): _PHASE_6,
+    ('PATCH', '/api/admin/operational-settings'): _PHASE_6,
     ('PATCH', '/api/admin/setup-state'): _PHASE_6,
     ('POST', '/api/admin/oauth-providers'): _PHASE_6,
     ('PATCH', '/api/admin/oauth-providers/{provider_id}'): _PHASE_6,
@@ -181,7 +182,6 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('DELETE', '/api/admin/feature-flags/{key}'): _PHASE_6,
     ('POST', '/api/admin/feature-flags/{key}/rules'): _PHASE_6,
     ('DELETE', '/api/admin/feature-flags/{key}/rules/{rule_id}'): _PHASE_6,
-    ('PUT', '/api/admin/org-sandbox-spec-limits'): _PHASE_6,
     ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): _PHASE_6,
     ('PUT', '/api/admin/quota/users/{user_id}/quota'): _PHASE_6,
     ('POST', '/api/admin/quota/requests/{request_id}/approve'): _PHASE_6,
@@ -326,10 +326,19 @@ EXEMPT: dict[tuple[str, str], str] = {
         'POST',
         '/api/organizations/{org_id}/factories/{factory_id}/worklogs/{worklog}/entries',
     ): _WORKLOG,
+    (
+        'PUT',
+        '/api/organizations/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    ): _APP_STORAGE,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/canvas-extensions/installed/{name}/storage/{key:path}',
+    ): _APP_STORAGE,
     ('POST', '/api/authenticate'): _CHECK,
     ('POST', '/api/keycloak/link-context'): _CHECK,
     ('POST', '/api/billing/has-payment-method'): _CHECK,
     ('POST', '/api/admin/feature-flags/{key}/evaluate'): _CHECK,
+    ('POST', '/api/license/refresh'): _CHECK,
     ('POST', '/api/admin/oauth-providers/saml-metadata-preview'): _CHECK,
     ('POST', '/api/agent-profiles/{name}/materialize'): _CHECK,
     ('POST', '/api/v1/skills/marketplace-check'): _CHECK,
