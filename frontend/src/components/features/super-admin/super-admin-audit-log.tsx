@@ -1,28 +1,40 @@
 import { useState } from "react";
 import { Navigate } from "react-router";
 import { useTranslation } from "react-i18next";
-import type { AuditEventFilters } from "#/api/organization-service/audit-events.api";
+import { AuditEventFilterBar } from "#/components/features/audit-log/audit-event-filter-bar";
 import { AuditEventList } from "#/components/features/audit-log/audit-event-list";
 import { SUPER_ADMIN_PATHS } from "#/constants/super-admin-nav";
 import { useInstanceAuditEvents } from "#/hooks/query/use-audit-events";
 import { useConfig } from "#/hooks/query/use-config";
-import { useSuperAdminTeamOrganizations } from "#/hooks/query/use-super-admin";
+import {
+  useSuperAdminTeamOrganizations,
+  useSuperAdminUsers,
+} from "#/hooks/query/use-super-admin";
+import {
+  AuditFilterParam,
+  useAuditEventFilters,
+} from "#/hooks/use-audit-event-filters";
+import { useDebounce } from "#/hooks/use-debounce";
 import { I18nKey } from "#/i18n/declaration";
 import { Dropdown } from "#/ui/dropdown/dropdown";
 import { formControlFilterTriggerClassName } from "#/utils/form-control-classes";
 import { cn } from "#/utils/utils";
 import { SuperAdminPageHeader } from "./super-admin-chrome";
 
-/** Preset filters for common checks. One is active at a time. */
+const ACTOR_OPTIONS_LIMIT = 20;
+
+type QuickViewFilters = Partial<Record<AuditFilterParam, string>>;
+
+/** Preset filters for common checks, as the URL holds them. One is active at a time. */
 const QUICK_VIEWS: {
   id: string;
   label: I18nKey;
-  filters: AuditEventFilters;
+  filters: QuickViewFilters;
 }[] = [
   {
     id: "instance",
     label: I18nKey.AUDIT_LOG$QUICK_VIEW_INSTANCE,
-    filters: { instance_only: true },
+    filters: { instance_only: "true" },
   },
   {
     id: "failed-sign-ins",
@@ -39,36 +51,63 @@ const QUICK_VIEWS: {
 /** The events of every organization and of the instance, with their filters. */
 function SuperAdminAuditLogEvents() {
   const { t } = useTranslation();
-  const [orgId, setOrgId] = useState<string | null>(null);
-  const [quickView, setQuickView] = useState<string | null>(null);
+  const { params, filters, hasFilters, setFilters, clearFilters } =
+    useAuditEventFilters();
   const { data: organizations, isLoading: isLoadingOrganizations } =
     useSuperAdminTeamOrganizations();
-
-  const quickViewFilters = QUICK_VIEWS.find(
-    (view) => view.id === quickView,
-  )?.filters;
-  // An instance-wide event has no organization, so there is none to pick.
-  const instanceOnly = quickViewFilters?.instance_only === true;
-  const query = useInstanceAuditEvents({
-    ...(orgId && !instanceOnly ? { org_id: orgId } : {}),
-    ...quickViewFilters,
+  // The Actor filter offers the users of the instance, looked up as typed.
+  const [actorSearch, setActorSearch] = useState("");
+  const debouncedActorSearch = useDebounce(actorSearch.trim(), 300);
+  const { data: users } = useSuperAdminUsers({
+    limit: ACTOR_OPTIONS_LIMIT,
+    q: debouncedActorSearch || undefined,
   });
+  const query = useInstanceAuditEvents(filters);
+
+  const orgId = params.get("org_id");
+  const organizationOptions = (organizations ?? []).map((org) => ({
+    value: org.id,
+    label: org.name,
+  }));
+  // A quick view is on while the URL holds its filters.
+  const isActive = (view: { filters: QuickViewFilters }) =>
+    Object.entries(view.filters).every(
+      ([name, value]) => params.get(name) === value,
+    );
+  const toggleQuickView = (view: { filters: QuickViewFilters }) => {
+    const turnedOff = Object.fromEntries(
+      QUICK_VIEWS.filter(isActive)
+        .flatMap((active) => Object.keys(active.filters))
+        .map((name) => [name, null]),
+    );
+    setFilters({ ...turnedOff, ...(isActive(view) ? {} : view.filters) });
+  };
 
   return (
     <>
+      <AuditEventFilterBar
+        actorEmails={(users?.items ?? []).flatMap((user) =>
+          user.email ? [user.email] : [],
+        )}
+        onActorSearchChange={setActorSearch}
+      />
       <div className="flex flex-wrap items-center gap-2">
         <div className="w-64">
           <Dropdown
+            // The dropdown keeps its own selection: start it again when the
+            // URL changes, or when the name of the organization in it arrives.
+            key={orgId && `${orgId}:${organizationOptions.length}`}
             testId="super-admin-audit-log-organization"
             clearable
-            disabled={instanceOnly}
+            // An instance-wide event has no organization, so there is none to pick.
+            disabled={filters.instance_only === true}
             loading={isLoadingOrganizations}
             placeholder={t(I18nKey.SUPER_ADMIN$ALL_ORGS)}
-            options={(organizations ?? []).map((org) => ({
-              value: org.id,
-              label: org.name,
-            }))}
-            onChange={(option) => setOrgId(option?.value ?? null)}
+            options={organizationOptions}
+            defaultValue={organizationOptions.find(
+              (option) => option.value === orgId,
+            )}
+            onChange={(option) => setFilters({ org_id: option?.value ?? null })}
           />
         </div>
         <span className="pl-2 text-xs text-muted">
@@ -79,20 +118,22 @@ function SuperAdminAuditLogEvents() {
             key={view.id}
             type="button"
             data-testid={`super-admin-audit-log-view-${view.id}`}
-            aria-pressed={view.id === quickView}
-            onClick={() => setQuickView(view.id === quickView ? null : view.id)}
+            aria-pressed={isActive(view)}
+            onClick={() => toggleQuickView(view)}
             className={cn(
               formControlFilterTriggerClassName,
-              view.id === quickView
-                ? "bg-tertiary"
-                : "text-muted hover:text-white",
+              isActive(view) ? "bg-tertiary" : "text-muted hover:text-white",
             )}
           >
             {t(view.label)}
           </button>
         ))}
       </div>
-      <AuditEventList query={query} showOrganization />
+      <AuditEventList
+        query={query}
+        showOrganization
+        onClearFilters={hasFilters ? clearFilters : undefined}
+      />
     </>
   );
 }

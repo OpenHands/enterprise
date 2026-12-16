@@ -248,19 +248,42 @@ const MOCK_INSTANCE_AUDIT_EVENTS: AuditEvent[] = [
   })),
 ];
 
+/** The filters both event lists of the real API take. */
+const matchesFilters = (event: AuditEvent, searchParams: URLSearchParams) => {
+  const from = searchParams.get("occurred_at__gte");
+  const before = searchParams.get("occurred_at__lt");
+  const actorEmail = searchParams.get("actor_email")?.toLowerCase();
+  const search = searchParams.get("search")?.toLowerCase();
+  const occurredAt = Date.parse(event.occurred_at);
+  return (
+    (
+      ["category", "action", "outcome", "target_type", "target_id"] as const
+    ).every(
+      (name) =>
+        !searchParams.get(name) || event[name] === searchParams.get(name),
+    ) &&
+    (!from || occurredAt >= Date.parse(from)) &&
+    (!before || occurredAt < Date.parse(before)) &&
+    (!actorEmail || event.actor_email?.toLowerCase() === actorEmail) &&
+    (!search ||
+      [event.actor_email, event.target_name].some((text) =>
+        text?.toLowerCase().includes(search),
+      ))
+  );
+};
+
 export const AUDIT_LOG_HANDLERS = [
   // The same offset paging as below, with the filters of the real API.
   http.get("/api/admin/audit-events", ({ request }) => {
     const { searchParams } = new URL(request.url);
     const orgId = searchParams.get("org_id");
-    const action = searchParams.get("action");
     const actorRole = searchParams.get("actor_role");
     const events = MOCK_INSTANCE_AUDIT_EVENTS.filter(
       (event) =>
         (searchParams.get("instance_only") !== "true" || !event.org_id) &&
         (!orgId || event.org_id === orgId) &&
-        (!action || event.action === action) &&
-        (!actorRole || event.actor_role === actorRole),
+        (!actorRole || event.actor_role === actorRole) &&
+        matchesFilters(event, searchParams),
     );
     const start = Number(searchParams.get("page_id") ?? 0);
     const end = start + Number(searchParams.get("limit") ?? 50);
@@ -274,11 +297,14 @@ export const AUDIT_LOG_HANDLERS = [
   // The mock pages by offset; the real API pages by the last event's id.
   http.get("/api/organizations/:orgId/audit-events", ({ request }) => {
     const { searchParams } = new URL(request.url);
+    const events = MOCK_AUDIT_EVENTS.filter((event) =>
+      matchesFilters(event, searchParams),
+    );
     const start = Number(searchParams.get("page_id") ?? 0);
     const end = start + Number(searchParams.get("limit") ?? 50);
     const page: AuditEventPage = {
-      items: MOCK_AUDIT_EVENTS.slice(start, end),
-      next_page_id: end < MOCK_AUDIT_EVENTS.length ? String(end) : null,
+      items: events.slice(start, end),
+      next_page_id: end < events.length ? String(end) : null,
     };
     return HttpResponse.json(page);
   }),

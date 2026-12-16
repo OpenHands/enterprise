@@ -17,7 +17,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from openhands.app_server.user_auth import get_user_id
 from server.auth.authorization import Permission, require_permission
@@ -29,7 +29,7 @@ from server.services.audit_service import (
     record_audit_event,
 )
 from server.services.feature_flag_service import feature_flag_service
-from storage.audit_event_store import AuditEventStore
+from storage.audit_event_store import AuditEventFilter, AuditEventStore
 from storage.instance_settings_store import InstanceSettingsStore
 
 MAX_AUDIT_LOG_RETENTION_DAYS = 3650
@@ -119,6 +119,53 @@ def _before_id(page_id: str | None) -> int | None:
         ) from exc
 
 
+def _event_filter(
+    occurred_at__gte: Annotated[
+        AwareDatetime | None, Query(title='Only the events at or after this time')
+    ] = None,
+    occurred_at__lt: Annotated[
+        AwareDatetime | None, Query(title='Only the events before this time')
+    ] = None,
+    category: Annotated[
+        str | None, Query(title='Only the events in this category')
+    ] = None,
+    action: Annotated[
+        str | None, Query(title='Only the events with this action')
+    ] = None,
+    outcome: Annotated[
+        str | None, Query(title='Only the events with this outcome')
+    ] = None,
+    actor_email: Annotated[
+        str | None,
+        Query(title='Only the events whose actor has this email address'),
+    ] = None,
+    search: Annotated[
+        str | None,
+        Query(
+            title='Only the events whose actor email or target name contains this text'
+        ),
+    ] = None,
+    target_type: Annotated[
+        str | None, Query(title='Only the events with this target type')
+    ] = None,
+    target_id: Annotated[
+        str | None, Query(title='Only the events with this target ID')
+    ] = None,
+) -> AuditEventFilter:
+    """The filters of both event lists. An event has to match all that are sent."""
+    return AuditEventFilter(
+        occurred_at__gte=occurred_at__gte,
+        occurred_at__lt=occurred_at__lt,
+        category=category,
+        action=action,
+        outcome=outcome,
+        actor_email=actor_email,
+        search=search,
+        target_type=target_type,
+        target_id=target_id,
+    )
+
+
 @audit_events_router.get('/{org_id}/audit-events', response_model=AuditEventPage)
 async def list_audit_events(
     org_id: UUID,
@@ -128,11 +175,14 @@ async def list_audit_events(
     limit: Annotated[
         int, Query(title='The max number of results in the page', gt=0, le=100)
     ] = 50,
+    filters: AuditEventFilter = Depends(_event_filter),
     user_id: str = Depends(require_permission(Permission.VIEW_AUDIT_LOG)),
 ) -> AuditEventPage:
     """List the organization's audit events, newest first. Admin/Owner only."""
     # One extra row tells whether another page exists.
-    rows = await AuditEventStore.list_for_org(org_id, _before_id(page_id), limit + 1)
+    rows = await AuditEventStore.list_for_org(
+        org_id, _before_id(page_id), limit + 1, filters
+    )
     page = rows[:limit]
     return AuditEventPage(
         items=[AuditEventItem.model_validate(row) for row in page],
@@ -154,12 +204,10 @@ async def list_instance_audit_events(
     instance_only: Annotated[
         bool, Query(title='Only the events with no organization')
     ] = False,
-    action: Annotated[
-        str | None, Query(title='Only the events with this action')
-    ] = None,
     actor_role: Annotated[
         str | None, Query(title='Only the events whose actor had this role')
     ] = None,
+    filters: AuditEventFilter = Depends(_event_filter),
     user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> InstanceAuditEventPage:
     """List the audit events of every organization and of the instance, newest
@@ -172,9 +220,9 @@ async def list_instance_audit_events(
     rows = await AuditEventStore.list_for_instance(
         _before_id(page_id),
         limit + 1,
+        filters,
         org_id=org_id,
         instance_only=instance_only,
-        action=action,
         actor_role=actor_role,
     )
     page = rows[:limit]

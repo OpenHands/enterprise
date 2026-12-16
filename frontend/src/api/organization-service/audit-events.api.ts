@@ -46,13 +46,28 @@ export interface AuditEventPage {
   next_page_id: string | null;
 }
 
-/** Filters of the instance-wide audit log. Each one narrows the list. */
+/**
+ * Filters of an audit log. Each one narrows the list. `org_id`, `instance_only`
+ * and `actor_role` are for the instance-wide log only.
+ */
 export interface AuditEventFilters {
   org_id?: string;
   /** Only the events with no organization. */
   instance_only?: boolean;
-  action?: string;
   actor_role?: string;
+  /** ISO time with an offset: only the events at or after it. */
+  occurred_at__gte?: string;
+  /** ISO time with an offset: only the events before it. */
+  occurred_at__lt?: string;
+  category?: string;
+  action?: string;
+  outcome?: string;
+  /** The actor's whole email address. */
+  actor_email?: string;
+  /** Part of the actor's email address or of the target's name. */
+  search?: string;
+  target_type?: string;
+  target_id?: string;
 }
 
 /** How many days audit events are kept before they are deleted. */
@@ -72,11 +87,19 @@ const RETENTION_PATH = "/api/admin/audit-log-retention";
  */
 export const auditEventsService = {
   /** One page of events, newest first. `pageId` is a previous page's `next_page_id`. */
-  list: async (orgId: string, pageId: string | null) => {
+  list: async (
+    orgId: string,
+    filters: AuditEventFilters,
+    pageId: string | null,
+  ) => {
     const { data } = await openHands.get<AuditEventPage>(
       `/api/organizations/${orgId}/audit-events`,
       {
-        params: { limit: PAGE_SIZE, ...(pageId ? { page_id: pageId } : {}) },
+        params: {
+          limit: PAGE_SIZE,
+          ...filters,
+          ...(pageId ? { page_id: pageId } : {}),
+        },
       },
     );
     return data;
