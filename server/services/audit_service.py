@@ -45,7 +45,7 @@ PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
-    TARGET_ORG_SECRET: frozenset({'name', 'value_version'}),
+    TARGET_ORG_SECRET: frozenset({'name', 'value_version', 'delivery', 'proxy_hosts'}),
     TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
         {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
     ),

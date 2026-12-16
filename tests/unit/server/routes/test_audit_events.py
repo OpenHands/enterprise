@@ -24,11 +24,13 @@ from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.auth.saas_user_auth import SaasUserAuth
 from server.routes import audit_events
 from server.routes.org_secrets import org_secrets_router
+from server.services.feature_flag_service import feature_flag_service
 from storage.org_secrets_store import OrgSecretsStore
 
 USER_ID = str(uuid4())
 SECRET_VALUE = 'canary-secret-value'
 DESCRIPTION = 'canary-description'
+HOSTS = ['api.example.com', 'files.example.com']
 
 
 @pytest.fixture
@@ -84,21 +86,41 @@ def audit_stream(caplog):
     logger.removeHandler(caplog.handler)
 
 
-def _create_secret(audit, name='STRIPE_KEY', description=None):
-    response = audit.client.post(
-        f'{audit.base}/secrets',
-        json={'name': name, 'value': SECRET_VALUE, 'description': description},
+@pytest.fixture
+def secret_proxy(monkeypatch):
+    """The secret proxy runs and the organization may use proxy delivery."""
+    monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+    monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
+    monkeypatch.setattr(
+        feature_flag_service, 'is_org_allowlisted', AsyncMock(return_value=True)
     )
+
+
+def _create_secret(audit, name='STRIPE_KEY', description=None, proxy_hosts=None):
+    body = {'name': name, 'value': SECRET_VALUE, 'description': description}
+    if proxy_hosts:
+        body |= {'delivery': 'proxy', 'proxy_hosts': proxy_hosts}
+    response = audit.client.post(f'{audit.base}/secrets', json=body)
     assert response.status_code == 201, response.text
 
 
-def _replace_value(audit, name, value, request_id=None):
+def _set_proxy_hosts(audit, name, proxy_hosts):
+    response = audit.client.put(
+        f'{audit.base}/secrets/{name}/delivery',
+        json={'delivery': 'proxy', 'proxy_hosts': proxy_hosts},
+    )
+    assert response.status_code == 200, response.text
+
+
+def _replace_value(audit, name, value, request_id=None, proxy_hosts=None):
     url = f'{audit.base}/secrets/{name}'
     payload = {
         'value': value,
         'expected_version': audit.client.get(f'{url}/version').json()['version'],
         'request_id': request_id or str(uuid4()),
     }
+    if proxy_hosts:
+        payload['proxy_hosts'] = proxy_hosts
     return payload, audit.client.put(f'{url}/value', json=payload)
 
 
@@ -133,12 +155,25 @@ async def test_creating_a_secret_records_who_did_it_and_from_where(audit):
         'target_type': 'org_secret',
         'target_id': 'STRIPE_KEY',
         'target_name': 'STRIPE_KEY',
-        'changes': [],
+        'changes': [{'field': 'delivery', 'old': None, 'new': 'direct'}],
         'metadata': {},
         'ip': 'testclient',
         'user_agent': 'audit-test/1.0',
         'source': 'app',
     }
+
+
+@pytest.mark.asyncio
+async def test_creating_a_proxy_secret_records_its_approved_hosts(audit, secret_proxy):
+    # Act
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['changes'] == [
+        {'field': 'delivery', 'old': None, 'new': 'proxy'},
+        {'field': 'proxy_hosts', 'old': [], 'new': HOSTS},
+    ]
 
 
 @pytest.mark.asyncio
@@ -179,6 +214,56 @@ async def test_saving_a_secret_unchanged_records_nothing(audit):
 
 
 @pytest.mark.asyncio
+async def test_switching_a_secret_to_proxy_delivery_records_the_approved_hosts(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    _set_proxy_hosts(audit, 'STRIPE_KEY', HOSTS)
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.updated'
+    assert event['target_name'] == 'STRIPE_KEY'
+    assert event['changes'] == [
+        {'field': 'delivery', 'old': 'direct', 'new': 'proxy'},
+        {'field': 'proxy_hosts', 'old': [], 'new': HOSTS},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_an_approved_host_records_the_old_and_new_hosts(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Act
+    _set_proxy_hosts(audit, 'STRIPE_KEY', ['api.example.com'])
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.updated'
+    assert event['changes'] == [
+        {'field': 'proxy_hosts', 'old': HOSTS, 'new': ['api.example.com']}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_the_delivery_unchanged_records_nothing(audit, secret_proxy):
+    # Arrange
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Act: the stored hosts again. Their order has no meaning.
+    _set_proxy_hosts(audit, 'STRIPE_KEY', HOSTS[::-1])
+
+    # Assert
+    assert _actions(audit) == ['org.secret.created']
+
+
+@pytest.mark.asyncio
 async def test_replacing_a_value_records_the_version_change(audit):
     # Arrange
     _create_secret(audit)
@@ -196,6 +281,46 @@ async def test_replacing_a_value_records_the_version_change(audit):
             'new': response.json()['version'],
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_value_with_a_new_host_records_the_host_change(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit, proxy_hosts=['api.example.com'])
+
+    # Act
+    payload, response = _replace_value(
+        audit, 'STRIPE_KEY', 'next-value', proxy_hosts=HOSTS
+    )
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.value_replaced'
+    assert event['changes'] == [
+        {
+            'field': 'value_version',
+            'old': payload['expected_version'],
+            'new': response.json()['version'],
+        },
+        {'field': 'proxy_hosts', 'old': ['api.example.com'], 'new': HOSTS},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_value_with_the_stored_hosts_records_only_the_version(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Act: the settings form sends the hosts with every new value.
+    _replace_value(audit, 'STRIPE_KEY', 'next-value', proxy_hosts=HOSTS)
+
+    # Assert
+    event = _events(audit)[0]
+    assert [change['field'] for change in event['changes']] == ['value_version']
 
 
 @pytest.mark.asyncio
@@ -243,7 +368,9 @@ async def test_a_change_made_with_an_api_key_records_which_key(audit):
 
 
 @pytest.mark.asyncio
-async def test_secret_values_and_descriptions_are_never_recorded(audit, audit_stream):
+async def test_secret_values_and_descriptions_are_never_recorded(
+    audit, audit_stream, secret_proxy
+):
     # Arrange
     audit_stream.set_level(logging.DEBUG)
 
@@ -252,7 +379,7 @@ async def test_secret_values_and_descriptions_are_never_recorded(audit, audit_st
     audit.client.put(
         f'{audit.base}/secrets/STRIPE_KEY', json={'description': f'new {DESCRIPTION}'}
     )
-    _replace_value(audit, 'STRIPE_KEY', f'new {SECRET_VALUE}')
+    _replace_value(audit, 'STRIPE_KEY', f'new {SECRET_VALUE}', proxy_hosts=HOSTS)
 
     # Assert: the table, the API and the log stream each hold the events, and
     # none of them holds a value or a description.
