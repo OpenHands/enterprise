@@ -120,6 +120,13 @@ const MOCK_NO_LICENSE: ConfiguredLicense = {
   source: null,
   kind: null,
   key_hint: null,
+  last_checked_at: null,
+  last_check_succeeded: null,
+  last_check_recorded: null,
+  type: null,
+  license_ends_at: null,
+  features: null,
+  limits: null,
 };
 
 let configuredLicense = { ...MOCK_NO_LICENSE };
@@ -808,8 +815,26 @@ export const SUPER_ADMIN_HANDLERS = [
             source: "saved",
             kind: "key",
             key_hint: body.license_key.slice(0, 16),
+            last_checked_at: null,
+            last_check_succeeded: null,
+            last_check_recorded: null,
+            type: null,
+            license_ends_at: null,
+            features: null,
+            limits: null,
           }
-        : { source: "saved", kind: "offline", key_hint: null };
+        : {
+            source: "saved",
+            kind: "offline",
+            key_hint: null,
+            last_checked_at: null,
+            last_check_succeeded: null,
+            last_check_recorded: null,
+            type: null,
+            license_ends_at: null,
+            features: null,
+            limits: null,
+          };
     return HttpResponse.json(configuredLicense);
   }),
 ];

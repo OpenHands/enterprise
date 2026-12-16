@@ -77,7 +77,6 @@ from storage.service_account_git_connection_store import (
 )
 from storage.user import User
 from tests.unit.private_git_server import PrivateGitServer, make_bare_repo
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 SERVICE_KEY = 'fake-service-key'
 WEB_URL = 'https://app.example.com'
@@ -857,9 +856,7 @@ async def test_an_org_reference_must_name_its_audience_and_expire(
         target: 'PERSONAL_PAT' if target == 'secret_name' else 'github',
     }
     if variant == 'no-audience':
-        # Signed the way tokens were before audiences; only conversation
-        # references may still arrive like that.
-        token = mint_unscoped_jws_token(JWT, payload)
+        token = _signed(payload)
     elif variant == 'other-audience':
         token = JWT.create_jws_token(
             payload=payload, audience=JwtAudience.JIRA_DC_SECRET
@@ -883,20 +880,11 @@ async def test_an_org_reference_must_name_its_audience_and_expire(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('minted', ['with-audience', 'before-audiences'])
-async def test_conversation_references_resolve_as_before(
-    principal, github_connected, minted
-):
-    # Conversations sign references without an org: they keep today's rules,
-    # including the temporary acceptance of tokens minted before audiences.
+async def test_conversation_references_resolve_as_before(principal, github_connected):
+    # Conversations sign references without an org: they keep today's rules.
     user, _org_a, _org_b = principal
     payload = {'user_id': str(user.id), 'provider_type': 'github'}
-    if minted == 'with-audience':
-        token = JWT.create_jws_token(
-            payload=payload, audience=JwtAudience.SECRET_LOOKUP
-        )
-    else:
-        token = mint_unscoped_jws_token(JWT, payload)
+    token = JWT.create_jws_token(payload=payload, audience=JwtAudience.SECRET_LOOKUP)
 
     resolved = await _resolve(token)
 
