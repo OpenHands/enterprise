@@ -9,6 +9,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from openhands.agent_server.env_parser import from_env
+from openhands.app_server.web_client.default_web_client_config_injector import (
+    DefaultWebClientConfigInjector,
+)
+
 
 class TestGetPosthogClientKey:
     """Test cases for _get_posthog_client_key helper function."""
@@ -453,6 +458,29 @@ class TestGetFeatureFlags:
             config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
 
         assert config.feature_flags.enable_agent_canvas_banner is True
+
+    @pytest.mark.parametrize(
+        'env,expected',
+        [
+            ({}, False),
+            ({'ENABLE_UNIFIED_AGENT_PROFILES': '1'}, True),
+            (
+                {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_UNIFIED_AGENT_PROFILES': 'true'},
+                True,
+            ),
+            (
+                {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_UNIFIED_AGENT_PROFILES': 'false'},
+                False,
+            ),
+        ],
+    )
+    def test_unified_agent_profiles_rollout_flag(self, env, expected):
+        with patch.dict(os.environ, env, clear=True):
+            config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
+
+        flags = config.feature_flags.model_dump()
+        assert flags['enable_unified_agent_profiles'] is expected
+        assert flags['enable_agent_profiles_page'] is False
 
     def test_enable_super_admin_false_by_default(self):
         """When ENABLE_SUPER_ADMIN is unset, the Super Admin flag is False."""

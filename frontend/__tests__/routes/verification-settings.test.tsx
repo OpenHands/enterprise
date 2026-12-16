@@ -314,7 +314,7 @@ describe("organization Require confirmation", () => {
     });
   });
 
-  it("blocks saving Require confirmation while org confirmation mode is off", async () => {
+  it("shows Require confirmation below Confirmation mode only while it is on", async () => {
     mockUseConfig.mockReturnValue({
       data: { app_mode: "saas" },
       isLoading: false,
@@ -331,13 +331,64 @@ describe("organization Require confirmation", () => {
     });
     await screen.findByTestId("org-default-verification-settings-screen");
 
-    await userEvent.click(
-      screen.getByTestId("org-require-verification-confirmation"),
+    expect(
+      screen.queryByTestId("org-require-verification-confirmation"),
+    ).not.toBeInTheDocument();
+
+    const confirmationMode = screen.getByTestId(
+      "sdk-settings-confirmation_mode",
+    );
+    await userEvent.click(confirmationMode);
+    const requireSwitch = screen.getByTestId(
+      "org-require-verification-confirmation",
     );
     expect(
-      screen.getByTestId("org-require-verification-confirmation-needs-mode"),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("save-button")).toBeDisabled();
+      confirmationMode.compareDocumentPosition(requireSwitch) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await userEvent.click(confirmationMode);
+    expect(
+      screen.queryByTestId("org-require-verification-confirmation"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("turns Require confirmation off when Confirmation mode is turned off", async () => {
+    mockUseConfig.mockReturnValue({
+      data: { app_mode: "saas" },
+      isLoading: false,
+    });
+    mockHasPermission.mockReturnValue(true);
+    useSelectedOrganizationStore.setState({ organizationId: "1" });
+    vi.spyOn(organizationService, "getOrganizationSettings").mockResolvedValue(
+      buildSettings({
+        conversation_settings: {
+          ...MOCK_DEFAULT_USER_SETTINGS.conversation_settings,
+          confirmation_mode: true,
+        },
+        require_verification_confirmation: true,
+      }),
+    );
+    const saveSpy = vi
+      .spyOn(organizationService, "saveOrganizationSettings")
+      .mockResolvedValue(buildSettings());
+
+    renderVerificationSettingsScreen({
+      scope: "org",
+      testId: "org-default-verification-settings-screen",
+    });
+    await screen.findByTestId("org-default-verification-settings-screen");
+
+    await userEvent.click(screen.getByTestId("sdk-settings-confirmation_mode"));
+    await userEvent.click(screen.getByTestId("save-button"));
+
+    await waitFor(() => expect(saveSpy).toHaveBeenCalled());
+    expect(saveSpy.mock.calls[0][0]).toMatchObject({
+      settings: {
+        require_verification_confirmation: false,
+        conversation_settings_diff: { confirmation_mode: false },
+      },
+    });
   });
 });
 

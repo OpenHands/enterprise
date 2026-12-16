@@ -1,21 +1,38 @@
-"""Read API for an organization's audit log.
+"""Read APIs for the audit log, and the retention setting.
+
+An organization's Admins and Owners read its events. A Super Admin reads the
+events of the whole instance: those of every organization and those with none.
 
 Recording does not depend on ``ENABLE_AUDIT_LOG``: events are written whether
-or not it is on (``server/services/audit_service.py``). The flag opens this
-API and the Audit log settings page.
+or not it is on (``server/services/audit_service.py``). The flag opens these
+APIs and the Audit log pages.
+
+The retention is how many days events are kept before the retention job
+deletes them (``server/maintenance_task_processor``). It applies whether or
+not the flag is on.
 """
 
 from datetime import datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from openhands.app_server.user_auth import get_user_id
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
+from server.services.audit_service import (
+    AUDIT_LOG_RETENTION_UPDATED,
+    CATEGORY_INSTANCE,
+    TARGET_INSTANCE_SETTING,
+    record_audit_event,
+)
 from server.services.feature_flag_service import feature_flag_service
-from storage.audit_event_store import AuditEventStore
+from storage.audit_event_store import AuditEventFilter, AuditEventStore
+from storage.instance_settings_store import InstanceSettingsStore
+
+MAX_AUDIT_LOG_RETENTION_DAYS = 3650
 
 
 async def validate_audit_log_enabled() -> None:
@@ -34,6 +51,16 @@ audit_events_router = APIRouter(
         REJECT_X_ORG_ID_PATH_MISMATCH,
         Depends(validate_audit_log_enabled),
     ],
+)
+
+admin_audit_events_router = APIRouter(
+    prefix='/api/admin/audit-events',
+    tags=['Admin'],
+    dependencies=[Depends(validate_audit_log_enabled)],
+)
+
+audit_log_retention_router = APIRouter(
+    prefix='/api/admin/audit-log-retention', tags=['Admin']
 )
 
 
@@ -57,6 +84,7 @@ class AuditEventItem(BaseModel):
     metadata: dict[str, Any] = Field(validation_alias='event_metadata')
     ip: str | None
     user_agent: str | None
+    request_id: str | None
     source: str
 
 
@@ -65,6 +93,77 @@ class AuditEventPage(BaseModel):
 
     items: list[AuditEventItem]
     next_page_id: str | None = None
+
+
+class InstanceAuditEventItem(AuditEventItem):
+    # None for an instance-wide event.
+    org_id: UUID | None
+    # The name when the event happened: it stays after a rename or a delete.
+    org_name: str | None
+
+
+class InstanceAuditEventPage(BaseModel):
+    """One page of the instance's audit events, newest first."""
+
+    items: list[InstanceAuditEventItem]
+    next_page_id: str | None = None
+
+
+def _before_id(page_id: str | None) -> int | None:
+    """The event id a page starts below, from the previous ``next_page_id``."""
+    try:
+        return int(page_id) if page_id else None
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail='Invalid page_id format'
+        ) from exc
+
+
+def _event_filter(
+    occurred_at__gte: Annotated[
+        AwareDatetime | None, Query(title='Only the events at or after this time')
+    ] = None,
+    occurred_at__lt: Annotated[
+        AwareDatetime | None, Query(title='Only the events before this time')
+    ] = None,
+    category: Annotated[
+        str | None, Query(title='Only the events in this category')
+    ] = None,
+    action: Annotated[
+        str | None, Query(title='Only the events with this action')
+    ] = None,
+    outcome: Annotated[
+        str | None, Query(title='Only the events with this outcome')
+    ] = None,
+    actor_email: Annotated[
+        str | None,
+        Query(title='Only the events whose actor has this email address'),
+    ] = None,
+    search: Annotated[
+        str | None,
+        Query(
+            title='Only the events whose actor email or target name contains this text'
+        ),
+    ] = None,
+    target_type: Annotated[
+        str | None, Query(title='Only the events with this target type')
+    ] = None,
+    target_id: Annotated[
+        str | None, Query(title='Only the events with this target ID')
+    ] = None,
+) -> AuditEventFilter:
+    """The filters of both event lists. An event has to match all that are sent."""
+    return AuditEventFilter(
+        occurred_at__gte=occurred_at__gte,
+        occurred_at__lt=occurred_at__lt,
+        category=category,
+        action=action,
+        outcome=outcome,
+        actor_email=actor_email,
+        search=search,
+        target_type=target_type,
+        target_id=target_id,
+    )
 
 
 @audit_events_router.get('/{org_id}/audit-events', response_model=AuditEventPage)
@@ -76,19 +175,111 @@ async def list_audit_events(
     limit: Annotated[
         int, Query(title='The max number of results in the page', gt=0, le=100)
     ] = 50,
+    filters: AuditEventFilter = Depends(_event_filter),
     user_id: str = Depends(require_permission(Permission.VIEW_AUDIT_LOG)),
 ) -> AuditEventPage:
     """List the organization's audit events, newest first. Admin/Owner only."""
-    try:
-        before_id = int(page_id) if page_id else None
-    except ValueError as exc:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, detail='Invalid page_id format'
-        ) from exc
     # One extra row tells whether another page exists.
-    rows = await AuditEventStore.list_for_org(org_id, before_id, limit + 1)
+    rows = await AuditEventStore.list_for_org(
+        org_id, _before_id(page_id), limit + 1, filters
+    )
     page = rows[:limit]
     return AuditEventPage(
         items=[AuditEventItem.model_validate(row) for row in page],
         next_page_id=str(page[-1].id) if len(rows) > limit else None,
     )
+
+
+@admin_audit_events_router.get('', response_model=InstanceAuditEventPage)
+async def list_instance_audit_events(
+    page_id: Annotated[
+        str | None, Query(title='The next_page_id of the previous page')
+    ] = None,
+    limit: Annotated[
+        int, Query(title='The max number of results in the page', gt=0, le=100)
+    ] = 50,
+    org_id: Annotated[
+        UUID | None, Query(title='Only the events of this organization')
+    ] = None,
+    instance_only: Annotated[
+        bool, Query(title='Only the events with no organization')
+    ] = False,
+    actor_role: Annotated[
+        str | None, Query(title='Only the events whose actor had this role')
+    ] = None,
+    filters: AuditEventFilter = Depends(_event_filter),
+    user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> InstanceAuditEventPage:
+    """List the audit events of every organization and of the instance, newest
+    first. Requires ``MANAGE_SUPER_ADMINS``.
+
+    ``VIEW_AUDIT_LOG`` is not the check here: on a route with no organization
+    in its path, an Admin or Owner holds it through their own organization.
+    """
+    # One extra row tells whether another page exists.
+    rows = await AuditEventStore.list_for_instance(
+        _before_id(page_id),
+        limit + 1,
+        filters,
+        org_id=org_id,
+        instance_only=instance_only,
+        actor_role=actor_role,
+    )
+    page = rows[:limit]
+    return InstanceAuditEventPage(
+        items=[InstanceAuditEventItem.model_validate(row) for row in page],
+        next_page_id=str(page[-1].id) if len(rows) > limit else None,
+    )
+
+
+class AuditLogRetention(BaseModel):
+    """How many days audit events are kept before the retention job deletes them."""
+
+    retention_days: int = Field(ge=1, le=MAX_AUDIT_LOG_RETENTION_DAYS)
+
+
+@audit_log_retention_router.get('')
+async def get_audit_log_retention(
+    user_id: str | None = Depends(get_user_id),
+) -> AuditLogRetention:
+    """Return the retention. Any signed-in user can read it."""
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail='User not authenticated',
+        )
+    return AuditLogRetention(
+        retention_days=await InstanceSettingsStore.get_audit_log_retention_days()
+    )
+
+
+@audit_log_retention_router.put('')
+async def update_audit_log_retention(
+    request: Request,
+    body: AuditLogRetention,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> AuditLogRetention:
+    """Set the retention. Requires ``MANAGE_SUPER_ADMINS``."""
+    old_days = await InstanceSettingsStore.replace_audit_log_retention_days(
+        body.retention_days
+    )
+    if body.retention_days != old_days:
+        # Instance-wide: the setting belongs to no organization.
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=None,
+            action=AUDIT_LOG_RETENTION_UPDATED,
+            category=CATEGORY_INSTANCE,
+            target_type=TARGET_INSTANCE_SETTING,
+            target_id='audit_log_retention_days',
+            target_name='Audit log retention',
+            changes=[
+                {
+                    'field': 'audit_log_retention_days',
+                    'old': old_days,
+                    'new': body.retention_days,
+                }
+            ],
+        )
+    return body

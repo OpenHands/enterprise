@@ -136,15 +136,17 @@ export interface WebClientFeatureFlags {
    *  is installed on. Resolved from the GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS database
    *  flag, then the env var; off by default. */
   github_scope_repo_search_to_installations?: boolean;
-  /** When true, Org Admins get the "Sandbox Specs" settings page and the
-   *  server serves their organization's sandbox specs. Resolved from the
+  /** When true, Org Admins get Organization > Sandbox Access, where they
+   *  choose which granted sandbox specs their org allows and its default
+   *  (OHE-4441). What an org saved is enforced either way. Resolved from the
    *  ENABLE_ORG_SANDBOX_SPECS database flag only (no env var); off by
-   *  default (OHE-4265). */
+   *  default. */
   enable_org_sandbox_specs?: boolean;
-  /** When true, Org Owners and Admins get the "Audit Log" settings page and
-   *  the server serves their organization's audit events. Events are recorded
-   *  either way. Resolved from the ENABLE_AUDIT_LOG database flag only (no
-   *  env var); off by default (OHE-4287). */
+  /** When true, Org Owners and Admins get the "Audit Log" settings page,
+   *  Super Admins get the instance-wide one, and the server serves the audit
+   *  events of both. Events are recorded either way. Resolved from the
+   *  ENABLE_AUDIT_LOG database flag only (no env var); off by default
+   *  (OHE-4287). */
   enable_audit_log?: boolean;
 }
 

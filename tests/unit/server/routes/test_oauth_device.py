@@ -178,7 +178,9 @@ class TestDeviceVerificationAuthenticated:
     async def test_verification_unauthenticated_user(self):
         """Test verification with unauthenticated user."""
         with pytest.raises(HTTPException):
-            await device_verification_authenticated(user_code='ABC12345', user_id=None)
+            await device_verification_authenticated(
+                request=MagicMock(), user_code='ABC12345', user_id=None
+            )
 
     @patch('server.routes.oauth_device.ApiKeyStore')
     @patch('server.routes.oauth_device.device_code_store')
@@ -190,7 +192,7 @@ class TestDeviceVerificationAuthenticated:
 
         with pytest.raises(HTTPException):
             await device_verification_authenticated(
-                user_code='INVALID', user_id='user-123'
+                request=MagicMock(), user_code='INVALID', user_id='user-123'
             )
 
     @patch('server.routes.oauth_device.ApiKeyStore')
@@ -203,7 +205,7 @@ class TestDeviceVerificationAuthenticated:
 
         with pytest.raises(HTTPException):
             await device_verification_authenticated(
-                user_code='ABC12345', user_id='user-123'
+                request=MagicMock(), user_code='ABC12345', user_id='user-123'
             )
 
     @patch('server.routes.oauth_device.ApiKeyStore')
@@ -222,7 +224,7 @@ class TestDeviceVerificationAuthenticated:
         mock_api_key_class.get_instance.return_value = mock_api_key_store
 
         result = await device_verification_authenticated(
-            user_code='ABC12345', user_id='user-123'
+            request=MagicMock(), user_code='ABC12345', user_id='user-123'
         )
 
         assert isinstance(result, JSONResponse)
@@ -272,12 +274,12 @@ class TestDeviceVerificationAuthenticated:
 
         # Authenticate first device
         result1 = await device_verification_authenticated(
-            user_code=device1_code, user_id=user_id
+            request=MagicMock(), user_code=device1_code, user_id=user_id
         )
 
         # Authenticate second device
         result2 = await device_verification_authenticated(
-            user_code=device2_code, user_id=user_id
+            request=MagicMock(), user_code=device2_code, user_id=user_id
         )
 
         # Both should succeed
@@ -512,7 +514,7 @@ class TestDeviceVerificationTransactionIntegrity:
         # Should raise HTTPException due to authorization failure
         with pytest.raises(HTTPException) as exc_info:
             await device_verification_authenticated(
-                user_code='ABC12345', user_id='user-123'
+                request=MagicMock(), user_code='ABC12345', user_id='user-123'
             )
 
         assert exc_info.value.status_code == 500
@@ -549,7 +551,7 @@ class TestDeviceVerificationTransactionIntegrity:
         # Should raise HTTPException due to API key creation failure
         with pytest.raises(HTTPException) as exc_info:
             await device_verification_authenticated(
-                user_code='ABC12345', user_id='user-123'
+                request=MagicMock(), user_code='ABC12345', user_id='user-123'
             )
 
         assert exc_info.value.status_code == 500
@@ -593,7 +595,7 @@ class TestDeviceVerificationTransactionIntegrity:
         # Should still raise HTTPException for the original API key creation failure
         with pytest.raises(HTTPException) as exc_info:
             await device_verification_authenticated(
-                user_code='ABC12345', user_id='user-123'
+                request=MagicMock(), user_code='ABC12345', user_id='user-123'
             )
 
         assert exc_info.value.status_code == 500
@@ -625,7 +627,7 @@ class TestDeviceVerificationTransactionIntegrity:
         mock_api_key_class.get_instance.return_value = mock_api_key_store
 
         result = await device_verification_authenticated(
-            user_code='ABC12345', user_id='user-123'
+            request=MagicMock(), user_code='ABC12345', user_id='user-123'
         )
 
         assert isinstance(result, JSONResponse)

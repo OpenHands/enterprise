@@ -89,7 +89,14 @@ from server.auth.provider_identity import (
 from server.auth.saas_user_auth import _idp_token_host
 from server.auth.terms_of_service import has_accepted_current_tos
 from server.auth.token_manager import TokenManager
+from server.constants import ROLE_MEMBER
 from server.licensing.limits import UserLimitReachedError
+from server.services.audit_service import (
+    AUTH_LOGIN_SUCCEEDED,
+    record_auth_event,
+    record_member_joined,
+    record_sign_in_refused,
+)
 from server.services.automation_event_service import invalidate_user_id_cache
 from server.utils.url_utils import get_web_url
 from storage.auth_provider import AuthProvider
@@ -749,18 +756,33 @@ async def oauth_v2_callback(
             logger.warning(
                 'oauth_v2:user_limit_reached', extra={'provider_id': provider.id}
             )
+            await record_sign_in_refused(
+                request, provider.title, 'user_limit_reached', email=userinfo['email']
+            )
             return RedirectResponse(
                 f'{web_url}/login?user_limit_reached=true', status_code=302
             )
+        except HTTPException as exc:
+            await record_sign_in_refused(
+                request, provider.title, str(exc.detail), email=userinfo['email']
+            )
+            raise
         if await UserStore.is_user_disabled(user_id):
+            await record_sign_in_refused(
+                request, provider.title, 'account_disabled', user_id=user_id
+            )
             return RedirectResponse(
                 f'{web_url}/login?account_disabled=true', status_code=302
             )
-        await _add_user_to_mapped_orgs(
+        joined_org_ids = await _add_user_to_mapped_orgs(
             _oauth_details(provider).group_org_mappings,
             user_id,
             _asserted_groups(claims),
         )
+        member = await UserStore.get_user_by_id(user_id) if joined_org_ids else None
+        if member:
+            for org_id in joined_org_ids:
+                await record_member_joined(request, member, org_id, ROLE_MEMBER)
 
     token_store = OAuthTokenStore(
         user_id=uuid.UUID(user_id),
@@ -839,6 +861,14 @@ async def oauth_v2_callback(
             idp_provider_id=provider.id,
             refresh_token_expires_at=refresh_exp,
         )
+        if user:
+            await record_auth_event(
+                request,
+                AUTH_LOGIN_SUCCEEDED,
+                user,
+                signing_in=True,
+                provider=provider.title,
+            )
     else:
         response = RedirectResponse(redirect_url, status_code=302)
         response.delete_cookie(

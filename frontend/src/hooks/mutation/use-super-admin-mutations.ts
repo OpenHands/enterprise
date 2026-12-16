@@ -15,6 +15,7 @@ import {
 import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message";
 import { SUPER_ADMIN_QUERY_KEYS } from "#/hooks/query/use-super-admin";
 import { LICENSE_QUERY_KEYS } from "#/hooks/query/use-license-status";
+import { ORG_SANDBOX_ACCESS_QUERY_KEY } from "#/hooks/query/use-org-sandbox-access";
 import { QUERY_KEYS } from "#/hooks/query/query-keys";
 import { adminService } from "#/api/admin-service/admin-service.api";
 import type {
@@ -62,6 +63,30 @@ export const useRevokeSuperAdmin = () => {
     onError: (error) => {
       displayErrorToast(
         retrieveAxiosErrorMessage(error) || t(I18nKey.SUPER_ADMIN$REVOKE_ERROR),
+      );
+    },
+  });
+};
+
+export const useResetSuperAdminSandboxAccess = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: superAdminService.resetSandboxAccess,
+    onSuccess: (_, orgId) => {
+      displaySuccessToast(t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS_SUCCESS));
+      void queryClient.invalidateQueries({
+        queryKey: SUPER_ADMIN_QUERY_KEYS.organizations,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: [ORG_SANDBOX_ACCESS_QUERY_KEY, orgId],
+      });
+    },
+    onError: (error) => {
+      displayErrorToast(
+        retrieveAxiosErrorMessage(error) ||
+          t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS_ERROR),
       );
     },
   });
@@ -342,11 +367,14 @@ export const useSetSecretProxyEnabled = () =>
     configFlags: ["enable_secret_proxy"],
   });
 
-/** Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag. */
+/**
+ * Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag, which shows Org Admins
+ * Organization > Sandbox Access (OHE-4441).
+ */
 export const useSetOrgSandboxSpecsEnabled = () =>
   useSetInstanceFeatureFlag({
     key: "ENABLE_ORG_SANDBOX_SPECS",
-    description: "Let Org Admins manage Sandbox Specs",
+    description: "Let Org Admins choose sandbox access",
     configFlags: ["enable_org_sandbox_specs"],
   });
 

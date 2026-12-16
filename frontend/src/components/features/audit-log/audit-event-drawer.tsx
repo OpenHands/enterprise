@@ -101,7 +101,9 @@ export function AuditEventDrawer({
             <div>{event.actor_email ?? "-"}</div>
             {event.actor_role && (
               <div className="text-xs text-muted capitalize">
-                {event.actor_role}
+                {event.actor_role === "superadmin"
+                  ? t(I18nKey.ORG$ROLE_SUPERADMIN)
+                  : event.actor_role}
               </div>
             )}
             {event.actor_user_id && (
@@ -151,6 +153,9 @@ export function AuditEventDrawer({
           </DetailRow>
           <DetailRow label={t(I18nKey.AUDIT_LOG$EVENT_ID)}>
             <span className="font-mono text-xs">{event.event_id}</span>
+          </DetailRow>
+          <DetailRow label={t(I18nKey.AUDIT_LOG$REQUEST_ID)}>
+            <span className="font-mono text-xs">{event.request_id ?? "-"}</span>
           </DetailRow>
         </dl>
 

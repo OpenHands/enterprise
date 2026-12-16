@@ -247,8 +247,8 @@ def _service(specs: SandboxSpecService, api: _RuntimeApi) -> RemoteSandboxServic
     # An ordinary launch: no Agent Profile assigns a sandbox spec.
     user_context.get_agent_profile_sandbox_spec_id.return_value = None
     db_session = AsyncMock(spec=AsyncSession)
+    db_session.scalar.return_value = None
     db_session.add = MagicMock()
-    db_session.expunge = MagicMock()
     client = AsyncMock(spec=httpx.AsyncClient)
     client.request.side_effect = api.request
     service = RemoteSandboxService(
@@ -369,7 +369,7 @@ async def test_grouped_start_never_accepts_another_sandbox(runtime_fields):
     assert exc.value.status_code == 502
     assert ('POST', '/stop', {'runtime_id': 'rt-1'}) in api.calls
     stored = service.db_session.add.call_args.args[0]
-    service.db_session.expunge.assert_called_once_with(stored)
+    service.db_session.delete.assert_awaited_once_with(stored)
 
 
 @pytest.mark.asyncio
@@ -919,7 +919,7 @@ async def test_profile_spec_fallback_uses_the_default_for_a_missing_profile_spec
 
 @pytest.mark.asyncio
 async def test_profile_spec_fallback_never_relaxes_an_explicit_spec():
-    with pytest.raises(ValueError, match='retired'):
+    with pytest.raises(SandboxError, match='retired'):
         await resolve_sandbox_spec(
             'retired',
             _Specs([OPEN]),
@@ -966,7 +966,8 @@ async def test_runtime_api_refuses_a_missing_profile_spec_whatever_the_catalog(
     assert exc.value.detail['code'] == 'agent_profile_sandbox_spec_unavailable'
     assert api.paths() == []
     service.db_session.add.assert_not_called()
-    service._release_daily_sandbox_quota.assert_awaited_once_with('user-1')
+    service._reserve_daily_sandbox_quota.assert_not_awaited()
+    service._release_daily_sandbox_quota.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1077,6 +1078,6 @@ async def test_runtime_api_refusal_drops_the_pending_sandbox_row():
 
     assert exc.value.status_code == 409
     stored = service.db_session.add.call_args.args[0]
-    # Removed before the error reaches the caller, whose task save commits.
-    service.db_session.expunge.assert_called_once_with(stored)
+    # Committed with its webhook key hash, so it is deleted, not just detached.
+    service.db_session.delete.assert_awaited_once_with(stored)
     service._release_daily_sandbox_quota.assert_awaited_once_with('user-1')

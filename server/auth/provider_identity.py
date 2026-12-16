@@ -296,12 +296,13 @@ async def _add_org_member(org_id: uuid.UUID, user_id: uuid.UUID, role_id: int) -
 
 async def add_user_to_mapped_orgs(
     mappings: list[GroupOrgMapping], user_id: str, groups: list[str]
-) -> None:
+) -> list[uuid.UUID]:
     """Add a user to the organizations mapped to the groups their login asserts.
 
     ``mappings`` is the provider's ``group_org_mappings``; ``groups`` comes
     from :func:`asserted_groups`. A user in a mapped group becomes a member of
-    that organization.
+    that organization. Returns the organizations the user was added to, which
+    the caller records in the audit log.
 
     Additive only, like ``DefaultOrgBootstrapService``: an existing membership
     is left as it is, whatever its role or status, and none is ever removed --
@@ -314,7 +315,7 @@ async def add_user_to_mapped_orgs(
     rather than raised, and is tried again on the user's next login.
     """
     if not mappings:
-        return
+        return []
     org_ids = list(dict.fromkeys(m.org_id for m in mappings if m.group in groups))
     if not org_ids:
         if not groups:
@@ -323,12 +324,12 @@ async def add_user_to_mapped_orgs(
             logger.info(
                 'provider_identity:no_groups_asserted', extra={'user_id': user_id}
             )
-        return
+        return []
 
     user = await UserStore.get_user_by_id(user_id)
     role = await RoleStore.get_role_by_name(ROLE_MEMBER)
     if user is None or role is None or user.account_type == ACCOUNT_TYPE_SERVICE:
-        return
+        return []
 
     member_of = {member.org_id for member in user.org_members}
     added = []
@@ -344,13 +345,14 @@ async def add_user_to_mapped_orgs(
                 extra={'org_id': str(org_id), 'user_id': user_id},
             )
     if not added:
-        return
+        return []
     logger.info(
         'provider_identity:mapped_org_members_added',
         extra={'user_id': user_id, 'org_ids': [str(org_id) for org_id in added]},
     )
     if user.current_org_id == user.id:
         await UserStore.update_current_org(user_id, added[0])
+    return added
 
 
 # ── session cookie ───────────────────────────────────────────────────────

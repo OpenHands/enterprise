@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from server.constants import SIGNUP_LINK_EXPIRY_HOURS
 from server.services.smtp_email_service import (
     DEFAULT_WEB_HOST,
     SMTPEmailService,
@@ -144,6 +145,8 @@ class TestSMTPEmailServiceSendInvitationEmail:
             assert 'John Doe' in message
             assert 'admin' in message
             assert "You're invited to join Acme Corp on OpenHands" in message
+            assert f'expire in {SIGNUP_LINK_EXPIRY_HOURS} hours' in message
+            assert '7 days' not in message
 
 
 class TestSMTPEmailServiceBudgetAlerts:

@@ -1999,6 +1999,7 @@ async def test_update_org_defaults_settings_forwards_through_org_service():
         AsyncMock(return_value=updated_org),
     ) as mock_update:
         response = await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
@@ -2025,6 +2026,7 @@ async def test_update_org_defaults_settings_verification_refusal_uses_static_det
     ):
         with pytest.raises(HTTPException) as exc_info:
             await update_org_defaults_settings(
+                request=MagicMock(),
                 org_id=uuid.uuid4(),
                 settings=OrgUpdate(require_verification_confirmation=True),
                 user_id=TEST_USER_ID,
@@ -2044,6 +2046,7 @@ async def test_update_org_verification_refusal_uses_static_detail():
     ):
         with pytest.raises(HTTPException) as exc_info:
             await update_org(
+                request=MagicMock(),
                 org_id=uuid.uuid4(),
                 update_data=OrgUpdate(
                     conversation_settings_diff={'confirmation_mode': False}
@@ -2066,6 +2069,7 @@ async def test_update_org_defaults_settings_missing_provider_connection_is_422()
     ):
         with pytest.raises(HTTPException) as exc_info:
             await update_org_defaults_settings(
+                request=MagicMock(),
                 org_id=uuid.uuid4(),
                 settings=OrgUpdate(
                     agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
@@ -2086,6 +2090,7 @@ async def test_update_org_missing_provider_connection_is_422():
     ):
         with pytest.raises(HTTPException) as exc_info:
             await update_org(
+                request=MagicMock(),
                 org_id=uuid.uuid4(),
                 update_data=OrgUpdate(
                     agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
@@ -2109,6 +2114,7 @@ async def test_update_org_defaults_settings_rejects_non_default_fields():
 
     with pytest.raises(HTTPException) as exc_info:
         await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
@@ -2152,6 +2158,7 @@ async def test_update_org_defaults_settings_rotates_stale_managed_key():
         ) as mock_rotate,
     ):
         await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
@@ -2191,6 +2198,7 @@ async def test_update_org_defaults_settings_skips_rotation_when_no_store():
         ) as mock_rotate,
     ):
         await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
@@ -3310,6 +3318,7 @@ class TestRemoveOrgMemberEndpoint:
 
             # Act
             result = await remove_org_member(
+                request=MagicMock(),
                 org_id=uuid.UUID(org_id),
                 user_id=target_user_id,
                 current_user_id=current_user_id,
@@ -3334,6 +3343,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3356,6 +3366,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=current_user_id,
                     current_user_id=current_user_id,
@@ -3378,6 +3389,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3400,6 +3412,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3422,6 +3435,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3444,6 +3458,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3466,6 +3481,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3504,6 +3520,7 @@ class TestRemoveOrgMemberEndpoint:
         # Act & Assert - endpoint now expects UUID type for org_id
         with pytest.raises(HTTPException) as exc_info:
             await remove_org_member(
+                request=MagicMock(),
                 org_id=uuid.UUID(org_id),
                 user_id=invalid_user_id,
                 current_user_id=current_user_id,
@@ -3523,6 +3540,7 @@ class TestRemoveOrgMemberEndpoint:
         # Act & Assert
         with pytest.raises(HTTPException) as exc_info:
             await remove_org_member(
+                request=MagicMock(),
                 org_id=uuid.UUID(org_id),
                 user_id=target_user_id,
                 current_user_id=invalid_current_user_id,
@@ -3545,6 +3563,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3572,6 +3591,7 @@ class TestRemoveOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await remove_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     current_user_id=current_user_id,
@@ -3605,6 +3625,7 @@ class TestUpdateOrgMemberEndpoint:
 
             # Act - endpoint now expects UUID type for org_id
             result = await update_org_member(
+                request=MagicMock(),
                 org_id=uuid.UUID(org_id),
                 user_id=target_user_id,
                 update_data=OrgMemberUpdate(role='admin'),
@@ -3634,6 +3655,7 @@ class TestUpdateOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await update_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     update_data=OrgMemberUpdate(role='user'),
@@ -3654,6 +3676,7 @@ class TestUpdateOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await update_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=current_user_id,
                     update_data=OrgMemberUpdate(role='admin'),
@@ -3676,6 +3699,7 @@ class TestUpdateOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await update_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     update_data=OrgMemberUpdate(role='user'),
@@ -3698,6 +3722,7 @@ class TestUpdateOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await update_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     update_data=OrgMemberUpdate(role='superuser'),
@@ -3722,6 +3747,7 @@ class TestUpdateOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await update_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     update_data=OrgMemberUpdate(role='admin'),
@@ -3744,6 +3770,7 @@ class TestUpdateOrgMemberEndpoint:
             # Act & Assert
             with pytest.raises(HTTPException) as exc_info:
                 await update_org_member(
+                    request=MagicMock(),
                     org_id=uuid.UUID(org_id),
                     user_id=target_user_id,
                     update_data=OrgMemberUpdate(role='admin'),

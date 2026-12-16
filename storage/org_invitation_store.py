@@ -12,13 +12,13 @@ from sqlalchemy import and_, select
 from sqlalchemy.orm import joinedload
 
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.constants import SIGNUP_LINK_EXPIRY_HOURS
 from storage.database import a_session_maker
 from storage.org_invitation import OrgInvitation
 
 # Invitation token configuration
 INVITATION_TOKEN_PREFIX = 'inv-'
 INVITATION_TOKEN_LENGTH = 48  # Total length will be 52 with prefix
-DEFAULT_EXPIRATION_DAYS = 7
 
 
 class OrgInvitationStore:
@@ -47,7 +47,7 @@ class OrgInvitationStore:
         email: str,
         role_id: int,
         inviter_id: UUID,
-        expiration_days: int = DEFAULT_EXPIRATION_DAYS,
+        expiration_hours: int = SIGNUP_LINK_EXPIRY_HOURS,
     ) -> OrgInvitation:
         """Create a new organization invitation.
 
@@ -56,7 +56,7 @@ class OrgInvitationStore:
             email: Invitee's email address
             role_id: Role ID to assign on acceptance
             inviter_id: User ID of the person creating the invitation
-            expiration_days: Days until the invitation expires
+            expiration_hours: Hours until the invitation expires
 
         Returns:
             OrgInvitation: The created invitation record
@@ -64,7 +64,7 @@ class OrgInvitationStore:
         async with a_session_maker() as session:
             token = OrgInvitationStore.generate_token()
             # Use timezone-naive datetime for database compatibility
-            expires_at = datetime.utcnow() + timedelta(days=expiration_days)
+            expires_at = datetime.utcnow() + timedelta(hours=expiration_hours)
 
             invitation = OrgInvitation(
                 token=token,
