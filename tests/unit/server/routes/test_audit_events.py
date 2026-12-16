@@ -45,9 +45,12 @@ from server.routes.orgs import org_router
 from server.routes.service_accounts import service_accounts_router
 from server.services.admin_user_lifecycle_service import AdminUserLifecycleService
 from server.services.audit_service import (
+    record_auth_event,
     record_default_org_change,
     record_invitation_accepted,
     record_member_joined,
+    record_sign_in_refused,
+    record_sign_out,
 )
 from server.services.feature_flag_service import feature_flag_service
 from storage.audit_event import AuditEvent
@@ -1488,6 +1491,10 @@ async def team(
     """
     for module in TEAM_STORES:
         monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    # The recorder looks an account up when it is given only the account's ID.
+    monkeypatch.setattr(
+        'server.services.audit_service.a_session_maker', async_session_maker
+    )
     with session_maker() as session:
         session.add_all(
             [
@@ -1983,3 +1990,119 @@ async def test_removing_a_git_organization_claim_is_recorded(team):
         claim['id'],
         'github/acme-inc',
     )
+
+
+def _member_with_the_org_selected(team):
+    """A Member whose selected organization is the team's."""
+    ann = team.create_user(email='ann@acme.org', current_org_id=team.org.id)
+    team.join(ann, 'member')
+    return ann
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_records_who_signed_in_through_which_provider(team):
+    # Arrange: the request that signs Ann in has no session to read her from.
+    ann = _member_with_the_org_selected(team)
+    team.session.user = None
+
+    # Act
+    await record_auth_event(
+        _sign_in_request(),
+        'auth.login.succeeded',
+        ann,
+        signing_in=True,
+        provider='Okta',
+    )
+
+    # Assert
+    team.session.user = team.owner
+    (event,) = _events(team)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'auth.login.succeeded',
+        'category': 'auth',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(ann.id),
+        'actor_email': 'ann@acme.org',
+        'actor_role': 'member',
+        'auth_method': None,
+        'target_type': 'user',
+        'target_id': str(ann.id),
+        'target_name': 'ann@acme.org',
+        'changes': [],
+        'metadata': {'identity_provider': 'Okta'},
+        'ip': '203.0.113.9',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_sign_in_has_no_actor_and_names_the_account(team):
+    # Arrange: only the account's ID is known when the sign-in is refused.
+    ann = _member_with_the_org_selected(team)
+
+    # Act
+    await record_sign_in_refused(
+        _sign_in_request(), 'Okta', 'account_disabled', user_id=str(ann.id)
+    )
+
+    # Assert
+    (event,) = _events(team)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'auth.login.failed',
+        'category': 'auth',
+        'outcome': 'failure',
+        'actor_type': 'anonymous',
+        'actor_user_id': None,
+        'actor_email': None,
+        'actor_role': None,
+        'auth_method': None,
+        'target_type': 'user',
+        'target_id': str(ann.id),
+        'target_name': 'ann@acme.org',
+        'changes': [],
+        'metadata': {'identity_provider': 'Okta', 'reason': 'account_disabled'},
+        'ip': '203.0.113.9',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_sign_in_for_an_unknown_email_belongs_to_no_org(team):
+    # Act
+    await record_sign_in_refused(
+        _sign_in_request(),
+        'Login with Password',
+        'invalid_credentials',
+        email='nobody@acme.org',
+    )
+
+    # Assert: no org lists the event, and it names the email that was tried.
+    assert _events(team) == []
+    (stored,) = await _stored_org_events(team, None)
+    assert (stored.action, stored.target_id, stored.target_name) == (
+        'auth.login.failed',
+        None,
+        'nobody@acme.org',
+    )
+
+
+@pytest.mark.asyncio
+async def test_signing_out_is_recorded(team):
+    # Arrange
+    ann = _member_with_the_org_selected(team)
+    team.session.user = ann
+
+    # Act
+    await record_sign_out(_sign_in_request(), str(ann.id))
+
+    # Assert
+    team.session.user = team.owner
+    (event,) = _events(team)
+    assert (event['action'], event['outcome']) == ('auth.logout', 'success')
+    assert (event['actor_email'], event['auth_method']) == ('ann@acme.org', 'session')
+    assert (event['target_type'], event['target_name']) == ('user', 'ann@acme.org')

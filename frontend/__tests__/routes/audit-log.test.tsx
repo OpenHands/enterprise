@@ -172,6 +172,10 @@ describe("Audit log route", () => {
     ["org.deleted", "AUDIT_LOG$ACTION_ORG_DELETED"],
     ["org.git_claim.added", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED"],
     ["org.git_claim.removed", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED"],
+    ["auth.login.succeeded", "AUDIT_LOG$ACTION_AUTH_LOGIN_SUCCEEDED"],
+    ["auth.login.failed", "AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED"],
+    ["auth.logout", "AUDIT_LOG$ACTION_AUTH_LOGOUT"],
+    ["auth.password.set", "AUDIT_LOG$ACTION_AUTH_PASSWORD_SET"],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
@@ -196,6 +200,53 @@ describe("Audit log route", () => {
     expect(
       row.getByText("instance.proxy_allowlist.created"),
     ).toBeInTheDocument();
+  });
+
+  it("shows the identity provider of a sign-in", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        action: "auth.login.succeeded",
+        metadata: { identity_provider: "Okta" },
+      }),
+    ]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(row.getByText("Okta")).toBeInTheDocument();
+  });
+
+  it("shows a refused sign-in without an actor, and why it was refused", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        action: "auth.login.failed",
+        outcome: "failure",
+        actor_type: "anonymous",
+        actor_user_id: null,
+        actor_email: null,
+        actor_role: null,
+        target_name: "dave@acme.org",
+        metadata: {
+          identity_provider: "Login with Password",
+          reason: "invalid_credentials",
+        },
+      }),
+    ]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(row.getByText("AUDIT_LOG$ACTOR_NOT_SIGNED_IN")).toBeInTheDocument();
+    expect(
+      row.getByText("Login with Password · invalid_credentials"),
+    ).toBeInTheDocument();
+    expect(row.getByText("dave@acme.org")).toBeInTheDocument();
   });
 
   it("marks an attempt that was denied or failed", async () => {
