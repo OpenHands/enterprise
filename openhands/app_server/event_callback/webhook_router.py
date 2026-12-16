@@ -853,21 +853,35 @@ async def _gitlab_grant_allowed(
     return allowed
 
 
-async def _sandbox_id_for_session_key(session_api_key: str) -> str | None:
-    """The id of the sandbox a session API key belongs to, or None.
+async def _sandbox_id_for_credentials(
+    callback_key: str | None, session_api_key: str | None
+) -> str | None:
+    """The id of the sandbox the presented credential proves, or None.
 
-    The lookup ``valid_sandbox`` uses, in the admin context. A failed lookup
-    is None, so the caller refuses.
+    The lookups ``valid_sandbox`` uses, in the admin context. The callback key
+    decides when it is present: a wrong one is not rescued by the session key.
+    A session key proves only a sandbox that has no callback key. A failed
+    lookup is None, so the caller refuses.
     """
+    if not callback_key and not session_api_key:
+        return None
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     try:
         async with get_sandbox_service(state) as sandbox_service:
-            record = await sandbox_service.get_sandbox_record_by_session_api_key(
-                session_api_key
-            )
+            if callback_key:
+                record = await sandbox_service.get_sandbox_record_by_callback_key(
+                    callback_key
+                )
+            else:
+                assert session_api_key is not None
+                record = await sandbox_service.get_sandbox_record_by_session_api_key(
+                    session_api_key
+                )
+                if record is not None and record.has_callback_key:
+                    return None
     except Exception:
-        _logger.warning('webhooks:consumer_session_lookup_failed', exc_info=True)
+        _logger.warning('webhooks:consumer_sandbox_lookup_failed', exc_info=True)
         return None
     return record.id if record is not None else None
 
@@ -879,15 +893,18 @@ async def _consumer_binding_allowed(
     *,
     service_api_key: str | None,
     session_api_key: str | None,
+    callback_key: str | None = None,
 ) -> bool:
     """Whether the redeemer proves it is the consumer a reference names.
 
     Only provider-backed GitLab references are signed with a consumer
     (OHE-4328). ``service``: the request carries the automations service key,
-    and the signed org is not broker-only. ``sandbox``: the request's session
-    key belongs to exactly the signed sandbox, whose persisted row is a direct
-    sandbox of this user with its credentials in the signed org. Other
-    sandboxes of the user, in any org, do not matter. Anything else refuses.
+    and the signed org is not broker-only. ``sandbox``: the request's callback
+    key belongs to exactly the signed sandbox (a sandbox without a callback key
+    still proves itself with its session key, a sandbox with one never does),
+    whose persisted row is a direct sandbox of this user with its credentials
+    in the signed org. Other sandboxes of the user, in any org, do not matter.
+    Anything else refuses.
     """
     from server.gitlab_relay.policy import (
         gitlab_bound_sandbox_grant_allowed,
@@ -910,8 +927,8 @@ async def _consumer_binding_allowed(
         allowed = (
             isinstance(sandbox_id, str)
             and bool(sandbox_id)
-            and bool(session_api_key)
-            and await _sandbox_id_for_session_key(str(session_api_key)) == sandbox_id
+            and await _sandbox_id_for_credentials(callback_key, session_api_key)
+            == sandbox_id
             and await gitlab_bound_sandbox_grant_allowed(
                 str(user_id), sandbox_id=sandbox_id, org_id=org_id
             )
@@ -925,6 +942,7 @@ async def _consumer_binding_allowed(
                 'consumer': consumer,
                 'has_service_key': bool(service_api_key),
                 'has_session_key': bool(session_api_key),
+                'has_callback_key': bool(callback_key),
             },
         )
     return allowed
@@ -936,6 +954,7 @@ async def _get_org_secret(
     *,
     service_api_key: str | None = None,
     session_api_key: str | None = None,
+    callback_key: str | None = None,
 ) -> Response:
     """Resolve a reference signed for one org by the secret-lookups service route.
 
@@ -959,6 +978,7 @@ async def _get_org_secret(
             org_id,
             service_api_key=service_api_key,
             session_api_key=session_api_key,
+            callback_key=callback_key,
         )
     else:
         allowed = await _gitlab_grant_allowed(payload, user_id, org_id=org_id)
@@ -1013,6 +1033,9 @@ async def get_secret(
     session_api_key: str | None = Depends(
         APIKeyHeader(name='X-Session-API-Key', auto_error=False)
     ),
+    callback_key: str | None = Depends(
+        APIKeyHeader(name=CALLBACK_KEY_HEADER, auto_error=False)
+    ),
 ) -> Response:
     """Given an access token, retrieve a user secret. The access token
     is limited by user and either an OAuth provider row (``oauth_provider_id``)
@@ -1027,7 +1050,8 @@ async def get_secret(
 
     A GitLab provider reference may also name its redeemer (``consumer``,
     OHE-4328): the automations service proves itself with
-    ``X-Service-API-Key``, a sandbox with its own ``X-Session-API-Key``."""
+    ``X-Service-API-Key``, a sandbox with its own ``X-Callback-Key`` (a sandbox
+    without a callback key, with its ``X-Session-API-Key``)."""
     if not access_token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED)
     try:
@@ -1048,6 +1072,7 @@ async def get_secret(
                 user_id,
                 service_api_key=service_api_key,
                 session_api_key=session_api_key,
+                callback_key=callback_key,
             )
         if 'secret_name' in payload or CONSUMER_CLAIM in payload:
             # Only org-bound references name a custom secret or a consumer.

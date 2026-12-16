@@ -523,8 +523,8 @@ async def create_secret_lookups(
     With ``automation_consumer``, each provider-backed GitLab reference (a
     GitLab provider type or a GitLab named OAuth secret) is also signed with
     its redeemer (OHE-4328): ``service`` must present the service key when it
-    redeems, ``sandbox`` the session key of ``sandbox_id``. Other references
-    are signed as before.
+    redeems, ``sandbox`` the callback key of ``sandbox_id`` (its session key if
+    the sandbox has no callback key). Other references are signed as before.
 
     Errors:
         401: the service key is missing or wrong.

@@ -34,6 +34,7 @@ SANDBOX_B = 'sb-fake-direct-b'
 OTHER_SANDBOX = 'sb-fake-other'
 SERVICE_KEY = 'fake-service-key'
 SESSION_KEY = 'fake-session-key'
+CALLBACK_KEY = 'fake-callback-key'
 FAKE_TOKEN = 'fake-gitlab-token-for-tests'
 
 GITLAB_PROVIDER = {'provider_type': ProviderType.GITLAB.value}
@@ -95,7 +96,7 @@ def sandbox_rows(broker_only_orgs):
 def session_sandbox():
     with patch.object(
         webhook_router,
-        '_sandbox_id_for_session_key',
+        '_sandbox_id_for_credentials',
         new=AsyncMock(return_value=SANDBOX_B),
     ) as mock:
         yield mock
@@ -354,26 +355,29 @@ async def test_direct_sandbox_in_org_b_resolves_despite_brokered_sandbox_in_org_
     get_record, has_brokered = sandbox_rows
 
     response = await webhook_router._get_org_secret(
-        _org_ref(**target, **SANDBOX_BINDING), USER_ID, session_api_key=SESSION_KEY
+        _org_ref(**target, **SANDBOX_BINDING),
+        USER_ID,
+        callback_key=CALLBACK_KEY,
+        session_api_key=SESSION_KEY,
     )
 
     assert response.body == FAKE_TOKEN.encode()
-    session_sandbox.assert_awaited_once_with(SESSION_KEY)
+    session_sandbox.assert_awaited_once_with(CALLBACK_KEY, SESSION_KEY)
     get_record.assert_awaited_once_with(SANDBOX_B)
     has_brokered.assert_not_awaited()
     legacy_policy.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
-    ('session_key', 'session_sandbox_id'),
+    ('callback_key', 'session_sandbox_id'),
     [
-        pytest.param(None, SANDBOX_B, id='no_session_key'),
-        pytest.param(SESSION_KEY, OTHER_SANDBOX, id='another_sandbox'),
-        pytest.param(SESSION_KEY, None, id='unknown_session_key'),
+        pytest.param(None, None, id='no_credential'),
+        pytest.param(CALLBACK_KEY, OTHER_SANDBOX, id='another_sandbox'),
+        pytest.param(CALLBACK_KEY, None, id='unknown_credential'),
     ],
 )
-async def test_sandbox_reference_needs_that_sandbox_session(
-    session_key,
+async def test_sandbox_reference_needs_that_sandbox_credential(
+    callback_key,
     session_sandbox_id,
     relay_switch,
     sandbox_rows,
@@ -387,7 +391,7 @@ async def test_sandbox_reference_needs_that_sandbox_session(
             _org_ref(**GITLAB_PROVIDER, **SANDBOX_BINDING),
             USER_ID,
             service_api_key=SERVICE_KEY,
-            session_api_key=session_key,
+            callback_key=callback_key,
         )
 
     assert exc.value.status_code == 403
@@ -417,7 +421,7 @@ async def test_sandbox_reference_with_a_wrong_or_unverified_row_reads_no_secret(
         await webhook_router._get_org_secret(
             _org_ref(**GITLAB_PROVIDER, **SANDBOX_BINDING),
             USER_ID,
-            session_api_key=SESSION_KEY,
+            callback_key=CALLBACK_KEY,
         )
 
     assert exc.value.status_code == 403
@@ -433,7 +437,7 @@ async def test_sandbox_reference_of_a_broker_only_org_is_refused(
         await webhook_router._get_org_secret(
             _org_ref(**GITLAB_PROVIDER, **SANDBOX_BINDING),
             USER_ID,
-            session_api_key=SESSION_KEY,
+            callback_key=CALLBACK_KEY,
         )
 
     _assert_no_secret_read(org_user_context)
@@ -466,7 +470,7 @@ async def test_malformed_bindings_are_refused(
             _org_ref(**GITLAB_PROVIDER, **binding),
             USER_ID,
             service_api_key=SERVICE_KEY,
-            session_api_key=SESSION_KEY,
+            callback_key=CALLBACK_KEY,
         )
 
     assert exc.value.status_code == 403
@@ -492,7 +496,7 @@ async def test_unbound_org_reference_keeps_the_existing_policy(
         _org_ref(**GITLAB_PROVIDER),
         USER_ID,
         service_api_key=SERVICE_KEY,
-        session_api_key=SESSION_KEY,
+        callback_key=CALLBACK_KEY,
     )
 
     legacy_policy.assert_awaited_once()
@@ -500,7 +504,7 @@ async def test_unbound_org_reference_keeps_the_existing_policy(
 
 
 # ---------------------------------------------------------------------------
-# The endpoint and the session-key resolver
+# The endpoint and the credential resolver
 # ---------------------------------------------------------------------------
 
 
@@ -510,7 +514,7 @@ def _jwt_returning(payload):
     return jwt
 
 
-async def test_endpoint_passes_both_proofs_to_org_references():
+async def test_endpoint_passes_every_proof_to_org_references():
     payload = _org_ref(
         **GITLAB_PROVIDER,
         **SANDBOX_BINDING,
@@ -525,6 +529,7 @@ async def test_endpoint_passes_both_proofs_to_org_references():
             jwt_service=_jwt_returning(payload),
             service_api_key='fake-service-header',
             session_api_key='fake-session-header',
+            callback_key='fake-callback-header',
         )
 
     get_org_secret.assert_awaited_once_with(
@@ -532,6 +537,7 @@ async def test_endpoint_passes_both_proofs_to_org_references():
         USER_ID,
         service_api_key='fake-service-header',
         session_api_key='fake-session-header',
+        callback_key='fake-callback-header',
     )
 
 
@@ -549,31 +555,89 @@ async def test_endpoint_refuses_a_binding_without_an_org():
     assert exc.value.status_code == 401
 
 
-def _sandbox_service(get_record):
+def _sandbox_service(*, by_session=None, by_callback=None):
     service = MagicMock()
-    service.get_sandbox_record_by_session_api_key = get_record
+    service.get_sandbox_record_by_session_api_key = by_session or AsyncMock(
+        return_value=None
+    )
+    service.get_sandbox_record_by_callback_key = by_callback or AsyncMock(
+        return_value=None
+    )
     manager = MagicMock()
     manager.__aenter__ = AsyncMock(return_value=service)
     manager.__aexit__ = AsyncMock(return_value=False)
     return manager
 
 
+def _sandbox_record(*, has_callback_key):
+    return MagicMock(id=SANDBOX_B, has_callback_key=has_callback_key)
+
+
 @pytest.mark.parametrize(
-    ('get_record', 'expected'),
+    ('callback_key', 'session_key', 'by_callback', 'by_session', 'expected'),
     [
         pytest.param(
-            AsyncMock(return_value=MagicMock(id=SANDBOX_B)), SANDBOX_B, id='found'
+            CALLBACK_KEY,
+            None,
+            AsyncMock(return_value=_sandbox_record(has_callback_key=True)),
+            AsyncMock(return_value=None),
+            SANDBOX_B,
+            id='callback_key',
         ),
-        pytest.param(AsyncMock(return_value=None), None, id='unknown'),
         pytest.param(
-            AsyncMock(side_effect=RuntimeError('fake outage')), None, id='error'
+            CALLBACK_KEY,
+            SESSION_KEY,
+            AsyncMock(return_value=None),
+            AsyncMock(return_value=_sandbox_record(has_callback_key=False)),
+            None,
+            id='wrong_callback_key_is_not_rescued_by_the_session_key',
+        ),
+        pytest.param(
+            None,
+            SESSION_KEY,
+            AsyncMock(return_value=None),
+            AsyncMock(return_value=_sandbox_record(has_callback_key=True)),
+            None,
+            id='session_key_of_a_sandbox_with_a_callback_key',
+        ),
+        pytest.param(
+            None,
+            SESSION_KEY,
+            AsyncMock(return_value=None),
+            AsyncMock(return_value=_sandbox_record(has_callback_key=False)),
+            SANDBOX_B,
+            id='session_key_of_a_sandbox_without_a_callback_key',
+        ),
+        pytest.param(
+            None,
+            SESSION_KEY,
+            AsyncMock(return_value=None),
+            AsyncMock(return_value=None),
+            None,
+            id='unknown_session_key',
+        ),
+        pytest.param(
+            CALLBACK_KEY,
+            None,
+            AsyncMock(side_effect=RuntimeError('fake outage')),
+            AsyncMock(return_value=None),
+            None,
+            id='error',
+        ),
+        pytest.param(
+            None, None, AsyncMock(return_value=None), AsyncMock(), None, id='none'
         ),
     ],
 )
-async def test_session_key_resolver(get_record, expected):
-    with patch.object(
-        webhook_router, 'get_sandbox_service', return_value=_sandbox_service(get_record)
-    ):
-        assert await webhook_router._sandbox_id_for_session_key(SESSION_KEY) == expected
+async def test_sandbox_credential_resolver(
+    callback_key, session_key, by_callback, by_session, expected
+):
+    manager = _sandbox_service(by_session=by_session, by_callback=by_callback)
+    with patch.object(webhook_router, 'get_sandbox_service', return_value=manager):
+        result = await webhook_router._sandbox_id_for_credentials(
+            callback_key, session_key
+        )
 
-    get_record.assert_awaited_once_with(SESSION_KEY)
+    assert result == expected
+    if callback_key:
+        by_session.assert_not_awaited()
