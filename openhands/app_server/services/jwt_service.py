@@ -6,7 +6,7 @@ from base64 import b64decode, b64encode
 from datetime import timedelta
 from enum import StrEnum, unique
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable
+from typing import Any, AsyncGenerator
 
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
@@ -145,7 +145,6 @@ class JwtService:
         key_id: str | None = None,
         *,
         audience: JwtAudience,
-        accept_unscoped: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         """Verify and decode a JWS token.
 
@@ -154,9 +153,6 @@ class JwtService:
             key_id: The key ID to use for verification. If None, extracts from
                     token's kid header.
             audience: The ``aud`` claim the token must carry.
-            accept_unscoped: Accepts a token with no ``aud`` claim when this
-                returns True for its payload. Such tokens were minted before
-                audiences existed; this is temporary, see the TODO below.
 
         Returns:
             The decoded JWT payload
@@ -194,7 +190,7 @@ class JwtService:
 
         for key in candidates:
             try:
-                return self._verify_jws_signature(token, key, audience, accept_unscoped)
+                return self._verify_jws_signature(token, key, audience)
             except jwt.InvalidSignatureError:
                 continue
         raise jwt.InvalidTokenError('Token verification failed')
@@ -204,7 +200,6 @@ class JwtService:
         token: str,
         key: EncryptionKey,
         audience: JwtAudience,
-        accept_unscoped: Callable[[dict[str, Any]], bool] | None,
     ) -> dict[str, Any]:
         secret_key = key.key.get_secret_value()
 
@@ -212,29 +207,10 @@ class JwtService:
             return jwt.decode(
                 token, secret_key, algorithms=['HS256'], audience=audience.value
             )
-        except jwt.MissingRequiredClaimError as e:
-            if e.claim != 'aud' or accept_unscoped is None:
-                raise jwt.InvalidTokenError('Token verification failed') from e
         except jwt.InvalidSignatureError:
             raise
         except jwt.InvalidTokenError as e:
             raise jwt.InvalidTokenError('Token verification failed') from e
-
-        # TODO(OHE-3812): remove after 2026-12-15 -- this fallback, the
-        # ``accept_unscoped`` parameter and every rule passed to it, plus
-        # tests/unit/unscoped_jws.py and the tests that use it. By then every
-        # token minted before audiences has expired (``openhands_auth`` cookies,
-        # the longest-lived, last 30 days). Self-hosted installs that upgrade
-        # straight from a pre-audience release to the removal release will sign
-        # their users out once.
-        # The token verified but has no ``aud``, so decoding without one is safe.
-        try:
-            payload = jwt.decode(token, secret_key, algorithms=['HS256'])
-        except jwt.InvalidTokenError as e:
-            raise jwt.InvalidTokenError('Token verification failed') from e
-        if not accept_unscoped(payload):
-            raise jwt.InvalidTokenError('Token verification failed')
-        return payload
 
     def create_jwe_token(
         self,
