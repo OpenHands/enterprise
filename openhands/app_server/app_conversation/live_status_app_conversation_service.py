@@ -8,7 +8,15 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, AsyncGenerator, BinaryIO, NamedTuple, Sequence, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    BinaryIO,
+    NamedTuple,
+    Sequence,
+    cast,
+)
 from urllib.parse import quote, urlparse
 from uuid import UUID, uuid4
 
@@ -260,6 +268,9 @@ from openhands.tools.preset.planning import (
     format_plan_structure,
     get_planning_tools,
 )
+
+if TYPE_CHECKING:
+    from server.gitlab_relay.launch import BrokeredScope
 
 _conversation_info_type_adapter: TypeAdapter[list[ConversationInfo | None]] = (
     TypeAdapter(list[ConversationInfo | None])
@@ -1120,7 +1131,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
         if not github_brokered:
             await self._select_git_providers(request)
-        # Check the saved scope before allocating a sandbox.
+        # Check the saved scope before allocating a sandbox. A GitHub scope is a
+        # BrokeredScope too; None means the start needs no brokered access.
+        relay_scope: 'BrokeredScope | None'
         if github_brokered:
             from server.github_broker.launch import plan_github_brokered_automation
             from server.gitlab_relay.launch import GitLabBrokerError
