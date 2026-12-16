@@ -10,7 +10,7 @@ A request that signs a user in has no session to read the actor from. The
 routes that handle one record through ``record_member_joined``,
 ``record_invitation_accepted`` and ``record_default_org_change``.
 
-Secret values never reach this module. ``changes`` carries the old and new
+No secret value is written to an event. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
 recorded by name. An attempt is recorded from the route path alone, never from
 the request body.
@@ -19,7 +19,7 @@ the request body.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -60,6 +60,9 @@ TARGET_ORG_INVITATION = 'org_invitation'
 CATEGORY_ORGANIZATION = 'organization'
 TARGET_ORG = 'org'
 TARGET_ORG_GIT_CLAIM = 'org_git_claim'
+CATEGORY_BUDGET = 'budget'
+TARGET_ORG_BUDGET = 'org_budget'
+TARGET_ORG_BUDGET_OVERRIDE = 'org_budget_override'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -100,6 +103,10 @@ ORG_DELETED = 'org.deleted'
 ORG_GIT_CLAIM_ADDED = 'org.git_claim.added'
 ORG_GIT_CLAIM_REMOVED = 'org.git_claim.removed'
 
+ORG_BUDGET_UPDATED = 'org.budget.updated'
+ORG_BUDGET_OVERRIDE_SET = 'org.budget.override.set'
+ORG_BUDGET_OVERRIDE_REMOVED = 'org.budget.override.removed'
+
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
@@ -114,7 +121,36 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
     ),
     TARGET_ORG_MEMBER: frozenset({'role'}),
     TARGET_ORG_INVITATION: frozenset({'role'}),
-    TARGET_ORG: frozenset({'name', 'contact_name', 'contact_email', 'owner'}),
+    TARGET_ORG: frozenset(
+        {
+            'name',
+            'contact_name',
+            'contact_email',
+            'owner',
+            'agent_settings.llm.model',
+            'conversation_settings.confirmation_mode',
+            'conversation_settings.security_analyzer',
+            'require_verification_confirmation',
+            'default_sandbox_spec_name',
+            'allowed_sandbox_spec_names',
+            'enable_proactive_conversation_starters',
+            'enable_conversation_usage_detail',
+            'enable_shared_conversation_discovery',
+            'max_budget_per_task',
+            'conversation_expiration',
+        }
+    ),
+    TARGET_ORG_BUDGET: frozenset(
+        {
+            'enabled',
+            'monthly_limit',
+            'reset_day',
+            'default_user_monthly_limit',
+            'slack_channel',
+            'slack_team_id',
+        }
+    ),
+    TARGET_ORG_BUDGET_OVERRIDE: frozenset({'monthly_limit', 'is_disabled'}),
 }
 
 _AUTH_METHODS = {AuthType.COOKIE: 'session', AuthType.BEARER: 'api_key'}
@@ -135,6 +171,29 @@ def _sanitize_changes(
         if change['field'] in value_fields
         else {'field': change['field']}
         for change in changes
+    ]
+
+
+def field_changes(
+    target_type: str,
+    old: Mapping[str, Any] | None,
+    new: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """The fields that differ between two versions of a target, for its event.
+
+    ``old`` is ``None`` for a target that was created, ``new`` for one that was
+    deleted. A field listed in ``_VALUE_FIELDS`` carries its old and new value.
+    Any other field is listed by name only: its values are compared here and
+    dropped, so a credential can be passed as it is stored.
+    """
+    old, new = old or {}, new or {}
+    value_fields = _VALUE_FIELDS.get(target_type, frozenset())
+    return [
+        {'field': field, 'old': old.get(field), 'new': new.get(field)}
+        if field in value_fields
+        else {'field': field}
+        for field in sorted(old.keys() | new.keys())
+        if old.get(field) != new.get(field)
     ]
 
 

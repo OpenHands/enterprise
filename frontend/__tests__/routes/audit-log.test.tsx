@@ -172,6 +172,12 @@ describe("Audit log route", () => {
     ["org.deleted", "AUDIT_LOG$ACTION_ORG_DELETED"],
     ["org.git_claim.added", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED"],
     ["org.git_claim.removed", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED"],
+    ["org.budget.updated", "AUDIT_LOG$ACTION_ORG_BUDGET_UPDATED"],
+    ["org.budget.override.set", "AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_SET"],
+    [
+      "org.budget.override.removed",
+      "AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_REMOVED",
+    ],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
