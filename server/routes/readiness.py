@@ -1,19 +1,15 @@
 from fastapi import APIRouter, HTTPException, status
-from sqlalchemy.sql import text
 
 from openhands.app_server.utils.logger import openhands_logger as logger
-from storage.database import a_session_maker
-from storage.redis import get_redis_client
+from server import dependency_checks
 
 readiness_router = APIRouter()
 
 
 @readiness_router.get('/ready')
 async def is_ready():
-    # Check database connection
     try:
-        async with a_session_maker() as session:
-            await session.execute(text('SELECT 1'))
+        await dependency_checks.check_database()
     except Exception as e:
         logger.exception('Database check failed', stack_info=True)
         raise HTTPException(
@@ -21,10 +17,8 @@ async def is_ready():
             detail=f'Database is not accessible: {str(e)}',
         ) from e
 
-    # Check Redis connection
     try:
-        redis_client = get_redis_client()
-        redis_client.ping()
+        await dependency_checks.check_redis()
     except Exception as e:
         logger.exception('Redis check failed', stack_info=True)
         raise HTTPException(

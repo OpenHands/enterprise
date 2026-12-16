@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.agent_server.models import Success
@@ -32,6 +33,8 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    AddConversationMcpServersRequest,
+    AddConversationSecretsRequest,
     AppConversation,
     AppConversationInfo,
     AppConversationPage,
@@ -47,6 +50,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     HookEventResponse,
     HookMatcherResponse,
     SkillResponse,
+    SwitchAcpEffortRequest,
     SwitchAcpModelRequest,
     SwitchProfileRequest,
 )
@@ -58,6 +62,7 @@ from openhands.app_server.app_conversation.app_conversation_service import (
 )
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
+    compute_plan_path,
     get_project_dir,
 )
 from openhands.app_server.app_conversation.app_conversation_start_task_service import (
@@ -73,6 +78,12 @@ from openhands.app_server.config import (
     depends_sandbox_spec_service,
     depends_user_context,
     get_app_conversation_service,
+    get_httpx_client,
+)
+from openhands.app_server.integrations.provider import (
+    CustomSecretScope,
+    custom_secret_to_static,
+    secret_scope_fields,
 )
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
@@ -101,14 +112,23 @@ from openhands.app_server.settings.provider_connections import (
 )
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
+from openhands.app_server.user.auth_user_context import is_broker_withheld_secret_name
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
-from openhands.app_server.user_auth import get_secrets_store, get_user_settings
+from openhands.app_server.user_auth import (
+    allows_sandbox_credentials,
+    get_secrets,
+    get_secrets_store,
+    get_user_settings,
+)
+from openhands.app_server.utils import customer_gateway_hooks, secret_proxy_hooks
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
 )
 from openhands.sdk.agent.acp_file_credentials import is_valid_codex_auth
+from openhands.sdk.mcp.config import MCPServer, dump_mcp_config
+from openhands.sdk.secret import StaticSecret
 from openhands.sdk.settings import ACPAgentSettings
 from openhands.sdk.skills import KeywordTrigger, TaskTrigger
 from openhands.sdk.workspace.remote.async_remote_workspace import AsyncRemoteWorkspace
@@ -139,6 +159,9 @@ db_session_dependency = depends_db_session()
 httpx_client_dependency = depends_httpx_client()
 sandbox_service_dependency = depends_sandbox_service()
 sandbox_spec_service_dependency = depends_sandbox_spec_service()
+CONFIGURATION_ADDITIONS_CAPABILITY = 'conversation_configuration_additions_v1'
+CONVERSATION_MCP_INSTALL_CAPABILITY = 'conversation_mcp_install_v1'
+MODEL_ROUTER_ROUTES_CAPABILITY = 'conversation_model_router_routes_v1'
 
 
 def _custom_secret_value(secrets: Secrets | None, name: str) -> str | None:
@@ -322,21 +345,52 @@ RepositoryQuery = Annotated[
 ]
 
 
+def _conversation_working_dir(ctx: AgentServerContext) -> str:
+    """The conversation's authoritative working directory.
+
+    At launch the service pins the *actual* working directory — the one the
+    runtime cloned into, nested under the conversation id under any grouping
+    strategy — into the ``archiveworkspacepath`` tag. That is the value every
+    read endpoint must anchor on; the sandbox spec's base ``working_dir`` is
+    only the bare ``/workspace/project`` and is wrong under grouping.
+
+    Falls back to the sandbox-spec working directory only when the tag is
+    missing (e.g. a conversation started before the tag was pinned), so the
+    endpoint degrades to the previous behavior rather than 500-ing.
+    """
+    pinned = ctx.conversation.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY)
+    if pinned:
+        return pinned
+    return ctx.sandbox_spec.working_dir
+
+
+def _conversation_roots(ctx: AgentServerContext) -> list[ConversationRoot]:
+    """The folders this conversation's read endpoints serve, in order.
+
+    Anchored on the conversation's authoritative (launch-pinned) working
+    directory so the roots are correct under every grouping strategy; the
+    sandbox spec's base ``working_dir`` is only the bare ``/workspace/project``
+    and is wrong when the workspace is nested under the conversation id.
+    """
+    return conversation_roots(
+        _conversation_working_dir(ctx),
+        ctx.conversation.selected_repository,
+        ctx.conversation.additional_repositories,
+    )
+
+
 def _select_root(ctx: AgentServerContext, repository: str | None) -> ConversationRoot:
     """The folder a read request is about: the primary's by default.
 
     Every repository of a multi-repository conversation has its own folder
     under the working directory; ``repository`` names one of them. A name that
     is not one of the conversation's cloned repositories is a 404.
+
+    Roots are anchored on ``_conversation_working_dir`` (the launch-pinned,
+    grouping-correct working directory) rather than the sandbox spec's bare
+    ``working_dir``; see ``_conversation_roots``.
     """
-    root = select_root(
-        conversation_roots(
-            ctx.sandbox_spec.working_dir,
-            ctx.conversation.selected_repository,
-            ctx.conversation.additional_repositories,
-        ),
-        repository,
-    )
+    root = select_root(_conversation_roots(ctx), repository)
     if root is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -362,6 +416,16 @@ def _parse_tag_filters(items: list[str] | None) -> dict[str, str] | None:
             )
         tags[key] = value
     return tags
+
+
+def _for_caller(
+    conversation: AppConversation, credentials_allowed: bool
+) -> AppConversation:
+    """``conversation`` as the caller may see it: without the session key of
+    its sandbox when the caller has no sandbox access."""
+    if credentials_allowed:
+        return conversation
+    return conversation.model_copy(update={'session_api_key': None})
 
 
 @router.get('/search')
@@ -415,9 +479,10 @@ async def search_app_conversations(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> AppConversationPage:
     """Search / List sandboxed conversations."""
-    return await app_conversation_service.search_app_conversations(
+    page = await app_conversation_service.search_app_conversations(
         title__contains=title__contains,
         created_at__gte=created_at__gte,
         created_at__lt=created_at__lt,
@@ -429,6 +494,8 @@ async def search_app_conversations(
         limit=limit,
         include_sub_conversations=include_sub_conversations,
     )
+    page.items = [_for_caller(item, sandbox_credentials_allowed) for item in page.items]
+    return page
 
 
 @router.get('/count')
@@ -483,6 +550,7 @@ async def batch_get_app_conversations(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> list[AppConversation | None]:
     """Get a batch of sandboxed conversations given their ids. Return None for any missing.
 
@@ -512,7 +580,10 @@ async def batch_get_app_conversations(
     app_conversations = await app_conversation_service.batch_get_app_conversations(
         uuids
     )
-    return app_conversations
+    return [
+        conversation and _for_caller(conversation, sandbox_credentials_allowed)
+        for conversation in app_conversations
+    ]
 
 
 @router.post('')
@@ -572,6 +643,7 @@ async def update_app_conversation(
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
+    sandbox_credentials_allowed: bool = Depends(allows_sandbox_credentials),
 ) -> AppConversation:
     try:
         info = await app_conversation_service.update_app_conversation(
@@ -583,7 +655,74 @@ async def update_app_conversation(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     if info is None:
         raise HTTPException(404, 'unknown_app_conversation')
-    return info
+    return _for_caller(info, sandbox_credentials_allowed)
+
+
+_MAYBE_SAVED = (
+    'The message may have been saved; check the conversation events before '
+    'sending it again.'
+)
+
+
+async def _forward_message(
+    httpx_client: httpx.AsyncClient,
+    agent_server_url: str,
+    conversation_id: UUID,
+    payload: dict[str, Any],
+    session_api_key: str | None,
+) -> str | None:
+    """Forward the message; return a note for the caller or raise HTTPException."""
+    try:
+        response = await httpx_client.post(
+            f'{agent_server_url}/api/conversations/{conversation_id}/events',
+            json=payload,
+            headers=({'X-Session-API-Key': session_api_key} if session_api_key else {}),
+            timeout=30.0,
+        )
+    except (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.UnsupportedProtocol,
+    ) as e:
+        logger.exception('Failed to reach agent server', stack_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server. The message was not sent.',
+        ) from e
+    except httpx.RequestError as e:
+        logger.exception('No answer from agent server', stack_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f'No answer from agent server ({type(e).__name__}). {_MAYBE_SAVED}',
+        ) from e
+
+    code = response.status_code
+    if 200 <= code < 300:
+        return None
+    logger.error(
+        f'Agent server returned error when sending message: {code} - {response.text}'
+    )
+    if code == status.HTTP_429_TOO_MANY_REQUESTS:
+        # The agent server saves the message before it checks run capacity.
+        return (
+            'Message saved, but the agent did not start: the agent server '
+            'reached its run limit. Do not resend the message.'
+        )
+    if code >= 500:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f'Agent server error: {code}. {_MAYBE_SAVED}',
+        )
+    if code == status.HTTP_409_CONFLICT:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Agent server refused the message (409). The message was not saved.',
+        )
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f'Agent server error: {code}. The message was not saved.',
+    )
 
 
 @router.post(
@@ -591,10 +730,26 @@ async def update_app_conversation(
     responses={
         404: {'description': 'Conversation or sandbox not found'},
         409: {
-            'description': 'Sandbox is not running. Resume it first via POST /sandboxes/{id}/resume'
+            'description': (
+                'Not saved: the sandbox is not running (resume it first via '
+                'POST /sandboxes/{id}/resume) or the agent server refused the '
+                'message'
+            )
         },
         410: {'description': 'Conversation is archived (sandbox no longer exists)'},
+        502: {
+            'description': (
+                'Not saved: the agent server could not be reached or rejected '
+                'the message'
+            )
+        },
         503: {'description': 'Sandbox is in error state or agent server unavailable'},
+        504: {
+            'description': (
+                'The message may have been saved: the agent server gave no '
+                'definitive answer'
+            )
+        },
     },
 )
 async def send_message_to_conversation(
@@ -638,9 +793,15 @@ async def send_message_to_conversation(
     **Error responses:**
 
     - 404: Conversation or sandbox not found
-    - 409: Sandbox exists but is not running (PAUSED, STARTING, STOPPING)
+    - 409: Not saved. The sandbox exists but is not running (PAUSED, STARTING,
+      STOPPING), or the agent server refused the message
     - 410: Conversation is archived (sandbox no longer exists)
+    - 502: Not saved. The agent server could not be reached or rejected the
+      message; retrying is safe
     - 503: Sandbox is in ERROR state or agent server is unavailable
+    - 504: The message was forwarded but the agent server gave no definitive
+      answer, so it may have been saved. Check the conversation events before
+      sending it again
 
     Args:
         conversation_id: The UUID of the conversation to send the message to
@@ -709,46 +870,347 @@ async def send_message_to_conversation(
 
     agent_server_url = sandbox_url_for_app_server(agent_server_url)
 
-    # Send message to agent server
+    payload = {
+        'role': request.role,
+        'content': [item.model_dump() for item in request.content],
+        'run': request.run,
+    }
+    message = await _forward_message(
+        httpx_client,
+        agent_server_url,
+        conversation_id,
+        payload,
+        sandbox.session_api_key,
+    )
+    return AppSendMessageResponse(
+        success=True,
+        sandbox_status=sandbox.status,
+        message=message,
+    )
+
+
+def _sandbox_router_profile_name(profile_name: str, content_hash: str) -> str:
+    """Return a stable agent-server profile/route name for this LLM snapshot."""
+    safe_profile = re.sub(r'[^A-Za-z0-9._-]+', '-', profile_name).lstrip('.-_')
+    safe_profile = safe_profile or 'profile'
+    suffix = f'-{content_hash}'
+    max_prefix_length = 64 - len(suffix)
+    safe_profile = safe_profile[:max_prefix_length].rstrip('.-_') or 'profile'
+    return f'{safe_profile}{suffix}'
+
+
+async def _raise_agent_server_status(response: httpx.Response) -> None:
+    response.raise_for_status()
+
+
+async def _ensure_agent_server_capability(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    required_capability: str,
+    action: str,
+) -> None:
     try:
-        content_json = [item.model_dump() for item in request.content]
-        response = await httpx_client.post(
-            f'{agent_server_url}/api/conversations/{conversation_id}/events',
-            json={
-                'role': request.role,
-                'content': content_json,
-                'run': request.run,
-            },
-            headers=(
-                {'X-Session-API-Key': sandbox.session_api_key}
-                if sandbox.session_api_key
-                else {}
-            ),
-            timeout=30.0,
+        response = await httpx_client.get(
+            f'{agent_server_url}/server_info', timeout=10.0
         )
-        response.raise_for_status()
+        await _raise_agent_server_status(response)
     except httpx.HTTPStatusError as e:
-        logger.exception(
-            f'Agent server returned error when sending message: '
-            f'{e.response.status_code} - {e.response.text}',
-            stack_info=True,
-        )
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=_agent_server_error_status(e.response.status_code),
             detail=f'Agent server error: {e.response.status_code}',
         ) from e
     except httpx.RequestError as e:
-        logger.exception('Failed to reach agent server', stack_info=True)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail='Failed to reach agent server.',
         ) from e
 
-    return AppSendMessageResponse(
-        success=True,
-        sandbox_status=sandbox.status,
-        message=None,
+    server_info = response.json()
+    capabilities = server_info.get('capabilities') or []
+    if required_capability in capabilities:
+        return
+
+    version = server_info.get('version') or server_info.get('sdk_version') or 'unknown'
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f'This conversation is running agent-server {version}, which does not '
+            f'support {action}. Start a new conversation to use this feature.'
+        ),
     )
+
+
+async def _save_router_profile(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    profile_name: str,
+    llm_payload: dict[str, Any],
+    headers: dict[str, str],
+) -> None:
+    response = await httpx_client.post(
+        f'{agent_server_url}/api/profiles/{profile_name}',
+        json={'include_secrets': True, 'llm': llm_payload},
+        headers=headers,
+        timeout=30.0,
+    )
+    await _raise_agent_server_status(response)
+
+
+async def _delete_router_profile(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    profile_name: str,
+    headers: dict[str, str],
+) -> None:
+    response = await httpx_client.delete(
+        f'{agent_server_url}/api/profiles/{profile_name}',
+        headers=headers,
+        timeout=30.0,
+    )
+    await _raise_agent_server_status(response)
+
+
+async def _cleanup_router_profile(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    profile_name: str,
+    headers: dict[str, str],
+) -> None:
+    try:
+        await _delete_router_profile(
+            httpx_client,
+            agent_server_url=agent_server_url,
+            profile_name=profile_name,
+            headers=headers,
+        )
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != status.HTTP_404_NOT_FOUND:
+            logger.warning(
+                'Failed to delete transient router profile %r: %s - %s',
+                profile_name,
+                e.response.status_code,
+                e.response.text,
+            )
+    except httpx.RequestError:
+        logger.warning(
+            'Failed to reach agent server while deleting transient router profile %r',
+            profile_name,
+        )
+
+
+async def _model_router_has_route(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    conversation_id: UUID,
+    route_name: str,
+    headers: dict[str, str],
+) -> bool:
+    response = await httpx_client.get(
+        f'{agent_server_url}/api/conversations/{conversation_id}/model_router',
+        headers=headers,
+        timeout=30.0,
+    )
+    await _raise_agent_server_status(response)
+    routes = response.json().get('routes', [])
+    return any(route.get('name') == route_name for route in routes)
+
+
+async def _add_model_router_route(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    conversation_id: UUID,
+    profile_name: str,
+    route_name: str,
+    headers: dict[str, str],
+) -> None:
+    response = await httpx_client.post(
+        f'{agent_server_url}/api/conversations/{conversation_id}/model_router/routes',
+        json={'profile_name': profile_name, 'route_name': route_name},
+        headers=headers,
+        timeout=30.0,
+    )
+    await _raise_agent_server_status(response)
+
+
+async def _switch_model_router_route(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    conversation_id: UUID,
+    route_name: str,
+    headers: dict[str, str],
+) -> None:
+    response = await httpx_client.patch(
+        f'{agent_server_url}/api/conversations/{conversation_id}/model_router',
+        json={'selection': {'mode': 'manual', 'manual_route_name': route_name}},
+        headers=headers,
+        timeout=30.0,
+    )
+    await _raise_agent_server_status(response)
+
+
+def _session_headers(ctx: 'AgentServerContext') -> dict[str, str]:
+    return {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+
+
+async def _get_running_agent_server_context(
+    conversation_id: UUID,
+    *,
+    action: str,
+    app_conversation_service: AppConversationService,
+    sandbox_service: SandboxService,
+    sandbox_spec_service: SandboxSpecService,
+) -> 'AgentServerContext':
+    ctx = await _get_agent_server_context(
+        conversation_id,
+        app_conversation_service,
+        sandbox_service,
+        sandbox_spec_service,
+    )
+    if isinstance(ctx, JSONResponse):
+        raise HTTPException(
+            status_code=ctx.status_code,
+            detail=f'Conversation {conversation_id} is not reachable',
+        )
+    if ctx is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Sandbox is paused; resume it before {action}.',
+        )
+    return ctx
+
+
+def _agent_server_error_status(status_code: int) -> int:
+    if status_code in (
+        status.HTTP_400_BAD_REQUEST,
+        status.HTTP_404_NOT_FOUND,
+        status.HTTP_422_UNPROCESSABLE_ENTITY,
+    ):
+        return status_code
+    return status.HTTP_502_BAD_GATEWAY
+
+
+def _model_router_switch_error_status(response: httpx.Response) -> int:
+    if response.status_code == status.HTTP_409_CONFLICT:
+        return status.HTTP_409_CONFLICT
+    return _agent_server_error_status(response.status_code)
+
+
+def _model_router_switch_error_detail(response: httpx.Response) -> str:
+    if response.status_code == status.HTTP_409_CONFLICT:
+        if 'Profile limit reached' in response.text:
+            return (
+                'The conversation sandbox cannot save another temporary LLM '
+                'profile because its agent-server profile store is full. Start '
+                'a new conversation to switch profiles.'
+            )
+        return 'Agent server conflict while switching profiles.'
+    return f'Agent server error: {response.status_code}'
+
+
+async def _post_agent_server_conversation_config(
+    httpx_client: httpx.AsyncClient,
+    *,
+    agent_server_url: str,
+    conversation_id: UUID,
+    path_suffix: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    log_name: str,
+) -> None:
+    try:
+        response = await httpx_client.post(
+            f'{agent_server_url}/api/conversations/{conversation_id}/{path_suffix}',
+            json=payload,
+            headers=headers,
+            timeout=30.0,
+        )
+        response.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        logger.exception(
+            'Agent server returned error while adding conversation %s: %s - %s',
+            log_name,
+            e.response.status_code,
+            e.response.text,
+            stack_info=True,
+        )
+        raise HTTPException(
+            status_code=_agent_server_error_status(e.response.status_code),
+            detail=f'Agent server error: {e.response.status_code}',
+        ) from e
+    except httpx.RequestError as e:
+        logger.exception(
+            'Failed to reach agent server while adding conversation %s',
+            log_name,
+            stack_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server.',
+        ) from e
+
+
+def _serialize_static_secret(secret: StaticSecret) -> dict[str, Any]:
+    return secret.model_dump(mode='json', context={'expose_secrets': True})
+
+
+def _select_existing_conversation_secrets(
+    stored_secrets: Secrets | None,
+    names: list[str],
+) -> dict[str, dict[str, Any]]:
+    available = stored_secrets.custom_secrets if stored_secrets else {}
+    missing = [name for name in names if name not in available]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Secret '{missing[0]}' not found",
+        )
+    return {
+        name: _serialize_static_secret(custom_secret_to_static(available[name]))
+        for name in names
+    }
+
+
+def _serialize_custom_conversation_secret(
+    value: SecretStr | StaticSecret,
+) -> dict[str, Any]:
+    if isinstance(value, StaticSecret):
+        return _serialize_static_secret(value)
+    return _serialize_static_secret(
+        StaticSecret(
+            value=value,
+            **secret_scope_fields(CustomSecretScope.PERSONAL),
+        )
+    )
+
+
+def _select_mcp_servers(
+    user_settings: Settings | None,
+    names: list[str],
+) -> dict[str, MCPServer]:
+    if user_settings is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='Settings not found',
+        )
+    available = user_settings.agent_settings.mcp_config or {}
+    missing = [name for name in names if name not in available]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"MCP server '{missing[0]}' not found",
+        )
+    return {name: available[name] for name in names}
+
+
+def _serialize_mcp_servers(mcp_servers: dict[str, MCPServer]) -> dict[str, Any]:
+    return dump_mcp_config(mcp_servers, context={'expose_secrets': 'plaintext'})
 
 
 async def _persist_conversation_model(
@@ -779,6 +1241,141 @@ async def _persist_conversation_model(
 
 
 @router.post(
+    '/{conversation_id}/secrets',
+    response_model=Success,
+)
+async def add_conversation_secrets(
+    conversation_id: UUID,
+    request: AddConversationSecretsRequest,
+    user_secrets: Secrets | None = Depends(get_secrets),
+    user_context: UserContext = user_context_dependency,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+    httpx_client: httpx.AsyncClient = httpx_client_dependency,
+) -> Success:
+    """Attach saved or one-off secrets to a running conversation only.
+
+    Existing secret names are resolved server-side from the user's personal and
+    organization-accessible secret store. Inline values are forwarded to the
+    agent server without being persisted in Enterprise settings. A saved secret
+    with proxy delivery is attached as a placeholder, never as its value.
+    """
+    ctx = await _get_running_agent_server_context(
+        conversation_id,
+        action='adding secrets',
+        app_conversation_service=app_conversation_service,
+        sandbox_service=sandbox_service,
+        sandbox_spec_service=sandbox_spec_service,
+    )
+    requested_names = [*request.secret_names, *request.secrets]
+    if any(is_broker_withheld_secret_name(name) for name in requested_names):
+        from server.gitlab_relay.policy import gitlab_suppressed_for_sandbox
+
+        if await gitlab_suppressed_for_sandbox(ctx.sandbox.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='Restricted credentials cannot be attached to this sandbox.',
+            )
+    proxy_secrets: dict[str, StaticSecret] = {}
+    if secret_proxy_hooks.enabled():
+        get_effective_org_id = getattr(user_context, 'get_effective_org_id', None)
+        proxy_secrets = await secret_proxy_hooks.launch_secrets(
+            user_id=await user_context.get_user_id(),
+            org_id=await get_effective_org_id() if get_effective_org_id else None,
+            org_only=False,
+            names=request.secret_names,
+            taken=(),
+            sandbox_id=ctx.sandbox.id,
+            conversation_id=conversation_id,
+            sandbox_service=sandbox_service,
+            fail_on_egress=True,
+        )
+    payload_secrets = _select_existing_conversation_secrets(
+        user_secrets,
+        [name for name in request.secret_names if name not in proxy_secrets],
+    )
+    payload_secrets.update(
+        {
+            name: _serialize_static_secret(secret)
+            for name, secret in proxy_secrets.items()
+        }
+    )
+    payload_secrets.update(
+        {
+            name: _serialize_custom_conversation_secret(value)
+            for name, value in request.secrets.items()
+        }
+    )
+    await _ensure_agent_server_capability(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        required_capability=CONFIGURATION_ADDITIONS_CAPABILITY,
+        action='adding secrets to a running conversation',
+    )
+    await _post_agent_server_conversation_config(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        conversation_id=conversation_id,
+        path_suffix='secrets',
+        payload={'secrets': payload_secrets},
+        headers=_session_headers(ctx),
+        log_name='secrets',
+    )
+    return Success()
+
+
+@router.post(
+    '/{conversation_id}/mcp',
+    response_model=Success,
+)
+async def add_conversation_mcp_servers(
+    conversation_id: UUID,
+    request: AddConversationMcpServersRequest,
+    user_settings: Settings | None = Depends(get_user_settings),
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+    httpx_client: httpx.AsyncClient = httpx_client_dependency,
+) -> Success:
+    """Attach saved or one-off MCP servers to a running conversation only.
+
+    Existing MCP server names are resolved from effective user settings, which
+    include personal and organization-accessible entries. Inline definitions are
+    forwarded to the agent server without being persisted in Enterprise settings.
+    """
+    ctx = await _get_running_agent_server_context(
+        conversation_id,
+        action='adding MCP servers',
+        app_conversation_service=app_conversation_service,
+        sandbox_service=sandbox_service,
+        sandbox_spec_service=sandbox_spec_service,
+    )
+    selected_servers = _select_mcp_servers(user_settings, request.mcp_server_names)
+    selected_servers.update(request.mcp_servers)
+    await _ensure_agent_server_capability(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        required_capability=CONVERSATION_MCP_INSTALL_CAPABILITY,
+        action='adding MCP servers to a running conversation',
+    )
+    await _post_agent_server_conversation_config(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        conversation_id=conversation_id,
+        path_suffix='mcp',
+        payload={'mcp_servers': _serialize_mcp_servers(selected_servers)},
+        headers=_session_headers(ctx),
+        log_name='MCP servers',
+    )
+    return Success()
+
+
+@router.post(
     '/{conversation_id}/switch_profile',
     responses={
         404: {'description': 'Conversation, sandbox, or profile not found'},
@@ -805,8 +1402,9 @@ async def switch_conversation_profile(
     """Switch the running conversation's LLM to a saved profile.
 
     Profiles live in the app-server's user settings, not on the sandbox FS,
-    so we resolve the profile here and hand the LLM directly to the
-    agent-server's ``switch_llm`` endpoint.
+    so we resolve the profile here, save a content-addressed sandbox profile
+    long enough for the model router to load it, and pin the conversation's
+    model router to that profile's route.
     """
     if user_settings is None:
         raise HTTPException(
@@ -843,23 +1441,10 @@ async def switch_conversation_profile(
         ) from exc
     profile_llm = detach_provider_connection(profile_llm)
 
-    # The agent-server's LLM registry is first-write-wins by ``usage_id``:
-    # ``switch_llm`` returns the cached entry under that key and silently
-    # drops the incoming LLM. So:
-    #   - Two saved profiles that share the default ``usage_id="default"``
-    #     would no-op after the first switch (the second profile is dropped
-    #     and the agent keeps using the first).
-    #   - Editing a profile (e.g. swapping its model) wouldn't take effect
-    #     on subsequent switches because the registry still holds the
-    #     pre-edit LLM under the old slot.
-    # Both manifest as "I switched profiles but the request still goes out
-    # with the old model" (often surfacing as upstream "Invalid model name"
-    # errors when the cached model has been removed from the user's quota).
-    #
-    # Derive ``usage_id`` from the profile name + a hash of the resolved
-    # LLM payload. Identical snapshots dedupe in the registry; any change
-    # (model, base_url, api_key, etc.) produces a fresh slot so the swap
-    # actually lands.
+    # The agent-server's model router route API loads profiles from the sandbox
+    # profile store and registers them by profile-name-derived usage_id. Use a
+    # content-addressed sandbox profile name so profile edits create a fresh
+    # registry slot and repeated switches to the same snapshot reuse the route.
     fingerprint = profile_llm.model_dump(
         mode='json',
         exclude={'usage_id'},
@@ -869,8 +1454,12 @@ async def switch_conversation_profile(
     content_hash = hashlib.sha1(
         json.dumps(fingerprint, sort_keys=True, default=str).encode('utf-8'),
     ).hexdigest()[:12]
+    router_profile_name = _sandbox_router_profile_name(
+        request.profile_name, content_hash
+    )
+    route_name = router_profile_name
     profile_llm = profile_llm.model_copy(
-        update={'usage_id': f'profile:{request.profile_name}:{content_hash}'},
+        update={'usage_id': f'profile:{router_profile_name}'},
     )
 
     ctx = await _get_agent_server_context(
@@ -891,6 +1480,18 @@ async def switch_conversation_profile(
             detail='Sandbox is paused; resume it before switching profiles.',
         )
 
+    try:
+        profile_llm = await customer_gateway_hooks.bind_profile_llm(
+            profile_llm, ctx.sandbox
+        )
+    except Exception as exc:
+        if not customer_gateway_hooks.is_gateway_error(exc):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail='Profile is not available through the customer gateway',
+        ) from exc
+
     llm_payload = profile_llm.model_dump(
         mode='json',
         exclude_none=True,
@@ -898,46 +1499,82 @@ async def switch_conversation_profile(
     )
     headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
 
+    await _ensure_agent_server_capability(
+        httpx_client,
+        agent_server_url=ctx.agent_server_url,
+        required_capability=MODEL_ROUTER_ROUTES_CAPABILITY,
+        action='switching LLM profiles in a running conversation',
+    )
+
+    router_profile_saved = False
     try:
-        switch_response = await httpx_client.post(
-            f'{ctx.agent_server_url}/api/conversations/{conversation_id}/switch_llm',
-            json={'llm': llm_payload},
+        await _save_router_profile(
+            httpx_client,
+            agent_server_url=ctx.agent_server_url,
+            profile_name=router_profile_name,
+            llm_payload=llm_payload,
             headers=headers,
-            timeout=30.0,
         )
-        switch_response.raise_for_status()
-        # Surface a success line so operators can confirm the swap landed
-        # without grepping for the absence of an error. ``usage_id`` is the
-        # registry key — different value across calls means the cache was
-        # busted and a fresh LLM is in use; identical value means a cache
-        # hit (intended for unchanged profiles).
+        router_profile_saved = True
+        if not await _model_router_has_route(
+            httpx_client,
+            agent_server_url=ctx.agent_server_url,
+            conversation_id=conversation_id,
+            route_name=route_name,
+            headers=headers,
+        ):
+            await _add_model_router_route(
+                httpx_client,
+                agent_server_url=ctx.agent_server_url,
+                conversation_id=conversation_id,
+                profile_name=router_profile_name,
+                route_name=route_name,
+                headers=headers,
+            )
+        await _switch_model_router_route(
+            httpx_client,
+            agent_server_url=ctx.agent_server_url,
+            conversation_id=conversation_id,
+            route_name=route_name,
+            headers=headers,
+        )
         logger.info(
-            'Switched conversation %s to profile %r '
+            'Switched conversation %s to profile %r through model-router route %r '
             '(model=%s, base_url=%s, usage_id=%s)',
             conversation_id,
             request.profile_name,
+            route_name,
             profile_llm.model,
             profile_llm.base_url,
             profile_llm.usage_id,
         )
     except httpx.HTTPStatusError as e:
         logger.exception(
-            'Agent server returned error during switch_llm: '
+            'Agent server returned error during model-router profile switch: '
             f'{e.response.status_code} - {e.response.text}',
             stack_info=True,
         )
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
+            status_code=_model_router_switch_error_status(e.response),
+            detail=_model_router_switch_error_detail(e.response),
         ) from e
     except httpx.RequestError as e:
         logger.exception(
-            'Failed to reach agent server during switch_llm', stack_info=True
+            'Failed to reach agent server during model-router profile switch',
+            stack_info=True,
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail='Failed to reach agent server.',
         ) from e
+    finally:
+        if router_profile_saved:
+            await _cleanup_router_profile(
+                httpx_client,
+                agent_server_url=ctx.agent_server_url,
+                profile_name=router_profile_name,
+                headers=headers,
+            )
 
     # Persist the new model so the chat header reflects the swap on next fetch.
     await _persist_conversation_model(
@@ -945,6 +1582,77 @@ async def switch_conversation_profile(
     )
 
     return Success()
+
+
+async def _proxy_acp_switch(
+    conversation_id: UUID,
+    endpoint: str,
+    payload: dict[str, str],
+    noun: str,
+    app_conversation_service: AppConversationService,
+    sandbox_service: SandboxService,
+    sandbox_spec_service: SandboxSpecService,
+    httpx_client: httpx.AsyncClient,
+) -> None:
+    """POST ``payload`` to the conversation's agent-server ``endpoint``.
+
+    Raises the HTTPException the switch routes return: 409 for a paused
+    sandbox, the agent-server's own 400/504, and 502 for anything else.
+    """
+    ctx = await _get_agent_server_context(
+        conversation_id,
+        app_conversation_service,
+        sandbox_service,
+        sandbox_spec_service,
+    )
+    if isinstance(ctx, JSONResponse):
+        raise HTTPException(
+            status_code=ctx.status_code,
+            detail=f'Conversation {conversation_id} is not reachable',
+        )
+    if ctx is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Sandbox is paused; resume it before switching {noun}.',
+        )
+
+    headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+
+    try:
+        switch_response = await httpx_client.post(
+            f'{ctx.agent_server_url}/api/conversations/{conversation_id}/{endpoint}',
+            json=payload,
+            headers=headers,
+            timeout=30.0,
+        )
+        switch_response.raise_for_status()
+        logger.info('ACP conversation %s: %s %r', conversation_id, endpoint, payload)
+    except httpx.HTTPStatusError as e:
+        logger.exception(
+            f'Agent server returned error during {endpoint}: '
+            f'{e.response.status_code} - {e.response.text}',
+            stack_info=True,
+        )
+        # Surface agent-server's 400/504 directly (not-ACP or unsupported
+        # value, timeout). A pre-run switch persists and returns 200 (SDK
+        # #3764), so the agent-server no longer 409s here.
+        if e.response.status_code in (400, 504):
+            raise HTTPException(
+                status_code=e.response.status_code,
+                detail=f'Agent server error: {e.response.status_code}',
+            ) from e
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f'Agent server error: {e.response.status_code}',
+        ) from e
+    except httpx.RequestError as e:
+        logger.exception(
+            f'Failed to reach agent server during {endpoint}', stack_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server.',
+        ) from e
 
 
 @router.post(
@@ -979,71 +1687,63 @@ async def switch_conversation_acp_model(
     new model applies to subsequent turns without losing context. Persists the
     new model on the conversation record so the UI chip stays current.
     """
-    ctx = await _get_agent_server_context(
+    await _proxy_acp_switch(
         conversation_id,
+        'switch_acp_model',
+        {'model': request.model},
+        'models',
         app_conversation_service,
         sandbox_service,
         sandbox_spec_service,
+        httpx_client,
     )
-    if isinstance(ctx, JSONResponse):
-        raise HTTPException(
-            status_code=ctx.status_code,
-            detail=f'Conversation {conversation_id} is not reachable',
-        )
-    if ctx is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Sandbox is paused; resume it before switching models.',
-        )
-
-    headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
-
-    try:
-        switch_response = await httpx_client.post(
-            f'{ctx.agent_server_url}/api/conversations/{conversation_id}/switch_acp_model',
-            json={'model': request.model},
-            headers=headers,
-            timeout=30.0,
-        )
-        switch_response.raise_for_status()
-        logger.info(
-            'Switched ACP conversation %s to model %r',
-            conversation_id,
-            request.model,
-        )
-    except httpx.HTTPStatusError as e:
-        logger.exception(
-            'Agent server returned error during switch_acp_model: '
-            f'{e.response.status_code} - {e.response.text}',
-            stack_info=True,
-        )
-        # Surface agent-server's 400/504 directly (not-ACP, timeout). The
-        # pre-session 409 band-aid is gone as of SDK #3764: a pre-run switch now
-        # persists and returns 200, so the agent-server no longer 409s here.
-        if e.response.status_code in (400, 504):
-            raise HTTPException(
-                status_code=e.response.status_code,
-                detail=f'Agent server error: {e.response.status_code}',
-            ) from e
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
-        ) from e
-    except httpx.RequestError as e:
-        logger.exception(
-            'Failed to reach agent server during switch_acp_model',
-            stack_info=True,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail='Failed to reach agent server.',
-        ) from e
-
     # Persist so the conversation's model chip reflects the switch on next load.
     await _persist_conversation_model(
         app_conversation_info_service, conversation_id, request.model
     )
 
+    return Success()
+
+
+@router.post(
+    '/{conversation_id}/switch_acp_effort',
+    responses={
+        400: {
+            'description': "Agent is not ACP, or its current model doesn't offer the effort"
+        },
+        404: {'description': 'Conversation or sandbox not found'},
+        409: {'description': 'Sandbox is paused; resume it before switching'},
+        502: {'description': 'Agent server returned an error'},
+        504: {'description': 'ACP server did not respond to the switch in time'},
+    },
+)
+async def switch_conversation_acp_effort(
+    conversation_id: UUID,
+    request: SwitchAcpEffortRequest,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+    httpx_client: httpx.AsyncClient = httpx_client_dependency,
+) -> Success:
+    """Switch the reasoning effort of an ACP conversation.
+
+    Proxies to the agent-server's ``switch_acp_effort`` endpoint, which applies
+    the effort to subsequent turns of the live session (or persists it for a
+    conversation not yet run). The agent-server reports the session's effort on
+    the conversation itself, so nothing is stored here.
+    """
+    await _proxy_acp_switch(
+        conversation_id,
+        'switch_acp_effort',
+        {'effort': request.effort},
+        'reasoning effort',
+        app_conversation_service,
+        sandbox_service,
+        sandbox_spec_service,
+        httpx_client,
+    )
     return Success()
 
 
@@ -1305,8 +2005,11 @@ async def read_conversation_file(
     conversation_id: UUID,
     file_path: Annotated[
         str,
-        Query(title='Path to the file to read within the sandbox workspace'),
-    ] = '/workspace/project/PLAN.md',
+        Query(
+            title='Path to the file to read within the sandbox workspace; '
+            'an empty value reads the conversation plan artifact'
+        ),
+    ] = '',
     repository: RepositoryQuery = None,
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
@@ -1316,16 +2019,22 @@ async def read_conversation_file(
 ) -> str:
     """Read a file from a specific conversation's sandbox workspace.
 
-    Returns the content of the file at the specified path if it exists, otherwise returns an empty string.
+    Returns the content of the file at the specified path if it exists,
+    otherwise returns an empty string. A path outside the conversation
+    workspace is a 404 rather than an empty string.
 
     Args:
         conversation_id: The UUID of the conversation
-        file_path: Path to the file to read within the sandbox workspace
+        file_path: Path to the file to read within the sandbox workspace; an
+            empty value defaults to the resolved plan artifact (see
+            ``get_conversation_plan``)
         repository: Folder name of the repository the path is relative to;
-            the primary repository by default
+            the primary repository by default. Ignored when ``file_path`` is
+            empty, since the planner is only ever given the default root's
+            plan path.
 
     Returns:
-        The content of the file or an empty string if the file doesn't exist
+        The content of the file, or an empty string if the file doesn't exist.
     """
     # Get the conversation info
     conversation = await app_conversation_service.get_app_conversation(conversation_id)
@@ -1357,11 +2066,20 @@ async def read_conversation_file(
 
     agent_server_url = sandbox_url_for_app_server(agent_server_url)
 
-    # Create remote workspace
+    # Create remote workspace anchored on the conversation's authoritative
+    # working directory (the launch-pinned ``archiveworkspacepath`` tag), not
+    # the sandbox spec's bare base — the two differ under grouping.
+    ctx = AgentServerContext(
+        conversation=conversation,
+        sandbox=sandbox,
+        sandbox_spec=sandbox_spec,
+        agent_server_url=agent_server_url,
+        session_api_key=sandbox.session_api_key,
+    )
     remote_workspace = AsyncRemoteWorkspace(
         host=agent_server_url,
         api_key=sandbox.session_api_key,
-        working_dir=sandbox_spec.working_dir,
+        working_dir=_conversation_working_dir(ctx),
     )
 
     # The runtime's file_download requires an absolute path that already points
@@ -1370,14 +2088,18 @@ async def read_conversation_file(
     # rather than the runtime's actual clone location
     # (``{working_dir}/{repo_name}/...``); remap it onto the resolved project
     # dir so the download resolves the right file instead of 404-ing into "".
-    ctx = AgentServerContext(
-        conversation=conversation,
-        sandbox=sandbox,
-        sandbox_spec=sandbox_spec,
-        agent_server_url=agent_server_url,
-        session_api_key=sandbox.session_api_key,
-    )
-    resolved_path = _resolve_file_path(file_path, ctx, repository)
+    # With no ``file_path`` the plan artifact is the default read, resolved
+    # the same way the planner wrote it (provider-aware config dir). The
+    # planner is only ever given the *default* root's plan path (see
+    # ``get_conversation_plan``), so the default read ignores ``repository``
+    # too — otherwise it would resolve a path the planner never wrote.
+    if not file_path:
+        file_path = compute_plan_path(
+            _select_root(ctx, None).path, conversation.git_provider
+        )
+        resolved_path = _resolve_file_path(file_path, ctx, None)
+    else:
+        resolved_path = _resolve_file_path(file_path, ctx, repository)
 
     # Read the file at the specified path
     temp_file_path = None
@@ -1411,6 +2133,126 @@ async def read_conversation_file(
                 pass
 
     return ''
+
+
+class ConversationPlanArtifact(BaseModel):
+    """The resolved plan artifact for a conversation's Preview→Build flow.
+
+    ``path`` is the absolute PLAN.md path the planner wrote at launch —
+    provider-aware (``.agents_tmp`` vs ``agents-tmp-config``) and anchored on
+    the launch-resolved project root, so it is correct under every grouping
+    strategy. ``content`` is the file's text, or ``""`` when no plan exists
+    yet. ``exists`` is ``False`` only when the runtime reports the file as not
+    found; read failures are returned as a 502 so the caller can tell "no plan
+    written" apart from "plan unreadable". This is the authoritative typed
+    contract the frontend and Build consume instead of reconstructing the path
+    from a sandbox base + repo name.
+    """
+
+    path: str
+    exists: bool
+    content: str
+
+
+@router.get('/{conversation_id}/plan')
+async def get_conversation_plan(
+    conversation_id: UUID,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+    httpx_client: httpx.AsyncClient = httpx_client_dependency,
+) -> ConversationPlanArtifact:
+    """Resolve and read the conversation's PLAN.md plan artifact.
+
+    The path is computed exactly as the planner computed it at launch — the
+    primary repository's folder (or the working folder when there is none)
+    resolved from the launch-pinned working directory, joined with the
+    provider-specific plan config directory — so Preview and Build read the
+    file the planner wrote rather than a guessed location. The planner is
+    only ever given one plan path (the default root's), so this endpoint
+    takes no ``repository`` parameter: one would resolve
+    ``{that folder}/.../PLAN.md``, a path the planner never writes. Returns
+    ``exists=False`` and ``content=""`` when the runtime reports no plan file;
+    any other runtime failure is a 502.
+    """
+    ctx = await _get_agent_server_context(
+        conversation_id,
+        app_conversation_service,
+        sandbox_service,
+        sandbox_spec_service,
+    )
+    if isinstance(ctx, JSONResponse):
+        raise HTTPException(
+            status_code=ctx.status_code,
+            detail=f'Conversation {conversation_id} is not reachable',
+        )
+    if ctx is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Sandbox is paused; resume it before reading the plan.',
+        )
+
+    project_dir = _select_root(ctx, None).path
+    plan_path = compute_plan_path(project_dir, ctx.conversation.git_provider)
+
+    headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+    try:
+        upstream = await httpx_client.get(
+            f'{ctx.agent_server_url}/api/file/download',
+            params={'path': plan_path},
+            headers=headers,
+            timeout=60.0,
+        )
+    except httpx.RequestError as e:
+        logger.exception('Failed to reach agent server reading plan: %s', e)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server.',
+        ) from e
+
+    if upstream.status_code == status.HTTP_404_NOT_FOUND:
+        return ConversationPlanArtifact(path=plan_path, exists=False, content='')
+    if upstream.is_error:
+        logger.error(
+            'Agent server returned error reading plan: %s - %s',
+            upstream.status_code,
+            upstream.text,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f'Agent server error: {upstream.status_code}',
+        )
+    try:
+        content = upstream.content.decode('utf-8')
+    except UnicodeDecodeError as e:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Plan file is not valid UTF-8.',
+        ) from e
+    return ConversationPlanArtifact(path=plan_path, exists=True, content=content)
+
+
+def _mirror_upstream_status(status_code: int) -> int:
+    """Return the status to send the client for an agent-server error.
+
+    The agent-server answers 4xx for conditions the caller caused and can act
+    on: a missing or untracked file, a file over the 1 MiB diff cap, a bad
+    ref. Reporting those as 502 claims the gateway failed when it did not, and
+    it inflates the 5xx error rate that production alerting watches, so mirror
+    the upstream status instead.
+
+    401 and 403 are deliberately excluded. They mean our own call to the
+    agent-server was rejected (bad or missing session key), which is a gateway
+    fault, and surfacing them would read as the end user being unauthorized.
+    """
+    if 400 <= status_code < 500 and status_code not in (
+        status.HTTP_401_UNAUTHORIZED,
+        status.HTTP_403_FORBIDDEN,
+    ):
+        return status_code
+    return status.HTTP_502_BAD_GATEWAY
 
 
 async def _proxy_git_runtime_call(
@@ -1474,16 +2316,17 @@ async def _proxy_git_runtime_call(
         upstream.raise_for_status()
         return upstream.json()
     except httpx.HTTPStatusError as e:
+        upstream_status = e.response.status_code
         logger.exception(
             'Agent server returned error during %s: %s - %s',
             runtime_path,
-            e.response.status_code,
+            upstream_status,
             e.response.text,
             stack_info=True,
         )
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
+            status_code=_mirror_upstream_status(upstream_status),
+            detail=f'Agent server error: {upstream_status}',
         ) from e
     except (json.JSONDecodeError, httpx.DecodingError) as e:
         logger.exception(
@@ -1605,6 +2448,8 @@ _WORKSPACE_LIST_EXCLUDED_DIRS = (
 
 # Cap the number of files returned so a giant repo doesn't overwhelm the UI.
 _WORKSPACE_LIST_MAX_FILES = 2000
+_WORKSPACE_LIST_SCAN_TIMEOUT = 40.0
+_WORKSPACE_LIST_REQUEST_TIMEOUT = 2 * _WORKSPACE_LIST_SCAN_TIMEOUT + 5.0
 
 
 def _build_workspace_list_command() -> str:
@@ -1629,12 +2474,13 @@ def _resolve_workspace_dir(
     runtime's actual working directory — different deployments clone the repo
     at ``{working_dir}/{repo_name}``, ``{working_dir}/{conversation_id}``, or
     plain ``working_dir``. The authoritative root is the selected repository's
-    folder, derived from the sandbox spec's ``working_dir`` and the
-    conversation's repositories (the same resolution the skills/hooks endpoints
-    use), so prefer it. ``path`` is only honored when it points at a real
-    subdirectory the runtime exposes — i.e. it is the resolved root or a
-    descendant of it — which keeps "list a subdirectory of the workspace"
-    working without ever listing outside the selected repository.
+    folder, derived from the launch-pinned working directory (the
+    ``archiveworkspacepath`` tag) and the conversation's repositories (the
+    same resolution the skills/hooks endpoints use), so prefer it. ``path`` is
+    only honored when it points at a real subdirectory the runtime exposes —
+    i.e. it is the resolved root or a descendant of it — which keeps "list a
+    subdirectory of the workspace" working without ever listing outside the
+    selected repository.
     """
     project_dir = _select_root(ctx, repository).path
     if not path:
@@ -1647,10 +2493,13 @@ def _resolve_workspace_dir(
     # would accept any sibling path (e.g. ``/workspace/project`` under
     # ``/workspace``) and list the wrong — often nonexistent — directory.
     # Another repository of the conversation is read through ``repository``.
+    # Canonicalize first so a ``..`` segment cannot smuggle a path that is
+    # textually under the root but resolves outside it (e.g.
+    # ``{root}/../sibling``).
     base = project_dir.rstrip('/')
-    normalized = path.rstrip('/')
+    normalized = os.path.normpath(path)
     if normalized == base or normalized.startswith(base.rstrip('/') + '/'):
-        return path
+        return normalized
     return project_dir
 
 
@@ -1682,7 +2531,11 @@ def _resolve_file_path(
       ``/workspace/project/enterprise`` is preferred over ``/workspace``) and
       re-joining under the root;
     * a relative path is joined under the root (the runtime rejects
-      relative paths, so this also fixes that case).
+      relative paths, so this also fixes that case);
+    * any other absolute path is outside the workspace and is a 404.
+
+    The path is canonicalized first so a ``..`` segment cannot pass the
+    containment checks textually and resolve outside the root.
     """
     working_dir = ctx.sandbox_spec.working_dir
     selected = _select_root(ctx, repository)
@@ -1692,15 +2545,12 @@ def _resolve_file_path(
     if not file_path:
         return project_dir
 
-    normalized = file_path.rstrip('/')
-    if not normalized.startswith('/'):
-        # Relative path: anchor under the project dir.
-        return f'{project_dir}/{normalized}'
-
     project_base = project_dir.rstrip('/')
+    if not file_path.startswith('/'):
+        file_path = f'{project_base}/{file_path}'
+    normalized = os.path.normpath(file_path)
     if normalized == project_base or normalized.startswith(project_base + '/'):
-        # Already inside the real project dir.
-        return file_path
+        return normalized
 
     # The path is absolute but not under the project dir. It is likely rooted
     # at one of the frontend's stale defaults; strip the longest matching
@@ -1711,6 +2561,7 @@ def _resolve_file_path(
     stale_roots: list[str] = []
     if repo_name:
         stale_roots.append(f'{working_dir}/project/{repo_name}')
+        stale_roots.append(f'{working_dir}/{repo_name}')
     stale_roots.append(f'{working_dir}/project')
     stale_roots.append(working_dir)
     for root in sorted({r.rstrip('/') for r in stale_roots}, key=len, reverse=True):
@@ -1718,8 +2569,106 @@ def _resolve_file_path(
             remainder = normalized[len(root) :].lstrip('/')
             return f'{project_dir}/{remainder}' if remainder else project_dir
 
-    # No recognizable root; let the runtime reject it (returns "").
-    return file_path
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail='Path is outside the conversation workspace.',
+    )
+
+
+class _WorkspaceListing:
+    task: asyncio.Task[Any]
+    started: bool = False
+
+
+_workspace_listings: dict[
+    tuple[UUID, str, str, str, SecretStr | None], _WorkspaceListing
+] = {}
+
+
+async def _run_workspace_listing(cwd: str, ctx: AgentServerContext) -> Any:
+    headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+    try:
+        async with (
+            asyncio.timeout(_WORKSPACE_LIST_SCAN_TIMEOUT),
+            get_httpx_client(InjectorState()) as httpx_client,
+        ):
+            upstream = await httpx_client.post(
+                f'{ctx.agent_server_url}/api/bash/execute_bash_command',
+                json={
+                    'command': _build_workspace_list_command(),
+                    'cwd': cwd,
+                    'timeout': 30,
+                },
+                headers=headers,
+                timeout=_WORKSPACE_LIST_SCAN_TIMEOUT,
+            )
+        upstream.raise_for_status()
+        return upstream.json()
+    except httpx.HTTPStatusError as e:
+        logger.exception(
+            'Agent server returned error listing files: %s - %s',
+            e.response.status_code,
+            e.response.text,
+            stack_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f'Agent server error: {e.response.status_code}',
+        ) from e
+    except (json.JSONDecodeError, httpx.DecodingError) as e:
+        logger.exception(
+            'Agent server returned non-JSON listing files: %s', e, stack_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Agent server returned unexpected response.',
+        ) from e
+    except (TimeoutError, httpx.RequestError) as e:
+        logger.exception(
+            'Failed to reach agent server listing files: %s', e, stack_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server.',
+        ) from e
+
+
+def _shared_workspace_listing(
+    conversation_id: UUID,
+    cwd: str,
+    ctx: AgentServerContext,
+) -> asyncio.Task[Any]:
+    key = (
+        conversation_id,
+        cwd,
+        ctx.sandbox.id,
+        ctx.agent_server_url,
+        SecretStr(ctx.session_api_key) if ctx.session_api_key else None,
+    )
+    latest = _workspace_listings.get(key)
+    if latest is not None and not latest.started:
+        return latest.task
+
+    running = latest.task if latest is not None else None
+    listing = _WorkspaceListing()
+
+    async def _run() -> Any:
+        if running is not None:
+            await asyncio.wait([running])
+        listing.started = True
+        return await _run_workspace_listing(cwd, ctx)
+
+    def _forget(done: asyncio.Task[Any]) -> None:
+        if _workspace_listings.get(key) is listing:
+            del _workspace_listings[key]
+        # Observe failures even if all waiters have disconnected.
+        if not done.cancelled():
+            done.exception()
+
+    listing.task = asyncio.create_task(_run())
+    _workspace_listings[key] = listing
+    listing.task.add_done_callback(_forget)
+    return listing.task
 
 
 @router.get('/{conversation_id}/files')
@@ -1741,7 +2690,6 @@ async def list_conversation_files(
     ),
     sandbox_service: SandboxService = sandbox_service_dependency,
     sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
-    httpx_client: httpx.AsyncClient = httpx_client_dependency,
 ) -> list[str]:
     """List every regular file under a conversation workspace directory.
 
@@ -1753,64 +2701,36 @@ async def list_conversation_files(
     matches the local-backend experience. Paths are returned relative to the
     listed directory (e.g. ``src/index.html``).
     """
-    ctx = await _get_agent_server_context(
-        conversation_id,
-        app_conversation_service,
-        sandbox_service,
-        sandbox_spec_service,
-    )
-    if isinstance(ctx, JSONResponse):
-        raise HTTPException(
-            status_code=ctx.status_code,
-            detail=f'Conversation {conversation_id} is not reachable',
-        )
-    if ctx is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Sandbox is paused; resume it before listing files.',
-        )
-
-    cwd = _resolve_workspace_dir(path, ctx, repository)
-    headers = {'X-Session-API-Key': ctx.session_api_key} if ctx.session_api_key else {}
+    deadline = asyncio.timeout(_WORKSPACE_LIST_REQUEST_TIMEOUT)
     try:
-        upstream = await httpx_client.post(
-            f'{ctx.agent_server_url}/api/bash/execute_bash_command',
-            json={
-                'command': _build_workspace_list_command(),
-                'cwd': cwd,
-                'timeout': 30,
-            },
-            headers=headers,
-            timeout=40.0,
-        )
-        upstream.raise_for_status()
-        data = upstream.json()
-    except httpx.HTTPStatusError as e:
-        logger.exception(
-            'Agent server returned error listing files: %s - %s',
-            e.response.status_code,
-            e.response.text,
-            stack_info=True,
-        )
+        async with deadline:
+            ctx = await _get_agent_server_context(
+                conversation_id,
+                app_conversation_service,
+                sandbox_service,
+                sandbox_spec_service,
+            )
+            if isinstance(ctx, JSONResponse):
+                raise HTTPException(
+                    status_code=ctx.status_code,
+                    detail=f'Conversation {conversation_id} is not reachable',
+                )
+            if ctx is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail='Sandbox is paused; resume it before listing files.',
+                )
+
+            cwd = _resolve_workspace_dir(path, ctx, repository)
+            data = await asyncio.shield(
+                _shared_workspace_listing(conversation_id, cwd, ctx)
+            )
+    except TimeoutError as e:
+        if not deadline.expired():
+            raise
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f'Agent server error: {e.response.status_code}',
-        ) from e
-    except (json.JSONDecodeError, httpx.DecodingError) as e:
-        logger.exception(
-            'Agent server returned non-JSON listing files: %s', e, stack_info=True
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail='Agent server returned unexpected response.',
-        ) from e
-    except httpx.RequestError as e:
-        logger.exception(
-            'Failed to reach agent server listing files: %s', e, stack_info=True
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail='Failed to reach agent server.',
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail='Timed out listing workspace files.',
         ) from e
 
     if not isinstance(data, dict) or data.get('exit_code') != 0:
@@ -1883,7 +2803,7 @@ async def get_conversation_skills(
         all_skills: list = []
         if isinstance(app_conversation_service, AppConversationServiceBase):
             project_dir = get_project_dir(
-                ctx.sandbox_spec.working_dir, ctx.conversation.selected_repository
+                _conversation_working_dir(ctx), ctx.conversation.selected_repository
             )
             # Same marketplaces conversation start hands to the agent-server, so
             # the listing includes auto-loaded marketplace plugin skills.

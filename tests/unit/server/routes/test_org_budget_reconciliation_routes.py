@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -28,6 +28,7 @@ def _budget_state(reconciliation_state: str) -> dict:
         reset_day=1,
         slack_channel=None,
         slack_team_id=None,
+        limit_reached_instructions=None,
         default_user_monthly_limit=300.0,
     )
     return {
@@ -66,6 +67,7 @@ async def test_org_budget_write_returns_503_for_unhealthy_reconciliation(
     response = Response()
 
     result = await update_org_budget_settings(
+        request=MagicMock(),
         org_id=uuid4(),
         update=OrgBudgetSettingsUpdate(monthly_limit=1000.0),
         response=response,
@@ -95,6 +97,7 @@ async def test_member_budget_write_returns_503_for_unhealthy_reconciliation(
     response = Response()
 
     result = await upsert_org_budget_override(
+        request=MagicMock(),
         org_id=uuid4(),
         user_id=str(user_id),
         update=OrgBudgetUserOverrideUpdate(
@@ -120,6 +123,7 @@ async def test_member_budget_delete_returns_503_for_unhealthy_reconciliation(
     response = Response()
 
     await delete_org_budget_override(
+        request=MagicMock(),
         org_id=uuid4(),
         user_id=str(uuid4()),
         response=response,
@@ -144,6 +148,7 @@ async def test_rejected_budget_routes_return_typed_503(operation, verified):
     service.upsert_user_override.side_effect = error
     service.delete_user_override.side_effect = error
     args = dict(
+        request=MagicMock(),
         org_id=uuid4(),
         user_id=str(uuid4()),
         response=Response(),

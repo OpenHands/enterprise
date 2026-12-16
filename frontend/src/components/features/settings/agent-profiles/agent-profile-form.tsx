@@ -29,6 +29,7 @@ import {
   isToolSelectionMissing,
   type AgentProfileFormState,
   type ProfileScopeMode,
+  type SandboxOption,
   type SystemPromptMode,
 } from "./agent-profile-form-state";
 import { standardToolNames, toolTogglesFromNames } from "./agent-profile-tools";
@@ -37,6 +38,13 @@ import {
   profileBehaviorFields,
 } from "./profile-behavior-form";
 import { ProfileScopeList, type ProfileScopeItem } from "./profile-scope-list";
+
+// Sentinel dropdown key for "the deployment default": real spec ids are image
+// references.
+const DEPLOYMENT_DEFAULT_KEY = "__deployment_default__";
+
+// The sandbox options a profile offers, in the order they are listed.
+const SANDBOX_OPTIONS: SandboxOption[] = ["NO_GROUPING", "GROUP_BY_NEWEST"];
 
 interface AgentProfileFormProps {
   state: AgentProfileFormState;
@@ -80,6 +88,10 @@ interface AgentProfileFormProps {
   profileScope?: AgentProfileScope;
   /** ``feature_flags.enable_org_mcp_servers``: shows the org profile's MCP section. */
   orgMcpServersEnabled?: boolean;
+  /** Ids of the sandbox specs the deployment advertises. */
+  sandboxSpecIds?: string[];
+  /** True while the sandbox specs are still being fetched. */
+  sandboxSpecsLoading?: boolean;
 }
 
 function toggleName(list: string[], name: string, checked: boolean): string[] {
@@ -113,6 +125,8 @@ export function AgentProfileForm({
   credentialForm,
   profileScope = "personal",
   orgMcpServersEnabled = false,
+  sandboxSpecIds = [],
+  sandboxSpecsLoading = false,
 }: AgentProfileFormProps) {
   const { t } = useTranslation();
   const isAcp = state.agentKind === "acp";
@@ -120,12 +134,10 @@ export function AgentProfileForm({
   const systemPromptMissing = isSystemPromptMissing(state);
   const toolsMissing = isToolSelectionMissing(state);
 
-  // ── ACP derived state ─────────────────────────────────────────────────────
   const selectedPreset = detectPreset(state.acpCommandText, acpProviders);
   const commandPlaceholder =
     formatCommand(acpProviders[0]?.default_command ?? []) ||
     "npx -y <package-name>";
-  // ── Scope catalogs ────────────────────────────────────────────────────────
   // A stored ref whose server/secret is gone rides along so it can be cleared.
   // Same for a pinned tool this server's catalog does not list; it is only
   // flagged as unknown once the catalog has actually loaded.
@@ -173,6 +185,29 @@ export function AgentProfileForm({
     secretsHintKey = isOrg
       ? I18nKey.SETTINGS$AGENT_PROFILE_ORG_SECRETS_HINT
       : I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE_HINT;
+  }
+
+  // An explicit "deployment default" entry lets the spec be reset. A stored
+  // spec the deployment stopped advertising stays listed, flagged, so it can
+  // be seen and replaced; launches skip it and saving it is rejected.
+  const sandboxSpecItems = [
+    {
+      key: DEPLOYMENT_DEFAULT_KEY,
+      label: t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER),
+    },
+    ...sandboxSpecIds.map((id) => ({ key: id, label: id })),
+  ];
+  if (
+    state.sandboxSpecId &&
+    !sandboxSpecsLoading &&
+    !sandboxSpecIds.includes(state.sandboxSpecId)
+  ) {
+    sandboxSpecItems.push({
+      key: state.sandboxSpecId,
+      label: t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_UNAVAILABLE, {
+        image: state.sandboxSpecId,
+      }),
+    });
   }
 
   return (
@@ -242,6 +277,61 @@ export function AgentProfileForm({
           )}
         </section>
       )}
+
+      {/* Sandbox spec for new sandboxes; empty = the deployment default */}
+      <section className="flex flex-col gap-2.5">
+        <SettingsDropdownInput
+          testId="agent-profile-sandbox-image"
+          name="agent-profile-sandbox-image"
+          label={t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE)}
+          placeholder={t(
+            I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_PLACEHOLDER,
+          )}
+          items={sandboxSpecItems}
+          selectedKey={state.sandboxSpecId ?? DEPLOYMENT_DEFAULT_KEY}
+          isLoading={sandboxSpecsLoading}
+          isDisabled={isDisabled}
+          onSelectionChange={(key) =>
+            onChange({
+              sandboxSpecId:
+                key && key !== DEPLOYMENT_DEFAULT_KEY ? String(key) : null,
+            })
+          }
+          wrapperClassName="w-full min-w-0 xl:max-w-[calc(50%-0.5rem)]"
+        />
+        <Typography.Text
+          testId="agent-profile-sandbox-image-hint"
+          className="text-xs text-tertiary-alt"
+        >
+          {t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_HINT)}
+        </Typography.Text>
+      </section>
+
+      {/* Where a new conversation starts: a new sandbox, or a running one */}
+      <section className="grid gap-4 xl:grid-cols-2">
+        <SettingsDropdownInput
+          testId="agent-profile-sandbox-grouping-strategy"
+          name="agent-profile-sandbox-grouping-strategy"
+          label={t(I18nKey.SETTINGS$SANDBOX_GROUPING_STRATEGY)}
+          items={SANDBOX_OPTIONS.map((key) => ({
+            key,
+            label: t(`SETTINGS$SANDBOX_GROUPING_${key}` as I18nKey),
+            description: t(
+              `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION` as I18nKey,
+            ),
+          }))}
+          selectedKey={state.sandboxGroupingStrategy}
+          isDisabled={isDisabled}
+          onSelectionChange={(key) => {
+            // Clearing the field keeps the current option: there is no third.
+            if (key) {
+              onChange({
+                sandboxGroupingStrategy: String(key) as SandboxOption,
+              });
+            }
+          }}
+        />
+      </section>
 
       {/* OpenHands: tools — the standard set shaped by two switches, or a hand-picked list */}
       {!isAcp && (

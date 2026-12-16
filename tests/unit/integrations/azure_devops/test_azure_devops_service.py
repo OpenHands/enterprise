@@ -1,5 +1,6 @@
 """Unit tests for SaaSAzureDevOpsService."""
 
+from types import MappingProxyType
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -7,16 +8,28 @@ import pytest
 from fastapi import HTTPException
 from pydantic import SecretStr
 
-from integrations.azure_devops.azure_devops_service import SaaSAzureDevOpsService
+from integrations.azure_devops.azure_devops_service import (
+    ComposeAzureDevOpsService,
+    SaaSAzureDevOpsService,
+)
+from openhands.app_server.integrations.azure_devops import (
+    azure_devops_service as azure_devops_loader,
+)
+from openhands.app_server.integrations.azure_devops.azure_devops_service import (
+    AzureDevOpsService,
+)
 from openhands.app_server.integrations.azure_devops.service.base import (
     AzureDevOpsApiError,
 )
+from openhands.app_server.integrations.provider import ProviderHandler, ProviderToken
 from openhands.app_server.integrations.service_types import (
     AuthenticationError,
     ProviderType,
     RequestMethod,
+    ResourceNotFoundError,
     UnknownException,
 )
+from openhands.app_server.types import AppMode
 
 
 @pytest.mark.asyncio
@@ -778,3 +791,117 @@ async def test_one_organization_rejecting_the_token_is_skipped(azure, no_token_r
         'Alpha/Proj/one',
         'Alpha/Proj/two',
     ]
+
+
+COMPOSE_DEFAULT = (
+    'integrations.azure_devops.azure_devops_service.ComposeAzureDevOpsService'
+)
+SAAS_CLS = 'integrations.azure_devops.azure_devops_service.SaaSAzureDevOpsService'
+
+
+def _load_service_cls(monkeypatch, override, default):
+    for name, value in (
+        ('OPENHANDS_AZURE_DEVOPS_SERVICE_CLS', override),
+        ('OPENHANDS_AZURE_DEVOPS_DEFAULT_SERVICE_CLS', default),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(azure_devops_loader, '_azure_devops_service_impl', None)
+    return azure_devops_loader.get_azure_devops_service_impl()
+
+
+@pytest.mark.parametrize(
+    'override, default, expected',
+    [
+        (None, None, AzureDevOpsService),
+        (None, COMPOSE_DEFAULT, ComposeAzureDevOpsService),
+        (SAAS_CLS, COMPOSE_DEFAULT, SaaSAzureDevOpsService),
+    ],
+)
+def test_service_class_override_wins_over_deployment_default(
+    monkeypatch, override, default, expected
+):
+    assert _load_service_cls(monkeypatch, override, default) is expected
+
+
+def test_blank_service_class_override_is_not_replaced_by_default(monkeypatch):
+    with pytest.raises(ValueError):
+        _load_service_cls(monkeypatch, '', COMPOSE_DEFAULT)
+
+
+def _compose_handler(monkeypatch, host=None) -> ProviderHandler:
+    _load_service_cls(monkeypatch, None, COMPOSE_DEFAULT)
+    token = ProviderToken(token=SecretStr('token'), host=host)
+    return ProviderHandler(
+        MappingProxyType({ProviderType.AZURE_DEVOPS: token}),
+        external_auth_id='kc-user',
+    )
+
+
+@pytest.mark.asyncio
+async def test_compose_picker_lists_and_searches_one_organization(azure, monkeypatch):
+    azure.repos_by_org = {'Alpha': ['one', 'two']}
+    handler = _compose_handler(monkeypatch)
+
+    orgs = await handler.get_azure_devops_organizations()
+    repos = await handler.get_repositories(
+        'name', AppMode.SAAS, ProviderType.AZURE_DEVOPS, 1, 30, None
+    )
+    found = await handler.search_repositories(
+        ProviderType.AZURE_DEVOPS, 'two', 30, 'updated', 'desc', AppMode.SAAS
+    )
+
+    assert orgs == ['Alpha']
+    assert [r.full_name for r in repos] == ['Alpha/Proj/one', 'Alpha/Proj/two']
+    assert [r.full_name for r in found] == ['Alpha/Proj/two']
+    assert azure.orgs_requested() == {'Alpha'}
+
+
+@pytest.mark.asyncio
+async def test_compose_picker_without_organizations_is_empty(azure, monkeypatch):
+    azure.repos_by_org = {}
+    handler = _compose_handler(monkeypatch)
+
+    assert await handler.get_azure_devops_organizations() == []
+    assert (
+        await handler.get_repositories(
+            'name', AppMode.SAAS, ProviderType.AZURE_DEVOPS, 1, 30, None
+        )
+        == []
+    )
+    assert (
+        await handler.search_repositories(
+            ProviderType.AZURE_DEVOPS, 'one', 30, 'updated', 'desc', AppMode.SAAS
+        )
+        == []
+    )
+    assert azure.orgs_requested() == set()
+
+
+@pytest.mark.asyncio
+async def test_compose_configured_organization_skips_discovery(azure, monkeypatch):
+    handler = _compose_handler(monkeypatch, host='Alpha')
+
+    orgs = await handler.get_azure_devops_organizations()
+    found = await handler.search_repositories(
+        ProviderType.AZURE_DEVOPS, 'o', 30, 'updated', 'desc', AppMode.SAAS
+    )
+
+    assert orgs == ['Alpha']
+    assert [r.full_name for r in found] == ['Alpha/Proj/one', 'Alpha/Proj/two']
+    assert {r.url.host for r in azure.requests} == {'dev.azure.com'}
+
+
+@pytest.mark.asyncio
+async def test_compose_suggested_tasks_do_not_discover_organizations(azure):
+    service = ComposeAzureDevOpsService(
+        external_auth_id='kc-user', token=SecretStr('token')
+    )
+
+    # As in the base service, there is no organization to read projects from.
+    with pytest.raises(ResourceNotFoundError):
+        await service.get_suggested_tasks()
+
+    assert {r.url.host for r in azure.requests} == {'dev.azure.com'}

@@ -7,8 +7,10 @@ import { BrandButton } from "../brand-button";
 import { OptionalTag } from "../optional-tag";
 import { cn } from "#/utils/utils";
 import { formControlMultilineFieldClassName } from "#/utils/form-control-classes";
+import type { MCPAuthCredential } from "#/types/settings";
 
 type MCPServerType = "sse" | "stdio" | "shttp";
+type RemoteAuthMode = "none" | "bearer" | "header" | "oauth2";
 
 interface MCPServerConfig {
   id: string;
@@ -16,6 +18,7 @@ interface MCPServerConfig {
   name?: string;
   url?: string;
   api_key?: string;
+  auth?: MCPAuthCredential;
   timeout?: number;
   command?: string;
   args?: string[];
@@ -25,6 +28,13 @@ interface MCPServerConfig {
 export interface TestMessage {
   ok: boolean;
   text: string;
+}
+
+/** The authentication method a stored remote server opens on. */
+function getAuthMode(server?: MCPServerConfig): RemoteAuthMode {
+  if (server?.auth?.strategy === "oauth2") return "oauth2";
+  if (server?.auth?.strategy === "header") return "header";
+  return server?.api_key ? "bearer" : "none";
 }
 
 /** Parse `KEY=value` lines, one per line, into an env map. */
@@ -68,6 +78,10 @@ interface MCPServerFormProps {
   onTest?: (server: MCPServerConfig) => void;
   isTestPending?: boolean;
   testMessage?: TestMessage | null;
+  /** The OAuth sign-in that precedes the save is running. */
+  isAuthorizing?: boolean;
+  /** Why the last OAuth sign-in failed, if it did. */
+  signInError?: string | null;
 }
 
 export function MCPServerForm({
@@ -80,18 +94,41 @@ export function MCPServerForm({
   onTest,
   isTestPending = false,
   testMessage = null,
+  isAuthorizing = false,
+  signInError = null,
 }: MCPServerFormProps) {
   const { t } = useTranslation();
   const [serverType, setServerType] = React.useState<MCPServerType>(
     server?.type || "sse",
   );
+  const initialAuthMode = getAuthMode(server);
+  const [authMode, setAuthMode] =
+    React.useState<RemoteAuthMode>(initialAuthMode);
   const [error, setError] = React.useState<string | null>(null);
   const formRef = React.useRef<HTMLFormElement>(null);
+
+  const storedHeaders =
+    server?.auth?.strategy === "header" ? server.auth.headers : undefined;
+  const storedOAuth =
+    server?.auth?.strategy === "oauth2"
+      ? server.auth.authentication
+      : undefined;
+  const storedOAuthField = (key: string): string => {
+    const value = storedOAuth?.[key];
+    if (Array.isArray(value)) return value.join(" ");
+    return typeof value === "string" ? value : "";
+  };
 
   const serverTypeOptions = [
     { key: "sse", label: t(I18nKey.SETTINGS$MCP_SERVER_TYPE_SSE) },
     { key: "stdio", label: t(I18nKey.SETTINGS$MCP_SERVER_TYPE_STDIO) },
     { key: "shttp", label: t(I18nKey.SETTINGS$MCP_SERVER_TYPE_SHTTP) },
+  ];
+  const authModeOptions = [
+    { key: "none", label: t(I18nKey.SETTINGS$MCP_ORG_AUTH_NONE) },
+    { key: "bearer", label: t(I18nKey.SETTINGS$MCP_ORG_AUTH_BEARER) },
+    { key: "header", label: t(I18nKey.SETTINGS$MCP_ORG_AUTH_HEADER) },
+    { key: "oauth2", label: t(I18nKey.SETTINGS$MCP_ORG_AUTH_OAUTH) },
   ];
 
   const validateUrl = (url: string): string | null => {
@@ -149,7 +186,6 @@ export function MCPServerForm({
     const originalUrl = server?.url;
     const changed = mode === "add" || (mode === "edit" && originalUrl !== url);
     if (!changed) return null;
-    // For URL-based servers (sse/shttp), ensure URL is unique across both types
     const exists = existingServers.some(
       (s) => (s.type === "sse" || s.type === "shttp") && s.url === url,
     );
@@ -157,23 +193,66 @@ export function MCPServerForm({
     return null;
   };
 
-  const validateEnvFormat = (envString: string): string | null => {
+  const validateEnvFormat = (
+    envString: string,
+    errorKey: I18nKey = I18nKey.SETTINGS$MCP_ERROR_ENV_INVALID_FORMAT,
+  ): string | null => {
     if (!envString.trim()) return null;
     const lines = envString.split("\n");
     for (let i = 0; i < lines.length; i += 1) {
       const trimmed = lines[i].trim();
       if (trimmed) {
         const eq = trimmed.indexOf("=");
-        if (eq === -1) return t(I18nKey.SETTINGS$MCP_ERROR_ENV_INVALID_FORMAT);
+        if (eq === -1) return t(errorKey);
         const key = trimmed.substring(0, eq).trim();
-        if (!key) return t(I18nKey.SETTINGS$MCP_ERROR_ENV_INVALID_FORMAT);
+        if (!key) return t(errorKey);
       }
     }
     return null;
   };
 
+  /**
+   * The headers typed in the form. Header names are case-insensitive, so a
+   * name that differs only in case from one the server already has is saved
+   * under the stored spelling: a save matches headers by exact name and would
+   * otherwise store both spellings.
+   */
+  const parseHeaders = (headerString: string): Record<string, string> => {
+    const storedNames = Object.keys(storedHeaders ?? {});
+    const storedSpelling = (name: string) =>
+      storedNames.includes(name)
+        ? name
+        : (storedNames.find(
+            (stored) => stored.toLowerCase() === name.toLowerCase(),
+          ) ?? name);
+    return Object.fromEntries(
+      Object.entries(parseEnvironmentVariables(headerString)).map(
+        ([name, value]) => [storedSpelling(name), value],
+      ),
+    );
+  };
+
+  const validateHeaders = (headerString: string): string | null => {
+    if (!headerString.trim()) {
+      return t(I18nKey.SETTINGS$MCP_ERROR_HEADER_REQUIRED);
+    }
+    const formatError = validateEnvFormat(
+      headerString,
+      I18nKey.SETTINGS$MCP_ERROR_HEADER_INVALID_FORMAT,
+    );
+    if (formatError) return formatError;
+
+    // A save keeps every stored header it does not name, so a header left
+    // out here would stay on the server.
+    const headers = parseHeaders(headerString);
+    const removed = Object.keys(storedHeaders ?? {}).some(
+      (key) => !(key in headers),
+    );
+    return removed ? t(I18nKey.SETTINGS$MCP_ERROR_HEADER_REMOVAL) : null;
+  };
+
   const validateTimeout = (timeoutStr: string): string | null => {
-    if (!timeoutStr.trim()) return null; // Optional field
+    if (!timeoutStr.trim()) return null;
 
     const timeout = parseInt(timeoutStr.trim(), 10);
     if (Number.isNaN(timeout)) {
@@ -202,7 +281,6 @@ export function MCPServerForm({
     const commandError = validateCommand(command);
     if (commandError) return commandError;
 
-    // Validate environment variable format
     const envError = validateEnvFormat(envString);
     if (envError) return envError;
 
@@ -227,11 +305,14 @@ export function MCPServerForm({
         if (nameDupError) return nameDupError;
       }
 
-      // Validate timeout for SHTTP servers only
       if (serverType === "shttp") {
         const timeoutStr = formData.get("timeout")?.toString() || "";
         const timeoutError = validateTimeout(timeoutStr);
         if (timeoutError) return timeoutError;
+      }
+
+      if (authMode === "header") {
+        return validateHeaders(formData.get("headers")?.toString() || "");
       }
 
       return null;
@@ -244,6 +325,46 @@ export function MCPServerForm({
     return null;
   };
 
+  /** What the chosen authentication method saves for a remote server. */
+  const buildCredential = (
+    formData: FormData,
+  ): Pick<MCPServerConfig, "api_key" | "auth"> => {
+    const field = (name: string) => formData.get(name)?.toString().trim() || "";
+
+    if (authMode === "bearer") {
+      const apiKey = field("api_key");
+      return apiKey ? { api_key: apiKey } : {};
+    }
+    if (authMode === "header") {
+      return {
+        auth: {
+          strategy: "header",
+          headers: parseHeaders(field("headers")),
+        },
+      };
+    }
+    if (authMode === "oauth2") {
+      const scopes = field("oauth_scopes")
+        .split(/[\s,]+/)
+        .filter(Boolean);
+      return {
+        auth: {
+          strategy: "oauth2",
+          // An empty field is sent as null: a save keeps every stored
+          // setting it leaves out.
+          authentication: {
+            type: "oauth",
+            client_id: field("oauth_client_id") || null,
+            client_secret: field("oauth_client_secret") || null,
+            scopes: scopes.length > 0 ? scopes : null,
+          },
+        },
+      };
+    }
+    // "None" on a server that has a credential removes it.
+    return initialAuthMode === "none" ? {} : { auth: { strategy: "none" } };
+  };
+
   const buildConfig = (formData: FormData): MCPServerConfig => {
     const baseConfig = {
       id: server?.id || `${serverType}-${Date.now()}`,
@@ -253,17 +374,15 @@ export function MCPServerForm({
     if (serverType === "sse" || serverType === "shttp") {
       const name = formData.get("name")?.toString().trim();
       const url = formData.get("url")?.toString().trim();
-      const apiKey = formData.get("api_key")?.toString().trim();
       const timeoutStr = formData.get("timeout")?.toString().trim();
 
       const serverConfig: MCPServerConfig = {
         ...baseConfig,
         ...(name && { name }),
         url: url!,
-        ...(apiKey && { api_key: apiKey }),
+        ...buildCredential(formData),
       };
 
-      // Only add timeout for SHTTP servers
       if (serverType === "shttp" && timeoutStr) {
         const timeoutValue = parseInt(timeoutStr, 10);
         if (!Number.isNaN(timeoutValue)) {
@@ -274,7 +393,6 @@ export function MCPServerForm({
       return serverConfig;
     }
 
-    // stdio
     const name = formData.get("name")?.toString().trim();
     const command = formData.get("command")?.toString().trim();
     const argsString = formData.get("args")?.toString().trim();
@@ -324,9 +442,16 @@ export function MCPServerForm({
     onTest(buildConfig(formData));
   };
 
+  const isOAuth =
+    (serverType === "sse" || serverType === "shttp") && authMode === "oauth2";
   // Only remote servers can be probed from the settings page; stdio servers
-  // run inside the conversation sandbox.
-  const canTest = !!onTest && (serverType === "sse" || serverType === "shttp");
+  // run inside the conversation sandbox. An OAuth server has no test either:
+  // saving it runs the sign-in, which connects to it.
+  const canTest =
+    !!onTest && (serverType === "sse" || serverType === "shttp") && !isOAuth;
+  // A failed sign-in is about OAuth, so another method does not show it.
+  const message: TestMessage | null =
+    isOAuth && signInError ? { ok: false, text: signInError } : testMessage;
 
   const formTestId =
     mode === "add" ? "add-mcp-server-form" : "edit-mcp-server-form";
@@ -346,7 +471,7 @@ export function MCPServerForm({
           items={serverTypeOptions}
           selectedKey={serverType}
           onSelectionChange={(key) => setServerType(key as MCPServerType)}
-          onInputChange={() => {}} // Prevent input changes
+          onInputChange={() => {}}
           isClearable={false}
           allowsCustomValue={false}
           required
@@ -382,16 +507,101 @@ export function MCPServerForm({
             placeholder="https://api.example.com"
           />
 
-          <SettingsInput
-            testId="api-key-input"
-            name="api_key"
-            type="password"
-            label={t(I18nKey.SETTINGS$MCP_API_KEY)}
-            className="w-full"
-            showOptionalTag
-            defaultValue={server?.api_key || ""}
-            placeholder={t(I18nKey.SETTINGS$MCP_API_KEY_PLACEHOLDER)}
+          <SettingsDropdownInput
+            testId="auth-mode-dropdown"
+            name="auth-mode"
+            label={t(I18nKey.SETTINGS$MCP_ORG_AUTH)}
+            items={authModeOptions}
+            selectedKey={authMode}
+            onSelectionChange={(key) => {
+              if (!key) return;
+              setAuthMode(key as RemoteAuthMode);
+              // An error about the previous method's fields no longer applies.
+              setError(null);
+            }}
+            onInputChange={() => {}}
+            isClearable={false}
+            allowsCustomValue={false}
+            required
+            wrapperClassName="w-full"
           />
+
+          {authMode === "bearer" && (
+            <SettingsInput
+              testId="api-key-input"
+              name="api_key"
+              type="password"
+              label={t(I18nKey.SETTINGS$MCP_API_KEY)}
+              className="w-full"
+              required
+              defaultValue={
+                initialAuthMode === "bearer" ? server?.api_key || "" : ""
+              }
+            />
+          )}
+
+          {authMode === "header" && (
+            <label className="flex w-full flex-col gap-2.5">
+              <span className="text-sm">{t(I18nKey.SETTINGS$MCP_HEADERS)}</span>
+              <textarea
+                data-testid="headers-input"
+                name="headers"
+                rows={4}
+                defaultValue={formatEnvironmentVariables(
+                  storedHeaders ?? undefined,
+                )}
+                placeholder="X-API-Key=value"
+                className={cn(
+                  formControlMultilineFieldClassName,
+                  "resize-none",
+                  "disabled:bg-[var(--oh-surface-raised)] disabled:border-[var(--oh-border-subtle)]",
+                )}
+              />
+            </label>
+          )}
+
+          {authMode === "oauth2" && (
+            <>
+              <SettingsInput
+                testId="oauth-client-id-input"
+                name="oauth_client_id"
+                type="text"
+                label={t(I18nKey.SETTINGS$MCP_ORG_OAUTH_CLIENT_ID)}
+                className="w-full"
+                showOptionalTag
+                defaultValue={storedOAuthField("client_id")}
+                description={
+                  <p className="text-xs text-tertiary-alt">
+                    {t(I18nKey.SETTINGS$MCP_ORG_OAUTH_CLIENT_HELP)}
+                  </p>
+                }
+              />
+              <SettingsInput
+                testId="oauth-client-secret-input"
+                name="oauth_client_secret"
+                type="password"
+                label={t(I18nKey.SETTINGS$MCP_ORG_OAUTH_CLIENT_SECRET)}
+                className="w-full"
+                showOptionalTag
+                defaultValue={storedOAuthField("client_secret")}
+              />
+              <SettingsInput
+                testId="oauth-scopes-input"
+                name="oauth_scopes"
+                type="text"
+                label={t(I18nKey.SETTINGS$MCP_ORG_OAUTH_SCOPES)}
+                className="w-full"
+                showOptionalTag
+                defaultValue={storedOAuthField("scopes")}
+                placeholder="read write"
+                description={
+                  <p className="text-xs text-tertiary-alt">
+                    {t(I18nKey.SETTINGS$MCP_ORG_OAUTH_SCOPES_HELP)}
+                  </p>
+                }
+              />
+            </>
+          )}
 
           {serverType === "shttp" && (
             <SettingsInput
@@ -470,15 +680,15 @@ export function MCPServerForm({
         </>
       )}
 
-      {testMessage && (
+      {message && (
         <p
           data-testid="mcp-test-message"
           className={cn(
             "text-sm whitespace-pre-wrap",
-            testMessage.ok ? "text-success" : "text-red-500",
+            message.ok ? "text-success" : "text-red-500",
           )}
         >
-          {testMessage.text}
+          {message.text}
         </p>
       )}
 
@@ -497,7 +707,7 @@ export function MCPServerForm({
             type="button"
             variant="secondary"
             onClick={handleTestClick}
-            isDisabled={isTestPending}
+            isDisabled={isTestPending || isAuthorizing}
           >
             {isTestPending
               ? t(I18nKey.SETTINGS$MCP_TESTING)
@@ -508,10 +718,15 @@ export function MCPServerForm({
           testId="submit-button"
           type="submit"
           variant="primary"
-          isDisabled={isTestPending}
+          isDisabled={isTestPending || isAuthorizing}
         >
-          {mode === "add" && t(I18nKey.SETTINGS$MCP_ADD_SERVER)}
-          {mode === "edit" && t(I18nKey.SETTINGS$MCP_SAVE_SERVER)}
+          {isAuthorizing && t(I18nKey.SETTINGS$MCP_ORG_OAUTH_AUTHORIZING)}
+          {!isAuthorizing &&
+            mode === "add" &&
+            t(I18nKey.SETTINGS$MCP_ADD_SERVER)}
+          {!isAuthorizing &&
+            mode === "edit" &&
+            t(I18nKey.SETTINGS$MCP_SAVE_SERVER)}
         </BrandButton>
       </div>
     </form>

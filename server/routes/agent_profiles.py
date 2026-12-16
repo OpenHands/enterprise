@@ -70,26 +70,43 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openhands.app_server.config import depends_sandbox_spec_service
+from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
 )
-from openhands.app_server.user_auth import get_user_id, reject_service_account
+from openhands.app_server.settings.settings_models import (
+    SandboxGroupingStrategy,
+    Settings,
+    canonical_sandbox_grouping_strategy,
+    normalize_member_agent_settings_diff,
+)
+from openhands.app_server.user_auth import (
+    get_user_id,
+    get_user_settings,
+    reject_service_account,
+)
 from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk.launch import LaunchRuntime, preview_launch
 from openhands.sdk.profiles import (
+    SEED_PROFILE_NAME,
     AgentProfile,
     AgentProfileDiagnostics,
     ProfileLimitExceeded,
+    build_seed_profile,
     safe_validation_error_detail,
     save_profile_preserving_identity,
     validate_agent_profile,
 )
 from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
+from openhands.sdk.settings import apply_agent_settings_diff
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import EFFECTIVE_ORG_ID
+from server.constants import LITE_LLM_API_URL
 from server.routes.org_models import OrgNotFoundError
 from server.verified_models.default_profile import (
+    DEFAULT_LLM_PROFILE_NAME,
     get_openhands_default_model_name,
     materialize_default_llm_profile,
 )
@@ -99,18 +116,26 @@ from storage.agent_profile_resolution import (
     load_agent_profiles,
     load_llm_profiles,
     load_member_agent_profiles,
+    member_mcp_config,
     org_launch_stores,
 )
 from storage.database import a_session_maker
 from storage.org import Org
-from storage.org_mcp_servers import org_managed_server_names
+from storage.org_mcp_servers import (
+    load_org_mcp_servers,
+    org_managed_server_names,
+    redacted_org_mcp_server,
+    takes_member_oauth_state,
+)
 from storage.org_mcp_servers_store import OrgMcpServersStore
 from storage.org_member import OrgMember
 from storage.org_secrets_store import OrgSecretsStore
 from storage.org_service import OrgService
 from storage.org_store import OrgStore
+from storage.saas_secrets_store import SaasSecretsStore
 
 router = APIRouter(prefix='/api/agent-profiles', tags=['Agent Profiles'])
+sandbox_spec_service_dependency = depends_sandbox_spec_service()
 
 ProfileName = Annotated[
     str, Path(min_length=1, max_length=64, pattern=PROFILE_NAME_PATTERN)
@@ -159,7 +184,12 @@ class AgentProfileInfo(BaseModel):
 
 class AgentProfileListResponse(BaseModel):
     profiles: list[AgentProfileInfo]
+    # The profile this member's new conversations launch with: their own
+    # selection, else the organization default.
     active_agent_profile_id: str | None = None
+    # The organization default (``org.agent_profiles.active``), always an org
+    # profile id; members without their own selection launch with it.
+    org_default_agent_profile_id: str | None = None
 
 
 class AgentProfileDetailResponse(BaseModel):
@@ -176,6 +206,51 @@ class AgentProfileMutationResponse(BaseModel):
     message: str
 
 
+class LaunchOptionBase(BaseModel):
+    id: str
+    name: str
+    scope: AgentProfileScope
+    editable: bool
+
+
+class LaunchLlmProfileOption(LaunchOptionBase):
+    model: str | None = None
+    base_url: str | None = None
+    api_key_set: bool = False
+    provider_connection_id: str | None = None
+    provider_connection_broken: bool = False
+
+
+class LaunchMcpServerOption(LaunchOptionBase):
+    type: str | None = None
+    description: str | None = None
+    managed_by: str | None = None
+    connected: bool | None = None
+
+
+class LaunchSecretOption(LaunchOptionBase):
+    description: str | None = None
+
+
+class AgentProfileLaunchOptionsCapabilities(BaseModel):
+    agent_profile_scope: AgentProfileScope = 'personal'
+    can_reference_org_llm_profiles: bool = True
+    can_reference_org_mcp_servers: bool = True
+    can_reference_org_secrets: bool = True
+    can_create_personal_llm_profiles: bool = True
+    can_create_personal_mcp_servers: bool = True
+    can_create_personal_secrets: bool = True
+
+
+class AgentProfileLaunchOptionsResponse(BaseModel):
+    llm_profiles: list[LaunchLlmProfileOption]
+    mcp_servers: list[LaunchMcpServerOption]
+    secrets: list[LaunchSecretOption]
+    capabilities: AgentProfileLaunchOptionsCapabilities = Field(
+        default_factory=AgentProfileLaunchOptionsCapabilities
+    )
+
+
 class ActivateAgentProfileResponse(BaseModel):
     id: str
     message: str
@@ -188,6 +263,11 @@ class ActivateAgentProfileResponse(BaseModel):
 
 class DeactivateAgentProfileResponse(BaseModel):
     id: str
+    message: str
+
+
+class OrgDefaultAgentProfileResponse(BaseModel):
+    org_default_agent_profile_id: str | None
     message: str
 
 
@@ -394,6 +474,123 @@ def _name_exists(profiles: AgentProfiles, name: str) -> bool:
     return True
 
 
+def _member_seed_agent_settings(org: Org, member: OrgMember):
+    org_settings = OrgStore.get_agent_settings_from_org(org)
+    member_diff = normalize_member_agent_settings_diff(
+        dict(member.agent_settings_diff or {})
+    )
+    member_diff.pop('mcp_config', None)
+    return apply_agent_settings_diff(org_settings, member_diff)
+
+
+def _default_llm_profile_ref(org: Org) -> str:
+    return load_llm_profiles(org).active or DEFAULT_LLM_PROFILE_NAME
+
+
+def _seed_personal_default_profile(
+    org: Org,
+    member: OrgMember,
+    personal: AgentProfiles,
+) -> AgentProfile | None:
+    if _name_exists(load_agent_profiles(org), SEED_PROFILE_NAME):
+        return None
+    profile = build_seed_profile(
+        _member_seed_agent_settings(org, member),
+        _default_llm_profile_ref(org),
+    )
+    try:
+        saved = save_profile_preserving_identity(
+            personal, profile, max_profiles=MAX_AGENT_PROFILES
+        )
+    except ProfileLimitExceeded:
+        logger.warning(
+            'Could not seed personal default agent profile for org %s member %s: '
+            'profile limit reached',
+            org.id,
+            member.user_id,
+        )
+        return None
+    except FileExistsError:
+        try:
+            return personal.load(SEED_PROFILE_NAME)
+        except FileNotFoundError:
+            return None
+    logger.info(
+        'Seeded personal default agent profile for org %s member %s (id=%s)',
+        org.id,
+        member.user_id,
+        saved.id,
+    )
+    return saved
+
+
+def _profile_by_id(
+    profile_id: str | None,
+    personal: AgentProfiles,
+    org_profiles: AgentProfiles,
+) -> AgentProfile | None:
+    if profile_id is None:
+        return None
+    return personal.profiles.get(profile_id) or org_profiles.profiles.get(profile_id)
+
+
+def _first_available_profile(
+    personal: AgentProfiles, org_profiles: AgentProfiles
+) -> AgentProfile | None:
+    return next(
+        (
+            profile
+            for profile in (
+                *personal.profiles.values(),
+                *org_profiles.profiles.values(),
+            )
+        ),
+        None,
+    )
+
+
+def _ensure_personal_default_agent_profile(
+    org: Org,
+    member: OrgMember,
+    personal: AgentProfiles,
+) -> str | None:
+    org_profiles = load_agent_profiles(org)
+    active_profile = _profile_by_id(
+        member.active_agent_profile_id, personal, org_profiles
+    )
+    if active_profile is not None:
+        return member.active_agent_profile_id
+
+    org_active = org_profiles.profiles.get(org_profiles.active or '')
+    if member.active_agent_profile_id is None:
+        if org_active is not None:
+            return org_profiles.active
+        if not _name_exists(personal, SEED_PROFILE_NAME):
+            _seed_personal_default_profile(org, member, personal)
+        return None
+
+    if org_active is not None:
+        member.active_agent_profile_id = org_profiles.active
+        _sync_member_agent_kind(org, member, org_active)
+        return org_profiles.active
+
+    target: AgentProfile | None = None
+    try:
+        target = personal.load(SEED_PROFILE_NAME)
+    except FileNotFoundError:
+        try:
+            target = org_profiles.load(SEED_PROFILE_NAME)
+        except FileNotFoundError:
+            target = _seed_personal_default_profile(org, member, personal)
+
+    if target is None:
+        target = _first_available_profile(personal, org_profiles)
+    member.active_agent_profile_id = str(target.id) if target is not None else None
+    if target is not None:
+        _sync_member_agent_kind(org, member, target)
+    return member.active_agent_profile_id
+
+
 def _reject_org_owned_name(org: Org, personal: AgentProfiles, name: str) -> None:
     """409 when the org collection owns ``name`` and this member does not.
 
@@ -489,6 +686,55 @@ async def _enforce_org_profile_constraints(profile: AgentProfile, org_id: UUID) 
             )
 
 
+async def _reject_unknown_sandbox_spec(
+    profile: AgentProfile, sandbox_spec_service: SandboxSpecService
+) -> None:
+    """422 unless the profile's sandbox spec is one this deployment offers.
+
+    Only a save is checked here. A spec that stops resolving after the save
+    is refused at conversation launch (422
+    ``agent_profile_sandbox_spec_unavailable``) unless the sandbox backend is
+    known unable to apply egress groups (``SandboxService.egress_group_support
+    is False``), which keeps the earlier warning and fallback to the default;
+    see ``resolve_sandbox_spec``. ``POST
+    /api/v1/sandboxes/start-with-agent-profile`` refuses it with that 422 on
+    every backend, as it always has.
+    """
+    if profile.sandbox is None:
+        return
+    spec_id = profile.sandbox.spec_id
+    if await sandbox_spec_service.get_sandbox_spec(spec_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Sandbox spec '{spec_id}' is not available on this deployment",
+        )
+
+
+def _reject_unknown_sandbox_grouping_strategy(profile: AgentProfile) -> None:
+    """422 unless the profile's grouping strategy is one this deployment knows."""
+    strategy = profile.sandbox_grouping_strategy
+    if strategy is not None and strategy not in SandboxGroupingStrategy:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Sandbox grouping strategy '{strategy}' is not supported",
+        )
+
+
+def _with_canonical_sandbox_grouping_strategy(profile: AgentProfile) -> AgentProfile:
+    """The profile with its sandbox option reduced to one of the two.
+
+    A retired sharing strategy is still accepted, because a client that edits
+    a profile sends its stored value back, and is saved as ``GROUP_BY_NEWEST``.
+    """
+    strategy = profile.sandbox_grouping_strategy
+    if strategy is None:
+        return profile
+    canonical = canonical_sandbox_grouping_strategy(SandboxGroupingStrategy(strategy))
+    if canonical is None or canonical.value == strategy:
+        return profile
+    return profile.model_copy(update={'sandbox_grouping_strategy': canonical.value})
+
+
 def _validate_profile_body(name: str, body: dict[str, Any]) -> AgentProfile:
     try:
         return validate_agent_profile({**body, 'name': name})
@@ -577,6 +823,130 @@ def _sync_member_agent_kind(org: Org, member: OrgMember, profile: AgentProfile) 
 # ── Endpoints ────────────────────────────────────────────────────────────────
 
 
+def _scoped_id(scope: AgentProfileScope, name: str) -> str:
+    return f'{scope}:{name}'
+
+
+def _llm_option(
+    *, scope: AgentProfileScope, name: str, summary: dict[str, Any], editable: bool
+) -> LaunchLlmProfileOption:
+    return LaunchLlmProfileOption(
+        id=_scoped_id(scope, name),
+        name=name,
+        scope=scope,
+        editable=editable,
+        model=summary.get('model'),
+        base_url=summary.get('base_url'),
+        api_key_set=bool(summary.get('api_key_set')),
+        provider_connection_id=summary.get('provider_connection_id'),
+        provider_connection_broken=bool(summary.get('provider_connection_broken')),
+    )
+
+
+def _mcp_type(server: dict[str, Any]) -> str | None:
+    value = server.get('type') or server.get('transport')
+    return value if isinstance(value, str) else None
+
+
+@router.get('/launch-options', response_model=AgentProfileLaunchOptionsResponse)
+async def get_agent_profile_launch_options(
+    effective_org_id: UUID = EFFECTIVE_ORG_ID,
+    user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
+    settings: Settings | None = Depends(get_user_settings),
+) -> AgentProfileLaunchOptionsResponse:
+    """Return the resources a personal Agent Profile may reference at launch.
+
+    Agent Canvas owns personal Agent Profiles, but those profiles can launch
+    with configuration inherited from the organization. This endpoint gives the
+    editor the same personal + org view the launch path can resolve, with scope
+    tags so inherited resources can be selectable but read-only.
+    """
+    org, member = await _get_org_and_member(effective_org_id, user_id)
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='Organization member not found',
+        )
+
+    # SaaS settings already carry the org catalog with its materialized Default.
+    launch_llm_profiles = (
+        settings.llm_profiles if settings is not None else load_llm_profiles(org)
+    )
+    llm_profiles = [
+        _llm_option(scope='org', name=name, summary=summary, editable=False)
+        for summary in launch_llm_profiles.summaries(managed_proxy_url=LITE_LLM_API_URL)
+        if isinstance(name := summary.get('name'), str)
+    ]
+
+    mcp_servers: list[LaunchMcpServerOption] = []
+    for name, server in member_mcp_config(member).items():
+        dumped = server.model_dump(mode='json', context={'expose_secrets': False})
+        mcp_servers.append(
+            LaunchMcpServerOption(
+                id=_scoped_id('personal', name),
+                name=name,
+                scope='personal',
+                editable=True,
+                type=_mcp_type(dumped),
+                managed_by='user',
+            )
+        )
+
+    org_mcp = load_org_mcp_servers(org)
+    connected: set[str] = set()
+    if any(takes_member_oauth_state(entry) for entry in org_mcp.values()):
+        connected = await OrgMcpServersStore(effective_org_id).member_connected_names(
+            UUID(user_id), org_mcp
+        )
+    for name, entry in org_mcp.items():
+        redacted_server = redacted_org_mcp_server(name, entry)
+        mcp_servers.append(
+            LaunchMcpServerOption(
+                id=_scoped_id('org', name),
+                name=name,
+                scope='org',
+                editable=False,
+                type=_mcp_type(redacted_server),
+                managed_by=entry.managed_by,
+                connected=(
+                    name in connected if takes_member_oauth_state(entry) else None
+                ),
+            )
+        )
+
+    secrets: list[LaunchSecretOption] = []
+    personal_secrets = await (
+        await SaasSecretsStore.get_instance(user_id, effective_org_id)
+    ).list_personal()
+    secrets.extend(
+        LaunchSecretOption(
+            id=_scoped_id('personal', name),
+            name=name,
+            scope='personal',
+            editable=True,
+            description=description,
+        )
+        for name, description in personal_secrets
+    )
+    shared_secrets = await (
+        await OrgSecretsStore.get_instance(effective_org_id)
+    ).list_shared()
+    secrets.extend(
+        LaunchSecretOption(
+            id=_scoped_id('org', secret.name),
+            name=secret.name,
+            scope='org',
+            editable=False,
+            description=secret.description,
+        )
+        for secret in shared_secrets
+    )
+
+    return AgentProfileLaunchOptionsResponse(
+        llm_profiles=llm_profiles, mcp_servers=mcp_servers, secrets=secrets
+    )
+
+
 @router.get('', response_model=AgentProfileListResponse)
 async def list_agent_profiles(
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
@@ -585,25 +955,29 @@ async def list_agent_profiles(
     """List agent profiles and the effective active pointer for this member.
 
     Returns the member's personal profiles followed by the org's shared ones,
-    each summary tagged with its ``scope``. No implicit writes: an org with no
-    profiles yet just returns an empty list. Profile creation is always an
-    explicit ``save_agent_profile`` call.
+    each summary tagged with its ``scope``. When no org-wide active profile is
+    available, the member's personal collection gets a seeded ``default``
+    profile, but a missing pointer stays missing so conversation launches keep
+    using composed org and member settings until the member activates a profile.
     """
-    org, member = await _get_org_and_member(effective_org_id, user_id)
-    profiles = load_agent_profiles(org)
-    personal = _scoped_collection('personal', org, member)
-    member_active = member.active_agent_profile_id if member is not None else None
-    active_id = member_active or profiles.active
+    async with _member_agent_profiles_transaction(effective_org_id, user_id) as (
+        _session,
+        org,
+        member,
+        personal,
+    ):
+        profiles = load_agent_profiles(org)
+        active_id = _ensure_personal_default_agent_profile(org, member, personal)
+        personal_summaries = personal.list_summaries()
+        org_summaries = profiles.list_summaries()
 
     return AgentProfileListResponse(
         profiles=[
-            *(
-                AgentProfileInfo(**s, scope='personal')
-                for s in personal.list_summaries()
-            ),
-            *(AgentProfileInfo(**s, scope='org') for s in profiles.list_summaries()),
+            *(AgentProfileInfo(**s, scope='personal') for s in personal_summaries),
+            *(AgentProfileInfo(**s, scope='org') for s in org_summaries),
         ],
         active_agent_profile_id=active_id,
+        org_default_agent_profile_id=profiles.active,
     )
 
 
@@ -638,6 +1012,7 @@ async def save_agent_profile(
     scope: ScopeQuery = 'org',
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
     user_id: str = Depends(require_scoped_write_permission()),
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
 ) -> AgentProfileMutationResponse:
     """Create or update an agent profile under ``name`` (path name is authoritative).
 
@@ -648,11 +1023,17 @@ async def save_agent_profile(
     references, secrets that are not org-shared). 409 when creating a new
     profile would exceed ``MAX_AGENT_PROFILES`` (per collection) or when the
     other side already owns ``name`` (the org collection for a personal save; a
-    member's personal collection for an org save).
+    member's personal collection for an org save). 422 when ``sandbox.spec_id``
+    names a sandbox spec this deployment does not offer, or when
+    ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value.
+    A retired sharing strategy is saved as ``GROUP_BY_NEWEST``.
     """
     # Validation needs no row lock, and the secret-name lookup opens its own
     # session, so both run before the collection is locked.
     profile = _validate_profile_body(name, body)
+    await _reject_unknown_sandbox_spec(profile, sandbox_spec_service)
+    _reject_unknown_sandbox_grouping_strategy(profile)
+    profile = _with_canonical_sandbox_grouping_strategy(profile)
     if scope == 'org':
         await _enforce_org_profile_constraints(profile, effective_org_id)
     async with _scoped_transaction(scope, effective_org_id, user_id) as (
@@ -691,7 +1072,8 @@ async def delete_agent_profile(
 ) -> AgentProfileMutationResponse:
     """Delete a profile (idempotent).
 
-    ``scope=org`` clears every org member's pointer to it; ``scope=personal``
+    ``scope=org`` clears every org member's pointer to it and, when it was the
+    organization default, the default too; ``scope=personal``
     removes it from the acting member's collection and clears only their own
     pointer. A missing name resolves 200, matching the ts-client
     ``AgentProfilesClient`` contract and the local agent-server
@@ -699,16 +1081,18 @@ async def delete_agent_profile(
     """
     async with _scoped_transaction(scope, effective_org_id, user_id) as (
         session,
-        _org,
+        org,
         member,
         profiles,
     ):
         deleted_id = _delete_by_name(profiles, name)
+        deleted_active_profile = False
         if deleted_id is None:
             pass
         elif member is not None:
             # Personal: only the owner can point at it.
-            if member.active_agent_profile_id == deleted_id:
+            deleted_active_profile = member.active_agent_profile_id == deleted_id
+            if deleted_active_profile:
                 member.active_agent_profile_id = None
         else:
             # Clear the pointer for every member who had this profile active,
@@ -722,6 +1106,8 @@ async def delete_agent_profile(
                 )
                 .values(active_agent_profile_id=None)
             )
+        if member is not None and (name == SEED_PROFILE_NAME or deleted_active_profile):
+            _ensure_personal_default_agent_profile(org, member, profiles)
 
     logger.info(
         "Deleted %s agent profile '%s' for org %s", scope, name, effective_org_id
@@ -882,6 +1268,94 @@ async def deactivate_agent_profile(
     )
     return DeactivateAgentProfileResponse(
         id=profile_id, message=f"Agent profile '{profile_id}' deactivated"
+    )
+
+
+@router.post(
+    '/{profile_id}/org-default',
+    response_model=OrgDefaultAgentProfileResponse,
+    dependencies=[Depends(reject_service_account)],
+)
+async def set_org_default_agent_profile(
+    profile_id: ProfileId,
+    effective_org_id: UUID = EFFECTIVE_ORG_ID,
+    user_id: str = Depends(require_permission(Permission.EDIT_ORG_SETTINGS)),
+) -> OrgDefaultAgentProfileResponse:
+    """Make an organization profile the default for members without their own.
+
+    Pointer only (``org.agent_profiles.active``): the profile is resolved at
+    conversation-start like any other. Admin-only (``EDIT_ORG_SETTINGS``). 404
+    unless ``profile_id`` is an organization profile; a personal profile can
+    never be the default. Legacy organization ACP profiles return 422, matching
+    the OpenHands-only organization editor.
+    """
+    async with _agent_profiles_transaction(effective_org_id, user_id) as (
+        _session,
+        _org,
+        profiles,
+    ):
+        if profile_id not in profiles.profiles:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Organization agent profile with id '{profile_id}' not found",
+            )
+        if profiles.profiles[profile_id].agent_kind != 'openhands':
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='Organization defaults require an OpenHands agent profile',
+            )
+        profiles.active = profile_id
+
+    logger.info(
+        "Set organization default agent profile '%s' for org %s",
+        profile_id,
+        effective_org_id,
+    )
+    return OrgDefaultAgentProfileResponse(
+        org_default_agent_profile_id=profile_id,
+        message=f"Agent profile '{profile_id}' is the organization default",
+    )
+
+
+@router.delete(
+    '/{profile_id}/org-default',
+    response_model=OrgDefaultAgentProfileResponse,
+    dependencies=[Depends(reject_service_account)],
+)
+async def clear_org_default_agent_profile(
+    profile_id: ProfileId,
+    effective_org_id: UUID = EFFECTIVE_ORG_ID,
+    user_id: str = Depends(require_permission(Permission.EDIT_ORG_SETTINGS)),
+) -> OrgDefaultAgentProfileResponse:
+    """Clear the organization default when it is ``profile_id``.
+
+    Members without their own selection then launch without a profile.
+    Idempotent when no default is set; 409 when the default is a different
+    profile, so a stale page cannot clear a choice made elsewhere.
+    """
+    async with _agent_profiles_transaction(effective_org_id, user_id) as (
+        _session,
+        _org,
+        profiles,
+    ):
+        if profiles.active is not None and profiles.active != profile_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Agent profile with id '{profile_id}' is not the "
+                    'organization default'
+                ),
+            )
+        profiles.active = None
+
+    logger.info(
+        "Cleared organization default agent profile '%s' for org %s",
+        profile_id,
+        effective_org_id,
+    )
+    return OrgDefaultAgentProfileResponse(
+        org_default_agent_profile_id=None,
+        message='Organization default agent profile cleared',
     )
 
 

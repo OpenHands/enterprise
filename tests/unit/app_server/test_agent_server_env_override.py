@@ -43,6 +43,7 @@ def _user_context():
     context.get_effective_org_id.return_value = None
     context.get_user_id.return_value = 'user-a'
     context.get_default_sandbox_spec_id.return_value = None
+    context.get_agent_profile_sandbox_spec_id.return_value = None
     return context
 
 
@@ -699,6 +700,7 @@ def _empty_db_session() -> AsyncMock:
     only has to be quiet enough for ``pause_old_sandboxes`` to get through.
     """
     db_session = AsyncMock(spec=AsyncSession)
+    db_session.scalar.return_value = None
     result = MagicMock()
     result.scalars.return_value.all.return_value = []
     db_session.execute.return_value = result

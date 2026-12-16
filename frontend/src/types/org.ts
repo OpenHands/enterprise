@@ -4,11 +4,15 @@ export interface Organization {
   id: string;
   name: string;
   contact_name: string;
-  contact_email: string;
+  // Null when the organization has no contact email (e.g. some personal
+  // workspaces). CreateOrganizationRequest still requires one.
+  contact_email: string | null;
   conversation_expiration: number;
   remote_runtime_resource_factor: number;
   billing_margin: number;
   enable_proactive_conversation_starters: boolean;
+  enable_shared_conversation_discovery?: boolean;
+  default_sandbox_spec_name?: string | null;
   sandbox_base_container_image: string;
   sandbox_runtime_container_image: string;
   org_version: number;

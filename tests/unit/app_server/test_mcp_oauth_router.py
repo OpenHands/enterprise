@@ -16,10 +16,11 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from mcp.shared.auth import AuthorizationCodeResult
 from pydantic import AnyUrl
 
 from openhands.agent_server.mcp_oauth_store import InMemoryMCPOAuthTokenStore
@@ -35,6 +36,8 @@ from openhands.app_server.mcp.mcp_test_router import user_context_dependency
 from openhands.app_server.user_auth import get_user_id, get_user_settings
 from openhands.app_server.utils.dependencies import check_session_api_key
 from openhands.sdk.mcp.config import MCPOAuthState
+
+pytestmark = pytest.mark.usefixtures('approved_mcp_hosts')
 
 MCP_URL = 'https://mcp.atlassian.example/v1/mcp'
 WEB_URL = 'https://app.example.test'
@@ -137,7 +140,7 @@ def resolve():
     with patch(
         'openhands.app_server.mcp.mcp_test_router._resolve_probe_addresses'
     ) as mock:
-        mock.return_value = [ip_address('203.0.113.10')]
+        mock.return_value = [ip_address('93.184.216.34')]
         yield mock
 
 
@@ -188,7 +191,8 @@ def _handshake_probe(seen: dict[str, Any]):
     return probe
 
 
-def test_oauth_install_round_trips_through_the_public_callback(redis):
+@pytest.mark.parametrize('issuer', [None, 'https://auth.example'])
+def test_oauth_install_round_trips_through_the_public_callback(redis, issuer):
     # Arrange
     seen: dict[str, Any] = {}
     client = _client()
@@ -208,7 +212,11 @@ def test_oauth_install_round_trips_through_the_public_callback(redis):
         # ... the provider redirects the browser to the app server ...
         callback = client.get(
             '/api/v1/mcp/oauth/callback',
-            params={'code': 'the-code', 'state': 'state-123'},
+            params={
+                'code': 'the-code',
+                'state': 'state-123',
+                **({'iss': issuer} if issuer else {}),
+            },
         )
         # ... and the probe finishes with the tokens.
         final = _wait_for(
@@ -232,7 +240,9 @@ def test_oauth_install_round_trips_through_the_public_callback(redis):
     assert waiting['status'] == 'authorizing'
     assert callback.status_code == 200
     assert 'close this window' in callback.text
-    assert seen['callback'] == ('the-code', 'state-123')
+    assert seen['callback'] == AuthorizationCodeResult(
+        code='the-code', state='state-123', iss=issuer
+    )
     assert final['status'] == 'succeeded'
     assert final['tools'] == ['read_subject']
     assert final['oauth_state']['tokens']['access_token'] == 'plain-access-token'
@@ -449,6 +459,22 @@ async def test_completed_job_state_refuses_an_unfinished_job(redis):
     assert unfinished.value.status_code == 422
 
 
+def test_start_refuses_a_server_that_is_not_on_the_allowlist(redis):
+    client = _client()
+
+    response = client.post(
+        '/api/v1/mcp/oauth/start',
+        json={
+            'name': 'atlassian',
+            'server': {**OAUTH_SERVER, 'url': 'https://unlisted.example.org/mcp'},
+            'timeout': 120,
+        },
+    )
+
+    assert response.status_code == 403
+    assert redis.hashes == {}
+
+
 def test_start_requires_an_oauth_credential(redis):
     client = _client()
 
@@ -570,9 +596,9 @@ async def test_authorization_starts_when_the_server_never_answers_401(redis):
             return httpx.Response(200, json={'access_token': 'fresh-access-token'})
         return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1, 'result': {}})
 
-    def consent(job_id: str) -> tuple[str, str, None]:
+    def consent(job_id: str) -> tuple[str, str, None, None]:
         (state_key,) = [k for k in redis.strings if k.startswith('mcp_oauth:state:')]
-        return 'the-code', state_key.removeprefix('mcp_oauth:state:'), None
+        return 'the-code', state_key.removeprefix('mcp_oauth:state:'), None, None
 
     storage = InMemoryMCPOAuthTokenStore()
     oauth = _cloud_oauth_client(storage)

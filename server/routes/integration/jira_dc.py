@@ -23,6 +23,11 @@ from fastapi.security import APIKeyHeader
 from jwt import InvalidTokenError
 from pydantic import BaseModel, Field, field_validator
 
+from integrations.jira_dc.jira_dc_auth_provider import (
+    find_linked_jira_dc_provider,
+    get_provider_access_token,
+    get_provider_user_key,
+)
 from integrations.jira_dc.jira_dc_manager import JiraDcManager
 from integrations.jira_dc.jira_dc_service_account import (
     get_jira_dc_managed_service_account,
@@ -51,7 +56,11 @@ from server.auth.saas_user_auth import SaasUserAuth
 from server.auth.token_manager import TokenManager
 from server.constants import WEB_HOST
 from server.services.automation_event_service import AutomationEventService
-from storage.jira_dc_integration_store import workspace_available_install_wide
+from storage.jira_dc_integration_store import (
+    EMAIL_MATCH_JIRA_DC_USER_ID,
+    workspace_available_install_wide,
+)
+from storage.jira_dc_user import JiraDcUser
 from storage.redis import get_redis_client
 
 # Environment variable to disable Jira DC webhooks
@@ -187,6 +196,9 @@ class JiraDcUserResponse(BaseModel):
     created_at: str
     updated_at: str
     workspace: JiraDcWorkspaceResponse
+    # The install links by OAuth but this link was made by email match: mentions
+    # cannot match it until the user connects through Jira.
+    oauth_connect_required: bool = False
 
 
 class JiraDcValidateWorkspaceResponse(BaseModel):
@@ -244,11 +256,6 @@ async def get_jira_dc_secret_token(
         payload = jwt_service.verify_jws_token(
             access_token,
             audience=JwtAudience.JIRA_DC_SECRET,
-            # TODO(OHE-3812): remove after 2026-12-15, see JwtService.verify_jws_token.
-            accept_unscoped=lambda p: (
-                p.get('integration') == 'jira_dc'
-                and p.get('secret_name') == 'JIRA_DC_TOKEN'
-            ),
         )
         if (
             payload.get('integration') != 'jira_dc'
@@ -306,6 +313,35 @@ async def get_jira_dc_secret_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
 
+async def _store_verified_jira_dc_user_id(
+    user_id: str, workspace_id: int, jira_dc_user_id: str
+) -> None:
+    """Put the Jira user a sign-in just proved on the user's existing link.
+
+    A link made in email-match mode holds a placeholder that OAuth-mode webhooks
+    can never match. Email-match callers pass that placeholder, which must not
+    replace a verified Jira user.
+    """
+    if not jira_dc_user_id or jira_dc_user_id == EMAIL_MATCH_JIRA_DC_USER_ID:
+        return
+    await jira_dc_manager.integration_store.set_jira_dc_user_id(
+        user_id, workspace_id, jira_dc_user_id
+    )
+
+
+async def _oauth_connect_required(user: JiraDcUser, workspace_name: str) -> bool:
+    """Whether the user still has to connect through Jira for mentions to work.
+
+    True for a link made by email match once the install links by OAuth: it
+    holds no verified Jira user for a webhook to match. A ``jira_dc`` login
+    provider on this host identifies the user without one.
+    """
+    if not JIRA_DC_ENABLE_OAUTH or user.jira_dc_user_id != EMAIL_MATCH_JIRA_DC_USER_ID:
+        return False
+    provider = await find_linked_jira_dc_provider(user.keycloak_user_id, workspace_name)
+    return provider is None
+
+
 async def _handle_workspace_link_creation(
     user_id: str,
     jira_dc_user_id: str,
@@ -343,7 +379,10 @@ async def _handle_workspace_link_creation(
     if existing_user:
         # User has an active link - check if it's to the same workspace
         if existing_user.jira_dc_workspace_id == workspace.id:
-            # Already linked to this workspace, nothing to do
+            # Already linked to this workspace; only the Jira user may be new
+            await _store_verified_jira_dc_user_id(
+                user_id, workspace.id, jira_dc_user_id
+            )
             return
         else:
             # User is trying to link to a different workspace while having an active link
@@ -362,6 +401,7 @@ async def _handle_workspace_link_creation(
 
     if existing_link:
         # Reactivate previous link to this workspace
+        await _store_verified_jira_dc_user_id(user_id, workspace.id, jira_dc_user_id)
         await jira_dc_manager.integration_store.update_user_integration_status(
             user_id, workspace.id, 'active'
         )
@@ -386,6 +426,24 @@ async def _handle_workspace_link_creation(
             )
     except Exception:
         logger.exception('analytics:jira_dc_integration_enabled:failed')
+
+
+async def _link_from_auth_provider(user_id: str, target_workspace: str) -> bool:
+    """Link the user with the Jira identity and token of their ``jira_dc`` auth
+    provider, skipping a second Jira consent. ``False`` when there is no usable
+    one, so the caller falls back to this integration's own OAuth flow."""
+    if target_workspace != urlparse(JIRA_DC_BASE_URL).hostname:
+        return False
+    provider = await find_linked_jira_dc_provider(user_id, target_workspace)
+    if provider is None:
+        return False
+    jira_dc_user_id = await get_provider_user_key(user_id, provider)
+    if not jira_dc_user_id or not await get_provider_access_token(user_id, provider):
+        return False
+    await _handle_workspace_link_creation(
+        user_id, jira_dc_user_id, target_workspace, replace_stale_active_link=True
+    )
+    return True
 
 
 async def _validate_workspace_update_permissions(user_id: str, target_workspace: str):
@@ -728,12 +786,12 @@ async def create_jira_dc_workspace(
                 # Create a workspace link for the user (admin automatically gets linked)
                 if workspace_data.is_active:
                     await _handle_workspace_link_creation(
-                        user_id, 'unavailable', workspace.name
+                        user_id, EMAIL_MATCH_JIRA_DC_USER_ID, workspace.name
                     )
                 else:
                     await _handle_workspace_link_creation(
                         user_id,
-                        'unavailable',
+                        EMAIL_MATCH_JIRA_DC_USER_ID,
                         workspace.name,
                         require_active_workspace=False,
                     )
@@ -769,12 +827,12 @@ async def create_jira_dc_workspace(
 
                 if workspace_data.is_active:
                     await _handle_workspace_link_creation(
-                        user_id, 'unavailable', workspace.name
+                        user_id, EMAIL_MATCH_JIRA_DC_USER_ID, workspace.name
                     )
                 else:
                     await _handle_workspace_link_creation(
                         user_id,
-                        'unavailable',
+                        EMAIL_MATCH_JIRA_DC_USER_ID,
                         workspace.name,
                         require_active_workspace=False,
                     )
@@ -865,6 +923,17 @@ async def create_workspace_link(request: Request, link_data: JiraDcLinkCreate):
 
         target_workspace = link_data.workspace_name
 
+        if JIRA_DC_ENABLE_OAUTH and await _link_from_auth_provider(
+            user_id, target_workspace
+        ):
+            return JSONResponse(
+                content={
+                    'success': True,
+                    'redirect': False,
+                    'authorizationUrl': '',
+                }
+            )
+
         if JIRA_DC_ENABLE_OAUTH:
             # OAuth flow enabled
             state = str(uuid.uuid4())
@@ -908,7 +977,7 @@ async def create_workspace_link(request: Request, link_data: JiraDcLinkCreate):
         else:
             # OAuth flow disabled - directly link user
             await _handle_workspace_link_creation(
-                user_id, 'unavailable', target_workspace
+                user_id, EMAIL_MATCH_JIRA_DC_USER_ID, target_workspace
             )
             return JSONResponse(
                 content={
@@ -1234,6 +1303,7 @@ async def get_current_workspace_link(request: Request):
                 created_at=workspace.created_at.isoformat(),
                 updated_at=workspace.updated_at.isoformat(),
             ),
+            oauth_connect_required=await _oauth_connect_required(user, workspace.name),
         )
 
     except HTTPException:

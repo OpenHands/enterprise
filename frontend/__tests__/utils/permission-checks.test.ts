@@ -2,13 +2,13 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { PermissionKey } from "#/utils/org/permissions";
 import { OrganizationMember, OrganizationsQueryData } from "#/types/org";
 import {
+  getAvailableApiKeyAccessLevels,
   getAvailableRolesAUserCanAssign,
   getActiveOrganizationUser,
 } from "#/utils/org/permission-checks";
 import { getSelectedOrganizationIdFromStore } from "#/stores/selected-organization-store";
 import { queryClient } from "#/query-client-config";
 
-// Mock dependencies
 vi.mock("#/api/organization-service/organization-service.api", () => ({
   organizationService: {
     getMe: vi.fn(),
@@ -28,7 +28,6 @@ vi.mock("#/query-client-config", () => ({
   },
 }));
 
-// Test fixtures
 const mockUser: OrganizationMember = {
   org_id: "org-1",
   user_id: "user-1",
@@ -72,6 +71,52 @@ describe("getAvailableRolesAUserCanAssign", () => {
     ];
     const result = getAvailableRolesAUserCanAssign(allPermissions);
     expect(result.sort()).toEqual(["member", "admin", "owner"].sort());
+  });
+});
+
+describe("getAvailableApiKeyAccessLevels", () => {
+  it.each<[string, PermissionKey[], string[]]>([
+    [
+      "a member",
+      ["manage_api_keys"],
+      ["read_only", "agent_runner", "automation_builder", "full_access"],
+    ],
+    [
+      "an org admin",
+      ["manage_api_keys", "view_org_conversations", "edit_org_settings"],
+      [
+        "read_only",
+        "agent_runner",
+        "automation_builder",
+        "org_auditor",
+        "org_admin",
+        "full_access",
+      ],
+    ],
+    [
+      "a super admin",
+      [
+        "manage_api_keys",
+        "view_org_conversations",
+        "edit_org_settings",
+        "create_organization",
+      ],
+      [
+        "read_only",
+        "agent_runner",
+        "automation_builder",
+        "org_auditor",
+        "org_admin",
+        "provisioner",
+        "full_access",
+      ],
+    ],
+  ])("offers %s only the levels their role can use", (_, permissions, expected) => {
+    // Act
+    const result = getAvailableApiKeyAccessLevels(permissions);
+
+    // Assert
+    expect(result).toEqual(expected);
   });
 });
 

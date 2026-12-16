@@ -139,6 +139,31 @@ interface ResolvedSource extends SettingsSourceConfig {
   filteredSchema: SettingsSchema | null;
 }
 
+/** A copy of ``payload`` without the given dotted keys (``a.b`` → ``payload.a.b``). */
+function omitDottedKeys(
+  payload: Record<string, unknown>,
+  keys: ReadonlySet<string> | undefined,
+): Record<string, unknown> {
+  if (!keys || keys.size === 0) return payload;
+  const nestedKeys = new Map<string, Set<string>>();
+  keys.forEach((key) => {
+    const [head, ...rest] = key.split(".");
+    const tails = nestedKeys.get(head) ?? new Set<string>();
+    tails.add(rest.join("."));
+    nestedKeys.set(head, tails);
+  });
+  return Object.fromEntries(
+    Object.entries(payload).flatMap(([head, value]): [string, unknown][] => {
+      const tails = nestedKeys.get(head);
+      if (!tails) return [[head, value]];
+      if (tails.has("")) return [];
+      if (!value || typeof value !== "object") return [[head, value]];
+      const nested = omitDottedKeys(value as Record<string, unknown>, tails);
+      return Object.keys(nested).length > 0 ? [[head, nested]] : [];
+    }),
+  );
+}
+
 /**
  * A generic SDK-schema–driven settings page that renders fields from one or
  * more schema sections.
@@ -159,6 +184,7 @@ export function SdkSectionPage({
   settingsSources,
   scope = "personal",
   header,
+  renderFieldAddon,
   extraDirty = false,
   buildPayload,
   beforeSave,
@@ -172,11 +198,17 @@ export function SdkSectionPage({
   trailingActions,
   testId = "sdk-section-settings-screen",
   loadingSkeleton,
+  lockedFieldKeys,
 }: {
   settingsSources: SettingsSourceConfig[];
   scope?: SettingsScope;
 
   header?: (props: SdkSectionHeaderProps) => React.ReactNode;
+  /** Extra controls rendered directly below a schema field, in the same cell. */
+  renderFieldAddon?: (
+    fieldKey: string,
+    props: SdkSectionHeaderProps,
+  ) => React.ReactNode;
   extraDirty?: boolean;
   /**
    * Customize the save payload. Receives the wrapped default payload (e.g.
@@ -232,6 +264,12 @@ export function SdkSectionPage({
   testId?: string;
   /** Override the default LLM-style input grid while settings/schema load. */
   loadingSkeleton?: React.ReactNode;
+  /**
+   * Field keys someone else decides (e.g. the org's "Require confirmation"):
+   * shown disabled with their current values and never sent on save, not
+   * even as the view-reset default, so the server keeps what it has.
+   */
+  lockedFieldKeys?: ReadonlySet<string>;
 }) {
   const { t } = useTranslation();
   const { mutate: saveSettings, isPending } = useSaveSettings(scope);
@@ -291,7 +329,6 @@ export function SdkSectionPage({
     [agentSchemaQuery.data, conversationSchemaQuery.data],
   );
 
-  // Are we waiting on any schema this page actually uses?
   const isSchemaLoading = resolvedSourceConfigs.some((src) =>
     src.settingsSource === "conversation_settings"
       ? conversationSchemaQuery.isLoading
@@ -463,6 +500,7 @@ export function SdkSectionPage({
 
   const handleFieldChange = React.useCallback(
     (fieldKey: string, nextValue: string | boolean) => {
+      if (lockedFieldKeys?.has(fieldKey)) return;
       const sourceKey = fieldKeyToSource.get(fieldKey);
       if (!sourceKey) return;
       setValuesBySource((prev) => ({
@@ -480,7 +518,7 @@ export function SdkSectionPage({
         },
       }));
     },
-    [fieldKeyToSource],
+    [fieldKeyToSource, lockedFieldKeys],
   );
 
   const handleError = React.useCallback(
@@ -502,11 +540,14 @@ export function SdkSectionPage({
         const schema = src.filteredSchema!;
         const sourceValues = valuesBySource[src.settingsSource] ?? {};
         const sourceDirty = dirtyBySource[src.settingsSource] ?? {};
-        const diff = buildSdkSettingsPayloadForView(
-          schema,
-          sourceValues,
-          sourceDirty,
-          view,
+        const diff = omitDottedKeys(
+          buildSdkSettingsPayloadForView(
+            schema,
+            sourceValues,
+            sourceDirty,
+            view,
+          ) as Record<string, unknown>,
+          lockedFieldKeys,
         );
         if (Object.keys(diff).length > 0) {
           const diffKey = PAYLOAD_DIFF_KEY[src.settingsSource];
@@ -594,6 +635,13 @@ export function SdkSectionPage({
   if (isCheckingBeforeSave) saveButtonLabel = t(I18nKey.SETTINGS$VALIDATING);
   else if (isPending) saveButtonLabel = t(I18nKey.SETTINGS$SAVING);
 
+  const sectionProps: SdkSectionHeaderProps = {
+    values: flatValues,
+    isDisabled: isReadOnly,
+    view,
+    onChange: handleFieldChange,
+  };
+
   return (
     <div data-testid={testId} className="h-full relative">
       <ViewToggle
@@ -609,12 +657,7 @@ export function SdkSectionPage({
       />
 
       <div className="flex flex-col gap-6">
-        {header?.({
-          values: flatValues,
-          isDisabled: isReadOnly,
-          view,
-          onChange: handleFieldChange,
-        })}
+        {header?.(sectionProps)}
 
         {resolvedSources.map((src) => {
           if (!src.filteredSchema) return null;
@@ -634,17 +677,31 @@ export function SdkSectionPage({
               className="flex flex-col gap-4"
             >
               <div className="grid gap-4 xl:grid-cols-2">
-                {section.fields.map((field) => (
-                  <SchemaField
-                    key={field.key}
-                    field={field}
-                    value={sourceValues[field.key]}
-                    isDisabled={isReadOnly}
-                    onChange={(nextValue) =>
-                      handleFieldChange(field.key, nextValue)
-                    }
-                  />
-                ))}
+                {section.fields.map((field) => {
+                  const schemaField = (
+                    <SchemaField
+                      key={field.key}
+                      field={field}
+                      value={sourceValues[field.key]}
+                      isDisabled={
+                        isReadOnly || (lockedFieldKeys?.has(field.key) ?? false)
+                      }
+                      onChange={(nextValue) =>
+                        handleFieldChange(field.key, nextValue)
+                      }
+                    />
+                  );
+                  // Wrap unconditionally so the field doesn't remount (and
+                  // lose focus) when its addon appears or disappears.
+                  return renderFieldAddon ? (
+                    <div key={field.key} className="flex flex-col gap-4">
+                      {schemaField}
+                      {renderFieldAddon(field.key, sectionProps)}
+                    </div>
+                  ) : (
+                    schemaField
+                  );
+                })}
               </div>
             </section>
           ));

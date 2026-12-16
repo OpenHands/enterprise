@@ -16,6 +16,7 @@ import { useRecaptcha } from "#/hooks/use-recaptcha";
 import { useConfig } from "#/hooks/query/use-config";
 import { displayErrorToast } from "#/utils/custom-toast-handlers";
 import { cn } from "#/utils/utils";
+import { setSignedOutLogin } from "#/utils/signed-out-login";
 import { LoginCTA } from "./login-cta";
 import { useAppMode } from "#/hooks/use-app-mode";
 
@@ -33,9 +34,12 @@ const BUTTON_LABEL_CLASSES = "text-sm font-medium leading-5 px-1";
 function V2ProviderButton({
   provider,
   returnTo,
+  label,
 }: {
   provider: PublicIdpProvider;
   returnTo: string;
+  /** Overrides the provider's title, e.g. "Sign in" after a sign-out. */
+  label?: string;
 }) {
   const href =
     returnTo && returnTo !== "/"
@@ -48,6 +52,7 @@ function V2ProviderButton({
   return (
     <a
       href={href}
+      onClick={() => setSignedOutLogin(false)}
       data-testid={`v2-idp-provider-${provider.id}`}
       className={cn(BUTTON_BASE_CLASSES, "text-white")}
       style={{ backgroundColor: provider.color }}
@@ -57,7 +62,7 @@ function V2ProviderButton({
       ) : (
         <KeyRound size={14} className="shrink-0" />
       )}
-      <span className={BUTTON_LABEL_CLASSES}>{provider.title}</span>
+      <span className={BUTTON_LABEL_CLASSES}>{label ?? provider.title}</span>
     </a>
   );
 }
@@ -69,11 +74,17 @@ function V2ProviderButton({
 function V2LoginProviders({
   providers,
   returnTo,
+  signedOut,
 }: {
   providers: PublicIdpProvider[];
   returnTo: string;
+  /** Labels the single provider's button "Sign in" on the signed-out
+   *  confirmation -- see ``LoginContentProps.signedOut``. */
+  signedOut: boolean;
 }) {
   const { t } = useTranslation();
+  const signInLabel =
+    signedOut && providers.length === 1 ? t(I18nKey.AUTH$SIGN_IN) : undefined;
 
   if (providers.length === 0) {
     return (
@@ -90,6 +101,7 @@ function V2LoginProviders({
           key={provider.id}
           provider={provider}
           returnTo={returnTo}
+          label={signInLabel}
         />
       ))}
     </div>
@@ -120,6 +132,10 @@ export interface LoginContentProps {
   /** Relative path to forward as ``redirect_url`` to ``/oauth/{id}/login``
    *  once a v2 provider button is picked -- see ``v2IdpProviders``. */
   v2ReturnTo?: string;
+  /** The person just signed out and ``/login`` held back its automatic
+   *  redirect to the single OAuth v2 login provider. Shows a signed-out
+   *  confirmation; sign-in starts only from the "Sign in" button. */
+  signedOut?: boolean;
 }
 
 export function LoginContent({
@@ -137,6 +153,7 @@ export function LoginContent({
   buildOAuthStateData,
   v2IdpProviders,
   v2ReturnTo = "",
+  signedOut = false,
 }: LoginContentProps) {
   const { t } = useTranslation();
   const { data: config } = useConfig();
@@ -182,17 +199,14 @@ export function LoginContent({
     const currentState =
       url.searchParams.get("state") || window.location.origin;
 
-    // Build base state data
     let stateData: Record<string, string> = {
       redirect_url: currentState,
     };
 
-    // Add invitation token if present
     if (buildOAuthStateData) {
       stateData = buildOAuthStateData(stateData);
     }
 
-    // If reCAPTCHA is configured, add token to state
     if (config?.recaptcha_site_key && recaptchaReady) {
       try {
         const token = await executeRecaptcha("LOGIN");
@@ -205,7 +219,6 @@ export function LoginContent({
       }
     }
 
-    // Encode state and redirect
     url.searchParams.set("state", btoa(JSON.stringify(stateData)));
     window.location.href = url.toString();
   };
@@ -277,21 +290,17 @@ export function LoginContent({
   const buttonBaseClasses = BUTTON_BASE_CLASSES;
   const buttonLabelClasses = BUTTON_LABEL_CLASSES;
 
-  // ``v2IdpProviders`` is only ever passed (even as `[]`) when the caller
-  // (``#/routes/login``) has already confirmed ENABLE_OAUTH_V2_LOGIN is on
-  // -- ``undefined``/``null`` here always means "render the legacy buttons
-  // below", never "still loading" (the caller handles its own loading state
-  // before rendering this component at all).
+  // Only passed (even as `[]`) once ``#/routes/login`` has confirmed
+  // ENABLE_OAUTH_V2_LOGIN is on; ``undefined``/``null`` means render the legacy
+  // buttons, never "still loading".
   const isV2Login = v2IdpProviders != null;
 
-  // The "Bitbucket registrations disabled" copy only applies to the legacy,
-  // hard-coded-per-brand Bitbucket button below -- in v2 mode, sign-up
-  // eligibility is per-row via ``AuthProvider.allow_registration`` instead
-  // of this one Bitbucket-specific message, so it must never render
-  // alongside the v2 provider buttons.
+  // The "Bitbucket registrations disabled" copy is legacy-only; v2 mode decides
+  // sign-up per row via ``AuthProvider.allow_registration``.
   const showBitbucketSignupDisabled = showBitbucket && !isV2Login;
 
   const shouldShownHelperText =
+    signedOut ||
     emailVerified ||
     hasDuplicatedEmail ||
     recaptchaBlocked ||
@@ -321,6 +330,15 @@ export function LoginContent({
 
         {shouldShownHelperText && (
           <div className="flex flex-col items-center gap-3">
+            {signedOut && (
+              <p
+                role="status"
+                data-testid="signed-out-message"
+                className="text-sm text-muted-foreground text-center"
+              >
+                {t(I18nKey.AUTH$SIGNED_OUT)}
+              </p>
+            )}
             {emailVerified && (
               <p className="text-sm text-muted-foreground text-center">
                 {t(I18nKey.AUTH$EMAIL_VERIFIED_PLEASE_LOGIN)}
@@ -368,6 +386,7 @@ export function LoginContent({
           <V2LoginProviders
             providers={v2IdpProviders ?? []}
             returnTo={v2ReturnTo}
+            signedOut={signedOut}
           />
         ) : (
           <div className="flex flex-col items-center gap-3">

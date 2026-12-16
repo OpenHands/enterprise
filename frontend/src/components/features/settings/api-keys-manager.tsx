@@ -11,6 +11,7 @@ import {
   displaySuccessToast,
 } from "#/utils/custom-toast-handlers";
 import { mutateWithToast } from "#/utils/mutate-with-toast";
+import { API_KEY_ACCESS_LEVEL_TEXT } from "./api-key-access-level-text";
 import { CreateApiKeyModal } from "./create-api-key-modal";
 import { DeleteApiKeyModal } from "./delete-api-key-modal";
 import { NewApiKeyModal } from "./new-api-key-modal";
@@ -106,7 +107,6 @@ function LlmApiKeyManager({
     });
   };
 
-  // Show paywall if payment is required
   if (isPaymentRequired) {
     return <LlmApiKeyPaywall />;
   }
@@ -292,8 +292,6 @@ function ApiKeyScopeBadge({
       </span>
     );
   }
-  // Bound key -- show the org's display name (or the fallback label
-  // when the org is no longer in the user's membership list).
   return (
     <span
       className="inline-flex max-w-full items-center truncate rounded-md px-2 py-0.5 text-xs font-medium bg-[var(--oh-surface-raised)] text-[var(--oh-muted)]"
@@ -308,9 +306,8 @@ function ApiKeysTable({ apiKeys, isLoading, onDeleteKey }: ApiKeysTableProps) {
   const { t } = useTranslation();
   const { data: organizationsData } = useOrganizations();
 
-  // Map org id -> display label. Personal workspaces are rendered using
-  // the same "Personal Workspace" string as the create modal so the
-  // list, modal and header all read the same way.
+  // Personal workspaces use the same "Personal Workspace" label as the create
+  // modal and the header.
   const orgLabelsById = useMemo(() => {
     const map = new Map<string, string>();
     for (const org of organizationsData?.organizations ?? []) {
@@ -324,15 +321,13 @@ function ApiKeysTable({ apiKeys, isLoading, onDeleteKey }: ApiKeysTableProps) {
 
   const resolveOrgLabel = (orgId: string | null): string => {
     if (orgId === null) {
-      // Unbound keys are rendered as their own badge; this shouldn't
-      // be reached but keep a sensible fallback.
+      // Unbound keys render their own badge, so this is not expected to be reached.
       return t(I18nKey.SETTINGS$API_KEY_SCOPE_ALL_ORGS);
     }
     return (
       orgLabelsById.get(orgId) ??
-      // Fallback when the user can no longer see the org (e.g. they
-      // left it). The id is short and unambiguous; the title carries
-      // the full sentence.
+      // The user can no longer see the org (e.g. they left it); the title
+      // carries the full sentence.
       orgId.slice(0, 8)
     );
   };
@@ -359,39 +354,44 @@ function ApiKeysTable({ apiKeys, isLoading, onDeleteKey }: ApiKeysTableProps) {
       <HorizontalScrollFade>
         <table
           className="w-full table-fixed"
-          style={settingsListTableMinWidthStyle(6)}
+          style={settingsListTableMinWidthStyle(7)}
         >
           <thead className={settingsListTableHeadClassName}>
             <tr>
               <th
-                className={cn(settingsListTableHeaderCellClassName, "w-[22%]")}
+                className={cn(settingsListTableHeaderCellClassName, "w-[18%]")}
               >
                 {t(I18nKey.SETTINGS$NAME)}
               </th>
               <th
                 className={cn(settingsListTableHeaderCellClassName, "w-[16%]")}
               >
-                {t(I18nKey.SETTINGS$CREATED_AT)}
-              </th>
-              <th
-                className={cn(settingsListTableHeaderCellClassName, "w-[16%]")}
-              >
-                {t(I18nKey.SETTINGS$LAST_USED)}
+                {t(I18nKey.SETTINGS$API_KEY_ACCESS_LEVEL)}
               </th>
               <th
                 className={cn(settingsListTableHeaderCellClassName, "w-[14%]")}
               >
+                {t(I18nKey.SETTINGS$CREATED_AT)}
+              </th>
+              <th
+                className={cn(settingsListTableHeaderCellClassName, "w-[14%]")}
+              >
+                {t(I18nKey.SETTINGS$LAST_USED)}
+              </th>
+              <th
+                className={cn(settingsListTableHeaderCellClassName, "w-[12%]")}
+              >
                 {t(I18nKey.SETTINGS$API_KEY_STATUS)}
               </th>
               <th
-                className={cn(settingsListTableHeaderCellClassName, "w-[22%]")}
+                className={cn(settingsListTableHeaderCellClassName, "w-[18%]")}
               >
                 {t(I18nKey.SETTINGS$API_KEY_SCOPE)}
               </th>
               <th
                 className={cn(
                   settingsListTableHeaderCellClassName,
-                  "w-[10%] min-w-12 text-right",
+                  "w-[8%] min-w-12 text-right",
                 )}
               >
                 {t(I18nKey.SETTINGS$ACTIONS)}
@@ -418,6 +418,15 @@ function ApiKeysTable({ apiKeys, isLoading, onDeleteKey }: ApiKeysTableProps) {
                     title={key.name}
                   >
                     {key.name}
+                  </td>
+                  <td className={cn(settingsListTableCellClassName, "min-w-0")}>
+                    <span className="inline-flex max-w-full items-center truncate rounded-md px-2 py-0.5 text-xs font-medium bg-[var(--oh-surface-raised)] text-[var(--oh-muted)]">
+                      {t(
+                        API_KEY_ACCESS_LEVEL_TEXT[
+                          key.token_role ?? "full_access"
+                        ].name,
+                      )}
+                    </span>
                   </td>
                   <td
                     className={cn(
@@ -489,20 +498,15 @@ export function ApiKeysManager() {
     useState<CreateApiKeyResponse | null>(null);
   const [showNewKeyModal, setShowNewKeyModal] = useState(false);
 
-  // LLM API key export is available when:
-  //  - billing is enabled (the SaaS buy-credits / org-flagged path), OR
-  //  - the deployment set ENABLE_BYOR_EXPORT (self-hosted installs that don't
-  //    run Stripe but still want the managed LLM key exposed).
-  // When neither holds, the API keys page shows a "disabled" message instead
-  // of the buy-credits paywall, since there is no way for the user to enable
-  // export on a non-billing deployment.
+  // Export is available with billing (SaaS buy-credits path) or ENABLE_BYOR_EXPORT
+  // (self-hosted installs without Stripe). Otherwise the page shows a "disabled"
+  // message instead of the paywall, since the user cannot enable export.
   const billingEnabled = !!config?.feature_flags?.enable_billing;
   const byorExportEnabled = !!config?.feature_flags?.enable_byor_export;
   const llmKeyExportAvailable = billingEnabled || byorExportEnabled;
   // `undefined` means the flag isn't set on this deployment; treat that as ON.
   const litellmEnabled = config?.feature_flags?.enable_litellm ?? true;
 
-  // Display error toast if the query fails (but not for payment required)
   if (error && !isPaymentRequired) {
     displayErrorToast(t(I18nKey.ERROR$GENERIC));
   }

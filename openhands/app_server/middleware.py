@@ -173,8 +173,15 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # default policy is also skipped on the FastAPI docs paths
         # because their bundled HTML loads assets from cdn.jsdelivr.net;
         # an operator-set policy still applies there.
+        # A route that sets its own policy keeps it over the default (the
+        # OAuth consent page must allow a form redirect to the client).
         policy, is_override = self._policy()
-        if policy and (is_override or not _is_docs_path(request.url.path)):
+        route_policy = not is_override and 'Content-Security-Policy' in headers
+        if (
+            policy
+            and not route_policy
+            and (is_override or not _is_docs_path(request.url.path))
+        ):
             headers['Content-Security-Policy'] = policy
 
         headers['X-Content-Type-Options'] = 'nosniff'
@@ -234,7 +241,9 @@ class LocalhostCORSMiddleware(CORSMiddleware):
         return result
 
 
-_FINGERPRINTED_ASSET_RE = re.compile(r'(^|/)assets/')
+# Anchored: an API path containing 'assets/' (an app storage key) must be
+# neither cached publicly nor exempt from rate limiting.
+_FINGERPRINTED_ASSET_RE = re.compile(r'^/(?:canvas/)?assets/')
 
 
 class CacheControlMiddleware(BaseHTTPMiddleware):
@@ -244,7 +253,7 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         response = await call_next(request)
-        if _FINGERPRINTED_ASSET_RE.search(request.url.path):
+        if _FINGERPRINTED_ASSET_RE.match(request.url.path):
             # The content of the assets directory has fingerprinted file names
             # so we cache aggressively. This matches both the top-level SPA
             # (`/assets/...`) and the Agent Canvas SPA mounted under a
@@ -252,7 +261,7 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
             # would miss the latter and force full re-downloads of every
             # Canvas JS/CSS chunk on each page load.
             response.headers['Cache-Control'] = 'public, max-age=2592000, immutable'
-        else:
+        elif 'Cache-Control' not in response.headers:
             response.headers['Cache-Control'] = (
                 'no-cache, no-store, must-revalidate, max-age=0'
             )
@@ -329,7 +338,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # tripped the limiter and each file past the first 10/s picked up an
         # extra ~1s `asyncio.sleep` (or an outright 429 past 20/s).
         return not (
-            _FINGERPRINTED_ASSET_RE.search(request.url.path)
+            _FINGERPRINTED_ASSET_RE.match(request.url.path)
             or self._is_sandbox_resume_request(request)
         )
 

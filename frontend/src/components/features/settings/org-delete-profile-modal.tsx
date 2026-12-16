@@ -70,6 +70,12 @@ export function OrgDeleteProfileModal({
           name: profile.name,
         })}
       </Typography.Paragraph>
+      <Typography.Paragraph
+        testId="delete-profile-personal-agent-profiles-warning"
+        className="text-sm text-[var(--oh-muted)]"
+      >
+        {t(I18nKey.SETTINGS$ORG_LLM_PROFILE_DELETE_WARNING)}
+      </Typography.Paragraph>
     </ApiKeyModalBase>
   );
 }

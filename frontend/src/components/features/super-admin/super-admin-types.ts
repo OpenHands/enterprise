@@ -8,6 +8,7 @@ export interface SuperAdminOrgRow {
   createdAt?: string;
   contactEmail: string;
   isPersonal?: boolean;
+  hasSandboxAccessPolicy?: boolean;
 }
 
 export type SuperAdminOrgRole = "owner" | "admin" | "member";
@@ -28,6 +29,7 @@ export interface SuperAdminUserRow {
   status: "active" | "invited" | "inactive" | "suspended" | "removed";
   /** A pending invitation whose address has no account yet. */
   isPendingInvite?: boolean;
+  isSuperAdmin?: boolean;
 }
 
 export interface SuperAdminAdminRow {

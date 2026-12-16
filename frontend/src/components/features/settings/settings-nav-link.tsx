@@ -74,7 +74,7 @@ export function SettingsNavLink({
 
   return (
     <NavLink
-      end
+      end={!item.includeDescendants}
       to={to}
       onClick={onClick}
       data-testid={`sidebar-settings-${to}`}

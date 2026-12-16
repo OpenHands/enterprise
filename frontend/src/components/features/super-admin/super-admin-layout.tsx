@@ -20,6 +20,7 @@ import { I18nKey } from "#/i18n/declaration";
 import { SuperAdminSetupNav } from "#/components/features/super-admin/super-admin-setup-guide";
 import {
   SUPER_ADMIN_NAV_ITEMS,
+  SUPER_ADMIN_PATHS,
   SUPER_ADMIN_SETUP_ITEM,
 } from "#/constants/super-admin-nav";
 import { canAccessSuperAdminDashboard } from "#/utils/org/super-admin-access";
@@ -78,7 +79,19 @@ function SuperAdminNavBrand({ className }: { className?: string }) {
   );
 }
 
+/** The pages of the sidebar. The Audit Log is listed only while it is turned on. */
+function useSuperAdminNavItems() {
+  const { data: config } = useConfig();
+  return SUPER_ADMIN_NAV_ITEMS.filter(
+    (item) =>
+      item.to !== SUPER_ADMIN_PATHS.auditLog ||
+      config?.feature_flags?.enable_audit_log === true,
+  );
+}
+
 function SuperAdminSidebar({ onItemClick }: { onItemClick?: () => void }) {
+  const navItems = useSuperAdminNavItems();
+
   return (
     <aside
       data-testid="super-admin-navbar"
@@ -94,7 +107,7 @@ function SuperAdminSidebar({ onItemClick }: { onItemClick?: () => void }) {
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pt-0.5 custom-scrollbar-always">
         <SuperAdminSetupNav onNavigate={onItemClick} className="pr-2.5" />
-        {SUPER_ADMIN_NAV_ITEMS.map((item) => (
+        {navItems.map((item) => (
           <div key={item.to} className="pr-2.5">
             <SettingsNavLink item={item} onClick={onItemClick} />
           </div>
@@ -120,6 +133,7 @@ export function SuperAdminLayout() {
   const matches = useMatches();
   const { data: me, isLoading, isPending } = useMe();
   const { data: config, isLoading: isConfigLoading } = useConfig();
+  const navItems = useSuperAdminNavItems();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const routeHandles = matches.map(
     (match) =>
@@ -132,8 +146,12 @@ export function SuperAdminLayout() {
   const currentItem = useMemo(() => {
     const pages = [SUPER_ADMIN_SETUP_ITEM, ...SUPER_ADMIN_NAV_ITEMS];
     return (
-      pages.find((item) => item.to === location.pathname) ??
-      SUPER_ADMIN_NAV_ITEMS[0]
+      pages.find(
+        (item) =>
+          item.to === location.pathname ||
+          (item.includeDescendants &&
+            location.pathname.startsWith(`${item.to}/`)),
+      ) ?? SUPER_ADMIN_NAV_ITEMS[0]
     );
   }, [location.pathname]);
 
@@ -211,7 +229,7 @@ export function SuperAdminLayout() {
           </div>
           <OrgSelector alwaysVisible />
           <SuperAdminSetupNav onNavigate={() => setIsMobileMenuOpen(false)} />
-          {SUPER_ADMIN_NAV_ITEMS.map((item) => (
+          {navItems.map((item) => (
             <SettingsNavLink
               key={item.to}
               item={item}

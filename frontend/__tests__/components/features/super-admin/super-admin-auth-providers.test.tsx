@@ -235,10 +235,12 @@ describe("Super Admin Auth Providers page", () => {
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_OKTA",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_OAUTH",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB",
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITLAB",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET_DATA_CENTER",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_AZURE_DEVOPS",
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_JIRA_DC",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_SAML",
       "SUPER_ADMIN$AUTH_PROVIDER_KIND_PASSWORD",
     ]);
@@ -279,7 +281,7 @@ describe("Super Admin Auth Providers page", () => {
           userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo",
           scopes: ["openid", "email"],
           permitted_drift_seconds: 60,
-          legacy_keycloak_type: null,
+          legacy_keycloak_git_provider_id: null,
           named_secret: null,
           attribute_mapping: {},
         },
@@ -387,7 +389,7 @@ describe("Super Admin Auth Providers page", () => {
           authorization_url: "https://github.com/login/oauth/authorize",
           token_url: "https://github.com/login/oauth/access_token",
           userinfo_url: "https://api.github.com/user",
-          legacy_keycloak_type: null,
+          legacy_keycloak_git_provider_id: null,
           named_secret: "GITHUB_TOKEN",
           attribute_mapping: {},
         }),
@@ -396,6 +398,78 @@ describe("Super Admin Auth Providers page", () => {
     expect(params.icon).toContain("<svg");
     expect(params.icon).toContain("#FFFFFF");
     expect(params.icon).not.toContain("currentColor");
+  });
+
+  it("creates a GitHub Enterprise provider with placeholder host and its own token secret", async () => {
+    const user = userEvent.setup();
+    const createAuthProvider = vi
+      .spyOn(authProvidersService, "createAuthProvider")
+      .mockResolvedValue({ ...GITHUB_PROVIDER, id: 11 });
+    renderAuthProvidersPage();
+    const dialog = await openCreateModal(user);
+
+    await selectProviderType(
+      user,
+      dialog,
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE",
+    );
+    await user.click(
+      within(dialog).getByTestId("super-admin-auth-provider-create-submit"),
+    );
+
+    await waitFor(() => expect(createAuthProvider).toHaveBeenCalledOnce());
+    const params = createAuthProvider.mock.calls[0][0];
+    expect(params).toEqual(
+      expect.objectContaining({
+        title: "Log in with GitHub Enterprise",
+        is_idp: true,
+        details: expect.objectContaining({
+          provider_type: "github",
+          client_id: "PLACEHOLDER",
+          authorization_url: "https://PLACEHOLDER/login/oauth/authorize",
+          token_url: "https://PLACEHOLDER/login/oauth/access_token",
+          userinfo_url: "https://PLACEHOLDER/api/v3/user",
+          scopes: ["repo", "user:email", "workflow"],
+          named_secret: "GITHUB_ENTERPRISE_TOKEN",
+        }),
+      }),
+    );
+    expect(params.icon).toContain("<svg");
+  });
+
+  it("creates a Bitbucket Cloud provider that requests the write scopes", async () => {
+    const user = userEvent.setup();
+    const createAuthProvider = vi
+      .spyOn(authProvidersService, "createAuthProvider")
+      .mockResolvedValue({ ...GITHUB_PROVIDER, id: 14 });
+    renderAuthProvidersPage();
+    const dialog = await openCreateModal(user);
+
+    await selectProviderType(
+      user,
+      dialog,
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET",
+    );
+    await user.click(
+      within(dialog).getByTestId("super-admin-auth-provider-create-submit"),
+    );
+
+    await waitFor(() => expect(createAuthProvider).toHaveBeenCalledOnce());
+    expect(createAuthProvider.mock.calls[0][0].details).toEqual(
+      expect.objectContaining({
+        provider_type: "bitbucket",
+        scopes: [
+          "account",
+          "repository:write",
+          "project:write",
+          "pullrequest:write",
+          "issue:write",
+          "snippet",
+          "email",
+          "pipeline",
+        ],
+      }),
+    );
   });
 
   it("creates a Bitbucket Data Center provider with placeholder host URLs", async () => {
@@ -430,8 +504,8 @@ describe("Super Admin Auth Providers page", () => {
             "https://YOUR_BITBUCKET_HOST/rest/oauth2/latest/authorize",
           token_url: "https://YOUR_BITBUCKET_HOST/rest/oauth2/latest/token",
           userinfo_url: "https://YOUR_BITBUCKET_HOST/rest/api/1.0/users",
-          scopes: ["PROJECT_READ", "REPO_READ", "REPO_WRITE"],
-          legacy_keycloak_type: null,
+          scopes: ["REPO_ADMIN"],
+          legacy_keycloak_git_provider_id: null,
           named_secret: "BITBUCKET_DATA_CENTER_TOKEN",
           attribute_mapping: {},
         }),
@@ -485,7 +559,7 @@ describe("Super Admin Auth Providers page", () => {
             "499b84ac-1321-427f-aa17-267ca6975798/vso.project",
             "499b84ac-1321-427f-aa17-267ca6975798/vso.work_write",
           ],
-          legacy_keycloak_type: null,
+          legacy_keycloak_git_provider_id: null,
           named_secret: "AZURE_DEVOPS_TOKEN",
           attribute_mapping: {},
         }),
@@ -494,6 +568,50 @@ describe("Super Admin Auth Providers page", () => {
     expect(params.icon).toContain("<svg");
     expect(params.icon).not.toContain("currentColor");
     expect(await screen.findByTestId("location")).toHaveTextContent("12");
+  });
+
+  it("creates a Jira DC provider that maps identity from /rest/api/2/myself", async () => {
+    const user = userEvent.setup();
+    const createAuthProvider = vi
+      .spyOn(authProvidersService, "createAuthProvider")
+      .mockResolvedValue({ ...GITHUB_PROVIDER, id: 13 });
+    renderAuthProvidersPage();
+    const dialog = await openCreateModal(user);
+
+    await selectProviderType(
+      user,
+      dialog,
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_JIRA_DC",
+    );
+    await user.click(
+      within(dialog).getByTestId("super-admin-auth-provider-create-submit"),
+    );
+
+    await waitFor(() =>
+      expect(createAuthProvider).toHaveBeenCalledExactlyOnceWith({
+        title: "Login with Jira DC",
+        is_idp: true,
+        icon: null,
+        enabled: false,
+        color: "#4c64e1",
+        allow_registration: true,
+        allow_match_by_email: true,
+        details: {
+          kind: "OAuthProviderDetails",
+          provider_type: "jira_dc",
+          client_id: "PLACEHOLDER",
+          authorization_url: "https://YOUR_DOMAIN/rest/oauth2/latest/authorize",
+          token_url: "https://YOUR_DOMAIN/rest/oauth2/latest/token",
+          userinfo_url: "https://YOUR_DOMAIN/rest/api/2/myself",
+          scopes: ["WRITE"],
+          permitted_drift_seconds: 60,
+          legacy_keycloak_git_provider_id: null,
+          named_secret: "JIRA_DC_TOKEN",
+          attribute_mapping: { sub: "key", email: "emailAddress" },
+        },
+      }),
+    );
+    expect(await screen.findByTestId("location")).toHaveTextContent("13");
   });
 
   it("creates a SAML provider with placeholder IdP values", async () => {
@@ -522,6 +640,7 @@ describe("Super Admin Auth Providers page", () => {
             kind: "SamlProviderDetails",
             idp_entity_id: "https://PLACEHOLDER.COM/SAML/entity",
             sso_url: "https://PLACEHOLDER.COM/SAML/sso",
+            attribute_mapping: { email: "email" },
             sp_private_key: null,
           }),
         }),
@@ -718,7 +837,7 @@ const OKTA_LOGIN: AuthProvider = {
     userinfo_url: "https://acme.okta.example/oauth2/v1/userinfo",
     scopes: ["openid", "email"],
     permitted_drift_seconds: 60,
-    legacy_keycloak_type: null,
+    legacy_keycloak_git_provider_id: null,
     named_secret: null,
     attribute_mapping: {},
   },
@@ -789,7 +908,7 @@ describe("Super Admin Auth Providers page without SSO in the license", () => {
     ).toHaveAttribute("href", "https://customercenter.openhands.dev");
   });
 
-  it("offers only git and password providers", async () => {
+  it("offers only git, Jira DC and password providers", async () => {
     const user = userEvent.setup();
     renderAuthProvidersPage();
     await waitForLicense();
@@ -803,10 +922,12 @@ describe("Super Admin Auth Providers page without SSO in the license", () => {
     );
     expect(options).toEqual([
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB",
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITHUB_ENTERPRISE",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_GITLAB",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_BITBUCKET_DATA_CENTER",
       "SUPER_ADMIN$AUTH_PROVIDER_PRESET_AZURE_DEVOPS",
+      "SUPER_ADMIN$AUTH_PROVIDER_PRESET_JIRA_DC",
       "SUPER_ADMIN$AUTH_PROVIDER_KIND_PASSWORD",
     ]);
   });

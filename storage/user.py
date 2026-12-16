@@ -46,6 +46,9 @@ class User(Base):
         DateTime(timezone=True), nullable=True
     )
     accepted_tos: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    gpc_observed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     first_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     enable_sound_notifications: Mapped[bool | None] = mapped_column(nullable=True)
@@ -61,9 +64,6 @@ class User(Base):
     disabled_skills: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     llm_profiles: Mapped[dict[str, Any] | None] = mapped_column(
         EncryptedJSON, nullable=True
-    )
-    onboarding_completed: Mapped[bool | None] = mapped_column(
-        nullable=True, default=False
     )
     # NULL inherits the deployment-wide daily sandbox limit.
     # Physical column keeps its legacy name: pods on images from before

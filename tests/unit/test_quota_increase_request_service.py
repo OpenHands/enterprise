@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
+import jwt
 import pytest
 from fastapi import HTTPException
 from pydantic import SecretStr
@@ -13,7 +14,6 @@ from server.services.quota_increase_request_service import (
     TOKEN_PURPOSE,
     QuotaIncreaseRequestService,
 )
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 USER_ID = str(uuid4())
 ORG_ID = uuid4()
@@ -45,7 +45,7 @@ async def test_create_request_rejects_free_email():
 @pytest.mark.asyncio
 async def test_create_request_rejects_too_high():
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         with pytest.raises(HTTPException) as exc_info:
@@ -63,7 +63,7 @@ async def test_create_request_caps_against_base_default_not_current_limit():
     (10x the base default), not 2000 (10x the current limit).
     """
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=200), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=200), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         with pytest.raises(HTTPException) as exc_info:
@@ -97,7 +97,7 @@ async def test_create_request_caps_against_the_effective_org_default():
 @pytest.mark.asyncio
 async def test_create_request_rejects_below_baseline():
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=20), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         with pytest.raises(HTTPException) as exc_info:
@@ -110,7 +110,7 @@ async def test_create_request_rejects_below_baseline():
 async def test_create_request_rejects_unlimited_user():
     """No deployment/org default configured means no increase flow."""
     session = AsyncMock()
-    session.scalar.side_effect = [make_user(daily_sandbox_limit=None), make_org()]
+    session.scalar.side_effect = [make_user(daily_sandbox_limit=None), make_org(), None]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', {'OH_DAILY_CONVERSATION_LIMIT': ''}):
         with pytest.raises(HTTPException) as exc_info:
@@ -133,6 +133,7 @@ async def test_create_request_rejects_recent_duplicate_pending():
     session.scalar.side_effect = [
         make_user(daily_sandbox_limit=20),
         make_org(),
+        None,  # instance settings: inherit deployment
         existing,
     ]
     service = QuotaIncreaseRequestService(session)
@@ -156,7 +157,7 @@ async def test_create_request_expires_stale_pending_and_creates_new():
         updated_at=datetime.now(UTC) - timedelta(hours=2),
     )
     user = make_user(daily_sandbox_limit=20)
-    session.scalar.side_effect = [user, make_org(), stale]
+    session.scalar.side_effect = [user, make_org(), None, stale]
     service = QuotaIncreaseRequestService(session)
     with patch.dict('os.environ', ENV_DEFAULT):
         result = await service.create_request(USER_ID, ORG_ID, 'user@acme.com', 100)
@@ -278,13 +279,18 @@ def test_verification_token_rejects_a_token_for_another_audience():
     assert exc_info.value.status_code == 400
 
 
-@pytest.mark.parametrize('purpose, accepted', [(TOKEN_PURPOSE, True), ('other', False)])
-def test_verification_token_minted_before_audiences(purpose, accepted):
-    token = mint_unscoped_jws_token(_JWT_SERVICE, {**_TOKEN_CLAIMS, 'purpose': purpose})
+def test_verification_token_rejects_a_token_without_an_audience():
+    key_id = _JWT_SERVICE.default_key_id
+    secret = _JWT_SERVICE.get_key(key_id).key.get_secret_value()
+    token = jwt.encode(
+        {**_TOKEN_CLAIMS, 'purpose': TOKEN_PURPOSE},
+        secret,
+        algorithm='HS256',
+        headers={'kid': key_id},
+    )
 
     with patch('storage.encrypt_utils.get_jwt_service', return_value=_JWT_SERVICE):
-        if accepted:
-            assert QuotaIncreaseRequestService.verify_token(token)['request_id'] == 1
-        else:
-            with pytest.raises(HTTPException):
-                QuotaIncreaseRequestService.verify_token(token)
+        with pytest.raises(HTTPException) as exc_info:
+            QuotaIncreaseRequestService.verify_token(token)
+
+    assert exc_info.value.status_code == 400

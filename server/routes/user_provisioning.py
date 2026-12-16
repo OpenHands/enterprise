@@ -138,7 +138,7 @@ from typing import Literal
 from uuid import UUID
 from uuid import UUID as parse_uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from keycloak.exceptions import KeycloakError
 from pydantic import BaseModel, EmailStr, Field, SecretStr
 from sqlalchemy import select
@@ -149,6 +149,12 @@ from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.auth.token_manager import TokenManager
 from server.licensing.limits import UserLimitReachedError, check_can_add_user
+from server.services.audit_service import (
+    CATEGORY_MEMBER,
+    TARGET_ORG_MEMBER,
+    USER_PROVISIONED,
+    record_audit_event,
+)
 from storage.api_key_store import ApiKeyStore
 from storage.database import a_session_maker
 from storage.org_member_store import OrgMemberStore
@@ -355,9 +361,6 @@ async def _set_user_provisioned_flags(user_id: str) -> None:
         user.email_verified = True
         user.accepted_tos = _utc_now_naive()
         user.user_consents_to_analytics = True
-        # Provisioned users skip the in-product onboarding form; the
-        # admin has already onboarded them out-of-band.
-        user.onboarding_completed = True
         await session.commit()
 
 
@@ -383,6 +386,7 @@ def _is_keycloak_user_exists_error(error: KeycloakError) -> bool:
     status_code=status.HTTP_201_CREATED,
 )
 async def provision_user(
+    request: Request,
     body: ProvisionUserRequest,
     response: Response,
     caller_user_id: str = Depends(require_permission(Permission.PROVISION_USER)),
@@ -890,6 +894,19 @@ async def provision_user(
     # the response with ``kc_user_id is None`` would be a logic bug.
     assert kc_user_id is not None
     final_kc_user_id: str = kc_user_id
+    # A re-provision adds no user and no membership: there is nothing to record.
+    if action != 'reprovisioned':
+        await record_audit_event(
+            request,
+            user_id=caller_user_id,
+            org_id=target_org_id,
+            action=USER_PROVISIONED,
+            category=CATEGORY_MEMBER,
+            target_type=TARGET_ORG_MEMBER,
+            target_id=final_kc_user_id,
+            target_name=email,
+            changes=[{'field': 'role', 'old': None, 'new': provisioned_role}],
+        )
     return ProvisionUserResponse(
         email=email,
         # Only set on a true first-time create — the existing

@@ -5,7 +5,11 @@ import type {
   AgentProfileScope,
 } from "#/api/agent-profiles-service/agent-profiles-service.api";
 import type { ACPProviderConfig } from "#/api/option-service/option.types";
-import type { SettingsFieldSchema, SettingsSchema } from "#/types/settings";
+import type {
+  SandboxGroupingStrategy,
+  SettingsFieldSchema,
+  SettingsSchema,
+} from "#/types/settings";
 import { CUSTOM_PRESET, detectPreset } from "#/utils/acp-agent-form";
 import {
   coerceFieldValue,
@@ -83,6 +87,31 @@ export interface AgentProfileFormState {
   /** Shell string shown in the ACP command textarea. */
   acpCommandText: string;
   acpModel: string;
+  /** ``sandbox.spec_id``; ``null`` = the deployment default image. */
+  sandboxSpecId: string | null;
+  /** ``sandbox_grouping_strategy``, as one of the two options offered. */
+  sandboxGroupingStrategy: SandboxOption;
+}
+
+/**
+ * The two sandbox options a profile offers: a new sandbox (the default), or a
+ * new workspace in an existing sandbox.
+ */
+export type SandboxOption = Extract<
+  SandboxGroupingStrategy,
+  "NO_GROUPING" | "GROUP_BY_NEWEST"
+>;
+
+/**
+ * The option a stored strategy means. A profile that has not chosen starts a
+ * new sandbox; any strategy that shared sandboxes is the sharing option.
+ */
+export function sandboxOptionFromStrategy(
+  strategy: SandboxGroupingStrategy | null | undefined,
+): SandboxOption {
+  return strategy && strategy !== "NO_GROUPING"
+    ? "GROUP_BY_NEWEST"
+    : "NO_GROUPING";
 }
 
 export interface AgentProfileFormDeps {
@@ -130,6 +159,8 @@ export function newAgentProfileFormState(
     disabledSkills: [],
     acpCommandText: "",
     acpModel: "",
+    sandboxSpecId: null,
+    sandboxGroupingStrategy: "NO_GROUPING",
   };
 }
 
@@ -164,6 +195,10 @@ export function agentProfileFormStateFromProfile(
     mcpSelected: mcp.selected,
     secretsMode: secrets.mode,
     secretsSelected: secrets.selected,
+    sandboxSpecId: profile.sandbox?.spec_id ?? null,
+    sandboxGroupingStrategy: sandboxOptionFromStrategy(
+      profile.sandbox_grouping_strategy,
+    ),
   };
 
   if (profile.agent_kind === "acp") {
@@ -279,6 +314,7 @@ export function buildAgentProfileSaveInput(
     mcpServerRefs = [];
   }
   const secretRefs = scopeRefs(state.secretsMode, state.secretsSelected);
+  const sandbox = state.sandboxSpecId ? { spec_id: state.sandboxSpecId } : null;
 
   if (state.agentKind === "acp") {
     const tokens = tokenizeCommand(state.acpCommandText);
@@ -300,6 +336,8 @@ export function buildAgentProfileSaveInput(
       acp_model: state.acpModel.trim() || null,
       mcp_server_refs: mcpServerRefs,
       secret_refs: secretRefs,
+      sandbox,
+      sandbox_grouping_strategy: state.sandboxGroupingStrategy,
     };
   }
 
@@ -322,6 +360,8 @@ export function buildAgentProfileSaveInput(
           ),
     mcp_server_refs: mcpServerRefs,
     secret_refs: secretRefs,
+    sandbox,
+    sandbox_grouping_strategy: state.sandboxGroupingStrategy,
     // One of the two carries the text; the other is cleared so a mode
     // switch never leaves both set.
     system_message_suffix:

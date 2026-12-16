@@ -3,8 +3,9 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
+from enum import Enum
 from types import MappingProxyType
-from typing import cast
+from typing import Any, TypedDict, cast
 from urllib.parse import quote
 
 from pydantic import (
@@ -43,12 +44,21 @@ from openhands.app_server.integrations.service_types import (
 )
 from openhands.app_server.utils.auth import looks_like_jwt
 from openhands.app_server.utils.logger import openhands_logger as logger
+from openhands.sdk.secret import StaticSecret
+
+
+class GitRepositoryAccessError(Exception):
+    """The repository could not be resolved with the available provider tokens."""
 
 
 class ProviderToken(BaseModel):
     token: SecretStr | None = Field(default=None)
     user_id: str | None = Field(default=None)
     host: str | None = Field(default=None)
+    # Resolved fresh by the app server on each request (a service account's
+    # admin-managed connection): never embedded in a Git URL, and never refreshed
+    # through the linked-account token stores, which hold nothing for it.
+    managed: bool = Field(default=False, exclude=True)
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -74,9 +84,108 @@ class ProviderToken(BaseModel):
             raise ValueError('Unsupported Provider token type')
 
 
+class CustomSecretScope(str, Enum):
+    """Scope of a custom secret — personal or org-shared.
+
+    Lives here (rather than in ``secrets.secrets_models``) so ``CustomSecret``
+    can carry it without the two modules importing each other;
+    ``secrets_models`` re-exports it for existing callers.
+    """
+
+    PERSONAL = 'personal'
+    ORGANIZATION = 'organization'
+
+
+class SecretDelivery(str, Enum):
+    """How a custom secret reaches a sandbox.
+
+    ``DIRECT``: the value is delivered to the sandbox. ``PROXY``: the sandbox
+    gets a placeholder, and the secret proxy swaps it for the value on requests
+    to the secret's approved hosts.
+    """
+
+    DIRECT = 'direct'
+    PROXY = 'proxy'
+
+
+# Guidance surfaced to the agent above each scope group in ``<CUSTOM_SECRETS>``
+# (via the SDK's ``scope`` / ``scope_description`` fields). The agent uses these
+# to decide whose identity a secret represents before acting with it.
+PERSONAL_SCOPE_DESCRIPTION = (
+    "The user's own credentials. Actions are attributed to the user and "
+    "limited to the user's permissions. Use these when acting on the user's "
+    'behalf.'
+)
+ORGANIZATION_SCOPE_DESCRIPTION = (
+    'Shared service-account credentials provided by the organization. Actions '
+    'are attributed to the shared account, not the user, and may have '
+    'different permissions. Use these only when the task calls for the shared '
+    'identity (for example team automation) or no personal credential fits, '
+    'and tell the user when you do.'
+)
+
+
+class SecretScopeFields(TypedDict):
+    """Kwargs that group a secret under a scope on the SDK ``SecretSource``.
+
+    A ``TypedDict`` (not ``dict[str, str]``) so mypy checks the keys against
+    ``StaticSecret`` / ``LookupSecret``: a misspelled key fails at the call
+    site instead of being silently dropped by the SDK's ``extra=ignore``.
+    """
+
+    scope: str
+    scope_description: str
+
+
+_SCOPE_DESCRIPTIONS: dict[CustomSecretScope, str] = {
+    CustomSecretScope.PERSONAL: PERSONAL_SCOPE_DESCRIPTION,
+    CustomSecretScope.ORGANIZATION: ORGANIZATION_SCOPE_DESCRIPTION,
+}
+
+
+def scope_description_for(scope: CustomSecretScope) -> str:
+    """Return the agent-facing guidance for ``scope``."""
+    return _SCOPE_DESCRIPTIONS[scope]
+
+
+def secret_scope_fields(scope: CustomSecretScope) -> SecretScopeFields:
+    """SDK ``SecretSource`` kwargs that group a secret under ``scope``.
+
+    Spread into ``StaticSecret`` / ``LookupSecret`` construction so every
+    advertised secret declares whose identity it is.
+    """
+    return {
+        'scope': scope.value,
+        'scope_description': scope_description_for(scope),
+    }
+
+
+def custom_secret_to_static(secret: CustomSecret) -> StaticSecret:
+    """The SDK ``StaticSecret`` advertising ``secret`` to the agent.
+
+    Single conversion shared by every path that forwards custom secrets
+    (``AuthUserContext.get_secrets``, ``ResolverUserContext.get_secrets``),
+    so a later change to one cannot quietly miss the other.
+    """
+    return StaticSecret(
+        value=secret.secret,
+        description=secret.description if secret.description else None,
+        **secret_scope_fields(secret.scope),
+    )
+
+
 class CustomSecret(BaseModel):
     secret: SecretStr = Field(default_factory=lambda: SecretStr(''))
     description: str = Field(default='')
+    # Whose identity this secret is. Runtime-only: derived from
+    # ``is_org_shared`` when secrets are loaded, never persisted back (the
+    # store serializer reads only ``secret`` and ``description``).
+    scope: CustomSecretScope = CustomSecretScope.PERSONAL
+    # How the secret reaches a sandbox and, for ``PROXY``, the hosts the secret
+    # proxy may send the value to. Like ``scope``, not part of the serialized
+    # secret: only the SaaS secrets store reads and writes them.
+    delivery: SecretDelivery = SecretDelivery.DIRECT
+    proxy_hosts: tuple[str, ...] = ()
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -84,14 +193,28 @@ class CustomSecret(BaseModel):
     )
 
     @classmethod
-    def from_value(cls, secret_value: CustomSecret | dict[str, str]) -> CustomSecret:
+    def from_value(cls, secret_value: CustomSecret | dict[str, Any]) -> CustomSecret:
         """Factory method to create a ProviderToken from various input types"""
         if isinstance(secret_value, CustomSecret):
             return secret_value
         elif isinstance(secret_value, dict):
             secret = secret_value.get('secret', '')
             description = secret_value.get('description') or ''
-            return cls(secret=SecretStr(secret), description=description)
+            scope_value = secret_value.get('scope')
+            scope = (
+                CustomSecretScope(scope_value)
+                if scope_value
+                else CustomSecretScope.PERSONAL
+            )
+            return cls(
+                secret=SecretStr(secret),
+                description=description,
+                scope=scope,
+                delivery=SecretDelivery(
+                    secret_value.get('delivery') or SecretDelivery.DIRECT
+                ),
+                proxy_hosts=tuple(secret_value.get('proxy_hosts') or ()),
+            )
 
         else:
             raise ValueError('Unsupport Provider token type')
@@ -117,6 +240,7 @@ class ProviderHandler:
         external_auth_id: str | None = None,
         external_auth_token: SecretStr | None = None,
         external_token_manager: bool = False,
+        auth_provider_ids: Mapping[ProviderType, int] | None = None,
     ):
         if not isinstance(provider_tokens, MappingProxyType):
             raise TypeError(
@@ -136,6 +260,9 @@ class ProviderHandler:
         self.external_auth_token = external_auth_token
         self.external_token_manager = external_token_manager
         self._provider_tokens = provider_tokens
+        # The connected provider (an auth_providers id) each type's token came
+        # from, for the types whose token was picked by id.
+        self.auth_provider_ids = dict(auth_provider_ids or {})
 
     @property
     def provider_tokens(self) -> PROVIDER_TOKEN_TYPE:
@@ -146,7 +273,7 @@ class ProviderHandler:
         """Helper method to instantiate a service for a given provider"""
         token = self.provider_tokens[provider]
         service_class = self.service_class_map[provider]
-        return service_class(
+        service = service_class(
             user_id=token.user_id,
             external_auth_id=self.external_auth_id,
             external_auth_token=self.external_auth_token,
@@ -154,6 +281,12 @@ class ProviderHandler:
             external_token_manager=self.external_token_manager,
             base_domain=token.host,
         )
+        auth_provider_id = self.auth_provider_ids.get(provider)
+        if auth_provider_id is not None:
+            # So a token refresh re-reads this provider's token, not the newest
+            # one of its type.
+            service.auth_provider_id = auth_provider_id
+        return service
 
     async def get_user(self) -> User:
         """Get user information from the first available provider."""
@@ -278,13 +411,21 @@ class ProviderHandler:
 
         return all_repos
 
-    async def get_suggested_tasks(self) -> list[SuggestedTask]:
-        """Get suggested tasks from providers"""
+    async def get_suggested_tasks(
+        self, selected_provider: ProviderType | None = None
+    ) -> list[SuggestedTask]:
+        """Get suggested tasks from providers, or from ``selected_provider`` only"""
         tasks: list[SuggestedTask] = []
         for provider in self.provider_tokens:
+            if selected_provider is not None and provider != selected_provider:
+                continue
             try:
                 service = self.get_service(provider)
                 service_repos = await service.get_suggested_tasks()
+                auth_provider_id = self.auth_provider_ids.get(provider)
+                if auth_provider_id is not None:
+                    for task in service_repos:
+                        task.git_provider_id = auth_provider_id
                 tasks.extend(service_repos)
             except Exception as e:
                 logger.warning(f'Error fetching repos from {provider}: {e}')
@@ -539,7 +680,7 @@ class ProviderHandler:
                     repo_name
                 )
             except Exception:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
         else:
@@ -548,10 +689,20 @@ class ProviderHandler:
                     repo_name, is_optional=is_optional
                 )
             except AuthenticationError:
-                raise Exception(
+                raise GitRepositoryAccessError(
                     'Git provider authentication issue when getting remote URL'
                 )
 
+        return await self.get_authenticated_git_url_for_repository(repository)
+
+    async def get_authenticated_git_url_for_repository(
+        self, repository: Repository
+    ) -> str:
+        """Get an authenticated git URL for an already resolved repository.
+
+        Built for ``repository``'s own provider and canonical name, so a caller
+        that resolved the repository knows exactly which one the URL fetches.
+        """
         provider = repository.git_provider
         repo_name = repository.full_name
 
@@ -559,9 +710,24 @@ class ProviderHandler:
 
         # Try to use token if available, otherwise use public URL
         if self.provider_tokens and provider in self.provider_tokens:
-            git_token = self.provider_tokens[provider].token
+            provider_token = self.provider_tokens[provider]
+            git_token = provider_token.token
             if git_token:
                 token_value = git_token.get_secret_value()
+                if provider_token.managed:
+                    if provider == ProviderType.GITHUB:
+                        return f'{protocol}://{domain}/{repo_name}.git'
+                    if provider == ProviderType.BITBUCKET_DATA_CENTER:
+                        project, repo_slug = (
+                            repo_name.split('/', 1)
+                            if '/' in repo_name
+                            else (repo_name, repo_name)
+                        )
+                        scm_path = f'scm/{project.lower()}/{repo_slug}.git'
+                        return f'{protocol}://{domain}/{scm_path}'
+                    raise ValueError(
+                        f'Credential-free Git URLs are unsupported for {provider.value}'
+                    )
                 if provider == ProviderType.GITLAB:
                     remote_url = (
                         f'{protocol}://oauth2:{token_value}@{domain}/{repo_name}.git'

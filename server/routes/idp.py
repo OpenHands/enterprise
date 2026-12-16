@@ -58,9 +58,12 @@ bootstrap super admin exists, every *subsequent* account is created
 out-of-band, and any account's password can be reset the same way: a super
 admin calls ``POST /api/idp/signup-links`` (gated by the instance-level
 ``CREATE_SIGNUP_LINK`` permission) to mint a link naming a target email and
-a ``role`` to grant, carried as a signed, 72-hour-expiring JWT — no
-server-side state, so there is nothing to revoke or clean up, and no
-password ever passes through the admin. The recipient follows the link to
+a ``role`` to grant, carried as a signed, ``SIGNUP_LINK_EXPIRY_HOURS``-hour
+JWT — no server-side state, so there is nothing to clean up, and no
+password ever passes through the admin. A link works once: it names the
+credential state of the account when it was minted (see
+``_credential_state``), and setting the password changes that state. The
+recipient follows the link to
 ``GET``/``POST /oauth/idp/invite``, which verifies the token and lets them
 choose their own password before logging in. If the email belongs to an
 existing account, this **resets that account's password** (even if it
@@ -75,19 +78,22 @@ grants the same cross-organization ``user.role_id`` the minting caller
 itself holds — see ``server.routes.super_admins``). See the "admin-issued
 sign-up links" section below for the full design.
 
-When no integrated-IDP row exists (``ENABLE_INTEGRATED_IDP`` was unset or the
-deployment is cloud when migration 179 ran), every route in this module
-returns ``404``.
+When no integrated-IDP row exists (``ENABLE_INTEGRATED_IDP`` was unset when
+migration 179 ran, or an admin later removed/disabled the row), every route in
+this module returns ``404``. On cloud, the first-admin bootstrap form is
+suppressed even when the row exists; cloud password login is intended for
+super-admin-created users only.
 
 **This IDP is not a substitute for a real identity provider** (no rate
 limiting, no email verification, no self-service "forgot password" flow —
-only the admin-issued link above, no MFA). It must never be enabled on
-cloud (``app.all-hands.dev``) or any deployment where security matters —
-migration 179 refuses to seed its row there even if the env var is set.
+only the admin-issued link above, no MFA). Keep production exposure narrow,
+for example with ``PasswordProviderDetails.permitted_email_patterns`` and
+super-admin-created accounts rather than open self-service signup.
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
 import uuid
 from dataclasses import dataclass
@@ -95,15 +101,17 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 
 import jwt as pyjwt
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.settings.settings_models import agent_llm
 from openhands.app_server.user_auth import get_user_id, reject_service_account
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, authorize_permission
+from server.auth.constants import SUPER_ADMIN_EMAILS
+from server.auth.integrated_idp_identity import derive_idp_user_id
 from server.auth.oauth_v2_refresh import (
     create_oauth_v2_cookie_payload,
     sign_oauth_v2_cookie,
@@ -113,10 +121,13 @@ from server.auth.password_hashing import (
     hash_password,
     verify_password,
 )
+from server.auth.terms_of_service import has_accepted_current_tos
 from server.constants import (
+    DEPLOYMENT_MODE,
     ROLE_ADMIN,
     ROLE_MEMBER,
     ROLE_OWNER,
+    SIGNUP_LINK_EXPIRY_HOURS,
 )
 from server.licensing.limits import UserLimitReachedError, check_can_add_user
 from server.routes.org_invitation_models import (
@@ -124,6 +135,20 @@ from server.routes.org_invitation_models import (
     InvitationExpiredError,
     InvitationInvalidError,
     UserAlreadyMemberError,
+)
+from server.services.audit_service import (
+    AUTH_LOGIN_SUCCEEDED,
+    AUTH_PASSWORD_SET,
+    record_auth_event,
+    record_default_org_change,
+    record_invitation_accepted,
+    record_member_joined,
+    record_sign_in_refused,
+)
+from server.services.integrated_idp_user_service import (
+    IntegratedIdpUserConflictError,
+    IntegratedIdpUserDisabledError,
+    create_or_update_integrated_idp_password_user,
 )
 from server.services.org_invitation_service import OrgInvitationService
 from server.utils.rate_limit_utils import (
@@ -136,13 +161,13 @@ from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import PasswordProviderDetails
 from storage.auth_provider_store import AuthProviderStore
 from storage.auth_provider_user_store import AuthProviderUserStore
-from storage.default_org_service import DefaultOrgBootstrapService
+from storage.default_org_service import DefaultOrgBootstrapService, MembershipOutcome
 from storage.org_member_store import OrgMemberStore
 from storage.org_service import OrgService
 from storage.org_store import OrgStore
 from storage.role_store import RoleStore
 from storage.user import User
-from storage.user_store import UserStore
+from storage.user_store import UserStore, is_super_admin_email
 
 idp_router = APIRouter(prefix='/oauth', tags=['IDP'])
 
@@ -159,12 +184,6 @@ IDP_SIGNUP_PATH = 'idp/signup'
 # the token and claims/creates the account. See "admin-issued sign-up links"
 # section below for the full design.
 IDP_INVITE_PATH = 'idp/invite'
-
-# How long an admin-issued sign-up link (``IDP_INVITE_PATH``) remains valid.
-# Encoded as the JWT's ``exp`` claim by ``_create_signup_link_token`` —
-# verification (``JwtService.verify_jws_token``) rejects the token outright
-# once this elapses, so there is no separate expiry check to get wrong.
-SIGNUP_LINK_EXPIRY_HOURS = 72
 
 # ``purpose`` claim embedded in sign-up link tokens, checked by
 # ``_verify_signup_link_token`` so a token minted for some other purpose
@@ -186,23 +205,6 @@ _SIGNUP_LINK_ORG_ROLES = frozenset({ROLE_MEMBER, ROLE_ADMIN, ROLE_OWNER})
 # Every ``role`` value ``POST /api/idp/signup-links`` accepts.
 _SIGNUP_LINK_ROLES = _SIGNUP_LINK_ORG_ROLES | {_SIGNUP_LINK_ROLE_SUPERADMIN}
 
-# Fixed namespace for deterministic user-id derivation from email. Required
-# by ``UserStore.create_user``'s identity-preservation contract: ``User.id``
-# must be stable across calls for the same external identity (there is no
-# Keycloak ``sub`` for the dev IDP, so the email itself fills that role).
-_IDP_NAMESPACE = uuid.UUID('a1b2c3d4-e5f6-7890-abcd-ef1234567890')
-
-
-def derive_idp_user_id(email: str) -> str:
-    """Derive a deterministic UUID from an email address.
-
-    Uses ``uuid.uuid5`` (SHA-1 based) so the same email always maps to the
-    same user id. The email is lower-cased and stripped before hashing so
-    ``Alice@Example.COM`` and ``alice@example.com`` resolve to the same user.
-    """
-    normalized = email.strip().lower()
-    return str(uuid.uuid5(_IDP_NAMESPACE, normalized))
-
 
 @dataclass(frozen=True)
 class SignupLinkPayload:
@@ -220,6 +222,31 @@ class SignupLinkPayload:
     # password (``idp_invite_accept``). Such links never carry an ``org_id``
     # -- the invitation holds the org and role.
     invitation_token: str | None = None
+    # ``_credential_state`` of the account when the link was minted. ``None``
+    # for links minted before this claim existed, which are not checked.
+    credential_state: str | None = None
+
+
+# ``_credential_state`` values for an email with no account and for an account
+# that has no password yet; any other value fingerprints a password hash.
+_CREDENTIAL_STATE_NO_ACCOUNT = 'new'
+_CREDENTIAL_STATE_NO_PASSWORD = 'nopw'
+
+
+def _credential_state(user: User | None) -> str:
+    """What a sign-up link has to find to still be valid.
+
+    Embedded in the link as the ``sv`` claim when it is minted and compared
+    when it is used (the scheme of Django's password-reset tokens). Setting a
+    password changes the account's state, so the link that did it, and every
+    other link minted for the same account earlier, stop working without any
+    server-side record of used links.
+    """
+    if user is None:
+        return _CREDENTIAL_STATE_NO_ACCOUNT
+    if user.password_hash is None:
+        return _CREDENTIAL_STATE_NO_PASSWORD
+    return hashlib.sha256(user.password_hash.encode()).hexdigest()[:32]
 
 
 def _create_signup_link_token(
@@ -227,6 +254,9 @@ def _create_signup_link_token(
     org_id: uuid.UUID | None = None,
     role: str = ROLE_MEMBER,
     invitation_token: str | None = None,
+    *,
+    credential_state: str,
+    expires_in: timedelta = timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS),
 ) -> str:
     """Sign a JWT for an admin-issued sign-up link.
 
@@ -236,8 +266,9 @@ def _create_signup_link_token(
     super-admin role instead), and a ``purpose`` claim, plus the standard
     ``iat``/``exp`` claims added by ``JwtService.create_jws_token``.
     ``invitation_token`` ties a link minted for an organization invitation
-    to that invitation (see ``SignupLinkPayload``).
-    Expires after ``SIGNUP_LINK_EXPIRY_HOURS`` — enforced by
+    to that invitation (see ``SignupLinkPayload``). ``credential_state`` is
+    the ``_credential_state`` of the account the link is for.
+    Expires after ``expires_in`` — enforced by
     ``JwtService.verify_jws_token`` (via the underlying ``jwt.decode``),
     not by any separate check here.
     """
@@ -247,6 +278,7 @@ def _create_signup_link_token(
         'purpose': _SIGNUP_LINK_PURPOSE,
         'email': email,
         'role': role,
+        'sv': credential_state,
     }
     if org_id is not None:
         payload['org_id'] = str(org_id)
@@ -254,7 +286,7 @@ def _create_signup_link_token(
         payload['invitation_token'] = invitation_token
     return get_jwt_service().create_jws_token(
         payload,
-        expires_in=timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS),
+        expires_in=expires_in,
         audience=JwtAudience.SIGNUP_LINK,
     )
 
@@ -278,8 +310,6 @@ def _verify_signup_link_token(token: str) -> SignupLinkPayload:
         payload = get_jwt_service().verify_jws_token(
             token,
             audience=JwtAudience.SIGNUP_LINK,
-            # TODO(OHE-3812): remove after 2026-12-15, see JwtService.verify_jws_token.
-            accept_unscoped=lambda p: p.get('purpose') == _SIGNUP_LINK_PURPOSE,
         )
     except (ValueError, pyjwt.InvalidTokenError) as exc:
         raise ValueError('Invalid or expired sign-up link') from exc
@@ -305,11 +335,24 @@ def _verify_signup_link_token(token: str) -> SignupLinkPayload:
     if invitation_token is not None and not isinstance(invitation_token, str):
         raise ValueError('Invalid sign-up link')
 
+    credential_state = payload.get('sv')
+    if credential_state is not None and not isinstance(credential_state, str):
+        raise ValueError('Invalid sign-up link')
+
     return SignupLinkPayload(
         email=email.strip().lower(),
         org_id=org_id,
         role=role,
         invitation_token=invitation_token,
+        credential_state=credential_state,
+    )
+
+
+def _signup_link_already_used(link: SignupLinkPayload, existing: User | None) -> bool:
+    """Whether the account no longer is what the link was minted for."""
+    return (
+        link.credential_state is not None
+        and link.credential_state != _credential_state(existing)
     )
 
 
@@ -368,6 +411,9 @@ _ERROR_MESSAGES = {
     'link_invalid': (
         'This sign-up link is invalid or has expired. '
         'Please ask an administrator for a new one.'
+    ),
+    'link_used': (
+        'This link has already been used. Please ask an administrator for a new one.'
     ),
     'user_limit_reached': 'This install has reached its license user limit.',
 }
@@ -498,7 +544,8 @@ def _render_form(
     return _FORM_HTML_TEMPLATE.format(
         mode_title='Create Admin Account' if is_signup else 'Sign In',
         description=(
-            'Create the first administrator account for this installation.'
+            'Create the first administrator account for this installation. '
+            'This is a new local account, separate from your Customer Center login.'
             if is_signup
             else 'Sign in to your OpenHands account.'
         ),
@@ -552,6 +599,13 @@ async def _require_idp_available() -> AuthProvider:
     return provider
 
 
+async def _should_offer_bootstrap_signup() -> bool:
+    """Whether the first-admin bootstrap form should be reachable."""
+    if DEPLOYMENT_MODE == 'cloud':
+        return False
+    return not await UserStore.has_super_admin_with_password()
+
+
 async def _find_existing_user(provider: AuthProvider, email: str) -> User | None:
     """Resolve the user behind a password-IDP identity (the normalized email).
 
@@ -598,13 +652,13 @@ async def idp_login_form(
     """Serve the email+password login form.
 
     Returns ``404`` if this IDP is not available (see ``is_idp_available``).
-    Redirects to the sign-up (bootstrap) page if no super admin can log in
-    with a password yet — there is nothing to log into until one is created
-    (or an existing passwordless super admin claims their account).
+    On self-hosted installs, redirects to the sign-up (bootstrap) page if no
+    super admin can log in with a password yet. Cloud always shows login so
+    admin-created password accounts can sign in without exposing admin creation.
     """
     await _require_idp_available()
     web_url = get_web_url(request)
-    if not await UserStore.has_super_admin_with_password():
+    if await _should_offer_bootstrap_signup():
         return _mode_redirect(web_url, mode='signup', redirect_url=redirect_url)
     html = _render_form(
         mode='login', web_url=web_url, redirect_url=redirect_url, error=error
@@ -630,7 +684,7 @@ async def idp_signup_form(
     """
     await _require_idp_available()
     web_url = get_web_url(request)
-    if await UserStore.has_super_admin_with_password():
+    if not await _should_offer_bootstrap_signup():
         return _mode_redirect(web_url, mode='login', redirect_url=redirect_url)
     html = _render_form(
         mode='signup', web_url=web_url, redirect_url=redirect_url, error=error
@@ -659,20 +713,25 @@ async def idp_login(
 ):
     """Verify email + password and complete the login.
 
-    Returns ``404`` if this IDP is not available. Redirects to the sign-up
-    (bootstrap) page if no super admin can log in with a password yet. On
-    invalid credentials, redirects back to the login form with an error
+    Returns ``404`` if this IDP is not available. On self-hosted installs,
+    redirects to the sign-up (bootstrap) page if no super admin can log in with
+    a password yet; cloud still attempts password login for admin-created
+    accounts. On invalid credentials, redirects back to the login form with an
+    error
     instead of failing the request outright — there is nothing sensitive to
     protect by distinguishing "no such account" from "wrong password" here.
     """
     provider = await _require_idp_available()
     web_url = get_web_url(request)
-    if not await UserStore.has_super_admin_with_password():
+    if await _should_offer_bootstrap_signup():
         return _mode_redirect(web_url, mode='signup', redirect_url=redirect_url)
     email_str = email.strip().lower()
 
     if not _email_permitted(provider, email_str):
         logger.info('idp:login_email_not_permitted', extra={'email': email_str})
+        await record_sign_in_refused(
+            request, provider.title, 'email_not_permitted', email=email_str
+        )
         return _form_redirect(
             web_url,
             mode='login',
@@ -688,11 +747,25 @@ async def idp_login(
         or not verify_password(password, user.password_hash)
     ):
         logger.info('idp:login_failed', extra={'email': email_str})
+        await record_sign_in_refused(
+            request,
+            provider.title,
+            'invalid_credentials',
+            user=user,
+            email=email_str,
+        )
         return _form_redirect(
             web_url,
             mode='login',
             error='invalid_credentials',
             redirect_url=redirect_url,
+        )
+
+    if user.is_disabled or user.deletion_pending:
+        # ``_complete_idp_login`` turns the account away. The refusal is
+        # recorded here, where the identity provider is at hand.
+        await record_sign_in_refused(
+            request, provider.title, 'account_disabled', user=user
         )
 
     return await _complete_idp_login(
@@ -728,10 +801,13 @@ async def idp_signup(
     new one, granting it the super-admin role too if it doesn't already hold
     it. Redirects back to the sign-up form with an error on a taken email
     (password already set), a too-short password, or a confirm-password
-    mismatch.
+    mismatch. When ``SUPER_ADMIN_EMAILS`` is set, only a listed email may
+    complete it.
     """
     provider = await _require_idp_available()
     web_url = get_web_url(request)
+    if DEPLOYMENT_MODE == 'cloud':
+        return _mode_redirect(web_url, mode='login', redirect_url=redirect_url)
     if await UserStore.has_super_admin_with_password():
         return _form_redirect(
             web_url,
@@ -741,7 +817,9 @@ async def idp_signup(
         )
     email_str = email.strip().lower()
 
-    if not _email_permitted(provider, email_str):
+    if not _email_permitted(provider, email_str) or (
+        SUPER_ADMIN_EMAILS and not is_super_admin_email(email_str)
+    ):
         return _form_redirect(
             web_url,
             mode='signup',
@@ -836,6 +914,7 @@ async def idp_signup(
         is_new_user=is_new_user,
         email=email_str,
         redirect_url=redirect_url,
+        password_set=True,
     )
 
 
@@ -849,15 +928,17 @@ async def idp_signup(
 # password exists, see the module docstring). This path carries no
 # server-side state of its own: the link *is* the credential, a signed JWT
 # (``_create_signup_link_token`` / ``_verify_signup_link_token``) naming the
-# target email and expiring after ``SIGNUP_LINK_EXPIRY_HOURS`` (72h).
+# target email and expiring after ``SIGNUP_LINK_EXPIRY_HOURS``.
 #
-# Unlike ``idp_signup``'s one-shot bootstrap guard, there is no "already
-# used" check here: if the named email belongs to an existing account, this
-# resets its password (whether or not it already had one) rather than
-# refusing — minting the link is itself the admin action that authorizes
-# the reset, and it's also this IDP's only password-reset path. A link is
-# therefore valid, and reusable, for its whole 72-hour window; nothing
-# tracks whether it's been used before.
+# If the named email belongs to an existing account, this resets its
+# password (whether or not it already had one) rather than refusing —
+# minting the link is itself the admin action that authorizes the reset, and
+# it's also this IDP's only password-reset path. A link works once: its
+# ``sv`` claim must still match the account's ``_credential_state``, and
+# setting the password changes it. The password write is a compare-and-swap
+# (``UserStore.set_password_hash_if_unchanged``), so two simultaneous uses of
+# one link cannot both succeed. Links minted before ``sv`` existed carry no
+# claim and are not checked.
 #
 # The token also names a ``role``. For an org-scoped role (``member`` /
 # ``admin`` / ``owner``), ``_ensure_org_membership`` adds the recipient to
@@ -879,7 +960,10 @@ def _invite_form_redirect(web_url: str, *, token: str, error: str) -> RedirectRe
 
 
 async def signup_link_url_for_invitation(
-    request: Request, email: str, invitation_token: str
+    request: Request,
+    email: str,
+    invitation_token: str,
+    invitation_expires_at: datetime,
 ) -> str | None:
     """URL of the set-password form for an organization invitation, or ``None``.
 
@@ -896,7 +980,9 @@ async def signup_link_url_for_invitation(
     is not available or ``email`` already belongs to an account: an existing
     user signs in with their password and the frontend accepts the
     invitation, and an invitation link must never double as a password
-    reset the way a super-admin-issued link does.
+    reset the way a super-admin-issued link does. The link never outlives the
+    invitation (``invitation_expires_at``, naive UTC): past that the invitation
+    could no longer be accepted, leaving an account with no membership.
     """
     provider = await _get_integrated_idp_provider()
     if provider is None:
@@ -906,7 +992,15 @@ async def signup_link_url_for_invitation(
         return None
     if await _find_existing_user(provider, email_str) is not None:
         return None
-    token = _create_signup_link_token(email_str, invitation_token=invitation_token)
+    remaining = invitation_expires_at - datetime.now(timezone.utc).replace(tzinfo=None)
+    if remaining <= timedelta(0):
+        return None
+    token = _create_signup_link_token(
+        email_str,
+        invitation_token=invitation_token,
+        credential_state=_CREDENTIAL_STATE_NO_ACCOUNT,
+        expires_in=min(timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS), remaining),
+    )
     return (
         f'{get_web_url(request)}/oauth/{IDP_INVITE_PATH}?{urlencode({"token": token})}'
     )
@@ -925,7 +1019,7 @@ async def idp_invite_form(
     valid token to carry forward, unlike the login/sign-up forms' error
     redirects.
     """
-    await _require_idp_available()
+    provider = await _require_idp_available()
     web_url = get_web_url(request)
     try:
         link = _verify_signup_link_token(token)
@@ -933,6 +1027,19 @@ async def idp_invite_form(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=_ERROR_MESSAGES['link_invalid'],
+        )
+    # An invitation link whose account already exists is handed over to the
+    # regular sign-in by ``idp_invite_accept``, so it still gets its form.
+    if (
+        link.credential_state is not None
+        and link.invitation_token is None
+        and _signup_link_already_used(
+            link, await _find_existing_user(provider, link.email)
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_ERROR_MESSAGES['link_used'],
         )
     html = _render_invite_form(
         web_url=web_url, token=token, email=link.email, error=error
@@ -1004,13 +1111,20 @@ async def idp_invite_accept(
             status_code=302,
         )
 
+    if _signup_link_already_used(link, existing):
+        logger.warning('idp:signup_link_replayed', extra={'email': email_str})
+        return _invite_form_redirect(web_url, token=token, error='link_used')
+
     hashed = hash_password(password)
 
     user: User | None
-    was_password_reset = False
+    credential_was_reset = False
     if existing is not None:
-        was_password_reset = existing.password_hash is not None
-        await _set_password_hash(str(existing.id), hashed)
+        credential_was_reset = existing.password_hash is not None
+        if not await _set_password_hash_if_unchanged(
+            str(existing.id), hashed, existing.password_hash
+        ):
+            return _invite_form_redirect(web_url, token=token, error='link_used')
         user = existing
         is_new_user = False
     else:
@@ -1031,19 +1145,20 @@ async def idp_invite_accept(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail='Failed to create user',
             )
-        await _set_password_hash(str(user.id), hashed)
+        if not await _set_password_hash_if_unchanged(str(user.id), hashed, None):
+            return _invite_form_redirect(web_url, token=token, error='link_used')
         is_new_user = True
 
-    # was_password_reset distinguishes "reset an existing password" from
+    # credential_was_reset distinguishes "reset an existing credential" from
     # "claimed a passwordless account" -- both leave is_new_user False, but
     # only the former is a security-relevant event worth being able to spot
-    # in logs (someone else's password just changed).
+    # in logs (someone else's credential just changed).
     logger.info(
         'idp:signup_link_accepted',
         extra={
             'user_id': str(user.id),
             'is_new_user': is_new_user,
-            'was_password_reset': was_password_reset,
+            'credential_was_reset': credential_was_reset,
         },
     )
 
@@ -1057,6 +1172,8 @@ async def idp_invite_accept(
         )
     elif link.org_id is not None:
         added = await _ensure_org_membership(link.org_id, user, link.role)
+        if added:
+            await record_member_joined(request, user, link.org_id, link.role)
         # Land the recipient in the org when still parked on their personal
         # workspace -- the same rule as ``_accept_invitation_for_new_user``.
         if added and user.current_org_id == user.id:
@@ -1064,7 +1181,9 @@ async def idp_invite_accept(
             user = await UserStore.get_user_by_id(str(user.id)) or user
 
     if link.invitation_token is not None:
-        user = await _accept_invitation_for_new_user(user, link.invitation_token)
+        user = await _accept_invitation_for_new_user(
+            request, user, link.invitation_token
+        )
 
     return await _complete_idp_login(
         request=request,
@@ -1072,10 +1191,13 @@ async def idp_invite_accept(
         is_new_user=is_new_user,
         email=email_str,
         redirect_url='',
+        password_set=True,
     )
 
 
-async def _accept_invitation_for_new_user(user: User, invitation_token: str) -> User:
+async def _accept_invitation_for_new_user(
+    request: Request, user: User, invitation_token: str
+) -> User:
     """Accept the organization invitation a sign-up link was minted from.
 
     Mirrors the invitation step of the Keycloak callback
@@ -1089,6 +1211,9 @@ async def _accept_invitation_for_new_user(user: User, invitation_token: str) -> 
     try:
         invitation = await OrgInvitationService.accept_invitation(
             invitation_token, user.id
+        )
+        await record_invitation_accepted(
+            request, str(user.id), invitation, signing_in=user
         )
         if user.current_org_id == user.id:
             await UserStore.update_current_org(str(user.id), invitation.org_id)
@@ -1208,6 +1333,22 @@ class SignupLinkResponse(BaseModel):
     role: str
 
 
+class CreatePasswordUserRequest(BaseModel):
+    """Body for ``POST /api/idp/password-users``."""
+
+    email: EmailStr
+    password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=256)
+    reset: bool = False
+
+
+class PasswordUserResponse(BaseModel):
+    """Result of creating or updating an integrated-IDP password user."""
+
+    email: str
+    user_id: str
+    created: bool
+
+
 def _idp_invite_router() -> APIRouter:
     """Router for the super-admin sign-up-link minting endpoint."""
     router = APIRouter(prefix='/api/idp', tags=['IDP'])
@@ -1225,7 +1366,7 @@ def _idp_invite_router() -> APIRouter:
         # Availability (404) is checked before authentication/permission so
         # the feature's existence leaks no information when disabled --
         # same ordering as the self-service password endpoints above.
-        await _require_idp_available()
+        provider = await _require_idp_available()
         if not user_id:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1258,16 +1399,22 @@ def _idp_invite_router() -> APIRouter:
                 )
 
         email_str = body.email.strip().lower()
+        existing = await _find_existing_user(provider, email_str)
         # A link for an existing account only resets its password, so only a
         # link for a new email needs a free seat.
-        if await UserStore.get_user_by_email(email_str) is None:
+        if existing is None:
             try:
                 await check_can_add_user()
             except UserLimitReachedError as e:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN, detail=str(e)
                 ) from e
-        token = _create_signup_link_token(email_str, org_id=body.org_id, role=body.role)
+        token = _create_signup_link_token(
+            email_str,
+            org_id=body.org_id,
+            role=body.role,
+            credential_state=_credential_state(existing),
+        )
         expires_at = datetime.now(timezone.utc) + timedelta(
             hours=SIGNUP_LINK_EXPIRY_HOURS
         )
@@ -1286,6 +1433,74 @@ def _idp_invite_router() -> APIRouter:
         )
         return SignupLinkResponse(url=url, expires_at=expires_at, role=body.role)
 
+    @router.post(
+        '/password-users',
+        response_model=PasswordUserResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(reject_service_account)],
+    )
+    async def create_password_user(
+        request: Request,
+        response: Response,
+        body: CreatePasswordUserRequest,
+        user_id: str | None = Depends(get_user_id),
+    ) -> PasswordUserResponse:
+        provider = await _require_idp_available()
+        if not user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail='Not authenticated',
+            )
+        await authorize_permission(request, user_id, Permission.CREATE_SIGNUP_LINK)
+
+        email_str = body.email.strip().lower()
+        if not _email_permitted(provider, email_str):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='Password login is not available for this email address.',
+            )
+
+        try:
+            result = await create_or_update_integrated_idp_password_user(
+                provider=provider,
+                email=email_str,
+                password=body.password,
+                reset_existing=body.reset,
+            )
+        except UserLimitReachedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)
+            ) from exc
+        except IntegratedIdpUserConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    'A user with this email already exists. Set reset=true to '
+                    'replace the existing integrated password.'
+                ),
+            ) from exc
+        except IntegratedIdpUserDisabledError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='Cannot set a password for a disabled account.',
+            ) from exc
+
+        if not result.created:
+            response.status_code = status.HTTP_200_OK
+        logger.info(
+            'idp:integrated_user_saved',
+            extra={
+                'caller_user_id': user_id,
+                'target_user_id': str(result.user.id),
+                'email': email_str,
+                'integrated_idp_user_created': result.created,
+                'credential_was_reset': result.credential_was_reset,
+            },
+        )
+        return PasswordUserResponse(
+            email=email_str, user_id=str(result.user.id), created=result.created
+        )
+
     return router
 
 
@@ -1302,11 +1517,14 @@ async def _complete_idp_login(
     is_new_user: bool,
     email: str,
     redirect_url: str,
+    password_set: bool = False,
 ) -> RedirectResponse:
     """Finish a successful dev IDP login/sign-up: TOS, org, analytics, cookie.
 
     Shared by ``idp_login`` (existing account) and ``idp_signup``
     (brand-new account) so both end up with identical post-auth behavior.
+    Pass ``password_set`` when the request also set the user's password: the
+    audit log records that here, once the user's organization is final.
     """
     if user.is_disabled or user.deletion_pending:
         return RedirectResponse(
@@ -1322,8 +1540,10 @@ async def _complete_idp_login(
             detail='Password login is not available',
         )
 
+    await UserStore.grant_super_admin_if_listed(user)
+
     user_id = str(user.id)
-    has_accepted_tos = user.accepted_tos is not None
+    has_accepted_tos = has_accepted_current_tos(user.accepted_tos)
 
     link_store = AuthProviderUserStore()
     if await link_store.get(provider.id, email) is None:
@@ -1339,9 +1559,18 @@ async def _complete_idp_login(
     # Apply default org bootstrap for new users (mirrors the Keycloak callback).
     if is_new_user:
         try:
-            user = await DefaultOrgBootstrapService.apply_for_user(
-                user, is_new_user=True
-            )
+            (
+                user,
+                default_org,
+                outcome,
+            ) = await DefaultOrgBootstrapService.apply_for_user(user, is_new_user=True)
+            if default_org and outcome is not MembershipOutcome.UNCHANGED:
+                await record_default_org_change(
+                    request,
+                    user,
+                    default_org,
+                    created=outcome is MembershipOutcome.CREATED,
+                )
         except Exception:
             logger.exception(
                 'idp:default_org_bootstrap_failed',
@@ -1362,13 +1591,13 @@ async def _complete_idp_login(
         from server.routes.auth import _get_post_auth_redirect
 
         # Same destination rules as the Keycloak callbacks: the first Super
-        # Admin's install wizard, then onboarding, then the requested page.
+        # Admin's install wizard, then the requested page.
         final_redirect_url = await _get_post_auth_redirect(
-            user_id, final_redirect_url, web_url, user
+            user_id, final_redirect_url, web_url
         )
     else:
         # Mirror oauth_v2_callback / saml_acs: detour through the TOS page
-        # when it hasn't been accepted yet. Onboarding/install-wizard
+        # when it hasn't been accepted yet. Install-wizard
         # redirects are deferred to ``/api/accept_tos`` (via
         # ``_get_post_auth_redirect``), which only runs once TOS is
         # actually accepted.
@@ -1389,6 +1618,11 @@ async def _complete_idp_login(
     logger.info(
         'idp:user_logged_in',
         extra={'user_id': user_id, 'is_new_user': is_new_user},
+    )
+    if password_set:
+        await record_auth_event(request, AUTH_PASSWORD_SET, user, signing_in=True)
+    await record_auth_event(
+        request, AUTH_LOGIN_SUCCEEDED, user, signing_in=True, provider=provider.title
     )
     return response
 
@@ -1514,6 +1748,7 @@ def _idp_password_router() -> APIRouter:
         await _set_password_hash(user_id, hash_password(body.new_password))
 
         logger.info('idp:password_set', extra={'user_id': user_id})
+        await record_auth_event(request, AUTH_PASSWORD_SET, user)
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={'message': 'Password updated'},
@@ -1567,19 +1802,16 @@ def _set_idp_cookie(
 
 async def _set_password_hash(user_id: str, password_hash: str) -> None:
     """Persist the Argon2id hash of a dev IDP account's password."""
-    from sqlalchemy import select
+    await UserStore.set_password_hash(user_id, password_hash)
 
-    from storage.database import a_session_maker
 
-    async with a_session_maker() as session:
-        result = await session.execute(
-            select(User).where(User.id == uuid.UUID(user_id))
-        )
-        user = result.scalar_one_or_none()
-        if user is None:
-            return
-        user.password_hash = password_hash
-        await session.commit()
+async def _set_password_hash_if_unchanged(
+    user_id: str, password_hash: str, expected_hash: str | None
+) -> bool:
+    """``_set_password_hash`` that does nothing if the hash was changed meanwhile."""
+    return await UserStore.set_password_hash_if_unchanged(
+        user_id, password_hash, expected_hash
+    )
 
 
 async def _record_signup_link_minted(email: str) -> None:
