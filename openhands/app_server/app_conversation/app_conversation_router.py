@@ -45,6 +45,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationUpdateRequest,
     AppSendMessageRequest,
     AppSendMessageResponse,
+    ConversationTrigger,
     GetHooksResponse,
     HookDefinitionResponse,
     HookEventResponse,
@@ -586,6 +587,7 @@ async def batch_get_app_conversations(
     ]
 
 
+@router.post('/brokered-automation')
 @router.post('')
 async def start_app_conversation(
     request: Request,
@@ -598,6 +600,52 @@ async def start_app_conversation(
         app_conversation_service_dependency
     ),
 ) -> AppConversationStartTask:
+    brokered_automation = start_request.brokered_automation
+    is_brokered_route = request.url.path.endswith('/brokered-automation')
+    if is_brokered_route != (brokered_automation is not None):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, 'Invalid brokered automation launch route'
+        )
+    if brokered_automation is not None:
+        from openhands.app_server.app_conversation.live_status_app_conversation_service import (
+            LiveStatusAppConversationService,
+        )
+        from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
+        from server.gitlab_relay.automation_attempt import (
+            AutomationAuthorizationRetired,
+            verify_attempt_bearer,
+        )
+        from server.routes.service import validate_service_api_key
+
+        if (
+            start_request.trigger != ConversationTrigger.AUTOMATION
+            or start_request.gitlab_broker is None
+            or not isinstance(
+                app_conversation_service, LiveStatusAppConversationService
+            )
+        ):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, 'Invalid brokered automation launch'
+            )
+        await validate_service_api_key(request.headers.get('X-Service-API-Key'))
+        user_id = await user_context.get_user_id()
+        org_id = await get_credential_org_id(user_context)
+        if user_id is None or org_id is None:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, 'Organization authorization required'
+            )
+        try:
+            await verify_attempt_bearer(
+                UUID(str(user_id)),
+                org_id,
+                brokered_automation.run_id,
+                request.headers.get('Authorization', ''),
+            )
+        except (ValueError, AutomationAuthorizationRetired):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, 'Run authorization refused'
+            ) from None
+
     await _validate_acp_start(start_request, user_context, secrets_store)
 
     # Because we are processing after the request finishes, keep the db connection open
@@ -606,7 +654,15 @@ async def start_app_conversation(
 
     try:
         """Start an app conversation start task and return it."""
-        async_iter = app_conversation_service.start_app_conversation(start_request)
+        if brokered_automation is not None:
+            assert isinstance(
+                app_conversation_service, LiveStatusAppConversationService
+            )
+            async_iter = app_conversation_service.start_app_conversation(
+                start_request, brokered_automation=brokered_automation
+            )
+        else:
+            async_iter = app_conversation_service.start_app_conversation(start_request)
         result = await anext(async_iter)
 
         # Analytics: conversation requested (V1)

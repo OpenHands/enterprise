@@ -576,7 +576,9 @@ async def test_start_app_conversation_returns_first_task_and_schedules_remainder
     service.start_app_conversation = MagicMock(return_value=tasks())
     user_context = MagicMock()
     user_context.get_user_id = AsyncMock(return_value=None)
-    request = SimpleNamespace(state=SimpleNamespace())
+    request = SimpleNamespace(
+        state=SimpleNamespace(), url=SimpleNamespace(path='/api/v1/app-conversations')
+    )
     db_session = AsyncMock()
     httpx_client = AsyncMock()
 
@@ -629,7 +631,10 @@ async def test_start_app_conversation_closes_resources_on_failure():
     ):
         with pytest.raises(RuntimeError, match='start failed'):
             await start_app_conversation(
-                SimpleNamespace(state=SimpleNamespace()),
+                SimpleNamespace(
+                    state=SimpleNamespace(),
+                    url=SimpleNamespace(path='/api/v1/app-conversations'),
+                ),
                 AppConversationStartRequest(),
                 MagicMock(),
                 MagicMock(),

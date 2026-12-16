@@ -51,6 +51,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartTask,
     AppConversationStartTaskStatus,
     AppConversationUpdateRequest,
+    BrokeredAutomationStart,
     ConversationTitleGeneration,
     ConversationTrigger,
     GitLabBrokerRequest,
@@ -1040,17 +1041,34 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         return conversations
 
     async def start_app_conversation(
-        self, request: AppConversationStartRequest
+        self,
+        request: AppConversationStartRequest,
+        *,
+        brokered_automation: BrokeredAutomationStart | None = None,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
-        async for task in self._start_app_conversation(request):
+        if brokered_automation is None:
+            start = self._start_app_conversation(request)
+        else:
+            start = self._start_app_conversation(
+                request, brokered_automation=brokered_automation
+            )
+        async for task in start:
             await self.app_conversation_start_task_service.save_app_conversation_start_task(
                 task
             )
             yield task
 
     async def _start_app_conversation(
-        self, request: AppConversationStartRequest
+        self,
+        request: AppConversationStartRequest,
+        *,
+        brokered_automation: BrokeredAutomationStart | None = None,
     ) -> AsyncGenerator[AppConversationStartTask, None]:
+        if request.brokered_automation is not None and brokered_automation is None:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                'Brokered launch requires the Automation service',
+            )
         # Create and yield the start task
         user_id = await self.user_context.get_user_id()
 
@@ -1098,11 +1116,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         await self._select_git_providers(request)
         # Refused before anything is allocated: a brokered GitLab choice that
         # cannot be honored, or direct GitLab where only brokered is allowed.
-        gitlab_broker_scope = (
-            await self._plan_gitlab_access(request)
-            if _gitlab_access_planning_needed(request)
-            else None
-        )
+        if brokered_automation is not None:
+            gitlab_broker_scope = await self._plan_gitlab_access(
+                request, brokered_automation=brokered_automation
+            )
+            request.plugins = [PluginSpec(source=brokered_automation.plugin_path)]
+        else:
+            gitlab_broker_scope = (
+                await self._plan_gitlab_access(request)
+                if _gitlab_access_planning_needed(request)
+                else None
+            )
 
         # Source and parent starts may have supplied a sandbox above. A brokered
         # launch always allocates a new one, even when a sandbox ID is present.
@@ -1349,7 +1373,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
 
             # Set up conversation id
-            conversation_id = request.conversation_id or uuid4()
+            conversation_id = (
+                brokered_automation.run_id
+                if brokered_automation is not None
+                else request.conversation_id or uuid4()
+            )
 
             # Setup working dir based on grouping
             sandbox_grouping_strategy = await self._get_sandbox_grouping_strategy(
@@ -1394,6 +1422,15 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 api_key=sandbox.session_api_key,
                 working_dir=working_dir,
             )
+            if brokered_automation is not None:
+                from server.gitlab_relay.automation_finish_plugin import (
+                    finish_plugin_files,
+                )
+
+                for dest, data in finish_plugin_files(
+                    brokered_automation.plugin_path
+                ).items():
+                    await remote_workspace.file_upload(data, dest)
             async for updated_task in self.run_setup_scripts(
                 task, sandbox, remote_workspace, agent_server_url, conversation_id
             ):
@@ -2345,6 +2382,46 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if await self.sandbox_spec_service.get_sandbox_spec(sandbox_spec_id) is None:
             raise sandbox_spec_unavailable(sandbox_spec_id)
 
+    async def _start_brokered_automation_sandbox(
+        self,
+        task: AppConversationStartTask,
+        sandbox_spec_id: str | None,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+    ) -> SandboxInfo:
+        from server.gitlab_relay.brokered_allocation import (
+            begin_brokered_allocation,
+            finish_brokered_allocation,
+            reclaim_brokered_allocation,
+        )
+
+        intent = task.request.brokered_automation
+        user_id = await self.user_context.get_user_id()
+        org_id = await get_credential_org_id(self.user_context)
+        assert intent is not None and user_id is not None and org_id is not None
+        assert isinstance(self.sandbox_service, RemoteSandboxService)
+        identity = intent.run_id, UUID(str(user_id)), org_id
+        sandbox_id = await begin_brokered_allocation(*identity)
+        started = False
+        try:
+            sandbox = await self.sandbox_service.start_sandbox(
+                sandbox_spec_id=sandbox_spec_id,
+                sandbox_id=sandbox_id,
+                started_by=SandboxStartedBy.APP_CONVERSATION,
+                profile_sandbox=profile_sandbox,
+                gitlab_access=SandboxGitLabAccess.BROKERED,
+                brokered_run_id=intent.run_id,
+            )
+            started = True
+        finally:
+            keep = await finish_brokered_allocation(*identity, started=started)
+        if not keep:
+            try:
+                await reclaim_brokered_allocation(*identity)
+            except Exception:
+                _logger.warning('Brokered Automation sandbox reclamation will retry')
+            raise SandboxError('The automation run ended while its sandbox started')
+        return sandbox
+
     async def _wait_for_sandbox_start(
         self,
         task: AppConversationStartTask,
@@ -2365,17 +2442,22 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 await self._require_selectable_sandbox_spec(requested_spec_id)
             if not isinstance(self.sandbox_service, RemoteSandboxService):
                 raise SandboxError('Brokered GitLab needs the Runtime API backend')
-            sandbox = await self.sandbox_service.start_sandbox(
-                sandbox_spec_id=requested_spec_id,
-                sandbox_id=(
-                    task.request.conversation_id.hex
-                    if task.request.conversation_id is not None
-                    else None
-                ),
-                started_by=SandboxStartedBy.APP_CONVERSATION,
-                profile_sandbox=profile_sandbox,
-                gitlab_access=SandboxGitLabAccess.BROKERED,
-            )
+            if task.request.brokered_automation is not None:
+                sandbox = await self._start_brokered_automation_sandbox(
+                    task, requested_spec_id, profile_sandbox
+                )
+            else:
+                sandbox = await self.sandbox_service.start_sandbox(
+                    sandbox_spec_id=requested_spec_id,
+                    sandbox_id=(
+                        task.request.conversation_id.hex
+                        if task.request.conversation_id is not None
+                        else None
+                    ),
+                    started_by=SandboxStartedBy.APP_CONVERSATION,
+                    profile_sandbox=profile_sandbox,
+                    gitlab_access=SandboxGitLabAccess.BROKERED,
+                )
             task.sandbox_from_warm_pool = sandbox.from_warm_pool
             task.sandbox_id = sandbox.id
         elif not task.request.sandbox_id:
@@ -3069,7 +3151,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
                 item.git_provider_id = item_selection.git_provider_id
 
-    async def _plan_gitlab_access(self, request: AppConversationStartRequest) -> Any:
+    async def _plan_gitlab_access(
+        self,
+        request: AppConversationStartRequest,
+        *,
+        brokered_automation: BrokeredAutomationStart | None = None,
+    ) -> Any:
         """Validate the start's GitLab access mode (OHE-4328).
 
         Returns the confirmed ``BrokeredScope`` of a brokered GitLab choice,
@@ -3089,6 +3176,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         try:
             org_id = await get_credential_org_id(self.user_context)
             if _requests_brokered_gitlab(request):
+                if brokered_automation is not None:
+                    return await plan_brokered_launch(
+                        request,
+                        self.user_context,
+                        org_id,
+                        brokered_automation=brokered_automation,
+                    )
                 return await plan_brokered_launch(request, self.user_context, org_id)
             if not is_broker_enforced_for_org(org_id):
                 return None
@@ -3133,7 +3227,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         base_url = gitlab_relay_base_url()
         if base_url is None:
             raise SandboxError('Brokered GitLab access is not available')
-        lease, _ = await mint_lease_for_current_pod(scope, sandbox_id, conversation_id)
+        if task.request.brokered_automation is not None:
+            lease, _ = await mint_lease_for_current_pod(
+                scope, sandbox_id, conversation_id, automation_attempt=True
+            )
+        else:
+            lease, _ = await mint_lease_for_current_pod(
+                scope, sandbox_id, conversation_id
+            )
         task._gitlab_relay_lease = lease
         task._gitlab_relay_url = relay_project_url(
             base_url, scope.project_id, scope.project_path

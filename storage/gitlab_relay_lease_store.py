@@ -51,7 +51,11 @@ class SandboxGitLabRecord:
 class GitLabRelayLeaseStore:
     @staticmethod
     async def mint(
-        scope: LeaseScope, pod_uid: str, ttl: timedelta
+        scope: LeaseScope,
+        pod_uid: str,
+        ttl: timedelta,
+        *,
+        automation_attempt: bool = False,
     ) -> tuple[str, GitLabRelayLease]:
         """Mint a lease for ``scope`` pinned to ``pod_uid``.
 
@@ -81,6 +85,14 @@ class GitLabRelayLeaseStore:
             expires_at=now + ttl,
         )
         async with a_session_maker() as session:
+            if automation_attempt:
+                from server.gitlab_relay.automation_attempt import (
+                    require_active_attempt,
+                )
+
+                await require_active_attempt(
+                    session, scope.user_id, scope.org_id, scope.conversation_id
+                )
             await session.execute(
                 update(GitLabRelayLease)
                 .where(

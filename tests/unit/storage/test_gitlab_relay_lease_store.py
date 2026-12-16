@@ -1,7 +1,7 @@
 """GitLab relay leases and the immutable sandbox GitLab mode, on PostgreSQL."""
 
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text, update
@@ -236,3 +236,267 @@ async def test_user_has_brokered_sandbox_in_one_credential_org(owner, add_sandbo
     assert not await GitLabRelayLeaseStore.user_has_brokered_sandbox(
         str(owner.id), credential_org_id=uuid.uuid4()
     )
+
+
+async def test_retirement_is_run_scoped_and_cannot_reopen(
+    async_session_maker, add_sandbox, owner, monkeypatch
+):
+    from server.gitlab_relay import automation_attempt
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    first = _scope(owner, await add_sandbox())
+    second = _scope(owner, await add_sandbox())
+    first_ids = first.user_id, first.org_id, first.conversation_id
+    second_ids = second.user_id, second.org_id, second.conversation_id
+    assert await automation_attempt.authorize_attempt(*first_ids)
+    assert await automation_attempt.authorize_attempt(*second_ids)
+    lease, _ = await GitLabRelayLeaseStore.mint(
+        first, 'first-pod', timedelta(minutes=1), automation_attempt=True
+    )
+    other_lease, _ = await GitLabRelayLeaseStore.mint(
+        second, 'second-pod', timedelta(minutes=1), automation_attempt=True
+    )
+
+    await automation_attempt.retire_attempt(*first_ids)
+    await automation_attempt.retire_attempt(*first_ids)
+
+    assert await GitLabRelayLeaseStore.get_active(lease) is None
+    assert await GitLabRelayLeaseStore.get_active(other_lease) is not None
+    with pytest.raises(automation_attempt.AutomationAuthorizationRetired):
+        await automation_attempt.authorize_attempt(*first_ids)
+    with pytest.raises(automation_attempt.AutomationAuthorizationRetired):
+        await GitLabRelayLeaseStore.mint(
+            first, 'replacement-pod', timedelta(minutes=1), automation_attempt=True
+        )
+
+
+async def test_retirement_before_launch_prevents_late_authorization(
+    async_session_maker, owner, monkeypatch
+):
+    from server.gitlab_relay import automation_attempt
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    ids = owner.id, owner.current_org_id, uuid.uuid4()
+    await automation_attempt.retire_attempt(*ids)
+    with pytest.raises(automation_attempt.AutomationAuthorizationRetired):
+        await automation_attempt.authorize_attempt(*ids)
+
+
+async def test_explicit_retirement_is_independent_of_replica_clocks(
+    async_session_maker, owner, monkeypatch
+):
+    from server.gitlab_relay import automation_attempt
+
+    class ReplicaClock(datetime):
+        current = datetime(2026, 12, 10, 12, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return (
+                cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+            )
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    monkeypatch.setattr(automation_attempt, 'datetime', ReplicaClock)
+    ids = owner.id, owner.current_org_id, uuid.uuid4()
+    await automation_attempt.authorize_attempt(*ids)
+    await automation_attempt.retire_attempt(*ids)
+
+    ReplicaClock.current -= timedelta(seconds=30)
+    with pytest.raises(automation_attempt.AutomationAuthorizationRetired):
+        await automation_attempt.authorize_attempt(*ids)
+    async with async_session_maker() as session, session.begin():
+        with pytest.raises(automation_attempt.AutomationAuthorizationRetired):
+            await automation_attempt.require_active_attempt(session, *ids)
+
+
+async def test_simultaneous_mint_and_retirement_leaves_no_active_lease(
+    async_session_maker, add_sandbox, owner, monkeypatch
+):
+    import asyncio
+
+    from server.gitlab_relay import automation_attempt
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    scope = _scope(owner, await add_sandbox())
+    ids = scope.user_id, scope.org_id, scope.conversation_id
+    await automation_attempt.authorize_attempt(*ids)
+
+    issuance, retired = await asyncio.gather(
+        GitLabRelayLeaseStore.mint(
+            scope, 'synthetic-pod', timedelta(minutes=1), automation_attempt=True
+        ),
+        automation_attempt.retire_attempt(*ids),
+        return_exceptions=True,
+    )
+
+    assert retired is None
+    if isinstance(issuance, tuple):
+        assert await GitLabRelayLeaseStore.get_active(issuance[0]) is None
+    else:
+        assert isinstance(issuance, automation_attempt.AutomationAuthorizationRetired)
+    with pytest.raises(automation_attempt.AutomationAuthorizationRetired):
+        await automation_attempt.authorize_attempt(*ids)
+
+
+async def test_brokered_allocation_reclaims_after_start_finishes(
+    async_session_maker, owner, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from server.gitlab_relay import automation_attempt, brokered_allocation
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    monkeypatch.setattr(brokered_allocation, 'a_session_maker', async_session_maker)
+    runtime_delete = AsyncMock(side_effect=[RuntimeError('fixture retry'), None])
+    monkeypatch.setattr(brokered_allocation, '_delete_bound_sandbox', runtime_delete)
+    run_id = uuid.uuid4()
+    user_id, org_id = owner.id, owner.current_org_id
+    assert await automation_attempt.authorize_attempt(user_id, org_id, run_id)
+    identity = run_id, user_id, org_id
+    sandbox_id = await brokered_allocation.begin_brokered_allocation(*identity)
+    async with async_session_maker() as session:
+        await brokered_allocation.mark_brokered_runtime_dispatch(
+            session, *identity, sandbox_id
+        )
+
+    with pytest.raises(brokered_allocation.BrokeredAllocationRefused):
+        await brokered_allocation.begin_brokered_allocation(*identity)
+    with pytest.raises(brokered_allocation.BrokeredReclaimPending):
+        await brokered_allocation.reclaim_brokered_allocation(*identity)
+    runtime_delete.assert_not_called()
+
+    assert not await brokered_allocation.finish_brokered_allocation(
+        *identity, started=True
+    )
+    with pytest.raises(RuntimeError, match='fixture retry'):
+        await brokered_allocation.reclaim_brokered_allocation(*identity)
+    await brokered_allocation.reclaim_brokered_allocation(*identity)
+    await brokered_allocation.reclaim_brokered_allocation(*identity)
+
+    assert runtime_delete.await_count == 2
+    assert runtime_delete.await_args.args == (sandbox_id, user_id, org_id)
+    assert runtime_delete.await_args.kwargs['require_presence'] is False
+
+
+async def test_reclaim_before_start_prevents_late_sandbox_reservation(
+    async_session_maker, owner, monkeypatch
+):
+    from server.gitlab_relay import automation_attempt, brokered_allocation
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    monkeypatch.setattr(brokered_allocation, 'a_session_maker', async_session_maker)
+    run_id = uuid.uuid4()
+    user_id, org_id = owner.id, owner.current_org_id
+    identity = run_id, user_id, org_id
+    await brokered_allocation.reclaim_brokered_allocation(*identity)
+    assert await automation_attempt.authorize_attempt(user_id, org_id, run_id)
+    with pytest.raises(brokered_allocation.BrokeredAllocationRefused):
+        await brokered_allocation.begin_brokered_allocation(*identity)
+
+
+async def test_uncertain_runtime_is_still_pending_after_an_absent_lookup(
+    async_session_maker, owner, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from server.gitlab_relay import automation_attempt, brokered_allocation
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    monkeypatch.setattr(brokered_allocation, 'a_session_maker', async_session_maker)
+    runtime_delete = AsyncMock(
+        side_effect=[brokered_allocation.BrokeredReclaimPending(), None]
+    )
+    monkeypatch.setattr(brokered_allocation, '_delete_bound_sandbox', runtime_delete)
+    run_id = uuid.uuid4()
+    user_id, org_id = owner.id, owner.current_org_id
+    identity = run_id, user_id, org_id
+    assert await automation_attempt.authorize_attempt(user_id, org_id, run_id)
+    sandbox_id = await brokered_allocation.begin_brokered_allocation(*identity)
+    async with async_session_maker() as session:
+        await brokered_allocation.mark_brokered_runtime_dispatch(
+            session, *identity, sandbox_id
+        )
+    assert not await brokered_allocation.finish_brokered_allocation(
+        *identity, started=False
+    )
+    with pytest.raises(brokered_allocation.BrokeredReclaimPending):
+        await brokered_allocation.reclaim_brokered_allocation(*identity)
+    await brokered_allocation.reclaim_brokered_allocation(*identity)
+    assert runtime_delete.await_count == 2
+    assert all(
+        call.kwargs['require_presence'] for call in runtime_delete.await_args_list
+    )
+
+
+async def test_reclaimed_reservation_refuses_dispatch_and_releases_owner_lock(
+    async_session_maker, owner, monkeypatch
+):
+    from server.gitlab_relay import automation_attempt, brokered_allocation
+
+    monkeypatch.setattr(automation_attempt, 'a_session_maker', async_session_maker)
+    monkeypatch.setattr(brokered_allocation, 'a_session_maker', async_session_maker)
+    run_id = uuid.uuid4()
+    user_id, org_id = owner.id, owner.current_org_id
+    identity = run_id, user_id, org_id
+    await automation_attempt.authorize_attempt(user_id, org_id, run_id)
+    sandbox_id = await brokered_allocation.begin_brokered_allocation(*identity)
+    await brokered_allocation.reclaim_brokered_allocation(*identity)
+
+    async with async_session_maker() as session:
+        with pytest.raises(brokered_allocation.BrokeredAllocationRefused):
+            await brokered_allocation.mark_brokered_runtime_dispatch(
+                session, *identity, sandbox_id
+            )
+        assert not session.in_transaction()
+        assert not await brokered_allocation.finish_brokered_allocation(
+            *identity, started=False
+        )
+
+
+async def test_reclaimer_checks_runtime_before_confirming_an_ambiguous_stop(
+    owner, monkeypatch
+):
+    from unittest.mock import AsyncMock, MagicMock
+
+    import httpx
+
+    from openhands.app_server.sandbox.sandbox_store import REMOTE_BACKEND
+    from server.gitlab_relay import brokered_allocation, runtime_identity
+
+    sandbox_id = 'synthetic-sandbox'
+    user_id, org_id = owner.id, owner.current_org_id
+    service = MagicMock()
+    service.db_session.get = AsyncMock(
+        return_value=StoredSandbox(
+            id=sandbox_id,
+            backend=REMOTE_BACKEND,
+            created_by_user_id=str(user_id),
+            credential_org_id=org_id,
+            gitlab_access=SandboxGitLabAccess.BROKERED.value,
+        )
+    )
+    service.db_session.commit = AsyncMock()
+    service.delete_sandbox = AsyncMock(return_value=False)
+    absent = httpx.HTTPStatusError(
+        'fixture absence',
+        request=httpx.Request('GET', 'https://runtime.example.test/'),
+        response=httpx.Response(404),
+    )
+    service.confirm_brokered_runtime_exists = AsyncMock(
+        side_effect=[absent, None, None]
+    )
+
+    async def use_fixture(callback):
+        return await callback(service)
+
+    monkeypatch.setattr(runtime_identity, '_with_remote_sandbox_service', use_fixture)
+    seen = AsyncMock()
+    for _ in range(2):
+        with pytest.raises(brokered_allocation.BrokeredReclaimPending):
+            await brokered_allocation._delete_bound_sandbox(
+                sandbox_id, user_id, org_id, require_presence=True, mark_seen=seen
+            )
+    seen.assert_awaited_once()
+    service.delete_sandbox.assert_awaited_once_with(sandbox_id)
+    service.db_session.commit.assert_not_called()

@@ -372,6 +372,20 @@ class GitLabBrokerRequest(BaseModel):
     access: Literal['read', 'read_write'] = 'read'
 
 
+class BrokeredAutomationStart(BaseModel):
+    """Saved GitLab scope supplied by the authenticated Automation service."""
+
+    model_config = {'extra': 'forbid'}
+
+    run_id: UUID
+    project_id: int = Field(gt=0)
+    host: str = Field(min_length=1, max_length=253)
+
+    @property
+    def plugin_path(self) -> str:
+        return f'/workspace/.automation/automation-{self.run_id}-finish-required'
+
+
 class AppConversationStartRequest(OpenHandsModel):
     """Start conversation request object.
 
@@ -470,6 +484,8 @@ class AppConversationStartRequest(OpenHandsModel):
             'instead of starting without it.'
         ),
     )
+    brokered_automation: BrokeredAutomationStart | None = None
+
     gitlab_broker: GitLabBrokerRequest | None = Field(
         default=None,
         description=(
