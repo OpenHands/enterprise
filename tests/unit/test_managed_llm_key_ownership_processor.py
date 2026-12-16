@@ -525,7 +525,7 @@ async def _run_single_member_repair(
 
 @pytest.mark.asyncio
 async def test_processor_skips_member_whose_settings_have_no_model(
-    async_session_maker,
+    async_session_maker, caplog
 ):
     generate_key = AsyncMock()
     result, member = await _run_single_member_repair(
@@ -540,11 +540,17 @@ async def test_processor_skips_member_whose_settings_have_no_model(
     generate_key.assert_not_awaited()
     assert member.managed_llm_key_ownership_version == 0
     assert member.llm_api_key.get_secret_value() == 'stored-key'
+    assert any(
+        r.levelname == 'WARNING'
+        and r.getMessage()
+        == 'managed_llm_key_ownership_repair_skipped_invalid_settings'
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio
 async def test_processor_skips_member_whose_litellm_team_is_missing(
-    async_session_maker,
+    async_session_maker, caplog
 ):
     response = httpx.Response(
         400,
@@ -565,6 +571,11 @@ async def test_processor_skips_member_whose_litellm_team_is_missing(
     assert result['skipped'] == 1
     assert member.managed_llm_key_ownership_version == 0
     assert member.llm_api_key.get_secret_value() == 'stored-key'
+    assert any(
+        r.levelname == 'WARNING'
+        and r.getMessage() == 'managed_llm_key_ownership_repair_skipped_no_team'
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio
