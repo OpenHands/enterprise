@@ -1,7 +1,7 @@
 """Record when a member's LLM gateway key was last checked against the gateway.
 
-Revision ID: 246
-Revises: 245
+Revision ID: 252
+Revises: 251
 Create Date: 2026-12-10
 """
 
@@ -10,8 +10,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '246'
-down_revision: str | None = '245'
+revision: str = '252'
+down_revision: str | None = '251'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

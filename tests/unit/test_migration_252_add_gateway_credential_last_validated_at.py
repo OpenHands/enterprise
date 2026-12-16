@@ -1,4 +1,4 @@
-"""Real-DB test for migration 246: when a member's gateway key was last checked."""
+"""Real-DB test for migration 252: when a member's gateway key was last checked."""
 
 from sqlalchemy import inspect
 from sqlalchemy.engine import Engine
@@ -15,18 +15,18 @@ def test_upgrade_adds_a_nullable_timestamp_and_downgrade_drops_it(
     engine: Engine, test_database
 ):
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '245'
+        test_database.server, test_database.name, 'downgrade', '251'
     )
     assert 'last_validated_at' not in _credential_columns(engine)
 
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '246'
+        test_database.server, test_database.name, 'upgrade', '252'
     )
     column = _credential_columns(engine)['last_validated_at']
     assert column['nullable'] is True
     assert column['type'].timezone is True
 
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '245'
+        test_database.server, test_database.name, 'downgrade', '251'
     )
     assert 'last_validated_at' not in _credential_columns(engine)
