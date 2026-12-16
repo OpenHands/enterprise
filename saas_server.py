@@ -43,6 +43,7 @@ from server.customer_gateway.config import (  # noqa: E402
 from server.logger import logger  # noqa: E402
 from server.middleware import (  # noqa: E402
     ApiKeyAwareCORSMiddleware,
+    RequestIdMiddleware,
     SetAuthCookieMiddleware,
 )
 from server.rate_limit import setup_rate_limit_handler  # noqa: E402
@@ -373,6 +374,9 @@ base_app.add_middleware(
 )
 base_app.add_middleware(CacheControlMiddleware)
 base_app.middleware('http')(SetAuthCookieMiddleware())
+# Keep this last: the last middleware added is the outermost, so every log
+# line of a request carries its ID.
+base_app.add_middleware(RequestIdMiddleware)
 
 if os.path.isdir(canvas_directory):
     # Mounted before the '/' catch-all so /canvas is matched first.

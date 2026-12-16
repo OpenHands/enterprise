@@ -46817,6 +46817,23 @@
     "uk": "Event ID",
     "ca": "Event ID"
   },
+  "AUDIT_LOG$REQUEST_ID": {
+    "en": "Request ID",
+    "ja": "Request ID",
+    "zh-CN": "Request ID",
+    "zh-TW": "Request ID",
+    "ko-KR": "Request ID",
+    "no": "Request ID",
+    "it": "Request ID",
+    "pt": "Request ID",
+    "es": "Request ID",
+    "ar": "Request ID",
+    "fr": "Request ID",
+    "tr": "Request ID",
+    "de": "Request ID",
+    "uk": "Request ID",
+    "ca": "Request ID"
+  },
   "AUDIT_LOG$COPY_JSON": {
     "en": "Copy JSON",
     "ja": "Copy JSON",

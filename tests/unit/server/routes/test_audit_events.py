@@ -11,6 +11,7 @@ Admin opening the audit log would see. The retention is set through
 import json
 import logging
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -28,11 +29,13 @@ from openhands.app_server.user_auth import get_user_id, get_user_settings_store
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.auth.saas_user_auth import SaasUserAuth
+from server.logger import setup_json_logger
 from server.maintenance_task_processor import (
     audit_event_retention_processor,
     managed_llm_key_ownership_processor,
     worklog_orphan_purge_processor,
 )
+from server.middleware import RequestIdMiddleware
 from server.routes import audit_events
 from server.routes.api_keys import api_router
 from server.routes.oauth_device import oauth_device_router
@@ -102,6 +105,8 @@ async def audit(monkeypatch, async_session_maker, create_org):
     app.include_router(org_secrets_router)
     app.include_router(audit_events.audit_events_router)
     app.include_router(audit_events.audit_log_retention_router)
+    # As in saas_server: every request gets an ID.
+    app.add_middleware(RequestIdMiddleware)
     app.dependency_overrides[get_user_id] = lambda: USER_ID
     with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
         yield SimpleNamespace(
@@ -241,7 +246,7 @@ async def test_creating_a_secret_records_who_did_it_and_from_where(audit):
 
     # Assert
     (event,) = _events(audit)
-    del event['event_id'], event['occurred_at']
+    del event['event_id'], event['occurred_at'], event['request_id']
     assert event == {
         'action': 'org.secret.created',
         'category': 'secret',
@@ -505,6 +510,59 @@ async def test_each_change_is_also_written_to_the_audit_stream(audit, audit_stre
     assert line.levelno == logging.INFO
     assert line.log_type == 'audit'
     assert (line.action, line.target_name) == ('org.secret.created', 'STRIPE_KEY')
+
+
+@pytest.mark.asyncio
+async def test_an_event_and_the_log_lines_of_its_request_share_a_request_id(
+    audit, audit_stream
+):
+    # Arrange: the sign-in lookup logs while the request is handled, through a
+    # logger set up like the application's.
+    logged = StringIO()
+    application_logger = logging.Logger('application')
+    setup_json_logger(application_logger, 'INFO', _out=logged)
+
+    async def get_user_email():
+        application_logger.info('Looking up the email')
+        return 'alice@acme.org'
+
+    audit.user_auth.get_user_email = get_user_email
+
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (event,) = _events(audit)
+    (stream_line,) = [line for line in audit_stream.records if line.name == 'audit']
+    application_line = json.loads(logged.getvalue())
+    assert event['request_id']
+    assert application_line['request_id'] == event['request_id']
+    assert stream_line.request_id == event['request_id']
+
+
+@pytest.mark.asyncio
+async def test_each_request_has_its_own_request_id(audit):
+    # Act
+    _create_secret(audit, name='STRIPE_KEY')
+    _create_secret(audit, name='API_TOKEN')
+
+    # Assert
+    first, second = (event['request_id'] for event in _events(audit))
+    assert first != second
+
+
+@pytest.mark.asyncio
+async def test_a_request_id_sent_by_the_client_is_not_used(audit):
+    # Act
+    audit.client.post(
+        f'{audit.base}/secrets',
+        json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE},
+        headers={'X-Request-ID': 'chosen-by-the-client'},
+    )
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['request_id'] not in (None, 'chosen-by-the-client')
 
 
 @pytest.mark.asyncio
@@ -1042,7 +1100,7 @@ async def test_creating_a_service_account_records_who_did_it_and_from_where(acco
 
     # Assert
     (event,) = _events(accounts)
-    del event['event_id'], event['occurred_at']
+    del event['event_id'], event['occurred_at'], event['request_id']
     assert event == {
         'action': 'service_account.created',
         'category': 'service_account',
@@ -1565,7 +1623,7 @@ async def test_changing_a_member_role_records_the_old_and_new_role(team):
     # Assert
     assert response.status_code == 200, response.text
     (event,) = _events(team)
-    del event['event_id'], event['occurred_at']
+    del event['event_id'], event['occurred_at'], event['request_id']
     assert event == {
         'action': 'org.member.role_changed',
         'category': 'member',
@@ -1738,7 +1796,7 @@ async def test_a_person_who_joins_by_signing_in_is_recorded_as_the_actor(team):
     # Assert
     team.session.user = team.owner
     (event,) = _events(team)
-    del event['event_id'], event['occurred_at']
+    del event['event_id'], event['occurred_at'], event['request_id']
     assert event == {
         'action': 'org.member.joined',
         'category': 'member',
