@@ -7,14 +7,14 @@ import json
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
-from server.licensing import LicenseStatus, get_license_service
+from server.licensing import LicenseStatus, get_license_service, usage_report
 from server.licensing.config import LicenseConfig, load_license_config
 from server.licensing.limits import count_orgs, count_users, org_limit, user_limit
 from server.licensing.service import LicenseState
@@ -155,6 +155,9 @@ class ConfiguredLicenseResponse(BaseModel):
     license_ends_at: datetime | None = None
     features: LicenseFeaturesResponse | None = None
     limits: LicenseLimitsResponse | None = None
+    # Why Customer Center, or the offline license file, says the license is not
+    # valid. None for a valid license and when there is no trusted answer.
+    invalid_reason: str | None = None
 
 
 class LicenseUpdate(BaseModel):
@@ -186,6 +189,8 @@ async def _license_details(*, fresh: bool = False) -> ConfiguredLicenseResponse:
             record = await InstanceSettingsStore.get_license_check()
             details.last_checked_at = record.checked_at
             details.last_check_succeeded = record.succeeded
+    if current.state == 'invalid':
+        details.invalid_reason = current.reason
     payload = current.valid_payload
     if payload is not None:
         details.type = payload.type
@@ -212,6 +217,32 @@ async def _configured_license(*, fresh: bool = False) -> ConfiguredLicenseRespon
     return response
 
 
+async def _send_usage_report() -> None:
+    try:
+        await usage_report.run()
+    except Exception:
+        logger.warning('usage_report_after_license_check_failed', exc_info=True)
+
+
+def _report_usage_soon(background_tasks: BackgroundTasks) -> None:
+    """Send a usage report after a license check that found the license valid.
+
+    The first report creates this install's record in Customer Center. Sending
+    it now, instead of at the worker's next run, gets that record and the first
+    telemetry in at once. A failed report only logs, and the worker's next run
+    is the retry. An offline license never reports, and Customer Center refuses a
+    report for a key it does not know.
+    """
+    service = get_license_service()
+    current = service.status()
+    if (
+        not service.config.offline
+        and current.state == 'valid'
+        and current.last_error is None
+    ):
+        background_tasks.add_task(_send_usage_report)
+
+
 @license_router.get('', response_model=ConfiguredLicenseResponse)
 async def get_license(
     _: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
@@ -226,6 +257,7 @@ async def get_license(
 
 @license_router.post('/refresh', response_model=ConfiguredLicenseResponse)
 async def refresh_license(
+    background_tasks: BackgroundTasks,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> ConfiguredLicenseResponse:
     """Check the license with Customer Center now, without waiting for the next
@@ -246,6 +278,7 @@ async def refresh_license(
             detail='This install has no license to refresh.',
         )
     await service.check_now()
+    _report_usage_soon(background_tasks)
     logger.info('admin:license:refresh', extra={'caller_user_id': caller_user_id})
     return await _configured_license(fresh=True)
 
@@ -253,6 +286,7 @@ async def refresh_license(
 @license_router.put('', response_model=ConfiguredLicenseResponse)
 async def save_license(
     body: LicenseUpdate,
+    background_tasks: BackgroundTasks,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> ConfiguredLicenseResponse:
     """Save a license in place of the one saved before. Requires ``MANAGE_SUPER_ADMINS``.
@@ -292,6 +326,7 @@ async def save_license(
     service = get_license_service()
     if await service.reload():
         await service.check_now()
+        _report_usage_soon(background_tasks)
     logger.info(
         'admin:license:update',
         extra={
@@ -299,4 +334,4 @@ async def save_license(
             'kind': 'key' if license_key is not None else 'offline',
         },
     )
-    return await _configured_license()
+    return await _configured_license(fresh=True)

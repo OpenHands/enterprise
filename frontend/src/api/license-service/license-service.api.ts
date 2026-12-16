@@ -61,6 +61,8 @@ export interface ConfiguredLicense {
   license_ends_at: string | null;
   features: { sso: boolean; worklogs: boolean } | null;
   limits: LicenseLimits | null;
+  // Why the license is not valid, when the last trusted answer says so.
+  invalid_reason: string | null;
 }
 
 // A license key, or the contents of an offline license file.

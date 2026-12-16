@@ -9,8 +9,11 @@ import {
 } from "#/utils/custom-toast-handlers";
 import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message";
 
-/** Checks the license with Customer Center now, instead of at the next check. */
-export const useRefreshLicense = () => {
+/**
+ * Checks the license with Customer Center now, instead of at the next check.
+ * With `quiet`, the page shows the result and no toast does.
+ */
+export const useRefreshLicense = ({ quiet = false } = {}) => {
   const queryClient = useQueryClient();
   const { t } = useTranslation();
 
@@ -20,6 +23,7 @@ export const useRefreshLicense = () => {
       queryClient.setQueryData(LICENSE_QUERY_KEYS.configured, data);
       queryClient.invalidateQueries({ queryKey: LICENSE_QUERY_KEYS.status });
       queryClient.invalidateQueries({ queryKey: LICENSE_QUERY_KEYS.usage });
+      if (quiet) return;
       if (data.last_check_succeeded === false) {
         displayErrorToast(t(I18nKey.LICENSE$REFRESH_FAILED));
       } else if (data.last_check_recorded === false) {
@@ -29,6 +33,7 @@ export const useRefreshLicense = () => {
       }
     },
     onError: (error) => {
+      if (quiet) return;
       displayErrorToast(
         retrieveAxiosErrorMessage(error) || t(I18nKey.LICENSE$REFRESH_ERROR),
       );

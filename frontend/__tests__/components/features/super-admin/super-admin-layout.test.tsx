@@ -222,6 +222,7 @@ describe("SuperAdminLayout", () => {
       license_ends_at: null,
       features: null,
       limits: null,
+      invalid_reason: null,
     });
     renderSuperAdmin();
 

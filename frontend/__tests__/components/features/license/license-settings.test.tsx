@@ -22,6 +22,7 @@ const NO_DETAILS = {
   license_ends_at: null,
   features: null,
   limits: null,
+  invalid_reason: null,
 };
 
 const NO_LICENSE: ConfiguredLicense = {
@@ -149,6 +150,50 @@ describe("LicenseSettings", () => {
     expect(await screen.findByTestId("license-status")).toHaveTextContent(
       "LICENSE$INVALID_KEY",
     );
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it("does not call onSaved when the check with Customer Center failed", async () => {
+    // Arrange
+    const user = userEvent.setup();
+    const onSaved = vi.fn();
+    vi.spyOn(licenseService, "getLicense").mockResolvedValue(NO_LICENSE);
+    const saveLicense = vi
+      .spyOn(licenseService, "saveLicense")
+      .mockResolvedValue({ ...SAVED_KEY, last_check_succeeded: false });
+    await renderLicenseSettings(onSaved);
+
+    // Act
+    await user.type(
+      await screen.findByTestId("license-key-input"),
+      LICENSE_KEY,
+    );
+    await user.click(screen.getByTestId("license-key-save"));
+
+    // Assert
+    await waitFor(() => expect(saveLicense).toHaveBeenCalledTimes(1));
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it("does not call onSaved when Customer Center says the key is not valid", async () => {
+    // Arrange
+    const user = userEvent.setup();
+    const onSaved = vi.fn();
+    vi.spyOn(licenseService, "getLicense").mockResolvedValue(NO_LICENSE);
+    const saveLicense = vi
+      .spyOn(licenseService, "saveLicense")
+      .mockResolvedValue({ ...SAVED_KEY, invalid_reason: "invalid_key" });
+    await renderLicenseSettings(onSaved);
+
+    // Act
+    await user.type(
+      await screen.findByTestId("license-key-input"),
+      LICENSE_KEY,
+    );
+    await user.click(screen.getByTestId("license-key-save"));
+
+    // Assert
+    await waitFor(() => expect(saveLicense).toHaveBeenCalledTimes(1));
     expect(onSaved).not.toHaveBeenCalled();
   });
 
