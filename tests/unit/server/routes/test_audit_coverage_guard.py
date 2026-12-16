@@ -16,10 +16,21 @@ from server.services.audit_service import (
     API_KEY_DELETED,
     AUDIT_LOG_RETENTION_UPDATED,
     LLM_KEY_ROTATED,
+    ORG_CREATED,
+    ORG_DELETED,
+    ORG_GIT_CLAIM_ADDED,
+    ORG_GIT_CLAIM_REMOVED,
+    ORG_INVITATION_ACCEPTED,
+    ORG_INVITATION_REVOKED,
+    ORG_MEMBER_INVITED,
+    ORG_MEMBER_JOINED,
+    ORG_MEMBER_REMOVED,
+    ORG_MEMBER_ROLE_CHANGED,
     ORG_SECRET_CREATED,
     ORG_SECRET_DELETED,
     ORG_SECRET_UPDATED,
     ORG_SECRET_VALUE_REPLACED,
+    ORG_UPDATED,
     PROXY_ALLOWLIST_CREATED,
     PROXY_ALLOWLIST_DELETED,
     PROXY_ALLOWLIST_UPDATED,
@@ -32,6 +43,7 @@ from server.services.audit_service import (
     SERVICE_ACCOUNT_RENAMED,
     SERVICE_ACCOUNT_SECRET_DELETED,
     SERVICE_ACCOUNT_SECRET_SET,
+    USER_PROVISIONED,
 )
 from tests.unit.server.routes.test_service_account_guard import _scan_saas_routes
 
@@ -85,11 +97,31 @@ AUDITED: dict[tuple[str, str], str] = {
         'DELETE',
         '/api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
     ): SERVICE_ACCOUNT_SECRET_DELETED,
+    ('POST', '/api/organizations'): ORG_CREATED,
+    ('PATCH', '/api/organizations/{org_id}'): ORG_UPDATED,
+    ('DELETE', '/api/organizations/{org_id}'): ORG_DELETED,
+    ('POST', '/api/organizations/provision-user'): USER_PROVISIONED,
+    ('POST', '/api/organizations/{org_id}/members/invite'): ORG_MEMBER_INVITED,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/members/invite/{invitation_id}',
+    ): ORG_INVITATION_REVOKED,
+    ('POST', '/api/organizations/members/invite/accept'): ORG_INVITATION_ACCEPTED,
+    (
+        'PATCH',
+        '/api/organizations/{org_id}/members/{user_id}',
+    ): ORG_MEMBER_ROLE_CHANGED,
+    ('DELETE', '/api/organizations/{org_id}/members/{user_id}'): ORG_MEMBER_REMOVED,
+    ('POST', '/api/organizations/{org_id}/git-claims'): ORG_GIT_CLAIM_ADDED,
+    (
+        'DELETE',
+        '/api/organizations/{org_id}/git-claims/{claim_id}',
+    ): ORG_GIT_CLAIM_REMOVED,
+    ('POST', '/oauth/idp/invite'): ORG_MEMBER_JOINED,
 }
 
 # Not recorded yet. The ticket in the reason adds the events, and that change
 # moves its routes from EXEMPT to AUDITED.
-_PHASE_2 = 'not recorded yet: member, invitation and org events (OHE-4404)'
 _PHASE_4 = 'not recorded yet: sign-in events (OHE-4406)'
 _PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
 _PHASE_6 = 'not recorded yet: instance admin events (OHE-4409)'
@@ -109,21 +141,6 @@ EXEMPT: dict[tuple[str, str], str] = {
         'PUT',
         '/api/organizations/{org_id}/secrets/{secret_name}/delivery',
     ): 'not recorded yet: org secret delivery and approved hosts (OHE-4400)',
-    ('POST', '/api/organizations'): _PHASE_2,
-    ('PATCH', '/api/organizations/{org_id}'): _PHASE_2,
-    ('DELETE', '/api/organizations/{org_id}'): _PHASE_2,
-    ('POST', '/api/organizations/provision-user'): _PHASE_2,
-    ('POST', '/api/organizations/{org_id}/members/invite'): _PHASE_2,
-    (
-        'DELETE',
-        '/api/organizations/{org_id}/members/invite/{invitation_id}',
-    ): _PHASE_2,
-    ('POST', '/api/organizations/members/invite/accept'): _PHASE_2,
-    ('PATCH', '/api/organizations/{org_id}/members/{user_id}'): _PHASE_2,
-    ('DELETE', '/api/organizations/{org_id}/members/{user_id}'): _PHASE_2,
-    ('POST', '/api/organizations/{org_id}/git-claims'): _PHASE_2,
-    ('DELETE', '/api/organizations/{org_id}/git-claims/{claim_id}'): _PHASE_2,
-    ('POST', '/oauth/idp/invite'): _PHASE_2,
     ('POST', '/oauth/idp/login'): _PHASE_4,
     ('POST', '/saml/{provider_id}/acs'): _PHASE_4,
     ('POST', '/api/logout'): _PHASE_4,

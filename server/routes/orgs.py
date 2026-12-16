@@ -1,5 +1,6 @@
 import csv
 import io
+from collections.abc import Awaitable
 from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID
@@ -23,6 +24,7 @@ from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import (
     Permission,
     authorize_permission,
+    get_user_org_role,
     require_financial_data_access,
     require_permission,
 )
@@ -74,6 +76,21 @@ from server.routes.org_models import (
     OrphanedUserError,
     RoleNotFoundError,
 )
+from server.services.audit_service import (
+    CATEGORY_MEMBER,
+    CATEGORY_ORGANIZATION,
+    ORG_CREATED,
+    ORG_DELETED,
+    ORG_GIT_CLAIM_ADDED,
+    ORG_GIT_CLAIM_REMOVED,
+    ORG_MEMBER_REMOVED,
+    ORG_MEMBER_ROLE_CHANGED,
+    ORG_UPDATED,
+    TARGET_ORG,
+    TARGET_ORG_GIT_CLAIM,
+    TARGET_ORG_MEMBER,
+    record_audit_event,
+)
 from server.services.automation_event_service import (
     get_default_org_fallback_org_id,
     invalidate_org_claim_cache,
@@ -99,9 +116,12 @@ from server.services.org_conversation_usage_service import (
 from server.services.org_member_financial_service import OrgMemberFinancialService
 from server.services.org_member_service import OrgMemberService
 from storage.default_org_service import get_default_org_config
+from storage.org import Org
 from storage.org_git_claim_store import OrgGitClaimStore
+from storage.org_member_store import OrgMemberStore
 from storage.org_service import OrgService
 from storage.org_store import OrgStore
+from storage.role_store import RoleStore
 from storage.user_store import UserStore
 
 # Initialize API router
@@ -133,6 +153,49 @@ _org_conversation_usage_service_injector = OrgConversationUsageServiceInjector()
 org_conversation_usage_service_dependency = Depends(
     _org_conversation_usage_service_injector.depends
 )
+
+
+# Organization fields whose old and new values the audit log may show.
+_ORG_PROFILE_FIELDS = frozenset({'name', 'contact_name', 'contact_email'})
+
+
+async def _audit_snapshot[T](read: Awaitable[T]) -> T | None:
+    """Read a value an audit event needs from before the change it describes.
+
+    Runs only for the audit log, so it must not fail the request.
+    """
+    try:
+        return await read
+    except Exception:
+        logger.exception('audit_snapshot_failed')
+        return None
+
+
+async def _member_role_name(org_id: UUID, user_id: UUID) -> str | None:
+    """The role a member holds in an organization, or ``None`` for a non-member."""
+    member = await OrgMemberStore.get_org_member(org_id, user_id)
+    role = await RoleStore.get_role_by_id(member.role_id) if member else None
+    return role.name if role else None
+
+
+def _org_changes(
+    update_data: OrgUpdate, previous: Org | None, updated: Org
+) -> list[dict]:
+    """The fields an organization update changed, for its audit event.
+
+    A name or contact field carries its old and new value, and is left out
+    when the update did not change it. Any other field is listed by name only:
+    its value can be a credential.
+    """
+    changes: list[dict] = []
+    for field in sorted(update_data.updated_fields()):
+        if field not in _ORG_PROFILE_FIELDS:
+            changes.append({'field': field})
+            continue
+        old, new = getattr(previous, field, None), getattr(updated, field)
+        if old != new:
+            changes.append({'field': field, 'old': old, 'new': new})
+    return changes
 
 
 async def _maybe_rotate_managed_key_for_org_update(
@@ -280,6 +343,7 @@ async def list_user_orgs(
 
 @org_router.post('', response_model=OrgResponse, status_code=status.HTTP_201_CREATED)
 async def create_org(
+    request: Request,
     org_data: OrgCreate,
     user_id: str = Depends(require_permission(Permission.CREATE_ORGANIZATION)),
 ) -> OrgResponse:
@@ -295,6 +359,7 @@ async def create_org(
     superadmin can provision the initial org users separately.
 
     Args:
+        request: The incoming request (recorded in the audit log)
         org_data: Organization creation data
         user_id: Authenticated user ID (injected by ``require_permission``)
 
@@ -319,6 +384,7 @@ async def create_org(
     )
 
     owner_user_id = org_data.owner_user_id
+    owner = None
     if owner_user_id is not None:
         owner = await UserStore.get_user_by_id(str(owner_user_id))
         if owner is None:
@@ -334,6 +400,19 @@ async def create_org(
             contact_email=org_data.contact_email,
             user_id=str(owner_user_id) if owner_user_id else user_id,
             add_creator_as_owner=owner_user_id is not None,
+        )
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=org.id,
+            action=ORG_CREATED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG,
+            target_id=str(org.id),
+            target_name=org.name,
+            changes=[{'field': 'owner', 'old': None, 'new': owner.email}]
+            if owner
+            else None,
         )
 
         # Retrieve credits from LiteLLM
@@ -804,6 +883,7 @@ async def get_me(
     status_code=status.HTTP_200_OK,
 )
 async def delete_org(
+    request: Request,
     org_id: UUID,
     user_id: str = Depends(require_permission(Permission.DELETE_ORGANIZATION)),
 ) -> dict:
@@ -814,6 +894,7 @@ async def delete_org(
     Access requires the DELETE_ORGANIZATION permission, which is granted only to owners.
 
     Args:
+        request: The incoming request (recorded in the audit log)
         org_id: Organization ID to delete (UUID)
         user_id: Authenticated user ID (injected by require_permission dependency)
 
@@ -835,10 +916,25 @@ async def delete_org(
     )
 
     try:
+        # The membership is deleted with the organization: read the role first.
+        actor_role = await _audit_snapshot(get_user_org_role(user_id, org_id))
+
         # Use service layer to delete organization with cleanup
         deleted_org = await OrgService.delete_org_with_cleanup(
             user_id=user_id,
             org_id=org_id,
+        )
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=org_id,
+            action=ORG_DELETED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG,
+            target_id=str(org_id),
+            target_name=deleted_org.name,
+            org_name=deleted_org.name,
+            actor_role=actor_role.name if actor_role else None,
         )
 
         logger.info(
@@ -918,6 +1014,7 @@ async def delete_org(
     response_model=OrgResponse,
 )
 async def update_org(
+    request: Request,
     org_id: UUID,
     update_data: OrgUpdate,
     user_id: str = Depends(require_permission(Permission.EDIT_ORG_SETTINGS)),
@@ -929,6 +1026,7 @@ async def update_org(
     permission, which is granted to admin and owner roles.
 
     Args:
+        request: The incoming request (recorded in the audit log)
         org_id: Organization ID to update (UUID)
         update_data: Organization update data
         user_id: Authenticated user ID (injected by require_permission dependency)
@@ -953,12 +1051,31 @@ async def update_org(
     )
 
     try:
+        previous_org = (
+            await _audit_snapshot(OrgStore.get_org_by_id(org_id))
+            if update_data.updated_fields() & _ORG_PROFILE_FIELDS
+            else None
+        )
+
         # Use service layer to update organization with permission checks
         updated_org = await OrgService.update_org_with_permissions(
             org_id=org_id,
             update_data=update_data,
             user_id=user_id,
         )
+        changes = _org_changes(update_data, previous_org, updated_org)
+        if changes:
+            await record_audit_event(
+                request,
+                user_id=user_id,
+                org_id=org_id,
+                action=ORG_UPDATED,
+                category=CATEGORY_ORGANIZATION,
+                target_type=TARGET_ORG,
+                target_id=str(org_id),
+                target_name=updated_org.name,
+                changes=changes,
+            )
 
         # Best-effort rotation of a stale managed key for the acting user,
         # mirroring update_org_defaults_settings and the personal settings
@@ -1618,6 +1735,7 @@ async def get_org_member(
     '/{org_id}/members/{user_id}',
 )
 async def remove_org_member(
+    request: Request,
     org_id: UUID,
     user_id: str,
     current_user_id: str = Depends(get_user_id),
@@ -1631,9 +1749,11 @@ async def remove_org_member(
     Users cannot remove themselves. The last owner cannot be removed.
     """
     try:
+        target_user_id = UUID(user_id)
+        previous_role = await _audit_snapshot(_member_role_name(org_id, target_user_id))
         success, error = await OrgMemberService.remove_org_member(
             org_id=org_id,
-            target_user_id=UUID(user_id),
+            target_user_id=target_user_id,
             current_user_id=UUID(current_user_id),
         )
 
@@ -1674,6 +1794,18 @@ async def remove_org_member(
             )
             raise HTTPException(status_code=status_code, detail=detail)
 
+        member = await _audit_snapshot(UserStore.get_user_by_id(user_id))
+        await record_audit_event(
+            request,
+            user_id=current_user_id,
+            org_id=org_id,
+            action=ORG_MEMBER_REMOVED,
+            category=CATEGORY_MEMBER,
+            target_type=TARGET_ORG_MEMBER,
+            target_id=user_id,
+            target_name=(member.email if member else None) or user_id,
+            changes=[{'field': 'role', 'old': previous_role, 'new': None}],
+        )
         return {'message': 'Member removed successfully'}
 
     except HTTPException:
@@ -1799,6 +1931,7 @@ async def switch_org(
     response_model=OrgMemberResponse,
 )
 async def update_org_member(
+    request: Request,
     org_id: UUID,
     user_id: str,
     update_data: OrgMemberUpdate,
@@ -1815,12 +1948,28 @@ async def update_org_member(
     Members cannot modify their own role. The last owner cannot be demoted.
     """
     try:
-        return await OrgMemberService.update_org_member(
+        target_user_id = UUID(user_id)
+        previous_role = await _audit_snapshot(_member_role_name(org_id, target_user_id))
+        member = await OrgMemberService.update_org_member(
             org_id=org_id,
-            target_user_id=UUID(user_id),
+            target_user_id=target_user_id,
             current_user_id=UUID(current_user_id),
             update_data=update_data,
         )
+        # A request without a role, or with the role already held, changes nothing.
+        if update_data.role is not None and member.role != previous_role:
+            await record_audit_event(
+                request,
+                user_id=current_user_id,
+                org_id=org_id,
+                action=ORG_MEMBER_ROLE_CHANGED,
+                category=CATEGORY_MEMBER,
+                target_type=TARGET_ORG_MEMBER,
+                target_id=user_id,
+                target_name=member.email or user_id,
+                changes=[{'field': 'role', 'old': previous_role, 'new': member.role}],
+            )
+        return member
     except OrgMemberNotFoundError as e:
         # Distinguish between requester not being a member vs target not found
         if str(current_user_id) in str(e):
@@ -1922,6 +2071,7 @@ async def get_git_claims(
     status_code=status.HTTP_201_CREATED,
 )
 async def claim_git_organization(
+    http_request: Request,
     org_id: UUID,
     request: GitOrgClaimRequest,
     user_id: str = Depends(require_permission(Permission.MANAGE_ORG_CLAIMS)),
@@ -1932,6 +2082,7 @@ async def claim_git_organization(
     A Git organization can only be claimed by one OpenHands organization at a time.
 
     Args:
+        http_request: The incoming request (recorded in the audit log)
         org_id: OpenHands organization UUID
         request: Claim request with provider and git_organization
         user_id: Authenticated user ID (injected by permission check)
@@ -1963,6 +2114,16 @@ async def claim_git_organization(
             provider=request.provider,
             git_organization=request.git_organization,
             claimed_by=UUID(user_id),
+        )
+        await record_audit_event(
+            http_request,
+            user_id=user_id,
+            org_id=org_id,
+            action=ORG_GIT_CLAIM_ADDED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG_GIT_CLAIM,
+            target_id=str(claim.id),
+            target_name=f'{claim.provider}/{claim.git_organization}',
         )
         # Webhook events may have cached "not claimed" for this Git org.
         await invalidate_org_claim_cache(claim.provider, claim.git_organization)
@@ -2012,6 +2173,7 @@ async def claim_git_organization(
     status_code=status.HTTP_200_OK,
 )
 async def disconnect_git_organization(
+    request: Request,
     org_id: UUID,
     claim_id: UUID,
     user_id: str = Depends(require_permission(Permission.MANAGE_ORG_CLAIMS)),
@@ -2021,6 +2183,7 @@ async def disconnect_git_organization(
     Only admin and owner roles can disconnect Git organization claims.
 
     Args:
+        request: The incoming request (recorded in the audit log)
         org_id: OpenHands organization UUID
         claim_id: Claim UUID to remove
         user_id: Authenticated user ID (injected by permission check)
@@ -2043,6 +2206,16 @@ async def disconnect_git_organization(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail='Git organization claim not found',
             )
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=org_id,
+            action=ORG_GIT_CLAIM_REMOVED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG_GIT_CLAIM,
+            target_id=str(deleted.id),
+            target_name=f'{deleted.provider}/{deleted.git_organization}',
+        )
         # Webhook events may have cached this claim's org.
         await invalidate_org_claim_cache(deleted.provider, deleted.git_organization)
 

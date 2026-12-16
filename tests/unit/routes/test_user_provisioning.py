@@ -311,6 +311,7 @@ class TestProvisionUserHandler:
         """
         response = Response()
         result = await provision_user(
+            request=MagicMock(),
             body=body,
             response=response,
             caller_user_id=caller_user_id,
@@ -1261,6 +1262,81 @@ class TestProvisionUserHandler:
         assert resp.created is False
         assert response.status_code == 200
         handles['add_user_to_org'].assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('user_exists', 'action'), [(False, 'created'), (True, 'added_to_org')]
+    )
+    async def test_a_user_added_to_the_org_is_recorded_in_the_audit_log(
+        self, caller_user_id, target_org_id, new_user_id, user_exists, action
+    ):
+        """A new user, and an existing user who is added to the org, each
+        leave one event that names the user and the role they received."""
+        existing = {}
+        if user_exists:
+            existing_oh_user = MagicMock()
+            existing_oh_user.id = uuid.UUID(new_user_id)
+            existing = {
+                'existing_kc_user_id': new_user_id,
+                'existing_oh_user': existing_oh_user,
+            }
+        patches, _ = self._patch_dependencies(new_user_id, target_org_id, **existing)
+        with (
+            self._enter_all(patches),
+            patch(
+                'server.routes.user_provisioning.record_audit_event',
+                new_callable=AsyncMock,
+            ) as mock_record,
+        ):
+            _, resp = await self._call(
+                body=ProvisionUserRequest(email='Alice@Example.com', role='admin'),
+                caller_user_id=caller_user_id,
+                target_org_id=target_org_id,
+            )
+
+        assert resp.action == action
+        mock_record.assert_awaited_once()
+        assert mock_record.await_args.kwargs == {
+            'user_id': caller_user_id,
+            'org_id': target_org_id,
+            'action': 'user.provisioned',
+            'category': 'member',
+            'target_type': 'org_member',
+            'target_id': new_user_id,
+            'target_name': 'alice@example.com',
+            'changes': [{'field': 'role', 'old': None, 'new': 'admin'}],
+        }
+
+    @pytest.mark.asyncio
+    async def test_reprovisioning_a_member_records_nothing_in_the_audit_log(
+        self, caller_user_id, target_org_id, new_user_id
+    ):
+        """A re-provision adds no user and no membership."""
+        existing_oh_user = MagicMock()
+        existing_oh_user.id = uuid.UUID(new_user_id)
+        patches, _ = self._patch_dependencies(
+            new_user_id,
+            target_org_id,
+            existing_kc_user_id=new_user_id,
+            existing_oh_user=existing_oh_user,
+            existing_org_member=MagicMock(),
+            existing_api_key='sk-oh-already-issued',
+        )
+        with (
+            self._enter_all(patches),
+            patch(
+                'server.routes.user_provisioning.record_audit_event',
+                new_callable=AsyncMock,
+            ) as mock_record,
+        ):
+            _, resp = await self._call(
+                body=ProvisionUserRequest(email='alice@example.com'),
+                caller_user_id=caller_user_id,
+                target_org_id=target_org_id,
+            )
+
+        assert resp.action == 'reprovisioned'
+        mock_record.assert_not_awaited()
 
     def test_default_role_is_member(self):
         # Document the policy: provisioned users are not auto-promoted.

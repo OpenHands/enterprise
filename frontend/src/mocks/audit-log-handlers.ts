@@ -75,6 +75,38 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
       { field: "expires_at", old: null, new: "2027-03-01T00:00:00+00:00" },
     ],
   },
+  {
+    action: "org.member.role_changed",
+    category: "member",
+    target_type: "org_member",
+    target_name: "carol@acme.org",
+    changes: [{ field: "role", old: "member", new: "admin" }],
+  },
+  {
+    action: "org.member.invited",
+    category: "member",
+    target_type: "org_invitation",
+    target_name: "dave@acme.org",
+    changes: [{ field: "role", old: null, new: "member" }],
+  },
+  // A person who joins while signing in is the actor, and has no session yet.
+  {
+    action: "org.member.joined",
+    category: "member",
+    target_type: "org_member",
+    target_name: "erin@acme.org",
+    changes: [{ field: "role", old: null, new: "member" }],
+    actor_email: "erin@acme.org",
+    actor_role: "member",
+    auth_method: null,
+  },
+  {
+    action: "org.updated",
+    category: "organization",
+    target_type: "org",
+    target_name: "Acme Corp",
+    changes: [{ field: "name", old: "Acme", new: "Acme Corp" }],
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);

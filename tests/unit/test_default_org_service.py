@@ -10,6 +10,7 @@ from server.routes.org_models import OrgNameExistsError
 from storage.default_org_service import (
     DEFAULT_ORG_NAME,
     DefaultOrgBootstrapService,
+    MembershipOutcome,
     get_default_org_config,
 )
 from storage.org import Org
@@ -73,7 +74,7 @@ async def test_disabled_default_org_does_nothing(monkeypatch):
         'storage.default_org_service.OrgStore.get_default_org',
         new_callable=AsyncMock,
     ) as mock_get_org:
-        result = await DefaultOrgBootstrapService.apply_for_user(
+        result, _, _ = await DefaultOrgBootstrapService.apply_for_user(
             user,
             is_new_user=True,
         )
@@ -131,7 +132,7 @@ async def test_first_user_creates_default_org_and_becomes_owner(monkeypatch):
             return_value=updated_user,
         ),
     ):
-        result = await DefaultOrgBootstrapService.apply_for_user(
+        result, _, _ = await DefaultOrgBootstrapService.apply_for_user(
             user,
             is_new_user=True,
         )
@@ -289,7 +290,7 @@ async def test_multiple_unflagged_team_orgs_skip_bootstrap(monkeypatch):
             new_callable=AsyncMock,
         ) as mock_add_member,
     ):
-        result = await DefaultOrgBootstrapService.apply_for_user(
+        result, _, _ = await DefaultOrgBootstrapService.apply_for_user(
             user,
             is_new_user=True,
         )
@@ -326,7 +327,9 @@ async def test_org_limit_skips_bootstrap_and_keeps_the_sign_in(monkeypatch):
             new_callable=AsyncMock,
         ) as mock_add_member,
     ):
-        result = await DefaultOrgBootstrapService.apply_for_user(user, is_new_user=True)
+        result, _, _ = await DefaultOrgBootstrapService.apply_for_user(
+            user, is_new_user=True
+        )
 
     assert result is user
     mock_add_member.assert_not_called()
@@ -469,7 +472,7 @@ async def test_auto_add_disabled_leaves_later_users_alone(monkeypatch):
             return_value=user,
         ),
     ):
-        result = await DefaultOrgBootstrapService.apply_for_user(
+        result, _, _ = await DefaultOrgBootstrapService.apply_for_user(
             user,
             is_new_user=False,
         )
@@ -633,3 +636,84 @@ async def test_hide_personal_workspaces_leaves_non_member_on_personal(monkeypatc
     # Not a member of the default org (auto-add off): never strand the user
     # with zero workspaces — they stay on personal and the UI keeps showing it.
     mock_update_current_org.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('default_org_exists', 'membership', 'outcome'),
+    [
+        pytest.param(
+            False, SimpleNamespace(role_id=1), MembershipOutcome.CREATED, id='creates'
+        ),
+        pytest.param(True, None, MembershipOutcome.ADDED, id='joins'),
+        pytest.param(
+            True, SimpleNamespace(role_id=3), MembershipOutcome.UNCHANGED, id='member'
+        ),
+    ],
+)
+async def test_reports_what_signing_in_did_to_the_users_membership(
+    monkeypatch, default_org_exists, membership, outcome
+):
+    """The caller records the result in the audit log: the user created the
+    default org, joined it, or was a member of it already."""
+    monkeypatch.setenv('OPENHANDS_DEFAULT_ORG_ENABLED', 'true')
+    monkeypatch.setenv('OPENHANDS_DEFAULT_ORG_AUTO_ADD_USERS', 'true')
+    user = _user('person@example.com')
+    org = _org()
+
+    with (
+        patch(
+            'storage.default_org_service.OrgStore.get_default_org',
+            new_callable=AsyncMock,
+            return_value=org if default_org_exists else None,
+        ),
+        patch(
+            'storage.default_org_service.OrgStore.list_team_orgs',
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            'storage.default_org_service.OrgService.create_org_with_owner',
+            new_callable=AsyncMock,
+            return_value=org,
+        ),
+        patch(
+            'storage.default_org_service.OrgStore.mark_org_as_default',
+            new_callable=AsyncMock,
+            return_value=org,
+        ),
+        patch(
+            'storage.default_org_service.OrgMemberStore.get_org_member',
+            new_callable=AsyncMock,
+            return_value=membership,
+        ),
+        patch(
+            'storage.default_org_service.RoleStore.get_role_by_name',
+            new_callable=AsyncMock,
+            return_value=Role(id=3, name='member', rank=3),
+        ),
+        patch(
+            'storage.default_org_service.OrgService.create_litellm_integration',
+            new_callable=AsyncMock,
+            return_value=_settings(),
+        ),
+        patch(
+            'storage.default_org_service.OrgMemberStore.add_user_to_org',
+            new_callable=AsyncMock,
+        ),
+        patch(
+            'storage.default_org_service.UserStore.update_current_org',
+            new_callable=AsyncMock,
+            return_value=user,
+        ),
+        patch(
+            'storage.default_org_service.UserStore.get_user_by_id',
+            new_callable=AsyncMock,
+            return_value=user,
+        ),
+    ):
+        result = await DefaultOrgBootstrapService.apply_for_user(
+            user, is_new_user=False
+        )
+
+    assert result == (user, org, outcome)
