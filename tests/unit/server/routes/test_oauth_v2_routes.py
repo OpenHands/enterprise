@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
@@ -1684,6 +1684,31 @@ def test_callback_login_adds_the_user_to_the_orgs_mapped_to_their_groups(
     )
 
 
+def test_callback_login_records_each_org_joined_through_a_mapped_group(client, jwt_svc):
+    fake_user = MagicMock()
+    fake_user.id = uuid4()
+    fake_user.accepted_tos = datetime.now(timezone.utc)
+    platform, operations = uuid4(), uuid4()
+
+    with (
+        patch.object(
+            oauth_v2,
+            '_add_user_to_mapped_orgs',
+            new=AsyncMock(return_value=[platform, operations]),
+        ),
+        patch.object(oauth_v2, 'record_member_joined', new=AsyncMock()) as joined,
+    ):
+        response, _ = _login_callback(
+            client, jwt_svc, _group_mapped_provider(), GROUPS_USERINFO, fake_user
+        )
+
+    assert response.status_code == 302
+    assert joined.await_args_list == [
+        call(ANY, fake_user, platform, 'member'),
+        call(ANY, fake_user, operations, 'member'),
+    ]
+
+
 def test_callback_login_does_not_add_a_disabled_user_to_mapped_orgs(client, jwt_svc):
     provider = _group_mapped_provider()
     fake_user = MagicMock()
@@ -1697,6 +1722,76 @@ def test_callback_login_does_not_add_a_disabled_user_to_mapped_orgs(client, jwt_
         )
 
     add_to_orgs.assert_not_awaited()
+
+
+SIGN_IN_USERINFO = {'sub': 'ext-sub-1', 'email': 'a@b.com'}
+
+
+def test_callback_login_records_the_sign_in_in_the_audit_log(client, jwt_svc):
+    # Arrange
+    fake_user = MagicMock()
+    fake_user.id = uuid4()
+    fake_user.accepted_tos = datetime.now(timezone.utc)
+
+    with patch.object(oauth_v2, 'record_auth_event', new=AsyncMock()) as recorded:
+        # Act
+        _login_callback(client, jwt_svc, _fake_provider(), SIGN_IN_USERINFO, fake_user)
+
+    # Assert
+    recorded.assert_awaited_once_with(
+        ANY, 'auth.login.succeeded', fake_user, signing_in=True, provider='Github'
+    )
+
+
+def test_callback_login_records_a_disabled_user_as_a_refused_sign_in(client, jwt_svc):
+    # Arrange
+    fake_user = MagicMock()
+    fake_user.id = uuid4()
+
+    with patch.object(oauth_v2, 'record_sign_in_refused', new=AsyncMock()) as refused:
+        # Act
+        _login_callback(
+            client,
+            jwt_svc,
+            _fake_provider(),
+            SIGN_IN_USERINFO,
+            fake_user,
+            disabled=True,
+        )
+
+    # Assert
+    refused.assert_awaited_once_with(
+        ANY, 'Github', 'account_disabled', user_id=str(fake_user.id)
+    )
+
+
+@pytest.mark.parametrize(
+    ('refusal', 'reason'),
+    [
+        (UserLimitReachedError(1), 'user_limit_reached'),
+        (
+            oauth_v2.HTTPException(status_code=403, detail='No new registrations'),
+            'No new registrations',
+        ),
+    ],
+)
+def test_callback_login_records_an_identity_that_is_not_accepted(
+    client, jwt_svc, refusal, reason
+):
+    # Arrange
+    with (
+        patch.object(
+            oauth_v2, '_resolve_or_create_user', new=AsyncMock(side_effect=refusal)
+        ),
+        patch.object(oauth_v2, 'record_sign_in_refused', new=AsyncMock()) as refused,
+        patch.object(oauth_v2, 'record_auth_event', new=AsyncMock()) as recorded,
+    ):
+        # Act
+        _login_callback(client, jwt_svc, _fake_provider(), SIGN_IN_USERINFO, None)
+
+    # Assert
+    refused.assert_awaited_once_with(ANY, 'Github', reason, email='a@b.com')
+    recorded.assert_not_awaited()
 
 
 def test_callback_link_flow_does_not_add_the_user_to_mapped_orgs(client, jwt_svc):
@@ -1726,6 +1821,34 @@ def test_callback_link_flow_does_not_add_the_user_to_mapped_orgs(client, jwt_svc
 
     assert response.status_code == 302
     add_to_orgs.assert_not_awaited()
+
+
+def test_callback_link_flow_records_no_sign_in_in_the_audit_log(client, jwt_svc):
+    # Arrange
+    with (
+        patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
+        patch.object(
+            oauth_v2.AuthProviderStore,
+            'get_by_id',
+            new=AsyncMock(return_value=_fake_provider()),
+        ),
+        _patch_httpx({'access_token': 'at'}, {'sub': 'ext-2'}),
+        patch.object(oauth_v2.AuthProviderUserStore, 'link', new=AsyncMock()),
+        patch.object(oauth_v2.OAuthTokenStore, 'store_tokens', new=AsyncMock()),
+        patch.object(oauth_v2, 'invalidate_user_id_cache', new=AsyncMock()),
+        patch.object(oauth_v2, 'record_auth_event', new=AsyncMock()) as recorded,
+    ):
+        # Act
+        response = client.get(
+            '/oauth/1/callback',
+            params={'code': 'c', 'state': _link_state(uuid4())},
+            headers=_nonce_cookie(),
+            follow_redirects=False,
+        )
+
+    # Assert
+    assert response.status_code == 302
+    recorded.assert_not_awaited()
 
 
 def test_callback_link_reads_subject_from_mapped_claim(client, jwt_svc):

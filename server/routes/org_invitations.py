@@ -25,6 +25,14 @@ from server.routes.org_invitation_models import (
     PendingInvitationsResponse,
     UserAlreadyMemberError,
 )
+from server.services.audit_service import (
+    CATEGORY_MEMBER,
+    ORG_INVITATION_REVOKED,
+    ORG_MEMBER_INVITED,
+    TARGET_ORG_INVITATION,
+    record_audit_event,
+    record_invitation_accepted,
+)
 from server.services.org_invitation_service import OrgInvitationService
 from server.services.smtp_email_service import SMTPEmailService
 from server.utils.rate_limit_utils import (
@@ -105,6 +113,20 @@ async def create_invitation(
             role_name=invitation_data.role,
             inviter_id=UUID(user_id),
         )
+        for invitation in successful:
+            await record_audit_event(
+                request,
+                user_id=user_id,
+                org_id=org_id,
+                action=ORG_MEMBER_INVITED,
+                category=CATEGORY_MEMBER,
+                target_type=TARGET_ORG_INVITATION,
+                target_id=str(invitation.id),
+                target_name=invitation.email,
+                changes=[
+                    {'field': 'role', 'old': None, 'new': invitation_data.role.lower()}
+                ],
+            )
 
         logger.info(
             'Batch organization invitations created',
@@ -230,6 +252,7 @@ async def _org_auto_adds_users(org_id: UUID) -> bool:
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def revoke_invitation(
+    request: Request,
     org_id: UUID,
     invitation_id: int,
     user_id: str = Depends(require_permission(Permission.INVITE_USER_TO_ORGANIZATION)),
@@ -263,6 +286,16 @@ async def revoke_invitation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail='Invitation not found',
         )
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=ORG_INVITATION_REVOKED,
+        category=CATEGORY_MEMBER,
+        target_type=TARGET_ORG_INVITATION,
+        target_id=str(revoked.id),
+        target_name=revoked.email,
+    )
 
 
 @accept_router.get('/accept')
@@ -331,6 +364,7 @@ async def accept_invitation_redirect(
 
 @accept_router.post('/accept', response_model=AcceptInvitationResponse)
 async def accept_invitation(
+    request: Request,
     request_data: AcceptInvitationRequest,
     user_id: str = Depends(get_user_id),
 ):
@@ -340,6 +374,7 @@ async def accept_invitation(
     Requires authentication - cookies are sent because this is a same-origin request.
 
     Args:
+        request: FastAPI request
         request_data: Contains the invitation token
         user_id: Authenticated user ID (from dependency)
 
@@ -355,6 +390,7 @@ async def accept_invitation(
 
     try:
         invitation = await OrgInvitationService.accept_invitation(token, UUID(user_id))
+        await record_invitation_accepted(request, user_id, invitation)
 
         # Get organization and role details for response
         org = await OrgStore.get_org_by_id(invitation.org_id)

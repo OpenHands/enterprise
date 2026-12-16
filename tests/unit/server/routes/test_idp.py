@@ -26,7 +26,7 @@ from __future__ import annotations
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import jwt as pyjwt
@@ -52,6 +52,7 @@ from server.routes.idp import (
 )
 from server.routes.org_invitation_models import InvitationInvalidError
 from storage.auth_provider_details import PasswordProviderDetails
+from storage.default_org_service import MembershipOutcome
 from storage.instance_settings import InstanceSettings
 
 # Fixed id used in route-dispatch tests (``/oauth/{id}/login`` etc.) that
@@ -943,6 +944,40 @@ class TestIdpSignup:
         assert mock_complete.call_args.kwargs['is_new_user'] is True
         assert mock_complete.call_args.kwargs['user'] is mock_user
 
+    def test_the_first_admin_password_is_recorded_in_the_audit_log(self, client):
+        # Arrange: an account that has no password yet claims the sign-up.
+        existing = _mock_user(password_hash=None)
+        with (
+            _available(has_password_super_admin=False),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=existing,
+            ),
+            patch('server.routes.idp._set_password_hash', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.UserStore.grant_super_admin',
+                new_callable=AsyncMock,
+                return_value=existing,
+            ),
+            _patch_complete_login() as mock_complete,
+        ):
+            mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+            # Act
+            client.post(
+                f'/oauth/{IDP_SIGNUP_PATH}',
+                data={
+                    'email': 'dev@example.com',
+                    'password': 'password123',
+                    'confirm_password': 'password123',
+                },
+                follow_redirects=False,
+            )
+
+        # Assert: the completed login records the password with the sign-in.
+        assert mock_complete.call_args.kwargs['password_set'] is True
+
     def test_create_user_failure_returns_500(self, client):
         with (
             _available(has_password_super_admin=False),
@@ -1073,7 +1108,7 @@ class TestIdpSignup:
             patch(
                 'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
                 new_callable=AsyncMock,
-                return_value=new_user,
+                return_value=(new_user, None, MembershipOutcome.UNCHANGED),
             ),
             patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
             patch('server.routes.idp._set_idp_cookie'),
@@ -1170,6 +1205,68 @@ class TestIdpLogin:
         assert response.status_code == 302
         query = parse_qs(urlparse(response.headers['location']).query)
         assert query['error'] == ['invalid_credentials']
+
+    def test_a_wrong_password_is_recorded_in_the_audit_log(self, client):
+        # Arrange
+        mock_user = _mock_user(password_hash=hash_password('correct-password'))
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=mock_user,
+            ),
+            patch(
+                'server.routes.idp.record_sign_in_refused', new_callable=AsyncMock
+            ) as mock_refused,
+        ):
+            # Act
+            client.post(
+                f'/oauth/{IDP_LOGIN_PATH}',
+                data={'email': 'dev@example.com', 'password': 'wrong-password'},
+                follow_redirects=False,
+            )
+
+        # Assert: the account and the reason are recorded, the password is not.
+        mock_refused.assert_awaited_once_with(
+            ANY,
+            'Password Login',
+            'invalid_credentials',
+            user=mock_user,
+            email='dev@example.com',
+        )
+
+    def test_a_disabled_account_is_recorded_as_a_refused_sign_in(self, client):
+        # Arrange: the password is right, but the account is disabled.
+        mock_user = _mock_user(password_hash=hash_password('correct-password'))
+        mock_user.is_disabled = True
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=mock_user,
+            ),
+            patch(
+                'server.routes.idp.record_sign_in_refused', new_callable=AsyncMock
+            ) as mock_refused,
+            patch(
+                'server.routes.idp.record_auth_event', new_callable=AsyncMock
+            ) as mock_recorded,
+        ):
+            # Act
+            response = client.post(
+                f'/oauth/{IDP_LOGIN_PATH}',
+                data={'email': 'dev@example.com', 'password': 'correct-password'},
+                follow_redirects=False,
+            )
+
+        # Assert
+        assert response.headers['location'].endswith('/login?account_disabled=true')
+        mock_refused.assert_awaited_once_with(
+            ANY, 'Password Login', 'account_disabled', user=mock_user
+        )
+        mock_recorded.assert_not_awaited()
 
     def test_no_password_set_redirects_with_error(self, client):
         """A user with no ``password_hash`` (e.g. legacy/real-IDP row) can't
@@ -1338,6 +1435,26 @@ class TestIdpLoginPermittedEmailPatterns:
         assert query['error'] == ['email_not_permitted']
         mock_get_by_id.assert_not_awaited()
         mock_complete.assert_not_awaited()
+
+    def test_a_non_permitted_email_is_recorded_in_the_audit_log(self, client):
+        # Arrange
+        with (
+            _available(details=_E2E_ONLY),
+            patch(
+                'server.routes.idp.record_sign_in_refused', new_callable=AsyncMock
+            ) as mock_refused,
+        ):
+            # Act
+            client.post(
+                f'/oauth/{IDP_LOGIN_PATH}',
+                data={'email': 'alice@example.com', 'password': 'correct-password'},
+                follow_redirects=False,
+            )
+
+        # Assert
+        mock_refused.assert_awaited_once_with(
+            ANY, 'Password Login', 'email_not_permitted', email='alice@example.com'
+        )
 
     def test_permitted_email_logs_in(self, client):
         mock_user = _mock_user(
@@ -1508,7 +1625,7 @@ class TestCompleteIdpLogin:
             patch(
                 'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
                 new_callable=AsyncMock,
-                return_value=mock_user,
+                return_value=(mock_user, None, MembershipOutcome.UNCHANGED),
             ),
             patch(
                 'server.routes.idp._track_idp_login',
@@ -1585,6 +1702,99 @@ class TestCompleteIdpLogin:
         mock_post_auth_redirect.assert_awaited_once()
         assert response.headers['location'] == 'http://testserver/'
         assert mock_set_cookie.call_args.kwargs['accepted_tos'] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('outcome', 'recorded'),
+        [
+            (MembershipOutcome.ADDED, [{'created': False}]),
+            (MembershipOutcome.CREATED, [{'created': True}]),
+            (MembershipOutcome.UNCHANGED, []),
+        ],
+    )
+    async def test_records_joining_or_creating_the_default_org_in_the_audit_log(
+        self, outcome, recorded
+    ):
+        mock_user = _mock_user(user_id=derive_idp_user_id('dev@example.com'))
+        request, org = MagicMock(), MagicMock()
+
+        with (
+            patch('server.routes.idp.UserStore.record_login', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
+                new_callable=AsyncMock,
+                return_value=(mock_user, org, outcome),
+            ),
+            patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
+            patch('server.routes.idp._set_idp_cookie'),
+            patch('server.routes.idp.get_web_url', return_value='http://testserver'),
+            patch(
+                'server.routes.idp._get_integrated_idp_provider',
+                new=AsyncMock(return_value=_fake_integrated_idp_provider()),
+            ),
+            patch(
+                'server.routes.idp.record_default_org_change', new_callable=AsyncMock
+            ) as mock_change,
+        ):
+            await idp._complete_idp_login(
+                request=request,
+                user=mock_user,
+                is_new_user=True,
+                email='dev@example.com',
+                redirect_url='',
+            )
+
+        assert mock_change.await_args_list == [
+            call(request, mock_user, org, **kwargs) for kwargs in recorded
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('password_set', 'actions'),
+        [
+            (False, ['auth.login.succeeded']),
+            (True, ['auth.password.set', 'auth.login.succeeded']),
+        ],
+    )
+    async def test_records_the_sign_in_and_a_new_password_in_the_audit_log(
+        self, password_set, actions
+    ):
+        # Arrange
+        mock_user = _mock_user(user_id=derive_idp_user_id('dev@example.com'))
+        request = MagicMock()
+
+        with (
+            patch('server.routes.idp.UserStore.record_login', new_callable=AsyncMock),
+            patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
+            patch('server.routes.idp._set_idp_cookie'),
+            patch('server.routes.idp.get_web_url', return_value='http://testserver'),
+            patch(
+                'server.routes.idp._get_integrated_idp_provider',
+                new=AsyncMock(return_value=_fake_integrated_idp_provider()),
+            ),
+            patch(
+                'server.routes.idp.record_auth_event', new_callable=AsyncMock
+            ) as mock_recorded,
+        ):
+            # Act
+            await idp._complete_idp_login(
+                request=request,
+                user=mock_user,
+                is_new_user=False,
+                email='dev@example.com',
+                redirect_url='',
+                password_set=password_set,
+            )
+
+        # Assert: the sign-in comes last, and names the identity provider.
+        assert [c.args[1] for c in mock_recorded.await_args_list] == actions
+        assert mock_recorded.await_args == call(
+            request,
+            'auth.login.succeeded',
+            mock_user,
+            signing_in=True,
+            provider='Password Login',
+        )
 
 
 # ── status endpoint ───────────────────────────────────────────────────────
@@ -1804,6 +2014,36 @@ class TestIdpSetPassword:
             response = self._post(client, current_password='correct-password')
         assert response.status_code == 200
         mock_set_hash.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ('current_password', 'actions'),
+        [('correct-password', ['auth.password.set']), ('wrong-password', [])],
+    )
+    def test_only_a_changed_password_is_recorded_in_the_audit_log(
+        self, app, client, current_password, actions
+    ):
+        # Arrange
+        mock_user = _mock_user(password_hash=hash_password('correct-password'))
+        with (
+            _available(),
+            _authenticated_as(app, 'user-1'),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=mock_user,
+            ),
+            patch('server.routes.idp._set_password_hash', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.record_auth_event', new_callable=AsyncMock
+            ) as mock_recorded,
+        ):
+            # Act
+            self._post(client, current_password=current_password)
+
+        # Assert
+        assert mock_recorded.await_args_list == [
+            call(ANY, action, mock_user) for action in actions
+        ]
 
     def test_rate_limited(self, app, client):
         mock_user = _mock_user(password_hash=None)
@@ -2392,6 +2632,40 @@ class TestIdpInviteAccept:
         mock_complete.assert_awaited_once()
         assert mock_complete.call_args.kwargs['is_new_user'] is False
         assert mock_complete.call_args.kwargs['user'] is existing
+
+    def test_a_reset_password_is_recorded_in_the_audit_log(self, client, jwt_svc):
+        # Arrange
+        existing = _mock_user(email='invitee@example.com', password_hash='old_hash')
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=existing,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+                # Act
+                client.post(
+                    f'/oauth/{IDP_INVITE_PATH}',
+                    data={
+                        'token': token,
+                        'password': 'new-password123',
+                        'confirm_password': 'new-password123',
+                    },
+                    follow_redirects=False,
+                )
+
+        # Assert: the completed login records the password with the sign-in.
+        assert mock_complete.call_args.kwargs['password_set'] is True
 
     def test_claims_existing_passwordless_account(self, client, jwt_svc):
         user_id = derive_idp_user_id('invitee@example.com')
@@ -3852,6 +4126,51 @@ class TestInviteAcceptLandsInOrg:
         mock_set_org.assert_not_awaited()
         assert mock_complete.call_args.kwargs['user'] is existing
 
+    def _follow_link(self, client, jwt_svc, *, existing_member):
+        """Follow an Admin role link to an org; return the user, the org id and
+        the audit log recorder."""
+        org_id = uuid.uuid4()
+        user = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+        )
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com', org_id=org_id, role='admin')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                self._org_membership_stores(existing_member=existing_member),
+                patch(
+                    'server.routes.idp.record_member_joined', new_callable=AsyncMock
+                ) as mock_joined,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+                self._post(client, token)
+        return user, org_id, mock_joined
+
+    def test_a_new_membership_is_recorded_in_the_audit_log(self, client, jwt_svc):
+        user, org_id, mock_joined = self._follow_link(
+            client, jwt_svc, existing_member=None
+        )
+
+        mock_joined.assert_awaited_once_with(ANY, user, org_id, 'admin')
+
+    def test_an_existing_member_records_nothing_in_the_audit_log(self, client, jwt_svc):
+        _, _, mock_joined = self._follow_link(
+            client, jwt_svc, existing_member=MagicMock()
+        )
+
+        mock_joined.assert_not_awaited()
+
 
 # ── organization invitations bridged into the sign-up form (OHE-3825) ───
 
@@ -4097,6 +4416,58 @@ class TestInviteAcceptFromOrgInvitation:
         mock_complete.assert_awaited_once()
         assert mock_complete.call_args.kwargs['user'] is refreshed
         assert mock_complete.call_args.kwargs['is_new_user'] is True
+
+    def test_the_accepted_invitation_is_recorded_in_the_audit_log(
+        self, client, jwt_svc
+    ):
+        new_user = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+        )
+        invitation = MagicMock(org_id=uuid.uuid4())
+
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', invitation_token='inv-token-123'
+            )
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_email',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.create_user',
+                    new_callable=AsyncMock,
+                    return_value=new_user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                patch(
+                    'server.routes.idp.OrgInvitationService.accept_invitation',
+                    new_callable=AsyncMock,
+                    return_value=invitation,
+                ),
+                patch(
+                    'server.routes.idp.record_invitation_accepted',
+                    new_callable=AsyncMock,
+                ) as mock_accepted,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+                self._post(client, token)
+
+        mock_accepted.assert_awaited_once_with(
+            ANY, str(new_user.id), invitation, signing_in=new_user
+        )
 
     def test_existing_account_is_sent_to_sign_in_without_password_reset(
         self, client, jwt_svc

@@ -66,4 +66,6 @@ class AuditEvent(Base):
     )
     ip: Mapped[str | None] = mapped_column(String, nullable=True)
     user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # None for an event recorded before the column existed.
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source: Mapped[str] = mapped_column(String(32), nullable=False)

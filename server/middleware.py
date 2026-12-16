@@ -1,4 +1,5 @@
 from typing import Callable, cast
+from uuid import uuid4
 
 import jwt
 from fastapi import Request, Response, status
@@ -25,6 +26,7 @@ from server.auth.saas_user_auth import (
     token_manager,
 )
 from server.constants import REQUIRE_VERIFIED_EMAILS
+from server.logger import request_id_var
 from server.routes.auth import set_response_cookie
 from server.routes.oauth_v2 import _set_oauth_v2_cookie
 from server.utils.url_utils import get_cookie_domain, get_cookie_samesite
@@ -414,3 +416,23 @@ class PostHogSessionMiddleware:
     async def __call__(self, request: Request, call_next: Callable):
         request.state.posthog_session_id = request.headers.get('X-POSTHOG-SESSION-ID')
         return await call_next(request)
+
+
+class RequestIdMiddleware:
+    """Give every HTTP request an ID for its log lines and audit events.
+
+    The ID is always created here and never read from a request header: a
+    client could otherwise choose the ID stored on its own audit events.
+
+    It is not cleared when the request ends. The server handles each request
+    in its own task, and the line that reports an unhandled error is written
+    after this middleware returns.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] == 'http':
+            request_id_var.set(uuid4().hex)
+        await self.app(scope, receive, send)

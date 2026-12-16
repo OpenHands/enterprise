@@ -63,6 +63,26 @@ const ACTION_LABELS: Record<string, I18nKey> = {
     I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_SET,
   "service_account.git_connection.deleted":
     I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_DELETED,
+  "org.member.role_changed": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_ROLE_CHANGED,
+  "org.member.removed": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_REMOVED,
+  "org.member.invited": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_INVITED,
+  "org.member.joined": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_JOINED,
+  "org.invitation.revoked": I18nKey.AUDIT_LOG$ACTION_ORG_INVITATION_REVOKED,
+  "org.invitation.accepted": I18nKey.AUDIT_LOG$ACTION_ORG_INVITATION_ACCEPTED,
+  "user.provisioned": I18nKey.AUDIT_LOG$ACTION_USER_PROVISIONED,
+  "org.created": I18nKey.AUDIT_LOG$ACTION_ORG_CREATED,
+  "org.updated": I18nKey.AUDIT_LOG$ACTION_ORG_UPDATED,
+  "org.deleted": I18nKey.AUDIT_LOG$ACTION_ORG_DELETED,
+  "org.git_claim.added": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED,
+  "org.git_claim.removed": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED,
+  "org.budget.updated": I18nKey.AUDIT_LOG$ACTION_ORG_BUDGET_UPDATED,
+  "org.budget.override.set": I18nKey.AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_SET,
+  "org.budget.override.removed":
+    I18nKey.AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_REMOVED,
+  "auth.login.succeeded": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_SUCCEEDED,
+  "auth.login.failed": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED,
+  "auth.logout": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGOUT,
+  "auth.password.set": I18nKey.AUDIT_LOG$ACTION_AUTH_PASSWORD_SET,
 };
 
 const cellClassName = cn(
@@ -87,6 +107,18 @@ function AuditEventRow({
 
   const actionLabel = ACTION_LABELS[event.action];
   const changeSummary = event.changes.map(describeChange).join(" · ");
+  // A sign-in changes nothing: its summary is the identity provider and, when
+  // the sign-in was refused, the reason.
+  const summary =
+    changeSummary ||
+    [event.metadata.identity_provider, event.metadata.reason]
+      .filter((value) => typeof value === "string")
+      .join(" · ");
+  // A refused sign-in has no actor.
+  const actor =
+    event.actor_type === "anonymous"
+      ? t(I18nKey.AUDIT_LOG$ACTOR_NOT_SIGNED_IN)
+      : (event.actor_email ?? "-");
 
   return (
     <tr
@@ -106,7 +138,7 @@ function AuditEventRow({
           className="truncate text-content-2"
           title={event.actor_email ?? undefined}
         >
-          {event.actor_email ?? "-"}
+          {actor}
         </div>
         {event.actor_role && (
           <div className="text-xs text-muted capitalize">
@@ -126,9 +158,9 @@ function AuditEventRow({
             {event.outcome}
           </span>
         )}
-        {changeSummary && (
-          <div className="truncate text-xs text-muted" title={changeSummary}>
-            {changeSummary}
+        {summary && (
+          <div className="truncate text-xs text-muted" title={summary}>
+            {summary}
           </div>
         )}
       </td>

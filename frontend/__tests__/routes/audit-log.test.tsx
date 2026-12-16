@@ -61,6 +61,7 @@ const auditEvent = (overrides: Partial<AuditEvent> = {}): AuditEvent => ({
   metadata: {},
   ip: "203.0.113.9",
   user_agent: "Mozilla/5.0",
+  request_id: "4f2a91c0d7e84b1f9a3c5e6b7d8f0a12",
   source: "app",
   ...overrides,
 });
@@ -159,6 +160,28 @@ describe("Audit log route", () => {
       "service_account.git_connection.deleted",
       "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_DELETED",
     ],
+    ["org.member.role_changed", "AUDIT_LOG$ACTION_ORG_MEMBER_ROLE_CHANGED"],
+    ["org.member.removed", "AUDIT_LOG$ACTION_ORG_MEMBER_REMOVED"],
+    ["org.member.invited", "AUDIT_LOG$ACTION_ORG_MEMBER_INVITED"],
+    ["org.member.joined", "AUDIT_LOG$ACTION_ORG_MEMBER_JOINED"],
+    ["org.invitation.revoked", "AUDIT_LOG$ACTION_ORG_INVITATION_REVOKED"],
+    ["org.invitation.accepted", "AUDIT_LOG$ACTION_ORG_INVITATION_ACCEPTED"],
+    ["user.provisioned", "AUDIT_LOG$ACTION_USER_PROVISIONED"],
+    ["org.created", "AUDIT_LOG$ACTION_ORG_CREATED"],
+    ["org.updated", "AUDIT_LOG$ACTION_ORG_UPDATED"],
+    ["org.deleted", "AUDIT_LOG$ACTION_ORG_DELETED"],
+    ["org.git_claim.added", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED"],
+    ["org.git_claim.removed", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED"],
+    ["org.budget.updated", "AUDIT_LOG$ACTION_ORG_BUDGET_UPDATED"],
+    ["org.budget.override.set", "AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_SET"],
+    [
+      "org.budget.override.removed",
+      "AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_REMOVED",
+    ],
+    ["auth.login.succeeded", "AUDIT_LOG$ACTION_AUTH_LOGIN_SUCCEEDED"],
+    ["auth.login.failed", "AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED"],
+    ["auth.logout", "AUDIT_LOG$ACTION_AUTH_LOGOUT"],
+    ["auth.password.set", "AUDIT_LOG$ACTION_AUTH_PASSWORD_SET"],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
@@ -173,14 +196,63 @@ describe("Audit log route", () => {
 
   it("shows the name of an action it has no label for", async () => {
     // Arrange
-    serveEvents([auditEvent({ action: "org.member.role_changed" })]);
+    serveEvents([auditEvent({ action: "instance.proxy_allowlist.created" })]);
 
     // Act
     renderPage();
 
     // Assert
     const row = within(await screen.findByTestId("audit-event-row"));
-    expect(row.getByText("org.member.role_changed")).toBeInTheDocument();
+    expect(
+      row.getByText("instance.proxy_allowlist.created"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the identity provider of a sign-in", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        action: "auth.login.succeeded",
+        metadata: { identity_provider: "Okta" },
+      }),
+    ]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(row.getByText("Okta")).toBeInTheDocument();
+  });
+
+  it("shows a refused sign-in without an actor, and why it was refused", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        action: "auth.login.failed",
+        outcome: "failure",
+        actor_type: "anonymous",
+        actor_user_id: null,
+        actor_email: null,
+        actor_role: null,
+        target_name: "dave@acme.org",
+        metadata: {
+          identity_provider: "Login with Password",
+          reason: "invalid_credentials",
+        },
+      }),
+    ]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(row.getByText("AUDIT_LOG$ACTOR_NOT_SIGNED_IN")).toBeInTheDocument();
+    expect(
+      row.getByText("Login with Password · invalid_credentials"),
+    ).toBeInTheDocument();
+    expect(row.getByText("dave@acme.org")).toBeInTheDocument();
   });
 
   it("marks an attempt that was denied or failed", async () => {
@@ -301,6 +373,25 @@ describe("Audit log route", () => {
     expect(drawer.getByText("success")).toBeInTheDocument();
     expect(drawer.getByText("org.secret.created")).toBeInTheDocument();
     expect(drawer.getByText("event-1")).toBeInTheDocument();
+    expect(
+      drawer.getByText("4f2a91c0d7e84b1f9a3c5e6b7d8f0a12"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no request ID for an event recorded without one", async () => {
+    // Arrange
+    serveEvents([auditEvent({ request_id: null })]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(
+      drawer.getByText("AUDIT_LOG$REQUEST_ID").nextElementSibling,
+    ).toHaveTextContent(/^-$/);
   });
 
   it("opens an event from the keyboard", async () => {
