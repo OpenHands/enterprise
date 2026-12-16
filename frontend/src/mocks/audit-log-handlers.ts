@@ -27,6 +27,22 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
     ],
   },
   { action: "org.secret.deleted", target_name: "OLD_TOKEN", changes: [] },
+  // Attempts that did not go through. A create is not named: the name is
+  // only in the request body.
+  {
+    action: "org.secret.created",
+    target_name: null,
+    changes: [],
+    outcome: "denied",
+    actor_email: "carol@acme.org",
+    actor_role: "member",
+  },
+  {
+    action: "org.secret.deleted",
+    target_name: "MISSING_TOKEN",
+    changes: [],
+    outcome: "failure",
+  },
   {
     action: "service_account.created",
     category: "service_account",

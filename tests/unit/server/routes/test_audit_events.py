@@ -180,6 +180,15 @@ def _events(audit):
     return response.json()['items']
 
 
+def _request_as_member(audit, method, path, **kwargs):
+    """Send one request as a Member; the Admin role is back to read the log."""
+    audit.role.name = 'member'
+    try:
+        return audit.client.request(method, f'{audit.base}{path}', **kwargs)
+    finally:
+        audit.role.name = 'admin'
+
+
 def _actions(audit):
     return [event['action'] for event in _events(audit)]
 
@@ -504,6 +513,104 @@ async def test_a_failed_audit_write_does_not_fail_the_change(audit, monkeypatch)
 
     # Assert
     assert response.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_a_member_who_tries_to_create_a_secret_is_recorded_as_denied(audit):
+    # Act
+    response = _request_as_member(
+        audit, 'POST', '/secrets', json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE}
+    )
+
+    # Assert
+    assert response.status_code == 403
+    (event,) = _events(audit)
+    assert (event['action'], event['outcome']) == ('org.secret.created', 'denied')
+    assert (event['actor_email'], event['actor_role']) == ('alice@acme.org', 'member')
+    assert event['ip'] == 'testclient'
+    assert (event['target_type'], event['target_name']) == ('org_secret', None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'path', 'body', 'action'),
+    [
+        (
+            'PUT',
+            '/secrets/STRIPE_KEY',
+            {'description': 'rotated quarterly'},
+            'org.secret.updated',
+        ),
+        (
+            'PUT',
+            '/secrets/STRIPE_KEY/value',
+            {
+                'value': 'next-value',
+                'expected_version': str(uuid4()),
+                'request_id': str(uuid4()),
+            },
+            'org.secret.value_replaced',
+        ),
+        ('DELETE', '/secrets/STRIPE_KEY', None, 'org.secret.deleted'),
+    ],
+)
+async def test_a_denied_change_to_a_secret_names_the_secret(
+    audit, method, path, body, action
+):
+    # Act
+    response = _request_as_member(audit, method, path, json=body)
+
+    # Assert
+    assert response.status_code == 403
+    (event,) = _events(audit)
+    assert (event['action'], event['outcome']) == (action, 'denied')
+    assert event['target_name'] == 'STRIPE_KEY'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('name', 'status_code'),
+    # A name that is taken is refused by the route, an invalid one before it.
+    [('STRIPE_KEY', 409), ('NOT A NAME', 422)],
+)
+async def test_a_change_that_fails_is_recorded_as_a_failure(audit, name, status_code):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    response = audit.client.post(
+        f'{audit.base}/secrets', json={'name': name, 'value': SECRET_VALUE}
+    )
+
+    # Assert
+    assert response.status_code == status_code
+    event = _events(audit)[0]
+    assert (event['action'], event['outcome']) == ('org.secret.created', 'failure')
+
+
+@pytest.mark.asyncio
+async def test_denied_and_failed_attempts_never_record_the_request(audit, audit_stream):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+    body = {'name': 'ATTEMPTED_KEY', 'value': SECRET_VALUE, 'description': DESCRIPTION}
+
+    # Act: refused for a Member, then rejected for the Admin.
+    _request_as_member(audit, 'POST', '/secrets', json=body)
+    audit.client.post(f'{audit.base}/secrets', json={**body, 'value': [SECRET_VALUE]})
+
+    # Assert: the table, the API and the log stream each hold both events, and
+    # none of them holds anything the requests carried.
+    async with audit.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(audit))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        assert 'denied' in recorded and 'failure' in recorded
+        for sent in body.values():
+            assert sent not in recorded
 
 
 @pytest.mark.asyncio
