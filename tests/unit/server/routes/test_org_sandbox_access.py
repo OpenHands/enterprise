@@ -15,6 +15,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox import docker_sandbox_spec_service
@@ -28,6 +29,8 @@ from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
     ScopedSandboxSpecService,
 )
 from openhands.app_server.user_auth import get_user_id
+from openhands.app_server.user_auth.user_auth import AuthType
+from server.auth.saas_user_auth import SaasUserAuth
 from server.routes.instance_admin import instance_admin_router
 from server.routes.org_sandbox_access import (
     org_sandbox_access_router,
@@ -37,6 +40,7 @@ from server.routes.org_sandbox_access import (
 from server.services.warm_runtime_admin_service import WarmRuntimeAdminService
 from server.utils.saas_sandbox_spec_access import SaasSandboxSpecAccess
 from storage import sandbox_spec_access_store as store
+from storage.audit_event import AuditEvent
 from storage.org import Org
 from tests.unit.fake_runtime_api import API_KEY, create_fake_runtime_api
 
@@ -504,3 +508,81 @@ async def test_only_super_admin_can_reset_sandbox_policy_with_org_editing_off(
             with acting_as(super_admin=True):
                 assert (await client.delete(path)).status_code == 204
     assert _policy(session_maker, org.id) == (None, None)
+
+
+@pytest.fixture
+def audit_log(monkeypatch, async_session_maker):
+    """The audit log on the test database, for an Admin signed in with a browser."""
+    for module in ('audit_event_store', 'org_store'):
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    role = MagicMock()
+    role.name = 'admin'
+    monkeypatch.setattr(
+        'server.services.audit_service.get_user_org_role', AsyncMock(return_value=role)
+    )
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_email = AsyncMock(return_value='alice@acme.org')
+    user_auth.is_service_account.return_value = False
+    monkeypatch.setattr(
+        'server.services.audit_service.get_user_auth', AsyncMock(return_value=user_auth)
+    )
+
+    async def events():
+        async with async_session_maker() as session:
+            rows = await session.scalars(select(AuditEvent).order_by(AuditEvent.id))
+            return list(rows)
+
+    return events
+
+
+async def test_saving_sandbox_access_is_recorded_as_an_org_update(
+    client, org, audit_log
+):
+    # Act
+    with acting_as('admin'):
+        resp = await client.put(
+            url(org.id),
+            json={
+                'allowed_sandbox_spec_names': ['standard', 'build-tools'],
+                'default_sandbox_spec_name': 'standard',
+            },
+        )
+
+    # Assert
+    assert resp.status_code == 200, resp.text
+    (event,) = await audit_log()
+    assert (event.action, event.category) == ('org.updated', 'organization')
+    assert (event.target_type, event.target_id, event.target_name) == (
+        'org',
+        str(org.id),
+        org.name,
+    )
+    assert (event.actor_email, event.actor_role) == ('alice@acme.org', 'admin')
+    assert event.changes == [
+        {
+            'field': 'allowed_sandbox_spec_names',
+            'old': None,
+            'new': ['build-tools', 'standard'],
+        },
+        {'field': 'default_sandbox_spec_name', 'old': None, 'new': 'standard'},
+    ]
+
+
+async def test_saving_the_sandbox_access_an_org_already_has_records_nothing(
+    client, org, audit_log
+):
+    # Arrange
+    body = {
+        'allowed_sandbox_spec_names': ['standard'],
+        'default_sandbox_spec_name': 'standard',
+    }
+    with acting_as('admin'):
+        await client.put(url(org.id), json=body)
+
+        # Act
+        resp = await client.put(url(org.id), json=body)
+
+    # Assert
+    assert resp.status_code == 200, resp.text
+    assert len(await audit_log()) == 1

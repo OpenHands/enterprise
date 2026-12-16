@@ -81,6 +81,8 @@ services:
       OH_LLM_MODEL_KIND: server.verified_models.litellm_proxy_model_router.LiteLLMProxyModelServiceInjector
       OH_ALLOW_USER_LLM_CONFIGURATION: 'true'
       ENABLE_BILLING: 'false'
+      # The app trusts X-Forwarded-For only from these addresses, so it sees the caller's address, not the proxy's.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       # Rate limiting adds nothing for a single evaluator.
       RATE_LIMITING_ENABLED: ${RATE_LIMITING_ENABLED:-false}
       ENABLE_POSTHOG_ANALYTICS: ${ENABLE_POSTHOG_ANALYTICS:-false}
@@ -229,6 +231,10 @@ configs:
       {
         auto_https off
         admin off
+        # Empty unless an HTTPS file sets it, so the proxy ignores X-Forwarded-For from its callers.
+        servers {
+          trusted_proxies static {$$TRUSTED_PROXIES}
+        }
       }
       :80 {
         # Only automation-server uses this API, so the proxy blocks it.
