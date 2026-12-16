@@ -1058,10 +1058,44 @@ class TestReceiveMessage:
             source=SourceType.JIRA_DC,
             message={'payload': sample_comment_webhook_payload},
         )
-        await jira_dc_manager.receive_message(message)
+        with patch('integrations.jira_dc.jira_dc_manager.JIRA_DC_ENABLE_OAUTH', False):
+            await jira_dc_manager.receive_message(message)
 
         jira_dc_manager._send_error_comment.assert_called_once()
         sent_msg = jira_dc_manager._send_error_comment.call_args.args[1]
+        assert "haven't created an OpenHands account" in sent_msg
+        assert 'sign up' in sent_msg.lower()
+
+    @pytest.mark.asyncio
+    async def test_receive_message_unmatched_email_in_oauth_mode_asks_to_connect(
+        self,
+        jira_dc_manager,
+        mock_token_manager,
+        sample_comment_webhook_payload,
+        sample_jira_dc_workspace,
+    ):
+        """OAuth links by Jira user, so a Jira email that matches no account (a
+        corporate alias) must not be told they have no OpenHands account."""
+        jira_dc_manager.integration_store.get_workspace_by_name.return_value = (
+            sample_jira_dc_workspace
+        )
+        jira_dc_manager.authenticate_user = AsyncMock(return_value=(None, None))
+        jira_dc_manager._send_error_comment = AsyncMock()
+        mock_token_manager.get_user_id_from_user_email.return_value = None
+
+        message = Message(
+            source=SourceType.JIRA_DC,
+            message={'payload': sample_comment_webhook_payload},
+        )
+        with patch('integrations.jira_dc.jira_dc_manager.JIRA_DC_ENABLE_OAUTH', True):
+            await jira_dc_manager.receive_message(message)
+
+        jira_dc_manager._send_error_comment.assert_called_once()
+        sent_msg = jira_dc_manager._send_error_comment.call_args.args[1]
+        assert sent_msg.startswith('Hi Test User, ')
+        assert "haven't created an OpenHands account" not in sent_msg
+        assert 'connect Jira' in sent_msg
+        assert 'Settings → Integrations' in sent_msg
         assert 'sign up' in sent_msg.lower()
 
     @pytest.mark.asyncio

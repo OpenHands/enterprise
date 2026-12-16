@@ -143,7 +143,9 @@ async def _managed_current(gw):
     store = MagicMock()
     store.resolve_valid_managed_llm_key = AsyncMock(return_value=CANARY)
     with (
-        patch.object(api_keys, 'validate_session_key', AsyncMock(return_value=SB)),
+        patch.object(
+            api_keys, 'validate_sandbox_refresh_credentials', AsyncMock(return_value=SB)
+        ),
         patch.object(api_keys, 'get_user_auth_for_sandbox', AsyncMock()),
         patch.object(
             api_keys.SaasSettingsStore, 'get_instance', AsyncMock(return_value=store)

@@ -231,6 +231,7 @@ def service_on_mocked_session(
     """``service`` on a mocked AsyncSession instead of a test database, for a
     test that only needs the start path to add and flush its row."""
     db_session = MagicMock(spec=AsyncSession)
+    db_session.scalar.return_value = None  # No instance operational override.
     db_session.flush = AsyncMock()
     return DockerSandboxService(
         sandbox_spec_service=mock_sandbox_spec_service,

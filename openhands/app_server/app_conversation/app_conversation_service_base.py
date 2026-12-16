@@ -59,7 +59,10 @@ from openhands.app_server.utils.git import (
     configure_git_user_settings,
     ensure_valid_git_branch_name,
 )
-from openhands.app_server.utils.public_extension_policy import public_skills_enabled
+from openhands.app_server.utils.public_extension_policy import (
+    instance_public_skills_enabled,
+    is_public_catalog_skill_source,
+)
 from openhands.sdk import Agent, LLMSummarizingCondenser
 from openhands.sdk.context import AgentContext
 from openhands.sdk.llm import LLM
@@ -161,6 +164,45 @@ def get_project_dir(
         repo_name = selected_repository.split('/')[-1]
         return f'{working_dir}/{repo_name}'
     return working_dir
+
+
+# The planner writes PLAN.md into a config directory under the project root
+# returned by ``get_project_dir``. GitHub/Forgejo and the no-provider case use
+# the SDK default ``.agents_tmp``; GitLab and Azure DevOps reject a leading dot
+# in the folder name, so the launch flow (and every reader of the plan) must
+# use ``agents-tmp-config`` there instead. Keep this in sync with the SDK's
+# ``openhands.tools.planning_file_editor`` defaults so Preview→Build reads
+# exactly the file the planner wrote, regardless of provider or grouping
+# strategy.
+PLAN_FILENAME = 'PLAN.md'
+DEFAULT_PLAN_CONFIG_DIR = '.agents_tmp'
+GITLAB_AZURE_PLAN_CONFIG_DIR = 'agents-tmp-config'
+
+
+def plan_config_dir(git_provider: ProviderType | None) -> str:
+    """The PLAN.md config directory for a provider.
+
+    GitLab and Azure DevOps cannot host a ``.agents_tmp`` folder (a leading
+    dot is invalid for them), so the plan lives in ``agents-tmp-config``;
+    every other provider, and the no-provider case, use the SDK default.
+    """
+    if git_provider in (ProviderType.GITLAB, ProviderType.AZURE_DEVOPS):
+        return GITLAB_AZURE_PLAN_CONFIG_DIR
+    return DEFAULT_PLAN_CONFIG_DIR
+
+
+def compute_plan_path(project_dir: str, git_provider: ProviderType | None) -> str:
+    """Absolute PLAN.md path the planner writes for ``project_dir`` and provider.
+
+    ``project_dir`` is the conversation's authoritative project root (see
+    ``get_project_dir``) — the primary repository's folder (or the working
+    folder when there is none), resolved from the launch-pinned working
+    directory, not the sandbox-spec base. The same resolution is used at
+    launch (where the planning tool is handed its ``plan_path``) and at read
+    time (Preview and Build), so the file read is the file written, across
+    grouping strategies and providers.
+    """
+    return f'{project_dir}/{plan_config_dir(git_provider)}/{PLAN_FILENAME}'
 
 
 # Per-conversation file holding the Azure DevOps exchange JWT the credential
@@ -403,6 +445,8 @@ class AppConversationServiceBase(AppConversationService, ABC):
         agent_server_url: str,
         registered_marketplaces: list[MarketplaceRegistration] | None = None,
         additional_repositories: Sequence[AdditionalRepository] = (),
+        *,
+        load_public: bool | None = None,
     ) -> list[Skill]:
         """Load skills from all sources via the agent-server.
 
@@ -429,12 +473,14 @@ class AppConversationServiceBase(AppConversationService, ABC):
         Returns:
             List of merged Skill objects from all sources, or empty list on failure
         """
+        if not agent_server_url:
+            _logger.warning('No agent-server URL available, cannot load skills')
+            return []
+
+        if load_public is None:
+            load_public = await instance_public_skills_enabled()
         try:
             _logger.debug('Loading skills for V1 conversation via agent-server')
-
-            if not agent_server_url:
-                _logger.warning('No agent-server URL available, cannot load skills')
-                return []
 
             # Build org configs (authentication handled by app-server)
             org_configs = await build_org_configs(
@@ -465,7 +511,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 project_dir=project_dir,
                 org_configs=org_configs,
                 sandbox_config=sandbox_config,
-                load_public=public_skills_enabled(),
+                load_public=load_public,
                 load_user=True,
                 # Without a primary the project folder is the parent of the
                 # clones; their skills load per repository below instead.
@@ -590,6 +636,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             Updated agent with skills loaded into context
         """
         agent_server_url = remote_workspace.host
+        load_public = await instance_public_skills_enabled()
         all_skills = await self.load_and_merge_all_skills(
             sandbox,
             selected_repository,
@@ -597,6 +644,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             agent_server_url,
             registered_marketplaces=registered_marketplaces,
             additional_repositories=additional_repositories,
+            load_public=load_public,
         )
 
         # Filter out disabled skills
@@ -604,10 +652,25 @@ class AppConversationServiceBase(AppConversationService, ABC):
             disabled_set = set(disabled_skills)
             all_skills = [s for s in all_skills if s.name not in disabled_set]
 
-        # Update agent with skills
-        agent = self._create_agent_with_skills(agent, all_skills)
-
-        return agent
+        # Preserve explicit and workspace skills while removing public catalog
+        # entries materialized by older versions of the settings loader.
+        if agent.agent_context is not None and not load_public:
+            context = agent.agent_context
+            agent = agent.model_copy(
+                update={
+                    'agent_context': context.model_copy(
+                        update={
+                            'load_public_skills': False,
+                            'skills': [
+                                skill
+                                for skill in context.skills
+                                if not is_public_catalog_skill_source(skill.source)
+                            ],
+                        }
+                    )
+                }
+            )
+        return self._create_agent_with_skills(agent, all_skills)
 
     async def run_setup_scripts(
         self,

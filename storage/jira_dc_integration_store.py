@@ -13,6 +13,9 @@ from storage.jira_dc_conversation import JiraDcConversation
 from storage.jira_dc_user import JiraDcUser
 from storage.jira_dc_workspace import JiraDcWorkspace
 
+# Jira id stored on a link made by email match, where no Jira user is verified.
+EMAIL_MATCH_JIRA_DC_USER_ID = 'unavailable'
+
 
 def workspace_available_install_wide(workspace: JiraDcWorkspace) -> bool:
     """Whether a Jira DC workspace is usable by every signed-in user on the install.
@@ -241,7 +244,7 @@ class JiraDcIntegrationStore:
             if user is None:
                 user = JiraDcUser(
                     keycloak_user_id=keycloak_user_id,
-                    jira_dc_user_id='unavailable',
+                    jira_dc_user_id=EMAIL_MATCH_JIRA_DC_USER_ID,
                     jira_dc_workspace_id=jira_dc_workspace_id,
                     status='active',
                 )
@@ -300,6 +303,40 @@ class JiraDcIntegrationStore:
             await session.refresh(user)
             logger.info(f'[Jira DC] Updated user {keycloak_user_id} status to {status}')
             return user
+
+    async def set_jira_dc_user_id(
+        self, keycloak_user_id: str, jira_dc_workspace_id: int, jira_dc_user_id: str
+    ) -> int:
+        """Put a newly verified Jira user on the user's link to this workspace.
+
+        Any stored OAuth tokens were issued to the Jira user the link held, so
+        they go with it. Returns 0 when the link already holds this Jira user.
+        """
+        async with a_session_maker() as session:
+            result = await session.execute(
+                update(JiraDcUser)
+                .where(
+                    JiraDcUser.keycloak_user_id == keycloak_user_id,
+                    JiraDcUser.jira_dc_workspace_id == jira_dc_workspace_id,
+                    JiraDcUser.jira_dc_user_id != jira_dc_user_id,
+                )
+                .values(
+                    jira_dc_user_id=jira_dc_user_id,
+                    oauth_access_token_encrypted=None,
+                    oauth_refresh_token_encrypted=None,
+                    oauth_access_token_expires_at=None,
+                    oauth_refresh_token_expires_at=None,
+                )
+            )
+            await session.commit()
+
+        changed_count = result.rowcount or 0
+        if changed_count:
+            logger.info(
+                '[Jira DC] Stored a newly verified Jira user on the link of user %s',
+                keycloak_user_id,
+            )
+        return changed_count
 
     async def deactivate_user_links_except_workspace(
         self, keycloak_user_id: str, jira_dc_workspace_id: int

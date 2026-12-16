@@ -116,6 +116,33 @@ def test_client():
         yield client
 
 
+def test_settings_do_not_hydrate_the_server_public_catalog(test_client):
+    skill = {'name': 'explicit-skill', 'content': 'Use the workspace guide.'}
+    preferences = {'load_public_skills': True, 'skills': [skill]}
+    with patch(
+        'openhands.sdk.context.agent_context.load_available_skills',
+        return_value={},
+    ) as loader:
+        response = test_client.post(
+            '/api/v1/settings',
+            json={'agent_settings_diff': {'agent_context': preferences}},
+        )
+        assert response.status_code == 200
+        response = test_client.get('/api/v1/settings')
+        assert response.status_code == 200
+        context = response.json()['agent_settings']['agent_context']
+        assert context['load_public_skills'] is False
+        assert [skill['name'] for skill in context['skills']] == ['explicit-skill']
+
+        legacy = Settings(agent_settings={'agent_context': preferences})
+        assert legacy.agent_settings.agent_context is not None
+        assert not legacy.agent_settings.agent_context.load_public_skills
+        assert [skill.name for skill in legacy.agent_settings.agent_context.skills] == [
+            'explicit-skill'
+        ]
+    loader.assert_not_called()
+
+
 def test_get_agent_settings_schema_includes_critic_verification_fields(test_client):
     response = test_client.get('/api/v1/settings/agent-schema')
 

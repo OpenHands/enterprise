@@ -8,10 +8,7 @@ import { useSuperAdminSandboxSpecs } from "#/hooks/query/use-super-admin-sandbox
 import type { SandboxSpec } from "#/api/sandbox-specs-service/sandbox-specs.types";
 import LinkExternalIcon from "#/icons/link-external.svg?react";
 import { I18nKey } from "#/i18n/declaration";
-import {
-  SUPER_ADMIN_NAV_ITEMS,
-  SUPER_ADMIN_PATHS,
-} from "#/constants/super-admin-nav";
+import { SUPER_ADMIN_PATHS } from "#/constants/super-admin-nav";
 import {
   BrandButton,
   SuperAdminPageHeader,
@@ -23,11 +20,6 @@ import { summarizeResources } from "./sandbox-spec-form";
 const CUSTOM_IMAGE_DOCS_URL =
   "https://docs.openhands.dev/enterprise/custom-sandbox-images/building-custom-images";
 
-const navCopy = () =>
-  SUPER_ADMIN_NAV_ITEMS.find(
-    (item) => item.to === SUPER_ADMIN_PATHS.sandboxSpecs,
-  ) ?? SUPER_ADMIN_NAV_ITEMS[0];
-
 export const sandboxSpecPath = (name: string) =>
   `${SUPER_ADMIN_PATHS.sandboxSpecs}/edit/${encodeURIComponent(name)}`;
 
@@ -37,7 +29,6 @@ export const sandboxSpecPermissionsPath = (name: string) =>
 export function SuperAdminSandboxSpecs() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const copy = navCopy();
   const { data, isLoading, isError } = useSuperAdminSandboxSpecs();
   const deleteRuntime = useDeleteSandboxSpec();
   const [runtimeToDelete, setRuntimeToDelete] = useState<SandboxSpec | null>(
@@ -63,10 +54,10 @@ export function SuperAdminSandboxSpecs() {
       data-testid="super-admin-sandbox-specs"
     >
       <SuperAdminPageHeader
-        title={t(copy.text)}
+        title={t(I18nKey.SUPER_ADMIN$NAV_SANDBOX_SPECS)}
         subtitle={
           <>
-            {t(copy.subtitle)}{" "}
+            {t(I18nKey.SUPER_ADMIN$SANDBOX_SPECS_SUBLINE)}{" "}
             <a
               data-testid="super-admin-sandbox-specs-docs-link"
               href={CUSTOM_IMAGE_DOCS_URL}
