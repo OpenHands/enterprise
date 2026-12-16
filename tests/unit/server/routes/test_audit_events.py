@@ -1,8 +1,9 @@
 """The organization audit log through HTTP and real PostgreSQL storage.
 
-Org secrets are changed through their own routes and the result is read back
-from ``GET /api/organizations/{org_id}/audit-events``, so every test checks
-what an Admin opening the audit log would see. The retention is set through
+Org secrets, API keys, LLM keys and service accounts are changed through their
+own routes and the result is read back from
+``GET /api/organizations/{org_id}/audit-events``, so every test checks what an
+Admin opening the audit log would see. The retention is set through
 ``/api/admin/audit-log-retention`` and enforced by the maintenance run.
 """
 
@@ -21,6 +22,7 @@ from sqlalchemy import event, select, text
 
 import run_maintenance_tasks
 from openhands.app_server.services.jwt_service import JwtService
+from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.encryption_key import EncryptionKey
@@ -31,11 +33,18 @@ from server.maintenance_task_processor import (
     worklog_orphan_purge_processor,
 )
 from server.routes import audit_events
+from server.routes.api_keys import api_router
+from server.routes.oauth_device import oauth_device_router
 from server.routes.org_secrets import org_secrets_router
+from server.routes.service_accounts import service_accounts_router
+from server.services.admin_user_lifecycle_service import AdminUserLifecycleService
 from server.services.feature_flag_service import feature_flag_service
 from storage.audit_event import AuditEvent
 from storage.audit_event_store import AuditEventStore
+from storage.org_member import OrgMember
 from storage.org_secrets_store import OrgSecretsStore
+from storage.role import Role
+from storage.saas_settings_store import ManagedLlmKeyRotation, ManagedLlmKeyStatus
 
 USER_ID = str(uuid4())
 RETENTION_URL = '/api/admin/audit-log-retention'
@@ -841,3 +850,548 @@ async def test_a_purge_that_is_stopped_keeps_the_batches_it_finished(
 
     # Assert: the two oldest events stay deleted, newest first in the listing.
     assert _target_names(audit) == ['KEY_401', 'KEY_402', 'KEY_403']
+
+
+# API keys, LLM keys and service accounts.
+
+ACCOUNT_STORES = (
+    'api_key_store',
+    'audit_event_store',
+    'device_code_store',
+    'org_member_store',
+    'org_store',
+    'role_store',
+    'saas_secrets_store',
+    'service_account_git_connection_store',
+    'user_store',
+)
+GITHUB_APP = {
+    'provider': 'github',
+    'app_id': 123,
+    'installation_id': 456,
+    'private_key': 'canary-private-key',
+}
+BITBUCKET_TOKEN = {
+    'provider': 'bitbucket_data_center',
+    'host': 'bitbucket.example.com',
+    'token': 'canary-git-token',
+}
+MANAGED_LLM_KEY = 'sk-canary-managed-llm-key'
+BYOR_LLM_KEY = 'sk-canary-byor-llm-key'
+
+
+@pytest.fixture
+async def accounts(
+    monkeypatch, async_session_maker, session_maker, create_org, create_user
+):
+    """An org whose Admin, signed in with a browser, manages keys and service accounts.
+
+    The routes run on the test database. Only what leaves the server is
+    replaced: LiteLLM, the Git providers and the Automation Service.
+    """
+    for module in ACCOUNT_STORES:
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    monkeypatch.setattr(
+        'server.services.service_account_service.a_session_maker', async_session_maker
+    )
+    jwt = JwtService(
+        keys=[EncryptionKey(kid='test', key=SecretStr('test-key'), active=True)]
+    )
+    monkeypatch.setattr('storage.encrypt_utils.get_jwt_service', lambda: jwt)
+    with session_maker() as session:
+        session.add_all(
+            [Role(name='admin', rank=20), Role(name='service_account', rank=2000)]
+        )
+        session.commit()
+        admin_role = session.scalars(select(Role.id).where(Role.name == 'admin')).one()
+    org = create_org(name='Acme')
+    admin = create_user(email='alice@acme.org', current_org_id=org.id)
+
+    def join(org_id):
+        with session_maker() as session:
+            session.add(
+                OrgMember(
+                    org_id=org_id,
+                    user_id=admin.id,
+                    role_id=admin_role,
+                    llm_api_key='sk-member',
+                    status='active',
+                )
+            )
+            session.commit()
+
+    join(org.id)
+
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_email = AsyncMock(return_value=admin.email)
+    user_auth.is_service_account.return_value = False
+    user_auth.get_effective_org_id = AsyncMock(return_value=org.id)
+    for module in (
+        'server.services.audit_service',
+        'server.auth.org_context',
+        'openhands.app_server.user_auth',
+    ):
+        monkeypatch.setattr(
+            f'{module}.get_user_auth', AsyncMock(return_value=user_auth)
+        )
+    monkeypatch.setattr(
+        audit_events.feature_flag_service, 'resolve', AsyncMock(return_value=True)
+    )
+
+    # LiteLLM: a new service account gets its key there, and LLM keys are
+    # rotated there.
+    litellm_settings = Settings(language='en')
+    litellm_settings.update({'agent_settings_diff': {'llm': {'api_key': 'sk-member'}}})
+    managed_keys = MagicMock()
+    managed_keys.rotate_managed_llm_key = AsyncMock(
+        return_value=ManagedLlmKeyRotation(
+            status=ManagedLlmKeyStatus.ROTATED, new_key=MANAGED_LLM_KEY
+        )
+    )
+    git_providers = 'server.routes.service_accounts.ServiceAccountGitConnectionService'
+    for target, replacement in {
+        'server.services.service_account_service.UserStore.create_default_settings': AsyncMock(
+            return_value=litellm_settings
+        ),
+        'server.routes.service_accounts.is_litellm_enabled': AsyncMock(
+            return_value=False
+        ),
+        'server.routes.service_accounts.AdminUserLifecycleService': lambda: (
+            AdminUserLifecycleService(
+                session_factory=async_session_maker, remote=AsyncMock()
+            )
+        ),
+        'storage.lite_llm_manager.is_litellm_enabled': AsyncMock(return_value=True),
+        'server.routes.api_keys.SaasSettingsStore.get_instance': AsyncMock(
+            return_value=managed_keys
+        ),
+        'server.routes.api_keys.LiteLlmManager.verify_key': AsyncMock(
+            return_value=True
+        ),
+        'server.routes.api_keys.LiteLlmManager.generate_key': AsyncMock(
+            return_value=BYOR_LLM_KEY
+        ),
+        'server.routes.api_keys.OrgService.check_byor_export_enabled': AsyncMock(
+            return_value=True
+        ),
+        f'{git_providers}._validate_github_private_key': MagicMock(),
+        f'{git_providers}._validate_github_credentials': AsyncMock(),
+        f'{git_providers}._validate_bitbucket_credentials': AsyncMock(),
+        'server.routes.service_accounts.AUTOMATION_SERVICE_URL': '',
+    }.items():
+        monkeypatch.setattr(target, replacement)
+
+    app = FastAPI()
+    for router in (
+        service_accounts_router,
+        api_router,
+        oauth_device_router,
+        audit_events.audit_events_router,
+    ):
+        app.include_router(router)
+    app.dependency_overrides[get_user_id] = lambda: str(admin.id)
+    with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
+        yield SimpleNamespace(
+            client=client,
+            org=org,
+            admin=admin,
+            join=join,
+            managed_keys=managed_keys,
+            session_maker=async_session_maker,
+            base=f'/api/organizations/{org.id}',
+        )
+
+
+def _create_account(accounts):
+    """Create the service account ``ci-bot`` and return the URL of its routes."""
+    response = accounts.client.post(
+        f'{accounts.base}/service-accounts', json={'name': 'ci-bot'}
+    )
+    assert response.status_code == 201, response.text
+    return f'{accounts.base}/service-accounts/{response.json()["id"]}'
+
+
+def _create_api_key(accounts, **body):
+    response = accounts.client.post('/api/keys', json={'name': 'ci-deploy', **body})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _device_login(accounts):
+    """Approve a device login in the browser, as the CLI's link asks."""
+    user_code = accounts.client.post('/oauth/device/authorize').json()['user_code']
+    return accounts.client.post(
+        '/oauth/device/verify-authenticated', data={'user_code': user_code}
+    )
+
+
+@pytest.mark.asyncio
+async def test_creating_a_service_account_records_who_did_it_and_from_where(accounts):
+    # Act
+    account = _create_account(accounts)
+
+    # Assert
+    (event,) = _events(accounts)
+    del event['event_id'], event['occurred_at']
+    assert event == {
+        'action': 'service_account.created',
+        'category': 'service_account',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(accounts.admin.id),
+        'actor_email': 'alice@acme.org',
+        'actor_role': 'admin',
+        'auth_method': 'session',
+        'target_type': 'service_account',
+        'target_id': account.rsplit('/', 1)[1],
+        'target_name': 'ci-bot',
+        'changes': [],
+        'metadata': {},
+        'ip': 'testclient',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_renaming_a_service_account_records_the_old_and_new_name(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    accounts.client.patch(account, json={'name': 'deploy-bot'})
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.renamed'
+    assert event['target_name'] == 'deploy-bot'
+    assert event['changes'] == [{'field': 'name', 'old': 'ci-bot', 'new': 'deploy-bot'}]
+
+
+@pytest.mark.asyncio
+async def test_renaming_a_service_account_to_its_own_name_records_nothing(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.patch(account, json={'name': 'ci-bot'})
+
+    # Assert
+    assert response.status_code == 200
+    assert _actions(accounts) == ['service_account.created']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('operation', 'action'),
+    [('disable', 'service_account.disabled'), ('enable', 'service_account.enabled')],
+)
+async def test_disabling_and_enabling_a_service_account_are_recorded(
+    accounts, operation, action
+):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.post(f'{account}/{operation}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(accounts)[0]
+    assert (event['action'], event['target_name']) == (action, 'ci-bot')
+    assert event['ip'] == 'testclient'
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_service_account_is_recorded_under_its_name(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.delete(account)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.deleted'
+    assert event['target_id'] == account.rsplit('/', 1)[1]
+    assert event['target_name'] == 'ci-bot'
+
+
+@pytest.mark.asyncio
+async def test_setting_a_service_account_secret_records_its_name_only(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    accounts.client.put(f'{account}/secrets/GITHUB_TOKEN', json={'value': SECRET_VALUE})
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.secret.set'
+    assert event['target_name'] == 'ci-bot'
+    assert event['changes'] == [{'field': 'GITHUB_TOKEN'}]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_service_account_secret_is_recorded(accounts):
+    # Arrange
+    account = _create_account(accounts)
+    accounts.client.put(f'{account}/secrets/GITHUB_TOKEN', json={'value': SECRET_VALUE})
+
+    # Act
+    accounts.client.delete(f'{account}/secrets/GITHUB_TOKEN')
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.secret.deleted'
+    assert event['target_name'] == 'ci-bot'
+    assert event['changes'] == [{'field': 'GITHUB_TOKEN'}]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_git_connection_records_what_it_was_and_became(accounts):
+    # Arrange
+    account = _create_account(accounts)
+    accounts.client.put(f'{account}/git-connection', json=GITHUB_APP)
+
+    # Act
+    response = accounts.client.put(f'{account}/git-connection', json=BITBUCKET_TOKEN)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.git_connection.set'
+    assert event['target_name'] == 'ci-bot'
+    assert event['changes'] == [
+        {'field': 'provider', 'old': 'github', 'new': 'bitbucket_data_center'},
+        {'field': 'host', 'old': None, 'new': 'bitbucket.example.com'},
+        {'field': 'github_app_id', 'old': 123, 'new': None},
+        {'field': 'github_installation_id', 'old': 456, 'new': None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_git_connection_records_what_it_was(accounts):
+    # Arrange
+    account = _create_account(accounts)
+    accounts.client.put(f'{account}/git-connection', json=BITBUCKET_TOKEN)
+
+    # Act
+    accounts.client.delete(f'{account}/git-connection')
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.git_connection.deleted'
+    assert event['changes'] == [
+        {'field': 'provider', 'old': 'bitbucket_data_center', 'new': None},
+        {'field': 'host', 'old': 'bitbucket.example.com', 'new': None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_git_connection_that_is_not_there_records_nothing(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.delete(f'{account}/git-connection')
+
+    # Assert
+    assert response.status_code == 204
+    assert _actions(accounts) == ['service_account.created']
+
+
+@pytest.mark.asyncio
+async def test_creating_an_api_key_records_its_access_level_and_expiry(accounts):
+    # Arrange
+    expires_at = datetime.now(UTC) + timedelta(days=30)
+
+    # Act
+    key = _create_api_key(
+        accounts, token_role='read_only', expires_at=expires_at.isoformat()
+    )
+
+    # Assert
+    (event,) = _events(accounts)
+    assert event['action'] == 'api_key.created'
+    assert event['category'] == 'api_key'
+    assert (event['actor_email'], event['ip']) == ('alice@acme.org', 'testclient')
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'api_key',
+        str(key['id']),
+        'ci-deploy',
+    )
+    token_role, expiry = event['changes']
+    assert token_role == {'field': 'token_role', 'old': None, 'new': 'read_only'}
+    assert expiry['field'] == 'expires_at'
+    assert datetime.fromisoformat(expiry['new']) == expires_at
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_for_all_organizations_is_recorded_where_the_user_acts(
+    accounts,
+):
+    # Act
+    key = _create_api_key(accounts, org_id=None)
+
+    # Assert
+    assert key['org_id'] is None
+    (event,) = _events(accounts)
+    assert event['action'] == 'api_key.created'
+    assert event['changes'] == [
+        {'field': 'token_role', 'old': None, 'new': 'full_access'}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_bound_to_another_organization_is_recorded_there(
+    accounts, create_org
+):
+    # Arrange
+    other_org = create_org()
+    accounts.join(other_org.id)
+
+    # Act
+    key = _create_api_key(accounts, org_id=str(other_org.id))
+
+    # Assert
+    other = accounts.client.get(f'/api/organizations/{other_org.id}/audit-events')
+    assert [
+        (event['action'], event['target_id']) for event in other.json()['items']
+    ] == [('api_key.created', str(key['id']))]
+    assert _events(accounts) == []
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_api_key_is_recorded(accounts):
+    # Arrange
+    key = _create_api_key(accounts)
+
+    # Act
+    response = accounts.client.delete(f'/api/keys/{key["id"]}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(accounts)[0]
+    assert event['action'] == 'api_key.deleted'
+    assert (event['target_id'], event['target_name']) == (str(key['id']), 'ci-deploy')
+    assert event['ip'] == 'testclient'
+
+
+@pytest.mark.asyncio
+async def test_a_device_login_records_the_api_key_it_creates(accounts):
+    # Act
+    response = _device_login(accounts)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(accounts)
+    assert event['action'] == 'api_key.created'
+    assert event['actor_email'] == 'alice@acme.org'
+    assert event['target_type'] == 'api_key'
+    assert event['target_name'].startswith('Device Link Access Key (')
+    assert [change['field'] for change in event['changes']] == [
+        'token_role',
+        'expires_at',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_device_login_succeeds_when_its_key_cannot_be_read_back(
+    accounts, monkeypatch
+):
+    # Arrange
+    monkeypatch.setattr(
+        'storage.api_key_store.ApiKeyStore.list_api_keys',
+        AsyncMock(side_effect=RuntimeError('database unavailable')),
+    )
+
+    # Act
+    response = _device_login(accounts)
+
+    # Assert
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['managed', 'byor'])
+async def test_rotating_an_llm_key_is_recorded(accounts, kind):
+    # Act
+    response = accounts.client.post(f'/api/keys/llm/{kind}/refresh')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(accounts)
+    assert (event['action'], event['category']) == ('llm_key.rotated', 'api_key')
+    assert (event['actor_email'], event['ip']) == ('alice@acme.org', 'testclient')
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'llm_key',
+        kind,
+        kind,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_llm_key_rotation_records_nothing(accounts):
+    # Arrange: the member brought their own LLM key, so there is none to rotate.
+    accounts.managed_keys.rotate_managed_llm_key.return_value = ManagedLlmKeyRotation(
+        status=ManagedLlmKeyStatus.BYOK
+    )
+
+    # Act
+    response = accounts.client.post('/api/keys/llm/managed/refresh')
+
+    # Assert
+    assert response.status_code == 400
+    assert _events(accounts) == []
+
+
+@pytest.mark.asyncio
+async def test_keys_and_service_account_credentials_are_never_recorded(
+    accounts, audit_stream
+):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+    account = _create_account(accounts)
+
+    # Act
+    accounts.client.put(
+        f'{account}/secrets/GITHUB_TOKEN',
+        json={'value': SECRET_VALUE, 'description': DESCRIPTION},
+    )
+    accounts.client.put(f'{account}/git-connection', json=GITHUB_APP)
+    accounts.client.put(f'{account}/git-connection', json=BITBUCKET_TOKEN)
+    api_key = _create_api_key(accounts)['key']
+    accounts.client.post('/api/keys/llm/managed/refresh')
+    byor_key = accounts.client.post('/api/keys/llm/byor/refresh').json()['key']
+
+    # Assert: the table, the API and the log stream each hold the events, and
+    # none of them holds a key, a token or a secret value.
+    assert byor_key == BYOR_LLM_KEY
+    async with accounts.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(accounts))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        for action in (
+            'service_account.secret.set',
+            'service_account.git_connection.set',
+            'api_key.created',
+            'llm_key.rotated',
+        ):
+            assert action in recorded
+        for credential in (
+            SECRET_VALUE,
+            DESCRIPTION,
+            GITHUB_APP['private_key'],
+            BITBUCKET_TOKEN['token'],
+            api_key,
+            MANAGED_LLM_KEY,
+            BYOR_LLM_KEY,
+        ):
+            assert credential not in recorded

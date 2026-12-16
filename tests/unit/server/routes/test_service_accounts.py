@@ -16,7 +16,10 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from openhands.app_server.user_auth import get_user_id
-from server.routes.org_models import ServiceAccountResponse
+from server.routes.org_models import (
+    ServiceAccountGitConnectionResponse,
+    ServiceAccountResponse,
+)
 from server.routes.service_accounts import (
     service_accounts_router,
     validate_service_accounts_enabled,
@@ -512,21 +515,6 @@ async def test_delete_conflict_from_cleanup_returns_409(
     assert resp.status_code == 409
 
 
-@pytest.mark.asyncio
-async def test_operations_are_logged(client, as_admin, svc, lifecycle):
-    with patch(f'{MODULE}.logger') as log:
-        async with client as c:
-            await c.post(_url('/disable'))
-
-    log.info.assert_called_once()
-    assert log.info.call_args.args[0] == 'org:service_accounts:disable'
-    assert log.info.call_args.kwargs['extra'] == {
-        'caller_user_id': CALLER_ID,
-        'org_id': str(ORG_ID),
-        'service_account_id': str(SA_ID),
-    }
-
-
 # --- Secrets ---
 
 
@@ -739,12 +727,9 @@ async def test_git_connection_routes_require_manage_service_accounts(
 async def test_put_bitbucket_git_connection_never_echoes_token(
     client, as_admin, svc, git_connection_service
 ):
-    git_connection_service.upsert.return_value = {
-        'provider': 'bitbucket_data_center',
-        'host': 'bitbucket.example.com',
-        'github_app_id': None,
-        'github_installation_id': None,
-    }
+    git_connection_service.upsert.return_value = ServiceAccountGitConnectionResponse(
+        provider='bitbucket_data_center', host='bitbucket.example.com'
+    )
 
     async with client as c:
         response = await c.put(
@@ -766,12 +751,9 @@ async def test_put_bitbucket_git_connection_never_echoes_token(
 async def test_put_github_app_connection_never_echoes_private_key(
     client, as_admin, svc, git_connection_service
 ):
-    git_connection_service.upsert.return_value = {
-        'provider': 'github',
-        'host': None,
-        'github_app_id': 123,
-        'github_installation_id': 456,
-    }
+    git_connection_service.upsert.return_value = ServiceAccountGitConnectionResponse(
+        provider='github', github_app_id=123, github_installation_id=456
+    )
 
     async with client as c:
         response = await c.put(
