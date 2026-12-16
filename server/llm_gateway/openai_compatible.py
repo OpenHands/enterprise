@@ -182,12 +182,11 @@ class OpenAICompatibleGatewayClient:
             return {'Authorization': f'Bearer {key}'}
         return {self.config.credential_header: key}
 
-    async def probe(self) -> ProbeResult:
-        """Any HTTP answer from ``GET /models`` proves the gateway is reachable. There is
-        no deployment-wide credential: member keys are validated when they are set.
+    async def _models_status(self, headers: dict[str, str]) -> int | ProbeResult:
+        """Status of ``GET /models``, or the ProbeResult explaining why there is none.
 
-        The URL may come from an org admin, so the probe refuses internal targets, reads
-        no body, has one overall deadline, and reports every connection failure as the
+        The URL may come from an org admin, so this refuses internal targets, reads no
+        body, has one overall deadline, and reports every connection failure as the
         same ``unreachable``, logging the cause instead.
         """
         try:
@@ -205,8 +204,8 @@ class OpenAICompatibleGatewayClient:
                 async with httpx.AsyncClient(
                     follow_redirects=False, timeout=None, trust_env=False
                 ) as client:
-                    async with client.stream('GET', url) as resp:
-                        status = resp.status_code
+                    async with client.stream('GET', url, headers=headers) as resp:
+                        return resp.status_code
         except (
             httpx.HTTPError,
             httpx.InvalidURL,
@@ -219,7 +218,34 @@ class OpenAICompatibleGatewayClient:
                 extra={'org': str(self.org_id), 'error': type(exc).__name__},
             )
             return ProbeResult(ok=False, detail='unreachable')
+
+    async def probe(self) -> ProbeResult:
+        """Any HTTP answer from ``GET /models`` proves the gateway is reachable. There is
+        no deployment-wide credential: member keys are checked when they are set."""
+        status = await self._models_status({})
+        if isinstance(status, ProbeResult):
+            return status
         return ProbeResult(ok=True, detail=f'HTTP {status}')
+
+    async def check_credential(self, key: str) -> ProbeResult:
+        """``GET /models`` with the member's key: a 2xx accepts it, 401 or 403 refuses it.
+        Any other answer cannot vouch for the key, so it is refused too."""
+        try:
+            headers = self._credential_headers(key)
+        except GatewayConfigError as exc:
+            return ProbeResult(ok=False, detail=f'invalid config: {exc}')
+        status = await self._models_status(headers)
+        if isinstance(status, ProbeResult):
+            return status
+        if 200 <= status < 300:
+            return ProbeResult(ok=True, detail=f'HTTP {status}')
+        if status in (401, 403):
+            return ProbeResult(
+                ok=False, detail=f'the gateway refused the key (HTTP {status})'
+            )
+        return ProbeResult(
+            ok=False, detail=f'the gateway could not check the key (HTTP {status})'
+        )
 
     async def resolve_call_target(
         self, *, member_id: UUID, org_id: UUID, model: str, ctx: CallContext

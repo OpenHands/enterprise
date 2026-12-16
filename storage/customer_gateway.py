@@ -58,3 +58,7 @@ class CustomerGatewayMemberCredential(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    # When the gateway last accepted this key; NULL when it was saved unchecked.
+    last_validated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

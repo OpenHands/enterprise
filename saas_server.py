@@ -177,8 +177,12 @@ if customer_gateway_settings() is not None:
     from server.customer_gateway.routes import (
         build_router as build_customer_gateway_router,
     )
+    from server.llm_gateway.admin_routes import (
+        build_router as build_llm_gateway_admin_router,
+    )
 
     base_app.include_router(build_customer_gateway_router())
+    base_app.include_router(build_llm_gateway_admin_router())
 if secret_proxy_settings() is not None:
     from server.secret_proxy.routes import (
         build_router as build_secret_proxy_router,

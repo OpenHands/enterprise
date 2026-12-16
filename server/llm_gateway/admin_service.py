@@ -1,49 +1,122 @@
 """LLM gateway administration, shared by the admin API and the operator CLI.
 
 Every write takes the actor who made it. The store records it as ``updated_by`` and
-in the audit log.
+in the audit log. The admin API checks every configuration and key against the
+gateway before saving it; the CLI does not call the gateway.
 """
 
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from server.customer_gateway.config import env_flag
-from server.llm_gateway.contract import GatewayConfigError
+from server.llm_gateway.contract import (
+    GatewayClient,
+    GatewayConfigError,
+    ProbeResult,
+    SupportsCredentialCheck,
+)
 from server.llm_gateway.openai_compatible import OpenAICompatibleConfig, parse_config
-from storage.customer_gateway_store import CustomerGatewayStore
+from server.llm_gateway.registry import build_gateway
+from storage.customer_gateway_store import CustomerGatewayStore, OrgGateway
 
 
 class GatewayAdminError(ValueError):
     """A change the service refuses. The message is safe to show the admin."""
 
 
+class GatewayCheckFailed(GatewayAdminError):
+    """The gateway did not accept a configuration or key, so nothing was saved."""
+
+    def __init__(self, result: ProbeResult):
+        super().__init__(f'the gateway check failed: {result.detail}')
+        self.result = result
+
+
+def _allow_http() -> bool:
+    return env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
+
+
 def _parse(raw: Any) -> OpenAICompatibleConfig:
     try:
-        return parse_config(
-            raw, allow_http=env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
-        )
+        return parse_config(raw, allow_http=_allow_http())
     except GatewayConfigError as exc:
         raise GatewayAdminError(f'invalid gateway configuration: {exc}') from exc
 
 
+def _gateway(stored: OrgGateway) -> GatewayClient:
+    try:
+        return build_gateway(stored, allow_http=_allow_http())
+    except GatewayConfigError as exc:
+        raise GatewayAdminError(f'invalid gateway configuration: {exc}') from exc
+
+
+def _unsaved(org_id: UUID, gateway_id: str, config: dict[str, Any]) -> GatewayClient:
+    _parse(config)
+    return _gateway(OrgGateway(org_id, gateway_id, config, kind='openai_compatible'))
+
+
+async def org_gateway(org_id: UUID) -> dict[str, Any] | None:
+    """The org's gateway for admin reads, with secret fields redacted.
+
+    A stored config that no longer validates (for example after a deployment setting
+    changed) comes back as ``config: None`` with the reason, so the admin can fix it.
+    """
+    status = await CustomerGatewayStore.org_gateway_status(org_id)
+    if status is None:
+        return None
+    try:
+        # Dumping through the driver's schema masks every SecretStr field.
+        status['config'] = _parse(status['config']).model_dump(mode='json')
+        status['config_error'] = None
+    except GatewayAdminError as exc:
+        status['config'], status['config_error'] = None, str(exc)
+    return status
+
+
+async def probe_config(org_id: UUID, config: dict[str, Any]) -> ProbeResult:
+    """Check a proposed configuration against the gateway without saving it."""
+    return await _unsaved(org_id, 'unsaved', config).probe()
+
+
 async def set_org_gateway(
     org_id: UUID,
-    gateway_id: str,
     config: dict[str, Any],
     *,
     enabled: bool,
     actor: str,
-) -> None:
-    _parse(config)
-    await CustomerGatewayStore.set_org_gateway(
+    check_with_gateway: bool,
+) -> str:
+    """Save the org's gateway configuration. Returns its ``gateway_id``.
+
+    With ``check_with_gateway``, the gateway is probed first and nothing is saved if
+    the probe fails. A new gateway gets a generated id; an existing one keeps its id.
+    """
+    gateway_id = f'gw-{uuid4().hex[:12]}'
+    if check_with_gateway:
+        result = await _unsaved(org_id, gateway_id, config).probe()
+        if not result.ok:
+            raise GatewayCheckFailed(result)
+    else:
+        _parse(config)
+    return await CustomerGatewayStore.set_org_gateway(
         org_id, gateway_id, config, enabled, actor
     )
 
 
 async def set_member_key(
-    org_id: UUID, user_id: UUID, key: str, models: list[str], *, actor: str
+    org_id: UUID,
+    user_id: UUID,
+    key: str,
+    models: list[str],
+    *,
+    actor: str,
+    check_with_gateway: bool,
 ) -> int:
-    """Set or rotate one member's key, granting catalogue aliases. Returns its version."""
+    """Set or rotate one member's key, granting catalogue aliases. Returns its version.
+
+    With ``check_with_gateway``, the key is saved only if the gateway accepts it, and
+    its ``last_validated_at`` is set.
+    """
     aliases = [m.strip() for m in models]
     if not aliases or any(not m for m in aliases):
         raise GatewayAdminError(
@@ -52,6 +125,8 @@ async def set_member_key(
         )
     if not key.strip():
         raise GatewayAdminError('the key is empty')
+    # Before the gateway call, so a key for someone who may not hold one never leaves.
+    await CustomerGatewayStore.require_key_holder(org_id, user_id)
     # The catalogue check and the credential write are separate transactions, so a
     # concurrent catalogue edit can leave a granted alias that no longer exists. That
     # is harmless: the relay checks the alias against the catalogue on every call.
@@ -65,8 +140,17 @@ async def set_member_key(
             f'models has aliases not in the org catalog: {unknown}; '
             f'known aliases: {sorted(catalog)}'
         )
+    if check_with_gateway:
+        gateway = _gateway(stored)
+        if not isinstance(gateway, SupportsCredentialCheck):
+            raise GatewayAdminError(
+                f'gateway kind {stored.kind!r} cannot check member keys'
+            )
+        result = await gateway.check_credential(key)
+        if not result.ok:
+            raise GatewayCheckFailed(result)
     return await CustomerGatewayStore.set_member_credential(
-        org_id, user_id, key, aliases, actor
+        org_id, user_id, key, aliases, actor, validated=check_with_gateway
     )
 
 

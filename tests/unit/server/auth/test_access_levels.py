@@ -316,6 +316,9 @@ def app_routes(tmp_path_factory) -> list[dict]:
         BITBUCKET_DATA_CENTER_HOST='bitbucket.example.com',
         ENABLE_SUPER_ADMIN='true',
         USER_PROVISIONING_ENABLED='true',
+        CUSTOMER_GATEWAY_ENABLED='true',
+        CUSTOMER_GATEWAY_RELAY_URL='https://app.example.com/api/customer-gateway/v1',
+        CUSTOMER_GATEWAY_TOKEN_URL='https://app.example.com/api/customer-gateway/token',
     )
     result = subprocess.run(
         [sys.executable, '-c', _SCAN_SCRIPT],
