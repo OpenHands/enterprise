@@ -1999,6 +1999,7 @@ async def test_update_org_defaults_settings_forwards_through_org_service():
         AsyncMock(return_value=updated_org),
     ) as mock_update:
         response = await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
@@ -2025,6 +2026,7 @@ async def test_update_org_defaults_settings_verification_refusal_uses_static_det
     ):
         with pytest.raises(HTTPException) as exc_info:
             await update_org_defaults_settings(
+                request=MagicMock(),
                 org_id=uuid.uuid4(),
                 settings=OrgUpdate(require_verification_confirmation=True),
                 user_id=TEST_USER_ID,
@@ -2067,6 +2069,7 @@ async def test_update_org_defaults_settings_missing_provider_connection_is_422()
     ):
         with pytest.raises(HTTPException) as exc_info:
             await update_org_defaults_settings(
+                request=MagicMock(),
                 org_id=uuid.uuid4(),
                 settings=OrgUpdate(
                     agent_settings_diff={'llm': {'provider_connection_id': 'missing'}}
@@ -2111,6 +2114,7 @@ async def test_update_org_defaults_settings_rejects_non_default_fields():
 
     with pytest.raises(HTTPException) as exc_info:
         await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
@@ -2154,6 +2158,7 @@ async def test_update_org_defaults_settings_rotates_stale_managed_key():
         ) as mock_rotate,
     ):
         await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
@@ -2193,6 +2198,7 @@ async def test_update_org_defaults_settings_skips_rotation_when_no_store():
         ) as mock_rotate,
     ):
         await update_org_defaults_settings(
+            request=MagicMock(),
             org_id=org_id,
             settings=update_data,
             user_id=TEST_USER_ID,
