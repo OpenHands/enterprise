@@ -285,6 +285,47 @@ async def test_on_env_rewires_refresh_only_for_gateway_org(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    'headers',
+    ['{"X-Callback-Key": "${CALLBACK_KEY}"}', '{"X-Session-API-Key": "k"}'],
+)
+async def test_on_env_accepts_either_sandbox_credential_header(monkeypatch, headers):
+    for k, v in ON_ENV.items():
+        monkeypatch.setenv(k, v)
+    org = uuid4()
+    with patch.object(
+        service.CustomerGatewayStore,
+        'get_enabled_org_gateway',
+        AsyncMock(return_value=_gw(org)),
+    ):
+        env = await service.sandbox_env_overrides(
+            org, {**MANAGED_ENV, 'OH_LLM_API_KEY_REFRESH_HEADERS': headers}
+        )
+    assert env['OH_LLM_API_KEY_REFRESH_HEADERS'] == headers
+    assert env['OH_LLM_API_KEY_REFRESH_URL'] == ON_ENV['CUSTOMER_GATEWAY_TOKEN_URL']
+
+
+@pytest.mark.parametrize('headers', [None, '', '{}', '{"Authorization": "x"}'])
+async def test_on_env_refuses_a_sandbox_without_a_credential_header(
+    monkeypatch, headers
+):
+    for k, v in ON_ENV.items():
+        monkeypatch.setenv(k, v)
+    org = uuid4()
+    env = {
+        k: v for k, v in MANAGED_ENV.items() if k != 'OH_LLM_API_KEY_REFRESH_HEADERS'
+    }
+    if headers is not None:
+        env['OH_LLM_API_KEY_REFRESH_HEADERS'] = headers
+    with patch.object(
+        service.CustomerGatewayStore,
+        'get_enabled_org_gateway',
+        AsyncMock(return_value=_gw(org)),
+    ):
+        with pytest.raises(service.CustomerGatewayLaunchError):
+            await service.sandbox_env_overrides(org, env)
+
+
+@pytest.mark.parametrize(
     'bad',
     [
         {'base_url': 'http://x/v1'},

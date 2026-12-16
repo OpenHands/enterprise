@@ -25,6 +25,7 @@ import UserIcon from "#/icons/user.svg?react";
 export type SettingsNavSection = "org" | "settings" | "user" | "billing";
 
 export interface SettingsNavItem {
+  includeDescendants?: boolean;
   icon: React.ReactElement;
   to: string;
   text: string;

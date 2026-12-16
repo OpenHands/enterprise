@@ -7,7 +7,10 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, SecretStr, field_validator, model_validator
 
 from openhands.analytics import get_analytics_service, resolve_analytics_context
-from openhands.app_server.sandbox.session_auth import validate_session_key
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
+from openhands.app_server.sandbox.session_auth import (
+    validate_sandbox_refresh_credentials,
+)
 from openhands.app_server.user_auth import (
     get_user_auth,
     get_user_id,
@@ -672,13 +675,16 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
     This is called from inside the agent-server sandbox (not by end users) when
     a managed-proxy LLM hits a 401, so the key can be re-resolved and the request
     retried in place (#5189). It is authenticated by the sandbox's own
-    ``X-Session-API-Key`` (the same credential used for webhooks), and the
-    response body is the raw key -- the format the SDK ``LookupSecret`` refresh
+    ``X-Callback-Key`` (or ``X-Session-API-Key`` for a sandbox that still
+    refreshes with its session key), and the response body is the raw key -- the format the SDK ``LookupSecret`` refresh
     hook expects. A 404 is returned when the caller has no managed key to hand
     out (non-managed / BYOK config, or none could be produced) so the SDK leaves
     the original 401 to surface instead of masking it.
     """
-    sandbox = await validate_session_key(request.headers.get('X-Session-API-Key'))
+    sandbox = await validate_sandbox_refresh_credentials(
+        request.headers.get(CALLBACK_KEY_HEADER),
+        request.headers.get('X-Session-API-Key'),
+    )
     # Authorize the persisted launch principal and org on every call, so a
     # suspended owner, inactive member or suspended org gets no key, cached or
     # rotated. Raises 403 and rejects a sandbox with no owner or org binding.

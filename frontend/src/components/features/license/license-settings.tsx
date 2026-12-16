@@ -5,6 +5,7 @@ import {
   licenseService,
   type LicenseUpdate,
 } from "#/api/license-service/license-service.api";
+import { LicenseDetails } from "#/components/features/license/license-details";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import {
   formatLicenseDate,
@@ -132,6 +133,7 @@ export function LicenseSettings({ onSaved }: LicenseSettingsProps) {
               })}
             </p>
           ) : null}
+          {license.kind ? <LicenseDetails license={license} /> : null}
           {license.source === "environment" ? (
             <p
               className="text-xs text-[var(--oh-muted)]"

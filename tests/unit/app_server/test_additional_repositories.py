@@ -433,6 +433,7 @@ def test_every_repository_agents_md_survives_and_main_wins_conflicts():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('public_skills_allowed')
 async def test_project_skills_load_once_per_cloned_repository():
     service = MagicMock()
     service.user_context = MagicMock()
@@ -977,6 +978,7 @@ def test_single_repository_invariant_workspace_folder():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('public_skills_allowed')
 async def test_single_repository_invariant_skill_set():
     service = MagicMock()
     service.user_context = MagicMock()
@@ -1053,6 +1055,7 @@ def test_pr_in_the_main_repository_keeps_its_stored_casing():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('public_skills_allowed')
 async def test_main_path_rules_are_rescoped_when_no_additional_repository_cloned():
     service = MagicMock()
     service.user_context = MagicMock()

@@ -9,6 +9,7 @@ import {
   ServerCog,
   ShieldCheck,
   Users,
+  Workflow,
 } from "lucide-react";
 import { SettingsNavItem } from "#/constants/settings-nav";
 
@@ -20,7 +21,9 @@ export const SUPER_ADMIN_PATHS = {
   admins: "/super-admin/admins",
   instance: "/super-admin/instance",
   authProviders: "/super-admin/auth-providers",
+  automations: "/super-admin/automations",
   sandboxSpecs: "/super-admin/sandbox-specs",
+  sandboxQuotas: "/super-admin/sandbox-specs/quotas",
   proxyAllowlist: "/super-admin/proxy-allowlist",
   license: "/super-admin/license",
 } as const;
@@ -75,16 +78,23 @@ export const SUPER_ADMIN_NAV_ITEMS: SettingsNavItem[] = [
     subtitle: "SUPER_ADMIN$INSTANCE_SUBLINE",
   },
   {
-    icon: <KeyRound className="size-4" strokeWidth={2} aria-hidden />,
-    to: SUPER_ADMIN_PATHS.authProviders,
-    text: "SUPER_ADMIN$NAV_AUTH_PROVIDERS",
-    subtitle: "SUPER_ADMIN$AUTH_PROVIDERS_SUBLINE",
+    icon: <Workflow className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.automations,
+    text: "SUPER_ADMIN$POLICY_AUTOMATIONS",
+    subtitle: "SUPER_ADMIN$POLICY_AUTOMATIONS_HINT",
   },
   {
     icon: <Cpu className="size-4" strokeWidth={2} aria-hidden />,
     to: SUPER_ADMIN_PATHS.sandboxSpecs,
-    text: "SUPER_ADMIN$NAV_SANDBOX_SPECS",
-    subtitle: "SUPER_ADMIN$SANDBOX_SPECS_SUBLINE",
+    text: "SUPER_ADMIN$POLICY_SANDBOXES",
+    subtitle: "SUPER_ADMIN$SANDBOXES_SUBLINE",
+    includeDescendants: true,
+  },
+  {
+    icon: <KeyRound className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.authProviders,
+    text: "SUPER_ADMIN$NAV_AUTH_PROVIDERS",
+    subtitle: "SUPER_ADMIN$AUTH_PROVIDERS_SUBLINE",
   },
   {
     icon: <Plug className="size-4" strokeWidth={2} aria-hidden />,
