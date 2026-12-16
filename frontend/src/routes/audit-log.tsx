@@ -75,6 +75,10 @@ const ACTION_LABELS: Record<string, I18nKey> = {
   "org.deleted": I18nKey.AUDIT_LOG$ACTION_ORG_DELETED,
   "org.git_claim.added": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED,
   "org.git_claim.removed": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED,
+  "org.budget.updated": I18nKey.AUDIT_LOG$ACTION_ORG_BUDGET_UPDATED,
+  "org.budget.override.set": I18nKey.AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_SET,
+  "org.budget.override.removed":
+    I18nKey.AUDIT_LOG$ACTION_ORG_BUDGET_OVERRIDE_REMOVED,
   "auth.login.succeeded": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_SUCCEEDED,
   "auth.login.failed": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED,
   "auth.logout": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGOUT,
