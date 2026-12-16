@@ -194,7 +194,11 @@ async def _delete_bound_sandbox(
             sandbox.backend != REMOTE_BACKEND
             or sandbox.created_by_user_id != str(user_id)
             or sandbox.credential_org_id != org_id
-            or sandbox.gitlab_access != SandboxGitLabAccess.BROKERED.value
+            or sandbox.gitlab_access
+            not in (
+                SandboxGitLabAccess.BROKERED.value,
+                SandboxGitLabAccess.BROKERED_GITHUB.value,
+            )
         ):
             raise BrokeredAllocationRefused()
         if require_presence:

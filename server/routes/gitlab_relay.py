@@ -47,6 +47,15 @@ from starlette.background import BackgroundTask
 
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_store import SandboxGitLabAccess
+from server.github_broker.config import (
+    github_broker_allowed_for_org,
+    is_github_broker_enabled,
+)
+from server.github_broker.token_adapter import (
+    GitHubBrokerRefusal,
+    load_github_connection,
+    mint_repository_token,
+)
 from server.gitlab_relay.config import (
     is_gitlab_relay_enabled,
     relay_direct_listener_declared,
@@ -198,9 +207,14 @@ def _socket_peer(request: Request) -> str | None:
 async def _verify_sender(lease: GitLabRelayLease, peer: str | None) -> None:
     """The caller must be the lease's pod, as the Runtime API sees it now."""
     record = await GitLabRelayLeaseStore.get_sandbox_record(lease.sandbox_id)
+    expected_access = (
+        SandboxGitLabAccess.BROKERED_GITHUB.value
+        if lease.provider == 'github'
+        else SandboxGitLabAccess.BROKERED.value
+    )
     if (
         record is None
-        or record.gitlab_access != SandboxGitLabAccess.BROKERED.value
+        or record.gitlab_access != expected_access
         or record.created_by_user_id != str(lease.user_id)
         or record.credential_org_id != lease.org_id
     ):
@@ -215,6 +229,47 @@ async def _verify_sender(lease: GitLabRelayLease, peer: str | None) -> None:
         raise RelayDenied(403, 'pod_uid_mismatch')
     if pod.pod_ip != peer:
         raise RelayDenied(403, 'peer_mismatch')
+
+
+async def _resolve_github_token(lease: GitLabRelayLease) -> str:
+    from server.services.secret_lookup_service import is_active_org_member
+
+    if not is_github_broker_enabled() or not github_broker_allowed_for_org(
+        lease.org_id
+    ):
+        raise RelayDenied(403, 'org_not_enabled')
+    if (
+        lease.gitlab_host != 'github.com'
+        or lease.github_app_id is None
+        or lease.github_installation_id is None
+        or lease.github_connection_version is None
+    ):
+        raise RelayDenied(403, 'github_lease_binding')
+    if not await is_active_org_member(str(lease.user_id), lease.org_id):
+        raise RelayDenied(403, 'membership')
+    try:
+        connection = await load_github_connection(
+            lease.org_id,
+            lease.user_id,
+            app_id=lease.github_app_id,
+            installation_id=lease.github_installation_id,
+        )
+        if connection.updated_at != lease.github_connection_version:
+            raise GitHubBrokerRefusal('connection_changed')
+        token = await mint_repository_token(
+            _get_upstream_client(),
+            app_id=lease.github_app_id,
+            installation_id=lease.github_installation_id,
+            private_key=connection.credentials['private_key'],
+            repository_id=lease.project_id,
+            repository=lease.project_path,
+            access=lease.access,
+        )
+    except GitHubBrokerRefusal as exc:
+        raise RelayDenied(
+            503 if exc.transient else 403, f'github_{exc.reason}'
+        ) from None
+    return token.get_secret_value()
 
 
 async def _resolve_gitlab_token(lease: GitLabRelayLease) -> str:
@@ -380,7 +435,7 @@ async def relay(relay_path: str, request: Request) -> Response:
     lease: GitLabRelayLease | None = None
     operation: RelayOperation | None = None
     try:
-        if not is_gitlab_relay_enabled():
+        if not (is_gitlab_relay_enabled() or is_github_broker_enabled()):
             raise RelayDenied(404, 'disabled')
         if request.scope.get(RELAY_LISTENER_SCOPE_KEY) is not True:
             raise RelayDenied(404, 'not_relay_listener')
@@ -410,12 +465,18 @@ async def relay(relay_path: str, request: Request) -> Response:
         if operation.writes and lease.access != LEASE_ACCESS_READ_WRITE:
             raise RelayDenied(403, 'read_only')
         await _verify_sender(lease, _socket_peer(request))
-        if not await gitlab_relay_allowed_for_org(lease.org_id):
-            raise RelayDenied(403, 'org_not_enabled')
-        token = await _resolve_gitlab_token(lease)
-        # Last check, same host and token as the forward; nothing of the git
-        # body has been read yet. Point-in-time only (see _revalidate_project).
-        await _revalidate_project(lease, token)
+        if lease.provider == 'github':
+            token = await _resolve_github_token(lease)
+        elif lease.provider == 'gitlab':
+            if not is_gitlab_relay_enabled():
+                raise RelayDenied(404, 'disabled')
+            if not await gitlab_relay_allowed_for_org(lease.org_id):
+                raise RelayDenied(403, 'org_not_enabled')
+            token = await _resolve_gitlab_token(lease)
+            # Check the upstream project before reading any of the Git body.
+            await _revalidate_project(lease, token)
+        else:
+            raise RelayDenied(403, 'unknown_provider')
     except RelayDenied as exc:
         return _deny(exc, lease, operation.service if operation else None)
     except Exception:
@@ -441,7 +502,8 @@ async def _forward(
     }
     if request.method == 'POST' and 'content-length' in request.headers:
         headers['content-length'] = request.headers['content-length']
-    basic = base64.b64encode(f'oauth2:{token}'.encode()).decode()
+    username = 'x-access-token' if lease.provider == 'github' else 'oauth2'
+    basic = base64.b64encode(f'{username}:{token}'.encode()).decode()
     headers['authorization'] = f'Basic {basic}'
     headers['user-agent'] = 'openhands-gitlab-relay'
     client = _get_upstream_client()

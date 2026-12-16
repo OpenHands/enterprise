@@ -73,6 +73,16 @@ class AuthUserContext(UserContext):
     # (brokered, or in a broker-only org). Set by ``scope_gitlab_credentials``.
     _gitlab_sandbox_id: str | None = None
     _gitlab_suppressed: bool = False
+    _github_broker_suppressed: bool = False
+
+    def suppress_github_broker_credentials(self) -> None:
+        self._github_broker_suppressed = True
+        self._gitlab_suppressed = True
+        self._provider_handlers.clear()
+
+    @property
+    def github_credentials_suppressed(self) -> bool:
+        return self._github_broker_suppressed
 
     def scope_gitlab_credentials(self, sandbox_id: str, suppressed: bool) -> None:
         """Bind this context's GitLab credential handling to a sandbox.
@@ -160,6 +170,8 @@ class AuthUserContext(UserContext):
     async def _get_user_auth_provider_tokens(
         self, git_provider_id: int | None
     ) -> PROVIDER_TOKEN_TYPE | None:
+        if self._github_broker_suppressed:
+            return None
         if git_provider_id is None:
             provider_tokens = await self.user_auth.get_provider_tokens()
         else:
@@ -302,6 +314,8 @@ class AuthUserContext(UserContext):
         return token
 
     async def get_secrets(self) -> dict[str, SecretSource]:
+        if self._github_broker_suppressed:
+            return {}
         results: dict[str, SecretSource] = {}
 
         # Include custom secrets (includes OPENHANDS_API_KEY in SaaS mode).
@@ -331,6 +345,8 @@ class AuthUserContext(UserContext):
     async def get_named_oauth_secrets(
         self, git_provider_id: int | None = None
     ) -> NamedOAuthSecrets | None:
+        if self._github_broker_suppressed:
+            return None
         get_named_oauth_secrets = getattr(
             self.user_auth, 'get_named_oauth_secrets', None
         )
@@ -364,6 +380,8 @@ class AuthUserContext(UserContext):
         return named.model_copy(update={'secrets': kept})
 
     async def get_named_oauth_secret_value(self, oauth_provider_id: int) -> str | None:
+        if self._github_broker_suppressed:
+            return None
         get_named_oauth_secret_value = getattr(
             self.user_auth, 'get_named_oauth_secret_value', None
         )

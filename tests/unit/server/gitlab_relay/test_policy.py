@@ -370,3 +370,84 @@ async def test_an_org_bound_reference_keeps_its_sandbox_claim_checks(
     assert not await policy.gitlab_grant_allowed(
         str(other.id), sandbox_id=sandbox_id, org_id=owner.current_org_id
     )
+
+
+# --- GitHub App broker mode row ----------------------------------------------
+
+
+class _GitHubScopedContext:
+    def __init__(self, *, service_account: bool):
+        self.user_auth = SimpleNamespace(is_service_account=lambda: service_account)
+        self.gitlab_scopes: list[tuple[str, bool]] = []
+        self.github_suppressed = 0
+
+    def scope_gitlab_credentials(self, sandbox_id: str, suppressed: bool) -> None:
+        self.gitlab_scopes.append((sandbox_id, suppressed))
+
+    def suppress_github_broker_credentials(self) -> None:
+        self.github_suppressed += 1
+
+
+@pytest.mark.parametrize('service_account', [False, True], ids=['human', 'service'])
+async def test_a_direct_sandbox_keeps_github_credentials(
+    beta_off, add_sandbox, service_account
+):
+    sandbox_id = await add_sandbox(SandboxGitLabAccess.DIRECT)
+    context = _GitHubScopedContext(service_account=service_account)
+
+    await policy.scope_user_context_to_sandbox(context, sandbox_id)
+
+    assert context.gitlab_scopes == [(sandbox_id, False)]
+    assert context.github_suppressed == 0
+    assert (
+        await policy.withheld_sandbox_secret_names(
+            sandbox_id, {'SAVED_FOR_JOB'}, require_record=True
+        )
+        == set()
+    )
+
+
+@pytest.mark.parametrize('service_account', [False, True], ids=['human', 'service'])
+async def test_a_brokered_github_sandbox_withholds_github_credentials(
+    beta_off, add_sandbox, service_account
+):
+    sandbox_id = await add_sandbox(SandboxGitLabAccess.BROKERED_GITHUB)
+    context = _GitHubScopedContext(service_account=service_account)
+
+    await policy.scope_user_context_to_sandbox(context, sandbox_id)
+
+    assert context.github_suppressed == 1
+    with pytest.raises(policy.GitLabCredentialScopeError):
+        await policy.scope_user_context_to_sandbox(
+            SimpleNamespace(scope_gitlab_credentials=lambda *_: None), sandbox_id
+        )
+
+
+async def test_a_missing_mode_row_is_direct_for_a_person_only(beta_off):
+    """Rowless sandboxes come from the process backend, which writes no row.
+
+    Remote and managed backends add the row before their runtime starts, so
+    only a service account (Automation) reaching a rowless sandbox is withheld.
+    """
+    person = _GitHubScopedContext(service_account=False)
+    await policy.scope_user_context_to_sandbox(person, 'no-row')
+    assert person.github_suppressed == 0
+
+    service = _GitHubScopedContext(service_account=True)
+    await policy.scope_user_context_to_sandbox(service, 'no-row')
+    assert service.github_suppressed == 1
+
+    assert await policy.withheld_sandbox_secret_names('no-row', {'A'}) == set()
+    assert await policy.withheld_sandbox_secret_names(
+        'no-row', {'A'}, require_record=True
+    ) == {'A'}
+
+
+async def test_an_unreadable_mode_row_withholds_github_credentials(beta_off):
+    _GitHubScopedContext(service_account=False)
+    with patch(
+        'storage.gitlab_relay_lease_store.GitLabRelayLeaseStore.get_sandbox_record',
+        new=AsyncMock(side_effect=RuntimeError('db down')),
+    ):
+        assert await policy.github_suppressed_for_sandbox('any')
+        assert await policy.withheld_sandbox_secret_names('any', {'A'}) == {'A'}

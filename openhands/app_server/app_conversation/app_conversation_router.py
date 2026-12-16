@@ -113,7 +113,6 @@ from openhands.app_server.settings.provider_connections import (
 )
 from openhands.app_server.settings.settings_models import Settings
 from openhands.app_server.settings.settings_router import LITE_LLM_API_URL
-from openhands.app_server.user.auth_user_context import is_broker_withheld_secret_name
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user_auth import (
@@ -606,6 +605,13 @@ async def start_app_conversation(
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, 'Invalid brokered automation launch route'
         )
+    if (
+        brokered_automation is None
+        and getattr(start_request, 'github_broker', None) is not None
+    ):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, 'Brokered GitHub access requires an automation'
+        )
     if brokered_automation is not None:
         from openhands.app_server.app_conversation.live_status_app_conversation_service import (
             LiveStatusAppConversationService,
@@ -617,9 +623,11 @@ async def start_app_conversation(
         )
         from server.routes.service import validate_service_api_key
 
+        github = brokered_automation.provider == 'github'
         if (
             start_request.trigger != ConversationTrigger.AUTOMATION
-            or start_request.gitlab_broker is None
+            or (start_request.gitlab_broker is None) != github
+            or (start_request.github_broker is not None) != github
             or not isinstance(
                 app_conversation_service, LiveStatusAppConversationService
             )
@@ -645,6 +653,17 @@ async def start_app_conversation(
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN, 'Run authorization refused'
             ) from None
+        if github:
+            from openhands.app_server.user.auth_user_context import AuthUserContext
+
+            if not isinstance(user_context, AuthUserContext) or not (
+                user_context.user_auth.is_service_account()
+            ):
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    'A GitHub App service account is required',
+                )
+            user_context.suppress_github_broker_credentials()
 
     await _validate_acp_start(start_request, user_context, secrets_store)
 
@@ -1327,14 +1346,20 @@ async def add_conversation_secrets(
         sandbox_spec_service=sandbox_spec_service,
     )
     requested_names = [*request.secret_names, *request.secrets]
-    if any(is_broker_withheld_secret_name(name) for name in requested_names):
-        from server.gitlab_relay.policy import gitlab_suppressed_for_sandbox
+    from openhands.app_server.sandbox.remote_sandbox_service import (
+        RemoteSandboxService,
+    )
+    from server.gitlab_relay.policy import withheld_sandbox_secret_names
 
-        if await gitlab_suppressed_for_sandbox(ctx.sandbox.id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail='Restricted credentials cannot be attached to this sandbox.',
-            )
+    if await withheld_sandbox_secret_names(
+        ctx.sandbox.id,
+        requested_names,
+        require_record=isinstance(sandbox_service, RemoteSandboxService),
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='Restricted credentials cannot be attached to this sandbox.',
+        )
     proxy_secrets: dict[str, StaticSecret] = {}
     if secret_proxy_hooks.enabled():
         get_effective_org_id = getattr(user_context, 'get_effective_org_id', None)

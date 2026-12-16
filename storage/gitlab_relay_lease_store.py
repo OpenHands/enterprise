@@ -36,6 +36,10 @@ class LeaseScope:
     project_id: int
     project_path: str
     access: str
+    provider: str = 'gitlab'
+    github_app_id: int | None = None
+    github_installation_id: int | None = None
+    github_connection_version: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,10 @@ class GitLabRelayLeaseStore:
             project_id=scope.project_id,
             project_path=scope.project_path,
             access=scope.access,
+            provider=scope.provider,
+            github_app_id=scope.github_app_id,
+            github_installation_id=scope.github_installation_id,
+            github_connection_version=scope.github_connection_version,
             pod_uid=pod_uid,
             created_at=now,
             expires_at=now + ttl,
@@ -187,7 +195,12 @@ class GitLabRelayLeaseStore:
         """
         conditions = [
             StoredSandbox.created_by_user_id == user_id,
-            StoredSandbox.gitlab_access == SandboxGitLabAccess.BROKERED.value,
+            StoredSandbox.gitlab_access.in_(
+                (
+                    SandboxGitLabAccess.BROKERED.value,
+                    SandboxGitLabAccess.BROKERED_GITHUB.value,
+                )
+            ),
         ]
         if credential_org_id is not None:
             conditions.append(StoredSandbox.credential_org_id == credential_org_id)

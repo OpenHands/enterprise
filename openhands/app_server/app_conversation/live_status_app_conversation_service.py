@@ -414,6 +414,8 @@ def _without_broker_withheld_secrets(secrets: dict, user_context: UserContext) -
     The merged launch secrets may come from saved settings, integrations or
     inline API values. Apply this before adding proxy-delivered secrets.
     """
+    if getattr(user_context, 'github_credentials_suppressed', False) is True:
+        return {}
     if getattr(user_context, 'gitlab_credentials_suppressed', False) is not True:
         return secrets
     return {
@@ -1113,25 +1115,46 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
-        await self._select_git_providers(request)
-        # Refused before anything is allocated: a brokered GitLab choice that
-        # cannot be honored, or direct GitLab where only brokered is allowed.
-        if brokered_automation is not None:
-            gitlab_broker_scope = await self._plan_gitlab_access(
+        github_brokered = (
+            brokered_automation is not None and brokered_automation.provider == 'github'
+        )
+        if not github_brokered:
+            await self._select_git_providers(request)
+        # Check the saved scope before allocating a sandbox.
+        if github_brokered:
+            from server.github_broker.launch import plan_github_brokered_automation
+            from server.gitlab_relay.launch import GitLabBrokerError
+
+            assert brokered_automation is not None
+            try:
+                relay_scope = await plan_github_brokered_automation(
+                    request,
+                    self.user_context,
+                    await get_credential_org_id(self.user_context),
+                    brokered_automation,
+                )
+            except GitLabBrokerError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail={'code': exc.code, 'message': exc.message},
+                ) from exc
+        elif brokered_automation is not None:
+            relay_scope = await self._plan_gitlab_access(
                 request, brokered_automation=brokered_automation
             )
-            request.plugins = [PluginSpec(source=brokered_automation.plugin_path)]
         else:
-            gitlab_broker_scope = (
+            relay_scope = (
                 await self._plan_gitlab_access(request)
                 if _gitlab_access_planning_needed(request)
                 else None
             )
+        if brokered_automation is not None:
+            request.plugins = [PluginSpec(source=brokered_automation.plugin_path)]
 
         # Source and parent starts may have supplied a sandbox above. A brokered
         # launch always allocates a new one, even when a sandbox ID is present.
         if request.sandbox_spec_id is not None and (
-            not request.sandbox_id or gitlab_broker_scope is not None
+            not request.sandbox_id or relay_scope is not None
         ):
             await self._require_selectable_sandbox_spec(request.sandbox_spec_id)
 
@@ -1343,7 +1366,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 ),
             )
             wait_options: dict[str, Any] = {'profile_sandbox': profile_sandbox}
-            if gitlab_broker_scope is not None:
+            if relay_scope is not None:
                 wait_options['gitlab_brokered'] = True
             async for updated_task in self._wait_for_sandbox_start(
                 task, **wait_options
@@ -1405,16 +1428,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
             # A brokered sandbox's lease, bound to its pod, before setup clones
             # the project through the relay (OHE-4328).
-            if gitlab_broker_scope is not None:
+            if relay_scope is not None:
                 await self._issue_gitlab_relay_lease(
-                    task, gitlab_broker_scope, sandbox.id, conversation_id
+                    task, relay_scope, sandbox.id, conversation_id
                 )
 
             # Mint this conversation's Azure DevOps credential-helper token
             # before setup runs (the setup flow writes it to the sandbox and the
             # request builder registers it for masking).
-            await self._mint_azure_devops_access_token(task)
-            await self._mint_git_credential_access_tokens(task)
+            if not github_brokered:
+                await self._mint_azure_devops_access_token(task)
+                await self._mint_git_credential_access_tokens(task)
 
             # Run setup scripts
             remote_workspace = AsyncRemoteWorkspace(
@@ -2408,7 +2432,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 sandbox_id=sandbox_id,
                 started_by=SandboxStartedBy.APP_CONVERSATION,
                 profile_sandbox=profile_sandbox,
-                gitlab_access=SandboxGitLabAccess.BROKERED,
+                gitlab_access=(
+                    SandboxGitLabAccess.BROKERED_GITHUB
+                    if intent.provider == 'github'
+                    else SandboxGitLabAccess.BROKERED
+                ),
                 brokered_run_id=intent.run_id,
             )
             started = True
