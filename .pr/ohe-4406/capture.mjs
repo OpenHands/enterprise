@@ -34,8 +34,9 @@ try {
   await page.goto(`${baseUrl}/settings/audit-log`, {
     waitUntil: "domcontentloaded",
   });
-  // The ninth and tenth sample events are the sign-in and the refused one.
-  const refused = page.getByTestId("audit-event-row").nth(9);
+  // The fifteenth and sixteenth sample events are the sign-in and the
+  // refused one.
+  const refused = page.getByTestId("audit-event-row").nth(15);
   await refused.waitFor();
   await refused.scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${output}/audit-log.png` });
