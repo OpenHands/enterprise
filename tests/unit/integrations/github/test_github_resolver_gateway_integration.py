@@ -34,6 +34,7 @@ from openhands.sdk import LLM, Agent
 from openhands.sdk.workspace import LocalWorkspace
 from server.customer_gateway import service as gw_service
 from server.customer_gateway.tokens import verify_inference_token
+from storage.customer_gateway_store import OrgGateway
 
 SHARED_ORG_ID = uuid4()
 ACTOR_IDS = {'sue': str(uuid4()), 'dave': str(uuid4())}
@@ -191,7 +192,7 @@ def _get_service_for(svc, expected_resolver_org_id):
 
 
 def _gw(org_id):
-    return gw_service.OrgGateway(
+    return OrgGateway(
         org_id,
         'gw',
         {
@@ -199,6 +200,7 @@ def _gw(org_id):
             'models': {'claude-sonnet': 'anthropic/claude-sonnet'},
         },
         datetime(2026, 11, 14, tzinfo=UTC),
+        kind='openai_compatible',
     )
 
 

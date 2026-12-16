@@ -43,6 +43,8 @@ CATEGORY_SECRET = 'secret'
 TARGET_ORG_SECRET = 'org_secret'
 CATEGORY_PROXY = 'proxy'
 TARGET_PROXY_ALLOWLIST_ENTRY = 'proxy_allowlist_entry'
+CATEGORY_INSTANCE = 'instance'
+TARGET_INSTANCE_SETTING = 'instance_setting'
 CATEGORY_MEMBER = 'member'
 TARGET_ORG_MEMBER = 'org_member'
 TARGET_ORG_INVITATION = 'org_invitation'
@@ -58,6 +60,8 @@ ORG_SECRET_DELETED = 'org.secret.deleted'
 PROXY_ALLOWLIST_CREATED = 'instance.proxy_allowlist.created'
 PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
 PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
+
+AUDIT_LOG_RETENTION_UPDATED = 'instance.audit_log_retention.updated'
 
 ORG_MEMBER_ROLE_CHANGED = 'org.member.role_changed'
 ORG_MEMBER_REMOVED = 'org.member.removed'
@@ -76,10 +80,11 @@ ORG_GIT_CLAIM_REMOVED = 'org.git_claim.removed'
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
-    TARGET_ORG_SECRET: frozenset({'name', 'value_version'}),
+    TARGET_ORG_SECRET: frozenset({'name', 'value_version', 'delivery', 'proxy_hosts'}),
     TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
         {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
     ),
+    TARGET_INSTANCE_SETTING: frozenset({'audit_log_retention_days'}),
     TARGET_ORG_MEMBER: frozenset({'role'}),
     TARGET_ORG_INVITATION: frozenset({'role'}),
     TARGET_ORG: frozenset({'name', 'contact_name', 'contact_email', 'owner'}),

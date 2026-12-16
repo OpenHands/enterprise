@@ -12,6 +12,8 @@ import {
 } from "#/api/super-admin-service/super-admin-service.api";
 import { requestWantsFreshSa } from "./mock-fresh-sa";
 
+let operationalSettings: Record<string, unknown> = {};
+
 const MOCK_SUPER_ADMINS = [
   { user_id: "99", email: "me@acme.org" },
   { user_id: "u-5", email: "riley@all-hands.dev" },
@@ -118,6 +120,13 @@ const MOCK_NO_LICENSE: ConfiguredLicense = {
   source: null,
   kind: null,
   key_hint: null,
+  last_checked_at: null,
+  last_check_succeeded: null,
+  last_check_recorded: null,
+  type: null,
+  license_ends_at: null,
+  features: null,
+  limits: null,
 };
 
 let configuredLicense = { ...MOCK_NO_LICENSE };
@@ -331,6 +340,14 @@ export const resetSuperAdminMockState = () => {
 };
 
 export const SUPER_ADMIN_HANDLERS = [
+  http.get("/api/admin/operational-settings", () =>
+    HttpResponse.json(operationalSettings),
+  ),
+  http.patch("/api/admin/operational-settings", async ({ request }) => {
+    const updates = (await request.json()) as Record<string, unknown>;
+    operationalSettings = { ...operationalSettings, ...updates };
+    return HttpResponse.json(operationalSettings);
+  }),
   http.get("/api/admin/super-admins", ({ request }) =>
     HttpResponse.json(paginate(superAdmins, request)),
   ),
@@ -798,8 +815,26 @@ export const SUPER_ADMIN_HANDLERS = [
             source: "saved",
             kind: "key",
             key_hint: body.license_key.slice(0, 16),
+            last_checked_at: null,
+            last_check_succeeded: null,
+            last_check_recorded: null,
+            type: null,
+            license_ends_at: null,
+            features: null,
+            limits: null,
           }
-        : { source: "saved", kind: "offline", key_hint: null };
+        : {
+            source: "saved",
+            kind: "offline",
+            key_hint: null,
+            last_checked_at: null,
+            last_check_succeeded: null,
+            last_check_recorded: null,
+            type: null,
+            license_ends_at: null,
+            features: null,
+            limits: null,
+          };
     return HttpResponse.json(configuredLicense);
   }),
 ];

@@ -17,8 +17,8 @@ class StoredSandboxSpecAccess(Base):
 
     sandbox_name: Mapped[str] = mapped_column(String, primary_key=True)
     is_private: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    # The org whose admins created the spec and may manage it. NULL for a spec
-    # only Super Admins manage.
+    # The org whose admins created the spec while Org Admins could (OHE-4265).
+    # Kept for the record: since OHE-4441 only Super Admins manage any spec.
     owner_org_id: Mapped[UUID | None] = mapped_column(
         ForeignKey('org.id', ondelete='SET NULL'), nullable=True
     )

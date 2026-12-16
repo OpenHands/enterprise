@@ -34,8 +34,10 @@ state directory), and the agent server uploads its journal rows to
   `application/x-ndjson` body holding rows N..L. It answers 200 with the new
   watermark, or 409 with the current one when N is not M+1.
 
-Requests authenticate with the sandbox session key and must name a conversation
-of that sandbox. The receiver treats rows as opaque lines and writes to the
+Requests authenticate like the other webhook routes: with `X-Callback-Key` when
+the sandbox has a callback key (a wrong key is never rescued by a valid session
+key), or with `X-Session-API-Key` for a sandbox without one. They must name a
+conversation of that sandbox. The receiver treats rows as opaque lines and writes to the
 event-store bucket (GCS or S3), under
 `users/<owner>/trajectories/<conversation_hex>/<capture_hex>/`: a create-only
 `segments/<first>-<last>.ndjson` per batch, then `head.json` by

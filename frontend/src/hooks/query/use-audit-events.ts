@@ -1,4 +1,8 @@
-import { InfiniteData, useInfiniteQuery } from "@tanstack/react-query";
+import {
+  InfiniteData,
+  useInfiniteQuery,
+  useQuery,
+} from "@tanstack/react-query";
 import {
   AuditEventPage,
   auditEventsService,
@@ -6,6 +10,15 @@ import {
 import { useSelectedOrganizationId } from "#/context/use-selected-organization";
 
 export const AUDIT_EVENTS_QUERY_KEY = "audit-events";
+
+export const AUDIT_LOG_RETENTION_QUERY_KEY = ["audit-log-retention"];
+
+/** How many days audit events are kept, as a Super Admin set it. */
+export const useAuditLogRetention = () =>
+  useQuery({
+    queryKey: AUDIT_LOG_RETENTION_QUERY_KEY,
+    queryFn: () => auditEventsService.getRetention(),
+  });
 
 /** Audit events of the selected organization, newest first, one page at a time. */
 export const useAuditEvents = () => {

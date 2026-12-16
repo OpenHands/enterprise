@@ -295,6 +295,16 @@ class UserStore:
             return user
 
     @staticmethod
+    async def record_gpc_observed(user_id: str) -> None:
+        async with a_session_maker() as session:
+            await session.execute(
+                sa.update(User)
+                .where(User.id == UUID(user_id), User.gpc_observed_at.is_(None))
+                .values(gpc_observed_at=func.now())
+            )
+            await session.commit()
+
+    @staticmethod
     async def record_login(user_id: str) -> None:
         """Record a successful login for a user."""
         async with a_session_maker() as session:

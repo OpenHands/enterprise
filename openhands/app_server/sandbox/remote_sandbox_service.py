@@ -24,6 +24,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.final_metrics import persist_sandbox_final_metrics
+from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -62,12 +63,16 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     resolve_sandbox_spec,
 )
 from openhands.app_server.sandbox.sandbox_store import (
+    CALLBACK_KEY_HEADER,
     REMOTE_BACKEND,
     SandboxGitLabAccess,
     StoredSandbox,
+    generate_callback_key,
     get_credential_org_id,
     get_stored_sandbox,
+    get_stored_sandbox_by_callback_key,
     get_stored_sandbox_by_session_api_key,
+    hash_callback_key,
     sandbox_started_by,
     search_stored_sandboxes,
     secure_select,
@@ -88,6 +93,7 @@ from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.docker_utils import (
     replace_localhost_hostname_for_docker,
 )
+from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 from openhands.sdk.utils.paging import page_iterator
 
 _logger = logging.getLogger(__name__)
@@ -117,6 +123,15 @@ class SandboxRuntimeLookupError(Exception):
     confirmed-inactive sandbox can still tell that case apart from "status
     unknown right now" and respond accordingly (e.g. a retryable error).
     """
+
+
+def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
+    return SandboxRecord(
+        id=stored_sandbox.id,
+        created_by_user_id=stored_sandbox.created_by_user_id,
+        credential_org_id=stored_sandbox.credential_org_id,
+        has_callback_key=stored_sandbox.callback_key_hash is not None,
+    )
 
 
 def _runtime_api_error_detail(response: httpx.Response) -> str | None:
@@ -255,6 +270,7 @@ class RemoteSandboxService(SandboxService):
             created_by_user_id=stored.created_by_user_id,
             credential_org_id=stored.credential_org_id,
             started_by=sandbox_started_by(stored),
+            agent_profile_id=stored.agent_profile_id,
             sandbox_spec_id=sandbox_spec_id,
             sandbox_image=stored.sandbox_image,
             status=status,
@@ -611,11 +627,16 @@ class RemoteSandboxService(SandboxService):
         if stored_sandbox is None:
             return None
 
-        return SandboxRecord(
-            id=stored_sandbox.id,
-            created_by_user_id=stored_sandbox.created_by_user_id,
-            credential_org_id=stored_sandbox.credential_org_id,
+        return _to_sandbox_record(stored_sandbox)
+
+    async def get_sandbox_record_by_callback_key(
+        self, callback_key: str
+    ) -> SandboxRecord | None:
+        """Get persisted sandbox identity by its webhook key — DB lookup only."""
+        stored_sandbox = await get_stored_sandbox_by_callback_key(
+            self.db_session, self.user_context, REMOTE_BACKEND, callback_key
         )
+        return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
 
     async def _reserve_daily_sandbox_quota(self, user_id: str | None) -> bool:
         """Reserve one slot of the user's daily sandbox quota.
@@ -724,18 +745,19 @@ class RemoteSandboxService(SandboxService):
         # get user id (also the quota attribution identity)
         user_id = await self.user_context.get_user_id()
         credential_org_id = await get_credential_org_id(self.user_context)
+        sandbox_spec = await resolve_sandbox_spec(
+            sandbox_spec_id,
+            self.sandbox_spec_service,
+            _logger,
+            agent_profile_spec_lookup(self.user_context, profile_sandbox),
+            supports_egress_groups=True,
+        )
         quota_reserved = await self._reserve_daily_sandbox_quota(user_id)
         try:
             # Enforce sandbox limits by cleaning up old sandboxes
-            await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
-
-            # Get sandbox spec
-            sandbox_spec = await resolve_sandbox_spec(
-                sandbox_spec_id,
-                self.sandbox_spec_service,
-                _logger,
-                agent_profile_spec_lookup(self.user_context, profile_sandbox),
-                supports_egress_groups=True,
+            await self.pause_old_sandboxes(
+                await instance_sandbox_limit(self.max_num_sandboxes, self.db_session)
+                - 1
             )
             # PRD-224: runtime-api applies the group from the named spec. Check
             # it can, before anything is stored or allocated.
@@ -753,6 +775,9 @@ class RemoteSandboxService(SandboxService):
                 created_by_user_id=user_id,
                 credential_org_id=credential_org_id,
                 started_by=started_by.value,
+                agent_profile_id=(
+                    profile_sandbox.profile_id if profile_sandbox else None
+                ),
                 sandbox_spec_id=sandbox_spec.id,
                 sandbox_image=(
                     sandbox_spec.image
@@ -771,34 +796,36 @@ class RemoteSandboxService(SandboxService):
             )
             if extra_env:
                 environment.update(extra_env)
+            await apply_public_skill_policy(environment, self.db_session)
 
-            # Prepare start request
-            start_request = await self.build_sandbox_start_request(
-                sandbox_spec, sandbox_id, environment
-            )
+            # Prepare start request. The webhook key is held only here and in the
+            # request; the database gets its hash.
+            callback_key = await self._store_callback_key(stored_sandbox)
+            try:
+                start_request = await self.build_sandbox_start_request(
+                    sandbox_spec, sandbox_id, environment, callback_key=callback_key
+                )
 
-            # Start the runtime
-            response = await self._send_runtime_api_request(
-                'POST',
-                '/start',
-                json=start_request,
-            )
-            if egress_group and response.status_code == 400:
-                # runtime-api refuses an unusable group before allocating.
-                # Nothing was started: drop the pending row so the caller's
-                # commit (e.g. the start task's save) cannot persist it.
-                self.db_session.expunge(stored_sandbox)
-                raise SandboxError(
-                    'Runtime API refused to start a sandbox in egress group '
-                    f'{egress_group!r}: {_runtime_api_error_message(response)}',
-                    status_code=409,
+                # Start the runtime
+                response = await self._send_runtime_api_request(
+                    'POST',
+                    '/start',
+                    json=start_request,
                 )
-            response.raise_for_status()
-            runtime_data = response.json()
-            if egress_group:
-                await self._verify_fresh_grouped_runtime(
-                    stored_sandbox, runtime_data, egress_group
-                )
+                if egress_group and response.status_code == 400:
+                    # runtime-api refuses an unusable group before allocating.
+                    raise SandboxError(
+                        'Runtime API refused to start a sandbox in egress group '
+                        f'{egress_group!r}: {_runtime_api_error_message(response)}',
+                        status_code=409,
+                    )
+                response.raise_for_status()
+                runtime_data = response.json()
+                if egress_group:
+                    await self._verify_fresh_grouped_runtime(runtime_data, egress_group)
+            except BaseException:
+                await self._discard_unstarted_row(stored_sandbox, callback_key)
+                raise
 
             # Store the session_api_key hash for efficient lookups
             session_api_key = runtime_data.get('session_api_key')
@@ -806,6 +833,11 @@ class RemoteSandboxService(SandboxService):
                 stored_sandbox.session_api_key_hash = _hash_session_api_key(
                     session_api_key
                 )
+            await self._settle_callback_key(
+                stored_sandbox,
+                callback_key,
+                bool(runtime_data.get('webhooks_configured')),
+            )
 
             # Log runtime assignment for observability
             runtime_id = runtime_data.get('runtime_id', 'unknown')
@@ -879,7 +911,6 @@ class RemoteSandboxService(SandboxService):
 
     async def _verify_fresh_grouped_runtime(
         self,
-        stored_sandbox: StoredSandbox,
         runtime_data: dict[str, Any],
         egress_group: str,
     ) -> None:
@@ -887,8 +918,8 @@ class RemoteSandboxService(SandboxService):
 
         runtime-api always starts a grouped sandbox on a fresh pod labelled
         with the group, and reports both. If it reports anything else (another
-        or no group, a warm pod, an existing runtime), the runtime is stopped,
-        the sandbox is not recorded, and the start fails.
+        or no group, a warm pod, an existing runtime), the runtime is stopped
+        and the start fails; ``start_sandbox`` then drops the sandbox's row.
         """
         reported = runtime_data.get('egress_group') or None
         if reported == egress_group and runtime_data.get('from_warm_pool') is False:
@@ -906,24 +937,90 @@ class RemoteSandboxService(SandboxService):
                 )
             except httpx.HTTPError:
                 _logger.exception(f'Failed to stop runtime {runtime_id}')
-        self.db_session.expunge(stored_sandbox)
         raise SandboxError(
             f'Runtime API did not start a fresh sandbox in egress group '
             f'{egress_group!r}',
             status_code=502,
         )
 
+    async def _store_callback_key(self, stored_sandbox: StoredSandbox) -> str | None:
+        """Give the sandbox a new webhook key and commit its hash; return the key.
+
+        Returns None, storing nothing, for a sandbox that already has a key or
+        when there is no public URL for the sandbox to post to.
+
+        Call this BEFORE the runtime API call that hands the key to the sandbox.
+        A fuse runtime initialises its pod inside that call, so the sandbox can
+        post a webhook before the call returns; the hash must already be visible
+        to the webhook request's own session. This is deliberate ordering, not a
+        race. ``_settle_callback_key`` takes the hash back if the key is not used.
+        """
+        if not self.web_url or stored_sandbox.callback_key_hash is not None:
+            return None
+        callback_key = generate_callback_key()
+        stored_sandbox.callback_key_hash = hash_callback_key(callback_key)
+        await self.db_session.commit()
+        return callback_key
+
+    async def _settle_callback_key(
+        self,
+        stored_sandbox: StoredSandbox,
+        callback_key: str | None,
+        webhooks_configured: bool,
+    ) -> None:
+        """Keep the hash stored by ``_store_callback_key`` only if the key took effect.
+
+        Otherwise clear it, so the sandbox stays on the legacy session-key path.
+        Until then that sandbox may see 401 on its webhooks; the agent server
+        retries them.
+        """
+        if callback_key is None or webhooks_configured:
+            return
+        stored_sandbox.callback_key_hash = None
+        # Shielded: a cancelled clear would leave a hash the sandbox never uses.
+        with anyio.CancelScope(shield=True):
+            await self.db_session.commit()
+
+    async def _discard_unstarted_row(
+        self, stored_sandbox: StoredSandbox, callback_key: str | None
+    ) -> None:
+        """Drop the row of a sandbox whose start failed.
+
+        The row was committed when the webhook key was stored, so a caller's
+        rollback no longer removes it.
+        """
+        if callback_key is None:
+            self.db_session.expunge(stored_sandbox)
+            return
+        with anyio.CancelScope(shield=True):
+            await self.db_session.delete(stored_sandbox)
+            await self.db_session.commit()
+
+    def _webhook_specs(self, callback_key: str) -> list[dict[str, Any]]:
+        return [
+            {
+                'base_url': f'{self.web_url}/api/v1/webhooks',
+                'headers': {CALLBACK_KEY_HEADER: callback_key},
+            }
+        ]
+
     async def build_sandbox_start_request(
         self,
         sandbox_spec: SandboxSpecInfo,
         sandbox_id: str,
         environment: dict[str, str],
+        callback_key: str | None = None,
     ) -> dict[str, Any]:
         """Build the JSON payload sent to runtime-api's /start endpoint.
 
         Honours the pod security context fields on the spec when present
         (RemoteSandboxSpecInfo from runtime-api may include them); otherwise
         falls back to the legacy hardcoded default that the image was built for.
+
+        With a ``callback_key`` the request also carries a webhook spec whose
+        ``X-Callback-Key`` header holds it. runtime-api keeps the spec only for
+        a sandbox whose pod is initialised after it boots, and says so in its
+        response (``webhooks_configured``).
         """
         run_as_user = getattr(sandbox_spec, 'run_as_user', DEFAULT_RUN_AS_USER)
         run_as_group = getattr(sandbox_spec, 'run_as_group', DEFAULT_RUN_AS_GROUP)
@@ -944,6 +1041,9 @@ class RemoteSandboxService(SandboxService):
         template_name = getattr(sandbox_spec, 'warm_runtime_config_name', None)
         if template_name:
             start_request['warm_runtime_config_name'] = template_name
+
+        if callback_key and self.web_url:
+            start_request['webhooks'] = self._webhook_specs(callback_key)
 
         # Add runtime class if specified
         if self.runtime_class == 'sysbox':
@@ -1114,11 +1214,13 @@ class RemoteSandboxService(SandboxService):
                 detail='Sandbox owner is required to enforce sandbox limits',
             )
         await self.pause_old_sandboxes(
-            self.max_num_sandboxes - 1,
+            await instance_sandbox_limit(self.max_num_sandboxes, self.db_session) - 1,
             exclude_id=sandbox_id,
             owner_user_id=stored_sandbox.created_by_user_id,
         )
 
+        # Resume never sends a webhook spec: a sandbox started before webhook keys
+        # stays on the session-key path until its runtime times out.
         try:
             response = await self._send_runtime_api_request(
                 'POST',
@@ -1165,7 +1267,6 @@ class RemoteSandboxService(SandboxService):
             _logger.info(
                 f'Updated session_api_key_hash for sandbox {sandbox_id} after resume'
             )
-
         return SandboxResumeOutcome.RESUMED
 
     async def pause_sandbox(self, sandbox_id: str) -> bool:

@@ -93,6 +93,29 @@ def get_account_not_linked_message(username: str | None = None) -> str:
     return f"You have an OpenHands account but haven't linked it to this workspace yet. Please link it at [OpenHands Cloud]({HOST_URL}) under Settings > Integrations and try again."
 
 
+def get_jira_dc_not_connected_message(display_name: str | None = None) -> str:
+    """Get a message when a Jira DC user matches no connected account.
+
+    Used when Jira accounts are linked by OAuth. The Jira email then says
+    nothing about whether the user has an OpenHands account (it can be a
+    corporate alias of the one they signed up with), so the message covers
+    both an account that is not connected yet and no account at all.
+
+    Args:
+        display_name: Optional Jira display name to personalise the message.
+
+    Returns:
+        A formatted not-connected message in Jira Wiki Markup.
+    """
+    opening = f'Hi {display_name}, your' if display_name else 'Your'
+    return (
+        f"{opening} Jira account isn't connected to an OpenHands account yet. "
+        f'If you have an OpenHands account, connect Jira in '
+        f'[OpenHands Cloud|{HOST_URL}] under Settings → Integrations and try '
+        f"again. If you don't have one, sign up there first."
+    )
+
+
 def get_jira_dc_relink_message(display_name: str | None = None) -> str:
     """Get a message asking the user to re-link their Jira DC workspace.
 

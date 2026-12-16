@@ -6,6 +6,7 @@ replacement is also the only write that adds an approved host to a
 proxy-delivered secret, so a new host gets the value that came with it.
 """
 
+from typing import Any
 from uuid import UUID, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -29,6 +30,33 @@ from storage.org_secrets_store import (
     OrgSecretNotFoundError,
     OrgSecretsStore,
 )
+from storage.stored_custom_secrets import StoredCustomSecrets
+
+
+def delivery_changes(
+    stored: StoredCustomSecrets | None,
+    delivery: SecretDelivery,
+    proxy_hosts: list[str],
+) -> list[dict[str, Any]]:
+    """The delivery and approved-host changes of a write, for the audit log.
+
+    ``stored`` is the secret as read before the write, ``None`` for a new
+    secret. Approved hosts are compared and recorded in sorted order: their
+    order has no meaning.
+    """
+    old: dict[str, Any] = {
+        'delivery': stored.delivery if stored else None,
+        'proxy_hosts': sorted(stored.proxy_hosts or []) if stored else [],
+    }
+    new: dict[str, Any] = {
+        'delivery': delivery.value,
+        'proxy_hosts': sorted(proxy_hosts),
+    }
+    return [
+        {'field': field, 'old': old[field], 'new': new[field]}
+        for field in new
+        if old[field] != new[field]
+    ]
 
 
 class OrgSecretValueReplacement(BaseModel):
@@ -112,6 +140,14 @@ async def replace_org_secret_value(
     if body.proxy_hosts is not None:
         await secret_proxy_hooks.require_available(org_id)
     store = await OrgSecretsStore.get_instance(org_id)
+    # Read before the write replaces the stored delivery and hosts.
+    delivery_change = (
+        delivery_changes(
+            await store.get_shared(secret_name), SecretDelivery.PROXY, body.proxy_hosts
+        )
+        if body.proxy_hosts is not None
+        else []
+    )
     try:
         version = await store.replace_shared_value(
             secret_name,
@@ -141,7 +177,8 @@ async def replace_org_secret_value(
                 'field': 'value_version',
                 'old': str(body.expected_version),
                 'new': str(version),
-            }
+            },
+            *delivery_change,
         ],
         # A retried request returns the version it already wrote, so the
         # version names the replacement: one event for each.

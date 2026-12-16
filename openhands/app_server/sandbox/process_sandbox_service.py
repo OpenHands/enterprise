@@ -50,6 +50,7 @@ from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.utils.docker_utils import (
     replace_localhost_hostname_for_docker,
 )
+from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ class ProcessInfo(BaseModel):
     created_at: datetime
     sandbox_spec_id: str
     started_by: SandboxStartedBy | None = None
+    agent_profile_id: str | None = None
 
     model_config = ConfigDict(frozen=True)
 
@@ -134,6 +136,7 @@ class ProcessSandboxService(SandboxService):
         env.update(sandbox_spec.initial_env)
         if extra_env:
             env.update(extra_env)
+        await apply_public_skill_policy(env)
         env['SESSION_API_KEY'] = session_api_key
 
         # Prepare command arguments
@@ -241,6 +244,7 @@ class ProcessSandboxService(SandboxService):
             id=sandbox_id,
             created_by_user_id=process_info.user_id,
             started_by=process_info.started_by,
+            agent_profile_id=process_info.agent_profile_id,
             sandbox_spec_id=process_info.sandbox_spec_id,
             status=status,
             session_api_key=session_api_key,
@@ -365,6 +369,7 @@ class ProcessSandboxService(SandboxService):
             created_at=utc_now(),
             sandbox_spec_id=sandbox_spec.id,
             started_by=started_by,
+            agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
         )
         _processes[sandbox_id] = process_info
 

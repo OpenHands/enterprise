@@ -21,7 +21,8 @@ from storage.base import Base
 
 
 class AuditEvent(Base):
-    """One audited change. Append-only: a database trigger rejects UPDATE.
+    """One audited change. Append-only: database triggers reject UPDATE, and
+    DELETE unless it is the retention job's.
 
     No foreign keys: deleting a user or an organization must not touch audit
     rows, so ``org_name``, ``actor_email`` and ``target_name`` are copies taken
@@ -33,6 +34,8 @@ class AuditEvent(Base):
     __table_args__ = (
         UniqueConstraint('event_id', name='uq_audit_event_event_id'),
         Index('ix_audit_event_org_id_id', 'org_id', 'id'),
+        # The retention purge finds the events past the cutoff by this.
+        Index('ix_audit_event_occurred_at', 'occurred_at'),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)

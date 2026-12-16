@@ -5,6 +5,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from openhands.agent_server.utils import utc_now
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 
+# A private policy key, never accepted as a catalog spec ID.
+DEPLOYMENT_AGENT_SERVER_POLICY_KEY = '@openhands-deployment-agent-server'
+
 # Pod security context defaults used when the sandbox spec does not specify
 # run_as_user / run_as_group / fs_group (e.g. plain SandboxSpecInfo from a
 # static preset, or a warm runtime config that omits these fields). These
@@ -36,6 +39,14 @@ class SandboxSpecInfo(BaseModel):
         default_factory=dict, description='Initial Environment Variables'
     )
     working_dir: str = '/home/openhands/workspace'
+    follows_deployment_agent_server: bool = Field(default=False, exclude=True)
+
+    @property
+    def policy_key(self) -> str:
+        # Runtime dispatch still needs the concrete image reference in `id`.
+        if self.follows_deployment_agent_server:
+            return DEPLOYMENT_AGENT_SERVER_POLICY_KEY
+        return self.id
 
 
 class RemoteSandboxSpecInfo(SandboxSpecInfo):
@@ -84,9 +95,14 @@ class AgentProfileSandboxSpec(BaseModel):
 
     ``grouping_strategy`` is that profile's own. The conversation start reads
     it before a sandbox is started; ``start_sandbox`` does not use it.
+
+    ``profile_id`` is the profile itself, None when the launch resolved none.
+    ``start_sandbox`` records it on the sandbox, and a later launch that shares
+    sandboxes joins only one started with the same profile.
     """
 
     model_config = ConfigDict(frozen=True)
 
     spec_id: str | None
     grouping_strategy: SandboxGroupingStrategy | None = None
+    profile_id: str | None = None

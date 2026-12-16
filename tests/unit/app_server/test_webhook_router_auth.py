@@ -303,6 +303,146 @@ class TestValidSandbox:
         mock_sandbox_service.get_sandbox_record_by_session_api_key.assert_not_called()
 
 
+class TestValidSandboxWebhookKey:
+    """valid_sandbox accepts a sandbox's webhook key (OHE-4435)."""
+
+    @staticmethod
+    def _service(by_callback=None, by_session=None):
+        service = AsyncMock()
+        service.get_sandbox_record_by_callback_key = AsyncMock(return_value=by_callback)
+        service.get_sandbox_record_by_session_api_key = AsyncMock(
+            return_value=by_session
+        )
+        return service
+
+    @staticmethod
+    async def _authenticate(service, **keys):
+        with patch(
+            'openhands.app_server.event_callback.webhook_router.get_sandbox_service',
+            create_sandbox_service_context_manager(service),
+        ):
+            return await valid_sandbox(request=create_mock_request(), **keys)
+
+    @pytest.mark.asyncio
+    async def test_the_webhook_key_is_accepted(self):
+        record = SandboxRecord(
+            id='sbx', created_by_user_id='user', has_callback_key=True
+        )
+        service = self._service(by_callback=record)
+
+        result = await self._authenticate(service, callback_key='the-key')
+
+        assert result == record
+        service.get_sandbox_record_by_callback_key.assert_awaited_once_with('the-key')
+        service.get_sandbox_record_by_session_api_key.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_wrong_or_another_sandboxs_key_is_rejected(self):
+        service = self._service(by_callback=None)
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._authenticate(service, callback_key='another-sandboxs-key')
+
+        assert excinfo.value.status_code == status.HTTP_401_UNAUTHORIZED
+        assert excinfo.value.detail == 'Invalid callback key'
+
+    @pytest.mark.asyncio
+    async def test_a_wrong_webhook_key_is_not_rescued_by_a_valid_session_key(self):
+        record = SandboxRecord(id='sbx', created_by_user_id='user')
+        service = self._service(by_callback=None, by_session=record)
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._authenticate(
+                service, callback_key='wrong', session_api_key='valid-session-key'
+            )
+
+        assert excinfo.value.status_code == status.HTTP_401_UNAUTHORIZED
+        service.get_sandbox_record_by_session_api_key.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_session_key_is_rejected_for_a_sandbox_with_a_webhook_key(self):
+        record = SandboxRecord(
+            id='sbx', created_by_user_id='user', has_callback_key=True
+        )
+        service = self._service(by_session=record)
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._authenticate(service, session_api_key='its-session-key')
+
+        assert excinfo.value.status_code == status.HTTP_401_UNAUTHORIZED
+        assert excinfo.value.detail == 'Invalid session API key'
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_sandbox_is_accepted_and_the_use_is_counted(self, caplog):
+        record = SandboxRecord(id='legacy-sbx', created_by_user_id='user')
+        service = self._service(by_session=record)
+
+        with caplog.at_level('INFO'):
+            result = await self._authenticate(service, session_api_key='its-key')
+
+        assert result == record
+        [entry] = [
+            r
+            for r in caplog.records
+            if r.getMessage() == 'webhooks:legacy_session_key_auth'
+        ]
+        assert entry.sandbox_id == 'legacy-sbx'
+
+    @pytest.mark.asyncio
+    async def test_a_webhook_key_is_not_counted_as_legacy(self, caplog):
+        record = SandboxRecord(
+            id='sbx', created_by_user_id='user', has_callback_key=True
+        )
+
+        with caplog.at_level('INFO'):
+            await self._authenticate(
+                self._service(by_callback=record), callback_key='the-key'
+            )
+
+        assert 'webhooks:legacy_session_key_auth' not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_the_legacy_path_can_be_switched_off(self, monkeypatch):
+        monkeypatch.setenv('WEBHOOK_LEGACY_SESSION_KEY_AUTH', 'false')
+        legacy = SandboxRecord(id='legacy-sbx', created_by_user_id='user')
+        keyed = SandboxRecord(
+            id='sbx', created_by_user_id='user', has_callback_key=True
+        )
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._authenticate(
+                self._service(by_session=legacy), session_api_key='its-key'
+            )
+        result = await self._authenticate(
+            self._service(by_callback=keyed), callback_key='the-key'
+        )
+
+        assert excinfo.value.status_code == status.HTTP_401_UNAUTHORIZED
+        assert result == keyed
+
+    def test_the_endpoints_read_the_webhook_key_from_its_header(self):
+        record = SandboxRecord(
+            id='sbx', created_by_user_id='user', has_callback_key=True
+        )
+        service = self._service(by_callback=record)
+        app = FastAPI()
+        app.include_router(webhook_router, prefix='/api/v1')
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with patch(
+            'openhands.app_server.event_callback.webhook_router.get_sandbox_service',
+            create_sandbox_service_context_manager(service),
+        ):
+            response = client.post(
+                f'/api/v1/webhooks/events/{uuid4()}',
+                json=[],
+                headers={'X-Callback-Key': 'the-key'},
+            )
+
+        assert response.status_code != status.HTTP_401_UNAUTHORIZED
+        service.get_sandbox_record_by_callback_key.assert_awaited_once_with('the-key')
+
+
 class TestValidConversation:
     """Test suite for valid_conversation function."""
 

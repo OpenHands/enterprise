@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { Plus } from "lucide-react";
@@ -13,6 +13,7 @@ import { useMe } from "#/hooks/query/use-me";
 import {
   useDeleteSuperAdminOrganization,
   useGrantSuperAdmin,
+  useResetSuperAdminSandboxAccess,
   useRevokeSuperAdmin,
   useSetAgentProfilesEnabled,
   useSetAuditLogEnabled,
@@ -51,12 +52,14 @@ import {
   SuperAdminUserMemberships,
   USER_TABLE_CELL_CLASS_NAME,
 } from "./super-admin-chrome";
+import { DirectoryUuid } from "./directory-uuid";
+import { OperationalSettingsForm } from "./operational-settings-form";
 import { SuperAdminDashboard } from "./super-admin-dashboard";
 import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
-import { OrgSandboxSpecLimitsSetting } from "./org-sandbox-spec-limits-setting";
 import { InstanceGitLabRelaySetting } from "./instance-gitlab-relay-setting";
+import { InstanceAuditLogRetentionSetting } from "./instance-audit-log-retention-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
 import { CreatePasswordUserModal } from "./create-password-user-modal";
@@ -144,10 +147,12 @@ export function SuperAdminOrganizations() {
     q: debouncedQuery || undefined,
     includePersonal: !hidePersonalWorkspaces,
   });
+  const [orgToReset, setOrgToReset] = useState<SuperAdminOrgRow | null>(null);
   const { data: teamOrgs } = useSuperAdminTeamOrganizations(
     inviteOrgId !== null,
   );
   const deleteOrg = useDeleteSuperAdminOrganization();
+  const resetSandboxAccess = useResetSuperAdminSandboxAccess();
 
   const rows: SuperAdminOrgRow[] = useMemo(
     () =>
@@ -160,6 +165,7 @@ export function SuperAdminOrganizations() {
         status: org.status === "suspended" ? "suspended" : "active",
         contactEmail: org.contact_email ?? "",
         isPersonal: org.is_personal,
+        hasSandboxAccessPolicy: org.has_sandbox_access_policy,
       })),
     [data, t],
   );
@@ -226,19 +232,23 @@ export function SuperAdminOrganizations() {
             key: "name",
             header: t(I18nKey.ORG$ORGANIZATION_NAME),
             className: "w-[28%]",
-            render: (row) =>
-              canViewOrg(row.id, row.isPersonal === true) ? (
-                <button
-                  type="button"
-                  data-testid={`super-admin-org-open-${row.id}`}
-                  className="block max-w-full truncate text-left hover:underline"
-                  onClick={() => viewOrg(row.id, row.name)}
-                >
-                  {row.name}
-                </button>
-              ) : (
-                <span className="block truncate">{row.name}</span>
-              ),
+            render: (row) => (
+              <div className="min-w-0">
+                {canViewOrg(row.id, row.isPersonal === true) ? (
+                  <button
+                    type="button"
+                    data-testid={`super-admin-org-open-${row.id}`}
+                    className="block max-w-full truncate text-left hover:underline"
+                    onClick={() => viewOrg(row.id, row.name)}
+                  >
+                    {row.name}
+                  </button>
+                ) : (
+                  <span className="block truncate">{row.name}</span>
+                )}
+                <DirectoryUuid uuid={row.id} />
+              </div>
+            ),
           },
           {
             key: "members",
@@ -282,6 +292,17 @@ export function SuperAdminOrganizations() {
                     ...(row.isPersonal
                       ? []
                       : [
+                          ...(row.hasSandboxAccessPolicy
+                            ? [
+                                {
+                                  label: t(
+                                    I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS,
+                                  ),
+                                  testId: `super-admin-org-reset-sandbox-access-${row.id}`,
+                                  onSelect: () => setOrgToReset(row),
+                                },
+                              ]
+                            : []),
                           ...(emailEnabled
                             ? [
                                 {
@@ -327,6 +348,26 @@ export function SuperAdminOrganizations() {
           }))}
           defaultOrgId={inviteOrgId}
           onClose={() => setInviteOrgId(null)}
+        />
+      ) : null}
+      {orgToReset ? (
+        <OrgModal
+          testId="super-admin-org-reset-sandbox-access-confirm"
+          title={t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS)}
+          description={t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS_DESCRIPTION, {
+            name: orgToReset.name,
+          })}
+          primaryButtonText={t(I18nKey.BUTTON$CONFIRM)}
+          secondaryButtonText={t(I18nKey.BUTTON$CANCEL)}
+          primaryButtonTestId="super-admin-org-reset-sandbox-access-submit"
+          secondaryButtonTestId="super-admin-org-reset-sandbox-access-cancel"
+          onPrimaryClick={() =>
+            resetSandboxAccess.mutate(orgToReset.id, {
+              onSuccess: () => setOrgToReset(null),
+            })
+          }
+          onClose={() => setOrgToReset(null)}
+          isLoading={resetSandboxAccess.isPending}
         />
       ) : null}
       {orgToRemove ? (
@@ -507,7 +548,12 @@ export function SuperAdminUsers() {
             key: "name",
             header: t(I18nKey.SUPER_ADMIN$COL_NAME),
             className: cn("w-[20%]", USER_TABLE_CELL_CLASS_NAME),
-            render: (row) => <span className="block truncate">{row.name}</span>,
+            render: (row) => (
+              <div className="min-w-0">
+                <span className="block truncate">{row.name}</span>
+                {!row.isPendingInvite && <DirectoryUuid uuid={row.id} />}
+              </div>
+            ),
           },
           {
             key: "email",
@@ -817,6 +863,31 @@ export function SuperAdminLicense() {
   );
 }
 
+/** One titled group of controls on the Super Admin Instance page. */
+function InstanceSettingsSection({
+  testId,
+  title,
+  children,
+}: {
+  testId: string;
+  title: string;
+  children: ReactNode;
+}) {
+  const headingId = `${testId}-heading`;
+  return (
+    <section
+      data-testid={testId}
+      aria-labelledby={headingId}
+      className="flex flex-col gap-6"
+    >
+      <h2 id={headingId} className="text-base font-semibold text-white">
+        {title}
+      </h2>
+      {children}
+    </section>
+  );
+}
+
 export function SuperAdminInstance() {
   const { t } = useTranslation();
   const { data: config } = useConfig();
@@ -837,8 +908,6 @@ export function SuperAdminInstance() {
     useSetFactoriesEnabled();
   const { mutate: setCanvasAppsEnabled, isPending: isSettingCanvasApps } =
     useSetCanvasAppsEnabled();
-  const orgSandboxSpecsEnabled =
-    config?.feature_flags?.enable_org_sandbox_specs === true;
   const {
     mutate: setOrgSandboxSpecsEnabled,
     isPending: isSettingOrgSandboxSpecs,
@@ -855,132 +924,158 @@ export function SuperAdminInstance() {
   } = useSetGithubRepoSearchScopedToInstallations();
 
   return (
-    <div className="flex flex-col gap-6" data-testid="super-admin-instance">
-      <InstanceLogoSetting />
-      <InstanceCompanyNameSetting />
-      <InstanceOfflineLicense />
-      <div className="flex flex-col gap-1">
+    <div className="flex flex-col gap-10" data-testid="super-admin-instance">
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-general"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_GENERAL)}
+      >
+        <InstanceLogoSetting />
+        <InstanceCompanyNameSetting />
+        <InstanceOfflineLicense />
+        {/* Only the first Super Admin has a guide to show or hide. */}
         <SettingsSwitch
-          isToggled={!personalWorkspacesHidden}
-          isDisabled
-          onToggle={() => undefined}
+          testId="super-admin-instance-setup-guide"
+          isToggled={hasGuide && !setupState?.guide_dismissed}
+          isDisabled={!hasGuide}
+          onToggle={(show) => updateSetupState({ guide_dismissed: !show })}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_SETUP_GUIDE)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG_HINT)}
-        </p>
-      </div>
-      {/* Only the first Super Admin has a guide to show or hide. */}
-      <SettingsSwitch
-        testId="super-admin-instance-setup-guide"
-        isToggled={hasGuide && !setupState?.guide_dismissed}
-        isDisabled={!hasGuide}
-        onToggle={(show) => updateSetupState({ guide_dismissed: !show })}
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-people-access"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS)}
       >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_SETUP_GUIDE)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-service-accounts"
-        isToggled={config?.feature_flags?.enable_service_accounts === true}
-        isDisabled={isSettingServiceAccounts}
-        onToggle={(enabled) => setServiceAccountsEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SERVICE_ACCOUNTS)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-agent-profiles"
-        isToggled={config?.feature_flags?.enable_agent_profiles_page === true}
-        isDisabled={isSettingAgentProfiles}
-        onToggle={(enabled) => setAgentProfilesEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AGENT_PROFILES)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-org-mcp-servers"
-        isToggled={config?.feature_flags?.enable_org_mcp_servers === true}
-        isDisabled={isSettingOrgMcpServers}
-        onToggle={(enabled) => setOrgMcpServersEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-factories"
-        isToggled={config?.feature_flags?.enable_factories === true}
-        isDisabled={isSettingFactories}
-        onToggle={(enabled) => setFactoriesEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES)}
-      </SettingsSwitch>
-      <SettingsSwitch
-        testId="super-admin-instance-enable-canvas-apps"
-        isToggled={config?.feature_flags?.enable_canvas_apps === true}
-        isDisabled={isSettingCanvasApps}
-        onToggle={(enabled) => setCanvasAppsEnabled(enabled)}
-      >
-        {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_CANVAS_APPS)}
-      </SettingsSwitch>
-      <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            isToggled={!personalWorkspacesHidden}
+            isDisabled
+            onToggle={() => undefined}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG_HINT)}
+          </p>
+        </div>
         <SettingsSwitch
-          testId="super-admin-instance-enable-org-sandbox-specs"
-          isToggled={orgSandboxSpecsEnabled}
-          isDisabled={isSettingOrgSandboxSpecs}
-          onToggle={(enabled) => setOrgSandboxSpecsEnabled(enabled)}
+          testId="super-admin-instance-enable-service-accounts"
+          isToggled={config?.feature_flags?.enable_service_accounts === true}
+          isDisabled={isSettingServiceAccounts}
+          onToggle={(enabled) => setServiceAccountsEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SERVICE_ACCOUNTS)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT)}
-        </p>
-      </div>
-      {orgSandboxSpecsEnabled ? <OrgSandboxSpecLimitsSetting /> : null}
-      <div className="flex flex-col gap-1">
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-audit-log"
+            isToggled={config?.feature_flags?.enable_audit_log === true}
+            isDisabled={isSettingAuditLog}
+            onToggle={(enabled) => setAuditLogEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG_HINT)}
+          </p>
+        </div>
+        <InstanceAuditLogRetentionSetting />
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-models-agents"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS)}
+      >
         <SettingsSwitch
-          testId="super-admin-instance-enable-secret-proxy"
-          isToggled={config?.feature_flags?.enable_secret_proxy === true}
-          isDisabled={isSettingSecretProxy}
-          onToggle={(enabled) => setSecretProxyEnabled(enabled)}
+          testId="super-admin-instance-enable-agent-profiles"
+          isToggled={config?.feature_flags?.enable_agent_profiles_page === true}
+          isDisabled={isSettingAgentProfiles}
+          onToggle={(enabled) => setAgentProfilesEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AGENT_PROFILES)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(
-            secretProxyTransportConfigured
-              ? I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY_HINT
-              : I18nKey.SUPER_ADMIN$INSTANCE_SECRET_PROXY_NOT_CONFIGURED,
-          )}
-        </p>
-      </div>
-      <div className="flex flex-col gap-1">
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-skills"
+        title={t(I18nKey.SUPER_ADMIN$POLICY_SKILLS)}
+      >
+        <OperationalSettingsForm category="skills" />
+      </InstanceSettingsSection>
+      <InstanceSettingsSection
+        testId="super-admin-instance-section-features-integrations"
+        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_FEATURES_INTEGRATIONS)}
+      >
         <SettingsSwitch
-          testId="super-admin-instance-enable-audit-log"
-          isToggled={config?.feature_flags?.enable_audit_log === true}
-          isDisabled={isSettingAuditLog}
-          onToggle={(enabled) => setAuditLogEnabled(enabled)}
+          testId="super-admin-instance-enable-org-mcp-servers"
+          isToggled={config?.feature_flags?.enable_org_mcp_servers === true}
+          isDisabled={isSettingOrgMcpServers}
+          onToggle={(enabled) => setOrgMcpServersEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG_HINT)}
-        </p>
-      </div>
-      <div className="flex flex-col gap-1">
         <SettingsSwitch
-          testId="super-admin-instance-scope-github-repo-search"
-          isToggled={
-            config?.feature_flags?.github_scope_repo_search_to_installations ===
-            true
-          }
-          isDisabled={isSettingGithubRepoSearchScope}
-          onToggle={(enabled) => setGithubRepoSearchScoped(enabled)}
+          testId="super-admin-instance-enable-factories"
+          isToggled={config?.feature_flags?.enable_factories === true}
+          isDisabled={isSettingFactories}
+          onToggle={(enabled) => setFactoriesEnabled(enabled)}
         >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH)}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES)}
         </SettingsSwitch>
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH_HINT)}
-        </p>
-      </div>
-      <InstanceGitLabRelaySetting />
+        <SettingsSwitch
+          testId="super-admin-instance-enable-canvas-apps"
+          isToggled={config?.feature_flags?.enable_canvas_apps === true}
+          isDisabled={isSettingCanvasApps}
+          onToggle={(enabled) => setCanvasAppsEnabled(enabled)}
+        >
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_CANVAS_APPS)}
+        </SettingsSwitch>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-org-sandbox-specs"
+            isToggled={config?.feature_flags?.enable_org_sandbox_specs === true}
+            isDisabled={isSettingOrgSandboxSpecs}
+            onToggle={(enabled) => setOrgSandboxSpecsEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT)}
+          </p>
+        </div>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-secret-proxy"
+            isToggled={config?.feature_flags?.enable_secret_proxy === true}
+            isDisabled={isSettingSecretProxy}
+            onToggle={(enabled) => setSecretProxyEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(
+              secretProxyTransportConfigured
+                ? I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY_HINT
+                : I18nKey.SUPER_ADMIN$INSTANCE_SECRET_PROXY_NOT_CONFIGURED,
+            )}
+          </p>
+        </div>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-scope-github-repo-search"
+            isToggled={
+              config?.feature_flags
+                ?.github_scope_repo_search_to_installations === true
+            }
+            isDisabled={isSettingGithubRepoSearchScope}
+            onToggle={(enabled) => setGithubRepoSearchScoped(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_SCOPE_GITHUB_REPO_SEARCH_HINT)}
+          </p>
+        </div>
+        <InstanceGitLabRelaySetting />
+      </InstanceSettingsSection>
     </div>
   );
 }

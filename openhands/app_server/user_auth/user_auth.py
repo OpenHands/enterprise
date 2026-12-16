@@ -74,6 +74,10 @@ class UserAuth(ABC):
         Implementations that cannot tell connected providers apart ignore it.
         """
 
+    def check_provider_token(self, provider: ProviderType) -> None:
+        """Report a known refresh failure for a missing provider token."""
+        return None
+
     async def select_git_provider(
         self, git_provider: ProviderType | None, git_provider_id: int | None
     ) -> GitProviderSelection:
