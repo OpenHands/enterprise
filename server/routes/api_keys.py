@@ -7,13 +7,19 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, SecretStr, field_validator, model_validator
 
 from openhands.analytics import get_analytics_service, resolve_analytics_context
-from openhands.app_server.sandbox.session_auth import validate_session_key
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
+from openhands.app_server.sandbox.session_auth import (
+    validate_sandbox_refresh_credentials,
+)
 from openhands.app_server.user_auth import (
     get_user_auth,
     get_user_id,
     reject_service_account,
 )
 from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.user_auth.user_auth import (
+    get_for_sandbox as get_user_auth_for_sandbox,
+)
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.access_levels import ACCESS_LEVELS, FULL_ACCESS
@@ -669,24 +675,25 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
     This is called from inside the agent-server sandbox (not by end users) when
     a managed-proxy LLM hits a 401, so the key can be re-resolved and the request
     retried in place (#5189). It is authenticated by the sandbox's own
-    ``X-Session-API-Key`` (the same credential used for webhooks), and the
-    response body is the raw key -- the format the SDK ``LookupSecret`` refresh
+    ``X-Callback-Key`` (or ``X-Session-API-Key`` for a sandbox that still
+    refreshes with its session key), and the response body is the raw key -- the format the SDK ``LookupSecret`` refresh
     hook expects. A 404 is returned when the caller has no managed key to hand
     out (non-managed / BYOK config, or none could be produced) so the SDK leaves
     the original 401 to surface instead of masking it.
     """
-    sandbox = await validate_session_key(request.headers.get('X-Session-API-Key'))
-    user_id = sandbox.created_by_user_id
-    if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail='Sandbox has no owning user',
-        )
+    sandbox = await validate_sandbox_refresh_credentials(
+        request.headers.get(CALLBACK_KEY_HEADER),
+        request.headers.get('X-Session-API-Key'),
+    )
+    # Authorize the persisted launch principal and org on every call, so a
+    # suspended owner, inactive member or suspended org gets no key, cached or
+    # rotated. Raises 403 and rejects a sandbox with no owner or org binding.
+    await get_user_auth_for_sandbox(sandbox)
+    user_id = cast(str, sandbox.created_by_user_id)
+    org_id = cast(UUID, sandbox.credential_org_id)
     if (
         customer_gateway_hooks.deployment_switch_on()
-        and await customer_gateway_hooks.gateway_enabled_for_org(
-            sandbox.credential_org_id
-        )
+        and await customer_gateway_hooks.gateway_enabled_for_org(org_id)
     ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -694,7 +701,9 @@ async def get_managed_llm_key_for_sandbox(request: Request) -> PlainTextResponse
         )
 
     try:
-        settings_store = await SaasSettingsStore.get_instance(user_id)
+        settings_store = await SaasSettingsStore.get_instance(
+            user_id, effective_org_id=org_id
+        )
         key = await settings_store.resolve_valid_managed_llm_key()
     except Exception:
         logger.exception(

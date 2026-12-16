@@ -1,6 +1,7 @@
 """Store for the one-row ``instance_settings`` table."""
 
-from typing import Any, NamedTuple
+from datetime import datetime
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -17,6 +18,13 @@ class SavedLicense(NamedTuple):
     license_key: str | None = None
     # An offline license file's contents.
     offline_license: str | None = None
+
+
+class LicenseCheckRecord(NamedTuple):
+    """The last license check with Customer Center, by any replica."""
+
+    checked_at: datetime | None = None
+    succeeded: bool | None = None
 
 
 class InstanceSettingsStore:
@@ -90,6 +98,9 @@ class InstanceSettingsStore:
             'offline_license': encrypt_value(offline_license)
             if offline_license
             else None,
+            # The last check was for the license saved before.
+            'license_last_checked_at': None,
+            'license_last_check_succeeded': None,
         }
         async with a_session_maker() as session:
             await session.execute(
@@ -102,22 +113,33 @@ class InstanceSettingsStore:
             await session.commit()
 
     @staticmethod
-    async def get_org_sandbox_spec_limits() -> dict[str, Any] | None:
-        """The limits a Super Admin saved for org-created sandbox specs, if any."""
+    async def get_license_check() -> LicenseCheckRecord:
+        """The last license check by any replica, or an empty record."""
         async with a_session_maker() as session:
-            return await session.scalar(
-                select(InstanceSettings.org_sandbox_spec_limits).where(
-                    InstanceSettings.id == 1
+            row = (
+                await session.execute(
+                    select(
+                        InstanceSettings.license_last_checked_at,
+                        InstanceSettings.license_last_check_succeeded,
+                    ).where(InstanceSettings.id == 1)
                 )
-            )
+            ).one_or_none()
+        if row is None:
+            return LicenseCheckRecord()
+        return LicenseCheckRecord(
+            row.license_last_checked_at, row.license_last_check_succeeded
+        )
 
     @staticmethod
-    async def save_org_sandbox_spec_limits(limits: dict[str, Any]) -> None:
-        """Save the limits in place of the ones saved before.
+    async def record_license_check(checked_at: datetime, succeeded: bool) -> None:
+        """Record a license check, so every replica reports the same last check.
 
         The row is created if it does not exist yet.
         """
-        values = {'org_sandbox_spec_limits': limits}
+        values = {
+            'license_last_checked_at': checked_at,
+            'license_last_check_succeeded': succeeded,
+        }
         async with a_session_maker() as session:
             await session.execute(
                 insert(InstanceSettings)

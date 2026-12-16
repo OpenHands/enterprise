@@ -261,6 +261,15 @@ def run_alembic(
     return result
 
 
+def rerun_migration(test_database: TestDatabase, revision: str) -> None:
+    """Run ``revision`` again: downgrade to the revision before it, then upgrade to head.
+
+    The migrations after ``revision`` are downgraded and re-applied with it.
+    """
+    for args in (('downgrade', f'{revision}-1'), ('upgrade', 'head')):
+        run_alembic(test_database.server, test_database.name, *args)
+
+
 def _empty_tables(server: PostgresServer, database: str) -> None:
     """Delete the reference rows that migrations seed.
 

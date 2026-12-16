@@ -231,6 +231,7 @@ def service_on_mocked_session(
     """``service`` on a mocked AsyncSession instead of a test database, for a
     test that only needs the start path to add and flush its row."""
     db_session = MagicMock(spec=AsyncSession)
+    db_session.scalar.return_value = None  # No instance operational override.
     db_session.flush = AsyncMock()
     return DockerSandboxService(
         sandbox_spec_service=mock_sandbox_spec_service,
@@ -750,7 +751,7 @@ class TestDockerSandboxService:
         # Execute & Verify
         with (
             patch.object(service, 'pause_old_sandboxes', return_value=[]),
-            pytest.raises(ValueError, match=r"Sandbox Spec '.*' not found"),
+            pytest.raises(SandboxError, match=r"Sandbox spec '.*' is not available"),
         ):
             await service.start_sandbox(sandbox_spec_id='nonexistent')
 
@@ -3399,6 +3400,30 @@ async def test_start_records_what_started_the_sandbox(service, db_session):
     stored = await db_session.get(StoredSandbox, sandbox.id)
     assert stored.started_by == 'APP_CONVERSATION'
     assert sandbox.started_by is SandboxStartedBy.APP_CONVERSATION
+
+
+@pytest.mark.asyncio
+async def test_start_records_the_agent_profile_the_sandbox_was_started_with(
+    service, db_session
+):
+    # Arrange
+    with patch.object(service, 'pause_old_sandboxes', return_value=[]):
+        container = service.docker_client.containers.run.return_value
+        container.status = 'running'
+        container.attrs = {'Config': {'Env': []}, 'NetworkSettings': {'Ports': {}}}
+
+        # Act
+        sandbox = await service.start_sandbox(
+            sandbox_id='with-profile',
+            profile_sandbox=AgentProfileSandboxSpec(
+                spec_id=None, profile_id='profile-1'
+            ),
+        )
+
+    # Assert
+    stored = await db_session.get(StoredSandbox, sandbox.id)
+    assert stored.agent_profile_id == 'profile-1'
+    assert sandbox.agent_profile_id == 'profile-1'
 
 
 @pytest.mark.asyncio

@@ -14,19 +14,32 @@ import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 
 const LICENSE_KEY = `ohe_lic_AbCd1234${"x".repeat(24)}`;
 
+const NO_DETAILS = {
+  last_checked_at: null,
+  last_check_succeeded: null,
+  last_check_recorded: null,
+  type: null,
+  license_ends_at: null,
+  features: null,
+  limits: null,
+};
+
 const NO_LICENSE: ConfiguredLicense = {
+  ...NO_DETAILS,
   source: null,
   kind: null,
   key_hint: null,
 };
 
 const SAVED_KEY: ConfiguredLicense = {
+  ...NO_DETAILS,
   source: "saved",
   kind: "key",
   key_hint: "ohe_lic_AbCd1234",
 };
 
 const SAVED_OFFLINE: ConfiguredLicense = {
+  ...NO_DETAILS,
   source: "saved",
   kind: "offline",
   key_hint: null,

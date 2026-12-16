@@ -11,7 +11,6 @@ from uuid import uuid4
 
 import pytest
 
-from server.customer_gateway.profile import ProfileError, parse_profile
 from server.llm_gateway import openai_compatible
 from server.llm_gateway.contract import (
     CallContext,
@@ -156,6 +155,16 @@ async def test_catalog_model_not_granted_to_member_denied():
         await _resolve(_driver(), 'sonnet')
 
 
+async def test_call_for_another_org_denied():
+    with pytest.raises(CustomerGatewayDenied, match='org_mismatch'):
+        await _driver().resolve_call_target(
+            member_id=USER,
+            org_id=uuid4(),
+            model='deepseek',
+            ctx=CallContext('rid', RES),
+        )
+
+
 async def test_missing_member_credential_never_falls_back():
     with pytest.raises(MemberCredentialMissing) as exc:
         await _resolve(_driver(), 'deepseek', credential=None)
@@ -181,59 +190,51 @@ def test_parse_config_keeps_known_fields_and_ignores_unknown_ones():
         parse_config(['not', 'an', 'object'])
 
 
+# Outcomes of the former ``parse_profile`` for each sample, recorded before it was
+# removed: rows copied from customer_gateway_org_config must load unchanged.
 @pytest.mark.parametrize(
-    'raw',
+    'raw,legacy_accepted',
     [
-        RAW,
-        {**RAW, 'base_url': 'https://gw.example'},
-        {**RAW, 'base_url': 'http://gw.example/v1'},
-        {**RAW, 'base_url': 'https://user:pw@gw.example/v1'},
-        {**RAW, 'base_url': 'https://gw.example/v1?x=1'},
-        {**RAW, 'base_url': 'https://gw.example/v1#frag'},
-        {**RAW, 'base_url': 'https:///v1'},
-        {**RAW, 'base_url': 'https://gw.example:8443/v1'},
-        {**RAW, 'base_url': 'https://gw.example:abc/v1'},
-        {**RAW, 'base_url': 'https://gw.example:99999/v1'},
-        {'models': RAW['models']},
-        {**RAW, 'protocol': 'openai_chat_completions'},
-        {**RAW, 'protocol': 'anthropic_messages'},
-        {**RAW, 'credential_header': 'X-Api-Key'},
-        {**RAW, 'credential_header': 'Cookie'},
-        {**RAW, 'credential_header': 'bad header'},
-        {**RAW, 'credential_header': 'x-api-kéy'},
-        {**RAW, 'capabilities': ['tools']},
-        {**RAW, 'capabilities': ['vision']},
-        {**RAW, 'models': {}},
-        {**RAW, 'models': {'a': ''}},
-        {**RAW, 'models': {'a': 1}},
-        {**RAW, 'default_alias': 'deepseek'},
-        {**RAW, 'default_alias': 'missing'},
-        {**RAW, 'default_alias': ''},
+        (RAW, True),
+        ({**RAW, 'base_url': 'https://gw.example'}, True),
+        ({**RAW, 'base_url': 'http://gw.example/v1'}, False),
+        ({**RAW, 'base_url': 'https://user:pw@gw.example/v1'}, False),
+        ({**RAW, 'base_url': 'https://gw.example/v1?x=1'}, False),
+        ({**RAW, 'base_url': 'https://gw.example/v1#frag'}, False),
+        ({**RAW, 'base_url': 'https:///v1'}, False),
+        ({**RAW, 'base_url': 'https://gw.example:8443/v1'}, True),
+        ({**RAW, 'base_url': 'https://gw.example:abc/v1'}, False),
+        ({**RAW, 'base_url': 'https://gw.example:99999/v1'}, False),
+        ({'models': RAW['models']}, False),
+        ({**RAW, 'protocol': 'openai_chat_completions'}, True),
+        ({**RAW, 'protocol': 'anthropic_messages'}, False),
+        ({**RAW, 'credential_header': 'X-Api-Key'}, True),
+        ({**RAW, 'credential_header': 'Cookie'}, False),
+        ({**RAW, 'credential_header': 'bad header'}, False),
+        ({**RAW, 'credential_header': 'x-api-kéy'}, False),
+        ({**RAW, 'capabilities': ['tools']}, True),
+        ({**RAW, 'capabilities': ['vision']}, False),
+        ({**RAW, 'models': {}}, False),
+        ({**RAW, 'models': {'a': ''}}, False),
+        ({**RAW, 'models': {'a': 1}}, False),
+        ({**RAW, 'default_alias': 'deepseek'}, True),
+        ({**RAW, 'default_alias': 'missing'}, False),
+        ({**RAW, 'default_alias': ''}, False),
     ],
 )
-def test_config_accepts_exactly_what_the_legacy_profile_accepts(raw):
-    try:
-        legacy = parse_profile(raw)
-    except ProfileError:
+def test_config_accepts_exactly_what_the_legacy_profile_accepted(raw, legacy_accepted):
+    if not legacy_accepted:
         with pytest.raises(GatewayConfigError):
             parse_config(raw)
         return
     config = parse_config(raw)
+    assert (config.base_url, config.models) == (raw['base_url'], raw['models'])
     assert (
-        config.base_url,
-        config.models,
-        config.protocol,
-        config.credential_header,
-        config.capabilities,
-        config.default_alias,
-    ) == (
-        legacy.base_url,
-        legacy.models,
-        legacy.protocol,
-        legacy.credential_header,
-        legacy.capabilities,
-        legacy.default_alias,
+        config.credential_header
+        == raw.get('credential_header', 'authorization').lower()
     )
+    assert config.capabilities == set(raw.get('capabilities', ['stream', 'tools']))
+    assert config.default_alias == raw.get('default_alias')
 
 
 async def test_probe_reports_reachable_on_any_http_answer_and_sends_no_key(

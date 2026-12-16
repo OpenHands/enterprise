@@ -43,6 +43,14 @@ from openhands.app_server.utils.bounded_git import (
 from openhands.sdk.context import AgentContext
 
 
+@pytest.fixture(autouse=True)
+def inherit_deployment_skills_policy(monkeypatch):
+    monkeypatch.setattr(
+        'storage.instance_operational_settings.read_operational_settings',
+        AsyncMock(return_value={}),
+    )
+
+
 class MockUserAuth(UserAuth):
     """Mock implementation of UserAuth for testing."""
 

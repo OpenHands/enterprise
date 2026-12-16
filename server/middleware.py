@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.user_auth.user_auth import AuthType, UserAuth, get_user_auth
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.auth_error import (
@@ -184,6 +185,8 @@ class SetAuthCookieMiddleware:
         mcp_auth_header = request.headers.get('X-Session-API-Key')
         api_auth_header = request.headers.get('X-Access-Token')
         api_key_cookie = request.cookies.get('api_key')
+        # Only lets the request past this check; the route authenticates it.
+        callback_key_header = request.headers.get(CALLBACK_KEY_HEADER)
         accepted_tos: bool | None = False
         if (
             v2_cookie is None
@@ -192,6 +195,7 @@ class SetAuthCookieMiddleware:
             and mcp_auth_header is None
             and api_auth_header is None
             and api_key_cookie is None
+            and callback_key_header is None
         ):
             raise NoCredentialsError
 

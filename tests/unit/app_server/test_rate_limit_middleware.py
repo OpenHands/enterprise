@@ -39,16 +39,19 @@ def test_fingerprinted_assets_are_exempt(
     assert middleware.is_rate_limited_request(request) is False
 
 
+@pytest.mark.parametrize(
+    'path',
+    [
+        '/api/v1/conversations',
+        '/api/organizations/o/canvas-extensions/installed/board/storage/assets/x',
+        '/api/v1/assets/x',
+    ],
+)
 def test_non_asset_paths_are_still_rate_limited(
-    middleware: RateLimitMiddleware,
+    middleware: RateLimitMiddleware, path: str
 ) -> None:
     request = StarletteRequest(
-        scope={
-            'type': 'http',
-            'method': 'GET',
-            'path': '/api/v1/conversations',
-            'headers': [],
-        }
+        scope={'type': 'http', 'method': 'PUT', 'path': path, 'headers': []}
     )
     assert middleware.is_rate_limited_request(request) is True
 

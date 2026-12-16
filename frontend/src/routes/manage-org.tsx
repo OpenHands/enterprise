@@ -52,10 +52,13 @@ function ManageOrg() {
   const canChangeOrgName = !!me && hasPermission("change_organization_name");
   const canDeleteOrg = !!me && hasPermission("delete_organization");
   const canManageOrgClaims = !!me && hasPermission("manage_org_claims");
+  // Organization > Sandbox Access sets the default with the allowed specs
+  // (OHE-4441), so this one only shows while that page is off.
   const canEditDefaultSandboxSpec =
     !!me &&
     hasPermission("edit_org_settings") &&
-    config?.feature_flags?.enable_sandbox_selector === true;
+    config?.feature_flags?.enable_sandbox_selector === true &&
+    config?.feature_flags?.enable_org_sandbox_specs !== true;
   // The Shared Conversations list only exists in team orgs.
   const canEditSharedConversationDiscovery =
     !!me &&

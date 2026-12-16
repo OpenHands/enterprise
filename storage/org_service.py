@@ -7,6 +7,9 @@ from typing import NoReturn
 from uuid import UUID, uuid4
 from uuid import UUID as parse_uuid
 
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    DEPLOYMENT_AGENT_SERVER_POLICY_KEY,
+)
 from openhands.app_server.settings.provider_connections import (
     ProviderConnectionNotFoundError,
 )
@@ -29,6 +32,7 @@ from server.routes.org_models import (
     OrgUpdate,
     OrphanedUserError,
 )
+from server.utils.saas_sandbox_spec_access import legacy_sandbox_spec_policy_key
 from storage import sandbox_spec_access_store
 from storage.database import a_session_maker
 from storage.lite_llm_manager import LiteLlmManager, _is_billing_enabled
@@ -600,12 +604,19 @@ class OrgService:
 
         spec_name = update_data.default_sandbox_spec_name
         if spec_name:
+            if spec_name == DEPLOYMENT_AGENT_SERVER_POLICY_KEY:
+                raise InvalidSandboxSpecError(spec_name)
+            policy_key = await legacy_sandbox_spec_policy_key(spec_name)
             async with a_session_maker() as session:
-                accessible = await sandbox_spec_access_store.filter_accessible(
-                    session, [spec_name], org_id
+                # Validate the current concrete spec's grant and saved org policy.
+                accessible = await sandbox_spec_access_store.filter_allowed(
+                    session, [spec_name], org_id, policy_keys={spec_name: policy_key}
                 )
             if spec_name not in accessible:
                 raise InvalidSandboxSpecError(spec_name)
+            update_data = update_data.model_copy(
+                update={'default_sandbox_spec_name': policy_key}
+            )
 
         try:
             updated_org = await OrgStore.update_org(org_id, update_data, user_id)

@@ -90,8 +90,12 @@ def _naive_utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def claim_next_task(run_id: UUID, lease: timedelta) -> MaintenanceTask | None:
+def claim_next_task(
+    run_id: UUID, lease: timedelta, processor_type: str | None = None
+) -> MaintenanceTask | None:
     """Claim the oldest task that is pending, or whose claim's lease has run out.
+
+    With `processor_type`, only tasks of that processor type are considered.
 
     Rows written by code without claims have no claimed_at; their started_at
     (naive UTC) stands in for it. The returned task is detached.
@@ -101,18 +105,19 @@ def claim_next_task(run_id: UUID, lease: timedelta) -> MaintenanceTask | None:
         func.timezone('UTC', MaintenanceTask.started_at),
     )
     with session_maker(expire_on_commit=False) as session:
-        task = (
-            session.query(MaintenanceTask)
-            .filter(
-                or_(
-                    MaintenanceTask.status == MaintenanceTaskStatus.PENDING,
-                    and_(
-                        MaintenanceTask.status == MaintenanceTaskStatus.WORKING,
-                        claim_started < func.now() - lease,
-                    ),
-                )
+        query = session.query(MaintenanceTask).filter(
+            or_(
+                MaintenanceTask.status == MaintenanceTaskStatus.PENDING,
+                and_(
+                    MaintenanceTask.status == MaintenanceTaskStatus.WORKING,
+                    claim_started < func.now() - lease,
+                ),
             )
-            .order_by(MaintenanceTask.created_at, MaintenanceTask.id)
+        )
+        if processor_type is not None:
+            query = query.filter(MaintenanceTask.processor_type == processor_type)
+        task = (
+            query.order_by(MaintenanceTask.created_at, MaintenanceTask.id)
             .with_for_update(skip_locked=True)
             .first()
         )
@@ -163,12 +168,12 @@ def finish_task(
     return True
 
 
-async def run_tasks() -> int:
+async def run_tasks(processor_type: str | None = None) -> int:
     run_id = uuid4()
     lease = claim_lease()
     failed_task_count = 0
     while True:
-        task = claim_next_task(run_id, lease)
+        task = claim_next_task(run_id, lease, processor_type)
         if task is None:
             return failed_task_count
 

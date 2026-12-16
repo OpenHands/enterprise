@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoutesStub } from "react-router";
@@ -13,6 +13,7 @@ import translations from "#/i18n/translation.json";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { readImageFileAsDataUrl } from "#/utils/org/instance-logo";
 import { server } from "#/mocks/node";
+import * as ToastHandlers from "#/utils/custom-toast-handlers";
 
 // jsdom cannot decode images, so resizing the picked file is stubbed.
 vi.mock("#/utils/org/instance-logo", () => ({
@@ -578,8 +579,8 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_canvas_apps",
     },
     {
-      label: "Enable Sandbox Specs for Org Admins (beta)",
-      description: "Let Org Admins manage Sandbox Specs",
+      label: "Let Org Admins choose sandbox access (beta)",
+      description: "Let Org Admins choose sandbox access",
       testId: "super-admin-instance-enable-org-sandbox-specs",
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS",
       flagKey: "ENABLE_ORG_SANDBOX_SPECS",
@@ -734,6 +735,84 @@ describe("Super Admin Instance page", () => {
     },
   );
 
+  describe("categorized sections", () => {
+    it.each([
+      [
+        "super-admin-instance-section-general",
+        "SUPER_ADMIN$INSTANCE_SECTION_GENERAL",
+        ["super-admin-instance-setup-guide"],
+      ],
+      [
+        "super-admin-instance-section-people-access",
+        "SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS",
+        [
+          "super-admin-instance-enable-service-accounts",
+          "super-admin-instance-enable-audit-log",
+        ],
+      ],
+      [
+        "super-admin-instance-section-models-agents",
+        "SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS",
+        ["super-admin-instance-enable-agent-profiles"],
+      ],
+      [
+        "super-admin-instance-section-features-integrations",
+        "SUPER_ADMIN$INSTANCE_SECTION_FEATURES_INTEGRATIONS",
+        [
+          "super-admin-instance-enable-org-mcp-servers",
+          "super-admin-instance-enable-factories",
+          "super-admin-instance-enable-canvas-apps",
+          "super-admin-instance-enable-org-sandbox-specs",
+          "super-admin-instance-enable-secret-proxy",
+          "super-admin-instance-scope-github-repo-search",
+        ],
+      ],
+    ])(
+      "shows the %s heading over its controls",
+      async (sectionTestId, headingKey, controlTestIds) => {
+        // Arrange
+        vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+          createMockWebClientConfig(),
+        );
+
+        // Act
+        await renderInstancePage();
+
+        // Assert
+        const section = screen.getByRole("region", { name: headingKey });
+        expect(section).toHaveAttribute("data-testid", sectionTestId);
+        controlTestIds.forEach((controlTestId) =>
+          expect(
+            within(section).getByTestId(controlTestId),
+          ).toBeInTheDocument(),
+        );
+      },
+    );
+
+    it("puts the personal workspace switch under People & Access", async () => {
+      // Arrange
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        within(
+          screen.getByTestId("super-admin-instance-section-people-access"),
+        ).getByLabelText("SUPER_ADMIN$INSTANCE_AUTO_ORG"),
+      ).toBeInTheDocument();
+      expect(translations.SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS.en).toBe(
+        "People & Access",
+      );
+      expect(translations.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS.en).toBe(
+        "Models & Agent Defaults",
+      );
+    });
+  });
+
   it("turns on every Agent Profiles config flag when its switch is saved", async () => {
     // Arrange
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(
@@ -769,105 +848,22 @@ describe("Super Admin Instance page", () => {
     );
   });
 
-  describe("limits for the sandbox specs Org Admins manage", () => {
-    const LIMITS_URL = "/api/admin/org-sandbox-spec-limits";
-    const SAVED_LIMITS = {
-      max_specs: 3,
-      max_warm_instances: 2,
-      max_cpu: "4",
-      max_memory: "8Gi",
-      max_idle_seconds: 3600,
-    };
+  it("offers no org-created sandbox spec limits while Sandbox Access is on", async () => {
+    // Arrange: OHE-4441 took spec CRUD from Org Admins, so its limits went too.
+    const config = createMockWebClientConfig();
+    config.feature_flags.enable_org_sandbox_specs = true;
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
 
-    function mockOrgSandboxSpecsSwitch(enabled: boolean) {
-      const config = createMockWebClientConfig();
-      config.feature_flags.enable_org_sandbox_specs = enabled;
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
-      server.use(http.get(LIMITS_URL, () => HttpResponse.json(SAVED_LIMITS)));
-    }
+    // Act
+    await renderInstancePage();
 
-    it("shows the saved limits while the switch is on", async () => {
-      // Arrange
-      mockOrgSandboxSpecsSwitch(true);
-
-      // Act
-      await renderInstancePage();
-
-      // Assert
-      await screen.findByTestId("org-sandbox-spec-limits");
-      expect(
-        screen.getByTestId("org-sandbox-spec-limit-max-specs"),
-      ).toHaveValue("3");
-      expect(
-        screen.getByTestId("org-sandbox-spec-limit-max-memory"),
-      ).toHaveValue("8Gi");
-    });
-
-    it("hides the limits while the switch is off", async () => {
-      // Arrange
-      mockOrgSandboxSpecsSwitch(false);
-
-      // Act
-      await renderInstancePage();
-
-      // Assert: the form loads its limits first, so give it time to appear.
-      await expect(
-        screen.findByTestId("org-sandbox-spec-limits", {}, { timeout: 500 }),
-      ).rejects.toThrow();
-    });
-
-    it("saves the limits, with an emptied field as no limit", async () => {
-      // Arrange
-      mockOrgSandboxSpecsSwitch(true);
-      const putBodies: unknown[] = [];
-      server.use(
-        http.put(LIMITS_URL, async ({ request }) => {
-          const body = await request.json();
-          putBodies.push(body);
-          return HttpResponse.json(body);
-        }),
-      );
-      const user = userEvent.setup();
-      await renderInstancePage();
-      await screen.findByTestId("org-sandbox-spec-limits");
-
-      // Act
-      await user.clear(screen.getByTestId("org-sandbox-spec-limit-max-specs"));
-      await user.type(
-        screen.getByTestId("org-sandbox-spec-limit-max-specs"),
-        "1",
-      );
-      await user.clear(screen.getByTestId("org-sandbox-spec-limit-max-cpu"));
-      await user.click(screen.getByTestId("org-sandbox-spec-limits-submit"));
-
-      // Assert
-      await waitFor(() =>
-        expect(putBodies).toEqual([
-          { ...SAVED_LIMITS, max_specs: 1, max_cpu: null },
-        ]),
-      );
-    });
-
-    it("does not save a limit that is not a whole number", async () => {
-      // Arrange
-      mockOrgSandboxSpecsSwitch(true);
-      const user = userEvent.setup();
-      await renderInstancePage();
-      await screen.findByTestId("org-sandbox-spec-limits");
-
-      // Act
-      await user.type(
-        screen.getByTestId("org-sandbox-spec-limit-max-warm-instances"),
-        ".5",
-      );
-
-      // Assert
-      expect(
-        screen.getByText("SUPER_ADMIN$SANDBOX_SPEC_INTEGER_INVALID"),
-      ).toBeInTheDocument();
-      expect(
-        screen.getByTestId("org-sandbox-spec-limits-submit"),
-      ).toBeDisabled();
-    });
+    // Assert
+    await screen.findByTestId("super-admin-instance-enable-org-sandbox-specs");
+    expect(
+      screen.queryByTestId("org-sandbox-spec-limits"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT"),
+    ).toBeInTheDocument();
   });
 });
