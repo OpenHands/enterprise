@@ -24,9 +24,9 @@ identity on ``name``.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any, Final, Self, TypeAlias
+from typing import Annotated, Any, Final, Self, TypeAlias
 from uuid import UUID
 
 from pydantic import (
@@ -55,6 +55,39 @@ from openhands.sdk.profiles.agent_profile_store import canonical_profile_name
 MAX_AGENT_PROFILES: Final[int] = 50
 
 _AgentProfile: TypeAlias = OpenHandsAgentProfile | ACPAgentProfile
+
+
+class CloudOpenHandsAgentProfile(OpenHandsAgentProfile):
+    skill_refs: list[Annotated[str, Field(min_length=1, max_length=512)]] | None = (
+        Field(default=None, max_length=100, exclude_if=lambda refs: refs is None)
+    )
+
+
+CloudAgentProfile: TypeAlias = Annotated[
+    CloudOpenHandsAgentProfile | ACPAgentProfile, Field(discriminator='agent_kind')
+]
+
+
+def validate_cloud_agent_profile(
+    data: Any,
+) -> CloudOpenHandsAgentProfile | ACPAgentProfile:
+    if isinstance(data, CloudOpenHandsAgentProfile):
+        return data
+    refs = None
+    if isinstance(data, Mapping):
+        data = dict(data)
+        refs = data.pop('skill_refs', None)
+    profile = validate_agent_profile(data)
+    if isinstance(profile, ACPAgentProfile):
+        if refs is not None:
+            raise ValueError('Selected skills require an OpenHands profile')
+        return profile
+    # Delegate SDK profile migration before validating the Cloud-owned extension.
+    return CloudOpenHandsAgentProfile.model_validate(
+        {**profile.model_dump(), 'skill_refs': refs}
+    )
+
+
 # Return-type aliases for the ``list`` / ``list_summaries`` Protocol methods:
 # the ``list()`` method shadows the ``list`` builtin in the class body, so a
 # bare ``list[...]`` return annotation resolves to the method under mypy.
@@ -99,7 +132,7 @@ class AgentProfiles(BaseModel):
             readable: dict[str, Any] = {}
             for key, raw in data['profiles'].items():
                 try:
-                    readable[key] = validate_agent_profile(raw)
+                    readable[key] = validate_cloud_agent_profile(raw)
                 except Exception as exc:  # noqa: BLE001 - schema drift is non-fatal
                     logger.warning(
                         'Skipping invalid agent profile %r: %s', key, type(exc).__name__

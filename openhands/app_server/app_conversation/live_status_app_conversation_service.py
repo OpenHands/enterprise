@@ -4528,6 +4528,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     )
                 )
 
+        skill_refs = getattr(user, 'active_agent_profile_skill_refs', None)
+
         # --- build AgentSettings and create agent ---------------------------
         resolved_context = user.agent_settings.agent_context or AgentContext()
         # When enterprise persistent memory is enabled, stamp load_memory=True
@@ -4544,6 +4546,22 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 registered_marketplaces
             ),
         }
+        if skill_refs is not None:
+            # Router construction reads global config, which imports this service.
+            from openhands.app_server.user.skills_router import resolve_profile_skills
+
+            agent_context_update.update(
+                skills=await resolve_profile_skills(
+                    skill_refs,
+                    self.user_context,
+                    registered_marketplaces or [],
+                    effective_disabled_skills(user, disabled_skills),
+                ),
+                registered_marketplaces=[],
+                load_public_skills=False,
+                load_user_skills=False,
+                load_project_skills=False,
+            )
         if getattr(user, 'enable_memory_context', False):
             agent_context_update['load_memory'] = True
         configured_agent_settings = user.agent_settings.model_copy(
@@ -4715,7 +4733,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
 
         # --- skills (require remote workspace) ------------------------------
-        if remote_workspace:
+        if skill_refs is None and remote_workspace:
             request = await self._load_skills_onto_request(
                 request,
                 sandbox,

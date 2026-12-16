@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -35,7 +36,17 @@ from openhands.app_server.integrations.provider import (
     ProviderType,
 )
 from openhands.app_server.integrations.service_types import Repository
-from openhands.app_server.settings.settings_models import MarketplaceRegistration
+from openhands.app_server.settings.marketplace_composition import (
+    resolve_registered_marketplaces,
+)
+from openhands.app_server.settings.profile_skill_catalog import (
+    ProfileSkillOption,
+    marketplace_skill_registration_id,
+)
+from openhands.app_server.settings.settings_models import (
+    MarketplaceRegistration,
+    MarketplaceScope,
+)
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils.bounded_git import (
     FileTooLargeError,
@@ -52,6 +63,7 @@ from openhands.app_server.utils.public_extension_policy import (
     instance_public_skills_enabled,
 )
 from openhands.sdk.marketplace import Marketplace
+from openhands.sdk.plugin.format import detect_format
 from openhands.sdk.plugin.format.claude_code import (
     PLUGIN_MANIFEST_DIRS,
     PLUGIN_MANIFEST_FILE,
@@ -62,6 +74,7 @@ from openhands.sdk.skills import (
     TaskTrigger,
     load_public_skills,
 )
+from openhands.sdk.skills.utils import find_skill_md
 
 router = APIRouter(prefix='/skills', tags=['Skills'], dependencies=get_dependencies())
 user_context_dependency = depends_user_context()
@@ -276,7 +289,7 @@ def _public_skill_info(skill: Skill) -> SkillInfo:
     )
 
 
-async def _load_global_skills() -> list[SkillInfo]:
+async def _load_instance_public_skills() -> list[Skill]:
     """The public skills conversations load, from the OpenHands/extensions repo.
 
     Uses the same loader, ref (``EXTENSIONS_REF``) and cached clone as the
@@ -293,7 +306,11 @@ async def _load_global_skills() -> list[SkillInfo]:
         return []
     if not skills:
         logger.warning('No public skills loaded from the extensions repository')
-    return [_public_skill_info(skill) for skill in skills]
+    return skills
+
+
+async def _load_global_skills() -> list[SkillInfo]:
+    return [_public_skill_info(skill) for skill in await _load_instance_public_skills()]
 
 
 def _manifest_entry_skill_names(
@@ -350,19 +367,10 @@ def _manifest_entry_skill_names(
     return names
 
 
-def _plain_repo_skills(repo_dir: Path, marketplace_name: str) -> list[SkillInfo]:
-    """Skills a conversation loads from a repository without a manifest.
-
-    Mirrors the agent-server's rule (``Marketplace.from_skills_dir`` in the SDK):
-    the ``<name>/SKILL.md`` folders in ``skills/`` and ``.skills/``, or, when
-    neither exists, those directly in ``repo_dir``, which is where a repository
-    path pointing at the skills folder lands. Loose markdown files are not
-    skills, and every path must resolve inside the clone.
-    """
+def _plain_repo_skill_files(repo_dir: Path) -> Iterable[Path]:
     root = repo_dir.resolve()
     search_dirs = [d for d in (root / 'skills', root / '.skills') if d.is_dir()]
 
-    skills: dict[str, SkillInfo] = {}
     for search_dir in search_dirs or [root]:
         for candidate in sorted(search_dir.iterdir()):
             if not candidate.is_dir() or not candidate.resolve().is_relative_to(root):
@@ -375,31 +383,44 @@ def _plain_repo_skills(repo_dir: Path, marketplace_name: str) -> list[SkillInfo]
                 ),
                 None,
             )
-            if skill_md is None or not skill_md.resolve().is_relative_to(root):
-                continue
-            try:
-                # Conversations skip a skill the SDK can't load, such as one with
-                # invalid frontmatter or an invalid .mcp.json, so the preview does too.
-                loaded = Skill.load(skill_md, strict=False)
-            except Exception as e:
-                logger.warning(f'Skipping skill {skill_md}: {e}')
-                continue
+            if skill_md is not None and skill_md.resolve().is_relative_to(root):
+                yield skill_md
 
-            fm = _parse_skill_frontmatter(skill_md)
-            fm = fm if isinstance(fm, dict) else {}
-            triggers = fm.get('triggers')
-            skills.setdefault(
-                loaded.name,
-                SkillInfo(
-                    name=loaded.name,
-                    type=str(fm.get('type', 'knowledge')),
-                    source=f'marketplace:{marketplace_name}',
-                    triggers=[str(t) for t in triggers]
-                    if isinstance(triggers, list)
-                    else None,
-                    description=loaded.description,
-                ),
-            )
+
+def _plain_repo_skills(repo_dir: Path, marketplace_name: str) -> list[SkillInfo]:
+    """Skills a conversation loads from a repository without a manifest.
+
+    Mirrors the agent-server's rule (``Marketplace.from_skills_dir`` in the SDK):
+    the ``<name>/SKILL.md`` folders in ``skills/`` and ``.skills/``, or, when
+    neither exists, those directly in ``repo_dir``, which is where a repository
+    path pointing at the skills folder lands. Loose markdown files are not
+    skills, and every path must resolve inside the clone.
+    """
+    skills: dict[str, SkillInfo] = {}
+    for skill_md in _plain_repo_skill_files(repo_dir):
+        try:
+            # Conversations skip a skill the SDK can't load, such as one with
+            # invalid frontmatter or an invalid .mcp.json, so the preview does too.
+            loaded = Skill.load(skill_md, strict=False)
+        except Exception as e:
+            logger.warning(f'Skipping skill {skill_md}: {e}')
+            continue
+
+        fm = _parse_skill_frontmatter(skill_md)
+        fm = fm if isinstance(fm, dict) else {}
+        triggers = fm.get('triggers')
+        skills.setdefault(
+            loaded.name,
+            SkillInfo(
+                name=loaded.name,
+                type=str(fm.get('type', 'knowledge')),
+                source=f'marketplace:{marketplace_name}',
+                triggers=[str(t) for t in triggers]
+                if isinstance(triggers, list)
+                else None,
+                description=loaded.description,
+            ),
+        )
     return list(skills.values())
 
 
@@ -819,6 +840,189 @@ def _cleanup_clone_dir(clone_dir: Path) -> None:
             shutil.rmtree(clone_dir)
     except Exception as e:
         logger.debug(f'Failed to clean up clone directory {clone_dir}: {e}')
+
+
+def _is_local_entry_source(source: object) -> bool:
+    return (
+        isinstance(source, str)
+        and bool(source)
+        and not source.startswith(('/', '~'))
+        and ':' not in source
+        and '..' not in PurePosixPath(source).parts
+    )
+
+
+def _profile_marketplace_skills(
+    clone_path: Path,
+) -> Iterable[tuple[str, Skill]]:
+    """Yield skills with their plugin identity before names are merged."""
+    root = clone_path.resolve()
+    try:
+        marketplace = Marketplace.load(root)
+    except FileNotFoundError:
+        for plain_skill_md in _plain_repo_skill_files(root):
+            try:
+                yield '', Skill.load(plain_skill_md, strict=False)
+            except Exception:
+                continue
+        return
+
+    # A manifest name must not select an additional entry with a different source.
+    skill_names = Counter(entry.name for entry in marketplace.skills)
+    for entry in marketplace.skills:
+        if skill_names[entry.name] != 1 or not _is_local_entry_source(entry.source):
+            continue
+        skill_dir = (root / entry.source).resolve()
+        if not skill_dir.is_relative_to(root):
+            continue
+        skill_md = find_skill_md(skill_dir)
+        if skill_md is None or not skill_md.resolve().is_relative_to(root):
+            continue
+        try:
+            standalone_skill = Skill.load(skill_md, strict=False)
+        except Exception:
+            continue
+        # An explicit standalone selection must match both names in the SDK.
+        if standalone_skill.name == entry.name:
+            yield '', standalone_skill
+
+    plugin_names = Counter(plugin.name for plugin in marketplace.plugins)
+    for plugin in marketplace.plugins:
+        if (
+            not plugin.name
+            or ':' in plugin.name
+            or plugin_names[plugin.name] != 1
+            or not _is_local_entry_source(plugin.source)
+        ):
+            continue
+        source, _, _ = marketplace.resolve_plugin_source(plugin)
+        plugin_dir = Path(source).resolve()
+        if not plugin_dir.is_relative_to(root) or not plugin_dir.is_dir():
+            continue
+        try:
+            plugin_format = detect_format(plugin_dir)
+            plugin_format.load_manifest(plugin_dir)
+            # Do not load plugin hooks, commands, agents, or MCP config.
+            plugin_skills = plugin_format.load_skills(plugin_dir)
+        except Exception:
+            continue
+        for plugin_skill in plugin_skills:
+            yield plugin.name, plugin_skill
+
+
+async def _profile_marketplace_skill_entries(
+    marketplace: MarketplaceRegistration, user_context: UserContext
+) -> list[tuple[ProfileSkillOption, Skill]]:
+    scope = marketplace.scope
+    if scope is None or not is_agent_server_repository_source(marketplace.source):
+        # Sandbox-local marketplaces are not readable from this server.
+        return []
+    clone_path, error = await _clone_marketplace_repo(marketplace, user_context)
+    if error or clone_path is None:
+        return []
+    try:
+        registration_id = marketplace_skill_registration_id(marketplace)
+        return [
+            (
+                ProfileSkillOption(
+                    id=f'marketplace:{registration_id}:{plugin}:{skill.name}',
+                    name=skill.name,
+                    description=skill.description,
+                    source=f'marketplace:{marketplace.name}',
+                    scope=scope,
+                ),
+                skill,
+            )
+            for plugin, skill in _profile_marketplace_skills(clone_path)
+            if skill.name and ':' not in skill.name
+        ]
+    except Exception as e:
+        # A malformed marketplace must not suppress other catalog entries, and
+        # the preview's diagnostics may contain provider/repository details.
+        logger.warning(
+            'Could not read profile marketplace metadata (%s)', type(e).__name__
+        )
+        return []
+    finally:
+        # The guarded fetch returns the selected subpath, not the temp root.
+        root = clone_path
+        for _ in Path(marketplace.repo_path or '').parts:
+            root = root.parent
+        _cleanup_clone_dir(root)
+
+
+async def list_profile_skill_options(
+    user_context: UserContext,
+) -> list[ProfileSkillOption]:
+    """Catalog of the caller's public skills and authorized registered marketplaces."""
+    options = [
+        ProfileSkillOption(
+            id=f'public:{skill.name}',
+            name=skill.name,
+            description=skill.description,
+            source='public',
+            scope=MarketplaceScope.INSTANCE,
+        )
+        for skill in await _load_global_skills()
+        if skill.name and ':' not in skill.name
+    ]
+    user = await user_context.get_user_info()
+    marketplaces = await resolve_registered_marketplaces(user_context, user)
+    for marketplace in marketplaces or []:
+        options.extend(
+            option
+            for option, _ in await _profile_marketplace_skill_entries(
+                marketplace, user_context
+            )
+        )
+    unique_options = {option.id: option for option in options}
+    return sorted(unique_options.values(), key=lambda item: (item.name, item.id))
+
+
+async def resolve_profile_skills(
+    refs: list[str],
+    user_context: UserContext,
+    marketplaces: list[MarketplaceRegistration],
+    disabled_skills: list[str],
+) -> list[Skill]:
+    requested = set(refs)
+    if not requested:
+        return []
+    resolved: dict[str, Skill] = {}
+    if any(ref.startswith('public:') for ref in requested):
+        for skill in await _load_instance_public_skills():
+            ref = f'public:{skill.name}'
+            if ref in requested:
+                resolved.setdefault(ref, skill)
+    registration_ids = {
+        parts[1]
+        for ref in requested
+        if len(parts := ref.split(':')) == 4 and parts[0] == 'marketplace'
+    }
+    for marketplace in marketplaces:
+        if marketplace_skill_registration_id(marketplace) not in registration_ids:
+            continue
+        for option, skill in await _profile_marketplace_skill_entries(
+            marketplace, user_context
+        ):
+            if option.id in requested:
+                resolved.setdefault(option.id, skill)
+
+    seen = set(disabled_skills)
+    seeded: list[Skill] = []
+    for ref in refs:
+        match = resolved.get(ref)
+        if match is None or match.name in seen:
+            continue
+        seen.add(match.name)
+        # These definitions cross into a different filesystem. Never send local
+        # paths or enable MCP tools bundled with a skill as part of seeding.
+        seeded.append(
+            match.model_copy(
+                update={'source': None, 'resources': None, 'mcp_tools': None}
+            )
+        )
+    return seeded
 
 
 @router.post(

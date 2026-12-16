@@ -28,6 +28,7 @@ from openhands.app_server.settings.agent_profiles import (
     AgentProfiles,
 )
 from openhands.app_server.settings.llm_profiles import LLMProfiles
+from openhands.app_server.settings.profile_skill_catalog import ProfileSkillOption
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     Settings,
@@ -1008,7 +1009,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        resolved_id = result.profile_id
         assert resolved_id == pid
 
     def test_stale_pointer_rejects_the_launch(self):
@@ -1034,7 +1035,9 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, resolved_id, revision, _refs, _sandbox, _grouping = result
+        dump = result.settings
+        resolved_id = result.profile_id
+        revision = result.revision
         assert resolved_id == pid
         assert revision == 0
         assert dump['agent_kind'] == 'openhands'
@@ -1069,7 +1072,7 @@ class TestResolveActiveAgentProfile:
         )
 
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump = result.settings
         assert set(dump['mcp_config']) == {'shttp'}
         assert dump['mcp_config']['shttp']['auth'] == {
             'strategy': 'bearer',
@@ -1111,7 +1114,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump = result.settings
         assert dump['llm']['model'] == 'openhands/claude-opus-5'
         assert dump['llm'].get('base_url') is None
 
@@ -1128,7 +1131,7 @@ class TestResolveActiveAgentProfile:
             org, member, {}, None, override_agent_profile_id=pid
         )
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        resolved_id = result.profile_id
         assert resolved_id == pid
 
     def test_skips_a_grouping_strategy_the_deployment_no_longer_knows(self):
@@ -1939,7 +1942,7 @@ class TestProfileSecretScope:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, _id, _revision, refs, _sandbox, _grouping = result
+        refs = result.secret_refs
         assert refs == ['DATADOG_API_KEY']
 
 
@@ -1966,7 +1969,10 @@ class TestPersonalProfileLaunch:
         org, member, pid = self._personal()
         result = self._store()._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        settings, resolved_id, revision, refs, _sandbox, _grouping = result
+        settings = result.settings
+        resolved_id = result.profile_id
+        revision = result.revision
+        refs = result.secret_refs
         assert (resolved_id, revision, refs) == (pid, 0, ['allowed'])
         assert settings['tools'] == []
         assert settings['llm']['model'] == 'gpt-4o'
@@ -2393,10 +2399,49 @@ class TestOrgMcpServerListings:
             with pytest.raises(ValueError, match='resolved Agent-Profile'):
                 await store.store(settings)
 
-    @pytest.mark.asyncio
-    async def test_launch_options_list_personal_and_org_resources(
-        self, async_session_maker, patch_agent_routes, monkeypatch
+    @pytest.mark.parametrize(
+        'flag, scope, detail',
+        [
+            ('false', 'personal', 'not enabled'),
+            ('true', 'org', 'only supported for personal'),
+        ],
+    )
+    @pytest.mark.parametrize('skill_refs', [[], ['public:review']])
+    async def test_skill_refs_save_guard(
+        self, monkeypatch, flag, scope, detail, skill_refs
     ):
+        monkeypatch.setenv('ENABLE_AGENT_PROFILE_SKILL_ALLOWLIST', flag)
+        with pytest.raises(HTTPException) as exc:
+            await save_agent_profile(
+                name='reviewer',
+                body={'llm_profile_ref': 'Default', 'skill_refs': skill_refs},
+                scope=scope,
+                effective_org_id=ORG_ID,
+                user_id=str(USER_ID),
+            )
+        assert exc.value.status_code == 422
+        assert detail in exc.value.detail
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('skill_selection', [False, True])
+    async def test_launch_options_list_personal_and_org_resources(
+        self, async_session_maker, patch_agent_routes, monkeypatch, skill_selection
+    ):
+        monkeypatch.setenv(
+            'ENABLE_AGENT_PROFILE_SKILL_ALLOWLIST', str(int(skill_selection))
+        )
+        skill = ProfileSkillOption(
+            id='public:review',
+            name='review',
+            description='Reviewer',
+            source='public',
+            scope='instance',
+        )
+        catalog = AsyncMock(return_value=[skill])
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.list_profile_skill_options', catalog
+        )
+        user_context = MagicMock()
         org_id = patch_agent_routes
         uid = str(USER_ID)
         await _set_org_mcp_servers(async_session_maker, org_id, ORG_LISTINGS)
@@ -2447,9 +2492,27 @@ class TestOrgMcpServerListings:
         )
 
         options = await get_agent_profile_launch_options(
-            effective_org_id=org_id, user_id=uid, settings=settings
+            effective_org_id=org_id,
+            user_id=uid,
+            settings=settings,
+            user_context=user_context,
         )
 
+        assert options.capabilities.can_select_skills is skill_selection
+        if skill_selection:
+            catalog.assert_awaited_once_with(user_context)
+            assert options.model_dump(mode='json')['skills'] == [
+                {
+                    'id': 'public:review',
+                    'name': 'review',
+                    'description': 'Reviewer',
+                    'source': 'public',
+                    'scope': 'instance',
+                }
+            ]
+        else:
+            catalog.assert_not_called()
+            assert options.skills == []
         assert sorted((p.name, p.scope, p.editable) for p in options.llm_profiles) == [
             ('Default', 'org', False),
             ('Team Claude', 'org', False),

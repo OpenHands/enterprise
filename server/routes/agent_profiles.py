@@ -70,11 +70,20 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openhands.app_server.config import depends_sandbox_spec_service
+from openhands.app_server.config import (
+    depends_sandbox_spec_service,
+    depends_user_context,
+)
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
 from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
+    CloudAgentProfile,
+    validate_cloud_agent_profile,
+)
+from openhands.app_server.settings.profile_skill_catalog import (
+    ProfileSkillOption,
+    agent_profile_skill_allowlist_enabled,
 )
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
@@ -82,6 +91,8 @@ from openhands.app_server.settings.settings_models import (
     canonical_sandbox_grouping_strategy,
     normalize_member_agent_settings_diff,
 )
+from openhands.app_server.user.skills_router import list_profile_skill_options
+from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user_auth import (
     get_user_id,
     get_user_settings,
@@ -97,7 +108,6 @@ from openhands.sdk.profiles import (
     build_seed_profile,
     safe_validation_error_detail,
     save_profile_preserving_identity,
-    validate_agent_profile,
 )
 from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
 from openhands.sdk.settings import apply_agent_settings_diff
@@ -136,6 +146,7 @@ from storage.saas_secrets_store import SaasSecretsStore
 
 router = APIRouter(prefix='/api/agent-profiles', tags=['Agent Profiles'])
 sandbox_spec_service_dependency = depends_sandbox_spec_service()
+user_context_dependency = depends_user_context()
 
 ProfileName = Annotated[
     str, Path(min_length=1, max_length=64, pattern=PROFILE_NAME_PATTERN)
@@ -197,7 +208,7 @@ class AgentProfileDetailResponse(BaseModel):
     # The stored profile, secret-free at rest. Typed as the SDK discriminated
     # union (not ``dict``) so the OpenAPI schema matches the ``AgentProfile``
     # the ts-client consumes.
-    profile: AgentProfile
+    profile: CloudAgentProfile
     scope: AgentProfileScope = 'org'
 
 
@@ -240,12 +251,14 @@ class AgentProfileLaunchOptionsCapabilities(BaseModel):
     can_create_personal_llm_profiles: bool = True
     can_create_personal_mcp_servers: bool = True
     can_create_personal_secrets: bool = True
+    can_select_skills: bool = False
 
 
 class AgentProfileLaunchOptionsResponse(BaseModel):
     llm_profiles: list[LaunchLlmProfileOption]
     mcp_servers: list[LaunchMcpServerOption]
     secrets: list[LaunchSecretOption]
+    skills: list[ProfileSkillOption] = Field(default_factory=list)
     capabilities: AgentProfileLaunchOptionsCapabilities = Field(
         default_factory=AgentProfileLaunchOptionsCapabilities
     )
@@ -737,7 +750,7 @@ def _with_canonical_sandbox_grouping_strategy(profile: AgentProfile) -> AgentPro
 
 def _validate_profile_body(name: str, body: dict[str, Any]) -> AgentProfile:
     try:
-        return validate_agent_profile({**body, 'name': name})
+        return validate_cloud_agent_profile({**body, 'name': name})
     except ValidationError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -853,6 +866,7 @@ async def get_agent_profile_launch_options(
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
     user_id: str = Depends(require_permission(Permission.VIEW_ORG_SETTINGS)),
     settings: Settings | None = Depends(get_user_settings),
+    user_context: UserContext = user_context_dependency,
 ) -> AgentProfileLaunchOptionsResponse:
     """Return the resources a personal Agent Profile may reference at launch.
 
@@ -942,8 +956,16 @@ async def get_agent_profile_launch_options(
         for secret in shared_secrets
     )
 
+    can_select_skills = agent_profile_skill_allowlist_enabled()
+    skills = await list_profile_skill_options(user_context) if can_select_skills else []
     return AgentProfileLaunchOptionsResponse(
-        llm_profiles=llm_profiles, mcp_servers=mcp_servers, secrets=secrets
+        llm_profiles=llm_profiles,
+        mcp_servers=mcp_servers,
+        secrets=secrets,
+        skills=skills,
+        capabilities=AgentProfileLaunchOptionsCapabilities(
+            can_select_skills=can_select_skills
+        ),
     )
 
 
@@ -997,7 +1019,9 @@ async def get_agent_profile(
     """
     org, member = await _get_org_and_member(effective_org_id, user_id)
     profile, found_scope = _load_named_profile(scope, org, member, name)
-    return AgentProfileDetailResponse(name=name, profile=profile, scope=found_scope)
+    return AgentProfileDetailResponse(
+        name=name, profile=validate_cloud_agent_profile(profile), scope=found_scope
+    )
 
 
 @router.post(
@@ -1028,6 +1052,18 @@ async def save_agent_profile(
     ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value.
     A retired sharing strategy is saved as ``GROUP_BY_NEWEST``.
     """
+    if body.get('skill_refs') is not None:
+        if not agent_profile_skill_allowlist_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='Agent profile skill selection is not enabled',
+            )
+        if scope != 'personal':
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='Skill selection is only supported for personal agent profiles',
+            )
+
     # Validation needs no row lock, and the secret-name lookup opens its own
     # session, so both run before the collection is locked.
     profile = _validate_profile_body(name, body)
