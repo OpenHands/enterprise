@@ -4,6 +4,9 @@ services:
   # All traffic comes through the https service, so the proxy service is not published on the host.
   proxy:
     ports: !reset []
+    # The proxy keeps the caller's address that the https service forwards.
+    environment:
+      TRUSTED_PROXIES: private_ranges
 
   https:
     image: caddy:2
