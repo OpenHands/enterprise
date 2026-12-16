@@ -648,6 +648,83 @@ async def test_start_app_conversation_closes_resources_on_failure():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('service_key', 'authorization', 'code'),
+    [
+        # The service key with the bearer of another run.
+        ('test-key', 'Bearer key-of-another-run', status.HTTP_403_FORBIDDEN),
+        # The run's own bearer without the service key.
+        (None, 'Bearer key-of-this-run', status.HTTP_401_UNAUTHORIZED),
+        # A user or service account API key in place of the service key.
+        ('sk-oh-account-key', 'Bearer key-of-this-run', status.HTTP_401_UNAUTHORIZED),
+    ],
+)
+async def test_brokered_automation_launch_needs_the_service_key_and_its_run_bearer(
+    service_key, authorization, code
+):
+    from openhands.app_server.app_conversation.app_conversation_models import (
+        BrokeredAutomationStart,
+        ConversationTrigger,
+        GitLabBrokerRequest,
+    )
+    from openhands.app_server.app_conversation.live_status_app_conversation_service import (
+        LiveStatusAppConversationService,
+    )
+
+    service = MagicMock(spec=LiveStatusAppConversationService)
+    user_context = MagicMock()
+    user_context.get_user_id = AsyncMock(return_value=str(uuid4()))
+    headers = {'Authorization': authorization}
+    if service_key is not None:
+        headers['X-Service-API-Key'] = service_key
+    request = SimpleNamespace(
+        state=SimpleNamespace(),
+        url=SimpleNamespace(path='/api/v1/app-conversations/brokered-automation'),
+        headers=headers,
+    )
+    start_request = AppConversationStartRequest(
+        trigger=ConversationTrigger.AUTOMATION,
+        gitlab_broker=GitLabBrokerRequest(project='group/project'),
+        brokered_automation=BrokeredAutomationStart(
+            run_id=uuid4(), project_id=1, host='gitlab.example.com'
+        ),
+    )
+    session = MagicMock()
+    session.begin = MagicMock(return_value=AsyncMock())
+    session_cm = AsyncMock()
+    session_cm.__aenter__.return_value = session
+
+    with (
+        patch('server.routes.service.AUTOMATIONS_SERVICE_KEY', 'test-key'),
+        patch(
+            'openhands.app_server.sandbox.sandbox_store.get_credential_org_id',
+            new=AsyncMock(return_value=uuid4()),
+        ),
+        patch(
+            'server.gitlab_relay.automation_attempt.a_session_maker',
+            new=MagicMock(return_value=session_cm),
+        ),
+        patch(
+            'server.gitlab_relay.automation_attempt.require_active_attempt',
+            new=AsyncMock(return_value=SimpleNamespace(key='key-of-this-run')),
+        ),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await start_app_conversation(
+                request,
+                start_request,
+                user_context,
+                MagicMock(),
+                AsyncMock(),
+                AsyncMock(),
+                service,
+            )
+
+    assert exc_info.value.status_code == code
+    service.start_app_conversation.assert_not_called()
+
+
+@pytest.mark.asyncio
 class TestBatchGetAppConversations:
     """Test suite for batch_get_app_conversations endpoint."""
 

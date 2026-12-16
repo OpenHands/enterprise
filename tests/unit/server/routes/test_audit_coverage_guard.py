@@ -259,6 +259,7 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('PATCH', '/integration/bitbucket-dc/webhook-id'): _PHASE_7,
     ('POST', '/api/v1/app-conversations'): _CONVERSATION,
     ('POST', '/api/v1/app-conversations/stream-start'): _CONVERSATION,
+    ('POST', '/api/v1/app-conversations/brokered-automation'): _CONVERSATION,
     ('PATCH', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
     ('DELETE', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
     ('POST', '/api/v1/app-conversations/{conversation_id}/mcp'): _CONVERSATION,
@@ -354,6 +355,18 @@ EXEMPT: dict[tuple[str, str], str] = {
         '/api/service/users/{user_id}/orgs/{org_id}/api-keys/{key_name}',
     ): _SERVICE,
     ('POST', '/api/service/users/{user_id}/orgs/{org_id}/secret-lookups'): _SERVICE,
+    (
+        'POST',
+        '/api/service/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/authorization',
+    ): _SERVICE,
+    (
+        'DELETE',
+        '/api/service/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/authorization',
+    ): _SERVICE,
+    (
+        'DELETE',
+        '/api/service/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/sandbox',
+    ): _SERVICE,
     ('POST', '/api/service/orgs/{org_id}/factories/{factory_id}/deleted'): _SERVICE,
     ('POST', '/api/service/worklog/entries'): _SERVICE,
     ('POST', '/api/service/worklog/{worklog}/entries'): _SERVICE,
