@@ -12,6 +12,7 @@ tested where the route is tested.
 import json
 
 from server.services.audit_service import (
+    AUDIT_LOG_RETENTION_UPDATED,
     ORG_SECRET_CREATED,
     ORG_SECRET_DELETED,
     ORG_SECRET_UPDATED,
@@ -33,6 +34,7 @@ AUDITED: dict[tuple[str, str], str] = {
     ('POST', '/api/admin/proxy-allowlist'): PROXY_ALLOWLIST_CREATED,
     ('PUT', '/api/admin/proxy-allowlist/{entry_id}'): PROXY_ALLOWLIST_UPDATED,
     ('DELETE', '/api/admin/proxy-allowlist/{entry_id}'): PROXY_ALLOWLIST_DELETED,
+    ('PUT', '/api/admin/audit-log-retention'): AUDIT_LOG_RETENTION_UPDATED,
 }
 
 # Not recorded yet. The ticket in the reason adds the events, and that change
