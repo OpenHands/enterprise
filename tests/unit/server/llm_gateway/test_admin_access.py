@@ -1,6 +1,7 @@
 """Who may call the LLM gateway admin API.
 
-Org owners and admins, signed in or with an ``org_admin`` API key. Refused even for
+Nobody while CUSTOMER_GATEWAY_ENABLED is off: every caller gets 404. When it is on,
+org owners and admins, signed in or with an ``org_admin`` API key. Refused even for
 an admin: a full-access key (every sandbox holds its owner's), a key with another
 access level, a sandbox session key and auth derived from a sandbox. Neither of the
 last can mint an ``org_admin`` key through ``POST /api/keys`` instead. API keys go
@@ -26,9 +27,12 @@ from server.auth.saas_user_auth import SaasUserAuth
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_access import require_llm_gateway_admin
 from server.routes import api_keys
+from server.routes.org_models import MeResponse
 from storage.api_key import ApiKey
 from storage.api_key_store import ApiKeyStore
 from storage.gateway_config import StoredGatewayConfig
+from storage.org_member import OrgMember
+from storage.role import Role
 from tests.unit.server.llm_gateway.conftest import GATEWAY_CONFIG
 
 ROUTE = '/api/organizations/{org_id}/llm-gateway'
@@ -250,3 +254,60 @@ async def test_a_signed_in_admin_mints_an_org_admin_key_that_administers(
     response = await _put(org, {'Authorization': f'Bearer {key}'})
     assert response.status_code == 200, response.text
     assert _saved_by(session_maker, org.id).startswith(f'user:{org.admin} via api-key:')
+
+
+@pytest.mark.parametrize(
+    'caller', ['owner', 'admin', 'member', 'org_admin key', 'no credentials']
+)
+async def test_with_the_flag_off_every_caller_gets_404_and_nothing_is_written(
+    org, session_maker, monkeypatch, caller
+):
+    """On SaaS every user is the admin of a personal org: the API must not exist there."""
+    headers, preset_auth = {}, None
+    if caller == 'org_admin key':
+        headers = {'Authorization': f'Bearer {await _key(org, org.admin, "org_admin")}'}
+    elif caller != 'no credentials':
+        preset_auth = _session(getattr(org, caller))
+    monkeypatch.delenv('CUSTOMER_GATEWAY_ENABLED')
+    response = await _put(org, headers, preset_auth)
+    assert response.status_code == 404, response.text
+    assert _saved_by(session_maker, org.id) is None
+
+
+@pytest.mark.parametrize('flag_on', [True, False])
+def test_me_lists_manage_llm_gateway_only_with_the_flag_on(
+    org, session_maker, monkeypatch, flag_on
+):
+    if not flag_on:
+        monkeypatch.delenv('CUSTOMER_GATEWAY_ENABLED')
+    with session_maker() as s:
+        member = s.execute(
+            select(OrgMember).where(
+                OrgMember.org_id == org.id, OrgMember.user_id == org.owner
+            )
+        ).scalar_one()
+        me = MeResponse.from_org_member(
+            member, s.get(Role, member.role_id), 'owner@example.com'
+        )
+    assert ('manage_llm_gateway' in me.permissions) is flag_on
+
+
+async def test_with_the_flag_off_a_full_access_key_still_cannot_mint_an_org_admin_key(
+    org, session_maker, monkeypatch
+):
+    """A key outlives the flag: one minted while it is off would administer once it is on."""
+    monkeypatch.delenv('CUSTOMER_GATEWAY_ENABLED')
+    key = await _key(org, org.admin, None)
+    response = await _mint(org, 'org_admin', {'Authorization': f'Bearer {key}'})
+    assert response.status_code == 403, response.text
+    assert 'signed-in session' in response.json()['detail']
+    assert _minted(session_maker, org.admin) == []
+
+
+async def test_with_the_flag_off_a_signed_in_admin_still_mints_an_org_admin_key(
+    org, session_maker, monkeypatch
+):
+    monkeypatch.delenv('CUSTOMER_GATEWAY_ENABLED')
+    response = await _mint(org, 'org_admin', preset_auth=_session(org.admin))
+    assert response.status_code == 200, response.text
+    assert _minted(session_maker, org.admin) == ['org_admin']

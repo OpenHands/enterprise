@@ -1,8 +1,7 @@
 """Operator CLI for the LLM gateway (run inside the app image with its DB/encryption config).
 
-The admin API at /api/organizations/{org_id}/llm-gateway is the supported path. This
-CLI calls the same service (server.llm_gateway.admin_service) and is kept for
-operators. Keys are read from stdin, never argv.
+Calls the shared service (server.llm_gateway.admin_service). Keys are read from stdin,
+never argv.
 
   python -m server.customer_gateway.cli set-org --org ORG --gateway-id ID --profile-file F [--disable]
   python -m server.customer_gateway.cli set-key --org ORG --user USER --models a,b  < key
@@ -25,11 +24,6 @@ from uuid import UUID
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_service import GatewayAdminError
 
-NOTICE = (
-    'Notice: the LLM gateway admin API, /api/organizations/{org_id}/llm-gateway, '
-    'is the supported way to manage the gateway. This CLI calls the same service.'
-)
-
 
 def _actor() -> str:
     return 'operator-cli:' + os.environ.get(
@@ -38,7 +32,7 @@ def _actor() -> str:
 
 
 async def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog='customer_gateway', epilog=NOTICE)
+    ap = argparse.ArgumentParser(prog='customer_gateway')
     sub = ap.add_subparsers(dest='cmd', required=True)
     o = sub.add_parser('set-org')
     o.add_argument('--org', type=UUID, required=True)
@@ -56,7 +50,6 @@ async def main(argv: list[str]) -> int:
     st = sub.add_parser('status')
     st.add_argument('--org', type=UUID, required=True)
     a = ap.parse_args(argv)
-    print(NOTICE, file=sys.stderr)
     try:
         if a.cmd == 'set-org':
             with open(a.profile_file) as f:

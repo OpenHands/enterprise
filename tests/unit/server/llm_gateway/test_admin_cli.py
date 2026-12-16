@@ -21,7 +21,7 @@ def run(monkeypatch, capsys):
         monkeypatch.setattr(cli.sys, 'stdin', io.StringIO(stdin))
         assert await cli.main(list(argv)) == 0
         out, err = capsys.readouterr()
-        assert err.strip() == cli.NOTICE
+        assert err == ''
         return json.loads(out)
 
     return _run
