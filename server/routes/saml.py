@@ -73,7 +73,9 @@ from server.auth.provider_identity import (
     set_oauth_v2_cookie,
 )
 from server.auth.terms_of_service import has_accepted_current_tos
+from server.constants import ROLE_MEMBER
 from server.licensing.limits import UserLimitReachedError
+from server.services.audit_service import record_member_joined
 from server.utils.url_utils import get_web_url
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import SamlProviderDetails
@@ -469,13 +471,16 @@ async def saml_acs(request: Request, provider_id: int):
         return RedirectResponse(
             f'{web_url}/login?account_disabled=true', status_code=302
         )
-    await add_user_to_mapped_orgs(
+    joined_org_ids = await add_user_to_mapped_orgs(
         details.group_org_mappings, user_id, asserted_groups(attributes)
     )
 
     # Mirror oauth_v2_callback: derive accepted_tos from the user row and
     # detour through the TOS page when it hasn't been accepted yet.
     user = await UserStore.get_user_by_id(user_id)
+    if user:
+        for org_id in joined_org_ids:
+            await record_member_joined(request, user, org_id, ROLE_MEMBER)
     await UserStore.grant_super_admin_if_listed(user)
     has_accepted_tos = user is not None and has_accepted_current_tos(user.accepted_tos)
     redirect_url = relay_state.redirect_url or '/'

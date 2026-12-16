@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID, uuid4
 
@@ -546,6 +546,32 @@ def test_acs_adds_the_user_to_the_orgs_mapped_to_their_groups(client, jwt_svc):
     add_to_orgs.assert_awaited_once_with(
         GROUP_ORG_MAPPINGS, str(fake_user.id), ['Everyone', 'Platform']
     )
+
+
+def test_acs_records_each_org_joined_through_a_mapped_group(client, jwt_svc):
+    platform, operations = uuid4(), uuid4()
+
+    with (
+        patch.object(
+            saml,
+            'add_user_to_mapped_orgs',
+            new=AsyncMock(return_value=[platform, operations]),
+        ),
+        patch.object(saml, 'record_member_joined', new=AsyncMock()) as joined,
+    ):
+        response, _, fake_user = _acs_with_new_user(
+            client,
+            jwt_svc,
+            _group_mapped_provider(),
+            name_id='ext-1',
+            attributes=GROUPS_ATTRIBUTES,
+        )
+
+    assert response.status_code == 302
+    assert joined.await_args_list == [
+        call(ANY, fake_user, platform, 'member'),
+        call(ANY, fake_user, operations, 'member'),
+    ]
 
 
 def test_acs_does_not_add_a_disabled_user_to_mapped_orgs(client, jwt_svc):

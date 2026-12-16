@@ -26,7 +26,7 @@ from __future__ import annotations
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import jwt as pyjwt
@@ -52,6 +52,7 @@ from server.routes.idp import (
 )
 from server.routes.org_invitation_models import InvitationInvalidError
 from storage.auth_provider_details import PasswordProviderDetails
+from storage.default_org_service import MembershipOutcome
 from storage.instance_settings import InstanceSettings
 
 # Fixed id used in route-dispatch tests (``/oauth/{id}/login`` etc.) that
@@ -1073,7 +1074,7 @@ class TestIdpSignup:
             patch(
                 'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
                 new_callable=AsyncMock,
-                return_value=new_user,
+                return_value=(new_user, None, MembershipOutcome.UNCHANGED),
             ),
             patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
             patch('server.routes.idp._set_idp_cookie'),
@@ -1508,7 +1509,7 @@ class TestCompleteIdpLogin:
             patch(
                 'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
                 new_callable=AsyncMock,
-                return_value=mock_user,
+                return_value=(mock_user, None, MembershipOutcome.UNCHANGED),
             ),
             patch(
                 'server.routes.idp._track_idp_login',
@@ -1585,6 +1586,51 @@ class TestCompleteIdpLogin:
         mock_post_auth_redirect.assert_awaited_once()
         assert response.headers['location'] == 'http://testserver/'
         assert mock_set_cookie.call_args.kwargs['accepted_tos'] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('outcome', 'recorded'),
+        [
+            (MembershipOutcome.ADDED, [{'created': False}]),
+            (MembershipOutcome.CREATED, [{'created': True}]),
+            (MembershipOutcome.UNCHANGED, []),
+        ],
+    )
+    async def test_records_joining_or_creating_the_default_org_in_the_audit_log(
+        self, outcome, recorded
+    ):
+        mock_user = _mock_user(user_id=derive_idp_user_id('dev@example.com'))
+        request, org = MagicMock(), MagicMock()
+
+        with (
+            patch('server.routes.idp.UserStore.record_login', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
+                new_callable=AsyncMock,
+                return_value=(mock_user, org, outcome),
+            ),
+            patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
+            patch('server.routes.idp._set_idp_cookie'),
+            patch('server.routes.idp.get_web_url', return_value='http://testserver'),
+            patch(
+                'server.routes.idp._get_integrated_idp_provider',
+                new=AsyncMock(return_value=_fake_integrated_idp_provider()),
+            ),
+            patch(
+                'server.routes.idp.record_default_org_change', new_callable=AsyncMock
+            ) as mock_change,
+        ):
+            await idp._complete_idp_login(
+                request=request,
+                user=mock_user,
+                is_new_user=True,
+                email='dev@example.com',
+                redirect_url='',
+            )
+
+        assert mock_change.await_args_list == [
+            call(request, mock_user, org, **kwargs) for kwargs in recorded
+        ]
 
 
 # ── status endpoint ───────────────────────────────────────────────────────
@@ -3852,6 +3898,51 @@ class TestInviteAcceptLandsInOrg:
         mock_set_org.assert_not_awaited()
         assert mock_complete.call_args.kwargs['user'] is existing
 
+    def _follow_link(self, client, jwt_svc, *, existing_member):
+        """Follow an Admin role link to an org; return the user, the org id and
+        the audit log recorder."""
+        org_id = uuid.uuid4()
+        user = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+        )
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com', org_id=org_id, role='admin')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                self._org_membership_stores(existing_member=existing_member),
+                patch(
+                    'server.routes.idp.record_member_joined', new_callable=AsyncMock
+                ) as mock_joined,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+                self._post(client, token)
+        return user, org_id, mock_joined
+
+    def test_a_new_membership_is_recorded_in_the_audit_log(self, client, jwt_svc):
+        user, org_id, mock_joined = self._follow_link(
+            client, jwt_svc, existing_member=None
+        )
+
+        mock_joined.assert_awaited_once_with(ANY, user, org_id, 'admin')
+
+    def test_an_existing_member_records_nothing_in_the_audit_log(self, client, jwt_svc):
+        _, _, mock_joined = self._follow_link(
+            client, jwt_svc, existing_member=MagicMock()
+        )
+
+        mock_joined.assert_not_awaited()
+
 
 # ── organization invitations bridged into the sign-up form (OHE-3825) ───
 
@@ -4097,6 +4188,58 @@ class TestInviteAcceptFromOrgInvitation:
         mock_complete.assert_awaited_once()
         assert mock_complete.call_args.kwargs['user'] is refreshed
         assert mock_complete.call_args.kwargs['is_new_user'] is True
+
+    def test_the_accepted_invitation_is_recorded_in_the_audit_log(
+        self, client, jwt_svc
+    ):
+        new_user = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+        )
+        invitation = MagicMock(org_id=uuid.uuid4())
+
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', invitation_token='inv-token-123'
+            )
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_email',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.create_user',
+                    new_callable=AsyncMock,
+                    return_value=new_user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                patch(
+                    'server.routes.idp.OrgInvitationService.accept_invitation',
+                    new_callable=AsyncMock,
+                    return_value=invitation,
+                ),
+                patch(
+                    'server.routes.idp.record_invitation_accepted',
+                    new_callable=AsyncMock,
+                ) as mock_accepted,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+                self._post(client, token)
+
+        mock_accepted.assert_awaited_once_with(
+            ANY, str(new_user.id), invitation, signing_in=new_user
+        )
 
     def test_existing_account_is_sent_to_sign_in_without_password_reset(
         self, client, jwt_svc

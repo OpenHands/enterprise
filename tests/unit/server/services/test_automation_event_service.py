@@ -520,6 +520,7 @@ class TestOrgClaimCacheInvalidation:
             }
 
             await claim_git_organization(
+                http_request=MagicMock(),
                 org_id=org_id,
                 request=GitOrgClaimRequest(
                     provider='bitbucket_data_center', git_organization='PROJ'
@@ -564,7 +565,7 @@ class TestOrgClaimCacheInvalidation:
             assert redis.data == {'automation:org_claim:github:test-org': str(org_id)}
 
             await disconnect_git_organization(
-                org_id=org_id, claim_id=claim.id, user_id=user_id
+                request=MagicMock(), org_id=org_id, claim_id=claim.id, user_id=user_id
             )
             second = await service._resolve_org_context(
                 ProviderType.GITHUB, github_org_payload
@@ -607,7 +608,10 @@ class TestOrgClaimCacheInvalidation:
             assert before is not None and before.org_id == old_org_id
 
             await disconnect_git_organization(
-                org_id=old_org_id, claim_id=claim.id, user_id=old_admin_id
+                request=MagicMock(),
+                org_id=old_org_id,
+                claim_id=claim.id,
+                user_id=old_admin_id,
             )
             between = await service._resolve_org_context(
                 ProviderType.AZURE_DEVOPS, azure_devops_pr_payload
@@ -615,6 +619,7 @@ class TestOrgClaimCacheInvalidation:
             assert between is None
 
             await claim_git_organization(
+                http_request=MagicMock(),
                 org_id=new_org_id,
                 request=GitOrgClaimRequest(
                     provider='azure_devops', git_organization=' Fabrikam '

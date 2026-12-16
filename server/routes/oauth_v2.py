@@ -89,7 +89,9 @@ from server.auth.provider_identity import (
 from server.auth.saas_user_auth import _idp_token_host
 from server.auth.terms_of_service import has_accepted_current_tos
 from server.auth.token_manager import TokenManager
+from server.constants import ROLE_MEMBER
 from server.licensing.limits import UserLimitReachedError
+from server.services.audit_service import record_member_joined
 from server.services.automation_event_service import invalidate_user_id_cache
 from server.utils.url_utils import get_web_url
 from storage.auth_provider import AuthProvider
@@ -756,11 +758,15 @@ async def oauth_v2_callback(
             return RedirectResponse(
                 f'{web_url}/login?account_disabled=true', status_code=302
             )
-        await _add_user_to_mapped_orgs(
+        joined_org_ids = await _add_user_to_mapped_orgs(
             _oauth_details(provider).group_org_mappings,
             user_id,
             _asserted_groups(claims),
         )
+        member = await UserStore.get_user_by_id(user_id) if joined_org_ids else None
+        if member:
+            for org_id in joined_org_ids:
+                await record_member_joined(request, member, org_id, ROLE_MEMBER)
 
     token_store = OAuthTokenStore(
         user_id=uuid.UUID(user_id),

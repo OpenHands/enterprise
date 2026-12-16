@@ -62,6 +62,10 @@ from server.auth.user.user_authorizer import (
 )
 from server.constants import DEPLOYMENT_MODE, IS_FEATURE_ENV
 from server.licensing.limits import UserLimitReachedError
+from server.services.audit_service import (
+    record_default_org_change,
+    record_invitation_accepted,
+)
 from server.services.org_invitation_service import (
     EmailMismatchError,
     InvitationExpiredError,
@@ -77,7 +81,7 @@ from server.utils.rate_limit_utils import (
 from server.utils.url_utils import get_cookie_domain, get_cookie_samesite, get_web_url
 from storage.auth_provider_details import GIT_PROVIDER_TYPES
 from storage.database import a_session_maker
-from storage.default_org_service import DefaultOrgBootstrapService
+from storage.default_org_service import DefaultOrgBootstrapService, MembershipOutcome
 from storage.instance_settings import InstanceSettings
 from storage.legal_document_acceptance import LegalDocumentAcceptance
 from storage.role import Role
@@ -688,8 +692,11 @@ async def keycloak_callback(
                 },
             )
 
-            await OrgInvitationService.accept_invitation(
+            invitation = await OrgInvitationService.accept_invitation(
                 invitation_token, parse_uuid(user_id)
+            )
+            await record_invitation_accepted(
+                request, user_id, invitation, signing_in=user
             )
             logger.info(
                 'Invitation accepted during auth callback',
@@ -758,6 +765,10 @@ async def keycloak_callback(
         accepted_invitations = (
             await OrgInvitationService.accept_pending_invitations_for_user(user)
         )
+        for invitation in accepted_invitations:
+            await record_invitation_accepted(
+                request, user_id, invitation, signing_in=user
+            )
         if accepted_invitations:
             user = await UserStore.get_user_by_id(user_id) or user
     except Exception:
@@ -770,10 +781,17 @@ async def keycloak_callback(
         )
 
     try:
-        user = await DefaultOrgBootstrapService.apply_for_user(
+        user, default_org, outcome = await DefaultOrgBootstrapService.apply_for_user(
             user,
             is_new_user=is_new_user,
         )
+        if default_org and outcome is not MembershipOutcome.UNCHANGED:
+            await record_default_org_change(
+                request,
+                user,
+                default_org,
+                created=outcome is MembershipOutcome.CREATED,
+            )
     except Exception:
         logger.exception(
             'Unexpected error applying default organization bootstrap',
