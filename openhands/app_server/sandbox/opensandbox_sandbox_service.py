@@ -775,7 +775,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
         ),
     )
     max_num_sandboxes: int = Field(
-        default=10,
+        default_factory=lambda: int(os.getenv('OPENSANDBOX_MAX_NUM_SANDBOXES', '10')),
         description='Maximum number of sandboxes allowed to run simultaneously',
     )
     ready_timeout_seconds: int = Field(
@@ -791,9 +791,11 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
         description='Seconds between polls while waiting for a dormant agent server',
     )
     resume_timeout_seconds: int = Field(
-        default=600,
+        default_factory=lambda: int(
+            os.getenv('OPENSANDBOX_RESUME_TIMEOUT_SECONDS', '600')
+        ),
         description=(
-            'How long to wait for a paused sandbox to run again, and for a free '
+            'How long to wait for a paused sandbox to run again, or for a free '
             'slot when starting one.'
         ),
     )
