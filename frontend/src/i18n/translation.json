@@ -6170,23 +6170,6 @@
     "uk": "Блокує ці налаштування для учасників: вони не можуть вимкнути режим підтвердження або вибрати слабший аналізатор безпеки. Нові розмови починаються щонайменше з цією політикою. Розмови, що вже виконуються, оновлюються за можливості під час наступного відновлення пісочниці; політика розмови, що виконується, не заблокована.",
     "ca": "Bloqueja aquesta configuració per als membres: no poden desactivar el mode de confirmació ni triar un analitzador de seguretat més feble. Les converses noves comencen amb almenys aquesta política. Les converses en curs s'actualitzen en la mesura del possible quan el seu sandbox es reprèn la propera vegada; la política d'una conversa en curs no queda bloquejada."
   },
-  "SETTINGS$VERIFICATION_REQUIRE_CONFIRMATION_NEEDS_MODE": {
-    "en": "Turn on Confirmation mode to require it.",
-    "ja": "必須にするには確認モードをオンにしてください。",
-    "zh-CN": "请先开启确认模式才能要求确认。",
-    "zh-TW": "請先開啟確認模式才能要求確認。",
-    "ko-KR": "필수로 설정하려면 확인 모드를 켜세요.",
-    "no": "Slå på bekreftelsesmodus for å kreve den.",
-    "it": "Attiva la modalità di conferma per richiederla.",
-    "pt": "Ative o modo de confirmação para exigi-lo.",
-    "es": "Activa el modo de confirmación para requerirlo.",
-    "ar": "شغّل وضع التأكيد لجعله مطلوبًا.",
-    "fr": "Activez le mode de confirmation pour l'exiger.",
-    "tr": "Zorunlu kılmak için onay modunu açın.",
-    "de": "Aktivieren Sie den Bestätigungsmodus, um ihn zu erzwingen.",
-    "uk": "Увімкніть режим підтвердження, щоб зробити його обов'язковим.",
-    "ca": "Activa el mode de confirmació per requerir-lo."
-  },
   "SETTINGS$VERIFICATION_REQUIRED_BY_ORGANIZATION": {
     "en": "Required by your organization",
     "ja": "組織により必須",
