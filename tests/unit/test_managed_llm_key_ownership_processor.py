@@ -5,6 +5,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from openhands.sdk.llm.exceptions.types import LLMContextWindowTooSmallError
 from server.maintenance_task_processor.managed_llm_key_ownership_processor import (
     ManagedLlmKeyOwnershipProcessor,
     ManagedLlmKeyOwnershipTarget,
@@ -564,6 +565,57 @@ async def test_processor_skips_member_whose_litellm_team_is_missing(
     assert result['skipped'] == 1
     assert member.managed_llm_key_ownership_version == 0
     assert member.llm_api_key.get_secret_value() == 'stored-key'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('status_code', 'text'),
+    [(500, 'Unable to find team object'), (400, 'some other bad request')],
+    ids=['team_message_on_server_error', 'bad_request_for_another_reason'],
+)
+async def test_processor_fails_when_error_is_not_a_missing_team(
+    async_session_maker, status_code, text
+):
+    response = httpx.Response(
+        status_code,
+        text=text,
+        request=httpx.Request('POST', 'https://llm-proxy.test/key/generate'),
+    )
+    result, member = await _run_single_member_repair(
+        async_session_maker,
+        org_settings={'agent_kind': 'openhands', 'llm': {'model': 'openhands/m'}},
+        generate_key=AsyncMock(
+            side_effect=httpx.HTTPStatusError(
+                'error', request=response.request, response=response
+            )
+        ),
+    )
+
+    assert result['error_count'] == 1
+    assert result['skipped'] == 0
+    assert member.managed_llm_key_ownership_version == 0
+
+
+@pytest.mark.asyncio
+async def test_processor_skips_member_whose_model_context_window_is_too_small(
+    async_session_maker,
+):
+    generate_key = AsyncMock()
+    with patch.object(
+        ManagedLlmKeyOwnershipProcessor,
+        '_effective_managed_key_config',
+        side_effect=LLMContextWindowTooSmallError(4096, 16384),
+    ):
+        result, member = await _run_single_member_repair(
+            async_session_maker,
+            org_settings={'agent_kind': 'openhands', 'llm': {'model': 'openhands/m'}},
+            generate_key=generate_key,
+        )
+
+    assert result['error_count'] == 0
+    assert result['skipped'] == 1
+    generate_key.assert_not_awaited()
+    assert member.managed_llm_key_ownership_version == 0
 
 
 @pytest.mark.asyncio
