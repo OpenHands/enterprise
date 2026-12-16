@@ -137,9 +137,13 @@ from server.routes.org_invitation_models import (
     UserAlreadyMemberError,
 )
 from server.services.audit_service import (
+    AUTH_LOGIN_SUCCEEDED,
+    AUTH_PASSWORD_SET,
+    record_auth_event,
     record_default_org_change,
     record_invitation_accepted,
     record_member_joined,
+    record_sign_in_refused,
 )
 from server.services.integrated_idp_user_service import (
     IntegratedIdpUserConflictError,
@@ -725,6 +729,9 @@ async def idp_login(
 
     if not _email_permitted(provider, email_str):
         logger.info('idp:login_email_not_permitted', extra={'email': email_str})
+        await record_sign_in_refused(
+            request, provider.title, 'email_not_permitted', email=email_str
+        )
         return _form_redirect(
             web_url,
             mode='login',
@@ -740,11 +747,25 @@ async def idp_login(
         or not verify_password(password, user.password_hash)
     ):
         logger.info('idp:login_failed', extra={'email': email_str})
+        await record_sign_in_refused(
+            request,
+            provider.title,
+            'invalid_credentials',
+            user=user,
+            email=email_str,
+        )
         return _form_redirect(
             web_url,
             mode='login',
             error='invalid_credentials',
             redirect_url=redirect_url,
+        )
+
+    if user.is_disabled or user.deletion_pending:
+        # ``_complete_idp_login`` turns the account away. The refusal is
+        # recorded here, where the identity provider is at hand.
+        await record_sign_in_refused(
+            request, provider.title, 'account_disabled', user=user
         )
 
     return await _complete_idp_login(
@@ -893,6 +914,7 @@ async def idp_signup(
         is_new_user=is_new_user,
         email=email_str,
         redirect_url=redirect_url,
+        password_set=True,
     )
 
 
@@ -1169,6 +1191,7 @@ async def idp_invite_accept(
         is_new_user=is_new_user,
         email=email_str,
         redirect_url='',
+        password_set=True,
     )
 
 
@@ -1494,11 +1517,14 @@ async def _complete_idp_login(
     is_new_user: bool,
     email: str,
     redirect_url: str,
+    password_set: bool = False,
 ) -> RedirectResponse:
     """Finish a successful dev IDP login/sign-up: TOS, org, analytics, cookie.
 
     Shared by ``idp_login`` (existing account) and ``idp_signup``
     (brand-new account) so both end up with identical post-auth behavior.
+    Pass ``password_set`` when the request also set the user's password: the
+    audit log records that here, once the user's organization is final.
     """
     if user.is_disabled or user.deletion_pending:
         return RedirectResponse(
@@ -1592,6 +1618,11 @@ async def _complete_idp_login(
     logger.info(
         'idp:user_logged_in',
         extra={'user_id': user_id, 'is_new_user': is_new_user},
+    )
+    if password_set:
+        await record_auth_event(request, AUTH_PASSWORD_SET, user, signing_in=True)
+    await record_auth_event(
+        request, AUTH_LOGIN_SUCCEEDED, user, signing_in=True, provider=provider.title
     )
     return response
 
@@ -1717,6 +1748,7 @@ def _idp_password_router() -> APIRouter:
         await _set_password_hash(user_id, hash_password(body.new_password))
 
         logger.info('idp:password_set', extra={'user_id': user_id})
+        await record_auth_event(request, AUTH_PASSWORD_SET, user)
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={'message': 'Password updated'},
