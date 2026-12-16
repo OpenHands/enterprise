@@ -3,6 +3,7 @@
 from integrations.utils import (
     CONVERSATION_URL,
     HOST_URL,
+    get_jira_dc_not_connected_message,
     get_jira_dc_relink_message,
     get_session_expired_message,
     get_user_not_found_message,
@@ -135,6 +136,29 @@ class TestGetUserNotFoundMessage:
         result = get_user_not_found_message(None)
         assert not result.startswith('@')
         assert 'It looks like' in result
+
+
+class TestGetJiraDcNotConnectedMessage:
+    """Test cases for get_jira_dc_not_connected_message function."""
+
+    def test_message_with_display_name_uses_jira_wiki_link(self):
+        result = get_jira_dc_not_connected_message('Jane Doe')
+
+        assert result.startswith("Hi Jane Doe, your Jira account isn't connected")
+        assert f'[OpenHands Cloud|{HOST_URL}]' in result
+        assert 'Settings → Integrations' in result
+
+    def test_message_without_display_name_is_generic(self):
+        result = get_jira_dc_not_connected_message()
+
+        assert result.startswith("Your Jira account isn't connected")
+        assert f'[OpenHands Cloud|{HOST_URL}]' in result
+
+    def test_message_covers_a_user_with_no_account(self):
+        result = get_jira_dc_not_connected_message('Jane Doe')
+
+        assert 'If you have an OpenHands account, connect Jira' in result
+        assert "If you don't have one, sign up there first." in result
 
 
 class TestGetJiraDcRelinkMessage:

@@ -22,8 +22,11 @@ from openhands.app_server.sandbox.sandbox_store import (
     E2B_BACKEND,
     REMOTE_BACKEND,
     StoredSandbox,
+    generate_callback_key,
     get_stored_sandbox,
+    get_stored_sandbox_by_callback_key,
     get_stored_sandbox_by_session_api_key,
+    hash_callback_key,
     hash_session_api_key,
     search_stored_sandboxes,
 )
@@ -329,3 +332,91 @@ class TestSearch:
 
         assert [row.id for row in page.items] == ['sb-1']
         assert page.next_page_id is None
+
+
+class TestCallbackKey:
+    """The webhook key a sandbox presents is stored only as a hash."""
+
+    def test_keys_are_random_and_never_the_session_key_hash(self):
+        keys = {generate_callback_key() for _ in range(50)}
+
+        assert len(keys) == 50
+        assert all(len(key) >= 32 for key in keys)
+
+    def test_hash_is_not_the_session_key_hash_of_the_same_string(self):
+        assert hash_callback_key('a-key') != hash_session_api_key('a-key')
+        assert hash_callback_key('a-key') == hash_callback_key('a-key')
+
+    async def test_a_key_finds_only_its_own_sandbox(self, db_session, store):
+        sandbox_a = _stored('sbx-a', backend=REMOTE_BACKEND)
+        sandbox_a.callback_key_hash = hash_callback_key('key-a')
+        sandbox_b = _stored('sbx-b', backend=REMOTE_BACKEND)
+        sandbox_b.callback_key_hash = hash_callback_key('key-b')
+        await store(sandbox_a, sandbox_b)
+
+        found_a = await get_stored_sandbox_by_callback_key(
+            db_session, ADMIN, REMOTE_BACKEND, 'key-a'
+        )
+        found_b = await get_stored_sandbox_by_callback_key(
+            db_session, ADMIN, REMOTE_BACKEND, 'key-b'
+        )
+        unknown = await get_stored_sandbox_by_callback_key(
+            db_session, ADMIN, REMOTE_BACKEND, 'key-c'
+        )
+
+        assert found_a is not None and found_a.id == 'sbx-a'
+        assert found_b is not None and found_b.id == 'sbx-b'
+        assert unknown is None
+
+    async def test_session_key_and_webhook_key_are_not_interchangeable(
+        self, db_session, store
+    ):
+        sandbox = _stored('sbx-a', backend=REMOTE_BACKEND, session_api_key='session')
+        sandbox.callback_key_hash = hash_callback_key('callback')
+        await store(sandbox)
+
+        assert (
+            await get_stored_sandbox_by_callback_key(
+                db_session, ADMIN, REMOTE_BACKEND, 'session'
+            )
+            is None
+        )
+        assert (
+            await get_stored_sandbox_by_session_api_key(
+                db_session, ADMIN, REMOTE_BACKEND, 'callback'
+            )
+            is None
+        )
+        assert (
+            await get_stored_sandbox_by_session_api_key(
+                db_session, ADMIN, REMOTE_BACKEND, 'session'
+            )
+            is not None
+        )
+
+    async def test_a_key_does_not_cross_backends(self, db_session, store):
+        sandbox = _stored('sbx-a', backend=DOCKER_BACKEND)
+        sandbox.callback_key_hash = hash_callback_key('callback')
+        await store(sandbox)
+
+        assert (
+            await get_stored_sandbox_by_callback_key(
+                db_session, ADMIN, REMOTE_BACKEND, 'callback'
+            )
+            is None
+        )
+
+    async def test_the_database_row_holds_no_plaintext_key(self, db_session, store):
+        key = generate_callback_key()
+        sandbox = _stored('sbx-a', backend=REMOTE_BACKEND)
+        sandbox.callback_key_hash = hash_callback_key(key)
+        await store(sandbox)
+
+        row = (
+            await db_session.execute(
+                text("SELECT * FROM v1_remote_sandbox WHERE id = 'sbx-a'")
+            )
+        ).one()
+
+        assert not [value for value in row if key in str(value)]
+        assert row._mapping['callback_key_hash'] == hash_callback_key(key)

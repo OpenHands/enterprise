@@ -4,7 +4,8 @@ import type {
   AuditEventPage,
 } from "#/api/organization-service/audit-events.api";
 
-const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
+const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
+  Partial<AuditEvent>)[] = [
   { action: "org.secret.created", target_name: "STRIPE_KEY", changes: [] },
   {
     action: "org.secret.updated",
@@ -26,6 +27,115 @@ const SAMPLES: Pick<AuditEvent, "action" | "target_name" | "changes">[] = [
     ],
   },
   { action: "org.secret.deleted", target_name: "OLD_TOKEN", changes: [] },
+  // Attempts that did not go through. A create is not named: the name is
+  // only in the request body.
+  {
+    action: "org.secret.created",
+    target_name: null,
+    changes: [],
+    outcome: "denied",
+    actor_email: "carol@acme.org",
+    actor_role: "member",
+  },
+  {
+    action: "org.secret.deleted",
+    target_name: "MISSING_TOKEN",
+    changes: [],
+    outcome: "failure",
+  },
+  {
+    action: "service_account.created",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  {
+    action: "service_account.disabled",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  // A service account secret is named, and its value is never recorded.
+  {
+    action: "service_account.secret.set",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [{ field: "GITHUB_TOKEN" }],
+  },
+  {
+    action: "api_key.created",
+    category: "api_key",
+    target_type: "api_key",
+    target_name: "ci-deploy",
+    changes: [
+      { field: "token_role", old: null, new: "read_only" },
+      { field: "expires_at", old: null, new: "2027-03-01T00:00:00+00:00" },
+    ],
+  },
+  {
+    action: "org.member.role_changed",
+    category: "member",
+    target_type: "org_member",
+    target_name: "carol@acme.org",
+    changes: [{ field: "role", old: "member", new: "admin" }],
+  },
+  {
+    action: "org.member.invited",
+    category: "member",
+    target_type: "org_invitation",
+    target_name: "dave@acme.org",
+    changes: [{ field: "role", old: null, new: "member" }],
+  },
+  // A person who joins while signing in is the actor, and has no session yet.
+  {
+    action: "org.member.joined",
+    category: "member",
+    target_type: "org_member",
+    target_name: "erin@acme.org",
+    changes: [{ field: "role", old: null, new: "member" }],
+    actor_email: "erin@acme.org",
+    actor_role: "member",
+    auth_method: null,
+  },
+  {
+    action: "org.updated",
+    category: "organization",
+    target_type: "org",
+    target_name: "Acme Corp",
+    changes: [{ field: "name", old: "Acme", new: "Acme Corp" }],
+  },
+  // A sign-in names the identity provider. A refused one has no actor.
+  {
+    action: "auth.login.succeeded",
+    category: "auth",
+    target_type: "user",
+    target_name: "erin@acme.org",
+    changes: [],
+    actor_email: "erin@acme.org",
+    actor_role: "member",
+    auth_method: null,
+    metadata: { identity_provider: "Okta" },
+  },
+  {
+    action: "auth.login.failed",
+    category: "auth",
+    outcome: "failure",
+    target_type: "user",
+    target_name: "dave@acme.org",
+    changes: [],
+    actor_type: "anonymous",
+    actor_user_id: null,
+    actor_email: null,
+    actor_role: null,
+    auth_method: null,
+    metadata: {
+      identity_provider: "Login with Password",
+      reason: "invalid_credentials",
+    },
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);
@@ -35,7 +145,6 @@ const HOUR_MS = 60 * 60 * 1000;
 const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
   { length: 60 },
   (_, index) => ({
-    ...SAMPLES[index % SAMPLES.length],
     event_id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
     occurred_at: new Date(NEWEST - index * HOUR_MS).toISOString(),
     category: "secret",
@@ -50,7 +159,9 @@ const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
     metadata: {},
     ip: "203.0.113.9",
     user_agent: "Mozilla/5.0",
+    request_id: String(index).padStart(32, "0"),
     source: "app",
+    ...SAMPLES[index % SAMPLES.length],
   }),
 );
 
@@ -66,4 +177,13 @@ export const AUDIT_LOG_HANDLERS = [
     };
     return HttpResponse.json(page);
   }),
+
+  http.get("/api/admin/audit-log-retention", () =>
+    HttpResponse.json({ retention_days: 365 }),
+  ),
+
+  // The mock answers with the value it was sent and does not keep it.
+  http.put("/api/admin/audit-log-retention", async ({ request }) =>
+    HttpResponse.json(await request.json()),
+  ),
 ];

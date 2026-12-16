@@ -1060,7 +1060,7 @@ class TestRefreshManagedLlmApiKey:
             mock_delete_token,
         ):
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result == ManagedLlmApiKeyRefreshResponse(refreshed=True)
@@ -1083,7 +1083,7 @@ class TestRefreshManagedLlmApiKey:
             async_session_maker, user_id, org_id, verify_key_result=True
         ):
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result.refreshed is True
@@ -1107,7 +1107,7 @@ class TestRefreshManagedLlmApiKey:
             async_session_maker, user_id, org_id, verify_key_result=False
         ):
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result.refreshed is True
@@ -1138,7 +1138,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=org_id
                 )
 
         assert exc_info.value.status_code == 400
@@ -1160,7 +1160,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=org_id
                 )
 
         assert exc_info.value.status_code == 400
@@ -1193,7 +1193,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=other_org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=other_org_id
                 )
 
         assert exc_info.value.status_code == 404
@@ -1217,7 +1217,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             mock_delete_alias.side_effect = Exception('alias clear failed')
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result == ManagedLlmApiKeyRefreshResponse(refreshed=True)
@@ -1238,7 +1238,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=org_id
                 )
 
         assert exc_info.value.status_code == 500
@@ -1723,6 +1723,7 @@ class TestCreateApiKeyRoute:
             ),
         ):
             result = await create_api_key(
+                request=MagicMock(),
                 key_data=ApiKeyCreate(name='AllOrgs', org_id=None),
                 user_id=str(uuid.uuid4()),
                 effective_org_id=uuid.uuid4(),
@@ -1781,6 +1782,7 @@ class TestCreateApiKeyRoute:
             ),
         ):
             result = await create_api_key(
+                request=MagicMock(),
                 key_data=ApiKeyCreate(name='Bound'),  # no org_id
                 user_id=str(uuid.uuid4()),
                 effective_org_id=effective_org,
@@ -1821,6 +1823,7 @@ class TestCreateApiKeyRoute:
         ):
             # Act
             result = await create_api_key(
+                request=MagicMock(),
                 key_data=ApiKeyCreate(
                     name='Dashboard', org_id=None, token_role='read_only'
                 ),
@@ -1850,6 +1853,7 @@ class TestCreateApiKeyRoute:
         ):
             # Act
             result = await create_api_key(
+                request=MagicMock(),
                 key_data=ApiKeyCreate(name='Legacy', org_id=None, token_role=requested),
                 user_id=str(uuid.uuid4()),
                 effective_org_id=uuid.uuid4(),
@@ -1881,6 +1885,7 @@ class TestCreateApiKeyRoute:
             # Act
             with pytest.raises(HTTPException) as exc_info:
                 await create_api_key(
+                    request=MagicMock(),
                     key_data=ApiKeyCreate(
                         name='Admin', org_id=None, token_role='org_admin'
                     ),

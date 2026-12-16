@@ -26,6 +26,7 @@ from openhands.app_server.event_callback.webhook_router import (
     sandbox_conversation,
     valid_sandbox,
 )
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.trajectory_archive import (
     CaptureStore,
     SegmentConflict,
@@ -58,6 +59,9 @@ _unregistered: dict[UUID, float] = {}
 
 SessionKey = Annotated[
     str, Depends(APIKeyHeader(name='X-Session-API-Key', auto_error=False))
+]
+CallbackKey = Annotated[
+    str, Depends(APIKeyHeader(name=CALLBACK_KEY_HEADER, auto_error=False))
 ]
 
 
@@ -114,9 +118,10 @@ async def _capture(
     conversation_id: UUID,
     capture_id: UUID,
     session_api_key: str,
+    callback_key: str,
     config: StorageConfig,
 ) -> CaptureStore:
-    sandbox = await valid_sandbox(request, session_api_key)
+    sandbox = await valid_sandbox(request, session_api_key, callback_key)
     try:
         info = await sandbox_conversation(conversation_id, sandbox, allow_missing=False)
     except HTTPException as exc:
@@ -242,10 +247,11 @@ async def get_acked_through(
     conversation_id: UUID,
     capture_id: UUID,
     session_api_key: SessionKey,
+    callback_key: CallbackKey,
 ) -> dict[str, int]:
     async with _receiver_slot() as config:
         capture = await _capture(
-            request, conversation_id, capture_id, session_api_key, config
+            request, conversation_id, capture_id, session_api_key, callback_key, config
         )
         return {'acked_through': await _store(capture.acked_through)}
 
@@ -257,10 +263,11 @@ async def post_rows(
     capture_id: UUID,
     first: Annotated[int, Query(ge=1)],
     session_api_key: SessionKey,
+    callback_key: CallbackKey,
 ) -> JSONResponse:
     async with _receiver_slot() as config:
         capture = await _capture(
-            request, conversation_id, capture_id, session_api_key, config
+            request, conversation_id, capture_id, session_api_key, callback_key, config
         )
         body = await _read_batch(request)
         await _check_rows(body, first, conversation_id, capture_id)

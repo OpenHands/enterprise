@@ -73,7 +73,14 @@ from server.auth.provider_identity import (
     set_oauth_v2_cookie,
 )
 from server.auth.terms_of_service import has_accepted_current_tos
+from server.constants import ROLE_MEMBER
 from server.licensing.limits import UserLimitReachedError
+from server.services.audit_service import (
+    AUTH_LOGIN_SUCCEEDED,
+    record_auth_event,
+    record_member_joined,
+    record_sign_in_refused,
+)
 from server.utils.url_utils import get_web_url
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import SamlProviderDetails
@@ -376,12 +383,14 @@ async def saml_acs(request: Request, provider_id: int):
             errors,
             auth.get_last_error_reason(),
         )
+        await record_sign_in_refused(request, provider.title, 'invalid_response')
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail='Invalid SAML response'
         )
 
     assertion_id = auth.get_last_assertion_id()
     if not assertion_id:
+        await record_sign_in_refused(request, provider.title, 'invalid_response')
         raise HTTPException(status_code=400, detail='Invalid SAML response')
     expires_at = datetime.fromtimestamp(
         max(
@@ -402,6 +411,7 @@ async def saml_acs(request: Request, provider_id: int):
             relay_state.request_id,
             assertion_id,
         )
+        await record_sign_in_refused(request, provider.title, 'replayed_response')
         raise HTTPException(status_code=400, detail='Invalid SAML response')
     try:
         await SamlReplayStore.delete_expired(
@@ -462,20 +472,34 @@ async def saml_acs(request: Request, provider_id: int):
         user_id = await resolve_or_create_user(provider, userinfo)
     except UserLimitReachedError:
         logger.warning('saml:user_limit_reached', extra={'provider_id': provider.id})
+        await record_sign_in_refused(
+            request, provider.title, 'user_limit_reached', email=email
+        )
         return RedirectResponse(
             f'{web_url}/login?user_limit_reached=true', status_code=302
         )
+    except HTTPException as exc:
+        await record_sign_in_refused(
+            request, provider.title, str(exc.detail), email=email
+        )
+        raise
     if await UserStore.is_user_disabled(user_id):
+        await record_sign_in_refused(
+            request, provider.title, 'account_disabled', user_id=user_id
+        )
         return RedirectResponse(
             f'{web_url}/login?account_disabled=true', status_code=302
         )
-    await add_user_to_mapped_orgs(
+    joined_org_ids = await add_user_to_mapped_orgs(
         details.group_org_mappings, user_id, asserted_groups(attributes)
     )
 
     # Mirror oauth_v2_callback: derive accepted_tos from the user row and
     # detour through the TOS page when it hasn't been accepted yet.
     user = await UserStore.get_user_by_id(user_id)
+    if user:
+        for org_id in joined_org_ids:
+            await record_member_joined(request, user, org_id, ROLE_MEMBER)
     await UserStore.grant_super_admin_if_listed(user)
     has_accepted_tos = user is not None and has_accepted_current_tos(user.accepted_tos)
     redirect_url = relay_state.redirect_url or '/'
@@ -493,6 +517,14 @@ async def saml_acs(request: Request, provider_id: int):
         accepted_tos=has_accepted_tos,
         idp_provider_id=provider.id,
     )
+    if user:
+        await record_auth_event(
+            request,
+            AUTH_LOGIN_SUCCEEDED,
+            user,
+            signing_in=True,
+            provider=provider.title,
+        )
     return response
 
 

@@ -27,12 +27,14 @@ from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
 )
+from openhands.app_server.settings.llm_profiles import LLMProfiles
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     Settings,
 )
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth import get_user_id
+from openhands.sdk.llm import LLM
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles import (
     SEED_PROFILE_NAME,
@@ -61,6 +63,7 @@ with patch('storage.database.a_session_maker'):
         clear_org_default_agent_profile,
         delete_agent_profile,
         get_agent_profile,
+        get_agent_profile_launch_options,
         list_agent_profiles,
         materialize_agent_profile,
         rename_agent_profile,
@@ -1442,8 +1445,9 @@ class TestPersistedVsResolvedSettingsView:
     async def test_resolved_load_carries_the_profile_grouping_strategy(
         self, async_session_maker, patch_agent_routes
     ):
-        """The launch view carries the active profile's sandbox grouping
-        strategy; the persisted view never does."""
+        """The launch view carries the active profile's sandbox option, a
+        retired sharing strategy as the one sharing option; the persisted view
+        never does."""
         org_id = patch_agent_routes
         await self._setup_active_profile(
             async_session_maker,
@@ -1463,7 +1467,7 @@ class TestPersistedVsResolvedSettingsView:
         assert persisted is not None
         assert (
             resolved.active_agent_profile_sandbox_grouping_strategy
-            == SandboxGroupingStrategy.LEAST_RECENTLY_USED
+            == SandboxGroupingStrategy.GROUP_BY_NEWEST
         )
         assert persisted.active_agent_profile_sandbox_grouping_strategy is None
 
@@ -2390,6 +2394,75 @@ class TestOrgMcpServerListings:
                 await store.store(settings)
 
     @pytest.mark.asyncio
+    async def test_launch_options_list_personal_and_org_resources(
+        self, async_session_maker, patch_agent_routes, monkeypatch
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await _set_org_mcp_servers(async_session_maker, org_id, ORG_LISTINGS)
+        await _set_member_mcp_config(async_session_maker, org_id, MEMBER_MCP_SERVERS)
+
+        async with async_session_maker() as session:
+            org = await session.get(Org, org_id)
+            profiles = LLMProfiles()
+            profiles.save(
+                'Team Claude',
+                LLM(model='anthropic/claude-sonnet-4', api_key='sk-org'),
+            )
+            org.llm_profiles = profiles.model_dump(
+                mode='json', context={'expose_secrets': True}
+            )
+            await session.commit()
+
+        # SaaS settings surface the same org profiles plus a materialized default.
+        settings = Settings(llm_profiles=profiles)
+        settings.llm_profiles.save(
+            'Default', LLM(model='openai/gpt-4o-mini', api_key='sk-test-default')
+        )
+
+        class PersonalSecrets:
+            async def list_personal(self):
+                return [('NPM_TOKEN', 'personal npm token')]
+
+        class SharedSecrets:
+            async def list_shared(self):
+                secret = MagicMock()
+                secret.name = 'ORG_OPENAI_KEY'
+                secret.description = 'shared OpenAI key'
+                return [secret]
+
+        async def personal_store(*_args, **_kwargs):
+            return PersonalSecrets()
+
+        async def shared_store(*_args, **_kwargs):
+            return SharedSecrets()
+
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.SaasSecretsStore.get_instance',
+            personal_store,
+        )
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.OrgSecretsStore.get_instance',
+            shared_store,
+        )
+
+        options = await get_agent_profile_launch_options(
+            effective_org_id=org_id, user_id=uid, settings=settings
+        )
+
+        assert sorted((p.name, p.scope, p.editable) for p in options.llm_profiles) == [
+            ('Default', 'org', False),
+            ('Team Claude', 'org', False),
+        ]
+        assert {(m.scope, m.name, m.editable) for m in options.mcp_servers} >= {
+            ('personal', 'a', True),
+            ('org', 'datadog-shared', False),
+        }
+        assert {(s.scope, s.name, s.editable) for s in options.secrets} == {
+            ('personal', 'NPM_TOKEN', True),
+            ('org', 'ORG_OPENAI_KEY', False),
+        }
+
     async def test_personal_profile_can_choose_an_org_listing(
         self, async_session_maker, patch_agent_routes
     ):
@@ -2680,7 +2753,7 @@ class TestProfileSandboxGroupingStrategy:
     async def test_save_keeps_a_grouping_strategy_without_a_sandbox_spec(
         self, patch_agent_routes, scope
     ):
-        await _save('reviewer', scope=scope, grouping_strategy='FEWEST_CONVERSATIONS')
+        await _save('reviewer', scope=scope, grouping_strategy='GROUP_BY_NEWEST')
 
         detail = await get_agent_profile(
             name='reviewer',
@@ -2689,8 +2762,22 @@ class TestProfileSandboxGroupingStrategy:
             user_id=str(USER_ID),
         )
 
-        assert detail.profile.sandbox_grouping_strategy == 'FEWEST_CONVERSATIONS'
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
         assert detail.profile.sandbox is None
+
+    @pytest.mark.asyncio
+    async def test_save_stores_a_retired_sharing_strategy_as_the_sharing_option(
+        self, patch_agent_routes
+    ):
+        # Arrange / Act: a client that edits an older profile sends its stored
+        # strategy back.
+        await _save('reviewer', grouping_strategy='FEWEST_CONVERSATIONS')
+
+        # Assert
+        detail = await get_agent_profile(
+            name='reviewer', effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
 
     @pytest.mark.asyncio
     async def test_save_rejects_a_grouping_strategy_the_deployment_does_not_know(

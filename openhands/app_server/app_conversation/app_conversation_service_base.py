@@ -59,7 +59,10 @@ from openhands.app_server.utils.git import (
     configure_git_user_settings,
     ensure_valid_git_branch_name,
 )
-from openhands.app_server.utils.public_extension_policy import public_skills_enabled
+from openhands.app_server.utils.public_extension_policy import (
+    instance_public_skills_enabled,
+    is_public_catalog_skill_source,
+)
 from openhands.sdk import Agent, LLMSummarizingCondenser
 from openhands.sdk.context import AgentContext
 from openhands.sdk.llm import LLM
@@ -97,6 +100,15 @@ def _warn_unresolved_marketplace_sources(
 
 PRE_COMMIT_HOOK = '.git/hooks/pre-commit'
 PRE_COMMIT_LOCAL = '.git/hooks/pre-commit.local'
+SETUP_SCRIPT = '.openhands/setup.sh'
+SETUP_SCRIPT_TIMEOUT_SECONDS = 600
+# The agent server's own limit is a little later than ours, so ours is the one
+# that fires and the server still stops a command we lose track of.
+_SETUP_SCRIPT_SERVER_GRACE_SECONDS = 30
+_SETUP_SCRIPT_POLL_SECONDS = 1.0
+_SETUP_SCRIPT_STOP_TIMEOUT_SECONDS = 10.0
+# Consecutive failed output reads after which the result counts as unavailable.
+_SETUP_SCRIPT_MAX_READ_FAILURES = 3
 
 # Secret names that carry a user-configured GPG signing key (case-insensitive).
 # The secret value is the ASCII-armored private key (optionally base64-encoded)
@@ -152,6 +164,45 @@ def get_project_dir(
         repo_name = selected_repository.split('/')[-1]
         return f'{working_dir}/{repo_name}'
     return working_dir
+
+
+# The planner writes PLAN.md into a config directory under the project root
+# returned by ``get_project_dir``. GitHub/Forgejo and the no-provider case use
+# the SDK default ``.agents_tmp``; GitLab and Azure DevOps reject a leading dot
+# in the folder name, so the launch flow (and every reader of the plan) must
+# use ``agents-tmp-config`` there instead. Keep this in sync with the SDK's
+# ``openhands.tools.planning_file_editor`` defaults so Preview→Build reads
+# exactly the file the planner wrote, regardless of provider or grouping
+# strategy.
+PLAN_FILENAME = 'PLAN.md'
+DEFAULT_PLAN_CONFIG_DIR = '.agents_tmp'
+GITLAB_AZURE_PLAN_CONFIG_DIR = 'agents-tmp-config'
+
+
+def plan_config_dir(git_provider: ProviderType | None) -> str:
+    """The PLAN.md config directory for a provider.
+
+    GitLab and Azure DevOps cannot host a ``.agents_tmp`` folder (a leading
+    dot is invalid for them), so the plan lives in ``agents-tmp-config``;
+    every other provider, and the no-provider case, use the SDK default.
+    """
+    if git_provider in (ProviderType.GITLAB, ProviderType.AZURE_DEVOPS):
+        return GITLAB_AZURE_PLAN_CONFIG_DIR
+    return DEFAULT_PLAN_CONFIG_DIR
+
+
+def compute_plan_path(project_dir: str, git_provider: ProviderType | None) -> str:
+    """Absolute PLAN.md path the planner writes for ``project_dir`` and provider.
+
+    ``project_dir`` is the conversation's authoritative project root (see
+    ``get_project_dir``) — the primary repository's folder (or the working
+    folder when there is none), resolved from the launch-pinned working
+    directory, not the sandbox-spec base. The same resolution is used at
+    launch (where the planning tool is handed its ``plan_path``) and at read
+    time (Preview and Build), so the file read is the file written, across
+    grouping strategies and providers.
+    """
+    return f'{project_dir}/{plan_config_dir(git_provider)}/{PLAN_FILENAME}'
 
 
 # Per-conversation file holding the Azure DevOps exchange JWT the credential
@@ -394,6 +445,8 @@ class AppConversationServiceBase(AppConversationService, ABC):
         agent_server_url: str,
         registered_marketplaces: list[MarketplaceRegistration] | None = None,
         additional_repositories: Sequence[AdditionalRepository] = (),
+        *,
+        load_public: bool | None = None,
     ) -> list[Skill]:
         """Load skills from all sources via the agent-server.
 
@@ -420,12 +473,14 @@ class AppConversationServiceBase(AppConversationService, ABC):
         Returns:
             List of merged Skill objects from all sources, or empty list on failure
         """
+        if not agent_server_url:
+            _logger.warning('No agent-server URL available, cannot load skills')
+            return []
+
+        if load_public is None:
+            load_public = await instance_public_skills_enabled()
         try:
             _logger.debug('Loading skills for V1 conversation via agent-server')
-
-            if not agent_server_url:
-                _logger.warning('No agent-server URL available, cannot load skills')
-                return []
 
             # Build org configs (authentication handled by app-server)
             org_configs = await build_org_configs(
@@ -456,7 +511,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 project_dir=project_dir,
                 org_configs=org_configs,
                 sandbox_config=sandbox_config,
-                load_public=public_skills_enabled(),
+                load_public=load_public,
                 load_user=True,
                 # Without a primary the project folder is the parent of the
                 # clones; their skills load per repository below instead.
@@ -581,6 +636,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             Updated agent with skills loaded into context
         """
         agent_server_url = remote_workspace.host
+        load_public = await instance_public_skills_enabled()
         all_skills = await self.load_and_merge_all_skills(
             sandbox,
             selected_repository,
@@ -588,6 +644,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             agent_server_url,
             registered_marketplaces=registered_marketplaces,
             additional_repositories=additional_repositories,
+            load_public=load_public,
         )
 
         # Filter out disabled skills
@@ -595,10 +652,25 @@ class AppConversationServiceBase(AppConversationService, ABC):
             disabled_set = set(disabled_skills)
             all_skills = [s for s in all_skills if s.name not in disabled_set]
 
-        # Update agent with skills
-        agent = self._create_agent_with_skills(agent, all_skills)
-
-        return agent
+        # Preserve explicit and workspace skills while removing public catalog
+        # entries materialized by older versions of the settings loader.
+        if agent.agent_context is not None and not load_public:
+            context = agent.agent_context
+            agent = agent.model_copy(
+                update={
+                    'agent_context': context.model_copy(
+                        update={
+                            'load_public_skills': False,
+                            'skills': [
+                                skill
+                                for skill in context.skills
+                                if not is_public_catalog_skill_source(skill.source)
+                            ],
+                        }
+                    )
+                }
+            )
+        return self._create_agent_with_skills(agent, all_skills)
 
     async def run_setup_scripts(
         self,
@@ -663,7 +735,23 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         task.status = AppConversationStartTaskStatus.RUNNING_SETUP_SCRIPT
         yield task
-        await self.maybe_run_setup_script(workspace, project_dir)
+        setup_warning = await self.maybe_run_setup_script(workspace, project_dir)
+        if setup_warning:
+            # As with additional repositories, the start goes on: the warning
+            # is kept in the task detail (after any clone failure) and given to
+            # the agent when the conversation is started.
+            setup_warning = f'Repository setup did not complete: {setup_warning}'
+            task._setup_script_warning = setup_warning
+            task.detail = (
+                f'{task.detail}\n{setup_warning}' if task.detail else setup_warning
+            )
+            _logger.warning(
+                'Repository setup script did not complete',
+                extra={
+                    'conversation_id': str(conversation_id),
+                    'detail': setup_warning,
+                },
+            )
 
         task.status = AppConversationStartTaskStatus.SETTING_UP_GIT_HOOKS
         yield task
@@ -1596,20 +1684,106 @@ class AppConversationServiceBase(AppConversationService, ABC):
         self,
         workspace: AsyncRemoteWorkspace,
         project_dir: str,
-    ):
+    ) -> str | None:
         """Run .openhands/setup.sh if it exists in the project root.
+
+        The agent server runs commands with /bin/sh, so the script is run by
+        bash explicitly (it may use bash syntax and need not be executable).
+        A repository without the script is a no-op. Its output is never read,
+        so bash gets /dev/null for stdin, stdout and stderr: a process the
+        script leaves running in the background then holds none of the agent
+        server's output pipes, which the server waits on before it reports the
+        exit code.
+
+        The command is started and polled with cooperative waits, so a long
+        script does not hold the event loop. One monotonic deadline bounds the
+        start, the polls and the wait; a command still running when it passes,
+        when its output is lost, or when the start is cancelled is stopped
+        with a bounded request. The launch is never retried.
 
         Args:
             workspace: Remote workspace for command execution.
             project_dir: Project root directory (repo root when a repo is selected).
-        """
-        setup_script = project_dir + '/.openhands/setup.sh'
 
-        await workspace.execute_command(
-            f'chmod +x {setup_script} && source {setup_script}',
-            cwd=project_dir,
-            timeout=600,
+        Returns:
+            None when the script succeeded or does not exist; otherwise a
+            warning that names only the script and, for an observed exit, its
+            exit code, never its output. Cancellation propagates.
+        """
+        setup_script = shlex.quote(f'{project_dir}/{SETUP_SCRIPT}')
+        command = (
+            f'if [ -f {setup_script} ]; then '
+            f'bash {setup_script} </dev/null >/dev/null 2>&1; fi'
         )
+        deadline = asyncio.timeout(SETUP_SCRIPT_TIMEOUT_SECONDS)
+        command_id: str | None = None
+        exit_code: Any = None
+        try:
+            async with deadline:
+                command_id = await workspace.start_command(
+                    command,
+                    cwd=project_dir,
+                    timeout=SETUP_SCRIPT_TIMEOUT_SECONDS
+                    + _SETUP_SCRIPT_SERVER_GRACE_SECONDS,
+                )
+                exit_code = await self._wait_for_setup_script_exit(
+                    workspace, command_id
+                )
+        except Exception as e:
+            if deadline.expired():
+                return (
+                    f'{SETUP_SCRIPT} did not finish within '
+                    f'{SETUP_SCRIPT_TIMEOUT_SECONDS} seconds.'
+                )
+            # The start or the output reads failed: no result to report. Only
+            # the type is logged; the message can carry a URL or a response.
+            _logger.info(
+                'No result from the repository setup script',
+                extra={'error_type': type(e).__name__},
+            )
+            return f'No result was received from {SETUP_SCRIPT}.'
+        finally:
+            if command_id is not None and exit_code is None:
+                await self._stop_setup_script(workspace, command_id)
+        if not isinstance(exit_code, int) or exit_code < 0:
+            # Not a shell exit status: the agent server reports -1 when it
+            # stops a command at its own limit or cannot run it.
+            return f'No exit status was received from {SETUP_SCRIPT}.'
+        if exit_code:
+            return f'{SETUP_SCRIPT} exited with code {exit_code}.'
+        return None
+
+    async def _wait_for_setup_script_exit(
+        self, workspace: AsyncRemoteWorkspace, command_id: str
+    ) -> Any:
+        """Poll the command's latest output until it carries an exit code."""
+        read_failures = 0
+        while True:
+            try:
+                output = await workspace.get_command_output(command_id)
+            except Exception:
+                read_failures += 1
+                if read_failures >= _SETUP_SCRIPT_MAX_READ_FAILURES:
+                    raise
+                output = None
+            else:
+                read_failures = 0
+            if output is not None and output.get('exit_code') is not None:
+                return output['exit_code']
+            await asyncio.sleep(_SETUP_SCRIPT_POLL_SECONDS)
+
+    async def _stop_setup_script(
+        self, workspace: AsyncRemoteWorkspace, command_id: str
+    ) -> None:
+        try:
+            async with asyncio.timeout(_SETUP_SCRIPT_STOP_TIMEOUT_SECONDS):
+                await workspace.stop_command(command_id)
+        except Exception as e:
+            # The agent server stops it at its own, later limit.
+            _logger.info(
+                'Could not stop the repository setup script',
+                extra={'error_type': type(e).__name__},
+            )
 
     async def maybe_setup_git_hooks(
         self,

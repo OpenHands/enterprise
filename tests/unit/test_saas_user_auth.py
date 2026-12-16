@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from openhands.app_server.integrations.provider import ProviderToken, ProviderType
 from openhands.app_server.secrets.secrets_models import Secrets
+from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.user_auth.user_auth import AuthType
 from server.auth.auth_error import (
     AuthError,
@@ -109,6 +110,15 @@ def mock_token_manager():
         )
         mock_tm.get_idp_token = AsyncMock(return_value='github_token')
         yield mock_tm
+
+
+def _keycloak_cookie(payload: dict) -> str:
+    """Sign ``payload`` as a ``keycloak_auth`` cookie, with the audience the server checks."""
+    from storage.encrypt_utils import get_jwt_service
+
+    return get_jwt_service().create_jws_token(
+        payload, audience=JwtAudience.KEYCLOAK_SESSION
+    )
 
 
 @pytest.fixture
@@ -1165,7 +1175,7 @@ async def test_saas_user_auth_from_signed_token(mock_config, active_user_guard):
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     # Mock UserAuthorizationStore to avoid database access
     with patch(
@@ -1512,7 +1522,7 @@ async def test_saas_user_auth_from_signed_token_blocked_domain(
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     with patch(
         'server.auth.saas_user_auth.UserAuthorizationStore'
@@ -1549,7 +1559,7 @@ async def test_saas_user_auth_from_signed_token_allowed_domain(
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     with patch(
         'server.auth.saas_user_auth.UserAuthorizationStore'
@@ -1586,7 +1596,7 @@ async def test_saas_user_auth_from_signed_token_domain_blocking_inactive(
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     with patch(
         'server.auth.saas_user_auth.UserAuthorizationStore'

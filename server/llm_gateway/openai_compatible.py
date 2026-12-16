@@ -2,8 +2,8 @@
 
 Only the OpenAI chat-completions protocol is implemented. A gateway product (LiteLLM,
 Bifrost) is described by configuration values, not code. The configuration accepts
-exactly what ``server.customer_gateway.profile.parse_profile`` accepts, so copied
-``customer_gateway_org_config`` profiles load unchanged.
+exactly what the former gateway profile parser accepted, so rows copied from
+``customer_gateway_org_config`` load unchanged.
 """
 
 from __future__ import annotations

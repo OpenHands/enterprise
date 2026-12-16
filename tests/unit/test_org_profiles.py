@@ -997,6 +997,378 @@ class TestSaveApiKeyPreservation:
         assert _load_profiles(org).get('work').api_key.get_secret_value() == 'new-key'
 
 
+# OHE-4372: synthetic, non-credential headers. ``P`` lives only on the edited
+# profile, ``O`` on the org defaults the UI form snapshots, ``X`` on a bystander.
+_P = {'X-Synthetic-Profile': 'profile-only'}
+_O = {'X-Synthetic-Org-Default': 'org-default'}
+_X = {'X-Synthetic-Other': 'other-profile'}
+_GW_A, _GW_B = 'https://gw-a.invalid/v1', 'https://gw-b.invalid/v1'
+# The exact body the org Settings → LLM edit form POSTs (``llm`` omitted).
+_UI_EDIT_BODY = {
+    'include_secrets': True,
+    'preserve_existing_api_key': True,
+    'preserve_existing_extra_headers': True,
+}
+
+
+async def _create_connections(async_session_maker, org_id, user_id, n=2):
+    from server.routes.org_provider_connections import (
+        ProviderConnectionCreateRequest,
+        create_provider_connection,
+    )
+
+    async def _fake_get_org(org_id, user_id):  # noqa: ARG001
+        async with async_session_maker() as session:
+            result = await session.execute(select(Org).where(Org.id == org_id))
+            return result.scalars().first()
+
+    with (
+        patch(
+            'server.routes.org_provider_connections.a_session_maker',
+            async_session_maker,
+        ),
+        patch(
+            'server.routes.org_provider_connections.OrgService.get_org_by_id',
+            side_effect=_fake_get_org,
+        ),
+    ):
+        return [
+            (
+                await create_provider_connection(
+                    org_id=org_id,
+                    request=ProviderConnectionCreateRequest(
+                        display_name=f'Synthetic {i}',
+                        api_key=f'sk-synthetic-{i}',
+                        base_url=f'https://conn-{i}.invalid/v1',
+                    ),
+                    user_id=user_id,
+                )
+            ).id
+            for i in range(n)
+        ]
+
+
+class TestSaveExtraHeadersPreservation:
+    """Editing a profile from org Settings → LLM keeps the profile's own
+    ``extra_headers`` while its destination is unchanged (OHE-4372)."""
+
+    # (stored profile, org defaults the UI patched, expected headers). Strings
+    # 'A' / 'B' in ``provider_connection_id`` name the two connections.
+    @pytest.mark.parametrize(
+        'stored,defaults,expected',
+        [
+            pytest.param(
+                {'model': 'openai/gpt-4o', 'base_url': _GW_A, 'extra_headers': _P},
+                {'model': 'openai/gpt-4o-mini', 'base_url': _GW_A + '/'},
+                _P,
+                id='same-provider-model-edit-keeps',
+            ),
+            pytest.param(
+                {'model': 'openai/gpt-4o', 'extra_headers': _P},
+                {'model': 'openai/gpt-4o', 'temperature': 0.2},
+                _P,
+                id='same-destination-token-edit-keeps',
+            ),
+            pytest.param(
+                {
+                    'model': 'openai/gpt-4o',
+                    'provider_connection_id': 'A',
+                    'extra_headers': _P,
+                },
+                {'model': 'openai/gpt-4o-mini', 'provider_connection_id': 'A'},
+                _P,
+                id='linked-same-connection-keeps',
+            ),
+            pytest.param(
+                {'model': 'openai/gpt-4o', 'extra_headers': None},
+                {'model': 'openai/gpt-4o-mini'},
+                None,
+                id='headerless-profile-stays-headerless',
+            ),
+            pytest.param(
+                {'model': 'openai/gpt-4o', 'base_url': _GW_A, 'extra_headers': _P},
+                {'model': 'openai/gpt-4o', 'base_url': _GW_B},
+                _O,
+                id='base-url-change-drops',
+            ),
+            pytest.param(
+                {'model': 'openai/gpt-4o', 'extra_headers': _P},
+                {'model': 'anthropic/claude-sonnet-4'},
+                _O,
+                id='provider-change-drops',
+            ),
+            pytest.param(
+                {
+                    'model': 'openai/gpt-4o',
+                    'provider_connection_id': 'A',
+                    'extra_headers': _P,
+                },
+                {'model': 'openai/gpt-4o', 'provider_connection_id': 'B'},
+                _O,
+                id='connection-change-drops',
+            ),
+            pytest.param(
+                {
+                    'model': 'openai/gpt-4o',
+                    'provider_connection_id': 'A',
+                    'extra_headers': _P,
+                },
+                {'model': 'openai/gpt-4o', 'base_url': _GW_A},
+                _O,
+                id='unlink-drops',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_ui_edit_save(
+        self, async_session_maker, patch_route_db, stored, defaults, expected
+    ):
+        org_id, user_id = patch_route_db, str(ADMIN_USER_ID)
+        conn_a, conn_b = await _create_connections(async_session_maker, org_id, user_id)
+        conns = {'A': conn_a, 'B': conn_b}
+
+        def wire(llm):
+            ref = llm.get('provider_connection_id')
+            return {**llm, 'provider_connection_id': conns[ref]} if ref else llm
+
+        # API-created target profile plus a bystander with its own headers.
+        for name, body in (
+            ('target', stored),
+            ('other', {'model': 'openai/gpt-4o', 'extra_headers': _X}),
+        ):
+            await save_profile(
+                org_id=org_id,
+                name=name,
+                request=SaveProfileRequest.model_validate({'llm': wire(body)}),
+                user_id=user_id,
+            )
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {'llm': {**wire(defaults), 'extra_headers': _O}},
+        )
+
+        await save_profile(
+            org_id=org_id,
+            name='target',
+            request=SaveProfileRequest.model_validate(_UI_EDIT_BODY),
+            user_id=user_id,
+        )
+
+        profiles = _load_profiles(await _read_org(async_session_maker, org_id))
+        saved = profiles.require('target')
+        assert saved.model == defaults['model']
+        assert saved.extra_headers == expected
+        assert profiles.require('other').extra_headers == _X
+        if saved.provider_connection_id:
+            # Connection handling unchanged: no inline credentials under a link.
+            assert saved.api_key is None and saved.base_url is None
+        # Activation snapshots the profile (headers included) into the member,
+        # which is what the conversation launch reads.
+        await activate_profile(org_id=org_id, name='target', user_id=user_id)
+        member = await _read_member(async_session_maker, org_id, ADMIN_USER_ID)
+        assert member.agent_settings_diff['llm'].get('extra_headers') == expected
+
+    @pytest.mark.parametrize(
+        'edit_case',
+        [
+            'same-destination',
+            'different-endpoint',
+            'different-unqualified-model',
+            'without-secrets',
+            'explicit-replace',
+            'explicit-clear',
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_hidden_fields_follow_save_contract(
+        self, async_session_maker, patch_route_db, edit_case
+    ):
+        org_id, user_id = patch_route_db, str(ADMIN_USER_ID)
+        profile_fields = {
+            'extra_headers': _P,
+            'litellm_extra_body': {'user': 'from-profile'},
+            'capability_overrides': {'supports_vision': False},
+            'auth_type': 'subscription',
+            'subscription_vendor': 'openai',
+        }
+        default_fields = {
+            'extra_headers': _O,
+            'litellm_extra_body': {'user': 'from-defaults'},
+            'capability_overrides': {'supports_vision': True},
+            'auth_type': 'api_key',
+            'subscription_vendor': None,
+        }
+        aws_placeholders = {
+            'aws_access_key_id': 'fixture-not-an-access-key',
+            'aws_secret_access_key': 'fixture-not-a-secret-key',
+            'aws_session_token': 'fixture-not-a-session-token',
+        }
+        empty_credentials = dict.fromkeys(aws_placeholders)
+        model = 'openai/gpt-4o'
+        next_model = model
+        if edit_case == 'different-unqualified-model':
+            model, next_model = 'gpt-4o', 'claude-3'
+        endpoint = {'aws_bedrock_runtime_endpoint': _GW_A}
+        await save_profile(
+            org_id=org_id,
+            name='work',
+            request=SaveProfileRequest(
+                llm=StrictLLM(
+                    model=model, **endpoint, **profile_fields, **aws_placeholders
+                )
+            ),
+            user_id=user_id,
+        )
+        before = _load_profiles(await _read_org(async_session_maker, org_id))
+        before_wire = before.require('work').model_dump(
+            mode='json', context={'expose_secrets': True}
+        )
+        for field, placeholder in aws_placeholders.items():
+            assert before_wire[field] == placeholder, f'{field} missing on seed'
+
+        next_endpoint = _GW_B if edit_case == 'different-endpoint' else _GW_A
+        visible_edit = {
+            'model': next_model,
+            'aws_bedrock_runtime_endpoint': next_endpoint,
+            'temperature': 0.7,
+        }
+        await _set_org_agent_settings(
+            async_session_maker, org_id, {'llm': {**visible_edit, **default_fields}}
+        )
+        body = dict(_UI_EDIT_BODY)
+        expected_fields, expected_credentials = profile_fields, aws_placeholders
+        if edit_case in {'different-endpoint', 'different-unqualified-model'}:
+            expected_fields, expected_credentials = default_fields, empty_credentials
+        elif edit_case == 'without-secrets':
+            body['include_secrets'] = False
+            expected_credentials = empty_credentials
+        elif edit_case == 'explicit-replace':
+            expected_fields = {
+                **default_fields,
+                'extra_headers': _X,
+                'litellm_extra_body': {'user': 'explicit-replacement'},
+                'capability_overrides': {'supports_vision': True},
+            }
+            expected_credentials = {
+                field: f'{value}-replacement'
+                for field, value in aws_placeholders.items()
+            }
+            body['llm'] = {**visible_edit, **expected_fields, **expected_credentials}
+        elif edit_case == 'explicit-clear':
+            expected_fields = {
+                **default_fields,
+                'extra_headers': None,
+                'litellm_extra_body': {},
+                'capability_overrides': {},
+            }
+            expected_credentials = empty_credentials
+            body['llm'] = {**visible_edit, **expected_fields, **expected_credentials}
+
+        await save_profile(
+            org_id=org_id,
+            name='work',
+            request=SaveProfileRequest.model_validate(body),
+            user_id=user_id,
+        )
+
+        stored = _load_profiles(await _read_org(async_session_maker, org_id))
+        saved = stored.require('work')
+        for field, value in {**visible_edit, **expected_fields}.items():
+            assert getattr(saved, field) == value, field
+        server_view = saved.model_dump(mode='json', context={'expose_secrets': True})
+        browser_view = await get_profile(org_id=org_id, name='work', user_id=user_id)
+        for field, value in expected_credentials.items():
+            assert server_view[field] == value, f'{field} failed persistence check'
+            if value is not None:
+                assert browser_view.llm.get(field) != value, f'{field} is exposed'
+
+    # (request body, stored headers afterwards). The stored profile holds _P
+    # and the org defaults hold _O for every case.
+    @pytest.mark.parametrize(
+        'body,expected',
+        [
+            pytest.param({}, _O, id='snapshot-without-flag-is-historical'),
+            pytest.param(
+                {'llm': {'model': 'openai/gpt-4o', 'extra_headers': _X}},
+                _X,
+                id='explicit-replace',
+            ),
+            pytest.param(
+                {
+                    'llm': {'model': 'openai/gpt-4o', 'extra_headers': _X},
+                    'preserve_existing_extra_headers': True,
+                },
+                _X,
+                id='explicit-replace-ignores-flag',
+            ),
+            pytest.param(
+                {
+                    'llm': {'model': 'openai/gpt-4o', 'extra_headers': None},
+                    'preserve_existing_extra_headers': True,
+                },
+                None,
+                id='explicit-clear-ignores-flag',
+            ),
+            pytest.param(
+                {
+                    'llm': {'model': 'openai/gpt-4o'},
+                    'preserve_existing_extra_headers': True,
+                },
+                None,
+                id='explicit-llm-is-authoritative',
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_api_save_semantics(
+        self, async_session_maker, patch_route_db, body, expected
+    ):
+        org_id, user_id = patch_route_db, str(ADMIN_USER_ID)
+        await save_profile(
+            org_id=org_id,
+            name='work',
+            request=SaveProfileRequest(
+                llm=StrictLLM(model='openai/gpt-4o', extra_headers=_P)
+            ),
+            user_id=user_id,
+        )
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {'llm': {'model': 'openai/gpt-4o', 'extra_headers': _O}},
+        )
+
+        await save_profile(
+            org_id=org_id,
+            name='work',
+            request=SaveProfileRequest.model_validate(body),
+            user_id=user_id,
+        )
+
+        saved = _load_profiles(await _read_org(async_session_maker, org_id))
+        assert saved.require('work').extra_headers == expected
+
+    @pytest.mark.asyncio
+    async def test_flag_on_new_profile_uses_snapshot(
+        self, async_session_maker, patch_route_db
+    ):
+        org_id = patch_route_db
+        await _set_org_agent_settings(
+            async_session_maker,
+            org_id,
+            {'llm': {'model': 'openai/gpt-4o', 'extra_headers': _O}},
+        )
+        await save_profile(
+            org_id=org_id,
+            name='fresh',
+            request=SaveProfileRequest.model_validate(_UI_EDIT_BODY),
+            user_id=str(ADMIN_USER_ID),
+        )
+        saved = _load_profiles(await _read_org(async_session_maker, org_id))
+        assert saved.require('fresh').extra_headers == _O
+
+
 class TestActivateTransactionAtomicity:
     """Activate must commit the org marker and the member diff together."""
 

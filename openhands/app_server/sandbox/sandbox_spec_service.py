@@ -192,7 +192,7 @@ async def _resolve_sandbox_spec(
     if sandbox_spec_id is not None:
         spec = await sandbox_spec_service.get_sandbox_spec(sandbox_spec_id)
         if spec is None:
-            raise ValueError(f'Sandbox Spec {sandbox_spec_id!r} not found')
+            raise sandbox_spec_unavailable(sandbox_spec_id)
         return spec
 
     profile_spec_id = await profile_spec_lookup() if profile_spec_lookup else None
@@ -200,7 +200,10 @@ async def _resolve_sandbox_spec(
         spec = await sandbox_spec_service.get_sandbox_spec(profile_spec_id)
         if spec is not None:
             return spec
-        if profile_spec_fallback:
+        if (
+            profile_spec_fallback
+            and await sandbox_spec_service.is_sandbox_spec_accessible(profile_spec_id)
+        ):
             # A backend that cannot apply egress groups: the lost spec cannot
             # have given this launch a group, so keep the old fallback.
             logger.warning(
@@ -213,6 +216,20 @@ async def _resolve_sandbox_spec(
         logger.warning('Agent profile sandbox spec %r not found.', profile_spec_id)
         raise agent_profile_spec_unavailable(profile_spec_id)
     return await sandbox_spec_service.get_default_sandbox_spec()
+
+
+def sandbox_spec_unavailable(spec_id: str) -> SandboxError:
+    """Use the same client error for a missing spec and a spec outside the org's access."""
+    return SandboxError(
+        {
+            'code': 'sandbox_spec_unavailable',
+            'message': (
+                f'Sandbox spec {spec_id!r} is not available. Choose one from '
+                'GET /api/v1/sandbox-specs/search or start with the default.'
+            ),
+        },
+        status_code=422,
+    )
 
 
 def agent_profile_spec_unavailable(spec_id: str) -> SandboxError:
