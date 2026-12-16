@@ -378,6 +378,7 @@ async def _run_post_resume_task(
         working_dir='/workspace/project',
     )
     httpx_client = AsyncMock()
+    jwt_service = Mock()
     owner_auth = Mock()
     conversation_service = Mock(spec=LiveStatusAppConversationService)
     conversation_service.restore_git_credentials_after_resume = _record(
@@ -392,6 +393,7 @@ async def _run_post_resume_task(
         sandbox_service,
         sandbox_spec_service,
         httpx_client,
+        jwt_service,
         conversation_service,
     ):
         context = AsyncMock()
@@ -412,8 +414,12 @@ async def _run_post_resume_task(
             return_value=contexts[2],
         ),
         patch(
-            'openhands.app_server.sandbox.sandbox_router.get_app_conversation_service',
+            'openhands.app_server.sandbox.sandbox_router.get_jwt_service',
             return_value=contexts[3],
+        ),
+        patch(
+            'openhands.app_server.sandbox.sandbox_router.get_app_conversation_service',
+            return_value=contexts[4],
         ) as get_conversation_service,
         patch(
             'openhands.app_server.sandbox.sandbox_router.AsyncRemoteWorkspace'
@@ -448,6 +454,7 @@ async def _run_post_resume_task(
     return SimpleNamespace(
         sandbox=sandbox,
         httpx_client=httpx_client,
+        jwt_service=jwt_service,
         workspace=workspace_type.return_value,
         rebind=rebind,
         reapply=reapply,
@@ -463,7 +470,7 @@ async def _run_post_resume_task(
 @pytest.mark.asyncio
 async def test_post_resume_task_rebinds_codex_credentials_for_the_sandbox():
     """The resumed agent server refuses to hydrate a Codex conversation bound to
-    the saved credential until the binding is re-sent with its new session key."""
+    the saved credential until the binding is re-sent for its new session key."""
     run = await _run_post_resume_task('https://app.example')
 
     run.rebind.assert_awaited_once_with(
@@ -471,6 +478,7 @@ async def test_post_resume_task_rebinds_codex_credentials_for_the_sandbox():
         sandbox=run.sandbox,
         agent_server_url='https://agent.example',
         web_url='https://app.example',
+        jwt_service=run.jwt_service,
     )
     run.configure.assert_awaited_once()
 

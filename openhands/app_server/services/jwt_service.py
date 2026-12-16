@@ -50,6 +50,7 @@ class JwtAudience(StrEnum):
     SIGNUP_LINK = 'openhands:signup-link'
     SLACK_OAUTH_STATE = 'openhands:slack-oauth-state'
     INFERENCE = 'openhands:inference'
+    CODEX_CREDENTIAL_BINDING = 'openhands:codex-credential-binding'
 
 
 class JwtService:

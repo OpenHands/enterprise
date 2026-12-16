@@ -227,7 +227,7 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     (
         'PUT',
         '/api/v1/sandboxes/{sandbox_id}/credential-bindings/CODEX_AUTH_JSON',
-    ): 'sandbox callback, authenticated by session key',
+    ): 'sandbox callback, authenticated by the sandbox access token',
     (
         'POST',
         '/api/agent-profiles/{name}/materialize',
