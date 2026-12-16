@@ -139,18 +139,22 @@ RUN rm -f /tmp/trixie-security-InRelease \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# npm bundles its own undici and brace-expansion and no npm release (including
-# 12.2.0) ships fixed versions yet, so swap them in place. Both are drop-in
-# patch/minor releases with unchanged dependencies. Fixes CVE-2026-19534,
-# CVE-2026-85024, CVE-2026-87018, CVE-2026-109383, CVE-2026-109869 (undici) and
-# CVE-2026-102276, CVE-2026-102277, CVE-2026-102278 (brace-expansion). Drop this
-# once the installed npm bundles fixed versions.
+# npm bundles its own undici, brace-expansion and tar and no npm release
+# (including 12.2.3) ships fixed versions yet, so swap them in place. All are
+# drop-in patch/minor releases with unchanged dependencies. Fixes CVE-2026-19534,
+# CVE-2026-85024, CVE-2026-87018, CVE-2026-109383, CVE-2026-109869 (undici),
+# CVE-2026-102276, CVE-2026-102277, CVE-2026-102278 (brace-expansion) and
+# CVE-2026-140242 (tar). Drop this once the installed npm bundles fixed versions.
+# tar stays on 7.x: tar 8 is a new API, and swapping it into a released npm
+# breaks install/ci/pack (npm/cli#10404), so the tar CVEs fixed only in 8.x wait
+# for an npm release that bundles tar 8.
 ARG NPM_UNDICI_VERSION=6.29.1
 ARG NPM_BRACE_EXPANSION_VERSION=5.0.12
+ARG NPM_TAR_VERSION=7.5.24
 RUN set -eux; \
     npm_modules="$(npm root -g)/npm/node_modules"; \
     packs="$(mktemp -d)"; \
-    for spec in "undici@${NPM_UNDICI_VERSION}" "brace-expansion@${NPM_BRACE_EXPANSION_VERSION}"; do \
+    for spec in "undici@${NPM_UNDICI_VERSION}" "brace-expansion@${NPM_BRACE_EXPANSION_VERSION}" "tar@${NPM_TAR_VERSION}"; do \
         name="${spec%@*}"; \
         tarball="$(npm pack --silent --pack-destination "$packs" "$spec")"; \
         rm -rf "${npm_modules:?}/${name}"; \
