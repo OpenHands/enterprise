@@ -295,6 +295,23 @@ class TestLifecycle:
         manager.resume_sandbox.assert_awaited_once_with(SANDBOX_ID)
 
     @pytest.mark.asyncio
+    async def test_resume_retries_while_busy(self, manager, db_session):
+        manager.get_sandbox_info.side_effect = [
+            _info(SandboxState.PAUSED),
+            _info(SandboxState.RUNNING),
+        ]
+        manager.resume_sandbox.side_effect = [
+            SandboxApiException('busy', status_code=429),
+            None,
+        ]
+
+        with patch('asyncio.sleep', AsyncMock()):
+            outcome = await _service(db_session)._resume_at_provider(_stored())
+
+        assert outcome == ProviderOutcome.CHANGED
+        assert manager.resume_sandbox.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_resume_gone_fails(self, manager, db_session):
         manager.get_sandbox_info.side_effect = _not_found()
 

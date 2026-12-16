@@ -112,6 +112,11 @@ def _is_not_found(exc: SandboxException) -> bool:
     return isinstance(exc, SandboxApiException) and exc.status_code == 404
 
 
+def _is_busy(exc: SandboxException) -> bool:
+    """OpenSandbox answers 429 or 503 when no node can take the sandbox yet."""
+    return isinstance(exc, SandboxApiException) and exc.status_code in (429, 503)
+
+
 @dataclass
 class OpenSandboxSandboxService(ManagedSandboxService):
     """Sandbox service backed by OpenSandbox's Fast Sandbox runtime.
@@ -564,12 +569,23 @@ class OpenSandboxSandboxService(ManagedSandboxService):
                 return ProviderOutcome.FAILED
         elif state != SandboxState.PAUSED:
             return ProviderOutcome.SKIPPED
-        try:
-            async with self._manager() as manager:
-                await manager.resume_sandbox(sandbox_id)
-        except SandboxException:
-            _logger.exception(f'Error resuming sandbox {sandbox_id}', stack_info=True)
-            return ProviderOutcome.FAILED
+        # While its checkpoint uploads, a sandbox can only resume on the node
+        # that took the checkpoint. If that node is full, OpenSandbox answers
+        # 429 until the upload finishes and another node can take it.
+        deadline = time.monotonic() + self.resume_timeout_seconds
+        while True:
+            try:
+                async with self._manager() as manager:
+                    await manager.resume_sandbox(sandbox_id)
+                break
+            except SandboxException as exc:
+                if _is_busy(exc) and time.monotonic() < deadline:
+                    await asyncio.sleep(1)
+                    continue
+                _logger.exception(
+                    f'Error resuming sandbox {sandbox_id}', stack_info=True
+                )
+                return ProviderOutcome.FAILED
         if not await self._wait_for_state(sandbox_id, SandboxState.RUNNING):
             _logger.error(f'Sandbox {sandbox_id} did not resume')
             return ProviderOutcome.FAILED
@@ -675,7 +691,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
         description='Seconds between polls while waiting for a dormant agent server',
     )
     resume_timeout_seconds: int = Field(
-        default=120,
+        default=600,
         description='How long to wait for a paused sandbox to run again.',
     )
 
