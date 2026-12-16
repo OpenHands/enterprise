@@ -3,8 +3,9 @@
 import asyncio
 import importlib
 import logging
+import os
 import pkgutil
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 import httpx
@@ -61,6 +62,7 @@ from openhands.app_server.event_callback.sql_event_callback_service import (
 )
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxRecord
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.types import SessionExpiredError
@@ -276,15 +278,58 @@ def detect_automation_trigger(
     return None
 
 
+LEGACY_SESSION_KEY_AUTH_ENV = 'WEBHOOK_LEGACY_SESSION_KEY_AUTH'
+
+
+def _legacy_session_key_auth_enabled() -> bool:
+    return os.environ.get(LEGACY_SESSION_KEY_AUTH_ENV, 'true').lower() not in (
+        'false',
+        '0',
+        'no',
+    )
+
+
+def _accept_legacy_session_key(sandbox_record: SandboxRecord) -> None:
+    """Allow a session key on a webhook endpoint only for a sandbox without a webhook key.
+
+    A sandbox that has a webhook key presents it as ``X-Callback-Key``, so its
+    session key is never accepted here. Every other sandbox still
+    authenticates with its session key until ``WEBHOOK_LEGACY_SESSION_KEY_AUTH``
+    is turned off. Each use is logged, so the count shows when that is safe.
+    """
+    if sandbox_record.has_callback_key:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail='Invalid session API key',
+        )
+    if not _legacy_session_key_auth_enabled():
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail='Session API key authentication is disabled for webhooks',
+        )
+    _logger.info(
+        'webhooks:legacy_session_key_auth',
+        extra={'sandbox_id': sandbox_record.id},
+    )
+
+
 async def valid_sandbox(
     request: Request,
-    session_api_key: str = Depends(
-        APIKeyHeader(name='X-Session-API-Key', auto_error=False)
-    ),
+    session_api_key: Annotated[
+        str | None, Depends(APIKeyHeader(name='X-Session-API-Key', auto_error=False))
+    ] = None,
+    callback_key: Annotated[
+        str | None, Depends(APIKeyHeader(name=CALLBACK_KEY_HEADER, auto_error=False))
+    ] = None,
 ) -> SandboxRecord:
-    """Use a session api key for validation, and get a sandbox record. Subsequent actions
-    are executed in the context of the owner of the sandbox"""
-    if not session_api_key:
+    """Authenticate a sandbox's webhook call and get its sandbox record.
+
+    A sandbox presents the webhook key it was started with (``X-Callback-Key``).
+    A sandbox without one still presents its session key, until that is turned
+    off. When both headers arrive the webhook key decides: a wrong one is never
+    rescued by the session key. Subsequent actions are executed in the context
+    of the owner of the sandbox."""
+    if not callback_key and not session_api_key:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED, detail='X-Session-API-Key header is required'
         )
@@ -295,13 +340,26 @@ async def valid_sandbox(
     # Since we need access to all sandboxes, this is executed in the context of the admin.
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     async with get_sandbox_service(state) as sandbox_service:
-        sandbox_record = await sandbox_service.get_sandbox_record_by_session_api_key(
-            session_api_key
-        )
-        if sandbox_record is None:
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED, detail='Invalid session API key'
+        if callback_key:
+            sandbox_record = await sandbox_service.get_sandbox_record_by_callback_key(
+                callback_key
             )
+            if sandbox_record is None:
+                raise HTTPException(
+                    status.HTTP_401_UNAUTHORIZED, detail='Invalid callback key'
+                )
+        else:
+            assert session_api_key is not None
+            sandbox_record = (
+                await sandbox_service.get_sandbox_record_by_session_api_key(
+                    session_api_key
+                )
+            )
+            if sandbox_record is None:
+                raise HTTPException(
+                    status.HTTP_401_UNAUTHORIZED, detail='Invalid session API key'
+                )
+            _accept_legacy_session_key(sandbox_record)
 
         # Scope webhook services to the authenticated sandbox, independent of the
         # owner's currently selected organization.

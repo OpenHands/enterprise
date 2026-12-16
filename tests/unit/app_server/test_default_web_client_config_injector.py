@@ -9,6 +9,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from openhands.agent_server.env_parser import from_env
+from openhands.app_server.web_client.default_web_client_config_injector import (
+    DefaultWebClientConfigInjector,
+)
+
 
 class TestGetPosthogClientKey:
     """Test cases for _get_posthog_client_key helper function."""
@@ -453,6 +458,29 @@ class TestGetFeatureFlags:
             config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
 
         assert config.feature_flags.enable_agent_canvas_banner is True
+
+    @pytest.mark.parametrize(
+        'env,expected',
+        [
+            ({}, False),
+            ({'ENABLE_UNIFIED_AGENT_PROFILES': '1'}, True),
+            (
+                {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_UNIFIED_AGENT_PROFILES': 'true'},
+                True,
+            ),
+            (
+                {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_UNIFIED_AGENT_PROFILES': 'false'},
+                False,
+            ),
+        ],
+    )
+    def test_unified_agent_profiles_rollout_flag(self, env, expected):
+        with patch.dict(os.environ, env, clear=True):
+            config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
+
+        flags = config.feature_flags.model_dump()
+        assert flags['enable_unified_agent_profiles'] is expected
+        assert flags['enable_agent_profiles_page'] is False
 
     def test_enable_super_admin_false_by_default(self):
         """When ENABLE_SUPER_ADMIN is unset, the Super Admin flag is False."""
@@ -1095,6 +1123,9 @@ class TestUserProvisioningEnabled:
             async def resolve(self, key, default=None):
                 return False
 
+            async def is_switched_on(self, key):
+                return False
+
             async def get_global_flags(self):
                 return {}
 
@@ -1136,6 +1167,9 @@ class TestRequireVerifiedEmails:
 
         class _FakeFeatureFlagService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
             async def get_global_flags(self):
@@ -1331,6 +1365,9 @@ class TestResolveFlag:
             async def resolve(self, key, default=None):
                 return True
 
+            async def is_switched_on(self, key):
+                return False
+
             async def get_global_flags(self):
                 return {'ENABLE_BILLING': True}
 
@@ -1362,6 +1399,9 @@ class TestResolveFlag:
 
         class _FakeService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         class _FakeGlobalConfig:
@@ -1396,6 +1436,9 @@ class TestResolveFlag:
 
         class _FakeService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         class _FakeGlobalConfig:
@@ -1433,6 +1476,9 @@ class TestResolveFlag:
             async def resolve(self, key, default=None):
                 return False
 
+            async def is_switched_on(self, key):
+                return False
+
         class _FakeGlobalConfig:
             app_mode = AppMode.SAAS
 
@@ -1465,6 +1511,9 @@ class TestResolveFlag:
 
         class _FakeService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         class _FakeGlobalConfig:
@@ -1866,6 +1915,83 @@ class TestInstanceFeatureSwitches:
         assert flags == {flag: flag in switched_on for flag in _ALL_FLAGS}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('row_enabled', 'effect'),
+        [
+            (True, 'include'),
+            (True, 'exclude'),
+            (False, 'include'),
+        ],
+    )
+    async def test_canvas_apps_follow_the_switch_whatever_its_rules(
+        self, flag_db, row_enabled, effect
+    ):
+        """Org-targeted rules do not hide Apps; the per-org routes apply them."""
+        # Arrange
+        import uuid
+
+        from storage.feature_flag import FeatureFlagRuleEffect
+        from storage.feature_flag_store import FeatureFlagStore
+
+        await FeatureFlagStore.create_flag(
+            key='ENABLE_CANVAS_APPS', enabled=row_enabled
+        )
+        await FeatureFlagStore.create_rule(
+            'ENABLE_CANVAS_APPS',
+            FeatureFlagRuleEffect(effect),
+            org_id=str(uuid.uuid4()),
+        )
+
+        # Act
+        flags = await self._flags({})
+
+        # Assert
+        assert flags == {
+            flag: row_enabled and flag in _CANVAS_APPS_FLAGS for flag in _ALL_FLAGS
+        }
+
+    @pytest.mark.asyncio
+    async def test_canvas_apps_off_when_service_absent(self):
+        """OSS installs without the enterprise service never show Apps."""
+        # Arrange
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        # Act
+        with patch(
+            'builtins.__import__',
+            side_effect=ImportError('no enterprise package'),
+        ):
+            result = await mod._is_flag_switched_on('ENABLE_CANVAS_APPS')
+
+        # Assert
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_canvas_apps_off_when_the_lookup_fails(self):
+        """A database error hides Apps instead of failing the config endpoint."""
+        # Arrange
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        # Act
+        with (
+            patch(
+                'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+                new_callable=AsyncMock,
+                side_effect=RuntimeError('db down'),
+            ),
+            patch.object(mod.logger, 'warning') as warning,
+        ):
+            result = await mod._is_flag_switched_on('ENABLE_CANVAS_APPS')
+
+        # Assert
+        assert result is False
+        assert 'ENABLE_CANVAS_APPS' in warning.call_args.args[0]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('env_value', [True, False])
     async def test_env_value_when_service_absent(self, env_value):
         """OSS installs without the enterprise service keep the env value."""
@@ -1993,6 +2119,9 @@ class TestResolveEnableIntegratedIdp:
                 # Mirrors the env-var fallback _resolve_flag would otherwise
                 # use; irrelevant to this test, which only asserts on
                 # enable_integrated_idp.
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         fake_module = types.ModuleType('server.services.feature_flag_service')

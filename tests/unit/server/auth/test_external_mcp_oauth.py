@@ -1053,6 +1053,7 @@ async def test_start_task_runs_as_the_granting_user_with_only_the_allowed_fields
     app, provider = oauth_app
     user, other = two_members
     seen: dict = {}
+    finish_start = asyncio.Event()
 
     class FakeConversations:
         async def start_app_conversation(self, request):
@@ -1062,8 +1063,9 @@ async def test_start_task_runs_as_the_granting_user_with_only_the_allowed_fields
             )
             seen['task'] = task
             yield task
-            # Let the tool return while the start is still in progress.
-            await asyncio.sleep(0.3)
+            # Hold the start in progress until the test lets it finish; the
+            # timeout only keeps a failing test from hanging.
+            await asyncio.wait_for(finish_start.wait(), timeout=10)
             task.status = AppConversationStartTaskStatus.READY
             seen['finished'] = True
             yield task
@@ -1164,6 +1166,7 @@ async def test_start_task_runs_as_the_granting_user_with_only_the_allowed_fields
             assert failed and 'still starting' in text
             # The start keeps running to completion after the tool has returned.
             assert not seen.get('finished')
+            finish_start.set()
             for _ in range(100):
                 if seen.get('finished'):
                     break

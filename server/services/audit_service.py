@@ -33,6 +33,8 @@ CATEGORY_SECRET = 'secret'
 TARGET_ORG_SECRET = 'org_secret'
 CATEGORY_PROXY = 'proxy'
 TARGET_PROXY_ALLOWLIST_ENTRY = 'proxy_allowlist_entry'
+CATEGORY_INSTANCE = 'instance'
+TARGET_INSTANCE_SETTING = 'instance_setting'
 CATEGORY_API_KEY = 'api_key'
 TARGET_API_KEY = 'api_key'
 TARGET_LLM_KEY = 'llm_key'
@@ -47,6 +49,8 @@ ORG_SECRET_DELETED = 'org.secret.deleted'
 PROXY_ALLOWLIST_CREATED = 'instance.proxy_allowlist.created'
 PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
 PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
+
+AUDIT_LOG_RETENTION_UPDATED = 'instance.audit_log_retention.updated'
 
 API_KEY_CREATED = 'api_key.created'
 API_KEY_DELETED = 'api_key.deleted'
@@ -65,10 +69,11 @@ SERVICE_ACCOUNT_GIT_CONNECTION_DELETED = 'service_account.git_connection.deleted
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
-    TARGET_ORG_SECRET: frozenset({'name', 'value_version'}),
+    TARGET_ORG_SECRET: frozenset({'name', 'value_version', 'delivery', 'proxy_hosts'}),
     TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
         {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
     ),
+    TARGET_INSTANCE_SETTING: frozenset({'audit_log_retention_days'}),
     TARGET_API_KEY: frozenset({'token_role', 'expires_at'}),
     TARGET_SERVICE_ACCOUNT: frozenset(
         {'name', 'provider', 'host', 'github_app_id', 'github_installation_id'}

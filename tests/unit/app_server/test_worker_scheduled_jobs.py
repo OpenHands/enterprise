@@ -298,11 +298,12 @@ async def test_a_sync_job_that_exits_fails_and_the_worker_survives(
 async def test_a_budget_job_is_stopped_at_its_deadline(conninfo, monkeypatch, name):
     monkeypatch.setattr(scheduled_jobs, 'DEADLINE_SECONDS', 1)
     # run_maintenance_tasks sleeps for a task's delay after processing it, so this
-    # row keeps the job running past its deadline.
+    # row keeps the job running past its deadline. It is a budget task because
+    # budget_maintenance drains only those.
     _sql(
         conninfo,
         'INSERT INTO maintenance_tasks (status, processor_type, processor_json, delay) '
-        "VALUES ('PENDING', 'not.a.processor', '{}', 600)",
+        f"VALUES ('PENDING', '{run_budget_maintenance.BUDGET_PROCESSOR_TYPE}', '{{\"org_ids\": []}}', 600)",
     )
 
     started = time.monotonic()

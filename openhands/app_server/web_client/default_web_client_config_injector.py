@@ -11,6 +11,7 @@ from openhands.app_server.integrations.jira_dc.config import (
 from openhands.app_server.integrations.provider import ProviderHandler
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.utils import secret_proxy_hooks
+from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.app_server.utils.slack_config import is_slack_configured
 from openhands.app_server.web_client.email_change_config import (
     is_email_change_enabled,
@@ -219,8 +220,8 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     HIDE_PERSONAL_WORKSPACES, ENABLE_AGENT_CANVAS_BANNER,
     ENABLE_BYOR_EXPORT, ENABLE_SUPER_ADMIN, ENABLE_OAUTH_V2_LOGIN,
     ENABLE_AGENT_CONTEXT_PAGE, ENABLE_AGENT_PROFILES_PAGE,
-    ENABLE_ORG_AGENT_PROFILES, ENABLE_MODEL_ROUTER, and ENABLE_SERVICE_ACCOUNTS
-    from environment.
+    ENABLE_UNIFIED_AGENT_PROFILES, ENABLE_ORG_AGENT_PROFILES,
+    ENABLE_MODEL_ROUTER, and ENABLE_SERVICE_ACCOUNTS from environment.
 
     OH_ALLOW_USER_LLM_CONFIGURATION and ENABLE_ACP are the exceptions: they
     default to 'true' when unset. OH_ALLOW_USER_LLM_CONFIGURATION keeps the
@@ -236,7 +237,8 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     enable_org_mcp_servers are re-resolved as well: the value here applies
     until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
     enable_factories has no env input: only its ENABLE_FACTORIES database
-    flag turns it on. enable_canvas_apps is the same, with ENABLE_CANVAS_APPS.
+    flag turns it on. enable_canvas_apps has no env input either: it follows
+    the ENABLE_CANVAS_APPS switch only (see ``_is_flag_switched_on``).
     enable_integrated_idp is not set here at all —
     it depends on whether a real IDP is configured in the DB, so it is
     resolved in ``get_web_client_config`` (see ``_resolve_enable_integrated_idp``)
@@ -267,6 +269,9 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         enable_litellm=_env_flag_enabled('ENABLE_LEGACY_LITELLM', 'true'),
         enable_agent_context_page=_env_flag_enabled('ENABLE_AGENT_CONTEXT_PAGE'),
         enable_agent_profiles_page=_env_flag_enabled('ENABLE_AGENT_PROFILES_PAGE'),
+        enable_unified_agent_profiles=_env_flag_enabled(
+            'ENABLE_UNIFIED_AGENT_PROFILES'
+        ),
         enable_org_agent_profiles=_env_flag_enabled('ENABLE_ORG_AGENT_PROFILES'),
         enable_org_mcp_servers=_env_flag_enabled('ENABLE_ORG_MCP_SERVERS'),
         enable_model_router=_env_flag_enabled('ENABLE_MODEL_ROUTER'),
@@ -334,6 +339,24 @@ async def _resolve_flag_or_env(key: str, env_value: bool) -> bool:
     except Exception:
         return env_value
     return await feature_flag_service.resolve(key, default=env_value)
+
+
+async def _is_flag_switched_on(key: str) -> bool:
+    """Whether a database-only flag's global switch is on, ignoring its rules.
+
+    There is no organization here; the per-organization routes apply the rules.
+    """
+    try:
+        from server.services.feature_flag_service import feature_flag_service
+    except Exception:
+        return False
+    try:
+        return await feature_flag_service.is_switched_on(key)
+    except Exception:
+        logger.warning(
+            f'Could not read the {key} switch; reporting it off', exc_info=True
+        )
+        return False
 
 
 async def _resolve_enable_integrated_idp() -> bool:
@@ -461,9 +484,7 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_factories': await _resolve_flag_or_env(
                     'ENABLE_FACTORIES', False
                 ),
-                'enable_canvas_apps': await _resolve_flag_or_env(
-                    'ENABLE_CANVAS_APPS', False
-                ),
+                'enable_canvas_apps': await _is_flag_switched_on('ENABLE_CANVAS_APPS'),
                 'enable_org_sandbox_specs': await _resolve_flag_or_env(
                     'ENABLE_ORG_SANDBOX_SPECS', False
                 ),

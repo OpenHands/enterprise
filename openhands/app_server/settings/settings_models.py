@@ -675,6 +675,14 @@ def _apply_mcp_config_update(
     return merged
 
 
+def _without_legacy_public_skill_discovery(data: Any) -> Any:
+    """Leave public catalog discovery to the server's policy-aware launch path."""
+    context = data.get('agent_context') if isinstance(data, dict) else None
+    if isinstance(context, dict) and 'load_public_skills' in context:
+        return {**data, 'agent_context': {**context, 'load_public_skills': False}}
+    return data
+
+
 def _load_persisted_agent_settings(
     data: Any,
 ) -> OpenHandsAgentSettings | ACPAgentSettings:
@@ -686,7 +694,9 @@ def _load_persisted_agent_settings(
     discriminated :data:`AgentSettingsConfig` union. Rows without a
     ``schema_version`` are migrated as legacy rows, not rejected as requests.
     """
-    return validate_agent_settings(data or {}, persisted=True)
+    return validate_agent_settings(
+        _without_legacy_public_skill_discovery(data or {}), persisted=True
+    )
 
 
 def agent_llm(agent_settings: AgentSettingsConfig) -> LLM | None:
@@ -740,17 +750,33 @@ def _load_persisted_conversation_settings(data: Any) -> ConversationSettings:
 
 
 class SandboxGroupingStrategy(str, Enum):
-    """Strategy for grouping conversations within sandboxes."""
+    """Where a new conversation starts: a sandbox of its own, or a running one.
+
+    There are two options. ``NO_GROUPING`` is "New sandbox", the default.
+    ``GROUP_BY_NEWEST`` is "New workspace in an existing sandbox". The other
+    three members are earlier ways of choosing a sandbox to share; they stay so
+    stored values and deployment settings still load, and they mean
+    ``GROUP_BY_NEWEST`` (see ``canonical_sandbox_grouping_strategy``).
+    """
 
     NO_GROUPING = 'NO_GROUPING'  # Default - each conversation gets its own sandbox
-    GROUP_BY_NEWEST = 'GROUP_BY_NEWEST'  # Add to the most recently created sandbox
-    LEAST_RECENTLY_USED = (
-        'LEAST_RECENTLY_USED'  # Add to the least recently used sandbox
-    )
-    FEWEST_CONVERSATIONS = (
-        'FEWEST_CONVERSATIONS'  # Add to sandbox with fewest conversations
-    )
-    ADD_TO_ANY = 'ADD_TO_ANY'  # Add to any available sandbox (first found)
+    GROUP_BY_NEWEST = 'GROUP_BY_NEWEST'  # Own workspace in the newest sandbox
+    LEAST_RECENTLY_USED = 'LEAST_RECENTLY_USED'  # Retired: GROUP_BY_NEWEST
+    FEWEST_CONVERSATIONS = 'FEWEST_CONVERSATIONS'  # Retired: GROUP_BY_NEWEST
+    ADD_TO_ANY = 'ADD_TO_ANY'  # Retired: GROUP_BY_NEWEST
+
+
+def canonical_sandbox_grouping_strategy(
+    value: SandboxGroupingStrategy | None,
+) -> SandboxGroupingStrategy | None:
+    """Reduce a strategy to one of the two options; None stays None.
+
+    A retired sharing strategy becomes ``GROUP_BY_NEWEST``, so a profile or a
+    deployment that chose to share sandboxes keeps sharing them.
+    """
+    if value is None or value == SandboxGroupingStrategy.NO_GROUPING:
+        return value
+    return SandboxGroupingStrategy.GROUP_BY_NEWEST
 
 
 def _normalize_sandbox_grouping_strategy(
@@ -885,12 +911,12 @@ class Settings(BaseModel):
     # sandbox's spec matches the recorded provenance. Same non-persisted
     # contract.
     active_agent_profile_sandbox_spec_id: str | None = None
-    # The launched profile's grouping strategy
-    # (``AgentProfile.sandbox_grouping_strategy``), from the same snapshot.
-    # None falls back to the deployment-configured default (see
-    # ``LiveStatusAppConversationServiceInjector.sandbox_grouping_strategy``),
-    # and ultimately to ``SandboxGroupingStrategy.NO_GROUPING``. Same
-    # non-persisted contract.
+    # The launched profile's sandbox option
+    # (``AgentProfile.sandbox_grouping_strategy``), from the same snapshot,
+    # reduced to ``NO_GROUPING`` or ``GROUP_BY_NEWEST``. None means the profile
+    # has not chosen, which is ``NO_GROUPING``: a new sandbox. The deployment
+    # default (``LiveStatusAppConversationServiceInjector``) applies only to a
+    # launch that resolved no profile. Same non-persisted contract.
     active_agent_profile_sandbox_grouping_strategy: SandboxGroupingStrategy | None = (
         None
     )
@@ -1036,7 +1062,9 @@ class Settings(BaseModel):
             # The SDK owns the discriminated-union merge: replace on
             # ``agent_kind`` change, deep-merge within a variant. Cross-kind
             # config preservation tracked in OpenHands/OpenHands#14370.
-            new_settings = apply_agent_settings_diff(self.agent_settings, coerced)
+            new_settings = apply_agent_settings_diff(
+                self.agent_settings, _without_legacy_public_skill_discovery(coerced)
+            )
             if replace_mcp_config:
                 dumped = new_settings.model_dump(
                     mode='json', context={'expose_secrets': True}
@@ -1198,8 +1226,8 @@ class Settings(BaseModel):
                 _coerce_dict_secrets(agent_settings)
             ).model_dump(mode='json', context={'expose_secrets': True})
         elif isinstance(agent_settings, (OpenHandsAgentSettings, ACPAgentSettings)):
-            data['agent_settings'] = agent_settings.model_dump(
-                mode='json', context={'expose_secrets': True}
+            data['agent_settings'] = _without_legacy_public_skill_discovery(
+                agent_settings.model_dump(mode='json', context={'expose_secrets': True})
             )
 
         # --- Conversation settings: normalize ---

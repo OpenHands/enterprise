@@ -50,7 +50,10 @@ from server.routes.admin_users import admin_user_router  # noqa: E402
 from server.routes.agent_profiles import router as agent_profiles_router  # noqa: E402
 from server.routes.analytics_events import analytics_events_router  # noqa: E402
 from server.routes.api_keys import api_router as api_keys_router  # noqa: E402
-from server.routes.audit_events import audit_events_router  # noqa: E402
+from server.routes.audit_events import (  # noqa: E402
+    audit_events_router,
+    audit_log_retention_router,
+)
 from server.routes.auth import api_router, oauth_router  # noqa: E402
 from server.routes.billing import billing_router  # noqa: E402
 from server.routes.email import api_router as email_router  # noqa: E402
@@ -95,9 +98,8 @@ from server.routes.org_profiles import router as org_profiles_router  # noqa: E4
 from server.routes.org_provider_connections import (  # noqa: E402
     router as org_provider_connections_router,
 )
-from server.routes.org_sandbox_specs import (  # noqa: E402
-    org_sandbox_spec_limits_router,
-    org_sandbox_specs_router,
+from server.routes.org_sandbox_access import (  # noqa: E402
+    org_sandbox_access_router,
 )
 from server.routes.org_secrets import org_secrets_router  # noqa: E402
 from server.routes.orgs import org_router  # noqa: E402
@@ -266,6 +268,7 @@ base_app.include_router(invitation_router)  # Static member paths precede /{user
 base_app.include_router(org_router)  # Add routes for organization management
 base_app.include_router(org_secrets_router)  # Org-shared secrets CRUD
 base_app.include_router(audit_events_router)  # Organization audit log
+base_app.include_router(audit_log_retention_router)  # How long events are kept
 base_app.include_router(org_mcp_servers_router)  # Org-scoped MCP server listings
 base_app.include_router(org_canvas_apps_router)  # Org-approved Agent Canvas Apps
 base_app.include_router(service_accounts_router)  # Service account admin
@@ -293,11 +296,8 @@ base_app.include_router(
     warm_runtime_admin_router
 )  # Add routes for runtime-api warm runtime configs CRUD (super-admin-only)
 base_app.include_router(
-    org_sandbox_spec_limits_router
-)  # Limits for the sandbox specs Org Admins manage (super-admin-only)
-base_app.include_router(
-    org_sandbox_specs_router
-)  # Sandbox specs Org Admins manage for their own org
+    org_sandbox_access_router
+)  # Which granted sandbox specs an org allows, and its default (OHE-4441)
 if USER_PROVISIONING_ENABLED:
     # Privileged admin route — registered only when the
     # USER_PROVISIONING_ENABLED env var (driven by Helm value

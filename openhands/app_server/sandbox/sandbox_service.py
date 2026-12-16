@@ -276,6 +276,16 @@ class SandboxService(ABC):
         Return None if no sandbox matches the key.
         """
 
+    async def get_sandbox_record_by_callback_key(
+        self, callback_key: str
+    ) -> SandboxRecord | None:
+        """Get persisted sandbox identity by its webhook key, without querying the runtime.
+
+        Only a backend that hands a sandbox a webhook spec of its own has such
+        keys. Every other backend has none, so no key matches.
+        """
+        return None
+
     async def batch_get_sandboxes(
         self, sandbox_ids: list[str]
     ) -> list[SandboxInfo | None]:
@@ -308,7 +318,7 @@ class SandboxService(ABC):
         ``profile_sandbox`` is the image of the Agent Profile a conversation
         launch already resolved; ``None`` means no launch did, so the user's
         effective profile is looked up. It ranks below an explicit
-        ``sandbox_spec_id``.
+        ``sandbox_spec_id``. Its ``profile_id`` is recorded on the sandbox.
 
         ``started_by`` is recorded on the sandbox. The public start endpoint
         leaves the default, ``SANDBOX_API``; the app conversation service passes

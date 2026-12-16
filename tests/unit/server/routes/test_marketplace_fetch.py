@@ -64,6 +64,11 @@ def write(repo: Path, files: dict[str, str | int]) -> str:
     return git(repo, 'rev-parse', 'HEAD')
 
 
+@pytest.fixture(autouse=True)
+def allowed_app_sources(monkeypatch):
+    monkeypatch.setenv('CANVAS_APPS_ALLOWED_SOURCES', 'github.com/acme/skills')
+
+
 @pytest.fixture
 def remote(tmp_path, monkeypatch) -> Path:
     repo = tmp_path / 'remote'
@@ -191,7 +196,13 @@ async def test_unknown_commit_is_reported_as_a_checkout_failure(remote, user_con
 
 
 @pytest.mark.asyncio
-async def test_preview_lists_the_skills_of_a_real_remote(remote, user_context):
+async def test_preview_lists_the_skills_of_a_real_remote(
+    remote, user_context, monkeypatch
+):
+    monkeypatch.setattr(
+        'storage.instance_operational_settings.read_operational_settings',
+        AsyncMock(return_value={}),
+    )
     write(
         remote,
         {
