@@ -457,6 +457,35 @@ async def test_stream_start_propagates_failure():
 
 
 @pytest.mark.asyncio
+async def test_stream_start_closes_start_generator_on_disconnect():
+    request = AppConversationStartRequest()
+    service = MagicMock()
+    closed = MagicMock()
+
+    async def start(_request):
+        try:
+            yield AppConversationStartTask(
+                created_by_user_id='user-id', request=request
+            )
+        finally:
+            closed()
+
+    service.start_app_conversation = start
+    with patch(
+        'openhands.app_server.app_conversation.app_conversation_router.get_app_conversation_service',
+        return_value=_ServiceContext(service),
+    ):
+        stream = _stream_app_conversation_start(request, MagicMock())
+        try:
+            await anext(stream)
+            await anext(stream)
+        finally:
+            await stream.aclose()
+
+    closed.assert_called_once_with()
+
+
+@pytest.mark.asyncio
 async def test_stream_start_serializes_multiple_tasks_with_commas():
     request = AppConversationStartRequest()
     tasks = [

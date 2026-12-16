@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import exists, select, update
+from sqlalchemy.sql.elements import ColumnElement
 
 from openhands.app_server.sandbox.sandbox_store import (
     SandboxGitLabAccess,
@@ -72,9 +75,10 @@ class GitLabRelayLeaseStore:
         if not pod_uid:
             raise ValueError('a lease needs a pod uid')
         value = secrets.token_urlsafe(32)
+        digest = lease_digest(value)
         now = datetime.now(UTC)
         row = GitLabRelayLease(
-            lease_digest=lease_digest(value),
+            lease_digest=digest,
             user_id=scope.user_id,
             org_id=scope.org_id,
             conversation_id=scope.conversation_id,
@@ -92,28 +96,49 @@ class GitLabRelayLeaseStore:
             created_at=now,
             expires_at=now + ttl,
         )
-        async with a_session_maker() as session:
-            if automation_attempt:
-                from server.gitlab_relay.automation_attempt import (
-                    require_active_attempt,
-                )
+        commit_started = False
+        try:
+            async with a_session_maker() as session:
+                if automation_attempt:
+                    from server.gitlab_relay.automation_attempt import (
+                        require_active_attempt,
+                    )
 
-                await require_active_attempt(
-                    session, scope.user_id, scope.org_id, scope.conversation_id
+                    await require_active_attempt(
+                        session, scope.user_id, scope.org_id, scope.conversation_id
+                    )
+                await session.execute(
+                    update(GitLabRelayLease)
+                    .where(
+                        GitLabRelayLease.sandbox_id == scope.sandbox_id,
+                        GitLabRelayLease.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=now)
                 )
-            await session.execute(
-                update(GitLabRelayLease)
-                .where(
-                    GitLabRelayLease.sandbox_id == scope.sandbox_id,
-                    GitLabRelayLease.revoked_at.is_(None),
-                )
-                .values(revoked_at=now)
-            )
-            session.add(row)
-            await session.commit()
-            await session.refresh(row)
-            session.expunge(row)
+                session.add(row)
+                commit_started = True
+                await session.commit()
+                await session.refresh(row)
+                session.expunge(row)
+        except BaseException:
+            # Close the mint transaction before cleaning up a row that
+            # may have persisted before the caller received it.
+            if commit_started:
+                await asyncio.shield(GitLabRelayLeaseStore._revoke_unreturned(digest))
+            raise
         return value, row
+
+    @staticmethod
+    async def _revoke_unreturned(digest: str) -> None:
+        """Revoke a minted row whose value never reached the caller."""
+        try:
+            await GitLabRelayLeaseStore._revoke_active(
+                GitLabRelayLease.lease_digest == digest
+            )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                'gitlab_relay:unreturned_lease_revoke_failed'
+            )
 
     @staticmethod
     async def get_active(lease: str) -> GitLabRelayLease | None:
@@ -149,13 +174,28 @@ class GitLabRelayLeaseStore:
     @staticmethod
     async def revoke_for_sandbox(sandbox_id: str) -> int:
         """Revoke the sandbox's active lease. Returns how many were revoked."""
+        return await GitLabRelayLeaseStore._revoke_active(
+            GitLabRelayLease.sandbox_id == sandbox_id
+        )
+
+    @staticmethod
+    async def revoke(lease_id: UUID) -> int:
+        """Revoke this one lease if it is still active; 1 if it was, else 0.
+
+        Unlike ``revoke_for_sandbox`` it leaves any other lease of the
+        sandbox alone, such as one a retry or resume minted since.
+        """
+        return await GitLabRelayLeaseStore._revoke_active(
+            GitLabRelayLease.id == lease_id
+        )
+
+    @staticmethod
+    async def _revoke_active(*conditions: ColumnElement[bool]) -> int:
+        """Revoke the active leases matching ``conditions``; how many."""
         async with a_session_maker() as session:
             result = await session.execute(
                 update(GitLabRelayLease)
-                .where(
-                    GitLabRelayLease.sandbox_id == sandbox_id,
-                    GitLabRelayLease.revoked_at.is_(None),
-                )
+                .where(*conditions, GitLabRelayLease.revoked_at.is_(None))
                 .values(revoked_at=datetime.now(UTC))
             )
             await session.commit()

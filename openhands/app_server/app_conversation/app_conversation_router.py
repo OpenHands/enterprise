@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any, AsyncGenerator, Literal
@@ -605,12 +606,18 @@ async def start_app_conversation(
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, 'Invalid brokered automation launch route'
         )
+    # An interactive start may ask for brokered GitHub (default-off beta);
+    # the service decides and refuses before allocating anything. An
+    # automation must come through the brokered automation route.
     if (
         brokered_automation is None
         and getattr(start_request, 'github_broker', None) is not None
+        and start_request.trigger == ConversationTrigger.AUTOMATION
     ):
         raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, 'Brokered GitHub access requires an automation'
+            status.HTTP_400_BAD_REQUEST,
+            'Brokered GitHub access for an automation requires the brokered '
+            'automation route',
         )
     if brokered_automation is not None:
         from openhands.app_server.app_conversation.live_status_app_conversation_service import (
@@ -3199,12 +3206,15 @@ async def _stream_app_conversation_start(
         async with get_app_conversation_service(state) as app_conversation_service:
             yield '[\n'
             comma = False
-            async for task in app_conversation_service.start_app_conversation(request):
-                chunk = task.model_dump_json()
-                if comma:
-                    chunk = ',\n' + chunk
-                comma = True
-                yield chunk
+            async with aclosing(
+                app_conversation_service.start_app_conversation(request)
+            ) as tasks:
+                async for task in tasks:
+                    chunk = task.model_dump_json()
+                    if comma:
+                        chunk = ',\n' + chunk
+                    comma = True
+                    yield chunk
             yield ']'
     except BaseException:
         raise

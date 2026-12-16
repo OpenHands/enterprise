@@ -204,12 +204,17 @@ def _socket_peer(request: Request) -> str | None:
     return host if isinstance(host, str) and host else None
 
 
+# An automation's installation grant and an interactive member's App user
+# grant (``server.github_broker.interactive``).
+_GITHUB_LEASE_PROVIDERS = frozenset({'github', 'github_user'})
+
+
 async def _verify_sender(lease: GitLabRelayLease, peer: str | None) -> None:
     """The caller must be the lease's pod, as the Runtime API sees it now."""
     record = await GitLabRelayLeaseStore.get_sandbox_record(lease.sandbox_id)
     expected_access = (
         SandboxGitLabAccess.BROKERED_GITHUB.value
-        if lease.provider == 'github'
+        if lease.provider in _GITHUB_LEASE_PROVIDERS
         else SandboxGitLabAccess.BROKERED.value
     )
     if (
@@ -270,6 +275,40 @@ async def _resolve_github_token(lease: GitLabRelayLease) -> str:
             503 if exc.transient else 403, f'github_{exc.reason}'
         ) from None
     return token.get_secret_value()
+
+
+def _github_interactive_broker_enabled() -> bool:
+    from server.github_broker.interactive import (
+        is_github_interactive_broker_enabled,
+    )
+
+    return is_github_interactive_broker_enabled()
+
+
+async def _resolve_github_user_token(
+    lease: GitLabRelayLease, operation: RelayOperation
+) -> str:
+    """The interactive member's current GitHub App user token.
+
+    Every binding of the lease and the member's GitHub access for this
+    operation is checked again first; nothing falls back to an installation
+    token or a saved token.
+    """
+    from server.github_broker.interactive import (
+        GitHubUserAccessRefusal,
+        resolve_relay_user_token,
+    )
+
+    try:
+        return await resolve_relay_user_token(
+            lease, writes=operation.writes, client=_get_upstream_client()
+        )
+    except GitHubUserAccessRefusal as exc:
+        if exc.reason == 'org_not_enabled':
+            raise RelayDenied(403, 'org_not_enabled') from None
+        raise RelayDenied(
+            503 if exc.transient else 403, f'github_user_{exc.reason}'
+        ) from None
 
 
 async def _resolve_gitlab_token(lease: GitLabRelayLease) -> str:
@@ -435,7 +474,11 @@ async def relay(relay_path: str, request: Request) -> Response:
     lease: GitLabRelayLease | None = None
     operation: RelayOperation | None = None
     try:
-        if not (is_gitlab_relay_enabled() or is_github_broker_enabled()):
+        if not (
+            is_gitlab_relay_enabled()
+            or is_github_broker_enabled()
+            or _github_interactive_broker_enabled()
+        ):
             raise RelayDenied(404, 'disabled')
         if request.scope.get(RELAY_LISTENER_SCOPE_KEY) is not True:
             raise RelayDenied(404, 'not_relay_listener')
@@ -467,6 +510,8 @@ async def relay(relay_path: str, request: Request) -> Response:
         await _verify_sender(lease, _socket_peer(request))
         if lease.provider == 'github':
             token = await _resolve_github_token(lease)
+        elif lease.provider == 'github_user':
+            token = await _resolve_github_user_token(lease, operation)
         elif lease.provider == 'gitlab':
             if not is_gitlab_relay_enabled():
                 raise RelayDenied(404, 'disabled')
@@ -502,7 +547,9 @@ async def _forward(
     }
     if request.method == 'POST' and 'content-length' in request.headers:
         headers['content-length'] = request.headers['content-length']
-    username = 'x-access-token' if lease.provider == 'github' else 'oauth2'
+    username = (
+        'x-access-token' if lease.provider in _GITHUB_LEASE_PROVIDERS else 'oauth2'
+    )
     basic = base64.b64encode(f'{username}:{token}'.encode()).decode()
     headers['authorization'] = f'Basic {basic}'
     headers['user-agent'] = 'openhands-gitlab-relay'

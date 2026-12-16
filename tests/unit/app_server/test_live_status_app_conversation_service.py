@@ -40,6 +40,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartTaskStatus,
     AppConversationUpdateRequest,
     ConversationTrigger,
+    GitHubBrokerRequest,
     SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
@@ -6695,7 +6696,9 @@ class TestLiveStatusAppConversationService:
         mock_remote_workspace_class.return_value = mock_remote_workspace
 
         # Mock the wait for sandbox and setup scripts
-        async def mock_wait_for_sandbox(task, profile_sandbox=None):
+        async def mock_wait_for_sandbox(
+            task, profile_sandbox=None, *, gitlab_brokered=False
+        ):
             task.sandbox_id = self.mock_sandbox.id
             yield task
 
@@ -6737,6 +6740,90 @@ class TestLiveStatusAppConversationService:
         self.mock_event_callback_service.save_event_callback = AsyncMock()
 
         self.mock_app_conversation_info_service.save_app_conversation_info = AsyncMock()
+
+    @pytest.mark.parametrize(
+        'outcome', ['setup_error', 'revoke_error', 'cancel', 'closed', 'ready']
+    )
+    async def test_brokered_relay_grant_cleanup_follows_start_outcome(
+        self, outcome, monkeypatch
+    ):
+        from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+        cid, lease_id = uuid4(), uuid4()
+        module = (
+            'openhands.app_server.app_conversation.live_status_app_conversation_service'
+        )
+        with (
+            patch(f'{module}.ConversationInfo') as info,
+            patch(f'{module}.AsyncRemoteWorkspace') as workspace,
+            patch(f'{module}._scope_gitlab_credentials', AsyncMock()),
+        ):
+            self._arrange_start_app_conversation(cid, info, workspace)
+            self.service._plan_github_interactive_access = AsyncMock(
+                return_value=object()
+            )
+            minted = self.service._issue_gitlab_relay_lease = AsyncMock(
+                return_value=lease_id
+            )
+            self.mock_app_conversation_start_task_service.save_app_conversation_start_task = AsyncMock()
+            self.service._seed_sandbox_profiles = AsyncMock()
+            self.service._process_pending_messages = AsyncMock()
+            self.service._activate_codex_credential_binding = AsyncMock()
+            failure = RuntimeError('synthetic setup failure')
+            revoke = AsyncMock(
+                side_effect=RuntimeError('cleanup unavailable')
+                if outcome == 'revoke_error'
+                else None
+            )
+            monkeypatch.setattr(GitLabRelayLeaseStore, 'revoke', revoke)
+
+            async def setup(task, *args):
+                if outcome in {'setup_error', 'revoke_error'}:
+                    raise failure
+                if outcome == 'cancel':
+                    raise asyncio.CancelledError
+                yield task
+
+            self.service.run_setup_scripts = setup
+            repository = 'example/private-fixture'
+            request = AppConversationStartRequest(
+                title='Brokered launch',
+                selected_repository=repository,
+                git_provider=ProviderType.GITHUB,
+                github_broker=GitHubBrokerRequest(repository=repository),
+            )
+            start = self.service.start_app_conversation(request)
+
+            async def consume():
+                async for task in start:
+                    if task.status is AppConversationStartTaskStatus.ERROR:
+                        revoke.assert_awaited_once_with(lease_id)
+                        assert task._startup_error is failure
+                        assert 'synthetic setup failure' in task.detail
+                    if outcome == 'closed' and minted.await_count:
+                        break
+                return task.status
+
+            try:
+                if outcome == 'cancel':
+                    with pytest.raises(asyncio.CancelledError):
+                        await consume()
+                else:
+                    status = await consume()
+                    if outcome != 'closed':
+                        assert status is (
+                            AppConversationStartTaskStatus.READY
+                            if outcome == 'ready'
+                            else AppConversationStartTaskStatus.ERROR
+                        )
+            finally:
+                await start.aclose()
+
+        minted.assert_awaited_once()
+        if outcome == 'ready':
+            revoke.assert_not_called()
+        else:
+            revoke.assert_awaited_once_with(lease_id)
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'

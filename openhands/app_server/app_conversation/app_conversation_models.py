@@ -373,7 +373,12 @@ class GitLabBrokerRequest(BaseModel):
 
 
 class GitHubBrokerRequest(BaseModel):
-    """Broker GitHub.com access to one repository in an automation."""
+    """Broker GitHub.com access to one private repository.
+
+    For an automation (through the brokered automation route), or, in the
+    default-off interactive beta, for a new interactive conversation of a
+    member who linked the deployment's GitHub App.
+    """
 
     model_config = {'extra': 'forbid'}
 
@@ -520,7 +525,18 @@ class AppConversationStartRequest(OpenHandsModel):
         ),
     )
     brokered_automation: BrokeredAutomationStart | None = None
-    github_broker: GitHubBrokerRequest | None = None
+    github_broker: GitHubBrokerRequest | None = Field(
+        default=None,
+        description=(
+            'Brokered GitHub.com access: the conversation starts in a new '
+            'sandbox that reaches only this private repository, through the '
+            'relay, and holds no GitHub credential. Automations use the '
+            'brokered automation route. An interactive start needs the '
+            'interactive beta for its organization, the GitHub account linked '
+            'through the GitHub App, and no source conversation, sandbox or '
+            'additional repositories; it is refused otherwise.'
+        ),
+    )
 
     gitlab_broker: GitLabBrokerRequest | None = Field(
         default=None,

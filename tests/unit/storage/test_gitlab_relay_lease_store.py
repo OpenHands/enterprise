@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.sandbox.sandbox_store import (
     SandboxGitLabAccess,
@@ -500,3 +501,40 @@ async def test_reclaimer_checks_runtime_before_confirming_an_ambiguous_stop(
     seen.assert_awaited_once()
     service.delete_sandbox.assert_awaited_once_with(sandbox_id)
     service.db_session.commit.assert_not_called()
+
+
+async def test_revoke_by_row_id_keeps_a_replacement_grant_active(owner, add_sandbox):
+    sandbox_id = await add_sandbox()
+    scope = _scope(owner, sandbox_id)
+    _, first = await GitLabRelayLeaseStore.mint(scope, 'pod-1', timedelta(minutes=5))
+    _, replacement = await GitLabRelayLeaseStore.mint(
+        scope, 'pod-1', timedelta(minutes=5)
+    )
+
+    assert await GitLabRelayLeaseStore.revoke(first.id) == 0
+    current = await GitLabRelayLeaseStore.get_latest_for_sandbox(sandbox_id)
+    assert current.id == replacement.id
+    assert current.revoked_at is None
+    assert await GitLabRelayLeaseStore.revoke(replacement.id) == 1
+    assert await GitLabRelayLeaseStore.revoke(replacement.id) == 0
+
+
+async def test_mint_retires_its_row_if_refresh_fails_after_commit(
+    owner, add_sandbox, monkeypatch
+):
+    sandbox_id = await add_sandbox()
+    failure = RuntimeError('synthetic refresh failure')
+
+    async def fail_refresh(session, instance):
+        assert isinstance(instance, GitLabRelayLease)
+        raise failure
+
+    monkeypatch.setattr(AsyncSession, 'refresh', fail_refresh)
+    with pytest.raises(RuntimeError) as caught:
+        await GitLabRelayLeaseStore.mint(
+            _scope(owner, sandbox_id), 'pod-1', timedelta(minutes=5)
+        )
+
+    assert caught.value is failure
+    row = await GitLabRelayLeaseStore.get_latest_for_sandbox(sandbox_id)
+    assert row.revoked_at is not None
