@@ -127,6 +127,7 @@ const MOCK_NO_LICENSE: ConfiguredLicense = {
   license_ends_at: null,
   features: null,
   limits: null,
+  invalid_reason: null,
 };
 
 let configuredLicense = { ...MOCK_NO_LICENSE };
@@ -822,6 +823,7 @@ export const SUPER_ADMIN_HANDLERS = [
             license_ends_at: null,
             features: null,
             limits: null,
+            invalid_reason: null,
           }
         : {
             source: "saved",
@@ -834,6 +836,7 @@ export const SUPER_ADMIN_HANDLERS = [
             license_ends_at: null,
             features: null,
             limits: null,
+            invalid_reason: null,
           };
     return HttpResponse.json(configuredLicense);
   }),

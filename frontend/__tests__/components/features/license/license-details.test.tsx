@@ -23,6 +23,7 @@ const VALID_KEY: ConfiguredLicense = {
   license_ends_at: "2027-06-30T12:00:00Z",
   features: { sso: true, worklogs: false },
   limits: { users: 50, orgs: null, conversations: 5000, sandboxes: null },
+  invalid_reason: null,
 };
 
 function renderDetails(license: ConfiguredLicense) {
@@ -154,6 +155,7 @@ describe("LicenseDetails", () => {
       license_ends_at: null,
       features: null,
       limits: null,
+      invalid_reason: null,
     });
 
     expect(screen.queryByTestId("license-expiration")).not.toBeInTheDocument();

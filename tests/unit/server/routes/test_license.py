@@ -850,3 +850,190 @@ async def test_reading_the_license_does_not_report_whether_a_check_was_saved(
 
     # Assert
     assert response.json()['last_check_recorded'] is None
+
+
+@pytest.fixture
+def usage_report_run():
+    """The usage report's send, which would call Customer Center and count rows."""
+    with patch('server.routes.license.usage_report.run', new_callable=AsyncMock) as run:
+        yield run
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_saving_a_valid_license_key_sends_the_first_usage_report(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    service = _service(
+        signer,
+        valid_payload(key_sha256=license_key_sha256(SAVED_KEY)),
+        config_loader=load_license_config,
+        license_key=None,
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+    # Assert
+    assert response.status_code == 200
+    usage_report_run.assert_awaited_once()
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_saving_an_invalid_license_key_sends_no_usage_report(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    service = _service(
+        signer,
+        invalid_payload('invalid_key', key_sha256=license_key_sha256(SAVED_KEY)),
+        config_loader=load_license_config,
+        license_key=None,
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json()['invalid_reason'] == 'invalid_key'
+    usage_report_run.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_saving_a_license_key_when_customer_center_is_down_sends_no_usage_report(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    service = LicenseService(
+        LicenseConfig(
+            enforcement_enabled=False,
+            license_key=None,
+            license_server_url='https://cc.example',
+            check_interval_seconds=1800,
+        ),
+        config_loader=load_license_config,
+        check_recorder=InstanceSettingsStore.record_license_check,
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+        clock=lambda: NOW,
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+    # Assert
+    body = response.json()
+    assert response.status_code == 200
+    assert body['last_check_succeeded'] is False
+    assert body['invalid_reason'] is None
+    usage_report_run.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_saving_an_offline_license_sends_no_usage_report(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    service = _service(
+        signer,
+        None,
+        config_loader=load_license_config,
+        license_key=None,
+    )
+    monkeypatch.setattr(service_module, '_license_service', service)
+    offline = json.dumps(signer.sign(offline_payload()))
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.put('/api/license', json={'offline_license': offline})
+
+    # Assert
+    assert response.status_code == 200
+    usage_report_run.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_refresh_sends_a_usage_report_for_a_license_set_in_the_environment(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    monkeypatch.setattr(
+        service_module, '_license_service', _service(signer, valid_payload())
+    )
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    assert response.status_code == 200
+    usage_report_run.assert_awaited_once()
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_a_failed_refresh_sends_no_usage_report(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    service = _failing_service(signer)
+    await service.check_now()
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    assert response.json()['last_check_succeeded'] is False
+    usage_report_run.assert_not_awaited()
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_a_usage_report_that_raises_does_not_fail_the_request(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    usage_report_run.side_effect = RuntimeError('boom')
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    monkeypatch.setattr(
+        service_module, '_license_service', _service(signer, valid_payload())
+    )
+
+    # Act
+    async with _client(license_app) as client:
+        response = await client.post('/api/license/refresh')
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json()['last_check_succeeded'] is True
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_reading_the_license_sends_no_usage_report(
+    license_app, monkeypatch, signer, usage_report_run
+):
+    # Arrange
+    monkeypatch.setenv('OPENHANDS_LICENSE_KEY', LICENSE_KEY)
+    service = _service(signer, valid_payload())
+    await service.check_now()
+    monkeypatch.setattr(service_module, '_license_service', service)
+
+    # Act
+    async with _client(license_app) as client:
+        await client.get('/api/license')
+
+    # Assert
+    usage_report_run.assert_not_awaited()

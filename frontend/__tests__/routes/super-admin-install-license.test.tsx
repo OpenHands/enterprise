@@ -86,6 +86,7 @@ describe("super admin install license step", () => {
       license_ends_at: null,
       features: null,
       limits: null,
+      invalid_reason: null,
     });
   });
 
@@ -150,6 +151,7 @@ describe("super admin install license step", () => {
         license_ends_at: null,
         features: null,
         limits: null,
+        invalid_reason: null,
       });
     await renderLicenseStep();
 
@@ -182,6 +184,7 @@ describe("super admin install license step", () => {
       license_ends_at: null,
       features: null,
       limits: null,
+      invalid_reason: null,
     });
     let resolveStatus: (value: LicenseStatus) => void = () => {};
     vi.spyOn(licenseService, "getStatus").mockReturnValue(
@@ -227,6 +230,7 @@ describe("super admin install license step", () => {
       license_ends_at: null,
       features: null,
       limits: null,
+      invalid_reason: null,
     } as const;
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(
       createMockWebClientConfig({ app_mode: "saas" }),
@@ -266,10 +270,166 @@ describe("super admin install license step", () => {
     ).not.toBeInTheDocument();
     expect(getSuperAdminNuxStep()).toBe("license");
     expect(screen.getByTestId("sa-nux-license-continue")).toHaveTextContent(
-      "SA_NUX$LICENSE_SKIP",
+      "SA_NUX$LICENSE_CONTINUE_ANYWAY",
     );
     await user.click(screen.getByTestId("sa-nux-license-continue"));
     expect(await screen.findByTestId("install-company-step")).toBeVisible();
     expect(getSuperAdminNuxStep()).toBe("company");
+  });
+
+  describe("when Customer Center cannot be reached", () => {
+    const unreachable = {
+      source: "saved",
+      kind: "key",
+      key_hint: "ohe_lic_AbCd<secret-hidden>",
+      last_checked_at: "2026-12-16T10:00:00Z",
+      last_check_succeeded: false,
+      last_check_recorded: true,
+      type: null,
+      license_ends_at: null,
+      features: null,
+      limits: null,
+      invalid_reason: null,
+    } as const;
+
+    it("stays on the step and shows the problem, even with enforcement off", async () => {
+      // Arrange
+      const user = userEvent.setup();
+      const getLicense = vi.spyOn(licenseService, "getLicense");
+      const saveLicense = vi
+        .spyOn(licenseService, "saveLicense")
+        .mockImplementation(async () => {
+          getLicense.mockResolvedValue(unreachable);
+          return unreachable;
+        });
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig({ app_mode: "saas" }),
+      );
+      vi.spyOn(licenseService, "getStatus").mockResolvedValue({
+        state: "disabled",
+        reason: null,
+        offline: false,
+        type: null,
+        license_ends_at: null,
+        expires_at: null,
+        last_checked_at: null,
+        customer_center_url: "https://customercenter.example.com",
+        features: { sso: true },
+      });
+      await renderLicenseStep();
+
+      // Act
+      await user.type(
+        await screen.findByTestId("license-key-input"),
+        LICENSE_KEY,
+      );
+      await user.click(screen.getByTestId("license-key-save"));
+
+      // Assert
+      await waitFor(() => expect(saveLicense).toHaveBeenCalledTimes(1));
+      expect(await screen.findByTestId("license-status")).toHaveTextContent(
+        "LICENSE$UNVERIFIED",
+      );
+      expect(
+        screen.queryByTestId("install-company-step"),
+      ).not.toBeInTheDocument();
+      expect(getSuperAdminNuxStep()).toBe("license");
+      expect(screen.getByTestId("sa-nux-license-continue")).toHaveTextContent(
+        "SA_NUX$LICENSE_CONTINUE_ANYWAY",
+      );
+    });
+
+    it("lets the admin retry the check, then continue", async () => {
+      // Arrange
+      const user = userEvent.setup();
+      const checked = {
+        ...unreachable,
+        last_check_succeeded: true,
+        type: "paid",
+        features: { sso: true, worklogs: false },
+      };
+      vi.spyOn(licenseService, "getLicense").mockResolvedValue(unreachable);
+      const refresh = vi
+        .spyOn(licenseService, "refreshLicense")
+        .mockResolvedValueOnce(unreachable)
+        .mockResolvedValue(checked);
+      await renderLicenseStep();
+      await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+
+      // Act
+      await user.click(await screen.findByTestId("license-refresh"));
+
+      // Assert
+      await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(screen.getByTestId("sa-nux-license-continue")).toHaveTextContent(
+          "SA_NUX$NEXT",
+        ),
+      );
+      expect(screen.queryByTestId("license-status")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("a license already set when the step opens", () => {
+    const fromEnvironment = {
+      source: "environment",
+      kind: "key",
+      key_hint: "ohe_lic_AbCd<secret-hidden>",
+      last_checked_at: null,
+      last_check_succeeded: null,
+      last_check_recorded: null,
+      type: null,
+      license_ends_at: null,
+      features: null,
+      limits: null,
+      invalid_reason: null,
+    } as const;
+
+    it("is checked once, so Customer Center hears from the install at once", async () => {
+      // Arrange
+      vi.spyOn(licenseService, "getLicense").mockResolvedValue(fromEnvironment);
+      const refresh = vi
+        .spyOn(licenseService, "refreshLicense")
+        .mockResolvedValue({ ...fromEnvironment, last_check_succeeded: true });
+
+      // Act
+      await renderLicenseStep();
+
+      // Assert
+      await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("is not checked when no license is set", async () => {
+      // Arrange
+      const refresh = vi.spyOn(licenseService, "refreshLicense");
+
+      // Act
+      await renderLicenseStep();
+
+      // Assert
+      await screen.findByTestId("license-key-input");
+      expect(refresh).not.toHaveBeenCalled();
+    });
+
+    it("is not checked when it is an offline license", async () => {
+      // Arrange
+      vi.spyOn(licenseService, "getLicense").mockResolvedValue({
+        ...fromEnvironment,
+        kind: "offline",
+        key_hint: null,
+      });
+      const refresh = vi.spyOn(licenseService, "refreshLicense");
+
+      // Act
+      await renderLicenseStep();
+
+      // Assert
+      await screen.findByTestId("license-current");
+      expect(refresh).not.toHaveBeenCalled();
+    });
   });
 });

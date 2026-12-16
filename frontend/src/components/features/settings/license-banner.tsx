@@ -2,7 +2,10 @@ import { useTranslation } from "react-i18next";
 import { FaTriangleExclamation } from "react-icons/fa6";
 import { I18nKey } from "#/i18n/declaration";
 import InfoCircleIcon from "#/icons/info-circle.svg?react";
-import { LicenseStatus } from "#/api/license-service/license-service.api";
+import {
+  ConfiguredLicense,
+  LicenseStatus,
+} from "#/api/license-service/license-service.api";
 import { useLicenseStatus } from "#/hooks/query/use-license-status";
 import { useConfig } from "#/hooks/query/use-config";
 import { cn } from "#/utils/utils";
@@ -70,6 +73,29 @@ export function getLicenseBannerMessage(
     default:
       return null;
   }
+}
+
+/**
+ * The problem with a configured license, from its last check. Unlike the
+ * status, it is reported while license enforcement is off.
+ */
+export function getConfiguredLicenseProblem(
+  license: ConfiguredLicense | undefined,
+): LicenseBannerMessage | null {
+  if (!license?.kind) return null;
+  if (license.invalid_reason === "expired") {
+    return { tone: "error", key: I18nKey.LICENSE$EXPIRED };
+  }
+  if (license.invalid_reason === "invalid_license_file") {
+    return { tone: "error", key: I18nKey.LICENSE$INVALID_FILE };
+  }
+  if (license.invalid_reason) {
+    return { tone: "error", key: I18nKey.LICENSE$INVALID_KEY };
+  }
+  if (license.last_check_succeeded === false) {
+    return { tone: "warning", key: I18nKey.LICENSE$UNVERIFIED };
+  }
+  return null;
 }
 
 const TONE_CLASSES: Record<LicenseBannerTone, string> = {

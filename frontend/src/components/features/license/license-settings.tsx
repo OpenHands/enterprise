@@ -9,6 +9,7 @@ import { LicenseDetails } from "#/components/features/license/license-details";
 import { BrandButton } from "#/components/features/settings/brand-button";
 import {
   formatLicenseDate,
+  getConfiguredLicenseProblem,
   getLicenseBannerMessage,
 } from "#/components/features/settings/license-banner";
 import { SettingsInput } from "#/components/features/settings/settings-input";
@@ -23,7 +24,10 @@ import { I18nKey } from "#/i18n/declaration";
 import { cn } from "#/utils/utils";
 
 interface LicenseSettingsProps {
-  /** Called after a license is saved, unless the server finds it invalid. */
+  /**
+   * Called after a license is saved, unless the server finds it invalid or the
+   * check with Customer Center fails.
+   */
   onSaved?: () => void;
 }
 
@@ -46,8 +50,11 @@ export function LicenseSettings({ onSaved }: LicenseSettingsProps) {
 
   const save = (update: LicenseUpdate) =>
     saveLicense(update, {
-      onSuccess: async () => {
+      onSuccess: async (saved) => {
         setLicenseKey("");
+        if (getConfiguredLicenseProblem(saved)) {
+          return;
+        }
         // Saving an invalid license still succeeds; recheck before advancing.
         let checked;
         try {
@@ -87,7 +94,8 @@ export function LicenseSettings({ onSaved }: LicenseSettingsProps) {
   // "set the environment variable" message is left out here.
   const message =
     license?.kind && status?.state !== "missing_key"
-      ? getLicenseBannerMessage(status)
+      ? (getLicenseBannerMessage(status) ??
+        getConfiguredLicenseProblem(license))
       : null;
 
   return (
