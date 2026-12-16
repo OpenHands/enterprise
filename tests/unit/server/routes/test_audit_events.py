@@ -224,9 +224,9 @@ def _replace_value(audit, name, value, request_id=None, proxy_hosts=None):
     return payload, audit.client.put(f'{url}/value', json=payload)
 
 
-def _events(audit):
-    """The org's audit events, newest first."""
-    response = audit.client.get(f'{audit.base}/audit-events')
+def _events(audit, **filters):
+    """The org's audit events that match ``filters``, newest first."""
+    response = audit.client.get(f'{audit.base}/audit-events', params=filters)
     assert response.status_code == 200, response.text
     return response.json()['items']
 
@@ -244,8 +244,22 @@ def _actions(audit):
     return [event['action'] for event in _events(audit)]
 
 
-def _target_names(audit):
-    return [event['target_name'] for event in _events(audit)]
+def _target_names(audit, **filters):
+    return [event['target_name'] for event in _events(audit, **filters)]
+
+
+def _record_secret_history(audit):
+    """Alice creates two secrets and deletes one, Bob creates a third, a Member
+    is refused deleting one, and deleting one that is not there fails.
+    """
+    _create_secret(audit, 'STRIPE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+    audit.client.delete(f'{audit.base}/secrets/OPENAI_KEY')
+    audit.user_auth.get_user_email.return_value = 'bob@acme.org'
+    _create_secret(audit, 'stripe_backup')
+    audit.user_auth.get_user_email.return_value = 'alice@acme.org'
+    _request_as_member(audit, 'DELETE', '/secrets/STRIPE_KEY')
+    audit.client.delete(f'{audit.base}/secrets/MISSING')
 
 
 def _sign_in_as_super_admin(audit):
@@ -759,6 +773,90 @@ async def test_a_malformed_page_id_is_rejected(audit):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ('filters', 'targets'),
+    [
+        ({'action': 'org.secret.deleted'}, ['MISSING', 'STRIPE_KEY', 'OPENAI_KEY']),
+        ({'category': 'member'}, []),
+        ({'outcome': 'denied'}, ['STRIPE_KEY']),
+        ({'actor_email': 'BOB@acme.org'}, ['stripe_backup']),
+        (
+            {'target_type': 'org_secret', 'target_id': 'OPENAI_KEY'},
+            ['OPENAI_KEY', 'OPENAI_KEY'],
+        ),
+        # Part of a target name or of an actor's address, in any case.
+        ({'search': 'STRIPE'}, ['STRIPE_KEY', 'stripe_backup', 'STRIPE_KEY']),
+        ({'search': 'bob'}, ['stripe_backup']),
+        # A wildcard is text: as a pattern this would match STRIPE_KEY.
+        ({'search': 'S_RIPE'}, []),
+        # An event has to match every filter.
+        ({'action': 'org.secret.deleted', 'outcome': 'success'}, ['OPENAI_KEY']),
+    ],
+)
+async def test_the_audit_log_can_be_narrowed(audit, filters, targets):
+    # Arrange
+    _record_secret_history(audit)
+
+    # Act
+    listed = _target_names(audit, **filters)
+
+    # Assert
+    assert listed == targets
+
+
+@pytest.mark.asyncio
+async def test_the_audit_log_can_be_narrowed_to_a_time_range(audit):
+    # Arrange
+    for name in ('FIRST_KEY', 'SECOND_KEY', 'THIRD_KEY'):
+        _create_secret(audit, name)
+    third, second, first = (event['occurred_at'] for event in _events(audit))
+
+    # Act: from the second event on, and up to but not including the third.
+    since_second = _target_names(audit, occurred_at__gte=second)
+    before_third = _target_names(audit, occurred_at__lt=third)
+    only_second = _target_names(audit, occurred_at__gte=second, occurred_at__lt=third)
+
+    # Assert
+    assert since_second == ['THIRD_KEY', 'SECOND_KEY']
+    assert before_third == ['SECOND_KEY', 'FIRST_KEY']
+    assert only_second == ['SECOND_KEY']
+
+
+@pytest.mark.asyncio
+async def test_a_time_with_no_utc_offset_is_rejected(audit):
+    # Act
+    response = audit.client.get(
+        f'{audit.base}/audit-events',
+        params={'occurred_at__gte': '2026-12-01T00:00:00'},
+    )
+
+    # Assert
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_the_next_page_stays_inside_the_filters(audit):
+    # Arrange
+    _record_secret_history(audit)
+    created = {'action': 'org.secret.created', 'limit': 2}
+
+    # Act
+    first = audit.client.get(f'{audit.base}/audit-events', params=created).json()
+    second = audit.client.get(
+        f'{audit.base}/audit-events',
+        params=created | {'page_id': first['next_page_id']},
+    ).json()
+
+    # Assert
+    assert [event['target_name'] for event in first['items']] == [
+        'stripe_backup',
+        'OPENAI_KEY',
+    ]
+    assert [event['target_name'] for event in second['items']] == ['STRIPE_KEY']
+    assert second['next_page_id'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ('role', 'status_code'), [('owner', 200), ('admin', 200), ('member', 403)]
 )
 async def test_only_owners_and_admins_can_read_the_audit_log(audit, role, status_code):
@@ -959,6 +1057,10 @@ async def test_the_instance_audit_log_cannot_be_read_while_it_is_turned_off(audi
         ({'action': 'org.secret.created'}, ['org.secret.created']),
         ({'actor_role': 'admin'}, ['org.secret.deleted', 'org.secret.created']),
         ({'actor_role': 'superadmin'}, ['instance.audit_log_retention.updated']),
+        # A filter of an organization's list, alone and with one of its own:
+        # only the Super Admin's event matches the search.
+        ({'category': 'instance'}, ['instance.audit_log_retention.updated']),
+        ({'actor_role': 'admin', 'search': 'retention'}, []),
     ],
 )
 async def test_the_instance_audit_log_can_be_narrowed(audit, filters, actions):

@@ -1,11 +1,16 @@
+import React from "react";
 import { useTranslation } from "react-i18next";
 import { Lock } from "lucide-react";
+import { AuditEventFilterBar } from "#/components/features/audit-log/audit-event-filter-bar";
 import { AuditEventList } from "#/components/features/audit-log/audit-event-list";
 import {
   useAuditEvents,
   useAuditLogRetention,
 } from "#/hooks/query/use-audit-events";
 import { useMe } from "#/hooks/query/use-me";
+import { useOrganizationMembers } from "#/hooks/query/use-organization-members";
+import { useAuditEventFilters } from "#/hooks/use-audit-event-filters";
+import { useDebounce } from "#/hooks/use-debounce";
 import { useOrgTypeAndAccess } from "#/hooks/use-org-type-and-access";
 import { I18nKey } from "#/i18n/declaration";
 import { Typography } from "#/ui/typography";
@@ -15,6 +20,8 @@ import { cn } from "#/utils/utils";
 // The page renders its own header: the shared one takes its title from the
 // nav, which has no Audit Log item for a user who cannot view it.
 export const handle = { hideTitle: true };
+
+const ACTOR_OPTIONS_LIMIT = 20;
 
 /** Shown in place of the events to a user who may not view them. */
 function AuditLogNoAccess() {
@@ -45,8 +52,15 @@ function AuditLogNoAccess() {
 /** The organization's events, newest first, and how long they are kept. */
 function AuditLogEvents() {
   const { t } = useTranslation();
-  const query = useAuditEvents();
+  const { filters, hasFilters, clearFilters } = useAuditEventFilters();
+  const query = useAuditEvents(filters);
   const { data: retention } = useAuditLogRetention();
+  // The Actor filter offers the organization's members, looked up as typed.
+  const [actorSearch, setActorSearch] = React.useState("");
+  const { data: members } = useOrganizationMembers({
+    limit: ACTOR_OPTIONS_LIMIT,
+    email: useDebounce(actorSearch.trim(), 300),
+  });
 
   return (
     <div data-testid="audit-log-settings" className="flex flex-col gap-4">
@@ -55,7 +69,14 @@ function AuditLogEvents() {
           {t(I18nKey.AUDIT_LOG$RETENTION, { days: retention.retention_days })}
         </p>
       )}
-      <AuditEventList query={query} />
+      <AuditEventFilterBar
+        actorEmails={(members?.items ?? []).map((member) => member.email)}
+        onActorSearchChange={setActorSearch}
+      />
+      <AuditEventList
+        query={query}
+        onClearFilters={hasFilters ? clearFilters : undefined}
+      />
     </div>
   );
 }

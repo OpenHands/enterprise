@@ -104,7 +104,7 @@ function signInAsSuperAdmin({ auditLogEnabled }: { auditLogEnabled: boolean }) {
   });
 }
 
-function renderPage() {
+function renderPage(url: string = SUPER_ADMIN_PATHS.auditLog) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -123,7 +123,7 @@ function renderPage() {
   ]);
   render(
     <QueryClientProvider client={queryClient}>
-      <RouterStub initialEntries={[SUPER_ADMIN_PATHS.auditLog]} />
+      <RouterStub initialEntries={[url]} />
     </QueryClientProvider>,
   );
 }
@@ -147,6 +147,19 @@ async function pickOrganization(
 ) {
   await user.click(await organizationFilter());
   await user.click(await screen.findByRole("option", { name }));
+}
+
+async function pickFilter(
+  user: ReturnType<typeof userEvent.setup>,
+  name: string,
+  option: string,
+) {
+  await user.click(
+    within(await screen.findByTestId(`audit-log-filter-${name}`)).getByRole(
+      "combobox",
+    ),
+  );
+  await user.click(await screen.findByRole("option", { name: option }));
 }
 
 describe("Super Admin Audit Log page", () => {
@@ -291,6 +304,131 @@ describe("Super Admin Audit Log page", () => {
       expect(requestedFilters.at(-1)).toEqual({ instance_only: "true" }),
     );
     expect(await organizationFilter()).toBeDisabled();
+  });
+
+  it("narrows the events of one organization with a filter", async () => {
+    // Arrange
+    signInAsSuperAdmin({ auditLogEnabled: true });
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+    await pickOrganization(user, "Beta LLC");
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({ org_id: BETA.id }),
+    );
+
+    // Act
+    await pickFilter(user, "outcome", "AUDIT_LOG$OUTCOME_DENIED");
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({
+        org_id: BETA.id,
+        outcome: "denied",
+      }),
+    );
+  });
+
+  it("narrows the list to one user of the instance", async () => {
+    // Arrange
+    signInAsSuperAdmin({ auditLogEnabled: true });
+    vi.spyOn(superAdminService, "listUsers").mockResolvedValue({
+      items: [
+        {
+          user_id: "7",
+          email: "dana@beta.org",
+          name: null,
+          memberships: [],
+          status: "active",
+          is_super_admin: false,
+        },
+      ],
+      total: 1,
+      current_page: 1,
+      per_page: 20,
+    });
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await pickFilter(user, "actor_email", "dana@beta.org");
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({ actor_email: "dana@beta.org" }),
+    );
+  });
+
+  it("turns a quick view off when another one is picked", async () => {
+    // Arrange
+    signInAsSuperAdmin({ auditLogEnabled: true });
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await quickView("failed-sign-ins"));
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({ action: "auth.login.failed" }),
+    );
+
+    // Act
+    await user.click(await quickView("super-admin-actions"));
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({ actor_role: "superadmin" }),
+    );
+    expect(await quickView("failed-sign-ins")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("shows the list that a link with filters describes", async () => {
+    // Arrange
+    signInAsSuperAdmin({ auditLogEnabled: true });
+    const requestedFilters = serveEvents([auditEvent()]);
+
+    // Act
+    renderPage(
+      `${SUPER_ADMIN_PATHS.auditLog}?org_id=${BETA.id}&action=auth.login.failed`,
+    );
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({
+        org_id: BETA.id,
+        action: "auth.login.failed",
+      }),
+    );
+    await waitFor(async () =>
+      expect(await organizationFilter()).toHaveValue("Beta LLC"),
+    );
+    expect(await quickView("failed-sign-ins")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("clears the organization and the quick view with every other filter", async () => {
+    // Arrange
+    signInAsSuperAdmin({ auditLogEnabled: true });
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage(
+      `${SUPER_ADMIN_PATHS.auditLog}?org_id=${BETA.id}&actor_role=superadmin&outcome=denied`,
+    );
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-filters-clear"));
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual({}));
+    expect(await organizationFilter()).toHaveValue("");
+    expect(await quickView("super-admin-actions")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
   });
 
   it("is not listed and does not open while the audit log is turned off", async () => {

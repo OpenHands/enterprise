@@ -1,6 +1,7 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { InfiniteData, UseInfiniteQueryResult } from "@tanstack/react-query";
+import { SearchX } from "lucide-react";
 import {
   AuditEvent,
   AuditEventChange,
@@ -41,7 +42,7 @@ const COLUMNS_WITH_ORGANIZATION = [
 ];
 
 /** Labels of the actions this list knows; any other action shows its raw name. */
-const ACTION_LABELS: Record<string, I18nKey> = {
+export const ACTION_LABELS: Record<string, I18nKey> = {
   "org.secret.created": I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_CREATED,
   "org.secret.updated": I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_UPDATED,
   "org.secret.value_replaced":
@@ -205,12 +206,15 @@ interface AuditEventListProps {
   query: UseInfiniteQueryResult<InfiniteData<AuditEventPage>, Error>;
   /** Add the Organization column, for a list that spans organizations. */
   showOrganization?: boolean;
+  /** Set while filters narrow the list: an empty list then offers to clear them. */
+  onClearFilters?: () => void;
 }
 
 /** Audit events, newest first. A row opens the whole event. */
 export function AuditEventList({
   query,
   showOrganization = false,
+  onClearFilters,
 }: AuditEventListProps) {
   const { t } = useTranslation();
   const [selectedEvent, setSelectedEvent] = React.useState<AuditEvent | null>(
@@ -253,12 +257,36 @@ export function AuditEventList({
           </div>
         )}
 
-        {data && events.length === 0 && (
+        {data && events.length === 0 && !onClearFilters && (
           <div
             data-testid="audit-log-empty"
             className="flex items-center justify-center p-8 text-muted"
           >
             {t(I18nKey.AUDIT_LOG$EMPTY)}
+          </div>
+        )}
+
+        {data && events.length === 0 && onClearFilters && (
+          <div
+            data-testid="audit-log-no-match"
+            className="flex flex-col items-center justify-center gap-2 p-8 text-center"
+          >
+            <SearchX className="size-6 text-muted" aria-hidden />
+            <h3 className="text-lg font-medium text-content-2">
+              {t(I18nKey.AUDIT_LOG$NO_MATCH_TITLE)}
+            </h3>
+            <p className="max-w-md text-sm text-muted">
+              {t(I18nKey.AUDIT_LOG$NO_MATCH_DESCRIPTION)}
+            </p>
+            <BrandButton
+              testId="audit-log-clear-filters"
+              type="button"
+              variant="secondary"
+              className="mt-2"
+              onClick={onClearFilters}
+            >
+              {t(I18nKey.AUDIT_LOG$CLEAR_FILTERS)}
+            </BrandButton>
           </div>
         )}
 
