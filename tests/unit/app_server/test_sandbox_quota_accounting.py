@@ -59,6 +59,7 @@ async def sandbox_quota(app_db_session, async_session_maker, create_user, monkey
         spec_service.get_sandbox_spec.return_value = spec
 
         db_session = AsyncMock()
+        db_session.scalar.return_value = None  # No instance operational override.
         db_session.add = MagicMock()
 
         service = RemoteSandboxService(
@@ -151,6 +152,7 @@ async def test_wait_timeout_refunds_and_running_keeps_reservation(
         spec_service.get_default_sandbox_spec.return_value = spec
         spec_service.get_sandbox_spec.return_value = spec
         db_session = AsyncMock()
+        db_session.scalar.return_value = None  # No instance operational override.
         db_session.add = MagicMock()
         service = RemoteSandboxService(
             sandbox_spec_service=spec_service,

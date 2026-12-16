@@ -48,7 +48,9 @@ from openhands.app_server.utils.bounded_git import (
 )
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.logger import openhands_logger as logger
-from openhands.app_server.utils.public_extension_policy import public_skills_enabled
+from openhands.app_server.utils.public_extension_policy import (
+    instance_public_skills_enabled,
+)
 from openhands.sdk.marketplace import Marketplace
 from openhands.sdk.plugin.format.claude_code import (
     PLUGIN_MANIFEST_DIRS,
@@ -282,7 +284,7 @@ async def _load_global_skills() -> list[SkillInfo]:
     not re-read the clone. Returns no skills, rather than failing, when the
     repository can't be reached and no clone is cached.
     """
-    if not public_skills_enabled():
+    if not await instance_public_skills_enabled():
         return []
     try:
         skills = await asyncio.to_thread(load_public_skills)

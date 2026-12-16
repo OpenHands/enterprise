@@ -13,9 +13,7 @@ import {
 } from "#/mocks/org-handlers";
 import { server } from "#/mocks/node";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
-import AuditLogScreen, {
-  clientLoader as auditLogClientLoader,
-} from "#/routes/audit-log";
+import AuditLogScreen, { handle as auditLogHandle } from "#/routes/audit-log";
 import SettingsScreen, {
   clientLoader as settingsClientLoader,
 } from "#/routes/settings";
@@ -30,6 +28,17 @@ const mockQueryClient = vi.hoisted(() => {
 
 vi.mock("#/query-client-config", () => ({
   queryClient: mockQueryClient,
+}));
+
+// The global `t` mock returns keys verbatim; expose `days` here so the
+// retention the page states can be asserted.
+vi.mock("react-i18next", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-i18next")>()),
+  useTranslation: () => ({
+    t: (key: string, options?: { days?: number }) =>
+      typeof options?.days === "number" ? `${key}:${options.days}` : key,
+    i18n: { language: "en", exists: () => false },
+  }),
 }));
 
 const EVENTS_URL = `/api/organizations/${MOCK_TEAM_ORG_ACME.id}/audit-events`;
@@ -52,6 +61,7 @@ const auditEvent = (overrides: Partial<AuditEvent> = {}): AuditEvent => ({
   metadata: {},
   ip: "203.0.113.9",
   user_agent: "Mozilla/5.0",
+  request_id: "4f2a91c0d7e84b1f9a3c5e6b7d8f0a12",
   source: "app",
   ...overrides,
 });
@@ -126,6 +136,30 @@ describe("Audit log route", () => {
   });
 
   it.each([
+    ["api_key.created", "AUDIT_LOG$ACTION_API_KEY_CREATED"],
+    ["api_key.deleted", "AUDIT_LOG$ACTION_API_KEY_DELETED"],
+    ["llm_key.rotated", "AUDIT_LOG$ACTION_LLM_KEY_ROTATED"],
+    ["service_account.created", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_CREATED"],
+    ["service_account.renamed", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_RENAMED"],
+    ["service_account.disabled", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DISABLED"],
+    ["service_account.enabled", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_ENABLED"],
+    ["service_account.deleted", "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DELETED"],
+    [
+      "service_account.secret.set",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_SET",
+    ],
+    [
+      "service_account.secret.deleted",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_DELETED",
+    ],
+    [
+      "service_account.git_connection.set",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_SET",
+    ],
+    [
+      "service_account.git_connection.deleted",
+      "AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_DELETED",
+    ],
     ["org.member.role_changed", "AUDIT_LOG$ACTION_ORG_MEMBER_ROLE_CHANGED"],
     ["org.member.removed", "AUDIT_LOG$ACTION_ORG_MEMBER_REMOVED"],
     ["org.member.invited", "AUDIT_LOG$ACTION_ORG_MEMBER_INVITED"],
@@ -215,6 +249,25 @@ describe("Audit log route", () => {
     expect(row.getByText("dave@acme.org")).toBeInTheDocument();
   });
 
+  it("marks an attempt that was denied or failed", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({ event_id: "event-1", outcome: "denied" }),
+      auditEvent({ event_id: "event-2", outcome: "failure" }),
+      auditEvent({ event_id: "event-3" }),
+    ]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const [denied, failed, succeeded] =
+      await screen.findAllByTestId("audit-event-row");
+    expect(within(denied).getByText("denied")).toBeInTheDocument();
+    expect(within(failed).getByText("failure")).toBeInTheDocument();
+    expect(within(succeeded).queryByText("success")).not.toBeInTheDocument();
+  });
+
   it("loads older events on demand until there are no more", async () => {
     // Arrange
     const requestedPageIds: (string | null)[] = [];
@@ -247,6 +300,24 @@ describe("Audit log route", () => {
     expect(screen.queryByTestId("audit-log-load-more")).not.toBeInTheDocument();
   });
 
+  it("says how long events are kept", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    server.use(
+      http.get("/api/admin/audit-log-retention", () =>
+        HttpResponse.json({ retention_days: 90 }),
+      ),
+    );
+
+    // Act
+    renderPage();
+
+    // Assert
+    expect(await screen.findByTestId("audit-log-retention")).toHaveTextContent(
+      "AUDIT_LOG$RETENTION:90",
+    );
+  });
+
   it("says when there are no events yet", async () => {
     // Arrange
     serveEvents([]);
@@ -276,6 +347,134 @@ describe("Audit log route", () => {
       "AUDIT_LOG$LOAD_ERROR",
     );
   });
+
+  it("opens the whole event from its row", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(
+      drawer.getByText(/Dec 1, 2026, 8:41:00\sPM UTC/),
+    ).toBeInTheDocument();
+    expect(drawer.getByText("Mozilla/5.0")).toBeInTheDocument();
+    expect(drawer.getByText("AUDIT_LOG$AUTH_SESSION")).toBeInTheDocument();
+    expect(drawer.getByText("success")).toBeInTheDocument();
+    expect(drawer.getByText("org.secret.created")).toBeInTheDocument();
+    expect(drawer.getByText("event-1")).toBeInTheDocument();
+    expect(
+      drawer.getByText("4f2a91c0d7e84b1f9a3c5e6b7d8f0a12"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no request ID for an event recorded without one", async () => {
+    // Arrange
+    serveEvents([auditEvent({ request_id: null })]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(
+      drawer.getByText("AUDIT_LOG$REQUEST_ID").nextElementSibling,
+    ).toHaveTextContent(/^-$/);
+  });
+
+  it("opens an event from the keyboard", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+    (await screen.findByTestId("audit-event-row")).focus();
+
+    // Act
+    await user.keyboard("{Enter}");
+
+    // Assert
+    expect(screen.getByTestId("audit-event-drawer")).toBeInTheDocument();
+  });
+
+  it("lists each change of the event, by name only when it carries no values", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        action: "org.secret.updated",
+        changes: [
+          { field: "name", old: "OLD_TOKEN", new: "API_TOKEN" },
+          { field: "description" },
+        ],
+      }),
+    ]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(drawer.getByText("name: OLD_TOKEN → API_TOKEN")).toBeInTheDocument();
+    expect(drawer.getByText("AUDIT_LOG$FIELD_CHANGED")).toBeInTheDocument();
+  });
+
+  it("names the API key an event was made with", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        auth_method: "api_key",
+        metadata: { api_key_id: 7, api_key_name: "ci-deploy" },
+      }),
+    ]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Assert
+    const drawer = within(screen.getByTestId("audit-event-drawer"));
+    expect(drawer.getByText("AUDIT_LOG$AUTH_API_KEY")).toBeInTheDocument();
+    expect(drawer.getByText("ci-deploy")).toBeInTheDocument();
+  });
+
+  it("copies the whole event as JSON", async () => {
+    // Arrange
+    const event = auditEvent();
+    serveEvents([event]);
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Act
+    await user.click(screen.getByTestId("audit-event-copy-json"));
+
+    // Assert
+    await waitFor(async () =>
+      expect(JSON.parse(await navigator.clipboard.readText())).toEqual(event),
+    );
+  });
+
+  it("closes the event", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByTestId("audit-event-row"));
+
+    // Act
+    await user.click(screen.getByTestId("audit-event-drawer-close"));
+
+    // Assert
+    expect(screen.queryByTestId("audit-event-drawer")).not.toBeInTheDocument();
+  });
 });
 
 describe("Audit log access", () => {
@@ -288,7 +487,7 @@ describe("Audit log access", () => {
       HydrateFallback: () => <div>Loading...</div>,
       children: [
         {
-          loader: auditLogClientLoader,
+          handle: auditLogHandle,
           Component: AuditLogScreen,
           path: "/settings/audit-log",
         },
@@ -373,7 +572,27 @@ describe("Audit log access", () => {
     await waitFor(() => expect(auditLogLinks()).not.toHaveLength(0));
   });
 
-  it("sends a member away and does not link to the page", async () => {
+  it("tells a member they have no access, without events or a link to the page", async () => {
+    // Arrange
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+      configWithAuditLog(true),
+    );
+    vi.spyOn(organizationService, "getMe").mockResolvedValue(
+      userWithRole("member"),
+    );
+
+    // Act
+    renderSettings();
+
+    // Assert
+    expect(await screen.findByTestId("audit-log-no-access")).toHaveTextContent(
+      "AUDIT_LOG$NO_ACCESS_TITLE",
+    );
+    expect(screen.queryByTestId("audit-event-row")).not.toBeInTheDocument();
+    expect(auditLogLinks()).toHaveLength(0);
+  });
+
+  it("keeps the Audit Log title for a member", async () => {
     // Arrange
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(
       configWithAuditLog(true),
@@ -387,10 +606,11 @@ describe("Audit log access", () => {
 
     // Assert
     expect(
-      await screen.findByTestId("user-settings-screen"),
+      await screen.findByRole("heading", { name: "SETTINGS$NAV_AUDIT_LOG" }),
     ).toBeInTheDocument();
-    expect(screen.queryByTestId("audit-log-settings")).not.toBeInTheDocument();
-    expect(auditLogLinks()).toHaveLength(0);
+    expect(screen.getByTestId("settings-page-subtitle")).toHaveTextContent(
+      "SETTINGS$PAGE_AUDIT_LOG_SUBLINE",
+    );
   });
 
   it("sends an owner away while the audit log is turned off", async () => {

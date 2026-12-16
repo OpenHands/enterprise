@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 
+from server.constants import SIGNUP_LINK_EXPIRY_HOURS
 from storage.org import Org
 from storage.org_invitation import OrgInvitation
 from storage.org_invitation_store import (
@@ -135,6 +136,44 @@ class TestCreateInvitation:
             assert row.email == 'test@example.com'
             assert row.status == OrgInvitation.STATUS_PENDING
             assert row.token.startswith(INVITATION_TOKEN_PREFIX)
+
+    @pytest.mark.asyncio
+    async def test_create_invitation_expires_after_the_shared_signup_link_window(
+        self, seeded_org_role_user, store_with_session
+    ):
+        org_id, role_id, inviter_id = seeded_org_role_user
+        before = datetime.utcnow()
+
+        invitation = await OrgInvitationStore.create_invitation(
+            org_id=org_id,
+            email='test@example.com',
+            role_id=role_id,
+            inviter_id=inviter_id,
+        )
+
+        window = timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS)
+        assert before + window <= invitation.expires_at <= datetime.utcnow() + window
+
+    @pytest.mark.asyncio
+    async def test_create_invitation_honours_an_explicit_expiry(
+        self, seeded_org_role_user, store_with_session
+    ):
+        org_id, role_id, inviter_id = seeded_org_role_user
+        before = datetime.utcnow()
+
+        invitation = await OrgInvitationStore.create_invitation(
+            org_id=org_id,
+            email='test@example.com',
+            role_id=role_id,
+            inviter_id=inviter_id,
+            expiration_hours=5,
+        )
+
+        assert (
+            before + timedelta(hours=5)
+            <= invitation.expires_at
+            <= datetime.utcnow() + timedelta(hours=5)
+        )
 
     @pytest.mark.asyncio
     async def test_create_invitation_rejects_duplicate_token(

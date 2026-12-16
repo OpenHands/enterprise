@@ -51,7 +51,7 @@ const SAAS_ONLY_PATHS = [
   "/settings/usage-monitoring",
   "/settings/budgets",
   "/settings/service-accounts",
-  "/settings/sandbox-specs",
+  "/settings/sandbox-access",
   "/settings/audit-log",
   "/settings/your-budget",
 ];
@@ -259,11 +259,12 @@ export const clientLoader = async ({ request }: Route.ClientLoaderArgs) => {
     }
 
     if (adminOnlyPermission) {
-      if (
-        !user ||
-        !permissions.includes(adminOnlyPermission) ||
-        isPersonalOrg
-      ) {
+      // A user without the permission is redirected, except on the Audit Log
+      // page, which shows its own no-access state.
+      const redirectForPermission =
+        !permissions.includes(adminOnlyPermission) &&
+        pathname !== "/settings/audit-log";
+      if (!user || redirectForPermission || isPersonalOrg) {
         return replace("/settings");
       }
     }

@@ -217,6 +217,44 @@ async def test_middleware_with_api_key_cookie_only(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'path', ['/api/keys/llm/managed/current', '/api/some/endpoint']
+)
+async def test_middleware_lets_a_callback_key_only_request_reach_the_route(
+    middleware, mock_request, mock_response, path
+):
+    """X-Callback-Key alone passes _check_tos; the route does the authenticating."""
+    mock_request.cookies = {}
+    mock_request.headers = {'X-Callback-Key': 'sandbox-callback-key'}
+    mock_request.url = MagicMock()
+    mock_request.url.hostname = 'localhost'
+    mock_request.url.path = path
+    mock_call_next = AsyncMock(return_value=mock_response)
+
+    result = await middleware(mock_request, mock_call_next)
+
+    assert result == mock_response
+    mock_call_next.assert_called_once_with(mock_request)
+
+
+@pytest.mark.asyncio
+async def test_callback_key_does_not_authenticate_a_user(middleware, mock_request):
+    """The header only gets past the credential check; it never becomes user auth."""
+    from server.auth.saas_user_auth import get_api_key_from_header
+
+    request = Request(
+        {
+            'type': 'http',
+            'method': 'GET',
+            'path': '/api/keys',
+            'headers': [(b'x-callback-key', b'sandbox-callback-key')],
+        }
+    )
+
+    assert get_api_key_from_header(request) is None
+
+
+@pytest.mark.asyncio
 async def test_middleware_no_auth_at_all(middleware, mock_request):
     """Without any credential source the middleware should still surface NoCredentialsError."""
     mock_request.cookies = {}

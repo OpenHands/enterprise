@@ -16,7 +16,6 @@ from server.services.proxy_allowlist import (
 )
 from storage.org_member import OrgMember
 from storage.role import Role
-from storage.user import User
 from storage.user_settings import UserSettings
 from tests import postgres_testdb
 
@@ -104,10 +103,7 @@ def saved_servers(
     create_org,
     test_database: postgres_testdb.TestDatabase,
 ):
-    """Store MCP servers on revision 237, then migrate to 238."""
-    postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '237'
-    )
+    """Seed with current ORM models, then verify migration 238 from revision 237."""
 
     def migrate(
         member: dict | None = None,
@@ -118,21 +114,29 @@ def saved_servers(
         org = create_org(mcp_servers=org_listings)
         with session_maker() as session:
             role = Role(name=f'member-{uuid.uuid4().hex[:8]}', rank=2)
-            user = User(id=uuid.uuid4(), current_org_id=org.id)
-            session.add_all([role, user])
+            # Seed the revision-237 schema, not the current User model.
+            user_id = uuid.uuid4()
+            session.execute(
+                text('INSERT INTO "user" (id, current_org_id) VALUES (:id, :org_id)'),
+                {'id': user_id, 'org_id': org.id},
+            )
+            session.add(role)
             session.flush()
             session.add(
                 OrgMember(
                     org_id=org.id,
-                    user_id=user.id,
+                    user_id=user_id,
                     role_id=role.id,
                     llm_api_key='key',
                     status='active',
                     mcp_config=member,
                 )
             )
-            session.add(UserSettings(keycloak_user_id=str(user.id), mcp_config=legacy))
+            session.add(UserSettings(keycloak_user_id=str(user_id), mcp_config=legacy))
             session.commit()
+        postgres_testdb.run_alembic(
+            test_database.server, test_database.name, 'downgrade', '237'
+        )
         if unreadable_org_listings:
             with engine.begin() as conn:
                 conn.execute(text("UPDATE org SET mcp_servers = 'not encrypted'"))

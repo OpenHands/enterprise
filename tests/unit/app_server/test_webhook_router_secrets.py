@@ -7,6 +7,7 @@ and what is under test here is which lookup a token's payload routes to.
 
 from unittest.mock import AsyncMock, patch
 
+import jwt
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -19,7 +20,7 @@ from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.types import SessionExpiredError
 from openhands.app_server.utils.encryption_key import EncryptionKey
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
+from server.auth.provider_refresh import UNAVAILABLE_MESSAGE, ProviderRefreshUnavailable
 
 
 class _StubUserContext:
@@ -36,6 +37,19 @@ class _StubUserContext:
     ):
         self.latest_token_calls.append((provider_type, git_provider_id))
         return self.provider_tokens.get(provider_type)
+
+
+class _UnavailableUserContext(_StubUserContext):
+    async def get_latest_token(self, provider_type, git_provider_id=None):
+        raise ProviderRefreshUnavailable(UNAVAILABLE_MESSAGE)
+
+
+def test_unavailable_provider_is_not_reported_as_missing():
+    result = _get(
+        {'user_id': 'user-1', 'provider_type': 'bitbucket'}, _UnavailableUserContext()
+    )
+    assert result.status_code == 503
+    assert result.json()['detail'] == UNAVAILABLE_MESSAGE
 
 
 class _ExpiredSessionUserContext(_StubUserContext):
@@ -158,22 +172,14 @@ def test_session_cookie_is_not_a_lookup_token():
     assert _get_with_token(cookie).status_code == 401
 
 
-def test_lookup_token_minted_before_audiences_still_works():
-    """Running conversations keep the unscoped tokens they were started with."""
-    token = mint_unscoped_jws_token(
-        JWT_SERVICE, {'user_id': 'user-1', 'provider_type': 'github'}
+def test_lookup_token_without_an_audience_is_rejected():
+    key_id = JWT_SERVICE.default_key_id
+    secret = JWT_SERVICE.get_key(key_id).key.get_secret_value()
+    token = jwt.encode(
+        {'user_id': 'user-1', 'provider_type': 'github'},
+        secret,
+        algorithm='HS256',
+        headers={'kid': key_id},
     )
 
-    response = _get_with_token(token)
-
-    assert response.status_code == 200
-    assert response.text == 'github-token'
-
-
-def test_unscoped_session_cookie_is_not_a_lookup_token():
-    cookie = mint_unscoped_jws_token(
-        JWT_SERVICE,
-        {'user_id': 'user-1', 'accepted_tos': True, 'access_token_expires_at': None},
-    )
-
-    assert _get_with_token(cookie).status_code == 401
+    assert _get_with_token(token).status_code == 401

@@ -27,6 +27,54 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
     ],
   },
   { action: "org.secret.deleted", target_name: "OLD_TOKEN", changes: [] },
+  // Attempts that did not go through. A create is not named: the name is
+  // only in the request body.
+  {
+    action: "org.secret.created",
+    target_name: null,
+    changes: [],
+    outcome: "denied",
+    actor_email: "carol@acme.org",
+    actor_role: "member",
+  },
+  {
+    action: "org.secret.deleted",
+    target_name: "MISSING_TOKEN",
+    changes: [],
+    outcome: "failure",
+  },
+  {
+    action: "service_account.created",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  {
+    action: "service_account.disabled",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [],
+  },
+  // A service account secret is named, and its value is never recorded.
+  {
+    action: "service_account.secret.set",
+    category: "service_account",
+    target_type: "service_account",
+    target_name: "ci-bot",
+    changes: [{ field: "GITHUB_TOKEN" }],
+  },
+  {
+    action: "api_key.created",
+    category: "api_key",
+    target_type: "api_key",
+    target_name: "ci-deploy",
+    changes: [
+      { field: "token_role", old: null, new: "read_only" },
+      { field: "expires_at", old: null, new: "2027-03-01T00:00:00+00:00" },
+    ],
+  },
   {
     action: "org.member.role_changed",
     category: "member",
@@ -111,6 +159,7 @@ const MOCK_AUDIT_EVENTS: AuditEvent[] = Array.from(
     metadata: {},
     ip: "203.0.113.9",
     user_agent: "Mozilla/5.0",
+    request_id: String(index).padStart(32, "0"),
     source: "app",
     ...SAMPLES[index % SAMPLES.length],
   }),
@@ -128,4 +177,13 @@ export const AUDIT_LOG_HANDLERS = [
     };
     return HttpResponse.json(page);
   }),
+
+  http.get("/api/admin/audit-log-retention", () =>
+    HttpResponse.json({ retention_days: 365 }),
+  ),
+
+  // The mock answers with the value it was sent and does not keep it.
+  http.put("/api/admin/audit-log-retention", async ({ request }) =>
+    HttpResponse.json(await request.json()),
+  ),
 ];

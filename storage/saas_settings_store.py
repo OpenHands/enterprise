@@ -24,6 +24,7 @@ from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     Settings,
     agent_llm,
+    canonical_sandbox_grouping_strategy,
     normalize_member_agent_settings_diff,
 )
 from openhands.app_server.settings.settings_store import SettingsStore
@@ -408,10 +409,13 @@ class SaasSettingsStore(SettingsStore):
             profile.secret_refs,
             profile.sandbox.spec_id if profile.sandbox is not None else None,
             # A saved strategy this deployment no longer knows is skipped, as
-            # a retired sandbox spec is; the launch uses the deployment default.
-            SandboxGroupingStrategy(grouping_strategy)
-            if grouping_strategy in SandboxGroupingStrategy
-            else None,
+            # a retired sandbox spec is; the launch starts a new sandbox. One
+            # of the retired sharing strategies reads as the sharing option.
+            canonical_sandbox_grouping_strategy(
+                SandboxGroupingStrategy(grouping_strategy)
+                if grouping_strategy in SandboxGroupingStrategy
+                else None
+            ),
         )
 
     @staticmethod

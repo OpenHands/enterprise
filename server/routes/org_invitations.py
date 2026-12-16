@@ -337,7 +337,7 @@ async def accept_invitation_redirect(
             and not OrgInvitationStore.is_token_expired(invitation)
         ):
             signup_url = await signup_link_url_for_invitation(
-                request, invitation.email, token
+                request, invitation.email, token, invitation.expires_at
             )
             if signup_url:
                 logger.info(
