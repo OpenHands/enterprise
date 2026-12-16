@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -464,3 +465,48 @@ def test_the_web_listener_never_serves_the_gitlab_relay(tmp_path):
         capture_output=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_the_log_line_of_a_rejected_request_carries_a_request_id(tmp_path):
+    """OHE-4402: a request has its ID before the sign-in middleware logs."""
+    # Arrange
+    frontend_build = tmp_path / 'frontend' / 'build'
+    frontend_build.mkdir(parents=True)
+    (frontend_build / 'index.html').write_text('<html></html>')
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=f'{repo_root}:{env.get("PYTHONPATH", "")}',
+        OPENHANDS_SUPPRESS_BANNER='1',
+        POSTHOG_CLIENT_KEY='test-posthog-key',
+        SERVE_FRONTEND='false',
+        FRONTEND_DIRECTORY=str(frontend_build),
+        LOG_JSON='1',
+        LOG_JSON_FOR_CONSOLE='0',
+    )
+    script = textwrap.dedent(
+        """
+        from fastapi.testclient import TestClient
+        import saas_server
+
+        # No credentials: the sign-in middleware logs why it rejects the call.
+        response = TestClient(saas_server.app).get('/api/organizations')
+        assert response.status_code == 401, response.status_code
+        """
+    )
+
+    # Act
+    result = subprocess.run(
+        [sys.executable, '-c', script],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stdout + result.stderr
+    (rejection,) = [
+        line for line in result.stdout.splitlines() if '"NoCredentialsError"' in line
+    ]
+    assert json.loads(rejection)['request_id']

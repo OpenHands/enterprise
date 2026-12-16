@@ -1,14 +1,18 @@
 """Store for the one-row ``instance_settings`` table."""
 
-from typing import Any, NamedTuple
+from datetime import datetime
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from storage.database import a_session_maker
 from storage.encrypt_utils import decrypt_value, encrypt_value
 from storage.instance_settings import InstanceSettings
+
+# How many days audit events are kept until a Super Admin saves another value.
+DEFAULT_AUDIT_LOG_RETENTION_DAYS = 365
 
 
 class SavedLicense(NamedTuple):
@@ -17,6 +21,13 @@ class SavedLicense(NamedTuple):
     license_key: str | None = None
     # An offline license file's contents.
     offline_license: str | None = None
+
+
+class LicenseCheckRecord(NamedTuple):
+    """The last license check with Customer Center, by any replica."""
+
+    checked_at: datetime | None = None
+    succeeded: bool | None = None
 
 
 class InstanceSettingsStore:
@@ -90,6 +101,9 @@ class InstanceSettingsStore:
             'offline_license': encrypt_value(offline_license)
             if offline_license
             else None,
+            # The last check was for the license saved before.
+            'license_last_checked_at': None,
+            'license_last_check_succeeded': None,
         }
         async with a_session_maker() as session:
             await session.execute(
@@ -102,22 +116,33 @@ class InstanceSettingsStore:
             await session.commit()
 
     @staticmethod
-    async def get_org_sandbox_spec_limits() -> dict[str, Any] | None:
-        """The limits a Super Admin saved for org-created sandbox specs, if any."""
+    async def get_license_check() -> LicenseCheckRecord:
+        """The last license check by any replica, or an empty record."""
         async with a_session_maker() as session:
-            return await session.scalar(
-                select(InstanceSettings.org_sandbox_spec_limits).where(
-                    InstanceSettings.id == 1
+            row = (
+                await session.execute(
+                    select(
+                        InstanceSettings.license_last_checked_at,
+                        InstanceSettings.license_last_check_succeeded,
+                    ).where(InstanceSettings.id == 1)
                 )
-            )
+            ).one_or_none()
+        if row is None:
+            return LicenseCheckRecord()
+        return LicenseCheckRecord(
+            row.license_last_checked_at, row.license_last_check_succeeded
+        )
 
     @staticmethod
-    async def save_org_sandbox_spec_limits(limits: dict[str, Any]) -> None:
-        """Save the limits in place of the ones saved before.
+    async def record_license_check(checked_at: datetime, succeeded: bool) -> None:
+        """Record a license check, so every replica reports the same last check.
 
         The row is created if it does not exist yet.
         """
-        values = {'org_sandbox_spec_limits': limits}
+        values = {
+            'license_last_checked_at': checked_at,
+            'license_last_check_succeeded': succeeded,
+        }
         async with a_session_maker() as session:
             await session.execute(
                 insert(InstanceSettings)
@@ -127,3 +152,41 @@ class InstanceSettingsStore:
                 )
             )
             await session.commit()
+
+    @staticmethod
+    async def get_audit_log_retention_days() -> int:
+        """How many days audit events are kept: the saved value, or the default."""
+        async with a_session_maker() as session:
+            days = await session.scalar(
+                select(InstanceSettings.audit_log_retention_days).where(
+                    InstanceSettings.id == 1
+                )
+            )
+        return days if days is not None else DEFAULT_AUDIT_LOG_RETENTION_DAYS
+
+    @staticmethod
+    async def replace_audit_log_retention_days(days: int) -> int:
+        """Save how many days audit events are kept and return the value replaced.
+
+        The row is created if it does not exist yet, then locked while it is
+        read and written. Concurrent saves therefore run one after another,
+        and each returns what the save before it stored.
+        """
+        async with a_session_maker() as session:
+            await session.execute(
+                insert(InstanceSettings)
+                .values(id=1)
+                .on_conflict_do_nothing(index_elements=[InstanceSettings.id])
+            )
+            replaced = await session.scalar(
+                select(InstanceSettings.audit_log_retention_days)
+                .where(InstanceSettings.id == 1)
+                .with_for_update()
+            )
+            await session.execute(
+                update(InstanceSettings)
+                .where(InstanceSettings.id == 1)
+                .values(audit_log_retention_days=days)
+            )
+            await session.commit()
+        return replaced if replaced is not None else DEFAULT_AUDIT_LOG_RETENTION_DAYS

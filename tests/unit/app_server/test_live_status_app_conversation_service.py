@@ -121,6 +121,7 @@ from openhands.sdk.settings import (
     OpenHandsAgentSettings,
     validate_agent_settings,
 )
+from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.tool import ClientToolSpec, Tool
 from openhands.sdk.workspace.remote.async_remote_workspace import AsyncRemoteWorkspace
@@ -497,6 +498,7 @@ class TestLiveStatusAppConversationService:
         conversation_id = uuid4()
         self._use_owner_secrets(_CODEX_AUTH)
         self.mock_httpx_client.put = AsyncMock(return_value=Mock())
+        self.mock_jwt_service.create_jws_token.return_value = 'binding-token'
 
         await self.service._activate_codex_credential_binding(
             AppConversationStartRequest(),
@@ -517,9 +519,13 @@ class TestLiveStatusAppConversationService:
                 'https://test.example.com/api/v1/sandboxes/sb-1'
                 '/credential-bindings/CODEX_AUTH_JSON'
             ),
-            'headers': {'X-Session-API-Key': 'session-key'},
+            'headers': {'X-Access-Token': 'binding-token'},
         }
         assert call.kwargs['headers'] == {'X-Session-API-Key': 'session-key'}
+        assert 'session-key' not in json.dumps(call.kwargs['json'])
+        minted = self.mock_jwt_service.create_jws_token.call_args
+        assert minted.kwargs['audience'] == JwtAudience.CODEX_CREDENTIAL_BINDING
+        assert minted.kwargs['payload']['sandbox_id'] == 'sb-1'
 
     @pytest.mark.asyncio
     async def test_activate_codex_credential_binding_skips_without_a_saved_credential(
@@ -594,6 +600,7 @@ class TestLiveStatusAppConversationService:
             sandbox=running,
             agent_server_url='http://agent-server:8000',
             web_url='https://test.example.com',
+            jwt_service=self.mock_jwt_service,
         )
 
     @pytest.mark.asyncio
@@ -2996,6 +3003,41 @@ class TestLiveStatusAppConversationService:
         # Non-openhands model: main LLM unchanged, but condenser still gets usage_id
         assert updated.condenser.llm.usage_id == 'condenser'
 
+    @pytest.mark.parametrize('credentials_suppressed', [True, False])
+    @pytest.mark.asyncio
+    async def test_start_request_applies_gitlab_relay_credential_boundary(
+        self, credentials_suppressed
+    ):
+        self.mock_user_context.gitlab_credentials_suppressed = credentials_suppressed
+        self.mock_user_context.get_mcp_api_key.return_value = 'test-mcp-session'
+        self.service._setup_secrets_for_git_providers = AsyncMock(
+            return_value={
+                'OPENHANDS_API_KEY': StaticSecret(value=SecretStr('test-user-key'))
+            }
+        )
+
+        request = await self.service._build_start_conversation_request_for_user(
+            user=self.mock_user,
+            sandbox=self.mock_sandbox,
+            conversation_id=self.conversation_id,
+            initial_message=None,
+            system_message_suffix=None,
+            git_provider=None,
+            working_dir='/test/dir',
+            api_secrets={
+                'MCP_API_KEY': SecretStr('test-mcp-key'),
+                'UNRELATED_SECRET': SecretStr('test-unrelated-value'),
+            },
+        )
+
+        expected_secrets = {'UNRELATED_SECRET'}
+        if not credentials_suppressed:
+            expected_secrets.update({'OPENHANDS_API_KEY', 'MCP_API_KEY'})
+        assert set(request.secrets) == expected_secrets
+        assert ('default' in _runtime_agent(request).mcp_config) is (
+            not credentials_suppressed
+        )
+
     @pytest.mark.asyncio
     async def test_build_start_conversation_request_for_user_integration(self):
         """Test the main _build_start_conversation_request_for_user method integration."""
@@ -4892,10 +4934,12 @@ class TestLiveStatusAppConversationService:
             request=AppConversationStartRequest(sandbox_spec_id='private'),
         )
 
-        with pytest.raises(SandboxError, match="'private' is not available"):
+        with pytest.raises(SandboxError, match="'private' is not available") as exc:
             async for _ in self.service._wait_for_sandbox_start(task):
                 pass
 
+        assert exc.value.status_code == 422
+        assert exc.value.detail['code'] == 'sandbox_spec_unavailable'
         self.mock_sandbox_service.start_sandbox.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -6070,6 +6114,26 @@ class TestLiveStatusAppConversationService:
         assert 'workspace' in tasks[-1].detail
         self.mock_httpx_client.post.assert_not_awaited()
 
+    async def test_new_start_rejects_an_excluded_spec_before_saving_a_task(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv('ENABLE_SANDBOX_SELECTOR', 'true')
+        self.mock_sandbox_spec_service.get_sandbox_spec = AsyncMock(return_value=None)
+        self.mock_sandbox_service.start_sandbox = AsyncMock()
+        save_task = AsyncMock()
+        self.service.app_conversation_start_task_service.save_app_conversation_start_task = save_task
+
+        with pytest.raises(SandboxError) as exc:
+            async for _ in self.service.start_app_conversation(
+                AppConversationStartRequest(sandbox_spec_id='excluded')
+            ):
+                pytest.fail('The invalid start emitted a task')
+
+        assert exc.value.status_code == 422
+        assert exc.value.detail['code'] == 'sandbox_spec_unavailable'
+        self.mock_sandbox_service.start_sandbox.assert_not_awaited()
+        save_task.assert_not_awaited()
+
     async def test_start_from_an_unknown_source_conversation_is_rejected(self):
         """A source the caller cannot read stops the start before any sandbox."""
         # Arrange
@@ -6296,7 +6360,85 @@ class TestLiveStatusAppConversationService:
         self.service._build_start_conversation_request_for_user.assert_not_called()
         self.mock_httpx_client.post.assert_not_called()
 
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
     @pytest.mark.asyncio
+    async def test_start_app_conversation_continues_after_failed_setup_script(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """A failing .openhands/setup.sh does not stop a default start: the
+        conversation starts, the task detail keeps the clone diagnostics and adds
+        one sanitized setup warning, and the agent is told."""
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        del self.service.run_setup_scripts
+        for name in (
+            '_configure_git_credential_helpers',
+            '_configure_azure_devops_git_credentials',
+            'clone_or_init_git_repo',
+            'maybe_setup_git_hooks',
+            'maybe_inject_memory_context',
+        ):
+            setattr(self.service, name, AsyncMock())
+        self.service._process_pending_messages = AsyncMock()
+        self.service.clone_additional_repositories = AsyncMock(
+            return_value=[
+                AdditionalRepository(
+                    repository='org/lib',
+                    folder='lib',
+                    path='/test/workspace/lib',
+                    status=AdditionalRepositoryStatus.FAILED,
+                )
+            ]
+        )
+
+        workspace = mock_remote_workspace_class.return_value
+        workspace.working_dir = '/test/workspace'
+        workspace.start_command = AsyncMock(return_value='setup-command')
+        workspace.get_command_output = AsyncMock(
+            return_value={
+                'exit_code': 7,
+                'stdout': 'token=sk-setup-secret',
+                'stderr': 'npm: not found',
+            }
+        )
+        workspace.stop_command = AsyncMock()
+
+        statuses = []
+        async for task in self.service._start_app_conversation(
+            AppConversationStartRequest(system_message_suffix='Be brief.')
+        ):
+            statuses.append(task.status)
+
+        warning = (
+            'Repository setup did not complete: .openhands/setup.sh exited with code 7.'
+        )
+        assert statuses[-1] == AppConversationStartTaskStatus.READY, task.detail
+        assert AppConversationStartTaskStatus.ERROR not in statuses
+        assert task.detail == (
+            f'Could not clone additional repositories: org/lib\n{warning}'
+        )
+        workspace.start_command.assert_awaited_once()
+        assert workspace.start_command.call_args.args[0] == (
+            'if [ -f /test/workspace/.openhands/setup.sh ]; then '
+            'bash /test/workspace/.openhands/setup.sh </dev/null >/dev/null 2>&1; fi'
+        )
+        workspace.stop_command.assert_not_awaited()
+        suffix = self.service._build_start_conversation_request_for_user.call_args.args[
+            4
+        ]
+        assert suffix.startswith('Be brief.\n\n<REPOSITORY_SETUP>\n' + warning)
+        assert 'sk-setup-secret' not in suffix
+        self.service.maybe_setup_git_hooks.assert_awaited()
+        self.mock_httpx_client.post.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('allow_public', [True, False])
     @pytest.mark.parametrize('selected_repository', [None, 'owner/repo'])
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
@@ -6309,6 +6451,9 @@ class TestLiveStatusAppConversationService:
         mock_conversation_info_class,
         mock_remote_workspace_class,
         selected_repository,
+        allow_public,
+        public_skills_allowed,
+        monkeypatch,
     ):
         self._arrange_start_app_conversation(
             uuid4(), mock_conversation_info_class, mock_remote_workspace_class
@@ -6319,11 +6464,11 @@ class TestLiveStatusAppConversationService:
             '_configure_git_credential_helpers',
             '_configure_azure_devops_git_credentials',
             'clone_or_init_git_repo',
-            'maybe_run_setup_script',
             'maybe_setup_git_hooks',
             'maybe_inject_memory_context',
         ):
             setattr(self.service, name, AsyncMock())
+        self.service.maybe_run_setup_script = AsyncMock(return_value=None)
         self.service._process_pending_messages = AsyncMock()
         self.service._seed_sandbox_profiles = AsyncMock()
         self.service._mint_azure_devops_access_token = AsyncMock()
@@ -6334,7 +6479,25 @@ class TestLiveStatusAppConversationService:
             return_value=(LLM(model='gpt-4', api_key=SecretStr('test-key')), {})
         )
         self.service._resolve_registered_marketplaces = AsyncMock(return_value=[])
-        self.service.load_and_merge_all_skills = AsyncMock(return_value=[])
+        public_skills_allowed.return_value = allow_public
+        monkeypatch.setenv('EXTENSIONS_PATH', '/test/first-party')
+        self.mock_user.agent_settings = self.mock_user.agent_settings.model_copy(
+            update={
+                'agent_context': AgentContext(
+                    skills=[
+                        Skill(name='explicit', content='Explicit workspace guidance.'),
+                        Skill(
+                            name='cached-catalog',
+                            content='Previously resolved catalog guidance.',
+                            source='/test/first-party/skills/cached-catalog/SKILL.md',
+                        ),
+                    ]
+                )
+            }
+        )
+        self.service.load_and_merge_all_skills = AsyncMock(
+            return_value=[Skill(name='workspace', content='Workspace guidance.')]
+        )
         workspace = mock_remote_workspace_class.return_value
         workspace.working_dir = '/test/workspace'
         workspace.execute_command = AsyncMock(
@@ -6359,7 +6522,18 @@ class TestLiveStatusAppConversationService:
             ]
             == []
         )
+        assert (
+            self.service.load_and_merge_all_skills.call_args.kwargs['load_public']
+            is allow_public
+        )
         self.mock_httpx_client.post.assert_awaited_once()
+        payload = self.mock_httpx_client.post.call_args.kwargs['json']
+        context = payload['agent']['agent_context']
+        assert not context['load_public_skills']
+        expected = {'explicit', 'workspace'}
+        if allow_public:
+            expected.add('cached-catalog')
+        assert {skill['name'] for skill in context['skills']} == expected
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'

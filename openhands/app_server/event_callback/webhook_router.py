@@ -3,8 +3,9 @@
 import asyncio
 import importlib
 import logging
+import os
 import pkgutil
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 import httpx
@@ -61,6 +62,7 @@ from openhands.app_server.event_callback.sql_event_callback_service import (
 )
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxRecord
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.types import SessionExpiredError
@@ -276,15 +278,58 @@ def detect_automation_trigger(
     return None
 
 
+LEGACY_SESSION_KEY_AUTH_ENV = 'WEBHOOK_LEGACY_SESSION_KEY_AUTH'
+
+
+def _legacy_session_key_auth_enabled() -> bool:
+    return os.environ.get(LEGACY_SESSION_KEY_AUTH_ENV, 'true').lower() not in (
+        'false',
+        '0',
+        'no',
+    )
+
+
+def _accept_legacy_session_key(sandbox_record: SandboxRecord) -> None:
+    """Allow a session key on a webhook endpoint only for a sandbox without a webhook key.
+
+    A sandbox that has a webhook key presents it as ``X-Callback-Key``, so its
+    session key is never accepted here. Every other sandbox still
+    authenticates with its session key until ``WEBHOOK_LEGACY_SESSION_KEY_AUTH``
+    is turned off. Each use is logged, so the count shows when that is safe.
+    """
+    if sandbox_record.has_callback_key:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail='Invalid session API key',
+        )
+    if not _legacy_session_key_auth_enabled():
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            detail='Session API key authentication is disabled for webhooks',
+        )
+    _logger.info(
+        'webhooks:legacy_session_key_auth',
+        extra={'sandbox_id': sandbox_record.id},
+    )
+
+
 async def valid_sandbox(
     request: Request,
-    session_api_key: str = Depends(
-        APIKeyHeader(name='X-Session-API-Key', auto_error=False)
-    ),
+    session_api_key: Annotated[
+        str | None, Depends(APIKeyHeader(name='X-Session-API-Key', auto_error=False))
+    ] = None,
+    callback_key: Annotated[
+        str | None, Depends(APIKeyHeader(name=CALLBACK_KEY_HEADER, auto_error=False))
+    ] = None,
 ) -> SandboxRecord:
-    """Use a session api key for validation, and get a sandbox record. Subsequent actions
-    are executed in the context of the owner of the sandbox"""
-    if not session_api_key:
+    """Authenticate a sandbox's webhook call and get its sandbox record.
+
+    A sandbox presents the webhook key it was started with (``X-Callback-Key``).
+    A sandbox without one still presents its session key, until that is turned
+    off. When both headers arrive the webhook key decides: a wrong one is never
+    rescued by the session key. Subsequent actions are executed in the context
+    of the owner of the sandbox."""
+    if not callback_key and not session_api_key:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED, detail='X-Session-API-Key header is required'
         )
@@ -295,13 +340,26 @@ async def valid_sandbox(
     # Since we need access to all sandboxes, this is executed in the context of the admin.
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     async with get_sandbox_service(state) as sandbox_service:
-        sandbox_record = await sandbox_service.get_sandbox_record_by_session_api_key(
-            session_api_key
-        )
-        if sandbox_record is None:
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED, detail='Invalid session API key'
+        if callback_key:
+            sandbox_record = await sandbox_service.get_sandbox_record_by_callback_key(
+                callback_key
             )
+            if sandbox_record is None:
+                raise HTTPException(
+                    status.HTTP_401_UNAUTHORIZED, detail='Invalid callback key'
+                )
+        else:
+            assert session_api_key is not None
+            sandbox_record = (
+                await sandbox_service.get_sandbox_record_by_session_api_key(
+                    session_api_key
+                )
+            )
+            if sandbox_record is None:
+                raise HTTPException(
+                    status.HTTP_401_UNAUTHORIZED, detail='Invalid session API key'
+                )
+            _accept_legacy_session_key(sandbox_record)
 
         # Scope webhook services to the authenticated sandbox, independent of the
         # owner's currently selected organization.
@@ -700,16 +758,6 @@ async def _resolve_user_context(user_id: str | None) -> AuthUserContext:
     return AuthUserContext(user_auth=user_auth)
 
 
-def _is_unscoped_secret_lookup_token(payload: dict[str, Any]) -> bool:
-    # Org-bound references were never minted without an audience.
-    return (
-        'user_id' in payload
-        and ('provider_type' in payload or 'oauth_provider_id' in payload)
-        and 'org_id' not in payload
-        and 'secret_name' not in payload
-    )
-
-
 def _is_scoped_org_reference(payload: dict[str, Any]) -> bool:
     """An org-bound reference names its audience and expires."""
     return payload.get('aud') == JwtAudience.SECRET_LOOKUP.value and isinstance(
@@ -805,21 +853,35 @@ async def _gitlab_grant_allowed(
     return allowed
 
 
-async def _sandbox_id_for_session_key(session_api_key: str) -> str | None:
-    """The id of the sandbox a session API key belongs to, or None.
+async def _sandbox_id_for_credentials(
+    callback_key: str | None, session_api_key: str | None
+) -> str | None:
+    """The id of the sandbox the presented credential proves, or None.
 
-    The lookup ``valid_sandbox`` uses, in the admin context. A failed lookup
-    is None, so the caller refuses.
+    The lookups ``valid_sandbox`` uses, in the admin context. The callback key
+    decides when it is present: a wrong one is not rescued by the session key.
+    A session key proves only a sandbox that has no callback key. A failed
+    lookup is None, so the caller refuses.
     """
+    if not callback_key and not session_api_key:
+        return None
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     try:
         async with get_sandbox_service(state) as sandbox_service:
-            record = await sandbox_service.get_sandbox_record_by_session_api_key(
-                session_api_key
-            )
+            if callback_key:
+                record = await sandbox_service.get_sandbox_record_by_callback_key(
+                    callback_key
+                )
+            else:
+                assert session_api_key is not None
+                record = await sandbox_service.get_sandbox_record_by_session_api_key(
+                    session_api_key
+                )
+                if record is not None and record.has_callback_key:
+                    return None
     except Exception:
-        _logger.warning('webhooks:consumer_session_lookup_failed', exc_info=True)
+        _logger.warning('webhooks:consumer_sandbox_lookup_failed', exc_info=True)
         return None
     return record.id if record is not None else None
 
@@ -831,15 +893,18 @@ async def _consumer_binding_allowed(
     *,
     service_api_key: str | None,
     session_api_key: str | None,
+    callback_key: str | None = None,
 ) -> bool:
     """Whether the redeemer proves it is the consumer a reference names.
 
     Only provider-backed GitLab references are signed with a consumer
     (OHE-4328). ``service``: the request carries the automations service key,
-    and the signed org is not broker-only. ``sandbox``: the request's session
-    key belongs to exactly the signed sandbox, whose persisted row is a direct
-    sandbox of this user with its credentials in the signed org. Other
-    sandboxes of the user, in any org, do not matter. Anything else refuses.
+    and the signed org is not broker-only. ``sandbox``: the request's callback
+    key belongs to exactly the signed sandbox (a sandbox without a callback key
+    still proves itself with its session key, a sandbox with one never does),
+    whose persisted row is a direct sandbox of this user with its credentials
+    in the signed org. Other sandboxes of the user, in any org, do not matter.
+    Anything else refuses.
     """
     from server.gitlab_relay.policy import (
         gitlab_bound_sandbox_grant_allowed,
@@ -862,8 +927,8 @@ async def _consumer_binding_allowed(
         allowed = (
             isinstance(sandbox_id, str)
             and bool(sandbox_id)
-            and bool(session_api_key)
-            and await _sandbox_id_for_session_key(str(session_api_key)) == sandbox_id
+            and await _sandbox_id_for_credentials(callback_key, session_api_key)
+            == sandbox_id
             and await gitlab_bound_sandbox_grant_allowed(
                 str(user_id), sandbox_id=sandbox_id, org_id=org_id
             )
@@ -877,6 +942,7 @@ async def _consumer_binding_allowed(
                 'consumer': consumer,
                 'has_service_key': bool(service_api_key),
                 'has_session_key': bool(session_api_key),
+                'has_callback_key': bool(callback_key),
             },
         )
     return allowed
@@ -888,6 +954,7 @@ async def _get_org_secret(
     *,
     service_api_key: str | None = None,
     session_api_key: str | None = None,
+    callback_key: str | None = None,
 ) -> Response:
     """Resolve a reference signed for one org by the secret-lookups service route.
 
@@ -911,6 +978,7 @@ async def _get_org_secret(
             org_id,
             service_api_key=service_api_key,
             session_api_key=session_api_key,
+            callback_key=callback_key,
         )
     else:
         allowed = await _gitlab_grant_allowed(payload, user_id, org_id=org_id)
@@ -965,6 +1033,9 @@ async def get_secret(
     session_api_key: str | None = Depends(
         APIKeyHeader(name='X-Session-API-Key', auto_error=False)
     ),
+    callback_key: str | None = Depends(
+        APIKeyHeader(name=CALLBACK_KEY_HEADER, auto_error=False)
+    ),
 ) -> Response:
     """Given an access token, retrieve a user secret. The access token
     is limited by user and either an OAuth provider row (``oauth_provider_id``)
@@ -979,7 +1050,8 @@ async def get_secret(
 
     A GitLab provider reference may also name its redeemer (``consumer``,
     OHE-4328): the automations service proves itself with
-    ``X-Service-API-Key``, a sandbox with its own ``X-Session-API-Key``."""
+    ``X-Service-API-Key``, a sandbox with its own ``X-Callback-Key`` (a sandbox
+    without a callback key, with its ``X-Session-API-Key``)."""
     if not access_token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED)
     try:
@@ -987,8 +1059,6 @@ async def get_secret(
             payload = jwt_service.verify_jws_token(
                 access_token,
                 audience=JwtAudience.SECRET_LOOKUP,
-                # TODO(OHE-3812): remove after 2026-12-15, see JwtService.verify_jws_token.
-                accept_unscoped=_is_unscoped_secret_lookup_token,
             )
         except ValueError as exc:
             # Malformed token, or signed by a key that has since been rotated out.
@@ -1002,6 +1072,7 @@ async def get_secret(
                 user_id,
                 service_api_key=service_api_key,
                 session_api_key=session_api_key,
+                callback_key=callback_key,
             )
         if 'secret_name' in payload or CONSUMER_CLAIM in payload:
             # Only org-bound references name a custom secret or a consumer.

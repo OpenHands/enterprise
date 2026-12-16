@@ -216,13 +216,13 @@ _SCOPE_ROUTES: dict[str, tuple[str, ...]] = {
         'POST /api/v1/sandboxes/{sandbox_id}/resume',
     ),
     'sandboxes:delete': ('DELETE /api/v1/sandboxes/{sandbox_id}',),
-    # These read paths the caller supplies from the sandbox filesystem, so they
-    # count as access to the sandbox.
+    # These routes read the sandbox filesystem, including the plan artifact.
     SANDBOXES_CONNECT: (
         'GET /api/v1/app-conversations/{conversation_id}/file',
         'GET /api/v1/app-conversations/{conversation_id}/files',
         'GET /api/v1/app-conversations/{conversation_id}/git/changes',
         'GET /api/v1/app-conversations/{conversation_id}/git/diff',
+        'GET /api/v1/app-conversations/{conversation_id}/plan',
     ),
     'git:read': (
         'GET /api/v1/git/branches/search',
@@ -338,7 +338,6 @@ _SCOPE_ROUTES: dict[str, tuple[str, ...]] = {
         'GET /api/admin/oauth-providers',
         'GET /api/admin/oauth-providers/{provider_id}',
         'GET /api/admin/oauth-providers/{provider_id}/users',
-        'GET /api/admin/org-sandbox-spec-limits',
         'GET /api/admin/organizations',
         'GET /api/admin/quota/requests',
         'GET /api/admin/super-admins',

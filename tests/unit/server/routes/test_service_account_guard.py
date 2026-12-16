@@ -227,7 +227,7 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     (
         'PUT',
         '/api/v1/sandboxes/{sandbox_id}/credential-bindings/CODEX_AUTH_JSON',
-    ): 'sandbox callback, authenticated by session key',
+    ): 'sandbox callback, authenticated by the sandbox access token',
     (
         'POST',
         '/api/agent-profiles/{name}/materialize',
@@ -352,7 +352,7 @@ _SCAN_SCRIPT = textwrap.dedent(
 )
 
 
-def _scan_saas_routes(tmp_path: Path) -> list[dict]:
+def _scan_saas_routes(tmp_path: Path, **extra_env: str) -> list[dict]:
     frontend_build = tmp_path / 'frontend'
     frontend_build.mkdir()
     (frontend_build / 'index.html').write_text('<html></html>')
@@ -371,6 +371,7 @@ def _scan_saas_routes(tmp_path: Path) -> list[dict]:
         ENABLE_JIRA='true',
         ENABLE_JIRA_DC='true',
         BITBUCKET_DATA_CENTER_HOST='bitbucket.example.com',
+        **extra_env,
     )
     result = subprocess.run(
         [sys.executable, '-c', _SCAN_SCRIPT],

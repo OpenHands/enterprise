@@ -32,6 +32,7 @@ from integrations.utils import (
     HOST_URL,
     OPENHANDS_RESOLVER_TEMPLATES_DIR,
     get_account_not_linked_message,
+    get_jira_dc_not_connected_message,
     get_jira_dc_relink_message,
     get_oh_labels,
     get_session_expired_message,
@@ -478,6 +479,10 @@ class JiraDcManager(Manager[JiraDcViewInterface]):
             )
             if keycloak_user_id:
                 error_msg = get_account_not_linked_message(job_context.display_name)
+            elif JIRA_DC_ENABLE_OAUTH:
+                # OAuth links by Jira user, not by email: an email that matches
+                # no account (a corporate alias, say) does not mean there is none.
+                error_msg = get_jira_dc_not_connected_message(job_context.display_name)
             else:
                 error_msg = get_user_not_found_message(job_context.display_name)
             await self._send_error_comment(job_context, error_msg, workspace)

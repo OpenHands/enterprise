@@ -84,6 +84,9 @@ class WebClientFeatureFlags(BaseModel):
     # UI-level only -- the agent-profiles API is not gated.
     enable_agent_context_page: bool = False
     enable_agent_profiles_page: bool = False
+    # Canvas's consolidated /agents UI has a rollout independent of the
+    # self-hosted Agent Profiles capability.
+    enable_unified_agent_profiles: bool = False
     # ``enable_org_agent_profiles`` lets org admins add, edit and delete the
     # organization's shared Agent Profiles on that page (OHE-3088). Set from
     # ENABLE_ORG_AGENT_PROFILES. UI-level only -- the ``scope=org`` API and
@@ -135,12 +138,13 @@ class WebClientFeatureFlags(BaseModel):
     # to the env var of the same name, so a Super Admin can toggle it without
     # a redeploy. Default False keeps searching personal repos.
     github_scope_repo_search_to_installations: bool = False
-    # Org-managed sandbox specs (OHE-4265): when true, the settings shell shows
-    # Org Admins the "Sandbox Specs" page and the server serves
-    # /api/organizations/{org_id}/sandbox-specs (403 otherwise).
+    # Org sandbox access (OHE-4441): when true, the settings shell shows Org
+    # Admins the "Sandbox Access" page and the server serves
+    # /api/organizations/{org_id}/sandbox-access (403 otherwise). Only Super
+    # Admins ever create, edit or delete sandbox specs; an org's saved
+    # allowlist is enforced whether this is on or not.
     # Database-only: resolved per request from the ENABLE_ORG_SANDBOX_SPECS
-    # flag a Super Admin sets, never from the environment. Default False, so
-    # only Super Admins manage sandbox specs until one turns it on.
+    # flag a Super Admin sets, never from the environment. Default False.
     enable_org_sandbox_specs: bool = False
     # Proxy secret delivery (OHE-4274), a Super Admin beta: the
     # ENABLE_SECRET_PROXY database flag's Instance switch, never from the
@@ -154,10 +158,11 @@ class WebClientFeatureFlags(BaseModel):
     # the Instance switch; without it no organization is eligible.
     secret_proxy_transport_configured: bool = False
     # Audit log (OHE-4287): when true, the settings shell shows Org Owners and
-    # Admins the "Audit log" page and the server serves
-    # /api/organizations/{org_id}/audit-events (403 otherwise). Events are
-    # recorded whether or not this is on. Database-only: resolved per request
-    # from the ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
+    # Admins the "Audit log" page, the Super Admin dashboard shows its own, and
+    # the server serves /api/organizations/{org_id}/audit-events and
+    # /api/admin/audit-events (403 otherwise). Events are recorded whether or
+    # not this is on. Database-only: resolved per request from the
+    # ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
     enable_audit_log: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.

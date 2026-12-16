@@ -49,6 +49,7 @@ export interface SuperAdminApiOrg {
   contact_name: string | null;
   member_count: number;
   is_personal: boolean;
+  has_sandbox_access_policy?: boolean;
   status: "active" | "suspended";
 }
 
@@ -71,6 +72,14 @@ export interface SuperAdminApiUser {
 
 export type SuperAdminGroupAction =
   "suspend" | "resume" | "remove" | "add" | "set_role";
+
+export interface OperationalSettings {
+  max_run_duration: number | null;
+  default_run_duration: number | null;
+  concurrent_sandboxes: number | null;
+  daily_sandbox_quota: number | null;
+  allow_public_skills: boolean | null;
+}
 
 export interface InstanceSettings {
   company_name: string | null;
@@ -137,6 +146,10 @@ export const superAdminService = {
     return data;
   },
 
+  resetSandboxAccess: async (orgId: string) => {
+    await openHands.delete(`/api/admin/organizations/${orgId}/sandbox-access`);
+  },
+
   deleteOrganization: async ({ orgId }: { orgId: string }) => {
     await openHands.delete(`/api/admin/organizations/${orgId}`);
   },
@@ -191,6 +204,21 @@ export const superAdminService = {
     const { data } = await openHands.post<SuperAdminApiUser>(
       `/api/admin/directory/users/${userId}/groups`,
       { action, org_ids: orgIds, role },
+    );
+    return data;
+  },
+
+  getOperationalSettings: async () => {
+    const { data } = await openHands.get<OperationalSettings>(
+      "/api/admin/operational-settings",
+    );
+    return data;
+  },
+
+  updateOperationalSettings: async (settings: Partial<OperationalSettings>) => {
+    const { data } = await openHands.patch<OperationalSettings>(
+      "/api/admin/operational-settings",
+      settings,
     );
     return data;
   },

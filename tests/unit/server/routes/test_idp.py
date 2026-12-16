@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import uuid
 from contextlib import ExitStack, contextmanager
-from datetime import timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
+import jwt as pyjwt
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
@@ -39,20 +40,20 @@ from pydantic import SecretStr
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.auth.password_hashing import hash_password, verify_password
+from server.constants import SIGNUP_LINK_EXPIRY_HOURS
 from server.licensing.limits import UserLimitReachedError
 from server.routes import idp
 from server.routes.idp import (
     IDP_INVITE_PATH,
     IDP_LOGIN_PATH,
     IDP_SIGNUP_PATH,
-    SIGNUP_LINK_EXPIRY_HOURS,
     derive_idp_user_id,
     is_idp_available,
 )
 from server.routes.org_invitation_models import InvitationInvalidError
 from storage.auth_provider_details import PasswordProviderDetails
+from storage.default_org_service import MembershipOutcome
 from storage.instance_settings import InstanceSettings
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 # Fixed id used in route-dispatch tests (``/oauth/{id}/login`` etc.) that
 # exercise the integrated IDP through ``oauth_v2.py``'s generic
@@ -226,6 +227,19 @@ def _patch_complete_login():
     )
 
 
+def _post_invite(client, token: str, password: str = 'password123'):
+    return client.post(
+        f'/oauth/{IDP_INVITE_PATH}',
+        data={'token': token, 'password': password, 'confirm_password': password},
+        follow_redirects=False,
+    )
+
+
+def _in_one_day() -> datetime:
+    """An invitation expiry (naive UTC, like ``OrgInvitation.expires_at``)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1)
+
+
 def _make_jwt_service() -> JwtService:
     key = EncryptionKey(kid='test', key=SecretStr('test-secret-key'), active=True)
     return JwtService(keys=[key])
@@ -236,6 +250,45 @@ def _patch_jwt_service(jwt_svc: JwtService):
     ``_verify_signup_link_token`` (both locally import
     ``storage.encrypt_utils.get_jwt_service``, same as ``oauth_v2_refresh``)."""
     return patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc)
+
+
+def _signup_token(
+    email: str,
+    org_id: uuid.UUID | None = None,
+    role: str = 'member',
+    invitation_token: str | None = None,
+    *,
+    credential_state: str | None = None,
+    expires_in: timedelta = timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS),
+) -> str:
+    """A sign-up link token for the JWT service patched by ``_patch_jwt_service``.
+
+    Without ``credential_state`` the token has no ``sv`` claim, like a link
+    minted before replay protection: it is never reported as already used.
+    """
+    if credential_state is not None:
+        return idp._create_signup_link_token(
+            email,
+            org_id=org_id,
+            role=role,
+            invitation_token=invitation_token,
+            credential_state=credential_state,
+            expires_in=expires_in,
+        )
+    from storage.encrypt_utils import get_jwt_service
+
+    payload = {
+        'purpose': idp._SIGNUP_LINK_PURPOSE,
+        'email': email.strip().lower(),
+        'role': role,
+    }
+    if org_id is not None:
+        payload['org_id'] = str(org_id)
+    if invitation_token is not None:
+        payload['invitation_token'] = invitation_token
+    return get_jwt_service().create_jws_token(
+        payload, expires_in=expires_in, audience=JwtAudience.SIGNUP_LINK
+    )
 
 
 @pytest.fixture
@@ -891,6 +944,40 @@ class TestIdpSignup:
         assert mock_complete.call_args.kwargs['is_new_user'] is True
         assert mock_complete.call_args.kwargs['user'] is mock_user
 
+    def test_the_first_admin_password_is_recorded_in_the_audit_log(self, client):
+        # Arrange: an account that has no password yet claims the sign-up.
+        existing = _mock_user(password_hash=None)
+        with (
+            _available(has_password_super_admin=False),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=existing,
+            ),
+            patch('server.routes.idp._set_password_hash', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.UserStore.grant_super_admin',
+                new_callable=AsyncMock,
+                return_value=existing,
+            ),
+            _patch_complete_login() as mock_complete,
+        ):
+            mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+            # Act
+            client.post(
+                f'/oauth/{IDP_SIGNUP_PATH}',
+                data={
+                    'email': 'dev@example.com',
+                    'password': 'password123',
+                    'confirm_password': 'password123',
+                },
+                follow_redirects=False,
+            )
+
+        # Assert: the completed login records the password with the sign-in.
+        assert mock_complete.call_args.kwargs['password_set'] is True
+
     def test_create_user_failure_returns_500(self, client):
         with (
             _available(has_password_super_admin=False),
@@ -1021,7 +1108,7 @@ class TestIdpSignup:
             patch(
                 'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
                 new_callable=AsyncMock,
-                return_value=new_user,
+                return_value=(new_user, None, MembershipOutcome.UNCHANGED),
             ),
             patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
             patch('server.routes.idp._set_idp_cookie'),
@@ -1118,6 +1205,68 @@ class TestIdpLogin:
         assert response.status_code == 302
         query = parse_qs(urlparse(response.headers['location']).query)
         assert query['error'] == ['invalid_credentials']
+
+    def test_a_wrong_password_is_recorded_in_the_audit_log(self, client):
+        # Arrange
+        mock_user = _mock_user(password_hash=hash_password('correct-password'))
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=mock_user,
+            ),
+            patch(
+                'server.routes.idp.record_sign_in_refused', new_callable=AsyncMock
+            ) as mock_refused,
+        ):
+            # Act
+            client.post(
+                f'/oauth/{IDP_LOGIN_PATH}',
+                data={'email': 'dev@example.com', 'password': 'wrong-password'},
+                follow_redirects=False,
+            )
+
+        # Assert: the account and the reason are recorded, the password is not.
+        mock_refused.assert_awaited_once_with(
+            ANY,
+            'Password Login',
+            'invalid_credentials',
+            user=mock_user,
+            email='dev@example.com',
+        )
+
+    def test_a_disabled_account_is_recorded_as_a_refused_sign_in(self, client):
+        # Arrange: the password is right, but the account is disabled.
+        mock_user = _mock_user(password_hash=hash_password('correct-password'))
+        mock_user.is_disabled = True
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=mock_user,
+            ),
+            patch(
+                'server.routes.idp.record_sign_in_refused', new_callable=AsyncMock
+            ) as mock_refused,
+            patch(
+                'server.routes.idp.record_auth_event', new_callable=AsyncMock
+            ) as mock_recorded,
+        ):
+            # Act
+            response = client.post(
+                f'/oauth/{IDP_LOGIN_PATH}',
+                data={'email': 'dev@example.com', 'password': 'correct-password'},
+                follow_redirects=False,
+            )
+
+        # Assert
+        assert response.headers['location'].endswith('/login?account_disabled=true')
+        mock_refused.assert_awaited_once_with(
+            ANY, 'Password Login', 'account_disabled', user=mock_user
+        )
+        mock_recorded.assert_not_awaited()
 
     def test_no_password_set_redirects_with_error(self, client):
         """A user with no ``password_hash`` (e.g. legacy/real-IDP row) can't
@@ -1287,6 +1436,26 @@ class TestIdpLoginPermittedEmailPatterns:
         mock_get_by_id.assert_not_awaited()
         mock_complete.assert_not_awaited()
 
+    def test_a_non_permitted_email_is_recorded_in_the_audit_log(self, client):
+        # Arrange
+        with (
+            _available(details=_E2E_ONLY),
+            patch(
+                'server.routes.idp.record_sign_in_refused', new_callable=AsyncMock
+            ) as mock_refused,
+        ):
+            # Act
+            client.post(
+                f'/oauth/{IDP_LOGIN_PATH}',
+                data={'email': 'alice@example.com', 'password': 'correct-password'},
+                follow_redirects=False,
+            )
+
+        # Assert
+        mock_refused.assert_awaited_once_with(
+            ANY, 'Password Login', 'email_not_permitted', email='alice@example.com'
+        )
+
     def test_permitted_email_logs_in(self, client):
         mock_user = _mock_user(
             email='e2e-bot@example.com',
@@ -1360,7 +1529,7 @@ class TestIdpLoginPermittedEmailPatterns:
 
     def test_invite_accept_rejects_non_permitted_email(self, client, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('alice@example.com')
+            token = _signup_token('alice@example.com')
             with (
                 _available(details=_E2E_ONLY),
                 patch(
@@ -1389,7 +1558,7 @@ class TestIdpLoginPermittedEmailPatterns:
             patch('server.routes.idp.get_web_url', return_value='http://testserver'),
         ):
             url = await idp.signup_link_url_for_invitation(
-                MagicMock(), 'alice@example.com', 'inv-token-123'
+                MagicMock(), 'alice@example.com', 'inv-token-123', _in_one_day()
             )
         assert url is None
 
@@ -1456,7 +1625,7 @@ class TestCompleteIdpLogin:
             patch(
                 'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
                 new_callable=AsyncMock,
-                return_value=mock_user,
+                return_value=(mock_user, None, MembershipOutcome.UNCHANGED),
             ),
             patch(
                 'server.routes.idp._track_idp_login',
@@ -1533,6 +1702,99 @@ class TestCompleteIdpLogin:
         mock_post_auth_redirect.assert_awaited_once()
         assert response.headers['location'] == 'http://testserver/'
         assert mock_set_cookie.call_args.kwargs['accepted_tos'] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('outcome', 'recorded'),
+        [
+            (MembershipOutcome.ADDED, [{'created': False}]),
+            (MembershipOutcome.CREATED, [{'created': True}]),
+            (MembershipOutcome.UNCHANGED, []),
+        ],
+    )
+    async def test_records_joining_or_creating_the_default_org_in_the_audit_log(
+        self, outcome, recorded
+    ):
+        mock_user = _mock_user(user_id=derive_idp_user_id('dev@example.com'))
+        request, org = MagicMock(), MagicMock()
+
+        with (
+            patch('server.routes.idp.UserStore.record_login', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.DefaultOrgBootstrapService.apply_for_user',
+                new_callable=AsyncMock,
+                return_value=(mock_user, org, outcome),
+            ),
+            patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
+            patch('server.routes.idp._set_idp_cookie'),
+            patch('server.routes.idp.get_web_url', return_value='http://testserver'),
+            patch(
+                'server.routes.idp._get_integrated_idp_provider',
+                new=AsyncMock(return_value=_fake_integrated_idp_provider()),
+            ),
+            patch(
+                'server.routes.idp.record_default_org_change', new_callable=AsyncMock
+            ) as mock_change,
+        ):
+            await idp._complete_idp_login(
+                request=request,
+                user=mock_user,
+                is_new_user=True,
+                email='dev@example.com',
+                redirect_url='',
+            )
+
+        assert mock_change.await_args_list == [
+            call(request, mock_user, org, **kwargs) for kwargs in recorded
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('password_set', 'actions'),
+        [
+            (False, ['auth.login.succeeded']),
+            (True, ['auth.password.set', 'auth.login.succeeded']),
+        ],
+    )
+    async def test_records_the_sign_in_and_a_new_password_in_the_audit_log(
+        self, password_set, actions
+    ):
+        # Arrange
+        mock_user = _mock_user(user_id=derive_idp_user_id('dev@example.com'))
+        request = MagicMock()
+
+        with (
+            patch('server.routes.idp.UserStore.record_login', new_callable=AsyncMock),
+            patch('server.routes.idp._track_idp_login', new_callable=AsyncMock),
+            patch('server.routes.idp._set_idp_cookie'),
+            patch('server.routes.idp.get_web_url', return_value='http://testserver'),
+            patch(
+                'server.routes.idp._get_integrated_idp_provider',
+                new=AsyncMock(return_value=_fake_integrated_idp_provider()),
+            ),
+            patch(
+                'server.routes.idp.record_auth_event', new_callable=AsyncMock
+            ) as mock_recorded,
+        ):
+            # Act
+            await idp._complete_idp_login(
+                request=request,
+                user=mock_user,
+                is_new_user=False,
+                email='dev@example.com',
+                redirect_url='',
+                password_set=password_set,
+            )
+
+        # Assert: the sign-in comes last, and names the identity provider.
+        assert [c.args[1] for c in mock_recorded.await_args_list] == actions
+        assert mock_recorded.await_args == call(
+            request,
+            'auth.login.succeeded',
+            mock_user,
+            signing_in=True,
+            provider='Password Login',
+        )
 
 
 # ── status endpoint ───────────────────────────────────────────────────────
@@ -1753,6 +2015,36 @@ class TestIdpSetPassword:
         assert response.status_code == 200
         mock_set_hash.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        ('current_password', 'actions'),
+        [('correct-password', ['auth.password.set']), ('wrong-password', [])],
+    )
+    def test_only_a_changed_password_is_recorded_in_the_audit_log(
+        self, app, client, current_password, actions
+    ):
+        # Arrange
+        mock_user = _mock_user(password_hash=hash_password('correct-password'))
+        with (
+            _available(),
+            _authenticated_as(app, 'user-1'),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=mock_user,
+            ),
+            patch('server.routes.idp._set_password_hash', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.record_auth_event', new_callable=AsyncMock
+            ) as mock_recorded,
+        ):
+            # Act
+            self._post(client, current_password=current_password)
+
+        # Assert
+        assert mock_recorded.await_args_list == [
+            call(ANY, action, mock_user) for action in actions
+        ]
+
     def test_rate_limited(self, app, client):
         mock_user = _mock_user(password_hash=None)
         with (
@@ -1779,46 +2071,42 @@ class TestIdpSetPassword:
 class TestSignupLinkToken:
     def test_roundtrip(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             link = idp._verify_signup_link_token(token)
         assert link.email == 'invitee@example.com'
         assert link.org_id is None
 
     def test_lowercases_email_on_create(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('Invitee@Example.COM')
+            token = _signup_token('Invitee@Example.COM')
             link = idp._verify_signup_link_token(token)
         assert link.email == 'invitee@example.com'
 
     def test_roundtrip_with_org_id(self, jwt_svc):
         org_id = uuid.uuid4()
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com', org_id=org_id)
+            token = _signup_token('invitee@example.com', org_id=org_id)
             link = idp._verify_signup_link_token(token)
         assert link.email == 'invitee@example.com'
         assert link.org_id == org_id
 
     def test_role_defaults_to_member(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             link = idp._verify_signup_link_token(token)
         assert link.role == 'member'
 
     def test_roundtrip_with_explicit_role(self, jwt_svc):
         org_id = uuid.uuid4()
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', org_id=org_id, role='admin'
-            )
+            token = _signup_token('invitee@example.com', org_id=org_id, role='admin')
             link = idp._verify_signup_link_token(token)
         assert link.role == 'admin'
         assert link.org_id == org_id
 
     def test_roundtrip_with_superadmin_role(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', role='superadmin'
-            )
+            token = _signup_token('invitee@example.com', role='superadmin')
             link = idp._verify_signup_link_token(token)
         assert link.role == 'superadmin'
         assert link.org_id is None
@@ -1827,7 +2115,7 @@ class TestSignupLinkToken:
         """A link minted for an organization invitation carries that
         invitation's token, so accepting the link can accept the invitation."""
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
+            token = _signup_token(
                 'invitee@example.com', invitation_token='inv-token-123'
             )
             link = idp._verify_signup_link_token(token)
@@ -1837,20 +2125,63 @@ class TestSignupLinkToken:
 
     def test_invitation_token_is_none_for_admin_minted_link(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             link = idp._verify_signup_link_token(token)
         assert link.invitation_token is None
 
-    def test_missing_role_claim_defaults_to_member(self, jwt_svc):
-        """Links minted before the ``role`` claim (and audiences) existed keep
-        working."""
+    def test_roundtrip_with_credential_state(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = mint_unscoped_jws_token(
-                jwt_svc,
+            token = _signup_token('invitee@example.com', credential_state='abc')
+            link = idp._verify_signup_link_token(token)
+        assert link.credential_state == 'abc'
+
+    def test_credential_state_is_none_for_a_link_minted_before_it_existed(
+        self, jwt_svc
+    ):
+        with _patch_jwt_service(jwt_svc):
+            link = idp._verify_signup_link_token(_signup_token('invitee@example.com'))
+        assert link.credential_state is None
+
+    def test_rejects_a_non_string_credential_state(self, jwt_svc):
+        with _patch_jwt_service(jwt_svc):
+            token = jwt_svc.create_jws_token(
+                {
+                    'purpose': idp._SIGNUP_LINK_PURPOSE,
+                    'email': 'invitee@example.com',
+                    'sv': 123,
+                },
+                audience=JwtAudience.SIGNUP_LINK,
+            )
+            with pytest.raises(ValueError):
+                idp._verify_signup_link_token(token)
+
+    def test_expires_in_sets_the_token_lifetime(self, jwt_svc):
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com',
+                credential_state='x',
+                expires_in=timedelta(hours=2),
+            )
+        claims = pyjwt.decode(token, options={'verify_signature': False})
+        assert claims['exp'] - claims['iat'] == 2 * 3600
+
+    def test_default_lifetime_is_the_shared_signup_link_expiry(self, jwt_svc):
+        with _patch_jwt_service(jwt_svc):
+            token = idp._create_signup_link_token(
+                'invitee@example.com', credential_state='x'
+            )
+        claims = pyjwt.decode(token, options={'verify_signature': False})
+        assert claims['exp'] - claims['iat'] == SIGNUP_LINK_EXPIRY_HOURS * 3600
+
+    def test_missing_role_claim_defaults_to_member(self, jwt_svc):
+        """Links minted before the ``role`` claim existed keep working."""
+        with _patch_jwt_service(jwt_svc):
+            token = jwt_svc.create_jws_token(
                 {
                     'purpose': idp._SIGNUP_LINK_PURPOSE,
                     'email': 'invitee@example.com',
                 },
+                audience=JwtAudience.SIGNUP_LINK,
             )
             link = idp._verify_signup_link_token(token)
         assert link.role == 'member'
@@ -1889,7 +2220,7 @@ class TestSignupLinkToken:
         start = datetime(2030, 1, 1, tzinfo=timezone.utc)
         with freeze_time(start) as frozen:
             with _patch_jwt_service(jwt_svc):
-                token = idp._create_signup_link_token('invitee@example.com')
+                token = _signup_token('invitee@example.com')
 
                 frozen.move_to(
                     start + timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS, seconds=1)
@@ -1905,7 +2236,7 @@ class TestSignupLinkToken:
         start = datetime(2030, 1, 1, tzinfo=timezone.utc)
         with freeze_time(start) as frozen:
             with _patch_jwt_service(jwt_svc):
-                token = idp._create_signup_link_token('invitee@example.com')
+                token = _signup_token('invitee@example.com')
 
                 frozen.move_to(
                     start + timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS, seconds=-1)
@@ -1931,13 +2262,18 @@ class TestSignupLinkToken:
             with pytest.raises(ValueError):
                 idp._verify_signup_link_token(other_token)
 
-    def test_rejects_unscoped_token_with_wrong_purpose(self, jwt_svc):
+    def test_rejects_token_without_an_audience(self, jwt_svc):
+        key_id = jwt_svc.default_key_id
+        secret = jwt_svc.get_key(key_id).key.get_secret_value()
         with _patch_jwt_service(jwt_svc):
-            other_token = mint_unscoped_jws_token(
-                jwt_svc, {'purpose': 'something_else', 'email': 'invitee@example.com'}
+            unscoped = pyjwt.encode(
+                {'purpose': idp._SIGNUP_LINK_PURPOSE, 'email': 'invitee@example.com'},
+                secret,
+                algorithm='HS256',
+                headers={'kid': key_id},
             )
             with pytest.raises(ValueError):
-                idp._verify_signup_link_token(other_token)
+                idp._verify_signup_link_token(unscoped)
 
     def test_rejects_malformed_token(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
@@ -1946,7 +2282,7 @@ class TestSignupLinkToken:
 
     def test_rejects_tampered_token(self, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
         # Flip a character in the middle of the signature rather than the
         # very last one: a trailing base64 group can be partially padded, so
         # flipping its last character sometimes leaves the decoded bytes (and
@@ -1965,10 +2301,47 @@ class TestSignupLinkToken:
 # ── GET /oauth/idp/invite ────────────────────────────────────────────────
 
 
+class TestCredentialState:
+    def test_no_account(self):
+        assert idp._credential_state(None) == idp._CREDENTIAL_STATE_NO_ACCOUNT
+
+    def test_account_without_a_password(self):
+        user = _mock_user(password_hash=None)
+        assert idp._credential_state(user) == idp._CREDENTIAL_STATE_NO_PASSWORD
+
+    def test_account_with_a_password_is_a_fingerprint_not_the_hash(self):
+        user = _mock_user(password_hash='$argon2id$secret-hash')
+        state = idp._credential_state(user)
+        assert state not in (
+            idp._CREDENTIAL_STATE_NO_ACCOUNT,
+            idp._CREDENTIAL_STATE_NO_PASSWORD,
+        )
+        assert 'secret-hash' not in state
+
+    def test_changes_when_the_password_changes(self):
+        before = idp._credential_state(_mock_user(password_hash='hash-1'))
+        after = idp._credential_state(_mock_user(password_hash='hash-2'))
+        assert before != after
+
+    def test_stable_for_the_same_password(self):
+        assert idp._credential_state(
+            _mock_user(password_hash='hash-1')
+        ) == idp._credential_state(_mock_user(password_hash='hash-1'))
+
+    def test_the_three_kinds_of_state_never_collide(self):
+        states = {
+            idp._credential_state(None),
+            idp._credential_state(_mock_user(password_hash=None)),
+            idp._credential_state(_mock_user(password_hash='new')),
+            idp._credential_state(_mock_user(password_hash='nopw')),
+        }
+        assert len(states) == 4
+
+
 class TestIdpInviteForm:
     def test_404_when_unavailable(self, client, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
         with patch(
             'server.routes.idp._get_integrated_idp_provider',
             new=AsyncMock(return_value=None),
@@ -1978,7 +2351,7 @@ class TestIdpInviteForm:
 
     def test_renders_form_with_valid_token(self, client, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with patch(
                 'server.routes.idp._get_integrated_idp_provider',
                 new=AsyncMock(return_value=_fake_integrated_idp_provider()),
@@ -2010,7 +2383,7 @@ class TestIdpInviteForm:
         minting endpoint should reject HTML-special characters, the email
         is still HTML-escaped before being rendered as page text."""
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with patch(
                 'server.routes.idp._verify_signup_link_token',
                 return_value=idp.SignupLinkPayload(
@@ -2038,7 +2411,7 @@ class TestIdpInviteForm:
         start = datetime(2030, 1, 1, tzinfo=timezone.utc)
         with freeze_time(start) as frozen:
             with _patch_jwt_service(jwt_svc):
-                token = idp._create_signup_link_token('invitee@example.com')
+                token = _signup_token('invitee@example.com')
 
             frozen.move_to(start + timedelta(hours=SIGNUP_LINK_EXPIRY_HOURS, seconds=1))
             with patch(
@@ -2054,10 +2427,94 @@ class TestIdpInviteForm:
 # ── POST /oauth/idp/invite ───────────────────────────────────────────────
 
 
+class TestIdpInviteFormReplay:
+    @staticmethod
+    def _get(client, token):
+        return client.get(f'/oauth/{IDP_INVITE_PATH}', params={'token': token})
+
+    def test_used_link_gets_no_form(self, client, jwt_svc):
+        user = _mock_user(email='invitee@example.com', password_hash='changed')
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com',
+                credential_state=idp._CREDENTIAL_STATE_NO_PASSWORD,
+            )
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+            ):
+                response = self._get(client, token)
+
+        assert response.status_code == 400
+        assert 'already been used' in response.json()['detail']
+
+    def test_unused_link_gets_the_form(self, client, jwt_svc):
+        user = _mock_user(email='invitee@example.com', password_hash='current')
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', credential_state=idp._credential_state(user)
+            )
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+            ):
+                response = self._get(client, token)
+
+        assert response.status_code == 200
+
+    def test_link_without_a_credential_state_does_not_look_the_account_up(
+        self, client, jwt_svc
+    ):
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                ) as get_user,
+            ):
+                response = self._get(client, token)
+
+        assert response.status_code == 200
+        get_user.assert_not_awaited()
+
+    def test_invitation_link_keeps_its_form_when_the_account_exists(
+        self, client, jwt_svc
+    ):
+        """``idp_invite_accept`` hands such a link to the regular sign-in."""
+        user = _mock_user(email='invitee@example.com', password_hash='current')
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com',
+                invitation_token='inv-token-123',
+                credential_state=idp._CREDENTIAL_STATE_NO_ACCOUNT,
+            )
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+            ):
+                response = self._get(client, token)
+
+        assert response.status_code == 200
+
+
 class TestIdpInviteAccept:
     def test_404_when_unavailable(self, client, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
         with patch(
             'server.routes.idp._get_integrated_idp_provider',
             new=AsyncMock(return_value=None),
@@ -2089,7 +2546,7 @@ class TestIdpInviteAccept:
 
     def test_password_mismatch_redirects_with_error(self, client, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with patch(
                 'server.routes.idp._get_integrated_idp_provider',
                 new=AsyncMock(return_value=_fake_integrated_idp_provider()),
@@ -2110,7 +2567,7 @@ class TestIdpInviteAccept:
 
     def test_password_too_short_redirects_with_error(self, client, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with patch(
                 'server.routes.idp._get_integrated_idp_provider',
                 new=AsyncMock(return_value=_fake_integrated_idp_provider()),
@@ -2137,7 +2594,7 @@ class TestIdpInviteAccept:
             email='invitee@example.com', password_hash='existing_hash'
         )
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2149,7 +2606,7 @@ class TestIdpInviteAccept:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ) as mock_set_hash,
                 patch(
@@ -2176,13 +2633,47 @@ class TestIdpInviteAccept:
         assert mock_complete.call_args.kwargs['is_new_user'] is False
         assert mock_complete.call_args.kwargs['user'] is existing
 
+    def test_a_reset_password_is_recorded_in_the_audit_log(self, client, jwt_svc):
+        # Arrange
+        existing = _mock_user(email='invitee@example.com', password_hash='old_hash')
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=existing,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+                # Act
+                client.post(
+                    f'/oauth/{IDP_INVITE_PATH}',
+                    data={
+                        'token': token,
+                        'password': 'new-password123',
+                        'confirm_password': 'new-password123',
+                    },
+                    follow_redirects=False,
+                )
+
+        # Assert: the completed login records the password with the sign-in.
+        assert mock_complete.call_args.kwargs['password_set'] is True
+
     def test_claims_existing_passwordless_account(self, client, jwt_svc):
         user_id = derive_idp_user_id('invitee@example.com')
         existing = _mock_user(
             user_id=user_id, email='invitee@example.com', password_hash=None
         )
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2194,7 +2685,7 @@ class TestIdpInviteAccept:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ) as mock_set_hash,
                 patch(
@@ -2225,7 +2716,7 @@ class TestIdpInviteAccept:
         user_id = derive_idp_user_id('invitee@example.com')
         mock_user = _mock_user(user_id=user_id, accepted_tos=None)
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2247,7 +2738,7 @@ class TestIdpInviteAccept:
                     return_value=mock_user,
                 ) as mock_create,
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ) as mock_set_hash,
                 _patch_complete_login() as mock_complete,
@@ -2272,32 +2763,37 @@ class TestIdpInviteAccept:
         # Does not grant the super-admin role -- ordinary invited user.
         assert mock_complete.call_args.kwargs['email'] == 'invitee@example.com'
 
-    def test_replay_resets_password_again(self, client, jwt_svc):
-        """A genuine end-to-end replay: use the same token twice. The first
-        POST creates the account and sets its password; a second POST with
-        the identical token -- still within its 72-hour validity window --
-        succeeds too, resetting the password a second time rather than
-        being refused. There's no separate "used" tracking: the link is
-        valid, and reusable, for its whole expiry window (see the
-        module-level "admin-issued sign-up links" design notes)."""
-        user_id = derive_idp_user_id('invitee@example.com')
+    def test_replay_is_refused_and_does_not_reset_the_password(self, client, jwt_svc):
+        """Use the same token twice: the first POST creates the account and
+        sets its password; the second is refused and changes nothing."""
         created_user = _mock_user(
-            user_id=user_id, email='invitee@example.com', password_hash=None
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+            password_hash=None,
         )
+        account_exists = False
 
         async def fake_get_user_by_id(_user_id):
-            return created_user if created_user.password_hash is not None else None
+            return created_user if account_exists else None
 
-        async def fake_set_password_hash(_user_id, hashed):
+        async def fake_create_user(*_args, **_kwargs):
+            nonlocal account_exists
+            account_exists = True
+            return created_user
+
+        async def fake_set_if_unchanged(_user_id, hashed, expected):
+            if created_user.password_hash != expected:
+                return False
             created_user.password_hash = hashed
+            return True
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token(
+                'invitee@example.com',
+                credential_state=idp._CREDENTIAL_STATE_NO_ACCOUNT,
+            )
             with (
-                patch(
-                    'server.routes.idp._get_integrated_idp_provider',
-                    new=AsyncMock(return_value=_fake_integrated_idp_provider()),
-                ),
+                _available(),
                 patch(
                     'server.routes.idp.UserStore.get_user_by_id',
                     side_effect=fake_get_user_by_id,
@@ -2309,46 +2805,265 @@ class TestIdpInviteAccept:
                 ),
                 patch(
                     'server.routes.idp.UserStore.create_user',
-                    new_callable=AsyncMock,
-                    return_value=created_user,
+                    side_effect=fake_create_user,
                 ) as mock_create,
                 patch(
-                    'server.routes.idp._set_password_hash',
-                    side_effect=fake_set_password_hash,
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    side_effect=fake_set_if_unchanged,
                 ),
                 _patch_complete_login() as mock_complete,
             ):
                 mock_complete.return_value = RedirectResponse('/', status_code=302)
-                first = client.post(
-                    f'/oauth/{IDP_INVITE_PATH}',
-                    data={
-                        'token': token,
-                        'password': 'password123',
-                        'confirm_password': 'password123',
-                    },
-                    follow_redirects=False,
-                )
-                second = client.post(
-                    f'/oauth/{IDP_INVITE_PATH}',
-                    data={
-                        'token': token,
-                        'password': 'different456',
-                        'confirm_password': 'different456',
-                    },
-                    follow_redirects=False,
-                )
+                first = _post_invite(client, token, 'password123')
+                second = _post_invite(client, token, 'different456')
 
         assert first.status_code == 302
-        assert second.status_code == 302
-        # Only the first call creates the account; the second finds and
-        # resets the one the first call just created.
+        assert parse_qs(urlparse(second.headers['location']).query)['error'] == [
+            'link_used'
+        ]
         mock_create.assert_awaited_once()
-        assert mock_complete.await_count == 2
-        assert mock_complete.call_args_list[0].kwargs['is_new_user'] is True
-        assert mock_complete.call_args_list[1].kwargs['is_new_user'] is False
-        # The second POST's password is the one that actually took effect.
-        assert not verify_password('password123', created_user.password_hash)
-        assert verify_password('different456', created_user.password_hash)
+        mock_complete.assert_awaited_once()
+        assert verify_password('password123', created_user.password_hash)
+        assert not verify_password('different456', created_user.password_hash)
+
+    @staticmethod
+    @contextmanager
+    def _existing_account(user, *, set_hash):
+        """An account that exists, with the CAS password write stubbed."""
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=user,
+            ),
+            patch(
+                'server.routes.idp._set_password_hash_if_unchanged',
+                new=set_hash,
+            ),
+            patch(
+                'server.routes.idp.UserStore.create_user',
+                new_callable=AsyncMock,
+            ) as mock_create,
+            _patch_complete_login() as mock_complete,
+        ):
+            mock_complete.return_value = RedirectResponse('/', status_code=302)
+            yield mock_complete, mock_create
+
+    @staticmethod
+    def _error_of(response) -> list[str]:
+        return parse_qs(urlparse(response.headers['location']).query)['error']
+
+    def test_reset_link_works_once(self, client, jwt_svc):
+        """A link minted for an account with a password resets it, and the
+        same link is refused afterwards."""
+        user = _mock_user(email='invitee@example.com', password_hash='old-hash')
+
+        async def set_hash(_user_id, hashed, expected):
+            if user.password_hash != expected:
+                return False
+            user.password_hash = hashed
+            return True
+
+        set_hash_mock = AsyncMock(side_effect=set_hash)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', credential_state=idp._credential_state(user)
+            )
+            with self._existing_account(user, set_hash=set_hash_mock) as (complete, _):
+                first = _post_invite(client, token, 'password123')
+                second = _post_invite(client, token, 'different456')
+
+        assert first.status_code == 302
+        assert self._error_of(second) == ['link_used']
+        assert set_hash_mock.await_count == 1
+        complete.assert_awaited_once()
+        assert verify_password('password123', user.password_hash)
+
+    def test_reset_link_is_dead_once_another_link_reset_the_password(
+        self, client, jwt_svc
+    ):
+        """Two links were minted for one account; using one kills the other."""
+        user = _mock_user(email='invitee@example.com', password_hash='old-hash')
+        set_hash = AsyncMock(return_value=True)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', credential_state=idp._credential_state(user)
+            )
+            user.password_hash = 'changed-by-the-other-link'
+            with self._existing_account(user, set_hash=set_hash) as (complete, _):
+                response = _post_invite(client, token)
+
+        assert self._error_of(response) == ['link_used']
+        set_hash.assert_not_awaited()
+        complete.assert_not_awaited()
+
+    def test_signup_link_is_refused_once_the_account_exists(self, client, jwt_svc):
+        """A link minted for a new email must not reset the password of the
+        account that email got in the meantime."""
+        user = _mock_user(email='invitee@example.com', password_hash='their-hash')
+        set_hash = AsyncMock(return_value=True)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com',
+                credential_state=idp._CREDENTIAL_STATE_NO_ACCOUNT,
+            )
+            with self._existing_account(user, set_hash=set_hash) as (complete, _):
+                response = _post_invite(client, token)
+
+        assert self._error_of(response) == ['link_used']
+        set_hash.assert_not_awaited()
+        complete.assert_not_awaited()
+
+    def test_reset_link_is_refused_once_the_account_is_deleted(self, client, jwt_svc):
+        """A reset link must not recreate an account that was deleted."""
+        user = _mock_user(email='invitee@example.com', password_hash='old-hash')
+        set_hash = AsyncMock(return_value=True)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', credential_state=idp._credential_state(user)
+            )
+            with (
+                self._existing_account(None, set_hash=set_hash) as (complete, create),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_email',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+            ):
+                response = _post_invite(client, token)
+
+        assert self._error_of(response) == ['link_used']
+        create.assert_not_awaited()
+        set_hash.assert_not_awaited()
+        complete.assert_not_awaited()
+
+    def test_claim_link_for_a_passwordless_account_works_once(self, client, jwt_svc):
+        user = _mock_user(email='invitee@example.com', password_hash=None)
+
+        async def set_hash(_user_id, hashed, expected):
+            if user.password_hash != expected:
+                return False
+            user.password_hash = hashed
+            return True
+
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com',
+                credential_state=idp._CREDENTIAL_STATE_NO_PASSWORD,
+            )
+            with self._existing_account(
+                user, set_hash=AsyncMock(side_effect=set_hash)
+            ) as (
+                complete,
+                _,
+            ):
+                first = _post_invite(client, token, 'password123')
+                second = _post_invite(client, token, 'different456')
+
+        assert first.status_code == 302
+        assert self._error_of(second) == ['link_used']
+        complete.assert_awaited_once()
+
+    def test_losing_the_race_to_another_use_of_the_link_changes_nothing(
+        self, client, jwt_svc
+    ):
+        """Both requests read the old state, so only the compare-and-swap
+        stops the second one; it must not log the user in."""
+        user = _mock_user(email='invitee@example.com', password_hash='old-hash')
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', credential_state=idp._credential_state(user)
+            )
+            with self._existing_account(
+                user, set_hash=AsyncMock(return_value=False)
+            ) as (complete, _):
+                response = _post_invite(client, token)
+
+        assert self._error_of(response) == ['link_used']
+        complete.assert_not_awaited()
+
+    def test_losing_the_race_when_creating_the_account(self, client, jwt_svc):
+        user = _mock_user(email='invitee@example.com', password_hash=None)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com',
+                credential_state=idp._CREDENTIAL_STATE_NO_ACCOUNT,
+            )
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_email',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.create_user',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new=AsyncMock(return_value=False),
+                ),
+                _patch_complete_login() as complete,
+            ):
+                response = _post_invite(client, token)
+
+        assert self._error_of(response) == ['link_used']
+        complete.assert_not_awaited()
+
+    def test_a_rejected_form_does_not_use_up_the_link(self, client, jwt_svc):
+        """A mismatched or too-short password re-renders the form; the link
+        stays usable for the next attempt."""
+        user = _mock_user(email='invitee@example.com', password_hash='old-hash')
+        set_hash = AsyncMock(return_value=True)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', credential_state=idp._credential_state(user)
+            )
+            with self._existing_account(user, set_hash=set_hash) as (complete, _):
+                too_short = _post_invite(client, token, 'short')
+                good = _post_invite(client, token, 'password123')
+
+        assert self._error_of(too_short) == ['password_too_short']
+        assert good.status_code == 302
+        set_hash.assert_awaited_once()
+        complete.assert_awaited_once()
+
+    def test_link_without_a_credential_state_is_not_checked(self, client, jwt_svc):
+        """Links minted before replay protection keep working, as before."""
+        user = _mock_user(email='invitee@example.com', password_hash='old-hash')
+        set_hash = AsyncMock(return_value=True)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com')
+            with self._existing_account(user, set_hash=set_hash) as (complete, _):
+                response = _post_invite(client, token)
+
+        assert response.status_code == 302
+        set_hash.assert_awaited_once()
+        complete.assert_awaited_once()
+
+    def test_existing_hash_is_what_the_password_write_must_still_find(
+        self, client, jwt_svc
+    ):
+        """The write is conditional on the hash the link was checked against."""
+        user = _mock_user(email='invitee@example.com', password_hash='old-hash')
+        set_hash = AsyncMock(return_value=True)
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', credential_state=idp._credential_state(user)
+            )
+            with self._existing_account(user, set_hash=set_hash):
+                _post_invite(client, token)
+
+        assert set_hash.call_args.args[0] == str(user.id)
+        assert set_hash.call_args.args[2] == 'old-hash'
 
     def test_ignores_client_supplied_email_field(self, client, jwt_svc):
         """The route doesn't even declare an ``email`` Form field, so a
@@ -2357,7 +3072,7 @@ class TestIdpInviteAccept:
         user_id = derive_idp_user_id('invitee@example.com')
         mock_user = _mock_user(user_id=user_id, accepted_tos=None)
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2379,7 +3094,7 @@ class TestIdpInviteAccept:
                     return_value=mock_user,
                 ) as mock_create,
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 _patch_complete_login() as mock_complete,
@@ -2402,7 +3117,7 @@ class TestIdpInviteAccept:
 
     def test_create_user_failure_returns_500(self, client, jwt_svc):
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2452,7 +3167,7 @@ class TestIdpInviteAcceptOrgMembership:
         )
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com', org_id=org_id)
+            token = _signup_token('invitee@example.com', org_id=org_id)
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2464,7 +3179,7 @@ class TestIdpInviteAcceptOrgMembership:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -2523,7 +3238,7 @@ class TestIdpInviteAcceptOrgMembership:
         )
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com', org_id=org_id)
+            token = _signup_token('invitee@example.com', org_id=org_id)
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2535,7 +3250,7 @@ class TestIdpInviteAcceptOrgMembership:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -2575,7 +3290,7 @@ class TestIdpInviteAcceptOrgMembership:
         )
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com')
+            token = _signup_token('invitee@example.com')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2587,7 +3302,7 @@ class TestIdpInviteAcceptOrgMembership:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -2625,7 +3340,7 @@ class TestIdpInviteAcceptOrgMembership:
         )
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com', org_id=org_id)
+            token = _signup_token('invitee@example.com', org_id=org_id)
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2637,7 +3352,7 @@ class TestIdpInviteAcceptOrgMembership:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -2683,7 +3398,7 @@ class TestIdpInviteAcceptOrgMembership:
         mock_role = MagicMock(id=7)
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token('invitee@example.com', org_id=org_id)
+            token = _signup_token('invitee@example.com', org_id=org_id)
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -2695,7 +3410,7 @@ class TestIdpInviteAcceptOrgMembership:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -2746,9 +3461,15 @@ class TestIdpInviteAcceptOrgMembership:
 class TestCreateSignupLink:
     @pytest.fixture(autouse=True)
     def _no_existing_user(self):
-        with patch(
-            'server.routes.idp.UserStore.get_user_by_email',
-            new=AsyncMock(return_value=None),
+        with (
+            patch(
+                'server.routes.idp.UserStore.get_user_by_email',
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new=AsyncMock(return_value=None),
+            ),
         ):
             yield
 
@@ -2840,6 +3561,61 @@ class TestCreateSignupLink:
         with _patch_jwt_service(jwt_svc):
             link = idp._verify_signup_link_token(token)
         assert link.org_id == org_id
+
+    @staticmethod
+    def _minted_state(client, app, jwt_svc, email, *, by_id_user=None):
+        with (
+            _available(),
+            _authenticated_as(app, 'admin-1'),
+            _superadmin(),
+            _patch_jwt_service(jwt_svc),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new=AsyncMock(return_value=by_id_user),
+            ),
+            patch(
+                'server.routes.idp.check_can_add_user', new=AsyncMock(return_value=None)
+            ),
+        ):
+            response = client.post('/api/idp/signup-links', json={'email': email})
+            assert response.status_code == 201
+            token = parse_qs(urlparse(response.json()['url']).query)['token'][0]
+            return idp._verify_signup_link_token(token).credential_state
+
+    def test_link_for_a_new_email_records_that_there_is_no_account(
+        self, app, client, jwt_svc
+    ):
+        state = self._minted_state(client, app, jwt_svc, 'new@example.com')
+        assert state == idp._CREDENTIAL_STATE_NO_ACCOUNT
+
+    def test_link_for_an_account_records_its_password_state(self, app, client, jwt_svc):
+        user = _mock_user(email='kept@example.com', password_hash='current-hash')
+        state = self._minted_state(
+            client, app, jwt_svc, 'kept@example.com', by_id_user=user
+        )
+        assert state == idp._credential_state(user)
+
+    def test_link_for_a_passwordless_account_records_that(self, app, client, jwt_svc):
+        user = _mock_user(email='kept@example.com', password_hash=None)
+        state = self._minted_state(
+            client, app, jwt_svc, 'kept@example.com', by_id_user=user
+        )
+        assert state == idp._CREDENTIAL_STATE_NO_PASSWORD
+
+    def test_response_expiry_matches_the_token_expiry(self, app, client, jwt_svc):
+        with (
+            _available(),
+            _authenticated_as(app, 'admin-1'),
+            _superadmin(),
+            _patch_jwt_service(jwt_svc),
+        ):
+            body = client.post(
+                '/api/idp/signup-links', json={'email': 'new@example.com'}
+            ).json()
+        token = parse_qs(urlparse(body['url']).query)['token'][0]
+        claims = pyjwt.decode(token, options={'verify_signature': False})
+        reported = datetime.fromisoformat(body['expires_at'])
+        assert abs(reported.timestamp() - claims['exp']) < 5
 
     @pytest.mark.asyncio
     async def test_records_an_invitation_for_the_setup_guide(
@@ -3012,9 +3788,7 @@ class TestInviteAcceptRole:
         existing = _mock_user(email='invitee@example.com')
         setattr(existing, field, True)
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', role='superadmin'
-            )
+            token = _signup_token('invitee@example.com', role='superadmin')
             with (
                 _available(),
                 patch(
@@ -3022,7 +3796,7 @@ class TestInviteAcceptRole:
                     AsyncMock(return_value=existing),
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash', AsyncMock()
+                    'server.routes.idp._set_password_hash_if_unchanged', AsyncMock()
                 ) as set_password,
                 patch(
                     'server.routes.idp.UserStore.grant_super_admin', AsyncMock()
@@ -3055,9 +3829,7 @@ class TestInviteAcceptRole:
         )
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', role='superadmin'
-            )
+            token = _signup_token('invitee@example.com', role='superadmin')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -3069,7 +3841,7 @@ class TestInviteAcceptRole:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -3114,9 +3886,7 @@ class TestInviteAcceptRole:
         )
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', org_id=org_id, role='owner'
-            )
+            token = _signup_token('invitee@example.com', org_id=org_id, role='owner')
             with (
                 patch(
                     'server.routes.idp._get_integrated_idp_provider',
@@ -3128,7 +3898,7 @@ class TestInviteAcceptRole:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -3248,9 +4018,7 @@ class TestInviteAcceptLandsInOrg:
         refreshed = _mock_user(user_id=user_id, email='invitee@example.com')
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', org_id=org_id, role='member'
-            )
+            token = _signup_token('invitee@example.com', org_id=org_id, role='member')
             with (
                 _available(),
                 patch(
@@ -3269,7 +4037,7 @@ class TestInviteAcceptLandsInOrg:
                     return_value=new_user,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 self._org_membership_stores(),
@@ -3296,9 +4064,7 @@ class TestInviteAcceptLandsInOrg:
         existing.current_org_id = existing.id  # parked on the personal workspace
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', org_id=org_id, role='member'
-            )
+            token = _signup_token('invitee@example.com', org_id=org_id, role='member')
             with (
                 _available(),
                 patch(
@@ -3307,7 +4073,7 @@ class TestInviteAcceptLandsInOrg:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 self._org_membership_stores(existing_member=MagicMock()),
@@ -3334,9 +4100,7 @@ class TestInviteAcceptLandsInOrg:
         existing.current_org_id = uuid.uuid4()  # a deliberately chosen team org
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
-                'invitee@example.com', org_id=org_id, role='member'
-            )
+            token = _signup_token('invitee@example.com', org_id=org_id, role='member')
             with (
                 _available(),
                 patch(
@@ -3345,7 +4109,7 @@ class TestInviteAcceptLandsInOrg:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 self._org_membership_stores(),
@@ -3362,6 +4126,51 @@ class TestInviteAcceptLandsInOrg:
         mock_set_org.assert_not_awaited()
         assert mock_complete.call_args.kwargs['user'] is existing
 
+    def _follow_link(self, client, jwt_svc, *, existing_member):
+        """Follow an Admin role link to an org; return the user, the org id and
+        the audit log recorder."""
+        org_id = uuid.uuid4()
+        user = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+        )
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com', org_id=org_id, role='admin')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                self._org_membership_stores(existing_member=existing_member),
+                patch(
+                    'server.routes.idp.record_member_joined', new_callable=AsyncMock
+                ) as mock_joined,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+                self._post(client, token)
+        return user, org_id, mock_joined
+
+    def test_a_new_membership_is_recorded_in_the_audit_log(self, client, jwt_svc):
+        user, org_id, mock_joined = self._follow_link(
+            client, jwt_svc, existing_member=None
+        )
+
+        mock_joined.assert_awaited_once_with(ANY, user, org_id, 'admin')
+
+    def test_an_existing_member_records_nothing_in_the_audit_log(self, client, jwt_svc):
+        _, _, mock_joined = self._follow_link(
+            client, jwt_svc, existing_member=MagicMock()
+        )
+
+        mock_joined.assert_not_awaited()
+
 
 # ── organization invitations bridged into the sign-up form (OHE-3825) ───
 
@@ -3372,10 +4181,12 @@ class TestSignupLinkUrlForInvitation:
     login form they could never get past."""
 
     @staticmethod
-    async def _url_for(email: str = 'invitee@example.com') -> str | None:
+    async def _url_for(
+        email: str = 'invitee@example.com', expires_at: datetime | None = None
+    ) -> str | None:
         with patch('server.routes.idp.get_web_url', return_value='http://testserver'):
             return await idp.signup_link_url_for_invitation(
-                MagicMock(), email, 'inv-token-123'
+                MagicMock(), email, 'inv-token-123', expires_at or _in_one_day()
             )
 
     @pytest.mark.asyncio
@@ -3403,6 +4214,104 @@ class TestSignupLinkUrlForInvitation:
         assert link.email == 'invitee@example.com'
         assert link.invitation_token == 'inv-token-123'
         assert link.org_id is None
+
+    @pytest.mark.asyncio
+    async def test_link_records_that_there_is_no_account(self, jwt_svc):
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_email',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            _patch_jwt_service(jwt_svc),
+        ):
+            url = await self._url_for()
+            link = idp._verify_signup_link_token(
+                parse_qs(urlparse(url).query)['token'][0]
+            )
+        assert link.credential_state == idp._CREDENTIAL_STATE_NO_ACCOUNT
+
+    @pytest.mark.asyncio
+    async def test_link_lasts_the_shared_expiry_when_the_invitation_outlasts_it(
+        self, jwt_svc
+    ):
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_email',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            _patch_jwt_service(jwt_svc),
+        ):
+            url = await self._url_for(
+                expires_at=datetime.now(timezone.utc).replace(tzinfo=None)
+                + timedelta(days=30)
+            )
+        claims = pyjwt.decode(
+            parse_qs(urlparse(url).query)['token'][0],
+            options={'verify_signature': False},
+        )
+        assert claims['exp'] - claims['iat'] == SIGNUP_LINK_EXPIRY_HOURS * 3600
+
+    @pytest.mark.asyncio
+    async def test_link_never_outlives_the_invitation(self, jwt_svc):
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_email',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            _patch_jwt_service(jwt_svc),
+        ):
+            url = await self._url_for(
+                expires_at=datetime.now(timezone.utc).replace(tzinfo=None)
+                + timedelta(hours=2)
+            )
+        claims = pyjwt.decode(
+            parse_qs(urlparse(url).query)['token'][0],
+            options={'verify_signature': False},
+        )
+        assert 2 * 3600 - 60 <= claims['exp'] - claims['iat'] <= 2 * 3600
+
+    @pytest.mark.asyncio
+    async def test_none_when_the_invitation_has_expired(self, jwt_svc):
+        with (
+            _available(),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_email',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            _patch_jwt_service(jwt_svc),
+        ):
+            url = await self._url_for(
+                expires_at=datetime.now(timezone.utc).replace(tzinfo=None)
+                - timedelta(seconds=1)
+            )
+        assert url is None
 
     @pytest.mark.asyncio
     async def test_none_when_email_already_has_an_account(self, jwt_svc):
@@ -3456,7 +4365,7 @@ class TestInviteAcceptFromOrgInvitation:
         invitation = MagicMock(org_id=uuid.uuid4())
 
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
+            token = _signup_token(
                 'invitee@example.com', invitation_token='inv-token-123'
             )
             with (
@@ -3477,7 +4386,7 @@ class TestInviteAcceptFromOrgInvitation:
                     return_value=new_user,
                 ) as mock_create,
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ) as mock_set_hash,
                 patch(
@@ -3508,6 +4417,58 @@ class TestInviteAcceptFromOrgInvitation:
         assert mock_complete.call_args.kwargs['user'] is refreshed
         assert mock_complete.call_args.kwargs['is_new_user'] is True
 
+    def test_the_accepted_invitation_is_recorded_in_the_audit_log(
+        self, client, jwt_svc
+    ):
+        new_user = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+        )
+        invitation = MagicMock(org_id=uuid.uuid4())
+
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token(
+                'invitee@example.com', invitation_token='inv-token-123'
+            )
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_email',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.create_user',
+                    new_callable=AsyncMock,
+                    return_value=new_user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                patch(
+                    'server.routes.idp.OrgInvitationService.accept_invitation',
+                    new_callable=AsyncMock,
+                    return_value=invitation,
+                ),
+                patch(
+                    'server.routes.idp.record_invitation_accepted',
+                    new_callable=AsyncMock,
+                ) as mock_accepted,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+                self._post(client, token)
+
+        mock_accepted.assert_awaited_once_with(
+            ANY, str(new_user.id), invitation, signing_in=new_user
+        )
+
     def test_existing_account_is_sent_to_sign_in_without_password_reset(
         self, client, jwt_svc
     ):
@@ -3519,7 +4480,7 @@ class TestInviteAcceptFromOrgInvitation:
             email='invitee@example.com', password_hash='existing_hash'
         )
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
+            token = _signup_token(
                 'invitee@example.com', invitation_token='inv-token-123'
             )
             with (
@@ -3530,7 +4491,7 @@ class TestInviteAcceptFromOrgInvitation:
                     return_value=existing,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ) as mock_set_hash,
                 patch(
@@ -3555,7 +4516,7 @@ class TestInviteAcceptFromOrgInvitation:
             email='invitee@example.com',
         )
         with _patch_jwt_service(jwt_svc):
-            token = idp._create_signup_link_token(
+            token = _signup_token(
                 'invitee@example.com', invitation_token='inv-token-123'
             )
             with (
@@ -3576,7 +4537,7 @@ class TestInviteAcceptFromOrgInvitation:
                     return_value=new_user,
                 ),
                 patch(
-                    'server.routes.idp._set_password_hash',
+                    'server.routes.idp._set_password_hash_if_unchanged',
                     new_callable=AsyncMock,
                 ),
                 patch(
@@ -3818,6 +4779,10 @@ class TestCreateSignupLinkUserLimit:
                 new=AsyncMock(return_value=None),
             ),
             patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
                 'server.routes.idp.check_can_add_user',
                 new=AsyncMock(side_effect=UserLimitReachedError(1)),
             ),
@@ -3839,7 +4804,11 @@ class TestCreateSignupLinkUserLimit:
             _patch_jwt_service(jwt_svc),
             patch(
                 'server.routes.idp.UserStore.get_user_by_email',
-                new=AsyncMock(return_value=MagicMock()),
+                new=AsyncMock(return_value=_mock_user(email='kept@example.com')),
+            ),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new=AsyncMock(return_value=None),
             ),
             patch('server.routes.idp.check_can_add_user', new=check),
         ):

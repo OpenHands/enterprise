@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from openhands.analytics import get_analytics_service, resolve_analytics_context
 from openhands.app_server.user_auth import get_user_id, reject_service_account
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.services.audit_service import record_api_key_created
 from server.utils.url_utils import get_web_url
 from storage.api_key_store import ApiKeyStore
 from storage.device_code_store import DeviceCodeStore
@@ -243,6 +244,7 @@ async def device_token(device_code: str = Form(...)):
     '/verify-authenticated', dependencies=[Depends(reject_service_account)]
 )
 async def device_verification_authenticated(
+    request: Request,
     user_code: str = Form(...),
     user_id: str = Depends(get_user_id),
 ):
@@ -324,6 +326,28 @@ async def device_verification_authenticated(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail='Failed to create API key for device access.',
             ) from e
+
+        # The store bound the key to the user's current org: read the row back
+        # for its id and org. Only the audit log needs it, so a failed read
+        # must not fail the request.
+        try:
+            keys = await api_key_store.list_api_keys(user_id)
+        except Exception:
+            logger.exception(
+                'oauth_device:audit:key_lookup_failed', extra={'user_id': user_id}
+            )
+            keys = []
+        device_key = next((key for key in keys if key.name == device_key_name), None)
+        if device_key:
+            await record_api_key_created(
+                request,
+                user_id=user_id,
+                org_id=device_key.org_id,
+                key_id=device_key.id,
+                name=device_key.name,
+                token_role=device_key.token_role,
+                expires_at=device_key.expires_at,
+            )
 
         logger.info(
             'Device code authorized with API key successfully',

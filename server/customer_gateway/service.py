@@ -22,6 +22,7 @@ from openhands.app_server.sandbox.remote_sandbox_service import (
     SandboxRuntimeLookupError,
 )
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
+from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.specifiy_user_context import ADMIN, USER_CONTEXT_ATTR
 from openhands.sdk import LLM, Agent
@@ -47,6 +48,7 @@ logger = logging.getLogger('customer_gateway.service')
 REFRESH_URL_ENV = 'OH_LLM_API_KEY_REFRESH_URL'
 REFRESH_HEADERS_ENV = 'OH_LLM_API_KEY_REFRESH_HEADERS'
 REFRESH_BASE_URLS_ENV = 'OH_LLM_API_KEY_REFRESH_BASE_URLS'
+_SANDBOX_CREDENTIAL_HEADERS = frozenset({'X-Session-API-Key', CALLBACK_KEY_HEADER})
 
 
 class CustomerGatewayLaunchError(Exception):
@@ -603,9 +605,9 @@ async def sandbox_env_overrides(
     if settings is None or await org_gateway(credential_org_id) is None:
         return environment
     headers = environment.get(REFRESH_HEADERS_ENV)
-    if not headers or 'X-Session-API-Key' not in json.loads(headers):
+    if not headers or not _SANDBOX_CREDENTIAL_HEADERS & json.loads(headers).keys():
         raise CustomerGatewayLaunchError(
-            'sandbox runtime has no session-key refresh header'
+            'sandbox runtime has no sandbox-credential refresh header'
         )
     return {
         **environment,
