@@ -12,7 +12,7 @@ routes that handle one record through ``record_member_joined``,
 the sign-in itself through ``record_auth_event`` and ``record_sign_in_refused``.
 A sign-out is recorded through ``record_sign_out``.
 
-Secret values never reach this module. ``changes`` carries the old and new
+No secret value is written to an event. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
 recorded by name. An attempt is recorded from the route path alone, never from
 the request body.
@@ -63,6 +63,9 @@ TARGET_ORG_INVITATION = 'org_invitation'
 CATEGORY_ORGANIZATION = 'organization'
 TARGET_ORG = 'org'
 TARGET_ORG_GIT_CLAIM = 'org_git_claim'
+CATEGORY_BUDGET = 'budget'
+TARGET_ORG_BUDGET = 'org_budget'
+TARGET_ORG_BUDGET_OVERRIDE = 'org_budget_override'
 CATEGORY_AUTH = 'auth'
 TARGET_USER = 'user'
 CATEGORY_USER = 'user'
@@ -112,6 +115,10 @@ ORG_UPDATED = 'org.updated'
 ORG_DELETED = 'org.deleted'
 ORG_GIT_CLAIM_ADDED = 'org.git_claim.added'
 ORG_GIT_CLAIM_REMOVED = 'org.git_claim.removed'
+
+ORG_BUDGET_UPDATED = 'org.budget.updated'
+ORG_BUDGET_OVERRIDE_SET = 'org.budget.override.set'
+ORG_BUDGET_OVERRIDE_REMOVED = 'org.budget.override.removed'
 
 AUTH_LOGIN_SUCCEEDED = 'auth.login.succeeded'
 AUTH_LOGIN_FAILED = 'auth.login.failed'
@@ -169,7 +176,37 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
     ),
     TARGET_ORG_MEMBER: frozenset({'role', 'status'}),
     TARGET_ORG_INVITATION: frozenset({'role'}),
-    TARGET_ORG: frozenset({'name', 'contact_name', 'contact_email', 'owner', 'status'}),
+    TARGET_ORG: frozenset(
+        {
+            'name',
+            'contact_name',
+            'contact_email',
+            'owner',
+            'status',
+            'agent_settings.llm.model',
+            'conversation_settings.confirmation_mode',
+            'conversation_settings.security_analyzer',
+            'require_verification_confirmation',
+            'default_sandbox_spec_name',
+            'allowed_sandbox_spec_names',
+            'enable_proactive_conversation_starters',
+            'enable_conversation_usage_detail',
+            'enable_shared_conversation_discovery',
+            'max_budget_per_task',
+            'conversation_expiration',
+        }
+    ),
+    TARGET_ORG_BUDGET: frozenset(
+        {
+            'enabled',
+            'monthly_limit',
+            'reset_day',
+            'default_user_monthly_limit',
+            'slack_channel',
+            'slack_team_id',
+        }
+    ),
+    TARGET_ORG_BUDGET_OVERRIDE: frozenset({'monthly_limit', 'is_disabled'}),
     TARGET_SIGNUP_LINK: frozenset({'role', 'expires_at'}),
     # A provider's secrets, certificates, icon and mappings are not listed.
     TARGET_AUTH_PROVIDER: frozenset(

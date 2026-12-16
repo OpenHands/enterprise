@@ -18,8 +18,9 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.config import depends_sandbox_spec_service
@@ -34,6 +35,13 @@ from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
+from server.services.audit_service import (
+    CATEGORY_ORGANIZATION,
+    ORG_UPDATED,
+    TARGET_ORG,
+    field_changes,
+    record_audit_event,
+)
 from server.services.feature_flag_service import feature_flag_service
 from server.services.warm_runtime_admin_service import (
     WarmRuntimeAdminError,
@@ -41,6 +49,7 @@ from server.services.warm_runtime_admin_service import (
 )
 from storage import sandbox_spec_access_store
 from storage.database import a_session_maker
+from storage.org import Org
 
 _PAGE_SIZE = 100
 # A spec name is at most this long in runtime-api; refuse anything longer
@@ -168,6 +177,18 @@ async def _resources_by_name() -> dict[str, tuple[str | None, str | None]]:
     }
 
 
+def _policy_values(
+    policy: sandbox_spec_access_store.OrgSandboxSpecPolicy,
+) -> dict[str, Any]:
+    """An org's saved policy under the names of its two org columns."""
+    return {
+        'allowed_sandbox_spec_names': (
+            None if policy.allowed is None else sorted(policy.allowed)
+        ),
+        'default_sandbox_spec_name': policy.default,
+    }
+
+
 async def _response(
     org_id: UUID,
     offered: list[SandboxSpecInfo],
@@ -226,6 +247,7 @@ async def get_org_sandbox_access(
 
 @org_sandbox_access_router.put('/{org_id}/sandbox-access')
 async def update_org_sandbox_access(
+    request: Request,
     org_id: UUID,
     body: SandboxAccessUpdate,
     user_id: str = Depends(require_permission(Permission.EDIT_ORG_SETTINGS)),
@@ -247,6 +269,7 @@ async def update_org_sandbox_access(
     async with a_session_maker() as session:
         await sandbox_spec_access_store.lock_spec_policy_changes(session)
         offered = await _granted_specs(session, sandbox_spec_service, org_id)
+        previous = await sandbox_spec_access_store.get_org_spec_policy(session, org_id)
         try:
             policy = await sandbox_spec_access_store.save_org_spec_policy(
                 session,
@@ -258,7 +281,24 @@ async def update_org_sandbox_access(
             )
         except sandbox_spec_access_store.SandboxSpecPolicyError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        org_name = await session.scalar(select(Org.name).where(Org.id == org_id))
         await session.commit()
+    # Both settings are columns of the org, so this is an update of the org.
+    changes = field_changes(
+        TARGET_ORG, _policy_values(previous), _policy_values(policy)
+    )
+    if changes:
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=org_id,
+            action=ORG_UPDATED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG,
+            target_id=str(org_id),
+            target_name=org_name,
+            changes=changes,
+        )
     logger.info(
         'org_sandbox_access:updated',
         extra={

@@ -1,8 +1,8 @@
 """The organization audit log through HTTP and real PostgreSQL storage.
 
-Org secrets, API keys, LLM keys, service accounts, members, invitations and the
-organization itself are changed through their own routes and the result is read
-back from
+Org secrets, API keys, LLM keys, service accounts, members, invitations, the
+organization itself, its settings and its budgets are changed through their own
+routes and the result is read back from
 ``GET /api/organizations/{org_id}/audit-events``, so every test checks what an
 Admin opening the audit log would see. The retention is set through
 ``/api/admin/audit-log-retention`` and enforced by the maintenance run.
@@ -40,7 +40,7 @@ from server.maintenance_task_processor import (
     worklog_orphan_purge_processor,
 )
 from server.middleware import RequestIdMiddleware
-from server.routes import audit_events
+from server.routes import audit_events, orgs
 from server.routes.admin_users import admin_user_router
 from server.routes.api_keys import api_router
 from server.routes.feature_flags import feature_flag_router
@@ -62,9 +62,16 @@ from server.services.audit_service import (
     record_sign_out,
 )
 from server.services.feature_flag_service import feature_flag_service
+from server.services.org_app_settings_service import OrgAppSettingsService
+from server.services.org_budget_service import (
+    BudgetChangeRejectedError,
+    BudgetFinancialSnapshotResult,
+    OrgBudgetService,
+)
 from storage.audit_event import AuditEvent
 from storage.audit_event_store import AuditEventStore
 from storage.auth_provider_user_store import AuthProviderUserStore
+from storage.org_app_settings_store import OrgAppSettingsStore
 from storage.org_invitation_store import OrgInvitationStore
 from storage.org_member import OrgMember
 from storage.org_secrets_store import OrgSecretsStore
@@ -1887,8 +1894,7 @@ async def test_renaming_an_org_records_the_old_and_new_name(team):
         json={'name': 'Acme Corp', 'enable_shared_conversation_discovery': False},
     )
 
-    # Assert: a setting that is not part of the org's name or contact details
-    # is recorded by name only.
+    # Assert: the switch that was turned off shows its old and new value too.
     assert response.status_code == 200, response.text
     (event,) = _events(team)
     assert event['action'] == 'org.updated'
@@ -1899,7 +1905,7 @@ async def test_renaming_an_org_records_the_old_and_new_name(team):
         'Acme Corp',
     )
     assert event['changes'] == [
-        {'field': 'enable_shared_conversation_discovery'},
+        {'field': 'enable_shared_conversation_discovery', 'old': True, 'new': False},
         {'field': 'name', 'old': 'Acme', 'new': 'Acme Corp'},
     ]
 
@@ -2168,6 +2174,333 @@ async def test_a_compose_install_ignores_a_forwarded_address_from_outside_its_pr
     # Assert
     (event,) = _events(audit)
     assert event['ip'] == '198.51.100.9'
+
+
+# Organization settings and budgets.
+
+ORG_LLM_KEY = 'sk-canary-org-llm-key'
+
+
+def _save_org_defaults(team, **settings):
+    response = team.client.patch(f'{team.base}/settings', json=settings)
+    assert response.status_code == 200, response.text
+
+
+@pytest.fixture
+def session_org(team, monkeypatch):
+    """``team``, for the routes that take the org from the session, not the path.
+
+    The app settings service runs on the test database, in one session that is
+    committed when the request ends, as its injector does.
+    """
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_effective_org_id = AsyncMock(return_value=team.org.id)
+    user_auth.get_target_org_id_for_permission_check = AsyncMock(
+        return_value=team.org.id
+    )
+    for module in ('server.auth.org_context', 'server.routes.orgs'):
+        monkeypatch.setattr(
+            f'{module}.get_user_auth', AsyncMock(return_value=user_auth)
+        )
+
+    async def app_settings_service():
+        async with team.session_maker() as session:
+            yield OrgAppSettingsService(
+                store=OrgAppSettingsStore(db_session=session),
+                user_context=SimpleNamespace(
+                    get_user_id=AsyncMock(return_value=str(team.owner.id)),
+                    user_auth=user_auth,
+                ),
+            )
+            await session.commit()
+
+    team.client.app.dependency_overrides[orgs._org_app_settings_injector.depends] = (
+        app_settings_service
+    )
+    return team
+
+
+@pytest.fixture
+def budgets(team, monkeypatch):
+    """``team`` with the budget service on the test database.
+
+    The service runs in one session that is committed when the request ends,
+    as its injector does. Only its steps that reach LiteLLM are replaced.
+    """
+    monkeypatch.setattr(
+        'storage.lite_llm_manager.is_litellm_enabled', AsyncMock(return_value=True)
+    )
+    for step, result in {
+        '_begin_budget_edit': None,
+        '_sync_litellm_budgets': None,
+        '_get_financial_snapshot': BudgetFinancialSnapshotResult(
+            snapshot=None, status='unavailable'
+        ),
+    }.items():
+        monkeypatch.setattr(OrgBudgetService, step, AsyncMock(return_value=result))
+
+    async def budget_service():
+        async with team.session_maker() as session:
+            yield OrgBudgetService(db_session=session)
+            await session.commit()
+
+    team.client.app.dependency_overrides[orgs._org_budget_service_injector.depends] = (
+        budget_service
+    )
+    team.budget_url = f'{team.base}/budgets'
+    team.member_budget_url = f'{team.base}/budgets/overrides/{team.member.id}'
+    return team
+
+
+@pytest.mark.asyncio
+async def test_changing_the_default_model_records_the_old_and_new_model(team):
+    # Arrange
+    _save_org_defaults(
+        team, agent_settings_diff={'llm': {'model': 'anthropic/claude-sonnet-4'}}
+    )
+
+    # Act
+    _save_org_defaults(
+        team,
+        agent_settings_diff={'llm': {'model': 'openai/gpt-5', 'api_key': ORG_LLM_KEY}},
+    )
+
+    # Assert: the API key is named, without a value.
+    event = _events(team)[0]
+    assert event['action'] == 'org.updated'
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org',
+        str(team.org.id),
+        'Acme',
+    )
+    assert (event['actor_email'], event['actor_role']) == ('olivia@acme.org', 'owner')
+    assert {
+        'field': 'agent_settings.llm.model',
+        'old': 'anthropic/claude-sonnet-4',
+        'new': 'openai/gpt-5',
+    } in event['changes']
+    assert {'field': 'llm_api_key'} in event['changes']
+
+
+@pytest.mark.asyncio
+async def test_saving_the_org_settings_it_already_has_records_nothing(team):
+    # Arrange
+    settings = {
+        'agent_settings_diff': {
+            'llm': {'model': 'openai/gpt-5', 'api_key': ORG_LLM_KEY}
+        },
+        'conversation_settings_diff': {'confirmation_mode': True},
+    }
+    _save_org_defaults(team, **settings)
+    recorded = len(_events(team))
+
+    # Act
+    _save_org_defaults(team, **settings)
+
+    # Assert
+    assert len(_events(team)) == recorded == 1
+
+
+@pytest.mark.asyncio
+async def test_an_org_api_key_is_never_recorded(team, audit_stream):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+
+    # Act
+    _save_org_defaults(
+        team,
+        agent_settings_diff={'llm': {'model': 'openai/gpt-5', 'api_key': ORG_LLM_KEY}},
+        search_api_key=SECRET_VALUE,
+    )
+
+    # Assert: the table, the API and the log stream each hold the event, and
+    # none of them holds a key.
+    async with team.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(team))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        assert 'search_api_key' in recorded
+        assert ORG_LLM_KEY not in recorded
+        assert SECRET_VALUE not in recorded
+
+
+@pytest.mark.asyncio
+async def test_the_legacy_llm_route_records_the_same_org_update(session_org):
+    # Act
+    response = session_org.client.post(
+        '/api/organizations/llm',
+        json={'agent_settings_diff': {'llm': {'model': 'openai/gpt-5'}}},
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(session_org)
+    assert (event['action'], event['target_name']) == ('org.updated', 'Acme')
+    assert 'agent_settings.llm.model' in [
+        change['field'] for change in event['changes']
+    ]
+
+
+@pytest.mark.asyncio
+async def test_app_settings_are_recorded_with_their_old_and_new_values(session_org):
+    # Act
+    response = session_org.client.post(
+        '/api/organizations/app',
+        json={
+            'enable_proactive_conversation_starters': False,
+            'max_budget_per_task': 5,
+        },
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(session_org)
+    assert (event['action'], event['target_name']) == ('org.updated', 'Acme')
+    assert event['changes'] == [
+        {'field': 'enable_proactive_conversation_starters', 'old': True, 'new': False},
+        {'field': 'max_budget_per_task', 'old': None, 'new': 5.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_changing_the_budget_records_the_old_and_new_values(budgets):
+    # Arrange
+    budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Act
+    response = budgets.client.patch(
+        budgets.budget_url,
+        json={'monthly_limit': 800, 'limit_reached_instructions': 'Ask finance'},
+    )
+
+    # Assert: the instructions are free text, so they are named only.
+    assert response.status_code == 200, response.text
+    event = _events(budgets)[0]
+    assert (event['action'], event['category']) == ('org.budget.updated', 'budget')
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org_budget',
+        str(budgets.org.id),
+        'Organization budget',
+    )
+    assert event['changes'] == [
+        {'field': 'limit_reached_instructions'},
+        {'field': 'monthly_limit', 'old': 500.0, 'new': 800.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_the_budget_it_already_has_records_nothing(budgets):
+    # Arrange
+    budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Act
+    response = budgets.client.patch(
+        budgets.budget_url, json={'monthly_limit': 500, 'reset_day': 1}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    assert len(_events(budgets)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_budget_change_is_saved_before_it_is_recorded(budgets, monkeypatch):
+    # Arrange: read the stored limit at the moment the event is recorded.
+    stored = []
+
+    async def record(*args, **kwargs):
+        async with budgets.session_maker() as session:
+            stored.append(
+                await session.scalar(
+                    text('SELECT monthly_limit FROM org_budget_settings')
+                )
+            )
+
+    monkeypatch.setattr('server.routes.orgs.record_audit_event', record)
+
+    # Act
+    budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Assert
+    assert stored == [500.0]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_budget_change_records_nothing(budgets, monkeypatch):
+    # Arrange
+    monkeypatch.setattr(
+        OrgBudgetService,
+        'update_budget_settings',
+        AsyncMock(side_effect=BudgetChangeRejectedError()),
+    )
+
+    # Act
+    response = budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Assert
+    assert response.status_code == 503
+    assert _events(budgets) == []
+
+
+@pytest.mark.asyncio
+async def test_setting_a_member_budget_records_the_member_and_the_limit(budgets):
+    # Arrange
+    budgets.client.put(
+        budgets.member_budget_url, json={'monthly_limit': 50, 'is_disabled': False}
+    )
+
+    # Act
+    response = budgets.client.put(
+        budgets.member_budget_url, json={'monthly_limit': 80, 'is_disabled': False}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(budgets)[0]
+    assert event['action'] == 'org.budget.override.set'
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org_budget_override',
+        str(budgets.member.id),
+        'mark@acme.org',
+    )
+    assert event['changes'] == [{'field': 'monthly_limit', 'old': 50.0, 'new': 80.0}]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_member_budget_records_what_it_was(budgets):
+    # Arrange
+    budgets.client.put(
+        budgets.member_budget_url, json={'monthly_limit': 50, 'is_disabled': False}
+    )
+
+    # Act
+    response = budgets.client.delete(budgets.member_budget_url)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    event = _events(budgets)[0]
+    assert (event['action'], event['target_name']) == (
+        'org.budget.override.removed',
+        'mark@acme.org',
+    )
+    assert event['changes'] == [
+        {'field': 'is_disabled', 'old': False, 'new': None},
+        {'field': 'monthly_limit', 'old': 50.0, 'new': None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_member_budget_that_is_not_set_records_nothing(budgets):
+    # Act
+    response = budgets.client.delete(budgets.member_budget_url)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    assert _events(budgets) == []
 
 
 # Instance admin: what a Super Admin does to users, organizations and the instance.

@@ -136,6 +136,35 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
       reason: "invalid_credentials",
     },
   },
+  // A new default model with a new API key: the key is named, never shown.
+  {
+    action: "org.updated",
+    category: "organization",
+    target_type: "org",
+    target_name: "Acme Corp",
+    changes: [
+      {
+        field: "agent_settings.llm.model",
+        old: "anthropic/claude-sonnet-4",
+        new: "openai/gpt-5",
+      },
+      { field: "llm_api_key" },
+    ],
+  },
+  {
+    action: "org.budget.updated",
+    category: "budget",
+    target_type: "org_budget",
+    target_name: "Organization budget",
+    changes: [{ field: "monthly_limit", old: 500, new: 800 }],
+  },
+  {
+    action: "org.budget.override.set",
+    category: "budget",
+    target_type: "org_budget_override",
+    target_name: "carol@acme.org",
+    changes: [{ field: "monthly_limit", old: null, new: 50 }],
+  },
   // What a Super Admin did to the organization. One who is not a member has
   // no role in it.
   {
