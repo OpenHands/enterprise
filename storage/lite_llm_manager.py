@@ -2245,12 +2245,11 @@ class LiteLlmManager:
             openhands_type,
         ):
             return True
-        # /user/info lists no keys for a user LiteLLM has no record of, even
-        # when the key exists, so look the key up directly.
+        # /user/info lists no keys for a user LiteLLM has no record of, even if the key exists.
         key_info = await LiteLlmManager._get_key_info_by_value(client, key_value)
         if not key_info or key_info.get('user_id') != keycloak_user_id:
             return False
-        # The key was looked up by value, so its token suffix matches by construction.
+        # Found by its value, so the token-suffix check always passes.
         return LiteLlmManager._key_belongs_to_user_org(
             [{**key_info, 'key_name': f'sk-...{key_value[-4:]}'}],
             key_value,
