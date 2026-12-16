@@ -251,7 +251,8 @@ async def _deliver_locked(conversation_id: UUID, user_id: str | None) -> None:
                     'run': False,
                 },
                 headers=headers,
-                timeout=30,
+                # The agent server holds this call while a step is running.
+                timeout=300,
             )
             response.raise_for_status()
             async with get_pending_message_service(_state(user_id)) as pending:
