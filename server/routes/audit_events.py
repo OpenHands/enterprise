@@ -140,8 +140,9 @@ async def update_audit_log_retention(
     user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> AuditLogRetention:
     """Set the retention. Requires ``MANAGE_SUPER_ADMINS``."""
-    old_days = await InstanceSettingsStore.get_audit_log_retention_days()
-    await InstanceSettingsStore.save_audit_log_retention_days(body.retention_days)
+    old_days = await InstanceSettingsStore.replace_audit_log_retention_days(
+        body.retention_days
+    )
     if body.retention_days != old_days:
         # Instance-wide: the setting belongs to no organization.
         await record_audit_event(

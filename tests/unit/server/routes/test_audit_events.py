@@ -17,7 +17,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 
 import run_maintenance_tasks
 from openhands.app_server.services.jwt_service import JwtService
@@ -99,6 +99,25 @@ async def audit(monkeypatch, async_session_maker, create_org):
 
 
 @pytest.fixture
+def maintenance_run(session_maker, monkeypatch):
+    """The maintenance job on this test's database, with only the purge queued."""
+    for module in (run_maintenance_tasks, audit_event_retention_processor):
+        monkeypatch.setattr(module, 'session_maker', session_maker)
+    # The run's other tasks are not part of these tests.
+    monkeypatch.setattr(
+        managed_llm_key_ownership_processor,
+        'enqueue_managed_llm_key_ownership_tasks',
+        lambda: 0,
+    )
+    monkeypatch.setattr(
+        worklog_orphan_purge_processor,
+        'enqueue_worklog_orphan_purge_task',
+        lambda: False,
+    )
+    return run_maintenance_tasks.main
+
+
+@pytest.fixture
 def audit_stream(caplog):
     """Lines of the audit stdout stream, whose logger does not propagate."""
     logger = logging.getLogger('audit')
@@ -154,6 +173,10 @@ def _events(audit):
 
 def _actions(audit):
     return [event['action'] for event in _events(audit)]
+
+
+def _target_names(audit):
+    return [event['target_name'] for event in _events(audit)]
 
 
 def _sign_in_as_super_admin(audit):
@@ -651,29 +674,63 @@ async def test_saving_the_retention_unchanged_records_nothing(audit):
 
 @pytest.mark.asyncio
 async def test_the_maintenance_run_removes_only_events_older_than_the_retention(
-    audit, session_maker, monkeypatch
+    audit, maintenance_run
 ):
     # Arrange
     _sign_in_as_super_admin(audit)
     audit.client.put(RETENTION_URL, json={'retention_days': 30})
     await _record_event_aged(audit, days=40, target_name='EXPIRED_KEY')
     await _record_event_aged(audit, days=20, target_name='RECENT_KEY')
-    for module in (run_maintenance_tasks, audit_event_retention_processor):
-        monkeypatch.setattr(module, 'session_maker', session_maker)
-    # The run's other tasks are not part of this test.
-    monkeypatch.setattr(
-        managed_llm_key_ownership_processor,
-        'enqueue_managed_llm_key_ownership_tasks',
-        lambda: 0,
-    )
-    monkeypatch.setattr(
-        worklog_orphan_purge_processor,
-        'enqueue_worklog_orphan_purge_task',
-        lambda: False,
+
+    # Act
+    await maintenance_run()
+
+    # Assert
+    assert _target_names(audit) == ['RECENT_KEY']
+
+
+@pytest.mark.asyncio
+async def test_the_maintenance_run_removes_a_backlog_larger_than_one_batch(
+    audit, maintenance_run, monkeypatch
+):
+    # Arrange
+    monkeypatch.setattr('storage.audit_event_store.PURGE_BATCH_SIZE', 2)
+    for days in (405, 404, 403, 402, 401):
+        await _record_event_aged(audit, days=days, target_name=f'KEY_{days}')
+    await _record_event_aged(audit, days=20, target_name='RECENT_KEY')
+
+    # Act
+    await maintenance_run()
+
+    # Assert
+    assert _target_names(audit) == ['RECENT_KEY']
+
+
+@pytest.mark.asyncio
+async def test_a_purge_that_is_stopped_keeps_the_batches_it_finished(
+    audit, maintenance_run, monkeypatch
+):
+    # Arrange: the run is cut off at its second batch, as by the job deadline.
+    monkeypatch.setattr('storage.audit_event_store.PURGE_BATCH_SIZE', 2)
+    for days in (405, 404, 403, 402, 401):
+        await _record_event_aged(audit, days=days, target_name=f'KEY_{days}')
+    batches = []
+
+    def stop_at_the_second_batch(conn, cursor, statement, *args):
+        if statement.startswith('DELETE FROM audit_event'):
+            batches.append(statement)
+            if len(batches) == 2:
+                raise RuntimeError('deadline exceeded')
+
+    event.listen(
+        audit.session_maker.kw['bind'].sync_engine,
+        'before_cursor_execute',
+        stop_at_the_second_batch,
     )
 
     # Act
-    await run_maintenance_tasks.main()
+    with pytest.raises(SystemExit):
+        await maintenance_run()
 
-    # Assert
-    assert [event['target_name'] for event in _events(audit)] == ['RECENT_KEY']
+    # Assert: the two oldest events stay deleted, newest first in the listing.
+    assert _target_names(audit) == ['KEY_401', 'KEY_402', 'KEY_403']

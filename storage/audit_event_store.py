@@ -12,6 +12,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from storage.audit_event import AuditEvent
 from storage.database import a_session_maker
 
+# How many events the retention purge deletes in one transaction.
+PURGE_BATCH_SIZE = 10_000
+
 
 class AuditEventStore:
     """Every method opens its own session and commits what it changes."""
@@ -49,14 +52,33 @@ class AuditEventStore:
     async def purge_before(cutoff: datetime) -> int:
         """Delete the events older than ``cutoff`` and return how many.
 
+        The oldest go first, ``PURGE_BATCH_SIZE`` to a transaction. A large
+        backlog therefore holds no long transaction, and a run that is stopped
+        keeps what it deleted, so the next run carries on from there.
+
         This is the retention job's delete, the only one the database allows:
         a trigger rejects a DELETE on ``audit_event`` unless its transaction
         has set ``audit_event.retention_purge`` (migration 250).
         """
+        batch = (
+            select(AuditEvent.id)
+            .where(AuditEvent.occurred_at < cutoff)
+            .order_by(AuditEvent.occurred_at)
+            .limit(PURGE_BATCH_SIZE)
+        )
+        purged = 0
         async with a_session_maker() as session:
-            await session.execute(text("SET LOCAL audit_event.retention_purge = 'on'"))
-            result = await session.execute(
-                delete(AuditEvent).where(AuditEvent.occurred_at < cutoff)
-            )
-            await session.commit()
-            return result.rowcount
+            while True:
+                # SET LOCAL ends with its transaction, so every batch sets it.
+                await session.execute(
+                    text("SET LOCAL audit_event.retention_purge = 'on'")
+                )
+                result = await session.execute(
+                    delete(AuditEvent)
+                    .where(AuditEvent.id.in_(batch))
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+                purged += result.rowcount
+                if result.rowcount < PURGE_BATCH_SIZE:
+                    return purged
