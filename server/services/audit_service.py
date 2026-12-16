@@ -1,9 +1,10 @@
 """The audit log recorder: who changed what, when and from where.
 
 A route calls ``record_audit_event`` after the change it describes has been
-committed. Each event is written twice: as one JSON line on stdout tagged
-``log_type=audit`` for log shippers, and as an ``audit_event`` row for the
-Audit log page.
+committed, and lists ``audit_attempt`` in its dependencies to record an attempt
+that was refused or failed. Each event is written twice: as one JSON line on
+stdout tagged ``log_type=audit`` for log shippers, and as an ``audit_event``
+row for the Audit log page.
 
 A request that signs a user in has no session to read the actor from. The
 routes that handle one record through ``record_member_joined``,
@@ -11,19 +12,21 @@ routes that handle one record through ``record_member_joined``,
 
 Secret values never reach this module. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
-recorded by name.
+recorded by name. An attempt is recorded from the route path alone, never from
+the request body.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from fastapi import Request
+from fastapi import Depends, Request
 
-from openhands.app_server.user_auth import get_user_auth
+from openhands.app_server.user_auth import get_user_auth, get_user_id
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import get_user_org_role
@@ -119,10 +122,11 @@ async def record_audit_event(
     action: str,
     category: str,
     target_type: str,
-    target_id: str,
-    target_name: str,
+    target_id: str | None,
+    target_name: str | None,
     changes: list[dict[str, Any]] | None = None,
     event_id: UUID | None = None,
+    outcome: str = 'success',
     signing_in: User | None = None,
     org_name: str | None = None,
     actor_role: str | None = None,
@@ -130,7 +134,8 @@ async def record_audit_event(
     """Record one change made by ``user_id`` in ``org_id``.
 
     ``org_id`` is ``None`` for an instance-wide change by a super admin who is
-    acting in no organization.
+    acting in no organization. ``outcome`` is ``denied`` or ``failure`` for an
+    attempt that changed nothing (see ``audit_attempt``).
 
     Never raises: a failed audit write must not fail the change it describes.
     Pass ``event_id`` when the same change can be reported twice (a retried
@@ -168,7 +173,7 @@ async def record_audit_event(
             'occurred_at': datetime.now(UTC),
             'action': action,
             'category': category,
-            'outcome': 'success',
+            'outcome': outcome,
             'org_id': org_id,
             'org_name': org.name if org else org_name,
             'actor_type': actor_type,
@@ -193,6 +198,49 @@ async def record_audit_event(
             'audit_event_write_failed',
             extra={'org_id': str(org_id) if org_id else None, 'user_id': user_id},
         )
+
+
+def audit_attempt(
+    action: str, category: str, target_type: str, target_param: str | None = None
+) -> Callable[..., AsyncIterator[None]]:
+    """Route dependency: record an attempt at ``action`` that did not go through.
+
+    The outcome is ``denied`` when the request is refused with 403 and
+    ``failure`` for any other error. List it in the route's ``dependencies``:
+    those are resolved before the permission check, so a refusal by that check
+    is seen here. The route needs ``{org_id}`` in its path.
+
+    The target is named by the path parameter ``target_param`` only. Nothing is
+    read from the request body, so a secret value cannot reach the event. A
+    caller who is not signed in is not an actor: that attempt is not recorded.
+    """
+
+    async def dependency(
+        request: Request,
+        org_id: UUID,
+        user_id: str | None = Depends(get_user_id),
+    ) -> AsyncIterator[None]:
+        try:
+            yield
+        except Exception as exc:
+            if user_id:
+                target = request.path_params.get(target_param) if target_param else None
+                await record_audit_event(
+                    request,
+                    user_id=user_id,
+                    org_id=org_id,
+                    action=action,
+                    category=category,
+                    target_type=target_type,
+                    target_id=target,
+                    target_name=target,
+                    outcome='denied'
+                    if getattr(exc, 'status_code', None) == 403
+                    else 'failure',
+                )
+            raise
+
+    return dependency
 
 
 async def record_member_joined(
