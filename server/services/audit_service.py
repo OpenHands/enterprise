@@ -30,7 +30,7 @@ from openhands.app_server.user_auth import get_user_auth, get_user_id
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.access_levels import FULL_ACCESS
-from server.auth.authorization import get_user_org_role
+from server.auth.authorization import get_user_org_role, is_instance_super_admin
 from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import ROLE_MEMBER
 from server.logger import request_id_var, setup_json_logger
@@ -119,6 +119,9 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
 
 _AUTH_METHODS = {AuthType.COOKIE: 'session', AuthType.BEARER: 'api_key'}
 
+# ``actor_role`` of a Super Admin who has no role in the event's organization.
+ACTOR_ROLE_SUPER_ADMIN = 'superadmin'
+
 # The stdout stream has its own logger, fixed at INFO: a higher LOG_LEVEL for
 # application logs must not silence the audit trail.
 audit_logger = logging.getLogger('audit')
@@ -169,6 +172,9 @@ async def record_audit_event(
     session yet, so the actor is taken from that user. Pass ``org_name`` and
     ``actor_role`` when ``org_id`` was just deleted: neither can be read any
     more.
+
+    The actor's role is the one they have in ``org_id``. A Super Admin with no
+    role there, or acting in no organization, is recorded as ``superadmin``.
     """
     try:
         actor_type = 'user'
@@ -191,6 +197,10 @@ async def record_audit_event(
                     'api_key_name': saas_auth.api_key_name,
                 }
         role = await get_user_org_role(user_id, org_id) if org_id else None
+        if role:
+            actor_role = role.name
+        elif not actor_role and await is_instance_super_admin(user_id):
+            actor_role = ACTOR_ROLE_SUPER_ADMIN
         org = await OrgStore.get_org_by_id(org_id) if org_id else None
         event: dict[str, Any] = {
             'event_id': event_id or uuid4(),
@@ -203,7 +213,7 @@ async def record_audit_event(
             'actor_type': actor_type,
             'actor_user_id': UUID(user_id),
             'actor_email': actor_email,
-            'actor_role': role.name if role else actor_role,
+            'actor_role': actor_role,
             'auth_method': auth_method,
             'target_type': target_type,
             'target_id': target_id,

@@ -4,6 +4,7 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import {
+  AuditEventFilters,
   AuditEventPage,
   auditEventsService,
 } from "#/api/organization-service/audit-events.api";
@@ -39,3 +40,18 @@ export const useAuditEvents = () => {
     enabled: !!organizationId,
   });
 };
+
+/** Audit events of the whole instance, newest first. For a Super Admin. */
+export const useInstanceAuditEvents = (filters: AuditEventFilters) =>
+  useInfiniteQuery<
+    AuditEventPage,
+    Error,
+    InfiniteData<AuditEventPage>,
+    [string, string, AuditEventFilters],
+    string | null
+  >({
+    queryKey: [AUDIT_EVENTS_QUERY_KEY, "instance", filters],
+    queryFn: ({ pageParam }) => auditEventsService.listAll(filters, pageParam),
+    getNextPageParam: (lastPage) => lastPage.next_page_id,
+    initialPageParam: null,
+  });

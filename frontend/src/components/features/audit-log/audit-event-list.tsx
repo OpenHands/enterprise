@@ -1,0 +1,305 @@
+import React from "react";
+import { useTranslation } from "react-i18next";
+import { InfiniteData, UseInfiniteQueryResult } from "@tanstack/react-query";
+import {
+  AuditEvent,
+  AuditEventChange,
+  AuditEventPage,
+} from "#/api/organization-service/audit-events.api";
+import { formatDateTime } from "#/components/features/admin-dashboard/usage-dashboard-utils";
+import { AuditEventDrawer } from "#/components/features/audit-log/audit-event-drawer";
+import { BrandButton } from "#/components/features/settings/brand-button";
+import { HorizontalScrollFade } from "#/components/shared/horizontal-scroll-fade";
+import { I18nKey } from "#/i18n/declaration";
+import {
+  settingsListContainerClassName,
+  settingsListScrollFadeFromClassName,
+  settingsListTableCellClassName,
+  settingsListTableHeadClassName,
+  settingsListTableHeaderCellClassName,
+  settingsListTableMinWidthStyle,
+  settingsListTableRowClassName,
+} from "#/utils/settings-list-classes";
+import { cn } from "#/utils/utils";
+
+const COLUMNS = [
+  { label: I18nKey.AUDIT_LOG$COLUMN_TIME, className: "w-[22%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_ACTOR, className: "w-[21%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_ACTION, className: "w-[24%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_TARGET, className: "w-[19%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_IP_ADDRESS, className: "w-[14%]" },
+];
+
+/** The same columns with the organization, for the instance-wide log. */
+const COLUMNS_WITH_ORGANIZATION = [
+  { label: I18nKey.AUDIT_LOG$COLUMN_TIME, className: "w-[17%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_ACTOR, className: "w-[19%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_ACTION, className: "w-[22%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_TARGET, className: "w-[16%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_ORGANIZATION, className: "w-[14%]" },
+  { label: I18nKey.AUDIT_LOG$COLUMN_IP_ADDRESS, className: "w-[12%]" },
+];
+
+/** Labels of the actions this list knows; any other action shows its raw name. */
+const ACTION_LABELS: Record<string, I18nKey> = {
+  "org.secret.created": I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_CREATED,
+  "org.secret.updated": I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_UPDATED,
+  "org.secret.value_replaced":
+    I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_VALUE_REPLACED,
+  "org.secret.deleted": I18nKey.AUDIT_LOG$ACTION_ORG_SECRET_DELETED,
+  "api_key.created": I18nKey.AUDIT_LOG$ACTION_API_KEY_CREATED,
+  "api_key.deleted": I18nKey.AUDIT_LOG$ACTION_API_KEY_DELETED,
+  "llm_key.rotated": I18nKey.AUDIT_LOG$ACTION_LLM_KEY_ROTATED,
+  "service_account.created": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_CREATED,
+  "service_account.renamed": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_RENAMED,
+  "service_account.disabled": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DISABLED,
+  "service_account.enabled": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_ENABLED,
+  "service_account.deleted": I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_DELETED,
+  "service_account.secret.set":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_SET,
+  "service_account.secret.deleted":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_SECRET_DELETED,
+  "service_account.git_connection.set":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_SET,
+  "service_account.git_connection.deleted":
+    I18nKey.AUDIT_LOG$ACTION_SERVICE_ACCOUNT_GIT_CONNECTION_DELETED,
+  "org.member.role_changed": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_ROLE_CHANGED,
+  "org.member.removed": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_REMOVED,
+  "org.member.invited": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_INVITED,
+  "org.member.joined": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_JOINED,
+  "org.invitation.revoked": I18nKey.AUDIT_LOG$ACTION_ORG_INVITATION_REVOKED,
+  "org.invitation.accepted": I18nKey.AUDIT_LOG$ACTION_ORG_INVITATION_ACCEPTED,
+  "user.provisioned": I18nKey.AUDIT_LOG$ACTION_USER_PROVISIONED,
+  "org.created": I18nKey.AUDIT_LOG$ACTION_ORG_CREATED,
+  "org.updated": I18nKey.AUDIT_LOG$ACTION_ORG_UPDATED,
+  "org.deleted": I18nKey.AUDIT_LOG$ACTION_ORG_DELETED,
+  "org.git_claim.added": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED,
+  "org.git_claim.removed": I18nKey.AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED,
+  "instance.proxy_allowlist.created":
+    I18nKey.AUDIT_LOG$ACTION_PROXY_ALLOWLIST_CREATED,
+  "instance.proxy_allowlist.updated":
+    I18nKey.AUDIT_LOG$ACTION_PROXY_ALLOWLIST_UPDATED,
+  "instance.proxy_allowlist.deleted":
+    I18nKey.AUDIT_LOG$ACTION_PROXY_ALLOWLIST_DELETED,
+  "instance.audit_log_retention.updated":
+    I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED,
+};
+
+const cellClassName = cn(
+  settingsListTableCellClassName,
+  "truncate text-content-2",
+);
+
+function AuditEventRow({
+  event,
+  showOrganization,
+  onSelect,
+}: {
+  event: AuditEvent;
+  showOrganization: boolean;
+  onSelect: () => void;
+}) {
+  const { t } = useTranslation();
+
+  // The server returns old and new only for fields that may be shown.
+  const describeChange = (change: AuditEventChange) =>
+    "new" in change
+      ? `${change.field}: ${String(change.old ?? "")} → ${String(change.new ?? "")}`
+      : t(I18nKey.AUDIT_LOG$FIELD_CHANGED, { field: change.field });
+
+  const actionLabel = ACTION_LABELS[event.action];
+  const changeSummary = event.changes.map(describeChange).join(" · ");
+  // A deleted organization keeps the name it had; one with no name shows its id.
+  const organization = event.org_name ?? event.org_id;
+
+  return (
+    <tr
+      data-testid="audit-event-row"
+      tabIndex={0}
+      className={cn(settingsListTableRowClassName, "cursor-pointer")}
+      onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") onSelect();
+      }}
+    >
+      <td className={cellClassName} title={event.occurred_at}>
+        {formatDateTime(event.occurred_at)}
+      </td>
+      <td className={settingsListTableCellClassName}>
+        <div
+          className="truncate text-content-2"
+          title={event.actor_email ?? undefined}
+        >
+          {event.actor_email ?? "-"}
+        </div>
+        {event.actor_role && (
+          <div className="text-xs text-muted capitalize">
+            {event.actor_role === "superadmin"
+              ? t(I18nKey.ORG$ROLE_SUPERADMIN)
+              : event.actor_role}
+          </div>
+        )}
+      </td>
+      <td className={settingsListTableCellClassName}>
+        <div className="truncate text-content-2">
+          {actionLabel ? t(actionLabel) : event.action}
+        </div>
+        {event.outcome !== "success" && (
+          <span
+            data-testid="audit-event-outcome"
+            className="mt-1 inline-block rounded-md bg-red-500/15 px-2 py-0.5 text-xs font-medium text-red-400 capitalize"
+          >
+            {event.outcome}
+          </span>
+        )}
+        {changeSummary && (
+          <div className="truncate text-xs text-muted" title={changeSummary}>
+            {changeSummary}
+          </div>
+        )}
+      </td>
+      <td className={cellClassName} title={event.target_name ?? undefined}>
+        {event.target_name ?? "-"}
+      </td>
+      {showOrganization && (
+        <td className={cellClassName} title={organization ?? undefined}>
+          {event.org_id ? (
+            organization
+          ) : (
+            <span
+              data-testid="audit-event-instance"
+              className="rounded-md border border-[var(--oh-border)] px-2 py-0.5 text-xs font-medium"
+            >
+              {t(I18nKey.AUDIT_LOG$INSTANCE)}
+            </span>
+          )}
+        </td>
+      )}
+      <td className={cellClassName}>{event.ip ?? "-"}</td>
+    </tr>
+  );
+}
+
+interface AuditEventListProps {
+  /** The pages loaded so far, from either audit events hook. */
+  query: UseInfiniteQueryResult<InfiniteData<AuditEventPage>, Error>;
+  /** Add the Organization column, for a list that spans organizations. */
+  showOrganization?: boolean;
+}
+
+/** Audit events, newest first. A row opens the whole event. */
+export function AuditEventList({
+  query,
+  showOrganization = false,
+}: AuditEventListProps) {
+  const { t } = useTranslation();
+  const [selectedEvent, setSelectedEvent] = React.useState<AuditEvent | null>(
+    null,
+  );
+  const {
+    data,
+    isLoading,
+    isError,
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+  } = query;
+
+  const columns = showOrganization ? COLUMNS_WITH_ORGANIZATION : COLUMNS;
+  const events = data?.pages.flatMap((page) => page.items) ?? [];
+  const selectedActionLabel =
+    selectedEvent && ACTION_LABELS[selectedEvent.action];
+
+  return (
+    <>
+      <div
+        className={cn(
+          settingsListContainerClassName,
+          settingsListScrollFadeFromClassName,
+        )}
+      >
+        {isLoading && (
+          <div className="flex items-center justify-center p-8 text-muted">
+            {t(I18nKey.HOME$LOADING)}
+          </div>
+        )}
+
+        {isError && (
+          <div
+            data-testid="audit-log-error"
+            className="flex items-center justify-center p-8 text-muted"
+          >
+            {t(I18nKey.AUDIT_LOG$LOAD_ERROR)}
+          </div>
+        )}
+
+        {data && events.length === 0 && (
+          <div
+            data-testid="audit-log-empty"
+            className="flex items-center justify-center p-8 text-muted"
+          >
+            {t(I18nKey.AUDIT_LOG$EMPTY)}
+          </div>
+        )}
+
+        {events.length > 0 && (
+          <HorizontalScrollFade>
+            <table
+              className="w-full table-fixed"
+              style={settingsListTableMinWidthStyle(columns.length + 1)}
+            >
+              <thead className={settingsListTableHeadClassName}>
+                <tr>
+                  {columns.map((column) => (
+                    <th
+                      key={column.label}
+                      className={cn(
+                        settingsListTableHeaderCellClassName,
+                        column.className,
+                      )}
+                    >
+                      {t(column.label)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {events.map((event) => (
+                  <AuditEventRow
+                    key={event.event_id}
+                    event={event}
+                    showOrganization={showOrganization}
+                    onSelect={() => setSelectedEvent(event)}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </HorizontalScrollFade>
+        )}
+      </div>
+
+      {hasNextPage && (
+        <BrandButton
+          testId="audit-log-load-more"
+          type="button"
+          variant="secondary"
+          className="self-end"
+          isDisabled={isFetchingNextPage}
+          onClick={() => fetchNextPage()}
+        >
+          {t(I18nKey.AUDIT_LOG$LOAD_MORE)}
+        </BrandButton>
+      )}
+
+      {selectedEvent && (
+        <AuditEventDrawer
+          event={selectedEvent}
+          title={
+            selectedActionLabel ? t(selectedActionLabel) : selectedEvent.action
+          }
+          onClose={() => setSelectedEvent(null)}
+        />
+      )}
+    </>
+  );
+}

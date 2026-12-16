@@ -172,6 +172,22 @@ describe("Audit log route", () => {
     ["org.deleted", "AUDIT_LOG$ACTION_ORG_DELETED"],
     ["org.git_claim.added", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_ADDED"],
     ["org.git_claim.removed", "AUDIT_LOG$ACTION_ORG_GIT_CLAIM_REMOVED"],
+    [
+      "instance.proxy_allowlist.created",
+      "AUDIT_LOG$ACTION_PROXY_ALLOWLIST_CREATED",
+    ],
+    [
+      "instance.proxy_allowlist.updated",
+      "AUDIT_LOG$ACTION_PROXY_ALLOWLIST_UPDATED",
+    ],
+    [
+      "instance.proxy_allowlist.deleted",
+      "AUDIT_LOG$ACTION_PROXY_ALLOWLIST_DELETED",
+    ],
+    [
+      "instance.audit_log_retention.updated",
+      "AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED",
+    ],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
@@ -186,16 +202,14 @@ describe("Audit log route", () => {
 
   it("shows the name of an action it has no label for", async () => {
     // Arrange
-    serveEvents([auditEvent({ action: "instance.proxy_allowlist.created" })]);
+    serveEvents([auditEvent({ action: "example.action.without_a_label" })]);
 
     // Act
     renderPage();
 
     // Assert
     const row = within(await screen.findByTestId("audit-event-row"));
-    expect(
-      row.getByText("instance.proxy_allowlist.created"),
-    ).toBeInTheDocument();
+    expect(row.getByText("example.action.without_a_label")).toBeInTheDocument();
   });
 
   it("marks an attempt that was denied or failed", async () => {
@@ -318,6 +332,25 @@ describe("Audit log route", () => {
     expect(drawer.getByText("event-1")).toBeInTheDocument();
     expect(
       drawer.getByText("4f2a91c0d7e84b1f9a3c5e6b7d8f0a12"),
+    ).toBeInTheDocument();
+  });
+
+  it("names the role of a Super Admin, in the row and in the whole event", async () => {
+    // Arrange
+    serveEvents([auditEvent({ actor_role: "superadmin" })]);
+    const user = userEvent.setup();
+    renderPage();
+    const row = await screen.findByTestId("audit-event-row");
+
+    // Act
+    await user.click(row);
+
+    // Assert
+    expect(within(row).getByText("ORG$ROLE_SUPERADMIN")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("audit-event-drawer")).getByText(
+        "ORG$ROLE_SUPERADMIN",
+      ),
     ).toBeInTheDocument();
   });
 

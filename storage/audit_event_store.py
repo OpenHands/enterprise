@@ -49,6 +49,39 @@ class AuditEventStore:
             return result.scalars().all()
 
     @staticmethod
+    async def list_for_instance(
+        before_id: int | None,
+        limit: int,
+        *,
+        org_id: UUID | None = None,
+        instance_only: bool = False,
+        action: str | None = None,
+        actor_role: str | None = None,
+    ) -> Sequence[AuditEvent]:
+        """Events of every organization and of none, newest first, older than
+        ``before_id``.
+
+        ``instance_only`` keeps the events with no organization, and ``org_id``
+        those of one organization. ``action`` and ``actor_role`` match exactly.
+        """
+        query = select(AuditEvent)
+        if instance_only:
+            query = query.where(AuditEvent.org_id.is_(None))
+        elif org_id is not None:
+            query = query.where(AuditEvent.org_id == org_id)
+        if action:
+            query = query.where(AuditEvent.action == action)
+        if actor_role:
+            query = query.where(AuditEvent.actor_role == actor_role)
+        if before_id is not None:
+            query = query.where(AuditEvent.id < before_id)
+        async with a_session_maker() as session:
+            result = await session.execute(
+                query.order_by(AuditEvent.id.desc()).limit(limit)
+            )
+            return result.scalars().all()
+
+    @staticmethod
     async def purge_before(cutoff: datetime) -> int:
         """Delete the events older than ``cutoff`` and return how many.
 
