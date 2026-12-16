@@ -758,16 +758,6 @@ async def _resolve_user_context(user_id: str | None) -> AuthUserContext:
     return AuthUserContext(user_auth=user_auth)
 
 
-def _is_unscoped_secret_lookup_token(payload: dict[str, Any]) -> bool:
-    # Org-bound references were never minted without an audience.
-    return (
-        'user_id' in payload
-        and ('provider_type' in payload or 'oauth_provider_id' in payload)
-        and 'org_id' not in payload
-        and 'secret_name' not in payload
-    )
-
-
 def _is_scoped_org_reference(payload: dict[str, Any]) -> bool:
     """An org-bound reference names its audience and expires."""
     return payload.get('aud') == JwtAudience.SECRET_LOOKUP.value and isinstance(
@@ -1045,8 +1035,6 @@ async def get_secret(
             payload = jwt_service.verify_jws_token(
                 access_token,
                 audience=JwtAudience.SECRET_LOOKUP,
-                # TODO(OHE-3812): remove after 2026-12-15, see JwtService.verify_jws_token.
-                accept_unscoped=_is_unscoped_secret_lookup_token,
             )
         except ValueError as exc:
             # Malformed token, or signed by a key that has since been rotated out.

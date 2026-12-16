@@ -1520,22 +1520,20 @@ def test_slack_oauth_state_rejects_a_token_for_another_audience():
         slack_routes.verify_slack_oauth_state(jwt_service, session_cookie)
 
 
-@pytest.mark.parametrize(
-    'claims, accepted',
-    [({'slack_user_id': 'U1', 'team_id': 'T1'}, True), ({'user_id': 'u'}, False)],
-)
-def test_slack_oauth_state_minted_before_audiences(claims, accepted):
+def test_slack_oauth_state_without_an_audience_is_rejected():
     import jwt
 
     from server.routes.integration import slack as slack_routes
-    from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
     jwt_service = _slack_state_jwt_service()
-    state = mint_unscoped_jws_token(jwt_service, claims)
+    key_id = jwt_service.default_key_id
+    secret = jwt_service.get_key(key_id).key.get_secret_value()
+    state = jwt.encode(
+        {'slack_user_id': 'U1', 'team_id': 'T1'},
+        secret,
+        algorithm='HS256',
+        headers={'kid': key_id},
+    )
 
-    if accepted:
-        payload = slack_routes.verify_slack_oauth_state(jwt_service, state)
-        assert payload['slack_user_id'] == 'U1'
-    else:
-        with pytest.raises(jwt.InvalidTokenError):
-            slack_routes.verify_slack_oauth_state(jwt_service, state)
+    with pytest.raises(jwt.InvalidTokenError):
+        slack_routes.verify_slack_oauth_state(jwt_service, state)
