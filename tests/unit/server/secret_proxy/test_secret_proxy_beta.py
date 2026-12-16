@@ -9,6 +9,7 @@ against the test database; only the proxy's management API is stood in for.
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -309,7 +310,11 @@ async def test_disabling_through_the_super_admin_switch_closes_the_window(
 
     # Act: what the Instance page toggle sends.
     await update_flag(
-        SECRET_PROXY_FLAG, UpdateFlagRequest(enabled=False), response, 'admin'
+        MagicMock(),
+        SECRET_PROXY_FLAG,
+        UpdateFlagRequest(enabled=False),
+        response,
+        'admin',
     )
 
     # Assert

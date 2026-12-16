@@ -79,6 +79,38 @@ const ACTION_LABELS: Record<string, I18nKey> = {
   "auth.login.failed": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED,
   "auth.logout": I18nKey.AUDIT_LOG$ACTION_AUTH_LOGOUT,
   "auth.password.set": I18nKey.AUDIT_LOG$ACTION_AUTH_PASSWORD_SET,
+  "user.created": I18nKey.AUDIT_LOG$ACTION_USER_CREATED,
+  "user.enabled": I18nKey.AUDIT_LOG$ACTION_USER_ENABLED,
+  "user.disabled": I18nKey.AUDIT_LOG$ACTION_USER_DISABLED,
+  "user.deleted": I18nKey.AUDIT_LOG$ACTION_USER_DELETED,
+  "user.signup_link.created": I18nKey.AUDIT_LOG$ACTION_USER_SIGNUP_LINK_CREATED,
+  "instance.super_admin.granted": I18nKey.AUDIT_LOG$ACTION_SUPER_ADMIN_GRANTED,
+  "instance.super_admin.revoked": I18nKey.AUDIT_LOG$ACTION_SUPER_ADMIN_REVOKED,
+  "org.status_changed": I18nKey.AUDIT_LOG$ACTION_ORG_STATUS_CHANGED,
+  "org.member.added": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_ADDED,
+  "org.member.status_changed":
+    I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_STATUS_CHANGED,
+  "instance.auth_provider.created":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_CREATED,
+  "instance.auth_provider.updated":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_UPDATED,
+  "instance.auth_provider.deleted":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_DELETED,
+  "instance.auth_provider.user_link.updated":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_USER_LINK_UPDATED,
+  "instance.license.saved": I18nKey.AUDIT_LOG$ACTION_LICENSE_SAVED,
+  "instance.settings.updated":
+    I18nKey.AUDIT_LOG$ACTION_INSTANCE_SETTINGS_UPDATED,
+  "instance.feature_flag.created":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_CREATED,
+  "instance.feature_flag.updated":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_UPDATED,
+  "instance.feature_flag.deleted":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_DELETED,
+  "instance.feature_flag.rule.added":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_ADDED,
+  "instance.feature_flag.rule.removed":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_REMOVED,
 };
 
 const cellClassName = cn(

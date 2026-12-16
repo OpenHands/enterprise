@@ -21,7 +21,7 @@ the request body.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -65,6 +65,14 @@ TARGET_ORG = 'org'
 TARGET_ORG_GIT_CLAIM = 'org_git_claim'
 CATEGORY_AUTH = 'auth'
 TARGET_USER = 'user'
+CATEGORY_USER = 'user'
+TARGET_SIGNUP_LINK = 'signup_link'
+CATEGORY_AUTH_PROVIDER = 'auth_provider'
+TARGET_AUTH_PROVIDER = 'auth_provider'
+TARGET_AUTH_PROVIDER_USER_LINK = 'auth_provider_user_link'
+TARGET_LICENSE = 'license'
+CATEGORY_FEATURE_FLAG = 'feature_flag'
+TARGET_FEATURE_FLAG = 'feature_flag'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -110,6 +118,33 @@ AUTH_LOGIN_FAILED = 'auth.login.failed'
 AUTH_LOGOUT = 'auth.logout'
 AUTH_PASSWORD_SET = 'auth.password.set'
 
+USER_CREATED = 'user.created'
+USER_ENABLED = 'user.enabled'
+USER_DISABLED = 'user.disabled'
+USER_DELETED = 'user.deleted'
+USER_SIGNUP_LINK_CREATED = 'user.signup_link.created'
+
+SUPER_ADMIN_GRANTED = 'instance.super_admin.granted'
+SUPER_ADMIN_REVOKED = 'instance.super_admin.revoked'
+
+ORG_STATUS_CHANGED = 'org.status_changed'
+ORG_MEMBER_ADDED = 'org.member.added'
+ORG_MEMBER_STATUS_CHANGED = 'org.member.status_changed'
+
+AUTH_PROVIDER_CREATED = 'instance.auth_provider.created'
+AUTH_PROVIDER_UPDATED = 'instance.auth_provider.updated'
+AUTH_PROVIDER_DELETED = 'instance.auth_provider.deleted'
+AUTH_PROVIDER_USER_LINK_UPDATED = 'instance.auth_provider.user_link.updated'
+
+LICENSE_SAVED = 'instance.license.saved'
+INSTANCE_SETTINGS_UPDATED = 'instance.settings.updated'
+
+FEATURE_FLAG_CREATED = 'instance.feature_flag.created'
+FEATURE_FLAG_UPDATED = 'instance.feature_flag.updated'
+FEATURE_FLAG_DELETED = 'instance.feature_flag.deleted'
+FEATURE_FLAG_RULE_ADDED = 'instance.feature_flag.rule.added'
+FEATURE_FLAG_RULE_REMOVED = 'instance.feature_flag.rule.removed'
+
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
@@ -117,14 +152,67 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
     TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
         {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
     ),
-    TARGET_INSTANCE_SETTING: frozenset({'audit_log_retention_days'}),
+    TARGET_INSTANCE_SETTING: frozenset(
+        {
+            'audit_log_retention_days',
+            'company_name',
+            'max_run_duration',
+            'default_run_duration',
+            'concurrent_sandboxes',
+            'daily_sandbox_quota',
+            'allow_public_skills',
+        }
+    ),
     TARGET_API_KEY: frozenset({'token_role', 'expires_at'}),
     TARGET_SERVICE_ACCOUNT: frozenset(
         {'name', 'provider', 'host', 'github_app_id', 'github_installation_id'}
     ),
-    TARGET_ORG_MEMBER: frozenset({'role'}),
+    TARGET_ORG_MEMBER: frozenset({'role', 'status'}),
     TARGET_ORG_INVITATION: frozenset({'role'}),
-    TARGET_ORG: frozenset({'name', 'contact_name', 'contact_email', 'owner'}),
+    TARGET_ORG: frozenset({'name', 'contact_name', 'contact_email', 'owner', 'status'}),
+    TARGET_SIGNUP_LINK: frozenset({'role', 'expires_at'}),
+    # A provider's secrets, certificates, icon and mappings are not listed.
+    TARGET_AUTH_PROVIDER: frozenset(
+        {
+            'title',
+            'kind',
+            'is_idp',
+            'color',
+            'enabled',
+            'allow_registration',
+            'allow_match_by_email',
+            'details.provider_type',
+            'details.client_id',
+            'details.authorization_url',
+            'details.token_url',
+            'details.userinfo_url',
+            'details.scopes',
+            'details.permitted_drift_seconds',
+            'details.legacy_keycloak_git_provider_id',
+            'details.named_secret',
+            'details.permitted_email_patterns',
+            'details.metadata_url',
+            'details.idp_entity_id',
+            'details.sso_url',
+            'details.sso_binding',
+            'details.slo_url',
+            'details.name_id_format',
+        }
+    ),
+    TARGET_AUTH_PROVIDER_USER_LINK: frozenset({'user_id'}),
+    TARGET_LICENSE: frozenset({'kind'}),
+    TARGET_FEATURE_FLAG: frozenset(
+        {
+            'description',
+            'enabled',
+            'effect',
+            'user_id',
+            'org_id',
+            'email_pattern',
+            'percentage',
+            'priority',
+        }
+    ),
 }
 
 _AUTH_METHODS = {AuthType.COOKIE: 'session', AuthType.BEARER: 'api_key'}
@@ -146,6 +234,41 @@ def _sanitize_changes(
         else {'field': change['field']}
         for change in changes
     ]
+
+
+def field_changes(
+    target_type: str,
+    old: Mapping[str, Any] | None,
+    new: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """The fields that differ between two versions of a target, for its event.
+
+    ``old`` is ``None`` for a target that was created, ``new`` for one that was
+    deleted. A field listed in ``_VALUE_FIELDS`` carries its old and new value.
+    Any other field is listed by name only: its values are compared here and
+    dropped, so a credential can be passed as it is stored.
+    """
+    old, new = old or {}, new or {}
+    value_fields = _VALUE_FIELDS.get(target_type, frozenset())
+    return [
+        {'field': field, 'old': old.get(field), 'new': new.get(field)}
+        if field in value_fields
+        else {'field': field}
+        for field in sorted(old.keys() | new.keys())
+        if old.get(field) != new.get(field)
+    ]
+
+
+async def audit_snapshot[T](read: Awaitable[T]) -> T | None:
+    """Read a value an audit event needs, such as one from before the change.
+
+    Runs only for the audit log, so it must not fail the request.
+    """
+    try:
+        return await read
+    except Exception:
+        logger.exception('audit_snapshot_failed')
+        return None
 
 
 async def record_audit_event(

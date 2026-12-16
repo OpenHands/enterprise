@@ -139,6 +139,15 @@ from server.routes.org_invitation_models import (
 from server.services.audit_service import (
     AUTH_LOGIN_SUCCEEDED,
     AUTH_PASSWORD_SET,
+    CATEGORY_AUTH,
+    CATEGORY_INSTANCE,
+    CATEGORY_USER,
+    SUPER_ADMIN_GRANTED,
+    TARGET_SIGNUP_LINK,
+    TARGET_USER,
+    USER_CREATED,
+    USER_SIGNUP_LINK_CREATED,
+    record_audit_event,
     record_auth_event,
     record_default_org_change,
     record_invitation_accepted,
@@ -777,6 +786,31 @@ async def idp_login(
     )
 
 
+async def _record_account_event(
+    request: Request,
+    action: str,
+    category: str,
+    user: User,
+    actor_id: str | None = None,
+) -> None:
+    """Record an instance-wide audit event about ``user``'s account.
+
+    ``actor_id`` is the Super Admin who made the request. Without one, the
+    user is signing up and is the actor of their own event.
+    """
+    await record_audit_event(
+        request,
+        user_id=actor_id or str(user.id),
+        org_id=None,
+        action=action,
+        category=category,
+        target_type=TARGET_USER,
+        target_id=str(user.id),
+        target_name=user.email or str(user.id),
+        signing_in=None if actor_id else user,
+    )
+
+
 @idp_router.post(f'/{IDP_SIGNUP_PATH}')
 async def idp_signup(
     request: Request,
@@ -907,6 +941,16 @@ async def idp_signup(
             )
         await _set_password_hash(str(user.id), hashed)
         is_new_user = True
+
+    if is_new_user:
+        await _record_account_event(request, USER_CREATED, CATEGORY_USER, user)
+    if user.role_id is not None and (
+        existing is None or existing.role_id != user.role_id
+    ):
+        # The first user of an install, or a claimed account, became super admin.
+        await _record_account_event(
+            request, SUPER_ADMIN_GRANTED, CATEGORY_INSTANCE, user
+        )
 
     return await _complete_idp_login(
         request=request,
@@ -1161,12 +1205,18 @@ async def idp_invite_accept(
             'credential_was_reset': credential_was_reset,
         },
     )
+    if is_new_user:
+        await _record_account_event(request, USER_CREATED, CATEGORY_USER, user)
 
     if link.role == _SIGNUP_LINK_ROLE_SUPERADMIN:
         # Validated at mint time (``create_signup_link``) to never be paired
         # with an ``org_id`` -- granting the instance-level super-admin role
         # is itself the whole point of this branch, not an org membership.
-        await UserStore.grant_super_admin(str(user.id))
+        granted = await UserStore.grant_super_admin(str(user.id))
+        if granted is not None and granted.role_id != user.role_id:
+            await _record_account_event(
+                request, SUPER_ADMIN_GRANTED, CATEGORY_INSTANCE, user
+            )
         logger.info(
             'idp:signup_link_granted_super_admin', extra={'user_id': str(user.id)}
         )
@@ -1422,6 +1472,21 @@ def _idp_invite_router() -> APIRouter:
         url = f'{web_url}/oauth/{IDP_INVITE_PATH}?{urlencode({"token": token})}'
         await _record_signup_link_minted(email_str)
 
+        # The link is a credential: the event never holds its URL or token.
+        await record_audit_event(
+            request,
+            user_id=user_id,
+            org_id=body.org_id,
+            action=USER_SIGNUP_LINK_CREATED,
+            category=CATEGORY_USER,
+            target_type=TARGET_SIGNUP_LINK,
+            target_id=None,
+            target_name=email_str,
+            changes=[
+                {'field': 'role', 'old': None, 'new': body.role},
+                {'field': 'expires_at', 'old': None, 'new': expires_at.isoformat()},
+            ],
+        )
         logger.info(
             'idp:signup_link_created',
             extra={
@@ -1487,6 +1552,14 @@ def _idp_invite_router() -> APIRouter:
 
         if not result.created:
             response.status_code = status.HTTP_200_OK
+        action, category = (
+            (USER_CREATED, CATEGORY_USER)
+            if result.created
+            else (AUTH_PASSWORD_SET, CATEGORY_AUTH)
+        )
+        await _record_account_event(
+            request, action, category, result.user, actor_id=user_id
+        )
         logger.info(
             'idp:integrated_user_saved',
             extra={

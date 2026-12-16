@@ -28,6 +28,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.orm import joinedload
 
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -48,7 +49,17 @@ from server.routes.admin_pagination import (
     page_meta,
     parse_page_offset,
 )
-from server.routes.admin_users import _operate
+from server.routes.admin_users import _operate, _record_lifecycle
+from server.services.audit_service import (
+    CATEGORY_INSTANCE,
+    SUPER_ADMIN_GRANTED,
+    SUPER_ADMIN_REVOKED,
+    TARGET_USER,
+    USER_DELETED,
+    audit_snapshot,
+    record_audit_event,
+)
+from storage.database import a_session_maker
 from storage.user import User
 from storage.user_store import SuperAdminRevokeResult, UserStore
 
@@ -132,6 +143,36 @@ def _to_response(user) -> SuperAdminResponse:
     return SuperAdminResponse(user_id=str(user.id), email=user.email)
 
 
+def _is_super_admin(user: User | None) -> bool:
+    return (
+        user is not None
+        and user.role is not None
+        and user.role.name == RoleName.ADMIN.value
+    )
+
+
+async def _find_user(user_id: UUID) -> User | None:
+    """The user with their super role, read for the audit log."""
+    async with a_session_maker() as session:
+        return await session.get(User, user_id, options=[joinedload(User.role)])
+
+
+async def _audit(
+    request: Request, user_id: str, action: str, target_id: str, email: str | None
+) -> None:
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        # Instance-wide: the super role belongs to no organization.
+        org_id=None,
+        action=action,
+        category=CATEGORY_INSTANCE,
+        target_type=TARGET_USER,
+        target_id=target_id,
+        target_name=email or target_id,
+    )
+
+
 class SuperAdminStatusResponse(BaseModel):
     """Whether the authenticated caller holds the instance-level super-admin role."""
 
@@ -195,6 +236,7 @@ async def list_super_admins(
     status_code=status.HTTP_201_CREATED,
 )
 async def grant_super_admin(
+    request: Request,
     body: GrantSuperAdminRequest,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> SuperAdminResponse:
@@ -220,6 +262,8 @@ async def grant_super_admin(
         target_user_id = body.user_id  # type: ignore[assignment]
 
     try:
+        # Read first: a grant to a current super admin records nothing.
+        previous = await audit_snapshot(_find_user(UUID(target_user_id)))
         user = await UserStore.grant_super_admin(target_user_id)
     except ValueError as exc:
         # Malformed user_id (not a UUID) or missing seeded admin role.
@@ -232,6 +276,10 @@ async def grant_super_admin(
             status_code=status.HTTP_404_NOT_FOUND, detail='User not found'
         )
 
+    if not _is_super_admin(previous):
+        await _audit(
+            request, caller_user_id, SUPER_ADMIN_GRANTED, target_user_id, user.email
+        )
     logger.info(
         'super_admins:grant',
         extra={'caller_user_id': caller_user_id, 'target_user_id': target_user_id},
@@ -241,6 +289,7 @@ async def grant_super_admin(
 
 @super_admin_router.delete('/{user_id}', response_model=SuperAdminResponse)
 async def revoke_super_admin(
+    request: Request,
     user_id: str,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> SuperAdminResponse:
@@ -282,6 +331,14 @@ async def revoke_super_admin(
             detail='Cannot remove the last remaining super admin',
         )
 
+    target = await audit_snapshot(_find_user(UUID(user_id)))
+    await _audit(
+        request,
+        caller_user_id,
+        SUPER_ADMIN_REVOKED,
+        user_id,
+        target.email if target else None,
+    )
     logger.info(
         'super_admins:revoke',
         extra={'caller_user_id': caller_user_id, 'target_user_id': user_id},
@@ -387,8 +444,12 @@ async def count_all_users(
 
 @admin_users_router.delete('/{user_id}', status_code=status.HTTP_204_NO_CONTENT)
 async def delete_user(
+    request: Request,
     user_id: UUID,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> None:
     """Delete an account after transferring shared resources and removing its personal workspace."""
-    await _operate(user_id, 'delete_user', caller_user_id)
+    result = await _operate(user_id, 'delete_user', caller_user_id)
+    await _record_lifecycle(
+        request, caller_user_id, USER_DELETED, result.user_id, result.email
+    )

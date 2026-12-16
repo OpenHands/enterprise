@@ -227,6 +227,15 @@ def _patch_complete_login():
     )
 
 
+def _patch_audit_log():
+    """Replace the recorder the IDP routes write audit events with."""
+    return patch('server.routes.idp.record_audit_event', new_callable=AsyncMock)
+
+
+def _recorded_actions(mock_record) -> list[str]:
+    return [recorded.kwargs['action'] for recorded in mock_record.await_args_list]
+
+
 def _post_invite(client, token: str, password: str = 'password123'):
     return client.post(
         f'/oauth/{IDP_INVITE_PATH}',
@@ -977,6 +986,99 @@ class TestIdpSignup:
 
         # Assert: the completed login records the password with the sign-in.
         assert mock_complete.call_args.kwargs['password_set'] is True
+
+    def test_a_new_first_admin_is_recorded_in_the_audit_log(self, client):
+        # Arrange: the first user of an install is created with the super role.
+        user = _mock_user(user_id=derive_idp_user_id('dev@example.com'))
+        user.role_id = 2
+        with (
+            _available(has_password_super_admin=False),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_email',
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                'server.routes.idp.UserStore.create_user',
+                new_callable=AsyncMock,
+                return_value=user,
+            ),
+            patch('server.routes.idp._set_password_hash', new_callable=AsyncMock),
+            _patch_audit_log() as mock_record,
+            _patch_complete_login() as mock_complete,
+        ):
+            mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+            # Act
+            client.post(
+                f'/oauth/{IDP_SIGNUP_PATH}',
+                data={
+                    'email': 'dev@example.com',
+                    'password': 'password123',
+                    'confirm_password': 'password123',
+                },
+                follow_redirects=False,
+            )
+
+        # Assert: nobody is signed in yet, so the new user is the actor.
+        assert _recorded_actions(mock_record) == [
+            'user.created',
+            'instance.super_admin.granted',
+        ]
+        for recorded in mock_record.await_args_list:
+            assert recorded.kwargs['signing_in'] is user
+            assert recorded.kwargs['org_id'] is None
+            assert recorded.kwargs['target_name'] == 'dev@example.com'
+
+    @pytest.mark.parametrize(
+        ('role_before', 'recorded'),
+        [(None, ['instance.super_admin.granted']), (2, [])],
+        ids=['granted_now', 'already_super_admin'],
+    )
+    def test_claiming_an_account_records_the_super_admin_grant_only_when_it_is_new(
+        self, client, role_before, recorded
+    ):
+        # Arrange
+        existing = _mock_user(email='dev@example.com', password_hash=None)
+        existing.role_id = role_before
+        granted = _mock_user(email='dev@example.com', password_hash=None)
+        granted.role_id = 2
+        with (
+            _available(has_password_super_admin=False),
+            patch(
+                'server.routes.idp.UserStore.get_user_by_id',
+                new_callable=AsyncMock,
+                return_value=existing,
+            ),
+            patch('server.routes.idp._set_password_hash', new_callable=AsyncMock),
+            patch(
+                'server.routes.idp.UserStore.grant_super_admin',
+                new_callable=AsyncMock,
+                return_value=granted,
+            ),
+            _patch_audit_log() as mock_record,
+            _patch_complete_login() as mock_complete,
+        ):
+            mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+            # Act
+            client.post(
+                f'/oauth/{IDP_SIGNUP_PATH}',
+                data={
+                    'email': 'dev@example.com',
+                    'password': 'password123',
+                    'confirm_password': 'password123',
+                },
+                follow_redirects=False,
+            )
+
+        # Assert
+        assert _recorded_actions(mock_record) == recorded
 
     def test_create_user_failure_returns_500(self, client):
         with (
@@ -2763,6 +2865,52 @@ class TestIdpInviteAccept:
         # Does not grant the super-admin role -- ordinary invited user.
         assert mock_complete.call_args.kwargs['email'] == 'invitee@example.com'
 
+    def test_a_new_account_from_a_sign_up_link_is_recorded(self, client, jwt_svc):
+        # Arrange
+        user = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+        )
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_email',
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.create_user',
+                    new_callable=AsyncMock,
+                    return_value=user,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                _patch_audit_log() as mock_record,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+                # Act
+                _post_invite(client, token)
+
+        # Assert: the invited person is the actor of their own event.
+        assert _recorded_actions(mock_record) == ['user.created']
+        recorded = mock_record.await_args.kwargs
+        assert recorded['signing_in'] is user
+        assert (recorded['target_id'], recorded['target_name']) == (
+            str(user.id),
+            'invitee@example.com',
+        )
+
     def test_replay_is_refused_and_does_not_reset_the_password(self, client, jwt_svc):
         """Use the same token twice: the first POST creates the account and
         sets its password; the second is refused and changes nothing."""
@@ -3537,6 +3685,50 @@ class TestCreateSignupLink:
         assert link.email == 'invitee@example.com'
         assert link.org_id is None
 
+    def test_a_minted_link_is_recorded_without_its_token(self, app, client, jwt_svc):
+        # Arrange
+        org_id = uuid.uuid4()
+        with (
+            _available(),
+            _authenticated_as(app, 'admin-1'),
+            _superadmin(),
+            _patch_jwt_service(jwt_svc),
+            patch(
+                'server.routes.idp.OrgStore.get_org_by_id',
+                new_callable=AsyncMock,
+                return_value=MagicMock(),
+            ),
+            _patch_audit_log() as mock_record,
+        ):
+            # Act
+            response = client.post(
+                '/api/idp/signup-links',
+                json={
+                    'email': 'Invitee@Example.COM',
+                    'org_id': str(org_id),
+                    'role': 'admin',
+                },
+            )
+
+        # Assert: recorded in the link's org, with the role and the expiry.
+        body = response.json()
+        recorded = mock_record.await_args.kwargs
+        assert (recorded['action'], recorded['user_id'], recorded['org_id']) == (
+            'user.signup_link.created',
+            'admin-1',
+            org_id,
+        )
+        assert recorded['target_name'] == 'invitee@example.com'
+        role, expires_at = recorded['changes']
+        assert role == {'field': 'role', 'old': None, 'new': 'admin'}
+        assert expires_at['field'] == 'expires_at'
+        assert datetime.fromisoformat(expires_at['new']) == datetime.fromisoformat(
+            body['expires_at']
+        )
+        # The link is a credential.
+        token = parse_qs(urlparse(body['url']).query)['token'][0]
+        assert token not in str(mock_record.await_args)
+
     def test_mints_link_with_org_id(self, app, client, jwt_svc):
         org_id = uuid.uuid4()
         with (
@@ -3872,6 +4064,46 @@ class TestInviteAcceptRole:
         mock_grant.assert_awaited_once_with(str(existing.id))
         mock_get_member.assert_not_awaited()
         mock_add.assert_not_awaited()
+
+    def test_a_super_admin_link_records_the_grant(self, client, jwt_svc):
+        # Arrange
+        existing = _mock_user(
+            user_id=derive_idp_user_id('invitee@example.com'),
+            email='invitee@example.com',
+            password_hash=None,
+        )
+        existing.role_id = None
+        granted = _mock_user(user_id=str(existing.id), email='invitee@example.com')
+        granted.role_id = 2
+        with _patch_jwt_service(jwt_svc):
+            token = _signup_token('invitee@example.com', role='superadmin')
+            with (
+                _available(),
+                patch(
+                    'server.routes.idp.UserStore.get_user_by_id',
+                    new_callable=AsyncMock,
+                    return_value=existing,
+                ),
+                patch(
+                    'server.routes.idp._set_password_hash_if_unchanged',
+                    new_callable=AsyncMock,
+                ),
+                patch(
+                    'server.routes.idp.UserStore.grant_super_admin',
+                    new_callable=AsyncMock,
+                    return_value=granted,
+                ),
+                _patch_audit_log() as mock_record,
+                _patch_complete_login() as mock_complete,
+            ):
+                mock_complete.return_value = RedirectResponse('/', status_code=302)
+
+                # Act
+                _post_invite(client, token)
+
+        # Assert
+        assert _recorded_actions(mock_record) == ['instance.super_admin.granted']
+        assert mock_record.await_args.kwargs['target_name'] == 'invitee@example.com'
 
     def test_org_role_is_passed_through_to_ensure_org_membership(self, client, jwt_svc):
         org_id = uuid.uuid4()
@@ -4718,6 +4950,45 @@ class TestCreatePasswordUser:
         assert response.status_code == 200
         assert response.json()['created'] is False
         assert mock_create.call_args.kwargs['reset_existing'] is True
+
+    @pytest.mark.parametrize(
+        ('created', 'action'),
+        [(True, 'user.created'), (False, 'auth.password.set')],
+        ids=['new_account', 'existing_account'],
+    )
+    def test_a_password_user_is_recorded_without_the_password(
+        self, app, client, created, action
+    ):
+        # Arrange
+        user = _mock_user(email='invitee@example.com')
+        result = MagicMock(user=user, created=created, credential_was_reset=not created)
+        with (
+            _available(),
+            _authenticated_as(app, 'admin-1'),
+            _superadmin(),
+            patch(
+                'server.routes.idp.create_or_update_integrated_idp_password_user',
+                new_callable=AsyncMock,
+                return_value=result,
+            ),
+            _patch_audit_log() as mock_record,
+        ):
+            # Act
+            self._post(client, reset=not created)
+
+        # Assert: the Super Admin is the actor and the account is the target.
+        recorded = mock_record.await_args.kwargs
+        assert (recorded['action'], recorded['user_id'], recorded['org_id']) == (
+            action,
+            'admin-1',
+            None,
+        )
+        assert (recorded['target_id'], recorded['target_name']) == (
+            str(user.id),
+            'invitee@example.com',
+        )
+        assert recorded['signing_in'] is None
+        assert 'password123' not in str(mock_record.await_args)
 
     def test_conflict_when_existing_user_requires_explicit_reset(self, app, client):
         with (

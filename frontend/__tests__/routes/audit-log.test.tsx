@@ -176,6 +176,45 @@ describe("Audit log route", () => {
     ["auth.login.failed", "AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED"],
     ["auth.logout", "AUDIT_LOG$ACTION_AUTH_LOGOUT"],
     ["auth.password.set", "AUDIT_LOG$ACTION_AUTH_PASSWORD_SET"],
+    ["user.created", "AUDIT_LOG$ACTION_USER_CREATED"],
+    ["user.enabled", "AUDIT_LOG$ACTION_USER_ENABLED"],
+    ["user.disabled", "AUDIT_LOG$ACTION_USER_DISABLED"],
+    ["user.deleted", "AUDIT_LOG$ACTION_USER_DELETED"],
+    ["user.signup_link.created", "AUDIT_LOG$ACTION_USER_SIGNUP_LINK_CREATED"],
+    ["instance.super_admin.granted", "AUDIT_LOG$ACTION_SUPER_ADMIN_GRANTED"],
+    ["instance.super_admin.revoked", "AUDIT_LOG$ACTION_SUPER_ADMIN_REVOKED"],
+    ["org.status_changed", "AUDIT_LOG$ACTION_ORG_STATUS_CHANGED"],
+    ["org.member.added", "AUDIT_LOG$ACTION_ORG_MEMBER_ADDED"],
+    ["org.member.status_changed", "AUDIT_LOG$ACTION_ORG_MEMBER_STATUS_CHANGED"],
+    [
+      "instance.auth_provider.created",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_CREATED",
+    ],
+    [
+      "instance.auth_provider.updated",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_UPDATED",
+    ],
+    [
+      "instance.auth_provider.deleted",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_DELETED",
+    ],
+    [
+      "instance.auth_provider.user_link.updated",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_USER_LINK_UPDATED",
+    ],
+    ["instance.license.saved", "AUDIT_LOG$ACTION_LICENSE_SAVED"],
+    ["instance.settings.updated", "AUDIT_LOG$ACTION_INSTANCE_SETTINGS_UPDATED"],
+    ["instance.feature_flag.created", "AUDIT_LOG$ACTION_FEATURE_FLAG_CREATED"],
+    ["instance.feature_flag.updated", "AUDIT_LOG$ACTION_FEATURE_FLAG_UPDATED"],
+    ["instance.feature_flag.deleted", "AUDIT_LOG$ACTION_FEATURE_FLAG_DELETED"],
+    [
+      "instance.feature_flag.rule.added",
+      "AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_ADDED",
+    ],
+    [
+      "instance.feature_flag.rule.removed",
+      "AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_REMOVED",
+    ],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
