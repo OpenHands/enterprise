@@ -1,6 +1,9 @@
 """Who may call the LLM gateway admin API (ADR D11 and open question 2).
 
-An org owner or admin, signed in, or using an API key whose access level grants
+Nobody unless CUSTOMER_GATEWAY_ENABLED is on: the API answers 404 to every caller.
+On SaaS every user is the admin of a personal org, so the feature must stay off there.
+
+When on, an org owner or admin, signed in, or using an API key whose access level grants
 ``org:llm_gateway:admin``. Every other credential is refused, even an admin's:
 
 * a full-access API key, because each sandbox holds its owner's
@@ -20,6 +23,7 @@ from openhands.app_server.user_auth import get_user_auth
 from openhands.app_server.user_auth.user_auth import AuthType, UserAuth
 from server.auth.access_levels import LLM_GATEWAY_ADMIN, has_scope
 from server.auth.authorization import Permission, require_permission
+from server.customer_gateway.config import enabled as customer_gateway_enabled
 
 
 def _credential(user_auth: UserAuth) -> str | None:
@@ -34,8 +38,16 @@ def _credential(user_auth: UserAuth) -> str | None:
     return None
 
 
+def _require_enabled() -> None:
+    # Same answer for every caller, so the API is not discoverable while off.
+    if not customer_gateway_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+
 async def require_llm_gateway_admin(
     request: Request,
+    # FastAPI resolves dependencies in order: this runs before the permission check.
+    _: None = Depends(_require_enabled),
     user_id: str = Depends(require_permission(Permission.MANAGE_LLM_GATEWAY)),
 ) -> str:
     """Route dependency for every gateway admin endpoint. Returns the actor to record."""

@@ -39,6 +39,7 @@ from fastapi import Depends, HTTPException, Request, status
 from openhands.app_server.user_auth import get_user_auth, get_user_id
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.constants import ENABLE_SUPER_ADMIN
+from server.customer_gateway.config import enabled as customer_gateway_enabled
 from server.email_validation import ADMIN_EMAIL_DOMAINS
 from storage.org_member_store import OrgMemberStore
 from storage.role import Role
@@ -127,8 +128,9 @@ class Permission(str, Enum):
     VIEW_AUDIT_LOG = 'view_audit_log'
 
     # The org's LLM gateway configuration and member gateway keys (Admin/Owner
-    # only). Not granted to any super role. The admin API also refuses
-    # credentials an agent could hold; see server.llm_gateway.admin_access.
+    # only). Not granted to any super role, and held by no role unless
+    # CUSTOMER_GATEWAY_ENABLED is on. The admin API also refuses credentials an
+    # agent could hold; see server.llm_gateway.admin_access.
     MANAGE_LLM_GATEWAY = 'manage_llm_gateway'
 
     # Instance-level super-role administration: grant/revoke the super-admin
@@ -445,9 +447,12 @@ def get_role_permissions(role_name: str) -> frozenset[Permission]:
     """
     try:
         role_enum = RoleName(role_name)
-        return ROLE_PERMISSIONS.get(role_enum, frozenset())
     except ValueError:
         return frozenset()
+    permissions = ROLE_PERMISSIONS.get(role_enum, frozenset())
+    if not customer_gateway_enabled():
+        permissions = permissions - {Permission.MANAGE_LLM_GATEWAY}
+    return permissions
 
 
 def get_super_role_permissions(role_name: str) -> frozenset[Permission]:

@@ -1,5 +1,6 @@
 """Deployment switch for the opt-in customer gateway. OFF unless CUSTOMER_GATEWAY_ENABLED=true;
-when OFF nothing is mounted and launch/sandbox hooks return before any DB access."""
+when OFF nothing is mounted, launch/sandbox hooks return before any DB access, the admin
+API answers 404 and no role holds ``manage_llm_gateway``."""
 
 import os
 from dataclasses import dataclass
@@ -26,8 +27,14 @@ def env_flag(name: str) -> bool:
     return os.environ.get(name, '').strip().lower() in ('1', 'true')
 
 
+def enabled() -> bool:
+    """The one switch for the feature: the relay, the admin API and the
+    ``manage_llm_gateway`` permission are all off without it."""
+    return env_flag('CUSTOMER_GATEWAY_ENABLED')
+
+
 def get_settings() -> CustomerGatewaySettings | None:
-    if not env_flag('CUSTOMER_GATEWAY_ENABLED'):
+    if not enabled():
         return None
     relay_url = os.environ['CUSTOMER_GATEWAY_RELAY_URL'].rstrip('/')
     if not relay_url.endswith('/v1'):

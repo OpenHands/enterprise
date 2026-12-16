@@ -127,6 +127,9 @@ async def set_member_key(
         raise GatewayAdminError('the key is empty')
     # Before the gateway call, so a key for someone who may not hold one never leaves.
     await CustomerGatewayStore.require_key_holder(org_id, user_id)
+    # The catalogue check and the credential write are separate transactions, so a
+    # concurrent catalogue edit can leave a granted alias that no longer exists. That
+    # is harmless: the relay checks the alias against the catalogue on every call.
     stored = await CustomerGatewayStore.get_org_gateway(org_id)
     if stored is None:
         raise GatewayAdminError(f'no gateway config found for org {org_id}')

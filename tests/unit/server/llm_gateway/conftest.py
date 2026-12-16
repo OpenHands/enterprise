@@ -24,6 +24,12 @@ GATEWAY_CONFIG = {
 GATEWAY_KEY = 'sk-member-0123456789'
 
 
+@pytest.fixture(autouse=True)
+def customer_gateway_enabled(monkeypatch):
+    """The deployment switch is on; flag-off tests delete it."""
+    monkeypatch.setenv('CUSTOMER_GATEWAY_ENABLED', 'true')
+
+
 @pytest.fixture
 def gateway_org(session_maker, async_session_maker, create_org, create_user):
     """An org with an owner, an admin and a member."""

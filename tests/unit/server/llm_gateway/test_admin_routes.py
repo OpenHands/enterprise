@@ -380,6 +380,29 @@ async def test_every_route_refuses_callers_that_may_not_administer(
 
 
 @pytest.mark.parametrize(('method', 'path', 'body'), ROUTES)
+@pytest.mark.parametrize('role', ['owner', 'admin'])
+async def test_with_the_flag_off_every_route_is_404_even_for_a_signed_in_admin(
+    configured, session_maker, monkeypatch, method, path, body, role
+):
+    """On SaaS every user is the admin of a personal org."""
+    org = configured
+    before = _stored(session_maker, org.id).updated_at
+    monkeypatch.delenv('CUSTOMER_GATEWAY_ENABLED')
+
+    response = await _call(
+        org,
+        method,
+        path.format(member=org.member),
+        auth=signed_in(getattr(org, role)),
+        json=body,
+    )
+
+    assert response.status_code == 404, response.text
+    assert _stored(session_maker, org.id).updated_at == before
+    assert _credentials(session_maker, org.id) == []
+
+
+@pytest.mark.parametrize(('method', 'path', 'body'), ROUTES)
 async def test_every_route_refuses_a_sandbox_session_key(
     configured, method, path, body
 ):

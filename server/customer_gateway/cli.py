@@ -1,8 +1,9 @@
 """Operator CLI for the LLM gateway (run inside the app image with its DB/encryption config).
 
-The admin API at /api/organizations/{org_id}/llm-gateway is the supported path. This
-CLI calls the same service (server.llm_gateway.admin_service) and is kept for
-operators. Keys are read from stdin, never argv.
+The admin API at /api/organizations/{org_id}/llm-gateway (on with
+CUSTOMER_GATEWAY_ENABLED) is the supported path. This CLI calls the same service
+(server.llm_gateway.admin_service) and is kept for operators. Keys are read from
+stdin, never argv.
 
   python -m server.customer_gateway.cli set-org --org ORG --profile-file F [--disable]
   python -m server.customer_gateway.cli set-key --org ORG --user USER --models a,b  < key
@@ -28,8 +29,9 @@ from server.llm_gateway import admin_service
 from server.llm_gateway.admin_service import GatewayAdminError
 
 NOTICE = (
-    'Notice: the LLM gateway admin API, /api/organizations/{org_id}/llm-gateway, '
-    'is the supported way to manage the gateway. This CLI calls the same service.'
+    'Notice: with CUSTOMER_GATEWAY_ENABLED on, the LLM gateway admin API, '
+    '/api/organizations/{org_id}/llm-gateway, is the supported way to manage the '
+    'gateway. This CLI calls the same service.'
 )
 
 

@@ -422,6 +422,8 @@ async def create_api_key(
         )
     # The gateway admin API refuses full-access keys because every sandbox holds
     # one; minting an admin-scoped key with such a key would get around that.
+    # Not tied to CUSTOMER_GATEWAY_ENABLED: a key minted while the flag is off
+    # would still work after it is turned on.
     if (
         token_role is not None
         and has_scope(token_role, LLM_GATEWAY_ADMIN)
