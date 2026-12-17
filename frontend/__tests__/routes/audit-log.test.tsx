@@ -228,6 +228,45 @@ describe("Audit log route", () => {
       "instance.audit_log_retention.updated",
       "AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED",
     ],
+    ["user.created", "AUDIT_LOG$ACTION_USER_CREATED"],
+    ["user.enabled", "AUDIT_LOG$ACTION_USER_ENABLED"],
+    ["user.disabled", "AUDIT_LOG$ACTION_USER_DISABLED"],
+    ["user.deleted", "AUDIT_LOG$ACTION_USER_DELETED"],
+    ["user.signup_link.created", "AUDIT_LOG$ACTION_USER_SIGNUP_LINK_CREATED"],
+    ["instance.super_admin.granted", "AUDIT_LOG$ACTION_SUPER_ADMIN_GRANTED"],
+    ["instance.super_admin.revoked", "AUDIT_LOG$ACTION_SUPER_ADMIN_REVOKED"],
+    ["org.status_changed", "AUDIT_LOG$ACTION_ORG_STATUS_CHANGED"],
+    ["org.member.added", "AUDIT_LOG$ACTION_ORG_MEMBER_ADDED"],
+    ["org.member.status_changed", "AUDIT_LOG$ACTION_ORG_MEMBER_STATUS_CHANGED"],
+    [
+      "instance.auth_provider.created",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_CREATED",
+    ],
+    [
+      "instance.auth_provider.updated",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_UPDATED",
+    ],
+    [
+      "instance.auth_provider.deleted",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_DELETED",
+    ],
+    [
+      "instance.auth_provider.user_link.updated",
+      "AUDIT_LOG$ACTION_AUTH_PROVIDER_USER_LINK_UPDATED",
+    ],
+    ["instance.license.saved", "AUDIT_LOG$ACTION_LICENSE_SAVED"],
+    ["instance.settings.updated", "AUDIT_LOG$ACTION_INSTANCE_SETTINGS_UPDATED"],
+    ["instance.feature_flag.created", "AUDIT_LOG$ACTION_FEATURE_FLAG_CREATED"],
+    ["instance.feature_flag.updated", "AUDIT_LOG$ACTION_FEATURE_FLAG_UPDATED"],
+    ["instance.feature_flag.deleted", "AUDIT_LOG$ACTION_FEATURE_FLAG_DELETED"],
+    [
+      "instance.feature_flag.rule.added",
+      "AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_ADDED",
+    ],
+    [
+      "instance.feature_flag.rule.removed",
+      "AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_REMOVED",
+    ],
     ["audit_log.exported", "AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED"],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
@@ -251,6 +290,20 @@ describe("Audit log route", () => {
     // Assert
     const row = within(await screen.findByTestId("audit-event-row"));
     expect(row.getByText("example.action.without_a_label")).toBeInTheDocument();
+  });
+
+  it("shows the whole action label on hover, where a long one is cut off", async () => {
+    // Arrange
+    serveEvents([auditEvent({ action: "org.status_changed" })]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(
+      row.getByText("AUDIT_LOG$ACTION_ORG_STATUS_CHANGED"),
+    ).toHaveAttribute("title", "AUDIT_LOG$ACTION_ORG_STATUS_CHANGED");
   });
 
   it("shows the identity provider of a sign-in", async () => {
@@ -591,6 +644,23 @@ describe("Audit log route", () => {
 
     // Assert
     await waitFor(() => expect(requestedFilters.at(-1)).toEqual(filters));
+  });
+
+  it.each([
+    ["AUDIT_LOG$CATEGORY_USER", "user"],
+    ["AUDIT_LOG$CATEGORY_AUTH_PROVIDER", "auth_provider"],
+    ["AUDIT_LOG$CATEGORY_FEATURE_FLAG", "feature_flag"],
+  ])("narrows the list to the %s category", async (option, category) => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await pickFilter(user, "category", option);
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual({ category }));
   });
 
   it("narrows the list to one member of the organization", async () => {

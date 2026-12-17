@@ -152,6 +152,18 @@ class TestRules:
             assert await FeatureFlagStore.delete_rule(99999) is False
 
     @pytest.mark.asyncio
+    async def test_delete_rule_of_another_flag_returns_false(self, async_session_maker):
+        with patch('storage.feature_flag_store.a_session_maker', async_session_maker):
+            await FeatureFlagStore.create_flag(key='my_flag')
+            await FeatureFlagStore.create_flag(key='other_flag')
+            rule = await FeatureFlagStore.create_rule(
+                flag_key='my_flag', effect=FeatureFlagRuleEffect.INCLUDE
+            )
+            deleted = await FeatureFlagStore.delete_rule(rule.id, flag_key='other_flag')
+            assert deleted is False
+            assert len(await FeatureFlagStore.list_rules('my_flag')) == 1
+
+    @pytest.mark.asyncio
     async def test_delete_flag_cascades_rules(self, async_session_maker):
         with patch('storage.feature_flag_store.a_session_maker', async_session_maker):
             await FeatureFlagStore.create_flag(key='my_flag')
