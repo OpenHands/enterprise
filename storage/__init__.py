@@ -6,6 +6,7 @@ from storage.conversation_work import ConversationWork
 from storage.daily_sandbox_usage import DailySandboxUsage
 from storage.feedback import ConversationFeedback, Feedback
 from storage.github_app_installation import GithubAppInstallation
+from storage.gitlab_relay_lease import GitLabRelayLease
 from storage.gitlab_webhook import GitlabWebhook, WebhookStatus
 from storage.jira_conversation import JiraConversation
 from storage.jira_dc_conversation import JiraDcConversation
@@ -13,6 +14,7 @@ from storage.jira_dc_user import JiraDcUser
 from storage.jira_dc_workspace import JiraDcWorkspace
 from storage.jira_user import JiraUser
 from storage.jira_workspace import JiraWorkspace
+from storage.legal_document_acceptance import LegalDocumentAcceptance
 from storage.linear_conversation import LinearConversation
 from storage.linear_user import LinearUser
 from storage.linear_workspace import LinearWorkspace
@@ -63,6 +65,7 @@ __all__ = [
     'QuotaIncreaseRequest',
     'Feedback',
     'GithubAppInstallation',
+    'GitLabRelayLease',
     'GitlabWebhook',
     'JiraConversation',
     'JiraDcConversation',
@@ -70,6 +73,7 @@ __all__ = [
     'JiraDcWorkspace',
     'JiraUser',
     'JiraWorkspace',
+    'LegalDocumentAcceptance',
     'LinearConversation',
     'LinearUser',
     'LinearWorkspace',

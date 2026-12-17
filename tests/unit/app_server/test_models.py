@@ -121,6 +121,36 @@ def test_app_conversation_start_request_rejects_unusable_sandbox_spec_choices(fi
         AppConversationStartRequest(**fields)
 
 
+@pytest.mark.parametrize(
+    'fields',
+    [
+        {'source_conversation_id': uuid4()},
+        {'sandbox_workspace': 'same'},
+        {
+            'source_conversation_id': uuid4(),
+            'sandbox_workspace': 'new',
+            'sandbox_spec_id': 'large',
+        },
+        {
+            'source_conversation_id': uuid4(),
+            'sandbox_workspace': 'same',
+            'parent_conversation_id': uuid4(),
+        },
+    ],
+    ids=[
+        'without_sandbox_workspace',
+        'without_source_conversation_id',
+        'with_sandbox_spec_id',
+        'with_parent_conversation_id',
+    ],
+)
+def test_app_conversation_start_request_rejects_unusable_source_conversation_choices(
+    fields,
+):
+    with pytest.raises(ValidationError):
+        AppConversationStartRequest(**fields)
+
+
 def test_app_conversation_update_request_includes_title_field():
     """Test that AppConversationUpdateRequest supports updating the title field.
 

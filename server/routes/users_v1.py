@@ -38,6 +38,7 @@ from server.auth.token_manager import TokenManager
 from server.models.user_models import GitOrganizationsResponse, SaasUserInfo
 from storage.agent_profile_resolution import resolve_org_profile_llm
 from storage.auth_provider_details import GIT_PROVIDER_TYPES
+from storage.user_store import UserStore
 
 _logger = logging.getLogger(__name__)
 
@@ -110,6 +111,7 @@ async def get_current_user_saas(
         'owned by the authenticated user.',
     ),
     x_session_api_key: str | None = Header(default=None),
+    sec_gpc: str | None = Header(default=None),
 ) -> SaasUserInfo:
     """Get the current authenticated user with SAAS-specific org info.
 
@@ -119,10 +121,19 @@ async def get_current_user_saas(
     - role: User's role in the organization
     - permissions: List of permission strings for the role
     """
+    if expose_secrets and not _allows_sandbox_credentials(user_context):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            detail='This API key cannot read secret values',
+        )
+
     # Get base user info from the context
     base_user_info = await user_context.get_user_info()
     if base_user_info is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
+
+    if sec_gpc == '1' and base_user_info.id:
+        await UserStore.record_gpc_observed(base_user_info.id)
 
     # Build SAAS user info from base settings
     user_info_data = base_user_info.model_dump(
@@ -227,6 +238,14 @@ async def disconnect_git_provider(
 
     await token_manager.unlink_idp(user_id, provider)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _allows_sandbox_credentials(user_context: UserContext) -> bool:
+    """Whether the caller may hold a sandbox session key, which is what
+    ``expose_secrets`` asks for; see ``UserAuth.allows_sandbox_credentials``."""
+    if isinstance(user_context, AuthUserContext):
+        return user_context.user_auth.allows_sandbox_credentials()
+    return True
 
 
 async def _get_org_info_from_context(user_context: UserContext) -> dict | None:

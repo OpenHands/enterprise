@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import tempfile
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import unquote
 
@@ -33,6 +34,8 @@ _logger = logging.getLogger(__name__)
 # Formats the SDK GET /api/file/archive producer accepts (git-delta | tar.gz);
 # anything else 422s, so validate before issuing the request.
 _ARCHIVE_SUFFIX = {'git-delta': 'patch', 'tar.gz': 'tar.gz'}
+_MANIFEST_SUFFIX = '.manifest.json'
+_TIMESTAMP_FORMAT = '%Y%m%dT%H%M%SZ'
 
 _REPO_METADATA_HEADERS = {
     'repo_remote': 'X-Archive-Repo-Remote',
@@ -162,6 +165,41 @@ def _archive_store_type() -> str:
 def _get_archive_file_store() -> FileStore:
     """Object store for archives, built via the backend-portable factory."""
     return get_file_store(_archive_store_type(), _archive_bucket())
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    try:
+        return datetime.strptime(value, _TIMESTAMP_FORMAT).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def latest_complete_capture_at(
+    sandbox_id: str, conversation_id: str
+) -> datetime | None:
+    """Return when the newest capture holding every configured format started."""
+    formats = _formats_to_capture()
+    if not formats or not _archive_bucket():
+        return None
+    try:
+        names = _get_archive_file_store().list(
+            f'{_archive_prefix()}/{sandbox_id}/{conversation_id}'
+        )
+    except FileNotFoundError:
+        return None
+    found: dict[str, set[str]] = {}
+    for name in names:
+        leaf = name.rstrip('/').rsplit('/', 1)[-1]
+        for fmt, suffix in _ARCHIVE_SUFFIX.items():
+            ending = f'.{suffix}{_MANIFEST_SUFFIX}'
+            if leaf.endswith(ending):
+                found.setdefault(leaf[: -len(ending)], set()).add(fmt)
+    complete = (
+        _parse_timestamp(stamp)
+        for stamp, captured in found.items()
+        if captured.issuperset(formats)
+    )
+    return max((started for started in complete if started), default=None)
 
 
 def _cleanup_tempfile(path: str | None) -> None:
@@ -396,7 +434,7 @@ async def archive_workspace(
     headers = {'X-Session-API-Key': session_api_key} if session_api_key else {}
     # For cloud conversations the sandbox id is the conversation_id.hex.
     conversation_key = conversation_id or sandbox_id
-    ts = utc_now().strftime('%Y%m%dT%H%M%SZ')
+    ts = utc_now().strftime(_TIMESTAMP_FORMAT)
     # Key by conversation, not just sandbox: under grouping a sandbox is shared by
     # siblings, and the 1s ts is not unique — without the conversation segment two
     # sibling captures in the same second overwrite each other at the object level.
@@ -513,7 +551,7 @@ async def archive_workspace(
                 sort_keys=True,
             ).encode('utf-8')
             await asyncio.to_thread(
-                store.write, f'{base_path}.{suffix}.manifest.json', manifest
+                store.write, f'{base_path}.{suffix}{_MANIFEST_SUFFIX}', manifest
             )
             _logger.info(
                 'Archived workspace (%s) for %s (%d bytes) to %s.%s',

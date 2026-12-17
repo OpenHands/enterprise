@@ -8,6 +8,10 @@ import {
 } from "#/types/org";
 import { requestWantsFreshSa } from "./mock-fresh-sa";
 import {
+  conversationSortValue,
+  sortRows,
+} from "#/components/features/admin-dashboard/usage-dashboard-utils";
+import {
   OrgMcpServerCreate,
   OrgMcpServerItem,
   OrgMcpServerUpdate,
@@ -213,6 +217,7 @@ const MOCK_ADMIN_PERMISSIONS = [
   "view_org_conversations",
   "manage_service_accounts",
   "manage_org_mcp",
+  "view_audit_log",
 ];
 export const MOCK_ROLE_PERMISSIONS: Record<OrganizationUserRole, string[]> = {
   member: MOCK_MEMBER_PERMISSIONS,
@@ -1685,6 +1690,12 @@ export const ORG_HANDLERS = [
     if (sandboxStatus) {
       items = items.filter((item) => item.sandbox_status === sandboxStatus);
     }
+    const sortBy = url.searchParams.get("sort_by") ?? "updated_at";
+    items = sortRows(
+      items,
+      (item) => conversationSortValue(item, sortBy),
+      url.searchParams.get("sort_order") === "asc" ? "asc" : "desc",
+    );
 
     const totalItems = items.length;
     const totalPages = Math.max(1, Math.ceil(totalItems / perPage));

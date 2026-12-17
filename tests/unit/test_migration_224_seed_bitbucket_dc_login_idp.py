@@ -8,7 +8,6 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from openhands.app_server.integrations.service_types import ProviderType
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import OAuthProviderDetails
 from tests import postgres_testdb
@@ -118,9 +117,6 @@ def test_seeded_row_loads_as_model_with_decrypted_secret(
         provider = session.query(AuthProvider).filter(AuthProvider.is_idp).one()
         assert isinstance(provider.details, OAuthProviderDetails)
         assert provider.details.client_secret.get_secret_value() == 'kc-secret'
-        assert (
-            provider.details.legacy_keycloak_type == ProviderType.BITBUCKET_DATA_CENTER
-        )
 
 
 def test_upgrade_seeds_nothing_without_a_git_provider_row(engine: Engine, at_223):

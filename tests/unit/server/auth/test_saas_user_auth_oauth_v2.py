@@ -18,8 +18,10 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+import httpx
 import jwt
 import pytest
+from fastapi import HTTPException
 from pydantic import SecretStr
 from sqlalchemy import select
 
@@ -27,9 +29,10 @@ from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.encryption_key import EncryptionKey
-from server.auth.auth_error import AuthError
+from server.auth.auth_error import AuthError, TokenRefreshError
 from server.auth.saas_user_auth import (
     SaasUserAuth,
+    _idp_token_host,
     saas_user_auth_from_cookie,
     saas_user_auth_from_oauth_v2_cookie,
 )
@@ -37,7 +40,6 @@ from storage.auth_provider_details import OAuthProviderDetails, PasswordProvider
 from storage.oauth_token import OAuthToken
 from storage.oauth_token_store import OAuthTokenStore
 from storage.user_authorization import UserAuthorizationType
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 
 def _make_jwt_service() -> JwtService:
@@ -170,25 +172,16 @@ async def test_v2_cookie_missing_user_id_raises(jwt_svc):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('minted_with_audience', [True, False])
-async def test_v2_cookie_rejects_a_jws_minted_for_another_purpose(
-    jwt_svc, minted_with_audience
-):
+async def test_v2_cookie_rejects_a_jws_minted_for_another_purpose(jwt_svc):
     """A token this service signs for something else (here the git-token
     lookup-secret header, ``{user_id, provider_type}``) verifies and names a
-    user, but it is not a session cookie and must not log that user in --
-    whether it carries its own audience or predates audiences."""
+    user, but it is not a session cookie and must not log that user in."""
     payload = {'user_id': str(uuid4()), 'provider_type': 'github'}
-    if minted_with_audience:
-        lookup_token = jwt_svc.create_jws_token(
-            payload,
-            expires_in=timedelta(days=14),
-            audience=JwtAudience.SECRET_LOOKUP,
-        )
-    else:
-        lookup_token = mint_unscoped_jws_token(
-            jwt_svc, payload, expires_in=timedelta(days=14)
-        )
+    lookup_token = jwt_svc.create_jws_token(
+        payload,
+        expires_in=timedelta(days=14),
+        audience=JwtAudience.SECRET_LOOKUP,
+    )
 
     with (
         patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
@@ -201,37 +194,6 @@ async def test_v2_cookie_rejects_a_jws_minted_for_another_purpose(
             await saas_user_auth_from_oauth_v2_cookie(lookup_token)
 
     get_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_v2_cookie_minted_before_audiences_still_logs_in(jwt_svc):
-    user_id = str(uuid4())
-    cookie = mint_unscoped_jws_token(
-        jwt_svc,
-        {
-            'user_id': user_id,
-            'accepted_tos': True,
-            'access_token_expires_at': None,
-            'idp_provider_id': 7,
-        },
-        expires_in=timedelta(days=30),
-    )
-
-    with (
-        patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
-        patch(
-            'server.auth.saas_user_auth.UserStore.get_user_auth_state',
-            new=AsyncMock(return_value=_active_user()),
-        ),
-        patch(
-            'server.auth.saas_user_auth.UserAuthorizationStore.get_authorization_type',
-            new=AsyncMock(return_value=None),
-        ),
-    ):
-        auth = await saas_user_auth_from_oauth_v2_cookie(cookie)
-
-    assert auth.user_id == user_id
-    assert auth.accepted_tos is True
 
 
 @pytest.mark.asyncio
@@ -719,9 +681,78 @@ async def test_v2_get_provider_tokens_keeps_the_row_on_a_lock_timeout(
                 'get_secrets',
                 new=AsyncMock(return_value=MagicMock(provider_tokens={})),
             ),
-            pytest.raises(AuthError),
         ):
             # Bounded: deleting the row would wait on the lock held above.
-            await asyncio.wait_for(auth.get_provider_tokens(), timeout=10)
+            assert await asyncio.wait_for(auth.get_provider_tokens(), timeout=10) == {}
+            with pytest.raises(TokenRefreshError):
+                auth.check_provider_token(ProviderType.GITLAB)
 
     assert await store.get_raw() is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('status_code', 'error', 'rejected'),
+    [
+        (503, 'temporarily_unavailable', False),
+        (400, 'invalid_grant', True),
+        (400, 'invalid_client', False),
+    ],
+)
+async def test_v2_git_refresh_failure_keeps_other_provider_usable(
+    create_git_provider, store_oauth_token, create_user, status_code, error, rejected
+):
+    bitbucket = await create_git_provider(ProviderType.BITBUCKET)
+    github = await create_git_provider(ProviderType.GITHUB)
+    user = create_user()
+    await store_oauth_token(user.id, github, 'github-token')
+    await store_oauth_token(
+        user.id,
+        bitbucket,
+        'expired-token',
+        access_token_expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+    )
+    auth = SaasUserAuth(
+        user_id=str(user.id), refresh_token=SecretStr(''), oauth_v2_cookie=True
+    )
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.post.return_value = httpx.Response(
+        status_code,
+        json={'error': error},
+        headers={'Retry-After': '60'},
+    )
+    with (
+        patch('server.auth.oauth_v2_refresh.httpx.AsyncClient', return_value=client),
+        patch.object(auth, 'get_secrets', return_value=None),
+    ):
+        tokens = await auth.get_provider_tokens()
+    assert tokens is not None and set(tokens) == {ProviderType.GITHUB}
+    client.post.assert_awaited_once()
+    row = await OAuthTokenStore(
+        user_id=user.id, oauth_provider_id=bitbucket.id
+    ).get_raw()
+    assert row is not None
+    assert (row.invalidated_at is not None) == rejected
+    if rejected:
+        with pytest.raises(HTTPException) as exc:
+            auth.check_provider_token(ProviderType.BITBUCKET)
+        assert exc.value.status_code == 403
+    else:
+        with pytest.raises(TokenRefreshError):
+            auth.check_provider_token(ProviderType.BITBUCKET)
+
+
+@pytest.mark.parametrize(
+    ('stored_host', 'provider_host', 'expected'),
+    [
+        (None, 'ghe.example.com', 'ghe.example.com'),
+        (None, 'github.com', None),
+        (None, None, None),
+        ('stored.example.com', 'ghe.example.com', 'stored.example.com'),
+    ],
+)
+def test_idp_token_host_for_github(stored_host, provider_host, expected):
+    """A GitHub Enterprise Server token keeps its server's host; ``github.com``
+    needs none."""
+    assert _idp_token_host(ProviderType.GITHUB, stored_host, provider_host) == expected

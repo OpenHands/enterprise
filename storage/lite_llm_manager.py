@@ -23,6 +23,7 @@ from server.constants import (
     get_default_llm_api_key,
     get_default_llm_base_url,
     get_default_llm_model,
+    has_install_default_llm_model,
     should_use_direct_llm_defaults,
 )
 from server.logger import logger
@@ -530,15 +531,22 @@ class LiteLlmManager:
                 else:
                     key = ''
 
+        # Without an install default the member keeps its gateway key but no
+        # model: the gateway may not serve the built-in default.
+        member_llm = (
+            {
+                'model': get_default_litellm_model(),
+                'api_key': key,
+                'base_url': LITE_LLM_API_URL,
+            }
+            if has_install_default_llm_model()
+            else {'api_key': key}
+        )
         oss_settings.update(
             {
                 'agent_settings_diff': {
                     'agent': 'CodeActAgent',
-                    'llm': {
-                        'model': get_default_litellm_model(),
-                        'api_key': key,
-                        'base_url': LITE_LLM_API_URL,
-                    },
+                    'llm': member_llm,
                 }
             }
         )
@@ -2229,13 +2237,48 @@ class LiteLlmManager:
             raise RuntimeError(
                 'Unable to inspect LiteLLM keys for managed-key ownership repair'
             )
-        return LiteLlmManager._key_belongs_to_user_org(
+        if LiteLlmManager._key_belongs_to_user_org(
             keys,
             key_value,
             keycloak_user_id,
             org_id,
             openhands_type,
+        ):
+            return True
+        # /user/info lists no keys for a user LiteLLM has no record of, even if the key exists.
+        key_info = await LiteLlmManager._get_key_info_by_value(client, key_value)
+        if not key_info or key_info.get('user_id') != keycloak_user_id:
+            return False
+        # Found by its value, so the token-suffix check always passes.
+        return LiteLlmManager._key_belongs_to_user_org(
+            [{**key_info, 'key_name': f'sk-...{key_value[-4:]}'}],
+            key_value,
+            keycloak_user_id,
+            org_id,
+            openhands_type,
         )
+
+    @staticmethod
+    async def _get_key_info_by_value(
+        client: httpx.AsyncClient,
+        key_value: str,
+    ) -> dict | None:
+        """Return LiteLLM's info for a key, None when LiteLLM has no such key."""
+        try:
+            response = await client.get(
+                f'{LITE_LLM_API_URL}/key/info', params={'key': key_value}
+            )
+        except Exception as e:
+            raise RuntimeError(
+                'Unable to inspect LiteLLM keys for managed-key ownership repair'
+            ) from e
+        if response.status_code == 404:
+            return None
+        if not response.is_success:
+            raise RuntimeError(
+                'Unable to inspect LiteLLM keys for managed-key ownership repair'
+            )
+        return response.json().get('info')
 
     @staticmethod
     async def _delete_key_by_alias(

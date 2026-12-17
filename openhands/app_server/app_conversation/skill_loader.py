@@ -543,6 +543,17 @@ def _repo_path_from_url_path(path: str, provider: ProviderType) -> str:
     # /scm/. Both reduce to <project>/<repo> (personal repos use ~user).
     if provider == ProviderType.BITBUCKET_DATA_CENTER and p.startswith('scm/'):
         p = p[len('scm/') :]
+    # Bitbucket DC browser URLs are /projects/<KEY>/repos/<repo>[/browse...] and
+    # /users/<name>/repos/<repo>[/...] for personal repositories.
+    if provider == ProviderType.BITBUCKET_DATA_CENTER:
+        parts = p.split('/')
+        if (
+            len(parts) >= 4
+            and parts[2] == 'repos'
+            and parts[0] in ('projects', 'users')
+        ):
+            owner = parts[1] if parts[0] == 'projects' else f'~{parts[1]}'
+            p = f'{owner}/{parts[3]}'
     # Azure DevOps clone URLs are /<org>/<project>/_git/<repo> with encoded
     # segments (e.g. 'Web%20Apps'); the Azure service takes decoded names and
     # encodes each part itself. Other providers pass names to their APIs as-is.

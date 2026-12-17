@@ -148,6 +148,9 @@ export function LlmSettingsScreen({
   const queryClient = useQueryClient();
 
   const { data: settings } = useSettings(scope);
+  // The viewer's own launch state, even on org defaults: whether their
+  // conversations can start does not depend on which settings page is open.
+  const { data: personalSettings } = useSettings("personal");
   const { data: schema } = useAgentSettingsSchema(
     settings?.agent_settings_schema,
   );
@@ -165,6 +168,10 @@ export function LlmSettingsScreen({
   // Whether the user typed a new API key this save — drives the backend's
   // preserve_existing_api_key so a blank key field keeps the profile's key.
   const lastSavedApiKeyTypedRef = React.useRef(false);
+  // Whether this save edited an existing org profile. The org form can't
+  // show object fields (e.g. extra_headers), so the backend must keep the
+  // edited profile's own values instead of snapshotting the org defaults'.
+  const lastSaveWasOrgProfileEditRef = React.useRef(false);
 
   const saveProfile = useSaveLlmProfile();
   const activateProfile = useActivateLlmProfile();
@@ -217,7 +224,9 @@ export function LlmSettingsScreen({
   );
 
   const isSaasMode = config?.app_mode === "saas";
-  const { isEnterpriseCloud } = useAppMode();
+  const { isEnterpriseCloud, isEnterpriseSelfHosted } = useAppMode();
+  const noDefaultModel =
+    isEnterpriseSelfHosted && personalSettings?.no_default_model === true;
 
   // OHE installs can disable BYOK via OH_ALLOW_USER_LLM_CONFIGURATION; absent
   // (SaaS / existing installs) means allowed. This hides the *editing* UI for
@@ -798,6 +807,8 @@ export function LlmSettingsScreen({
           : "";
       lastSavedApiKeyTypedRef.current =
         !shouldUseOpenHandsKey && typedApiKey.length > 0;
+      lastSaveWasOrgProfileEditRef.current =
+        scope === "org" && profileFormMode === "edit";
 
       return { agent_settings_diff: agentSettings };
     },
@@ -862,7 +873,14 @@ export function LlmSettingsScreen({
           preserve_existing_api_key: !lastSavedApiKeyTypedRef.current,
         };
         if (useOrgHooks) {
-          await saveOrgProfile.mutateAsync({ name, request });
+          await saveOrgProfile.mutateAsync({
+            name,
+            // Editing keeps the profile's own object fields (extra_headers),
+            // which the org form can't show and so never puts in the defaults.
+            request: lastSaveWasOrgProfileEditRef.current
+              ? { ...request, preserve_existing_extra_headers: true }
+              : request,
+          });
           await activateOrgProfile.mutateAsync(name);
           notifySuperAdminSetupStep("add-llm");
         } else {
@@ -1039,6 +1057,7 @@ export function LlmSettingsScreen({
               ? (profile) => openForm(null, profile)
               : undefined
           }
+          noDefaultModel={noDefaultModel}
         />
       );
     }
@@ -1046,6 +1065,7 @@ export function LlmSettingsScreen({
       <LlmProfilesManager
         onAddProfile={() => openForm(null)}
         onEditProfile={(profile) => openForm(null, profile)}
+        noDefaultModel={noDefaultModel}
       />
     );
   }

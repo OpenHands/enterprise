@@ -5,7 +5,7 @@ with ``{sa_id}`` answers 404 unless ``sa_id`` is a service account that is a
 member of ``{org_id}``, so an admin can never reach a human through it.
 """
 
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 import httpx
@@ -28,16 +28,36 @@ from server.routes.org_models import (
     LiteLLMIntegrationError,
     OrgNotFoundError,
     ServiceAccountCreate,
+    ServiceAccountGitConnectionResponse,
+    ServiceAccountGitConnectionUpsert,
     ServiceAccountPage,
     ServiceAccountResponse,
     ServiceAccountSecretUpsert,
     ServiceAccountUpdate,
 )
+from server.routes.org_secret_validation import OrgSecretValidationRoute
 from server.services.admin_user_lifecycle_service import (
     AdminUserLifecycleService,
     LifecycleCleanupError,
 )
+from server.services.audit_service import (
+    CATEGORY_SERVICE_ACCOUNT,
+    SERVICE_ACCOUNT_CREATED,
+    SERVICE_ACCOUNT_DELETED,
+    SERVICE_ACCOUNT_DISABLED,
+    SERVICE_ACCOUNT_ENABLED,
+    SERVICE_ACCOUNT_GIT_CONNECTION_DELETED,
+    SERVICE_ACCOUNT_GIT_CONNECTION_SET,
+    SERVICE_ACCOUNT_RENAMED,
+    SERVICE_ACCOUNT_SECRET_DELETED,
+    SERVICE_ACCOUNT_SECRET_SET,
+    TARGET_SERVICE_ACCOUNT,
+    record_audit_event,
+)
 from server.services.feature_flag_service import feature_flag_service
+from server.services.service_account_git_connection_service import (
+    ServiceAccountGitConnectionService,
+)
 from server.services.service_account_service import (
     ServiceAccountNameExistsError,
     ServiceAccountService,
@@ -73,6 +93,7 @@ service_accounts_router = APIRouter(
         REJECT_X_ORG_ID_PATH_MISMATCH,
         Depends(validate_service_accounts_enabled),
     ],
+    route_class=OrgSecretValidationRoute,
 )
 
 # Injected into every run from the SA's own key (``SaasUserAuth.get_secrets``).
@@ -88,15 +109,43 @@ _FORWARDED_AUTH_HEADERS = (
 )
 
 
-def _log(op: str, caller_user_id: str, org_id: UUID, sa_id: UUID | None) -> None:
-    logger.info(
-        f'org:service_accounts:{op}',
-        extra={
-            'caller_user_id': caller_user_id,
-            'org_id': str(org_id),
-            'service_account_id': str(sa_id) if sa_id else None,
-        },
+async def _audit(
+    request: Request,
+    user_id: str,
+    org_id: UUID,
+    action: str,
+    service_account: ServiceAccountResponse,
+    changes: list[dict[str, Any]] | None = None,
+) -> None:
+    """Record a change to ``service_account`` in the organization's audit log."""
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=action,
+        category=CATEGORY_SERVICE_ACCOUNT,
+        target_type=TARGET_SERVICE_ACCOUNT,
+        target_id=service_account.id,
+        target_name=service_account.name,
+        changes=changes,
     )
+
+
+def _git_connection_changes(
+    old: ServiceAccountGitConnectionResponse | None,
+    new: ServiceAccountGitConnectionResponse | None,
+) -> list[dict[str, Any]]:
+    """The fields that differ between two Git connections, for an audit event.
+
+    The response model holds no credential, so none can be compared here.
+    """
+    before = old.model_dump(mode='json') if old else {}
+    after = new.model_dump(mode='json') if new else {}
+    return [
+        {'field': field, 'old': before.get(field), 'new': after.get(field)}
+        for field in ServiceAccountGitConnectionResponse.model_fields
+        if before.get(field) != after.get(field)
+    ]
 
 
 async def _get_or_404(org_id: UUID, sa_id: UUID) -> ServiceAccountResponse:
@@ -157,6 +206,7 @@ async def _owns_automation(org_id: UUID, sa_id: UUID, request: Request) -> bool:
     response_model=ServiceAccountResponse,
 )
 async def create_service_account(
+    request: Request,
     org_id: UUID,
     body: ServiceAccountCreate,
     user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
@@ -176,8 +226,9 @@ async def create_service_account(
             status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail='Failed to create LiteLLM integration',
         ) from exc
-    _log('create', user_id, org_id, user.id)
-    return await _get_or_404(org_id, user.id)
+    service_account = await _get_or_404(org_id, user.id)
+    await _audit(request, user_id, org_id, SERVICE_ACCOUNT_CREATED, service_account)
+    return service_account
 
 
 @service_accounts_router.get(
@@ -228,12 +279,15 @@ async def get_service_account(
     '/{org_id}/service-accounts/{sa_id}', response_model=ServiceAccountResponse
 )
 async def update_service_account(
+    request: Request,
     org_id: UUID,
     sa_id: UUID,
     body: ServiceAccountUpdate,
     user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
 ) -> ServiceAccountResponse:
     """Rename a service account. 409 if the name is taken."""
+    # Read for the audit log, which records the name before the rename.
+    previous = await ServiceAccountService.get_service_account(org_id, sa_id)
     try:
         renamed = await ServiceAccountService.rename_service_account(
             org_id, sa_id, body.name
@@ -246,7 +300,17 @@ async def update_service_account(
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, detail='Service account not found'
         )
-    _log('update', user_id, org_id, sa_id)
+    old_name = previous.name if previous else None
+    # A rename to the name the account already has changes nothing.
+    if renamed.name != old_name:
+        await _audit(
+            request,
+            user_id,
+            org_id,
+            SERVICE_ACCOUNT_RENAMED,
+            renamed,
+            [{'field': 'name', 'old': old_name, 'new': renamed.name}],
+        )
     return renamed
 
 
@@ -255,6 +319,7 @@ async def update_service_account(
     response_model=ServiceAccountResponse,
 )
 async def disable_service_account(
+    request: Request,
     org_id: UUID,
     sa_id: UUID,
     user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
@@ -269,8 +334,9 @@ async def disable_service_account(
         await AdminUserLifecycleService().disable_user(str(sa_id))
     except LifecycleCleanupError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
-    _log('disable', user_id, org_id, sa_id)
-    return await _get_or_404(org_id, sa_id)
+    service_account = await _get_or_404(org_id, sa_id)
+    await _audit(request, user_id, org_id, SERVICE_ACCOUNT_DISABLED, service_account)
+    return service_account
 
 
 @service_accounts_router.post(
@@ -278,6 +344,7 @@ async def disable_service_account(
     response_model=ServiceAccountResponse,
 )
 async def enable_service_account(
+    request: Request,
     org_id: UUID,
     sa_id: UUID,
     user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
@@ -331,8 +398,9 @@ async def enable_service_account(
                     'status': rotation.status,
                 },
             )
-    _log('enable', user_id, org_id, sa_id)
-    return await _get_or_404(org_id, sa_id)
+    service_account = await _get_or_404(org_id, sa_id)
+    await _audit(request, user_id, org_id, SERVICE_ACCOUNT_ENABLED, service_account)
+    return service_account
 
 
 @service_accounts_router.delete(
@@ -350,7 +418,7 @@ async def delete_service_account(
     deleted first. 503 if the Automation Service cannot be reached or a
     sandbox could not be deleted; retry.
     """
-    await _get_or_404(org_id, sa_id)
+    service_account = await _get_or_404(org_id, sa_id)
     if await _owns_automation(org_id, sa_id, request):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -373,7 +441,80 @@ async def delete_service_account(
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, detail='Service account not found'
         )
-    _log('delete', user_id, org_id, sa_id)
+    await _audit(request, user_id, org_id, SERVICE_ACCOUNT_DELETED, service_account)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Git connection ---
+
+
+@service_accounts_router.get(
+    '/{org_id}/service-accounts/{sa_id}/git-connection',
+    response_model=ServiceAccountGitConnectionResponse | None,
+)
+async def get_service_account_git_connection(
+    org_id: UUID,
+    sa_id: UUID,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
+) -> ServiceAccountGitConnectionResponse | None:
+    await _get_or_404(org_id, sa_id)
+    return await ServiceAccountGitConnectionService().get(org_id, sa_id)
+
+
+@service_accounts_router.put(
+    '/{org_id}/service-accounts/{sa_id}/git-connection',
+    response_model=ServiceAccountGitConnectionResponse,
+)
+async def put_service_account_git_connection(
+    request: Request,
+    org_id: UUID,
+    sa_id: UUID,
+    body: ServiceAccountGitConnectionUpsert,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
+) -> ServiceAccountGitConnectionResponse:
+    service_account = await _get_or_404(org_id, sa_id)
+    service = ServiceAccountGitConnectionService()
+    # Read for the audit log, which records what the connection was before.
+    previous = await service.get(org_id, sa_id)
+    try:
+        connection = await service.upsert(org_id, sa_id, body)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    await _audit(
+        request,
+        user_id,
+        org_id,
+        SERVICE_ACCOUNT_GIT_CONNECTION_SET,
+        service_account,
+        _git_connection_changes(previous, connection),
+    )
+    return connection
+
+
+@service_accounts_router.delete(
+    '/{org_id}/service-accounts/{sa_id}/git-connection',
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_service_account_git_connection(
+    request: Request,
+    org_id: UUID,
+    sa_id: UUID,
+    user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
+) -> Response:
+    service_account = await _get_or_404(org_id, sa_id)
+    service = ServiceAccountGitConnectionService()
+    # Read for the audit log, which records what the connection was.
+    previous = await service.get(org_id, sa_id)
+    # Deleting a connection that does not exist changes nothing.
+    if await service.delete(org_id, sa_id):
+        await _audit(
+            request,
+            user_id,
+            org_id,
+            SERVICE_ACCOUNT_GIT_CONNECTION_DELETED,
+            service_account,
+            _git_connection_changes(previous, None),
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -422,6 +563,7 @@ async def list_service_account_secrets(
     response_model=EditResponse,
 )
 async def put_service_account_secret(
+    request: Request,
     org_id: UUID,
     sa_id: UUID,
     secret_name: str,
@@ -433,14 +575,22 @@ async def put_service_account_secret(
     Omitting ``description`` keeps the existing one.
     """
     _validate_secret_name(secret_name)
-    await _get_or_404(org_id, sa_id)
+    service_account = await _get_or_404(org_id, sa_id)
     store = await SaasSecretsStore.get_instance(str(sa_id), effective_org_id=org_id)
     # Same lock key as ``/api/v1/secrets`` writes for this user and org.
     async with _secrets_write_lock(str(sa_id), store):
         await store.upsert_personal(
             secret_name, body.value.get_secret_value(), body.description
         )
-    _log('secret_put', user_id, org_id, sa_id)
+    # The secret is recorded by name only; its value never reaches the audit log.
+    await _audit(
+        request,
+        user_id,
+        org_id,
+        SERVICE_ACCOUNT_SECRET_SET,
+        service_account,
+        [{'field': secret_name}],
+    )
     return EditResponse(message='Secret saved successfully')
 
 
@@ -449,17 +599,25 @@ async def put_service_account_secret(
     response_model=EditResponse,
 )
 async def delete_service_account_secret(
+    request: Request,
     org_id: UUID,
     sa_id: UUID,
     secret_name: str,
     user_id: str = Depends(require_permission(Permission.MANAGE_SERVICE_ACCOUNTS)),
 ) -> EditResponse:
     """Delete ONE personal secret. 404 if it does not exist."""
-    await _get_or_404(org_id, sa_id)
+    service_account = await _get_or_404(org_id, sa_id)
     store = await SaasSecretsStore.get_instance(str(sa_id), effective_org_id=org_id)
     async with _secrets_write_lock(str(sa_id), store):
         deleted = await store.delete_personal(secret_name)
     if not deleted:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail='Secret not found')
-    _log('secret_delete', user_id, org_id, sa_id)
+    await _audit(
+        request,
+        user_id,
+        org_id,
+        SERVICE_ACCOUNT_SECRET_DELETED,
+        service_account,
+        [{'field': secret_name}],
+    )
     return EditResponse(message='Secret deleted successfully')

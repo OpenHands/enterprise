@@ -6,6 +6,7 @@ Focuses on V1 conversation scenarios:
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -31,6 +32,7 @@ from openhands.app_server.utils.slack_config import (
     get_slack_context_mode,
 )
 from storage.slack_conversation import SlackConversation
+from storage.slack_conversation_store import SlackThreadLookup, SlackThreadState
 from storage.slack_user import SlackUser
 
 # ---------------------------------------------------------------------------
@@ -394,18 +396,27 @@ class TestV1ConversationCreation:
         assert result == slack_new_conversation_view.conversation_id
         mock_create_v1.assert_called_once()
 
+    @patch('integrations.slack.slack_view.slack_conversation_store')
     @patch('integrations.slack.slack_view.get_app_conversation_service')
     @patch.object(SlackNewConversationView, '_get_instructions', new_callable=AsyncMock)
     async def test_v1_conversation_start_error_surfaces_task_detail(
         self,
         mock_get_instructions,
         mock_get_app_conversation_service,
+        mock_store,
         slack_new_conversation_view,
         mock_jinja_env,
     ):
         """A failed start raises the user-facing exception with the task detail."""
         # Arrange
         mock_get_instructions.return_value = ('Hello OpenHands!', '')
+        mock_store.claim_thread = AsyncMock(
+            side_effect=lambda **kw: SlackThreadLookup(
+                SlackThreadState.CLAIMED, SlackConversation(id=1, **kw)
+            )
+        )
+        mock_store.record_start_task = AsyncMock(return_value=True)
+        mock_store.release_claim = AsyncMock(return_value=True)
         detail = (
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
@@ -433,6 +444,7 @@ class TestV1ConversationCreation:
 
         # Assert
         assert str(exc_info.value) == f'Failed to start the conversation: {detail}'
+        mock_store.release_claim.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -472,32 +484,18 @@ class TestMessageRouting:
 
 
 class TestPausedSandboxResumption:
-    """Test that paused sandboxes are resumed when sending messages to V1 conversations."""
+    """Follow-ups on a paused V1 sandbox resume through the shared lifecycle
+    (``resume_sandbox_for_user``) as the Slack user who sent them (OHE-4328)."""
 
-    @patch('openhands.app_server.config.get_sandbox_service')
-    @patch('openhands.app_server.config.get_app_conversation_info_service')
-    @patch('openhands.app_server.config.get_httpx_client')
-    @patch('openhands.app_server.event_callback.util.ensure_running_sandbox')
-    @patch('openhands.app_server.event_callback.util.get_agent_server_url_from_sandbox')
-    @patch.object(
-        SlackUpdateExistingConversationView, '_get_instructions', new_callable=AsyncMock
-    )
-    async def test_paused_sandbox_resumption(
-        self,
-        mock_get_instructions,
-        mock_get_agent_server_url,
-        mock_ensure_running_sandbox,
-        mock_get_httpx_client,
+    @staticmethod
+    def _wire(
         mock_get_app_info_service,
         mock_get_sandbox_service,
-        slack_update_conversation_view_v1,
-        mock_jinja_env,
+        mock_get_httpx_client,
+        mock_get_db_session,
+        status,
+        events,
     ):
-        """Test that paused sandboxes are resumed when sending messages to V1 conversations."""
-        # Setup mocks
-        mock_get_instructions.return_value = ('User message', '')
-
-        # Mock app conversation info service
         mock_app_info_service = AsyncMock()
         mock_app_info = MagicMock()
         mock_app_info.sandbox_id = 'sandbox-123'
@@ -506,57 +504,242 @@ class TestPausedSandboxResumption:
             mock_app_info_service
         )
 
-        # Mock sandbox service with paused sandbox that gets resumed
+        mock_sandbox = MagicMock()
+        mock_sandbox.status = status
+        mock_sandbox.session_api_key = 'fake-session-key'
         mock_sandbox_service = AsyncMock()
-        mock_paused_sandbox = MagicMock()
-        mock_paused_sandbox.status = SandboxStatus.PAUSED
-        mock_paused_sandbox.session_api_key = 'test-api-key'
-        mock_paused_sandbox.exposed_urls = [
-            MagicMock(name='AGENT_SERVER', url='http://localhost:8000')
-        ]
+        mock_sandbox_service.get_sandbox.return_value = mock_sandbox
 
-        # After resume, sandbox becomes running
-        mock_running_sandbox = MagicMock()
-        mock_running_sandbox.status = SandboxStatus.RUNNING
-        mock_running_sandbox.session_api_key = 'test-api-key'
-        mock_running_sandbox.exposed_urls = [
-            MagicMock(name='AGENT_SERVER', url='http://localhost:8000')
-        ]
+        async def _wait_running(*args, **kwargs):
+            events.append('wait_running')
+            return mock_sandbox
 
-        mock_sandbox_service.get_sandbox.side_effect = [
-            mock_paused_sandbox,
-            mock_running_sandbox,
-        ]
-        mock_sandbox_service.resume_sandbox = AsyncMock()
+        mock_sandbox_service.wait_for_sandbox_running.side_effect = _wait_running
         mock_get_sandbox_service.return_value.__aenter__.return_value = (
             mock_sandbox_service
         )
 
-        # Mock ensure_running_sandbox to first raise RuntimeError, then return running sandbox
-        mock_ensure_running_sandbox.side_effect = [
-            RuntimeError('Sandbox not running: sandbox-123'),
-            mock_running_sandbox,
-        ]
-
-        # Mock agent server URL
-        mock_get_agent_server_url.return_value = 'http://localhost:8000'
-
-        # Mock HTTP client
-        mock_httpx_client = AsyncMock()
         mock_response = MagicMock()
         mock_response.raise_for_status = MagicMock()
-        mock_httpx_client.post.return_value = mock_response
+        mock_httpx_client = AsyncMock()
+
+        async def _post(*args, **kwargs):
+            events.append('post')
+            return mock_response
+
+        mock_httpx_client.post.side_effect = _post
         mock_get_httpx_client.return_value.__aenter__.return_value = mock_httpx_client
 
-        # Execute
+        mock_db_session = AsyncMock()
+        mock_get_db_session.return_value.__aenter__.return_value = mock_db_session
+        return mock_sandbox_service, mock_httpx_client, mock_db_session
+
+    @patch(
+        'openhands.app_server.sandbox.sandbox_router.resume_sandbox_for_user',
+        new_callable=AsyncMock,
+    )
+    @patch('openhands.app_server.config.get_db_session')
+    @patch('openhands.app_server.config.get_sandbox_service')
+    @patch('openhands.app_server.config.get_app_conversation_info_service')
+    @patch('openhands.app_server.config.get_httpx_client')
+    @patch('openhands.app_server.event_callback.util.get_agent_server_url_from_sandbox')
+    @patch.object(
+        SlackUpdateExistingConversationView, '_get_instructions', new_callable=AsyncMock
+    )
+    async def test_paused_sandbox_resumes_as_the_sender_before_the_message(
+        self,
+        mock_get_instructions,
+        mock_get_agent_server_url,
+        mock_get_httpx_client,
+        mock_get_app_info_service,
+        mock_get_sandbox_service,
+        mock_get_db_session,
+        mock_resume_for_user,
+        slack_update_conversation_view_v1,
+        mock_user_auth,
+        mock_jinja_env,
+    ):
+        import asyncio
+
+        from openhands.app_server.user.auth_user_context import AuthUserContext
+
+        events: list[str] = []
+        mock_get_instructions.return_value = ('User message', '')
+        mock_get_agent_server_url.return_value = 'http://localhost:8000'
+        sandbox_service, httpx_client, db_session = self._wire(
+            mock_get_app_info_service,
+            mock_get_sandbox_service,
+            mock_get_httpx_client,
+            mock_get_db_session,
+            SandboxStatus.PAUSED,
+            events,
+        )
+
+        async def _restore():
+            await asyncio.sleep(0)
+            events.append('restored')
+
+        async def _resume(*args, **kwargs):
+            events.append('resume')
+            return asyncio.create_task(_restore())
+
+        mock_resume_for_user.side_effect = _resume
+
         await slack_update_conversation_view_v1.send_message_to_v1_conversation(
             mock_jinja_env
         )
 
-        # Verify sandbox was resumed
-        mock_sandbox_service.resume_sandbox.assert_called_once_with('sandbox-123')
-        mock_httpx_client.post.assert_called_once()
-        mock_response.raise_for_status.assert_called_once()
+        # Restoration is awaited before the message reaches the agent.
+        assert events == ['resume', 'restored', 'wait_running', 'post']
+        mock_resume_for_user.assert_awaited_once()
+        sandbox_id, actor, service, session = mock_resume_for_user.await_args.args
+        assert sandbox_id == 'sandbox-123'
+        # The actor is the authenticated Slack sender, not ADMIN.
+        assert isinstance(actor, AuthUserContext)
+        assert actor.user_auth is mock_user_auth
+        assert service is sandbox_service
+        assert session is db_session
+        # No second, parallel resume.
+        sandbox_service.resume_sandbox.assert_not_called()
+        httpx_client.post.assert_awaited_once()
+
+    @patch(
+        'openhands.app_server.sandbox.sandbox_router.resume_sandbox_for_user',
+        new_callable=AsyncMock,
+    )
+    @patch('openhands.app_server.config.get_db_session')
+    @patch('openhands.app_server.config.get_sandbox_service')
+    @patch('openhands.app_server.config.get_app_conversation_info_service')
+    @patch('openhands.app_server.config.get_httpx_client')
+    @patch('openhands.app_server.event_callback.util.get_agent_server_url_from_sandbox')
+    @patch.object(
+        SlackUpdateExistingConversationView, '_get_instructions', new_callable=AsyncMock
+    )
+    async def test_paused_sandbox_without_a_restore_task_still_sends(
+        self,
+        mock_get_instructions,
+        mock_get_agent_server_url,
+        mock_get_httpx_client,
+        mock_get_app_info_service,
+        mock_get_sandbox_service,
+        mock_get_db_session,
+        mock_resume_for_user,
+        slack_update_conversation_view_v1,
+        mock_jinja_env,
+    ):
+        events: list[str] = []
+        mock_get_instructions.return_value = ('User message', '')
+        mock_get_agent_server_url.return_value = 'http://localhost:8000'
+        _, httpx_client, _ = self._wire(
+            mock_get_app_info_service,
+            mock_get_sandbox_service,
+            mock_get_httpx_client,
+            mock_get_db_session,
+            SandboxStatus.PAUSED,
+            events,
+        )
+        mock_resume_for_user.return_value = None
+
+        await slack_update_conversation_view_v1.send_message_to_v1_conversation(
+            mock_jinja_env
+        )
+
+        mock_resume_for_user.assert_awaited_once()
+        assert events == ['wait_running', 'post']
+        httpx_client.post.assert_awaited_once()
+
+    @patch(
+        'openhands.app_server.sandbox.sandbox_router.resume_sandbox_for_user',
+        new_callable=AsyncMock,
+    )
+    @patch('openhands.app_server.config.get_db_session')
+    @patch('openhands.app_server.config.get_sandbox_service')
+    @patch('openhands.app_server.config.get_app_conversation_info_service')
+    @patch('openhands.app_server.config.get_httpx_client')
+    @patch('openhands.app_server.event_callback.util.get_agent_server_url_from_sandbox')
+    @patch.object(
+        SlackUpdateExistingConversationView, '_get_instructions', new_callable=AsyncMock
+    )
+    async def test_running_sandbox_is_not_resumed(
+        self,
+        mock_get_instructions,
+        mock_get_agent_server_url,
+        mock_get_httpx_client,
+        mock_get_app_info_service,
+        mock_get_sandbox_service,
+        mock_get_db_session,
+        mock_resume_for_user,
+        slack_update_conversation_view_v1,
+        mock_jinja_env,
+    ):
+        events: list[str] = []
+        mock_get_instructions.return_value = ('User message', '')
+        mock_get_agent_server_url.return_value = 'http://localhost:8000'
+        sandbox_service, httpx_client, _ = self._wire(
+            mock_get_app_info_service,
+            mock_get_sandbox_service,
+            mock_get_httpx_client,
+            mock_get_db_session,
+            SandboxStatus.RUNNING,
+            events,
+        )
+
+        await slack_update_conversation_view_v1.send_message_to_v1_conversation(
+            mock_jinja_env
+        )
+
+        mock_resume_for_user.assert_not_awaited()
+        mock_get_db_session.assert_not_called()
+        sandbox_service.resume_sandbox.assert_not_called()
+        assert events == ['wait_running', 'post']
+        httpx_client.post.assert_awaited_once()
+
+    @patch(
+        'openhands.app_server.sandbox.sandbox_router.resume_sandbox_for_user',
+        new_callable=AsyncMock,
+    )
+    @patch('openhands.app_server.config.get_db_session')
+    @patch('openhands.app_server.config.get_sandbox_service')
+    @patch('openhands.app_server.config.get_app_conversation_info_service')
+    @patch('openhands.app_server.config.get_httpx_client')
+    @patch('openhands.app_server.event_callback.util.get_agent_server_url_from_sandbox')
+    @patch.object(
+        SlackUpdateExistingConversationView, '_get_instructions', new_callable=AsyncMock
+    )
+    async def test_paused_sandbox_is_not_resumed_without_an_authenticated_user(
+        self,
+        mock_get_instructions,
+        mock_get_agent_server_url,
+        mock_get_httpx_client,
+        mock_get_app_info_service,
+        mock_get_sandbox_service,
+        mock_get_db_session,
+        mock_resume_for_user,
+        slack_update_conversation_view_v1,
+        mock_jinja_env,
+    ):
+        events: list[str] = []
+        mock_get_instructions.return_value = ('User message', '')
+        mock_get_agent_server_url.return_value = 'http://localhost:8000'
+        sandbox_service, httpx_client, _ = self._wire(
+            mock_get_app_info_service,
+            mock_get_sandbox_service,
+            mock_get_httpx_client,
+            mock_get_db_session,
+            SandboxStatus.PAUSED,
+            events,
+        )
+        slack_update_conversation_view_v1.saas_user_auth = None
+
+        with pytest.raises(StartingConvoException):
+            await slack_update_conversation_view_v1.send_message_to_v1_conversation(
+                mock_jinja_env
+            )
+
+        mock_resume_for_user.assert_not_awaited()
+        sandbox_service.resume_sandbox.assert_not_called()
+        httpx_client.post.assert_not_awaited()
+        assert events == []
 
 
 # ---------------------------------------------------------------------------
@@ -634,3 +817,99 @@ class TestV1SendMessageFailure:
             'Failed to send your message to the conversation: '
             'Unsupported or missing $schema in plugin.json (HTTP 500, error_id=abc123)'
         )
+
+
+class _FakeCallbackService:
+    def __init__(self, page):
+        self.page = page
+        self.calls: list[dict] = []
+
+    async def search_event_callbacks(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.page
+
+
+def _callback_service(page):
+    from contextlib import asynccontextmanager
+
+    service = _FakeCallbackService(page)
+
+    @asynccontextmanager
+    async def get_service(state):
+        yield service
+
+    return service, get_service
+
+
+def _stored_callback(processor, status=None):
+    from openhands.app_server.event_callback.event_callback_models import (
+        EventCallback,
+        EventCallbackStatus,
+    )
+
+    return EventCallback(
+        conversation_id=uuid4(),
+        processor=processor,
+        event_kind=processor.get_event_kind(),
+        status=status or EventCallbackStatus.ACTIVE,
+    )
+
+
+async def test_slack_callbacks_are_read_completely_whatever_their_status():
+    """Every Slack callback counts, whatever its status or data; other
+    processors are ignored; and the read covers every event kind."""
+    from integrations.slack.slack_v1_callback_processor import (
+        SlackV1CallbackProcessor,
+    )
+    from integrations.slack.slack_view import SlackCallbackRef, get_slack_callbacks
+    from openhands.app_server.event_callback.event_callback_models import (
+        EventCallbackPage,
+        EventCallbackStatus,
+    )
+    from openhands.app_server.event_callback.set_title_callback_processor import (
+        SetTitleCallbackProcessor,
+    )
+
+    def slack(**data):
+        return SlackV1CallbackProcessor(slack_view_data=data)
+
+    page = EventCallbackPage(
+        items=[
+            _stored_callback(SetTitleCallbackProcessor()),
+            _stored_callback(slack(channel_id='C0SYNTH', message_ts='1.1')),
+            _stored_callback(
+                slack(channel_id='C0SYNTH', message_ts='1.2', thread_ts='1.1'),
+                EventCallbackStatus.DISABLED,
+            ),
+            _stored_callback(slack(team_id='T0SYNTH')),
+        ]
+    )
+    service, get_service = _callback_service(page)
+    conversation_id = uuid4().hex
+
+    with patch('openhands.app_server.config.get_event_callback_service', get_service):
+        callbacks = await get_slack_callbacks(conversation_id)
+
+    assert callbacks == [
+        SlackCallbackRef('C0SYNTH', '1.1', True),
+        SlackCallbackRef('C0SYNTH', '1.1', False),
+        SlackCallbackRef(None, None, True),
+    ]
+    (call,) = service.calls
+    assert call['conversation_id__eq'].hex == conversation_id
+    assert 'event_kind__eq' not in call
+
+
+async def test_slack_callbacks_with_more_pages_are_not_read_as_complete():
+    from integrations.slack.slack_view import get_slack_callbacks
+    from openhands.app_server.event_callback.event_callback_models import (
+        EventCallbackPage,
+    )
+
+    _, get_service = _callback_service(EventCallbackPage(items=[], next_page_id='100'))
+
+    with (
+        patch('openhands.app_server.config.get_event_callback_service', get_service),
+        pytest.raises(RuntimeError),
+    ):
+        await get_slack_callbacks(uuid4().hex)

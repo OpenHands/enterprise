@@ -11,10 +11,10 @@ A failed report is logged and not retried; the next run is the retry.
 from __future__ import annotations
 
 import os
-from typing import Callable, Literal
+from typing import Annotated, Callable, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,6 +35,8 @@ from openhands.app_server.sandbox.remote_sandbox_service import (
 from openhands.app_server.sandbox.sandbox_service import SandboxServiceInjector
 from openhands.app_server.utils.http_session import httpx_verify_option
 from openhands.app_server.utils.logger import openhands_logger as logger
+from openhands.app_server.version import __version__
+from server import dependency_checks
 from server.auth.constants import (
     AUTOMATION_SERVICE_URL,
     ENABLE_ENTERPRISE_SSO,
@@ -55,6 +57,7 @@ AUTOMATION_USAGE_PATH = '/v1/usage'
 REQUEST_TIMEOUT_SECONDS = 10.0
 
 SandboxStrategy = Literal['docker', 'process', 'remote', 'e2b', 'k8s-agent-sandbox']
+WorkerHealth = Literal['healthy', 'degraded']
 
 # Subclasses report as the strategy they extend.
 _SANDBOX_STRATEGIES: tuple[
@@ -73,6 +76,13 @@ class UsageReport(BaseModel):
 
     license_key: str
     instance_id: str = Field(min_length=1, max_length=200)
+    ohe_version: Annotated[
+        str,
+        StringConstraints(
+            strict=True, strip_whitespace=True, min_length=1, max_length=100
+        ),
+    ]
+    status: WorkerHealth
     conversations: int = Field(ge=0)
     users: int = Field(ge=0)
     # None when the automation service's count can't be read.
@@ -131,6 +141,8 @@ async def collect_usage_report(license_key: str) -> UsageReport | None:
     return UsageReport(
         license_key=license_key,
         instance_id=str(instance_id),
+        ohe_version=__version__,
+        status=await worker_health(),
         conversations=conversations or 0,
         users=users or 0,
         automations=await automation_count(),
@@ -139,6 +151,19 @@ async def collect_usage_report(license_key: str) -> UsageReport | None:
         personal_workspaces_enabled=await personal_workspaces_enabled(),
         sandbox_strategy=strategy,
     )
+
+
+async def worker_health() -> WorkerHealth:
+    try:
+        await dependency_checks.check_database()
+        await dependency_checks.check_redis()
+    except Exception as error:
+        logger.warning(
+            'usage_report_dependency_unavailable',
+            extra={'error_type': type(error).__name__},
+        )
+        return 'degraded'
+    return 'healthy'
 
 
 async def automation_count() -> int | None:

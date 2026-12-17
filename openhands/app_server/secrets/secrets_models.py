@@ -7,9 +7,10 @@ This module contains:
 - CustomSecretPage: Paginated response for custom secrets search
 """
 
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Self
 
 from pydantic import (
     BaseModel,
@@ -17,8 +18,10 @@ from pydantic import (
     Field,
     SecretStr,
     SerializationInfo,
+    SerializerFunctionWrapHandler,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from pydantic.json import pydantic_encoder
@@ -37,8 +40,45 @@ from openhands.app_server.integrations.provider import (
 from openhands.app_server.integrations.provider import (
     CustomSecretScope as CustomSecretScope,
 )
+from openhands.app_server.integrations.provider import (
+    SecretDelivery as SecretDelivery,
+)
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.utils.env_var_validation import validate_env_var_name
+
+MAX_PROXY_HOSTS = 20
+_HOST_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+_PROXY_HOST = re.compile(rf'{_HOST_LABEL}(?:\.{_HOST_LABEL})*')
+# A wildcard covers subdomains of a named domain: ``*.example.com``, never
+# ``*`` or ``*.com``.
+_PROXY_WILDCARD_HOST = re.compile(rf'\*\.{_HOST_LABEL}(?:\.{_HOST_LABEL})+')
+
+
+def normalize_proxy_hosts(delivery: SecretDelivery, hosts: list[str]) -> list[str]:
+    """The approved hosts to store for a secret with ``delivery``.
+
+    A proxy secret needs at least one host, because the secret proxy sends the
+    value only to hosts listed here. A host is a name (``api.example.com``) or
+    a wildcard over a domain's subdomains (``*.example.com``). A direct secret
+    has no approved hosts.
+    """
+    if delivery != SecretDelivery.PROXY:
+        return []
+    normalized = list(dict.fromkeys(host.strip().lower() for host in hosts))
+    if not normalized:
+        raise ValueError('A proxy secret needs at least one approved host')
+    if len(normalized) > MAX_PROXY_HOSTS:
+        raise ValueError(
+            f'A proxy secret can have at most {MAX_PROXY_HOSTS} approved hosts'
+        )
+    for host in normalized:
+        pattern = _PROXY_WILDCARD_HOST if host.startswith('*') else _PROXY_HOST
+        if len(host) > 253 or not pattern.fullmatch(host):
+            raise ValueError(
+                f'Invalid approved host {host!r}: use a host name such as '
+                'api.example.com or a wildcard such as *.example.com'
+            )
+    return normalized
 
 
 class Secrets(BaseModel):
@@ -191,12 +231,43 @@ class CustomSecretWithoutValue(BaseModel):
     # OPENHANDS_API_KEY). These are not stored custom secrets and cannot be
     # edited or deleted through the personal secrets endpoints.
     system_managed: bool = False
+    # How the secret reaches a sandbox and, for ``proxy``, the hosts the secret
+    # proxy may send the value to. A write that omits ``delivery`` keeps the
+    # stored delivery and hosts.
+    delivery: SecretDelivery = SecretDelivery.DIRECT
+    proxy_hosts: list[str] = Field(default_factory=list)
 
     @field_validator('name')
     @classmethod
     def validate_secret_name(cls, v: str) -> str:
         validate_env_var_name(v, field_name='secret name')
         return v
+
+    @model_validator(mode='after')
+    def validate_proxy_hosts(self) -> Self:
+        self.proxy_hosts = normalize_proxy_hosts(self.delivery, self.proxy_hosts)
+        return self
+
+    @model_serializer(mode='wrap')
+    def serialize_delivery(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        """Leave ``delivery`` and ``proxy_hosts`` out for a direct secret.
+
+        Readers take their absence as direct, so a direct secret keeps the
+        four-field shape existing clients know.
+        """
+        data = handler(self)
+        if self.delivery == SecretDelivery.DIRECT:
+            data.pop('delivery', None)
+            data.pop('proxy_hosts', None)
+        return data
+
+
+class SecretProxyAvailability(BaseModel):
+    """Whether the caller's current organization may use proxy delivery."""
+
+    available: bool = False
 
 
 class CustomSecretCreate(CustomSecretWithoutValue):

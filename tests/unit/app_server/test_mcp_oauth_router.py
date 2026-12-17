@@ -37,6 +37,8 @@ from openhands.app_server.user_auth import get_user_id, get_user_settings
 from openhands.app_server.utils.dependencies import check_session_api_key
 from openhands.sdk.mcp.config import MCPOAuthState
 
+pytestmark = pytest.mark.usefixtures('approved_mcp_hosts')
+
 MCP_URL = 'https://mcp.atlassian.example/v1/mcp'
 WEB_URL = 'https://app.example.test'
 CALLBACK_URL = f'{WEB_URL}/api/v1/mcp/oauth/callback'
@@ -138,7 +140,7 @@ def resolve():
     with patch(
         'openhands.app_server.mcp.mcp_test_router._resolve_probe_addresses'
     ) as mock:
-        mock.return_value = [ip_address('203.0.113.10')]
+        mock.return_value = [ip_address('93.184.216.34')]
         yield mock
 
 
@@ -455,6 +457,22 @@ async def test_completed_job_state_refuses_an_unfinished_job(redis):
         await completed_oauth_job_state(job_id, USER_ID, MCP_URL)
 
     assert unfinished.value.status_code == 422
+
+
+def test_start_refuses_a_server_that_is_not_on_the_allowlist(redis):
+    client = _client()
+
+    response = client.post(
+        '/api/v1/mcp/oauth/start',
+        json={
+            'name': 'atlassian',
+            'server': {**OAUTH_SERVER, 'url': 'https://unlisted.example.org/mcp'},
+            'timeout': 120,
+        },
+    )
+
+    assert response.status_code == 403
+    assert redis.hashes == {}
 
 
 def test_start_requires_an_oauth_credential(redis):

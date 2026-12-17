@@ -27,17 +27,25 @@ from openhands.app_server.settings.agent_profiles import (
     MAX_AGENT_PROFILES,
     AgentProfiles,
 )
-from openhands.app_server.settings.settings_models import Settings
+from openhands.app_server.settings.llm_profiles import LLMProfiles
+from openhands.app_server.settings.settings_models import (
+    SandboxGroupingStrategy,
+    Settings,
+)
 from openhands.app_server.user.user_models import UserInfo
 from openhands.app_server.user_auth import get_user_id
+from openhands.sdk.llm import LLM
 from openhands.sdk.mcp.config import MCPServer
 from openhands.sdk.profiles import (
     SEED_PROFILE_NAME,
     ACPAgentProfile,
     AgentProfileStoreProtocol,
     OpenHandsAgentProfile,
+    cascade_rename,
+    find_referrers,
     save_profile_preserving_identity,
 )
+from server.verified_models.verified_model_service import StoredVerifiedModel
 from storage.org import Org
 from storage.org_mcp_servers import OrgMcpServer, dump_org_mcp_servers
 from storage.org_member import OrgMember
@@ -55,6 +63,7 @@ with patch('storage.database.a_session_maker'):
         clear_org_default_agent_profile,
         delete_agent_profile,
         get_agent_profile,
+        get_agent_profile_launch_options,
         list_agent_profiles,
         materialize_agent_profile,
         rename_agent_profile,
@@ -104,6 +113,49 @@ class TestAgentProfilesContainer:
         summaries = {s['name']: s for s in store.list_summaries()}
         assert summaries['reviewer']['llm_profile_ref'] == 'haiku'
         assert summaries['claude']['llm_profile_ref'] is None  # ACP carries no ref
+
+    def test_llm_profile_referrers_include_the_available_routes(self):
+        """An LLM profile a profile only offers as a route is still referenced,
+        so the FK guard keeps it from being deleted."""
+        store = AgentProfiles()
+        save_profile_preserving_identity(
+            store,
+            OpenHandsAgentProfile(
+                name='reviewer',
+                llm_profile_ref='primary',
+                available_llm_profile_refs=['fallback'],
+            ),
+        )
+
+        referrers = find_referrers(store, 'fallback')
+
+        assert referrers == ['reviewer']
+
+    @pytest.mark.parametrize(
+        ('renamed', 'default_route', 'available_routes'),
+        [
+            ('primary', 'primary-v2', ['primary-v2', 'fallback']),
+            ('fallback', 'primary', ['primary', 'fallback-v2']),
+        ],
+    )
+    def test_llm_profile_rename_repoints_only_the_routes_that_cite_it(
+        self, renamed, default_route, available_routes
+    ):
+        store = AgentProfiles()
+        save_profile_preserving_identity(
+            store,
+            OpenHandsAgentProfile(
+                name='reviewer',
+                llm_profile_ref='primary',
+                available_llm_profile_refs=['fallback'],
+            ),
+        )
+
+        cascade_rename(store, renamed, f'{renamed}-v2')
+
+        profile = store.load('reviewer')
+        assert profile.llm_profile_ref == default_route
+        assert profile.available_llm_profile_refs == available_routes
 
     def test_rename_preserves_id_and_active_pointer(self):
         store = AgentProfiles()
@@ -745,6 +797,39 @@ async def _set_title_llm_profile(async_session_maker, org_id, name):
         await session.commit()
 
 
+async def _set_llm_profiles(async_session_maker, org_id, names, active):
+    """Replace the org's LLM profiles with copies of the seeded ``Default``."""
+    async with async_session_maker() as session:
+        org = (
+            (await session.execute(select(Org).where(Org.id == org_id)))
+            .scalars()
+            .first()
+        )
+        llm = org.llm_profiles['profiles']['Default']
+        org.llm_profiles = {
+            'profiles': {name: llm for name in names},
+            'active': active,
+        }
+        await session.commit()
+
+
+async def _save_personal_profile(name, llm_profile_ref):
+    await save_agent_profile(
+        name=name,
+        body={'llm_profile_ref': llm_profile_ref},
+        scope='personal',
+        effective_org_id=ORG_ID,
+        user_id=str(USER_ID),
+    )
+
+
+async def _personal_llm_profile_ref(name):
+    detail = await get_agent_profile(
+        name=name, scope='personal', effective_org_id=ORG_ID, user_id=str(USER_ID)
+    )
+    return detail.profile.llm_profile_ref
+
+
 class TestLLMProfileFKGuard:
     @pytest.mark.asyncio
     async def test_delete_clears_member_title_profile_pointer(
@@ -774,6 +859,69 @@ class TestLLMProfileFKGuard:
             await delete_profile(org_id=org_id, name='Default', user_id=str(USER_ID))
         assert exc.value.status_code == 409
         assert 'reviewer' in str(exc.value.detail)
+
+    @pytest.mark.asyncio
+    async def test_delete_moves_personal_agent_profiles_to_default_llm_profile(
+        self, async_session_maker, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange
+        org_id = patch_org_profile_routes
+        # A saved LLM profile name is not held to the agent profile name
+        # pattern, so the default may contain a space.
+        await _set_llm_profiles(
+            async_session_maker, org_id, ['retired', 'Team default'], 'Team default'
+        )
+        await _save_personal_profile('mine', llm_profile_ref='retired')
+
+        # Act
+        await delete_profile(org_id=org_id, name='retired', user_id=str(USER_ID))
+
+        # Assert
+        assert await _personal_llm_profile_ref('mine') == 'Team default'
+
+    @pytest.mark.asyncio
+    async def test_delete_moves_personal_agent_profiles_to_live_default_llm_profile(
+        self, async_session_maker, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange: no stored profile is left to be the default, but the
+        # deployment serves a live ``Default``.
+        org_id = patch_org_profile_routes
+        await _set_llm_profiles(async_session_maker, org_id, ['retired'], 'retired')
+        async with async_session_maker() as session:
+            session.add(
+                StoredVerifiedModel(
+                    model_name='managed-default',
+                    provider='openhands',
+                    is_enabled=True,
+                    is_verified=True,
+                    is_free=True,
+                    is_default=True,
+                )
+            )
+            await session.commit()
+        await _save_personal_profile('mine', llm_profile_ref='retired')
+
+        # Act
+        await delete_profile(org_id=org_id, name='retired', user_id=str(USER_ID))
+
+        # Assert
+        assert await _personal_llm_profile_ref('mine') == 'Default'
+
+    @pytest.mark.asyncio
+    async def test_delete_refused_when_personal_agent_profiles_have_no_default_left(
+        self, patch_org_profile_routes, patch_agent_routes
+    ):
+        # Arrange: the seeded org's only LLM profile is its default.
+        org_id = patch_org_profile_routes
+        await _save_personal_profile('mine', llm_profile_ref='Default')
+
+        # Act
+        with pytest.raises(HTTPException) as exc:
+            await delete_profile(org_id=org_id, name='Default', user_id=str(USER_ID))
+
+        # Assert
+        assert exc.value.status_code == 409
+        assert 'Set another LLM profile as the default first' in exc.value.detail
 
     @pytest.mark.asyncio
     async def test_rename_cascades_to_agent_profile_ref(
@@ -860,7 +1008,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox = result
+        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
         assert resolved_id == pid
 
     def test_stale_pointer_rejects_the_launch(self):
@@ -886,7 +1034,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, resolved_id, revision, _refs, _sandbox = result
+        dump, resolved_id, revision, _refs, _sandbox, _grouping = result
         assert resolved_id == pid
         assert revision == 0
         assert dump['agent_kind'] == 'openhands'
@@ -921,7 +1069,7 @@ class TestResolveActiveAgentProfile:
         )
 
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox = result
+        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
         assert set(dump['mcp_config']) == {'shttp'}
         assert dump['mcp_config']['shttp']['auth'] == {
             'strategy': 'bearer',
@@ -963,7 +1111,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox = result
+        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
         assert dump['llm']['model'] == 'openhands/claude-opus-5'
         assert dump['llm'].get('base_url') is None
 
@@ -980,8 +1128,28 @@ class TestResolveActiveAgentProfile:
             org, member, {}, None, override_agent_profile_id=pid
         )
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox = result
+        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
         assert resolved_id == pid
+
+    def test_skips_a_grouping_strategy_the_deployment_no_longer_knows(self):
+        """A strategy saved under a name this deployment has since dropped
+        does not fail the launch: it resolves as unset."""
+        store = self._store()
+        org, pid = self._org_with(
+            OpenHandsAgentProfile(
+                name='reviewer',
+                llm_profile_ref='Default',
+                sandbox_grouping_strategy='RETIRED_STRATEGY',
+            )
+        )
+        member = MagicMock(spec=OrgMember)
+        member.agent_profiles = None
+        member.active_agent_profile_id = pid
+
+        result = store._resolve_active_agent_profile(org, member, {}, None)
+
+        assert result is not None
+        assert result.sandbox_grouping_strategy is None
 
     def test_override_id_does_not_mutate_member_pointer(self):
         store = self._store()
@@ -1071,7 +1239,13 @@ class TestPersistedVsResolvedSettingsView:
     mcp_config, the referenced LLM profile's key) can never round-trip into
     the member/org rows."""
 
-    async def _setup_active_profile(self, async_session_maker, org_id, mcp_server_refs):
+    async def _setup_active_profile(
+        self,
+        async_session_maker,
+        org_id,
+        mcp_server_refs,
+        sandbox_grouping_strategy=None,
+    ):
         """Profile with the given refs, member pointed at it, member
         mcp_config with three servers, full load() viable."""
         ap = AgentProfiles()
@@ -1081,6 +1255,7 @@ class TestPersistedVsResolvedSettingsView:
                 name='reviewer',
                 llm_profile_ref='Default',
                 mcp_server_refs=mcp_server_refs,
+                sandbox_grouping_strategy=sandbox_grouping_strategy,
             ),
         )
         await _set_agent_profiles(async_session_maker, org_id, ap)
@@ -1265,6 +1440,36 @@ class TestPersistedVsResolvedSettingsView:
 
             with pytest.raises(ValueError, match='resolved Agent-Profile'):
                 await store.store(settings)
+
+    @pytest.mark.asyncio
+    async def test_resolved_load_carries_the_profile_grouping_strategy(
+        self, async_session_maker, patch_agent_routes
+    ):
+        """The launch view carries the active profile's sandbox option, a
+        retired sharing strategy as the one sharing option; the persisted view
+        never does."""
+        org_id = patch_agent_routes
+        await self._setup_active_profile(
+            async_session_maker,
+            org_id,
+            [],
+            sandbox_grouping_strategy='LEAST_RECENTLY_USED',
+        )
+
+        from storage.saas_settings_store import SaasSettingsStore
+
+        with self._store_patches(async_session_maker):
+            store = SaasSettingsStore(str(USER_ID), effective_org_id=org_id)
+            resolved = await store.load(resolve_agent_profile=True)
+            persisted = await store.load()
+
+        assert resolved is not None
+        assert persisted is not None
+        assert (
+            resolved.active_agent_profile_sandbox_grouping_strategy
+            == SandboxGroupingStrategy.GROUP_BY_NEWEST
+        )
+        assert persisted.active_agent_profile_sandbox_grouping_strategy is None
 
     @pytest.mark.asyncio
     async def test_default_tools_are_finalized_by_the_runtime(
@@ -1734,7 +1939,7 @@ class TestProfileSecretScope:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, _id, _revision, refs, _sandbox = result
+        _dump, _id, _revision, refs, _sandbox, _grouping = result
         assert refs == ['DATADOG_API_KEY']
 
 
@@ -1761,7 +1966,7 @@ class TestPersonalProfileLaunch:
         org, member, pid = self._personal()
         result = self._store()._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        settings, resolved_id, revision, refs, _sandbox = result
+        settings, resolved_id, revision, refs, _sandbox, _grouping = result
         assert (resolved_id, revision, refs) == (pid, 0, ['allowed'])
         assert settings['tools'] == []
         assert settings['llm']['model'] == 'gpt-4o'
@@ -2189,6 +2394,75 @@ class TestOrgMcpServerListings:
                 await store.store(settings)
 
     @pytest.mark.asyncio
+    async def test_launch_options_list_personal_and_org_resources(
+        self, async_session_maker, patch_agent_routes, monkeypatch
+    ):
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await _set_org_mcp_servers(async_session_maker, org_id, ORG_LISTINGS)
+        await _set_member_mcp_config(async_session_maker, org_id, MEMBER_MCP_SERVERS)
+
+        async with async_session_maker() as session:
+            org = await session.get(Org, org_id)
+            profiles = LLMProfiles()
+            profiles.save(
+                'Team Claude',
+                LLM(model='anthropic/claude-sonnet-4', api_key='sk-org'),
+            )
+            org.llm_profiles = profiles.model_dump(
+                mode='json', context={'expose_secrets': True}
+            )
+            await session.commit()
+
+        # SaaS settings surface the same org profiles plus a materialized default.
+        settings = Settings(llm_profiles=profiles)
+        settings.llm_profiles.save(
+            'Default', LLM(model='openai/gpt-4o-mini', api_key='sk-test-default')
+        )
+
+        class PersonalSecrets:
+            async def list_personal(self):
+                return [('NPM_TOKEN', 'personal npm token')]
+
+        class SharedSecrets:
+            async def list_shared(self):
+                secret = MagicMock()
+                secret.name = 'ORG_OPENAI_KEY'
+                secret.description = 'shared OpenAI key'
+                return [secret]
+
+        async def personal_store(*_args, **_kwargs):
+            return PersonalSecrets()
+
+        async def shared_store(*_args, **_kwargs):
+            return SharedSecrets()
+
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.SaasSecretsStore.get_instance',
+            personal_store,
+        )
+        monkeypatch.setattr(
+            'server.routes.agent_profiles.OrgSecretsStore.get_instance',
+            shared_store,
+        )
+
+        options = await get_agent_profile_launch_options(
+            effective_org_id=org_id, user_id=uid, settings=settings
+        )
+
+        assert sorted((p.name, p.scope, p.editable) for p in options.llm_profiles) == [
+            ('Default', 'org', False),
+            ('Team Claude', 'org', False),
+        ]
+        assert {(m.scope, m.name, m.editable) for m in options.mcp_servers} >= {
+            ('personal', 'a', True),
+            ('org', 'datadog-shared', False),
+        }
+        assert {(s.scope, s.name, s.editable) for s in options.secrets} == {
+            ('personal', 'NPM_TOKEN', True),
+            ('org', 'ORG_OPENAI_KEY', False),
+        }
+
     async def test_personal_profile_can_choose_an_org_listing(
         self, async_session_maker, patch_agent_routes
     ):
@@ -2406,17 +2680,21 @@ _SPECS = PresetSandboxSpecService(
 )
 
 
-def _profile_body(image: str | None = None) -> dict:
+def _profile_body(
+    image: str | None = None, grouping_strategy: str | None = None
+) -> dict:
     body: dict = {'llm_profile_ref': 'Default'}
     if image is not None:
         body['sandbox'] = {'spec_id': image}
+    if grouping_strategy is not None:
+        body['sandbox_grouping_strategy'] = grouping_strategy
     return body
 
 
-async def _save(name, scope='org', image=None):
+async def _save(name, scope='org', image=None, grouping_strategy=None):
     await save_agent_profile(
         name=name,
-        body=_profile_body(image),
+        body=_profile_body(image, grouping_strategy),
         scope=scope,
         effective_org_id=ORG_ID,
         user_id=str(USER_ID),
@@ -2467,6 +2745,52 @@ class TestProfileSandboxImage:
             name='data-science', effective_org_id=ORG_ID, user_id=str(USER_ID)
         )
         assert detail.profile.sandbox is None
+
+
+class TestProfileSandboxGroupingStrategy:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('scope', ['org', 'personal'])
+    async def test_save_keeps_a_grouping_strategy_without_a_sandbox_spec(
+        self, patch_agent_routes, scope
+    ):
+        await _save('reviewer', scope=scope, grouping_strategy='GROUP_BY_NEWEST')
+
+        detail = await get_agent_profile(
+            name='reviewer',
+            scope=scope,
+            effective_org_id=ORG_ID,
+            user_id=str(USER_ID),
+        )
+
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
+        assert detail.profile.sandbox is None
+
+    @pytest.mark.asyncio
+    async def test_save_stores_a_retired_sharing_strategy_as_the_sharing_option(
+        self, patch_agent_routes
+    ):
+        # Arrange / Act: a client that edits an older profile sends its stored
+        # strategy back.
+        await _save('reviewer', grouping_strategy='FEWEST_CONVERSATIONS')
+
+        # Assert
+        detail = await get_agent_profile(
+            name='reviewer', effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert detail.profile.sandbox_grouping_strategy == 'GROUP_BY_NEWEST'
+
+    @pytest.mark.asyncio
+    async def test_save_rejects_a_grouping_strategy_the_deployment_does_not_know(
+        self, patch_agent_routes
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await _save('reviewer', grouping_strategy='SHARE_EVERYTHING')
+
+        assert exc.value.status_code == 422
+        listing = await list_agent_profiles(
+            effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert 'reviewer' not in [p.name for p in listing.profiles]
 
 
 class TestOrgDefaultAgentProfile:

@@ -21,8 +21,9 @@ its principal still is one (``is_active_org_member``).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Literal
 from uuid import UUID
@@ -40,6 +41,7 @@ from openhands.app_server.sandbox.remote_sandbox_service import (
     RemoteSandboxServiceInjector,
 )
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
+from openhands.app_server.utils.auth import secrets_equal
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.auth_error import AuthError
 from server.auth.saas_user_auth import SaasUserAuth
@@ -54,6 +56,14 @@ MAX_NAMES = 20
 _SYSTEM_SECRET_NAMES = frozenset({'OPENHANDS_API_KEY'})
 
 SecretLookupKind = Literal['provider', 'oauth', 'custom']
+
+# Who may redeem a provider-backed GitLab reference (OHE-4328), signed as
+# ``consumer``. A ``sandbox`` consumer also names its sandbox. The claim is
+# deliberately not ``sandbox_id``: that one keeps its existing meaning, and
+# missing-row fallback, for credential-helper grants.
+SecretLookupConsumer = Literal['service', 'sandbox']
+CONSUMER_CLAIM = 'consumer'
+CONSUMER_SANDBOX_CLAIM = 'consumer_sandbox_id'
 
 
 @dataclass(frozen=True)
@@ -133,6 +143,60 @@ async def user_auth_for_org(user_id: str, org_id: UUID) -> SaasUserAuth:
     user_auth.set_effective_org_id_override(org_id)
     await user_auth.get_effective_org_id()
     return user_auth
+
+
+def consumer_binding_claims(
+    consumer: SecretLookupConsumer, sandbox_id: str | None
+) -> dict[str, str]:
+    """The claims that bind a reference to its redeemer (OHE-4328)."""
+    if consumer == 'service' and sandbox_id is None:
+        return {CONSUMER_CLAIM: 'service'}
+    if consumer == 'sandbox' and sandbox_id:
+        return {CONSUMER_CLAIM: 'sandbox', CONSUMER_SANDBOX_CLAIM: sandbox_id}
+    raise ValueError('a sandbox consumer, and only it, names its sandbox')
+
+
+async def is_gitlab_provider_target(target: SecretLookupTarget) -> bool:
+    """Whether a target is a provider-backed GitLab token.
+
+    A GitLab provider type, or a named OAuth secret of a GitLab provider (an
+    unreadable provider row counts as GitLab, so it is bound: the stricter
+    outcome). Custom secrets and other providers are never bound.
+    """
+    if target.kind == 'provider':
+        return target.claims.get('provider_type') == ProviderType.GITLAB.value
+    if target.kind == 'oauth':
+        from server.gitlab_relay.policy import is_gitlab_oauth_provider
+
+        return await is_gitlab_oauth_provider(int(target.claims['oauth_provider_id']))
+    return False
+
+
+async def bind_gitlab_provider_target(
+    target: SecretLookupTarget,
+    consumer: SecretLookupConsumer | None,
+    *,
+    sandbox_id: str | None = None,
+) -> SecretLookupTarget:
+    """``target`` with its redeemer's claims when it is a GitLab provider token."""
+    if consumer is None or not await is_gitlab_provider_target(target):
+        return target
+    return replace(
+        target,
+        claims={**target.claims, **consumer_binding_claims(consumer, sandbox_id)},
+    )
+
+
+def automations_service_key_matches(candidate: str | None) -> bool:
+    """Whether ``candidate`` is the automations service key.
+
+    Read from ``AUTOMATIONS_SERVICE_KEY`` at call time, the variable the
+    service routes authenticate with. Unset or empty never matches.
+    """
+    expected = os.getenv('AUTOMATIONS_SERVICE_KEY', '').strip()
+    if not expected or not candidate:
+        return False
+    return secrets_equal(candidate, expected)
 
 
 async def resolve_secret_names(

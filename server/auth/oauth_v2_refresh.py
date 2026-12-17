@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import httpx
@@ -22,9 +22,17 @@ from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.utils.http_session import httpx_verify_option
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.auth.provider_refresh import (
+    RefreshTokenRejectedError as RefreshTokenRejectedError,
+)
+from server.auth.provider_refresh import (
+    post_git_token_refresh,
+    refresh_error_code,
+)
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import (
     DEFAULT_PERMITTED_DRIFT_SECONDS,
+    GIT_PROVIDER_TYPES,
     OAuthProviderDetails,
 )
 from storage.auth_provider_store import AuthProviderStore
@@ -37,10 +45,6 @@ REFRESH_HTTP_TIMEOUT = 15.0
 # ``invalid_grant`` is RFC 6749 section 5.2; GitHub sends ``bad_refresh_token``
 # with a 200 status.
 REJECTED_REFRESH_ERRORS = frozenset({'invalid_grant', 'bad_refresh_token'})
-
-
-class RefreshTokenRejectedError(ValueError):
-    """The provider refused the refresh token: only re-linking can recover."""
 
 
 def _oauth_details(provider: AuthProvider) -> OAuthProviderDetails:
@@ -83,6 +87,40 @@ def get_gitlab_host(provider: AuthProvider) -> str | None:
     return base_url.split('://', 1)[1] if base_url else None
 
 
+def get_github_host(provider: AuthProvider) -> str | None:
+    """Host of the GitHub instance behind ``provider``.
+
+    ``github.com`` for the hosted service, the server's own host for GitHub
+    Enterprise Server. Taken from the provider's OAuth endpoints, which GitHub
+    serves under ``/login/oauth/``. ``None`` when the provider has no usable
+    endpoint URL.
+    """
+    details = provider.details
+    if not isinstance(details, OAuthProviderDetails):
+        return None
+    for url in (details.token_url, details.authorization_url):
+        if url and '/login/oauth/' in url:
+            host = urlsplit(url).netloc
+            if host:
+                return host
+    return None
+
+
+def get_provider_host(provider: AuthProvider) -> str | None:
+    """The host of the self-hostable git instance behind ``provider``, if any.
+
+    Only GitLab and GitHub can run on a host other than their hosted service.
+    """
+    details = provider.details
+    if not isinstance(details, OAuthProviderDetails):
+        return None
+    if details.provider_type == ProviderType.GITLAB:
+        return get_gitlab_host(provider)
+    if details.provider_type == ProviderType.GITHUB:
+        return get_github_host(provider)
+    return None
+
+
 def get_permitted_drift_seconds(provider: AuthProvider) -> int:
     """Clock-drift margin for a provider, defaulted for non-OAuth2 kinds."""
     details = provider.details
@@ -104,14 +142,6 @@ def _parse_token_body(response: httpx.Response) -> dict:
         )
         for k, v in parsed.items()
     }
-
-
-def _refresh_error_code(response: httpx.Response) -> str | None:
-    try:
-        error = _parse_token_body(response).get('error')
-    except ValueError:
-        return None
-    return error if isinstance(error, str) else None
 
 
 def _parse_token_response(
@@ -145,7 +175,7 @@ def _parse_token_response(
 
 
 async def refresh_oauth_token(
-    provider: AuthProvider, refresh_token: str
+    provider: AuthProvider, refresh_token: str, *, git_refresh: bool = False
 ) -> dict[str, object]:
     """Exchange a refresh token for a new token pair at the provider's ``token_url``.
 
@@ -171,12 +201,14 @@ async def refresh_oauth_token(
     async with httpx.AsyncClient(
         verify=httpx_verify_option(), timeout=REFRESH_HTTP_TIMEOUT
     ) as client:
-        response = await client.post(
-            token_url,
-            data=payload,
-            headers={'Accept': 'application/json'},
-        )
-        error_code = _refresh_error_code(response)
+        headers = {'Accept': 'application/json'}
+        if git_refresh:
+            response = await post_git_token_refresh(
+                client, token_url, data=payload, headers=headers
+            )
+        else:
+            response = await client.post(token_url, data=payload, headers=headers)
+        error_code = refresh_error_code(response)
         if error_code in REJECTED_REFRESH_ERRORS:
             logger.warning(
                 'oauth_v2 refresh token rejected provider=%s status=%s error=%s',
@@ -225,7 +257,11 @@ def make_refresh_callback(
         _access_expires_at: datetime | None,
         _refresh_expires_at: datetime | None,
     ) -> RefreshResult | None:
-        return await refresh_oauth_token(provider, refresh_token)
+        return await refresh_oauth_token(
+            provider,
+            refresh_token,
+            git_refresh=_oauth_details(provider).provider_type in GIT_PROVIDER_TYPES,
+        )
 
     return _callback
 

@@ -4,6 +4,10 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router";
 import McpService from "#/api/mcp-service/mcp-service.api";
+import type {
+  MCPOAuthStartResponse,
+  MCPOAuthStatusResponse,
+} from "#/api/mcp-service/mcp-service.types";
 import { oauthV2Service } from "#/api/oauth-v2-service/oauth-v2-service.api";
 import OptionService from "#/api/option-service/option-service.api";
 import { OrgMcpServerItem } from "#/api/org-mcp-servers.types";
@@ -379,6 +383,223 @@ describe("MCPSettingsScreen connection test", () => {
       );
     },
   );
+});
+
+describe("MCPSettingsScreen personal OAuth servers", () => {
+  const url = "https://mcp.example.com/mcp";
+  const signedIn: MCPOAuthStatusResponse = {
+    ok: true,
+    status: "succeeded",
+    job_id: "job-1",
+    oauth_state: { tokens: { access_token: "token" } },
+  };
+  const started: MCPOAuthStartResponse = {
+    ok: true,
+    job_id: "job-1",
+    authorization_url: "https://auth.example/authorize",
+  };
+
+  function arrangeServers(mcpConfig: Record<string, unknown> = {}) {
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
+      buildSettings({
+        agent_settings: { mcp_config: mcpConfig },
+      } as Partial<Settings>),
+    );
+    return vi.spyOn(SettingsService, "saveSettings").mockResolvedValue(true);
+  }
+
+  function arrangeSignIn(status: MCPOAuthStatusResponse) {
+    vi.spyOn(window, "open").mockReturnValue({
+      close: vi.fn(),
+      location: {},
+    } as never);
+    const getOAuthStatus = vi
+      .spyOn(McpService, "getOAuthStatus")
+      .mockResolvedValue(status);
+    const startOAuth = vi
+      .spyOn(McpService, "startOAuth")
+      .mockResolvedValue(started);
+    return { startOAuth, getOAuthStatus };
+  }
+
+  async function openAddModalOnOAuth() {
+    renderMcpSettingsScreen();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "SETTINGS$MCP_ADD_SERVER" }),
+    );
+    await userEvent.type(await screen.findByTestId("url-input"), url);
+    await userEvent.click(screen.getByTestId("auth-mode-dropdown"));
+    await userEvent.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$MCP_ORG_AUTH_OAUTH",
+      }),
+    );
+  }
+
+  it("signs in before saving an OAuth server and stores its tokens", async () => {
+    // Arrange
+    const saveSettings = arrangeServers();
+    const { startOAuth } = arrangeSignIn(signedIn);
+    const auth = {
+      strategy: "oauth2",
+      authentication: {
+        type: "oauth",
+        client_id: null,
+        client_secret: null,
+        scopes: null,
+      },
+    };
+
+    // Act
+    await openAddModalOnOAuth();
+    await userEvent.click(screen.getByTestId("submit-button"));
+
+    // Assert
+    await waitFor(() =>
+      expect(saveSettings).toHaveBeenCalledWith({
+        agent_settings_diff: {
+          mcp_config: {
+            sse: {
+              url,
+              transport: "sse",
+              auth: { ...auth, state: signedIn.oauth_state },
+            },
+          },
+        },
+      }),
+    );
+    expect(startOAuth).toHaveBeenCalledWith({
+      name: "sse",
+      server: { url, transport: "sse", auth },
+      timeout: 120,
+    });
+  });
+
+  it("keeps the form open and explains a sign-in that failed", async () => {
+    // Arrange
+    const saveSettings = arrangeServers();
+    arrangeSignIn({
+      ok: false,
+      status: "failed",
+      job_id: "job-1",
+      error: "invalid_client",
+      error_kind: "unknown",
+    });
+
+    // Act
+    await openAddModalOnOAuth();
+    await userEvent.click(screen.getByTestId("submit-button"));
+
+    // Assert
+    expect(await screen.findByTestId("mcp-test-message")).toHaveTextContent(
+      "MCP$TEST_ERROR_UNKNOWN",
+    );
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("stops showing a failed sign-in when another method is chosen", async () => {
+    // Arrange
+    arrangeServers();
+    arrangeSignIn({
+      ok: false,
+      status: "failed",
+      job_id: "job-1",
+      error: "invalid_client",
+      error_kind: "unknown",
+    });
+    await openAddModalOnOAuth();
+    await userEvent.click(screen.getByTestId("submit-button"));
+    await screen.findByTestId("mcp-test-message");
+
+    // Act
+    await userEvent.click(screen.getByTestId("auth-mode-dropdown"));
+    await userEvent.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$MCP_ORG_AUTH_BEARER",
+      }),
+    );
+
+    // Assert
+    expect(screen.queryByTestId("mcp-test-message")).not.toBeInTheDocument();
+  });
+
+  it("says it is authorizing while the sign-in runs", async () => {
+    // Arrange
+    arrangeServers();
+    const { startOAuth } = arrangeSignIn(signedIn);
+    startOAuth.mockReturnValue(new Promise(() => {}));
+
+    // Act
+    await openAddModalOnOAuth();
+    await userEvent.click(screen.getByTestId("submit-button"));
+
+    // Assert
+    const submit = screen.getByTestId("submit-button");
+    expect(submit).toHaveTextContent("SETTINGS$MCP_ORG_OAUTH_AUTHORIZING");
+    expect(submit).toBeDisabled();
+  });
+
+  it("saves nothing when the form is closed before the sign-in finishes", async () => {
+    // Arrange
+    const saveSettings = arrangeServers();
+    const { startOAuth, getOAuthStatus } = arrangeSignIn(signedIn);
+    let finishStart: (response: MCPOAuthStartResponse) => void = () => {};
+    startOAuth.mockReturnValue(
+      new Promise((resolve) => {
+        finishStart = resolve;
+      }),
+    );
+
+    // Act
+    await openAddModalOnOAuth();
+    await userEvent.click(screen.getByTestId("submit-button"));
+    await userEvent.click(screen.getByTestId("cancel-button"));
+    finishStart(started);
+    await waitFor(() => expect(getOAuthStatus).toHaveResolved());
+    // Give a save that should not happen the time to reach the service.
+    await new Promise((resolve) => {
+      setTimeout(resolve);
+    });
+
+    // Assert
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("signs an edited OAuth server in under its stored name, with its masked client secret", async () => {
+    // Arrange
+    const authentication = {
+      type: "oauth",
+      client_id: "client-1",
+      client_secret: REDACTED_MCP_SECRET,
+    };
+    arrangeServers({
+      linear: { url, auth: { strategy: "oauth2", authentication } },
+    });
+    const { startOAuth } = arrangeSignIn(signedIn);
+
+    // Act
+    renderMcpSettingsScreen();
+    await userEvent.click(await screen.findByTestId("edit-mcp-server-button"));
+    const nameInput = await screen.findByTestId("name-input");
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "linear-2");
+    await userEvent.click(screen.getByTestId("submit-button"));
+
+    // Assert
+    await waitFor(() =>
+      expect(startOAuth).toHaveBeenCalledWith({
+        name: "linear",
+        server: {
+          url,
+          auth: {
+            strategy: "oauth2",
+            authentication: { ...authentication, scopes: null },
+          },
+        },
+        timeout: 120,
+      }),
+    );
+  });
 });
 
 describe("clientLoader permission checks", () => {

@@ -63,6 +63,7 @@ class TestServerInfoEndpoint:
         assert isinstance(payload['idle_time'], float)
         assert payload['app_version'] == get_version()
         assert payload['sdk_version'] == system_stats.get_sdk_version()
+        assert payload['capabilities'] == system_stats.APP_SERVER_CAPABILITIES
         assert isinstance(payload['resources'], dict)
         # enterprise_release is intentionally not part of this diagnostics
         # endpoint's contract — see /api/v1/release (release_router.py) for

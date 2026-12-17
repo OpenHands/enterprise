@@ -2,7 +2,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useConversationId } from "#/hooks/use-conversation-id";
 import { I18nKey } from "#/i18n/declaration";
 import { useRuntimeIsReady } from "#/hooks/use-runtime-is-ready";
-import { transformVSCodeUrl } from "#/utils/vscode-url-helper";
+import V1ConversationService from "#/api/conversation-service/v1-conversation-service.api";
+import { transformVSCodeUrl, withEditorToken } from "#/utils/vscode-url-helper";
 import { useBatchAppConversations } from "./use-batch-app-conversations";
 import { useBatchSandboxes } from "./use-batch-sandboxes";
 
@@ -14,7 +15,8 @@ interface VSCodeUrlResult {
 /**
  * Unified hook to get VSCode URL for both legacy (V0) and V1 conversations
  * - V0: Uses the legacy getVSCodeUrl API endpoint
- * - V1: Gets the VSCode URL from sandbox exposed_urls
+ * - V1: Takes the VSCode URL from sandbox exposed_urls and asks the agent
+ *   server for the editor token, which is not the session API key.
  */
 export const useUnifiedVSCodeUrl = () => {
   const { conversationId } = useConversationId();
@@ -56,8 +58,38 @@ export const useUnifiedVSCodeUrl = () => {
         };
       }
 
+      const agentServer = sandbox.exposed_urls?.find(
+        (url) => url.name === "AGENT_SERVER",
+      );
+
+      if (!agentServer || !sandbox.session_api_key) {
+        return {
+          url: null,
+          error: I18nKey.VSCODE$URL_NOT_AVAILABLE,
+        };
+      }
+
+      // The URL is only parsed for its path prefix and host.
+      const { vscode_url: agentServerVSCodeUrl } =
+        await V1ConversationService.getVSCodeUrl(
+          conversationId,
+          `${agentServer.url.replace(/\/$/, "")}/api/conversations/${conversationId}`,
+          sandbox.session_api_key,
+        );
+
+      const editorUrl = agentServerVSCodeUrl
+        ? withEditorToken(vscodeUrl.url, agentServerVSCodeUrl)
+        : null;
+
+      if (!editorUrl) {
+        return {
+          url: null,
+          error: I18nKey.VSCODE$URL_NOT_AVAILABLE,
+        };
+      }
+
       return {
-        url: transformVSCodeUrl(vscodeUrl.url),
+        url: transformVSCodeUrl(editorUrl),
         error: null,
       };
     },

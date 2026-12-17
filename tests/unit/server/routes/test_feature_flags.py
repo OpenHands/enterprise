@@ -10,7 +10,7 @@ covered by the super_admins routes integration).
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 
 from server.routes.feature_flags import (
     CreateFlagRequest,
@@ -185,7 +185,9 @@ class TestCreateFlag:
             ),
             patch('server.routes.feature_flags.feature_flag_service.invalidate') as inv,
         ):
-            result = await create_flag(body=body, _='u')
+            result = await create_flag(
+                request=MagicMock(), body=body, response=Response(), user_id='u'
+            )
             assert result.key == 'f'
             inv.assert_called_once_with('f')
 
@@ -198,7 +200,9 @@ class TestCreateFlag:
             side_effect=ValueError('already exists'),
         ):
             with pytest.raises(HTTPException) as exc:
-                await create_flag(body=body, _='u')
+                await create_flag(
+                    request=MagicMock(), body=body, response=Response(), user_id='u'
+                )
             assert exc.value.status_code == 409
 
 
@@ -224,7 +228,13 @@ class TestUpdateFlag:
             ),
             patch('server.routes.feature_flags.feature_flag_service.invalidate') as inv,
         ):
-            result = await update_flag(key='f', body=body, _='u')
+            result = await update_flag(
+                request=MagicMock(),
+                key='f',
+                body=body,
+                response=Response(),
+                user_id='u',
+            )
             assert result.enabled is True
             inv.assert_called_once_with('f')
 
@@ -237,7 +247,13 @@ class TestUpdateFlag:
             return_value=None,
         ):
             with pytest.raises(HTTPException) as exc:
-                await update_flag(key='nope', body=body, _='u')
+                await update_flag(
+                    request=MagicMock(),
+                    key='nope',
+                    body=body,
+                    response=Response(),
+                    user_id='u',
+                )
             assert exc.value.status_code == 404
 
 
@@ -252,7 +268,9 @@ class TestDeleteFlag:
             ),
             patch('server.routes.feature_flags.feature_flag_service.invalidate') as inv,
         ):
-            await delete_flag(key='f', _='u')
+            await delete_flag(
+                request=MagicMock(), key='f', response=Response(), user_id='u'
+            )
             inv.assert_called_once_with('f')
 
     @pytest.mark.asyncio
@@ -263,7 +281,9 @@ class TestDeleteFlag:
             return_value=False,
         ):
             with pytest.raises(HTTPException) as exc:
-                await delete_flag(key='nope', _='u')
+                await delete_flag(
+                    request=MagicMock(), key='nope', response=Response(), user_id='u'
+                )
             assert exc.value.status_code == 404
 
 
@@ -288,7 +308,13 @@ class TestRules:
             ),
             patch('server.routes.feature_flags.feature_flag_service.invalidate') as inv,
         ):
-            result = await create_rule(key='f', body=body, _='u')
+            result = await create_rule(
+                request=MagicMock(),
+                key='f',
+                body=body,
+                response=Response(),
+                user_id='u',
+            )
             assert len(result.rules) == 1
             inv.assert_called_once_with('f')
 
@@ -301,7 +327,13 @@ class TestRules:
             side_effect=ValueError('does not exist'),
         ):
             with pytest.raises(HTTPException) as exc:
-                await create_rule(key='nope', body=body, _='u')
+                await create_rule(
+                    request=MagicMock(),
+                    key='nope',
+                    body=body,
+                    response=Response(),
+                    user_id='u',
+                )
             assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
@@ -324,7 +356,13 @@ class TestRules:
             ),
             patch('server.routes.feature_flags.feature_flag_service.invalidate') as inv,
         ):
-            result = await delete_rule(key='f', rule_id=1, _='u')
+            result = await delete_rule(
+                request=MagicMock(),
+                key='f',
+                rule_id=1,
+                response=Response(),
+                user_id='u',
+            )
             assert result.rules == []
             inv.assert_called_once_with('f')
 
@@ -336,7 +374,13 @@ class TestRules:
             return_value=False,
         ):
             with pytest.raises(HTTPException) as exc:
-                await delete_rule(key='f', rule_id=999, _='u')
+                await delete_rule(
+                    request=MagicMock(),
+                    key='f',
+                    rule_id=999,
+                    response=Response(),
+                    user_id='u',
+                )
             assert exc.value.status_code == 404
 
 

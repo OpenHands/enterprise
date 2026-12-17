@@ -1,4 +1,4 @@
-x-app-image: &app-image ${APP_IMAGE:-ghcr.io/openhands/enterprise-server:1.102.0} # x-release-please-version
+x-app-image: &app-image ${APP_IMAGE:-ghcr.io/openhands/enterprise-server:1.114.0} # x-release-please-version
 
 services:
   db:
@@ -68,6 +68,9 @@ services:
       # The app uses its own password login, so Keycloak is not needed.
       ENABLE_INTEGRATED_IDP: 'true'
       ENABLE_OAUTH_V2_LOGIN: '1'
+      # Azure DevOps repository picker: discover the connected account's organizations.
+      # OPENHANDS_AZURE_DEVOPS_SERVICE_CLS in .env still takes precedence.
+      OPENHANDS_AZURE_DEVOPS_DEFAULT_SERVICE_CLS: integrations.azure_devops.azure_devops_service.ComposeAzureDevOpsService
       ENABLE_SUPER_ADMIN: ${ENABLE_SUPER_ADMIN:-1}
       # Emails in this list (comma separated) are made super admins. If unset, the first user to sign in is automatically made super admins.
       SUPER_ADMIN_EMAILS: ${SUPER_ADMIN_EMAILS:-}
@@ -78,10 +81,12 @@ services:
       OH_LLM_MODEL_KIND: server.verified_models.litellm_proxy_model_router.LiteLLMProxyModelServiceInjector
       OH_ALLOW_USER_LLM_CONFIGURATION: 'true'
       ENABLE_BILLING: 'false'
+      # The app trusts X-Forwarded-For only from these addresses, so it sees the caller's address, not the proxy's.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       # Rate limiting adds nothing for a single evaluator.
       RATE_LIMITING_ENABLED: ${RATE_LIMITING_ENABLED:-false}
-      ENABLE_POSTHOG_ANALYTICS: ${ENABLE_POSTHOG_ANALYTICS:-true}
-      POSTHOG_CLIENT_KEY: ${POSTHOG_CLIENT_KEY-phc_BgzfxKdgsYMLFTmJqt424ZoyVHvKFfrwttLimzdYTKFK}
+      ENABLE_POSTHOG_ANALYTICS: ${ENABLE_POSTHOG_ANALYTICS:-false}
+      POSTHOG_CLIENT_KEY: ${POSTHOG_CLIENT_KEY:-}
       SANDBOX_HOST_PORT: ${APP_PORT:-9043}
       SANDBOX_DOCKER_NETWORK: ${COMPOSE_PROJECT_NAME}_default
       # The app pauses its sandboxes as it stops, so `docker compose down` leaves none running.
@@ -89,8 +94,6 @@ services:
       SANDBOX_CONTAINER_URL_PATTERN: ${WEB_URL:-http://localhost:${APP_PORT:-9043}}/runtime/{sandbox_id}/{port}
       # The app reaches sandboxes through the proxy on the Docker network.
       SANDBOX_INTERNAL_URL: http://proxy
-      # New conversations share the running sandbox with the fewest conversations.
-      OH_APP_CONVERSATION_SANDBOX_GROUPING_STRATEGY: ${OH_APP_CONVERSATION_SANDBOX_GROUPING_STRATEGY:-FEWEST_CONVERSATIONS}
       OH_AGENT_SERVER_ENV: '{"AGENT_SERVER_PORT": "8000"}'
       AUTOMATION_SERVICE_URL: http://automation-server:8000/api/automation
       # This value must match AUTOMATION_SERVICE_KEY on automation-server.
@@ -114,7 +117,7 @@ services:
     restart: unless-stopped
 
   automation-server:
-    image: ${AUTOMATION_IMAGE:-ghcr.io/openhands/automation:1.32.1}
+    image: ${AUTOMATION_IMAGE:-ghcr.io/openhands/automation:1.39.3}
     command:
       ['uvicorn', 'openhands.automation.app:app', '--host', '0.0.0.0', '--port', '8000']
     depends_on:
@@ -148,8 +151,8 @@ services:
       # The service reaches sandboxes through the proxy on the Docker network.
       AUTOMATION_SANDBOX_INTERNAL_URL: http://proxy
       AUTOMATION_CORS_ORIGINS: ${AUTOMATION_CORS_ORIGINS:-http://localhost:${APP_PORT:-9043}}
-      AUTOMATION_POSTHOG_API_KEY: ${POSTHOG_CLIENT_KEY-phc_BgzfxKdgsYMLFTmJqt424ZoyVHvKFfrwttLimzdYTKFK}
-      AUTOMATION_POSTHOG_ENABLED: ${ENABLE_POSTHOG_ANALYTICS:-true}
+      AUTOMATION_POSTHOG_API_KEY: ${POSTHOG_CLIENT_KEY:-}
+      AUTOMATION_POSTHOG_ENABLED: ${ENABLE_POSTHOG_ANALYTICS:-false}
       AUTOMATION_TELEMETRY_DEPLOYMENT_MODE: self_hosted
     healthcheck:
       test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
@@ -159,7 +162,7 @@ services:
     restart: unless-stopped
 
   canvas-server:
-    image: ${AGENT_CANVAS_IMAGE:-ghcr.io/openhands/agent-canvas:1.47.0}
+    image: ${AGENT_CANVAS_IMAGE:-ghcr.io/openhands/agent-canvas:1.53.0}
     init: true
     # The image includes other servers, but this stack only needs its static file server.
     entrypoint: ['node', '/opt/agent-canvas/static-server.mjs']
@@ -228,6 +231,10 @@ configs:
       {
         auto_https off
         admin off
+        # Empty unless an HTTPS file sets it, so the proxy ignores X-Forwarded-For from its callers.
+        servers {
+          trusted_proxies static {$$TRUSTED_PROXIES}
+        }
       }
       :80 {
         # Only automation-server uses this API, so the proxy blocks it.

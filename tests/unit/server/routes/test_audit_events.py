@@ -1,0 +1,3527 @@
+"""The organization audit log through HTTP and real PostgreSQL storage.
+
+Org secrets, API keys, LLM keys, service accounts, members, invitations, the
+organization itself, its settings and its budgets are changed through their own
+routes and the result is read back from
+``GET /api/organizations/{org_id}/audit-events``, so every test checks what an
+Admin opening the audit log would see. The instance-wide log is read from
+``GET /api/admin/audit-events``, as a Super Admin reads it. The retention is set
+through ``/api/admin/audit-log-retention`` and enforced by the maintenance run.
+"""
+
+import json
+import logging
+import re
+from datetime import UTC, datetime, timedelta
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+import yaml
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import event, select, text
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+import run_maintenance_tasks
+from openhands.app_server.services.jwt_service import JwtService
+from openhands.app_server.settings.settings_models import Settings
+from openhands.app_server.user_auth import get_user_id, get_user_settings_store
+from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.utils.encryption_key import EncryptionKey
+from server.auth.saas_user_auth import SaasUserAuth
+from server.logger import setup_json_logger
+from server.maintenance_task_processor import (
+    audit_event_retention_processor,
+    managed_llm_key_ownership_processor,
+    worklog_orphan_purge_processor,
+)
+from server.middleware import RequestIdMiddleware
+from server.routes import audit_events, orgs
+from server.routes.admin_users import admin_user_router
+from server.routes.api_keys import api_router
+from server.routes.feature_flags import feature_flag_router
+from server.routes.instance_admin import instance_admin_router
+from server.routes.oauth_device import oauth_device_router
+from server.routes.oauth_providers_admin import oauth_provider_admin_router
+from server.routes.org_invitations import accept_router, invitation_router
+from server.routes.org_secrets import org_secrets_router
+from server.routes.orgs import org_router
+from server.routes.service_accounts import service_accounts_router
+from server.routes.super_admins import admin_users_router, super_admin_router
+from server.services.admin_user_lifecycle_service import AdminUserLifecycleService
+from server.services.audit_service import (
+    record_auth_event,
+    record_default_org_change,
+    record_invitation_accepted,
+    record_member_joined,
+    record_sign_in_refused,
+    record_sign_out,
+)
+from server.services.feature_flag_service import feature_flag_service
+from server.services.org_app_settings_service import OrgAppSettingsService
+from server.services.org_budget_service import (
+    BudgetChangeRejectedError,
+    BudgetFinancialSnapshotResult,
+    OrgBudgetService,
+)
+from storage.audit_event import AuditEvent
+from storage.audit_event_store import AuditEventStore
+from storage.auth_provider_user_store import AuthProviderUserStore
+from storage.feature_flag_store import FeatureFlagStore
+from storage.org_app_settings_store import OrgAppSettingsStore
+from storage.org_invitation_store import OrgInvitationStore
+from storage.org_member import OrgMember
+from storage.org_secrets_store import OrgSecretsStore
+from storage.org_store import OrgStore
+from storage.role import Role
+from storage.saas_settings_store import ManagedLlmKeyRotation, ManagedLlmKeyStatus
+
+COMPOSE_FILE = Path(__file__).resolve().parents[4] / 'docker-compose.yml'
+USER_ID = str(uuid4())
+RETENTION_URL = '/api/admin/audit-log-retention'
+INSTANCE_URL = '/api/admin/audit-events'
+SECRET_VALUE = 'canary-secret-value'
+DESCRIPTION = 'canary-description'
+HOSTS = ['api.example.com', 'files.example.com']
+
+
+@pytest.fixture
+async def audit(monkeypatch, async_session_maker, create_org):
+    """An org whose Admin signs in with a browser session, the audit log on."""
+    for module in (
+        'org_secrets_store',
+        'audit_event_store',
+        'org_store',
+        'instance_settings_store',
+    ):
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    jwt = JwtService(
+        keys=[EncryptionKey(kid='test', key=SecretStr('test-key'), active=True)]
+    )
+    monkeypatch.setattr(
+        OrgSecretsStore,
+        'get_instance',
+        AsyncMock(side_effect=lambda org_id: OrgSecretsStore(org_id, jwt)),
+    )
+    org = create_org()
+    role = MagicMock()
+    role.name = 'admin'
+    role_lookup = AsyncMock(return_value=role)
+    monkeypatch.setattr('server.auth.authorization.get_user_org_role', role_lookup)
+    monkeypatch.setattr('server.services.audit_service.get_user_org_role', role_lookup)
+    super_role = AsyncMock(return_value=None)
+    monkeypatch.setattr('server.auth.authorization.get_user_super_role', super_role)
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_email = AsyncMock(return_value='alice@acme.org')
+    user_auth.is_service_account.return_value = False
+    monkeypatch.setattr(
+        'server.services.audit_service.get_user_auth',
+        AsyncMock(return_value=user_auth),
+    )
+    flag = AsyncMock(return_value=True)
+    monkeypatch.setattr(audit_events.feature_flag_service, 'resolve', flag)
+    app = FastAPI()
+    app.include_router(org_secrets_router)
+    app.include_router(audit_events.audit_events_router)
+    app.include_router(audit_events.admin_audit_events_router)
+    app.include_router(audit_events.audit_log_retention_router)
+    # As in saas_server: every request gets an ID.
+    app.add_middleware(RequestIdMiddleware)
+    app.dependency_overrides[get_user_id] = lambda: USER_ID
+    with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
+        yield SimpleNamespace(
+            app=app,
+            client=client,
+            role=role,
+            role_lookup=role_lookup,
+            super_role=super_role,
+            user_auth=user_auth,
+            flag=flag,
+            session_maker=async_session_maker,
+            org_id=org.id,
+            base=f'/api/organizations/{org.id}',
+        )
+
+
+@pytest.fixture
+def maintenance_run(session_maker, monkeypatch):
+    """The maintenance job on this test's database, with only the purge queued."""
+    for module in (run_maintenance_tasks, audit_event_retention_processor):
+        monkeypatch.setattr(module, 'session_maker', session_maker)
+    # The run's other tasks are not part of these tests.
+    monkeypatch.setattr(
+        managed_llm_key_ownership_processor,
+        'enqueue_managed_llm_key_ownership_tasks',
+        lambda: 0,
+    )
+    monkeypatch.setattr(
+        worklog_orphan_purge_processor,
+        'enqueue_worklog_orphan_purge_task',
+        lambda: False,
+    )
+    return run_maintenance_tasks.main
+
+
+@pytest.fixture
+def audit_stream(caplog):
+    """Lines of the audit stdout stream, whose logger does not propagate."""
+    logger = logging.getLogger('audit')
+    logger.addHandler(caplog.handler)
+    yield caplog
+    logger.removeHandler(caplog.handler)
+
+
+@pytest.fixture
+def secret_proxy(monkeypatch):
+    """The secret proxy runs and the organization may use proxy delivery."""
+    monkeypatch.setenv('SECRET_PROXY_ENABLED', 'true')
+    monkeypatch.setenv('SECRET_PROXY_CONTROL_TOKEN', 'test-control-token')
+    monkeypatch.setattr(
+        feature_flag_service, 'is_org_allowlisted', AsyncMock(return_value=True)
+    )
+
+
+def _create_secret(audit, name='STRIPE_KEY', description=None, proxy_hosts=None):
+    body = {'name': name, 'value': SECRET_VALUE, 'description': description}
+    if proxy_hosts:
+        body |= {'delivery': 'proxy', 'proxy_hosts': proxy_hosts}
+    response = audit.client.post(f'{audit.base}/secrets', json=body)
+    assert response.status_code == 201, response.text
+
+
+def _set_proxy_hosts(audit, name, proxy_hosts):
+    response = audit.client.put(
+        f'{audit.base}/secrets/{name}/delivery',
+        json={'delivery': 'proxy', 'proxy_hosts': proxy_hosts},
+    )
+    assert response.status_code == 200, response.text
+
+
+def _create_secret_through_compose(audit, peer, forwarded_for):
+    """Create a secret from ``peer``, the app trusting what a stock Compose install trusts."""
+    setting = yaml.safe_load(COMPOSE_FILE.read_text())['services']['app'][
+        'environment'
+    ]['FORWARDED_ALLOW_IPS']
+    trusted = re.sub(r'\$\{\w+:?-([^}]*)\}', r'\1', setting)
+    client = TestClient(
+        ProxyHeadersMiddleware(audit.app, trusted_hosts=trusted), client=(peer, 50000)
+    )
+    response = client.post(
+        f'{audit.base}/secrets',
+        json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE},
+        headers={'X-Forwarded-For': forwarded_for},
+    )
+    assert response.status_code == 201, response.text
+
+
+def _replace_value(audit, name, value, request_id=None, proxy_hosts=None):
+    url = f'{audit.base}/secrets/{name}'
+    payload = {
+        'value': value,
+        'expected_version': audit.client.get(f'{url}/version').json()['version'],
+        'request_id': request_id or str(uuid4()),
+    }
+    if proxy_hosts:
+        payload['proxy_hosts'] = proxy_hosts
+    return payload, audit.client.put(f'{url}/value', json=payload)
+
+
+def _events(audit, **filters):
+    """The org's audit events that match ``filters``, newest first."""
+    response = audit.client.get(f'{audit.base}/audit-events', params=filters)
+    assert response.status_code == 200, response.text
+    return response.json()['items']
+
+
+def _request_as_member(audit, method, path, **kwargs):
+    """Send one request as a Member; the Admin role is back to read the log."""
+    audit.role.name = 'member'
+    try:
+        return audit.client.request(method, f'{audit.base}{path}', **kwargs)
+    finally:
+        audit.role.name = 'admin'
+
+
+def _actions(audit):
+    return [event['action'] for event in _events(audit)]
+
+
+def _target_names(audit, **filters):
+    return [event['target_name'] for event in _events(audit, **filters)]
+
+
+def _record_secret_history(audit):
+    """Alice creates two secrets and deletes one, Bob creates a third, a Member
+    is refused deleting one, and deleting one that is not there fails.
+    """
+    _create_secret(audit, 'STRIPE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+    audit.client.delete(f'{audit.base}/secrets/OPENAI_KEY')
+    audit.user_auth.get_user_email.return_value = 'bob@acme.org'
+    _create_secret(audit, 'stripe_backup')
+    audit.user_auth.get_user_email.return_value = 'alice@acme.org'
+    _request_as_member(audit, 'DELETE', '/secrets/STRIPE_KEY')
+    audit.client.delete(f'{audit.base}/secrets/MISSING')
+
+
+def _sign_in_as_super_admin(audit):
+    superadmin = MagicMock()
+    superadmin.name = 'admin'
+    audit.super_role.return_value = superadmin
+
+
+def _instance_events(audit, **filters):
+    """The audit events of the whole instance, newest first."""
+    response = audit.client.get(INSTANCE_URL, params=filters)
+    assert response.status_code == 200, response.text
+    return response.json()['items']
+
+
+async def _stored_events(audit):
+    """Every audit event in the table, instance-wide ones included."""
+    async with audit.session_maker() as session:
+        return (await session.scalars(select(AuditEvent))).all()
+
+
+async def _record_event_aged(audit, days, target_name):
+    await AuditEventStore.insert(
+        {
+            'event_id': uuid4(),
+            'occurred_at': datetime.now(UTC) - timedelta(days=days),
+            'action': 'org.secret.created',
+            'category': 'secret',
+            'outcome': 'success',
+            'org_id': audit.org_id,
+            'actor_type': 'user',
+            'target_name': target_name,
+            'source': 'app',
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_creating_a_secret_records_who_did_it_and_from_where(audit):
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (event,) = _events(audit)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'org.secret.created',
+        'category': 'secret',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': USER_ID,
+        'actor_email': 'alice@acme.org',
+        'actor_role': 'admin',
+        'auth_method': 'session',
+        'target_type': 'org_secret',
+        'target_id': 'STRIPE_KEY',
+        'target_name': 'STRIPE_KEY',
+        'changes': [{'field': 'delivery', 'old': None, 'new': 'direct'}],
+        'metadata': {},
+        'ip': 'testclient',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_creating_a_proxy_secret_records_its_approved_hosts(audit, secret_proxy):
+    # Act
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['changes'] == [
+        {'field': 'delivery', 'old': None, 'new': 'proxy'},
+        {'field': 'proxy_hosts', 'old': [], 'new': HOSTS},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_editing_a_secret_records_what_changed(audit):
+    # Arrange
+    _create_secret(audit, description=DESCRIPTION)
+
+    # Act
+    audit.client.put(
+        f'{audit.base}/secrets/STRIPE_KEY',
+        json={'name': 'STRIPE_LIVE_KEY', 'description': 'rotated quarterly'},
+    )
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.updated'
+    assert event['target_name'] == 'STRIPE_LIVE_KEY'
+    assert event['changes'] == [
+        {'field': 'name', 'old': 'STRIPE_KEY', 'new': 'STRIPE_LIVE_KEY'},
+        {'field': 'description'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_a_secret_unchanged_records_nothing(audit):
+    # Arrange
+    _create_secret(audit, description=DESCRIPTION)
+
+    # Act: what the settings form sends when only the value field was touched.
+    response = audit.client.put(
+        f'{audit.base}/secrets/STRIPE_KEY',
+        json={'name': 'STRIPE_KEY', 'description': DESCRIPTION},
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert _actions(audit) == ['org.secret.created']
+
+
+@pytest.mark.asyncio
+async def test_switching_a_secret_to_proxy_delivery_records_the_approved_hosts(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    _set_proxy_hosts(audit, 'STRIPE_KEY', HOSTS)
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.updated'
+    assert event['target_name'] == 'STRIPE_KEY'
+    assert event['changes'] == [
+        {'field': 'delivery', 'old': 'direct', 'new': 'proxy'},
+        {'field': 'proxy_hosts', 'old': [], 'new': HOSTS},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_an_approved_host_records_the_old_and_new_hosts(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Act
+    _set_proxy_hosts(audit, 'STRIPE_KEY', ['api.example.com'])
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.updated'
+    assert event['changes'] == [
+        {'field': 'proxy_hosts', 'old': HOSTS, 'new': ['api.example.com']}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_the_delivery_unchanged_records_nothing(audit, secret_proxy):
+    # Arrange
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Act: the stored hosts again. Their order has no meaning.
+    _set_proxy_hosts(audit, 'STRIPE_KEY', HOSTS[::-1])
+
+    # Assert
+    assert _actions(audit) == ['org.secret.created']
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_value_records_the_version_change(audit):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    payload, response = _replace_value(audit, 'STRIPE_KEY', 'next-value')
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.value_replaced'
+    assert event['changes'] == [
+        {
+            'field': 'value_version',
+            'old': payload['expected_version'],
+            'new': response.json()['version'],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_value_with_a_new_host_records_the_host_change(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit, proxy_hosts=['api.example.com'])
+
+    # Act
+    payload, response = _replace_value(
+        audit, 'STRIPE_KEY', 'next-value', proxy_hosts=HOSTS
+    )
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.value_replaced'
+    assert event['changes'] == [
+        {
+            'field': 'value_version',
+            'old': payload['expected_version'],
+            'new': response.json()['version'],
+        },
+        {'field': 'proxy_hosts', 'old': ['api.example.com'], 'new': HOSTS},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_value_with_the_stored_hosts_records_only_the_version(
+    audit, secret_proxy
+):
+    # Arrange
+    _create_secret(audit, proxy_hosts=HOSTS)
+
+    # Act: the settings form sends the hosts with every new value.
+    _replace_value(audit, 'STRIPE_KEY', 'next-value', proxy_hosts=HOSTS)
+
+    # Assert
+    event = _events(audit)[0]
+    assert [change['field'] for change in event['changes']] == ['value_version']
+
+
+@pytest.mark.asyncio
+async def test_a_retried_value_replacement_is_recorded_once(audit):
+    # Arrange
+    _create_secret(audit)
+    payload, _ = _replace_value(audit, 'STRIPE_KEY', 'next-value')
+
+    # Act: the same request again, as after a lost response.
+    retry = audit.client.put(f'{audit.base}/secrets/STRIPE_KEY/value', json=payload)
+
+    # Assert
+    assert retry.status_code == 200
+    assert _actions(audit) == ['org.secret.value_replaced', 'org.secret.created']
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_secret_is_recorded(audit):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    audit.client.delete(f'{audit.base}/secrets/STRIPE_KEY')
+
+    # Assert
+    event = _events(audit)[0]
+    assert event['action'] == 'org.secret.deleted'
+    assert event['target_name'] == 'STRIPE_KEY'
+
+
+@pytest.mark.asyncio
+async def test_a_change_made_with_an_api_key_records_which_key(audit):
+    # Arrange
+    audit.user_auth.get_auth_type.return_value = AuthType.BEARER
+    audit.user_auth.api_key_id = 7
+    audit.user_auth.api_key_name = 'ci-deploy'
+
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['auth_method'] == 'api_key'
+    assert event['metadata'] == {'api_key_id': 7, 'api_key_name': 'ci-deploy'}
+
+
+@pytest.mark.asyncio
+async def test_secret_values_and_descriptions_are_never_recorded(
+    audit, audit_stream, secret_proxy
+):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+
+    # Act
+    _create_secret(audit, description=DESCRIPTION)
+    audit.client.put(
+        f'{audit.base}/secrets/STRIPE_KEY', json={'description': f'new {DESCRIPTION}'}
+    )
+    _replace_value(audit, 'STRIPE_KEY', f'new {SECRET_VALUE}', proxy_hosts=HOSTS)
+
+    # Assert: the table, the API and the log stream each hold the events, and
+    # none of them holds a value or a description.
+    async with audit.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(audit))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        assert 'org.secret.value_replaced' in recorded
+        assert SECRET_VALUE not in recorded
+        assert DESCRIPTION not in recorded
+
+
+@pytest.mark.asyncio
+async def test_each_change_is_also_written_to_the_audit_stream(audit, audit_stream):
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (line,) = [record for record in audit_stream.records if record.name == 'audit']
+    assert line.levelno == logging.INFO
+    assert line.log_type == 'audit'
+    assert (line.action, line.target_name) == ('org.secret.created', 'STRIPE_KEY')
+
+
+@pytest.mark.asyncio
+async def test_an_event_and_the_log_lines_of_its_request_share_a_request_id(
+    audit, audit_stream
+):
+    # Arrange: the sign-in lookup logs while the request is handled, through a
+    # logger set up like the application's.
+    logged = StringIO()
+    application_logger = logging.Logger('application')
+    setup_json_logger(application_logger, 'INFO', _out=logged)
+
+    async def get_user_email():
+        application_logger.info('Looking up the email')
+        return 'alice@acme.org'
+
+    audit.user_auth.get_user_email = get_user_email
+
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (event,) = _events(audit)
+    (stream_line,) = [line for line in audit_stream.records if line.name == 'audit']
+    application_line = json.loads(logged.getvalue())
+    assert event['request_id']
+    assert application_line['request_id'] == event['request_id']
+    assert stream_line.request_id == event['request_id']
+
+
+@pytest.mark.asyncio
+async def test_each_request_has_its_own_request_id(audit):
+    # Act
+    _create_secret(audit, name='STRIPE_KEY')
+    _create_secret(audit, name='API_TOKEN')
+
+    # Assert
+    first, second = (event['request_id'] for event in _events(audit))
+    assert first != second
+
+
+@pytest.mark.asyncio
+async def test_a_request_id_sent_by_the_client_is_not_used(audit):
+    # Act
+    audit.client.post(
+        f'{audit.base}/secrets',
+        json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE},
+        headers={'X-Request-ID': 'chosen-by-the-client'},
+    )
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['request_id'] not in (None, 'chosen-by-the-client')
+
+
+@pytest.mark.asyncio
+async def test_a_failed_audit_write_does_not_fail_the_change(audit, monkeypatch):
+    # Arrange
+    monkeypatch.setattr(
+        'storage.audit_event_store.AuditEventStore.insert',
+        AsyncMock(side_effect=RuntimeError('database unavailable')),
+    )
+
+    # Act
+    response = audit.client.post(
+        f'{audit.base}/secrets', json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE}
+    )
+
+    # Assert
+    assert response.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_a_member_who_tries_to_create_a_secret_is_recorded_as_denied(audit):
+    # Act
+    response = _request_as_member(
+        audit, 'POST', '/secrets', json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE}
+    )
+
+    # Assert
+    assert response.status_code == 403
+    (event,) = _events(audit)
+    assert (event['action'], event['outcome']) == ('org.secret.created', 'denied')
+    assert (event['actor_email'], event['actor_role']) == ('alice@acme.org', 'member')
+    assert event['ip'] == 'testclient'
+    assert (event['target_type'], event['target_name']) == ('org_secret', None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'path', 'body', 'action'),
+    [
+        (
+            'PUT',
+            '/secrets/STRIPE_KEY',
+            {'description': 'rotated quarterly'},
+            'org.secret.updated',
+        ),
+        (
+            'PUT',
+            '/secrets/STRIPE_KEY/value',
+            {
+                'value': 'next-value',
+                'expected_version': str(uuid4()),
+                'request_id': str(uuid4()),
+            },
+            'org.secret.value_replaced',
+        ),
+        ('DELETE', '/secrets/STRIPE_KEY', None, 'org.secret.deleted'),
+    ],
+)
+async def test_a_denied_change_to_a_secret_names_the_secret(
+    audit, method, path, body, action
+):
+    # Act
+    response = _request_as_member(audit, method, path, json=body)
+
+    # Assert
+    assert response.status_code == 403
+    (event,) = _events(audit)
+    assert (event['action'], event['outcome']) == (action, 'denied')
+    assert event['target_name'] == 'STRIPE_KEY'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('name', 'status_code'),
+    # A name that is taken is refused by the route, an invalid one before it.
+    [('STRIPE_KEY', 409), ('NOT A NAME', 422)],
+)
+async def test_a_change_that_fails_is_recorded_as_a_failure(audit, name, status_code):
+    # Arrange
+    _create_secret(audit)
+
+    # Act
+    response = audit.client.post(
+        f'{audit.base}/secrets', json={'name': name, 'value': SECRET_VALUE}
+    )
+
+    # Assert
+    assert response.status_code == status_code
+    event = _events(audit)[0]
+    assert (event['action'], event['outcome']) == ('org.secret.created', 'failure')
+
+
+@pytest.mark.asyncio
+async def test_denied_and_failed_attempts_never_record_the_request(audit, audit_stream):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+    body = {'name': 'ATTEMPTED_KEY', 'value': SECRET_VALUE, 'description': DESCRIPTION}
+
+    # Act: refused for a Member, then rejected for the Admin.
+    _request_as_member(audit, 'POST', '/secrets', json=body)
+    audit.client.post(f'{audit.base}/secrets', json={**body, 'value': [SECRET_VALUE]})
+
+    # Assert: the table, the API and the log stream each hold both events, and
+    # none of them holds anything the requests carried.
+    async with audit.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(audit))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        assert 'denied' in recorded and 'failure' in recorded
+        for sent in body.values():
+            assert sent not in recorded
+
+
+@pytest.mark.asyncio
+async def test_events_are_listed_newest_first_one_page_at_a_time(audit):
+    # Arrange
+    for name in ('FIRST_KEY', 'SECOND_KEY', 'THIRD_KEY'):
+        _create_secret(audit, name)
+    url = f'{audit.base}/audit-events'
+
+    # Act
+    first = audit.client.get(url, params={'limit': 2}).json()
+    second = audit.client.get(
+        url, params={'limit': 2, 'page_id': first['next_page_id']}
+    ).json()
+
+    # Assert
+    assert [event['target_name'] for event in first['items']] == [
+        'THIRD_KEY',
+        'SECOND_KEY',
+    ]
+    assert [event['target_name'] for event in second['items']] == ['FIRST_KEY']
+    assert second['next_page_id'] is None
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_page_id_is_rejected(audit):
+    # Act
+    response = audit.client.get(
+        f'{audit.base}/audit-events', params={'page_id': 'not-a-page'}
+    )
+
+    # Assert
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('filters', 'targets'),
+    [
+        ({'action': 'org.secret.deleted'}, ['MISSING', 'STRIPE_KEY', 'OPENAI_KEY']),
+        ({'category': 'member'}, []),
+        ({'outcome': 'denied'}, ['STRIPE_KEY']),
+        ({'actor_email': 'BOB@acme.org'}, ['stripe_backup']),
+        (
+            {'target_type': 'org_secret', 'target_id': 'OPENAI_KEY'},
+            ['OPENAI_KEY', 'OPENAI_KEY'],
+        ),
+        # Part of a target name or of an actor's address, in any case.
+        ({'search': 'STRIPE'}, ['STRIPE_KEY', 'stripe_backup', 'STRIPE_KEY']),
+        ({'search': 'bob'}, ['stripe_backup']),
+        # A wildcard is text: as a pattern this would match STRIPE_KEY.
+        ({'search': 'S_RIPE'}, []),
+        # An event has to match every filter.
+        ({'action': 'org.secret.deleted', 'outcome': 'success'}, ['OPENAI_KEY']),
+    ],
+)
+async def test_the_audit_log_can_be_narrowed(audit, filters, targets):
+    # Arrange
+    _record_secret_history(audit)
+
+    # Act
+    listed = _target_names(audit, **filters)
+
+    # Assert
+    assert listed == targets
+
+
+@pytest.mark.asyncio
+async def test_the_audit_log_can_be_narrowed_to_a_time_range(audit):
+    # Arrange
+    for name in ('FIRST_KEY', 'SECOND_KEY', 'THIRD_KEY'):
+        _create_secret(audit, name)
+    third, second, first = (event['occurred_at'] for event in _events(audit))
+
+    # Act: from the second event on, and up to but not including the third.
+    since_second = _target_names(audit, occurred_at__gte=second)
+    before_third = _target_names(audit, occurred_at__lt=third)
+    only_second = _target_names(audit, occurred_at__gte=second, occurred_at__lt=third)
+
+    # Assert
+    assert since_second == ['THIRD_KEY', 'SECOND_KEY']
+    assert before_third == ['SECOND_KEY', 'FIRST_KEY']
+    assert only_second == ['SECOND_KEY']
+
+
+@pytest.mark.asyncio
+async def test_a_time_with_no_utc_offset_is_rejected(audit):
+    # Act
+    response = audit.client.get(
+        f'{audit.base}/audit-events',
+        params={'occurred_at__gte': '2026-12-01T00:00:00'},
+    )
+
+    # Assert
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_the_next_page_stays_inside_the_filters(audit):
+    # Arrange
+    _record_secret_history(audit)
+    created = {'action': 'org.secret.created', 'limit': 2}
+
+    # Act
+    first = audit.client.get(f'{audit.base}/audit-events', params=created).json()
+    second = audit.client.get(
+        f'{audit.base}/audit-events',
+        params=created | {'page_id': first['next_page_id']},
+    ).json()
+
+    # Assert
+    assert [event['target_name'] for event in first['items']] == [
+        'stripe_backup',
+        'OPENAI_KEY',
+    ]
+    assert [event['target_name'] for event in second['items']] == ['STRIPE_KEY']
+    assert second['next_page_id'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('role', 'status_code'), [('owner', 200), ('admin', 200), ('member', 403)]
+)
+async def test_only_owners_and_admins_can_read_the_audit_log(audit, role, status_code):
+    # Arrange
+    audit.role.name = role
+
+    # Act
+    response = audit.client.get(f'{audit.base}/audit-events')
+
+    # Assert
+    assert response.status_code == status_code
+
+
+@pytest.mark.asyncio
+async def test_events_of_another_organization_are_not_listed(audit, create_org):
+    # Arrange
+    _create_secret(audit)
+    other_org = create_org()
+
+    # Act
+    response = audit.client.get(f'/api/organizations/{other_org.id}/audit-events')
+
+    # Assert
+    assert response.json() == {'items': [], 'next_page_id': None}
+
+
+@pytest.mark.asyncio
+async def test_the_audit_log_cannot_be_read_while_it_is_turned_off(audit):
+    # Arrange
+    audit.flag.return_value = False
+
+    # Act
+    response = audit.client.get(f'{audit.base}/audit-events')
+
+    # Assert
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_changes_are_recorded_while_the_audit_log_is_turned_off(audit):
+    # Arrange
+    audit.flag.return_value = False
+
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    audit.flag.return_value = True
+    assert _actions(audit) == ['org.secret.created']
+
+
+@pytest.mark.asyncio
+async def test_events_are_kept_for_365_days_unless_a_super_admin_changes_it(audit):
+    # Act
+    response = audit.client.get(RETENTION_URL)
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json() == {'retention_days': 365}
+
+
+@pytest.mark.asyncio
+async def test_the_retention_cannot_be_read_without_signing_in(audit):
+    # Arrange
+    audit.client.app.dependency_overrides[get_user_id] = lambda: None
+
+    # Act
+    response = audit.client.get(RETENTION_URL)
+
+    # Assert
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_a_super_admin_changes_how_long_events_are_kept(audit):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    response = audit.client.put(RETENTION_URL, json={'retention_days': 30})
+
+    # Assert
+    assert response.status_code == 200
+    assert audit.client.get(RETENTION_URL).json() == {'retention_days': 30}
+
+
+@pytest.mark.asyncio
+async def test_only_a_super_admin_can_change_the_retention(audit):
+    # Act: the signed-in user is an org Admin with no instance role.
+    response = audit.client.put(RETENTION_URL, json={'retention_days': 30})
+
+    # Assert
+    assert response.status_code == 403
+    assert audit.client.get(RETENTION_URL).json() == {'retention_days': 365}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retention_days', [0, 3651])
+async def test_a_retention_outside_1_to_3650_days_is_rejected(audit, retention_days):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    response = audit.client.put(RETENTION_URL, json={'retention_days': retention_days})
+
+    # Assert
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_changing_the_retention_is_recorded_as_an_instance_wide_event(audit):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    audit.client.put(RETENTION_URL, json={'retention_days': 30})
+
+    # Assert
+    (event,) = await _stored_events(audit)
+    assert event.action == 'instance.audit_log_retention.updated'
+    assert event.org_id is None
+    assert (event.actor_email, event.actor_role) == ('alice@acme.org', 'superadmin')
+    assert event.changes == [
+        {'field': 'audit_log_retention_days', 'old': 365, 'new': 30}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_the_retention_unchanged_records_nothing(audit):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    response = audit.client.put(RETENTION_URL, json={'retention_days': 365})
+
+    # Assert
+    assert response.status_code == 200
+    assert await _stored_events(audit) == []
+
+
+@pytest.mark.asyncio
+async def test_a_super_admin_reads_the_events_of_every_org_and_of_the_instance(
+    audit, create_org
+):
+    # Arrange: a change in each of two orgs, then an instance-wide one.
+    other_org = create_org(name='Beta')
+    _create_secret(audit)
+    audit.client.post(
+        f'/api/organizations/{other_org.id}/secrets',
+        json={'name': 'BETA_KEY', 'value': SECRET_VALUE},
+    )
+    _sign_in_as_super_admin(audit)
+    audit.client.put(RETENTION_URL, json={'retention_days': 30})
+
+    # Act
+    events = _instance_events(audit)
+
+    # Assert
+    assert [(event['action'], event['org_id']) for event in events] == [
+        ('instance.audit_log_retention.updated', None),
+        ('org.secret.created', str(other_org.id)),
+        ('org.secret.created', str(audit.org_id)),
+    ]
+    assert [event['org_name'] for event in events][:2] == [None, 'Beta']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['owner', 'admin'])
+async def test_an_org_owner_or_admin_cannot_read_the_instance_audit_log(audit, role):
+    # Arrange: the signed-in user has an org role and no instance role.
+    audit.role.name = role
+
+    # Act
+    response = audit.client.get(INSTANCE_URL)
+
+    # Assert
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_the_instance_audit_log_cannot_be_read_while_it_is_turned_off(audit):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+    audit.flag.return_value = False
+
+    # Act
+    response = audit.client.get(INSTANCE_URL)
+
+    # Assert
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('filters', 'actions'),
+    [
+        ({'instance_only': True}, ['instance.audit_log_retention.updated']),
+        ({'action': 'org.secret.created'}, ['org.secret.created']),
+        ({'actor_role': 'admin'}, ['org.secret.deleted', 'org.secret.created']),
+        ({'actor_role': 'superadmin'}, ['instance.audit_log_retention.updated']),
+        # A filter of an organization's list, alone and with one of its own:
+        # only the Super Admin's event matches the search.
+        ({'category': 'instance'}, ['instance.audit_log_retention.updated']),
+        ({'actor_role': 'admin', 'search': 'retention'}, []),
+    ],
+)
+async def test_the_instance_audit_log_can_be_narrowed(audit, filters, actions):
+    # Arrange: an Admin creates and deletes a secret, a Super Admin changes the
+    # retention.
+    _create_secret(audit)
+    audit.client.delete(f'{audit.base}/secrets/STRIPE_KEY')
+    _sign_in_as_super_admin(audit)
+    audit.client.put(RETENTION_URL, json={'retention_days': 30})
+
+    # Act
+    events = _instance_events(audit, **filters)
+
+    # Assert
+    assert [event['action'] for event in events] == actions
+
+
+@pytest.mark.asyncio
+async def test_the_instance_audit_log_can_be_narrowed_to_one_org(audit, create_org):
+    # Arrange
+    other_org = create_org()
+    _create_secret(audit)
+    audit.client.post(
+        f'/api/organizations/{other_org.id}/secrets',
+        json={'name': 'BETA_KEY', 'value': SECRET_VALUE},
+    )
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    events = _instance_events(audit, org_id=str(other_org.id))
+
+    # Assert
+    assert [event['target_name'] for event in events] == ['BETA_KEY']
+
+
+@pytest.mark.asyncio
+async def test_the_instance_audit_log_is_read_one_page_at_a_time(audit):
+    # Arrange
+    for name in ('FIRST_KEY', 'SECOND_KEY', 'THIRD_KEY'):
+        _create_secret(audit, name)
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    first = audit.client.get(INSTANCE_URL, params={'limit': 2}).json()
+    second = audit.client.get(
+        INSTANCE_URL, params={'limit': 2, 'page_id': first['next_page_id']}
+    ).json()
+
+    # Assert
+    assert [event['target_name'] for event in first['items']] == [
+        'THIRD_KEY',
+        'SECOND_KEY',
+    ]
+    assert [event['target_name'] for event in second['items']] == ['FIRST_KEY']
+    assert second['next_page_id'] is None
+
+
+@pytest.mark.asyncio
+async def test_a_super_admin_with_no_role_in_the_org_is_recorded_as_superadmin(
+    audit,
+):
+    # Arrange: a Super Admin who is not a member of the org.
+    audit.role_lookup.return_value = None
+    _sign_in_as_super_admin(audit)
+
+    # Act: the instance role does not manage org secrets, so this is refused.
+    audit.client.post(
+        f'{audit.base}/secrets', json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE}
+    )
+
+    # Assert
+    (event,) = await _stored_events(audit)
+    assert (event.outcome, event.actor_role) == ('denied', 'superadmin')
+
+
+@pytest.mark.asyncio
+async def test_a_super_admin_who_is_an_admin_of_the_org_keeps_the_org_role(audit):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    _create_secret(audit)
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['actor_role'] == 'admin'
+
+
+@pytest.mark.asyncio
+async def test_the_maintenance_run_removes_only_events_older_than_the_retention(
+    audit, maintenance_run
+):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+    audit.client.put(RETENTION_URL, json={'retention_days': 30})
+    await _record_event_aged(audit, days=40, target_name='EXPIRED_KEY')
+    await _record_event_aged(audit, days=20, target_name='RECENT_KEY')
+
+    # Act
+    await maintenance_run()
+
+    # Assert
+    assert _target_names(audit) == ['RECENT_KEY']
+
+
+@pytest.mark.asyncio
+async def test_the_maintenance_run_removes_a_backlog_larger_than_one_batch(
+    audit, maintenance_run, monkeypatch
+):
+    # Arrange
+    monkeypatch.setattr('storage.audit_event_store.PURGE_BATCH_SIZE', 2)
+    for days in (405, 404, 403, 402, 401):
+        await _record_event_aged(audit, days=days, target_name=f'KEY_{days}')
+    await _record_event_aged(audit, days=20, target_name='RECENT_KEY')
+
+    # Act
+    await maintenance_run()
+
+    # Assert
+    assert _target_names(audit) == ['RECENT_KEY']
+
+
+@pytest.mark.asyncio
+async def test_a_purge_that_is_stopped_keeps_the_batches_it_finished(
+    audit, maintenance_run, monkeypatch
+):
+    # Arrange: the run is cut off at its second batch, as by the job deadline.
+    monkeypatch.setattr('storage.audit_event_store.PURGE_BATCH_SIZE', 2)
+    for days in (405, 404, 403, 402, 401):
+        await _record_event_aged(audit, days=days, target_name=f'KEY_{days}')
+    batches = []
+
+    def stop_at_the_second_batch(conn, cursor, statement, *args):
+        if statement.startswith('DELETE FROM audit_event'):
+            batches.append(statement)
+            if len(batches) == 2:
+                raise RuntimeError('deadline exceeded')
+
+    event.listen(
+        audit.session_maker.kw['bind'].sync_engine,
+        'before_cursor_execute',
+        stop_at_the_second_batch,
+    )
+
+    # Act
+    with pytest.raises(SystemExit):
+        await maintenance_run()
+
+    # Assert: the two oldest events stay deleted, newest first in the listing.
+    assert _target_names(audit) == ['KEY_401', 'KEY_402', 'KEY_403']
+
+
+# API keys, LLM keys and service accounts.
+
+ACCOUNT_STORES = (
+    'api_key_store',
+    'audit_event_store',
+    'device_code_store',
+    'org_member_store',
+    'org_store',
+    'role_store',
+    'saas_secrets_store',
+    'service_account_git_connection_store',
+    'user_store',
+)
+GITHUB_APP = {
+    'provider': 'github',
+    'app_id': 123,
+    'installation_id': 456,
+    'private_key': 'canary-private-key',
+}
+BITBUCKET_TOKEN = {
+    'provider': 'bitbucket_data_center',
+    'host': 'bitbucket.example.com',
+    'token': 'canary-git-token',
+}
+MANAGED_LLM_KEY = 'sk-canary-managed-llm-key'
+BYOR_LLM_KEY = 'sk-canary-byor-llm-key'
+
+
+@pytest.fixture
+async def accounts(
+    monkeypatch, async_session_maker, session_maker, create_org, create_user
+):
+    """An org whose Admin, signed in with a browser, manages keys and service accounts.
+
+    The routes run on the test database. Only what leaves the server is
+    replaced: LiteLLM, the Git providers and the Automation Service.
+    """
+    for module in ACCOUNT_STORES:
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    monkeypatch.setattr(
+        'server.services.service_account_service.a_session_maker', async_session_maker
+    )
+    jwt = JwtService(
+        keys=[EncryptionKey(kid='test', key=SecretStr('test-key'), active=True)]
+    )
+    monkeypatch.setattr('storage.encrypt_utils.get_jwt_service', lambda: jwt)
+    with session_maker() as session:
+        session.add_all(
+            [Role(name='admin', rank=20), Role(name='service_account', rank=2000)]
+        )
+        session.commit()
+        admin_role = session.scalars(select(Role.id).where(Role.name == 'admin')).one()
+    org = create_org(name='Acme')
+    admin = create_user(email='alice@acme.org', current_org_id=org.id)
+
+    def join(org_id):
+        with session_maker() as session:
+            session.add(
+                OrgMember(
+                    org_id=org_id,
+                    user_id=admin.id,
+                    role_id=admin_role,
+                    llm_api_key='sk-member',
+                    status='active',
+                )
+            )
+            session.commit()
+
+    join(org.id)
+
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_email = AsyncMock(return_value=admin.email)
+    user_auth.is_service_account.return_value = False
+    user_auth.get_effective_org_id = AsyncMock(return_value=org.id)
+    for module in (
+        'server.services.audit_service',
+        'server.auth.org_context',
+        'openhands.app_server.user_auth',
+    ):
+        monkeypatch.setattr(
+            f'{module}.get_user_auth', AsyncMock(return_value=user_auth)
+        )
+    monkeypatch.setattr(
+        audit_events.feature_flag_service, 'resolve', AsyncMock(return_value=True)
+    )
+
+    # LiteLLM: a new service account gets its key there, and LLM keys are
+    # rotated there.
+    litellm_settings = Settings(language='en')
+    litellm_settings.update({'agent_settings_diff': {'llm': {'api_key': 'sk-member'}}})
+    managed_keys = MagicMock()
+    managed_keys.rotate_managed_llm_key = AsyncMock(
+        return_value=ManagedLlmKeyRotation(
+            status=ManagedLlmKeyStatus.ROTATED, new_key=MANAGED_LLM_KEY
+        )
+    )
+    git_providers = 'server.routes.service_accounts.ServiceAccountGitConnectionService'
+    for target, replacement in {
+        'server.services.service_account_service.UserStore.create_default_settings': AsyncMock(
+            return_value=litellm_settings
+        ),
+        'server.routes.service_accounts.is_litellm_enabled': AsyncMock(
+            return_value=False
+        ),
+        'server.routes.service_accounts.AdminUserLifecycleService': lambda: (
+            AdminUserLifecycleService(
+                session_factory=async_session_maker, remote=AsyncMock()
+            )
+        ),
+        'storage.lite_llm_manager.is_litellm_enabled': AsyncMock(return_value=True),
+        'server.routes.api_keys.SaasSettingsStore.get_instance': AsyncMock(
+            return_value=managed_keys
+        ),
+        'server.routes.api_keys.LiteLlmManager.verify_key': AsyncMock(
+            return_value=True
+        ),
+        'server.routes.api_keys.LiteLlmManager.generate_key': AsyncMock(
+            return_value=BYOR_LLM_KEY
+        ),
+        'server.routes.api_keys.OrgService.check_byor_export_enabled': AsyncMock(
+            return_value=True
+        ),
+        f'{git_providers}._validate_github_private_key': MagicMock(),
+        f'{git_providers}._validate_github_credentials': AsyncMock(),
+        f'{git_providers}._validate_bitbucket_credentials': AsyncMock(),
+        'server.routes.service_accounts.AUTOMATION_SERVICE_URL': '',
+    }.items():
+        monkeypatch.setattr(target, replacement)
+
+    app = FastAPI()
+    for router in (
+        service_accounts_router,
+        api_router,
+        oauth_device_router,
+        audit_events.audit_events_router,
+    ):
+        app.include_router(router)
+    app.dependency_overrides[get_user_id] = lambda: str(admin.id)
+    with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
+        yield SimpleNamespace(
+            client=client,
+            org=org,
+            admin=admin,
+            join=join,
+            managed_keys=managed_keys,
+            session_maker=async_session_maker,
+            base=f'/api/organizations/{org.id}',
+        )
+
+
+def _create_account(accounts):
+    """Create the service account ``ci-bot`` and return the URL of its routes."""
+    response = accounts.client.post(
+        f'{accounts.base}/service-accounts', json={'name': 'ci-bot'}
+    )
+    assert response.status_code == 201, response.text
+    return f'{accounts.base}/service-accounts/{response.json()["id"]}'
+
+
+def _create_api_key(accounts, **body):
+    response = accounts.client.post('/api/keys', json={'name': 'ci-deploy', **body})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _device_login(accounts):
+    """Approve a device login in the browser, as the CLI's link asks."""
+    user_code = accounts.client.post('/oauth/device/authorize').json()['user_code']
+    return accounts.client.post(
+        '/oauth/device/verify-authenticated', data={'user_code': user_code}
+    )
+
+
+@pytest.mark.asyncio
+async def test_creating_a_service_account_records_who_did_it_and_from_where(accounts):
+    # Act
+    account = _create_account(accounts)
+
+    # Assert
+    (event,) = _events(accounts)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'service_account.created',
+        'category': 'service_account',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(accounts.admin.id),
+        'actor_email': 'alice@acme.org',
+        'actor_role': 'admin',
+        'auth_method': 'session',
+        'target_type': 'service_account',
+        'target_id': account.rsplit('/', 1)[1],
+        'target_name': 'ci-bot',
+        'changes': [],
+        'metadata': {},
+        'ip': 'testclient',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_renaming_a_service_account_records_the_old_and_new_name(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    accounts.client.patch(account, json={'name': 'deploy-bot'})
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.renamed'
+    assert event['target_name'] == 'deploy-bot'
+    assert event['changes'] == [{'field': 'name', 'old': 'ci-bot', 'new': 'deploy-bot'}]
+
+
+@pytest.mark.asyncio
+async def test_renaming_a_service_account_to_its_own_name_records_nothing(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.patch(account, json={'name': 'ci-bot'})
+
+    # Assert
+    assert response.status_code == 200
+    assert _actions(accounts) == ['service_account.created']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('operation', 'action'),
+    [('disable', 'service_account.disabled'), ('enable', 'service_account.enabled')],
+)
+async def test_disabling_and_enabling_a_service_account_are_recorded(
+    accounts, operation, action
+):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.post(f'{account}/{operation}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(accounts)[0]
+    assert (event['action'], event['target_name']) == (action, 'ci-bot')
+    assert event['ip'] == 'testclient'
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_service_account_is_recorded_under_its_name(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.delete(account)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.deleted'
+    assert event['target_id'] == account.rsplit('/', 1)[1]
+    assert event['target_name'] == 'ci-bot'
+
+
+@pytest.mark.asyncio
+async def test_setting_a_service_account_secret_records_its_name_only(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    accounts.client.put(f'{account}/secrets/GITHUB_TOKEN', json={'value': SECRET_VALUE})
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.secret.set'
+    assert event['target_name'] == 'ci-bot'
+    assert event['changes'] == [{'field': 'GITHUB_TOKEN'}]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_service_account_secret_is_recorded(accounts):
+    # Arrange
+    account = _create_account(accounts)
+    accounts.client.put(f'{account}/secrets/GITHUB_TOKEN', json={'value': SECRET_VALUE})
+
+    # Act
+    accounts.client.delete(f'{account}/secrets/GITHUB_TOKEN')
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.secret.deleted'
+    assert event['target_name'] == 'ci-bot'
+    assert event['changes'] == [{'field': 'GITHUB_TOKEN'}]
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_git_connection_records_what_it_was_and_became(accounts):
+    # Arrange
+    account = _create_account(accounts)
+    accounts.client.put(f'{account}/git-connection', json=GITHUB_APP)
+
+    # Act
+    response = accounts.client.put(f'{account}/git-connection', json=BITBUCKET_TOKEN)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.git_connection.set'
+    assert event['target_name'] == 'ci-bot'
+    assert event['changes'] == [
+        {'field': 'provider', 'old': 'github', 'new': 'bitbucket_data_center'},
+        {'field': 'host', 'old': None, 'new': 'bitbucket.example.com'},
+        {'field': 'github_app_id', 'old': 123, 'new': None},
+        {'field': 'github_installation_id', 'old': 456, 'new': None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_git_connection_records_what_it_was(accounts):
+    # Arrange
+    account = _create_account(accounts)
+    accounts.client.put(f'{account}/git-connection', json=BITBUCKET_TOKEN)
+
+    # Act
+    accounts.client.delete(f'{account}/git-connection')
+
+    # Assert
+    event = _events(accounts)[0]
+    assert event['action'] == 'service_account.git_connection.deleted'
+    assert event['changes'] == [
+        {'field': 'provider', 'old': 'bitbucket_data_center', 'new': None},
+        {'field': 'host', 'old': 'bitbucket.example.com', 'new': None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_git_connection_that_is_not_there_records_nothing(accounts):
+    # Arrange
+    account = _create_account(accounts)
+
+    # Act
+    response = accounts.client.delete(f'{account}/git-connection')
+
+    # Assert
+    assert response.status_code == 204
+    assert _actions(accounts) == ['service_account.created']
+
+
+@pytest.mark.asyncio
+async def test_creating_an_api_key_records_its_access_level_and_expiry(accounts):
+    # Arrange
+    expires_at = datetime.now(UTC) + timedelta(days=30)
+
+    # Act
+    key = _create_api_key(
+        accounts, token_role='read_only', expires_at=expires_at.isoformat()
+    )
+
+    # Assert
+    (event,) = _events(accounts)
+    assert event['action'] == 'api_key.created'
+    assert event['category'] == 'api_key'
+    assert (event['actor_email'], event['ip']) == ('alice@acme.org', 'testclient')
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'api_key',
+        str(key['id']),
+        'ci-deploy',
+    )
+    token_role, expiry = event['changes']
+    assert token_role == {'field': 'token_role', 'old': None, 'new': 'read_only'}
+    assert expiry['field'] == 'expires_at'
+    assert datetime.fromisoformat(expiry['new']) == expires_at
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_for_all_organizations_is_recorded_where_the_user_acts(
+    accounts,
+):
+    # Act
+    key = _create_api_key(accounts, org_id=None)
+
+    # Assert
+    assert key['org_id'] is None
+    (event,) = _events(accounts)
+    assert event['action'] == 'api_key.created'
+    assert event['changes'] == [
+        {'field': 'token_role', 'old': None, 'new': 'full_access'}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_bound_to_another_organization_is_recorded_there(
+    accounts, create_org
+):
+    # Arrange
+    other_org = create_org()
+    accounts.join(other_org.id)
+
+    # Act
+    key = _create_api_key(accounts, org_id=str(other_org.id))
+
+    # Assert
+    other = accounts.client.get(f'/api/organizations/{other_org.id}/audit-events')
+    assert [
+        (event['action'], event['target_id']) for event in other.json()['items']
+    ] == [('api_key.created', str(key['id']))]
+    assert _events(accounts) == []
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_api_key_is_recorded(accounts):
+    # Arrange
+    key = _create_api_key(accounts)
+
+    # Act
+    response = accounts.client.delete(f'/api/keys/{key["id"]}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(accounts)[0]
+    assert event['action'] == 'api_key.deleted'
+    assert (event['target_id'], event['target_name']) == (str(key['id']), 'ci-deploy')
+    assert event['ip'] == 'testclient'
+
+
+@pytest.mark.asyncio
+async def test_a_device_login_records_the_api_key_it_creates(accounts):
+    # Act
+    response = _device_login(accounts)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(accounts)
+    assert event['action'] == 'api_key.created'
+    assert event['actor_email'] == 'alice@acme.org'
+    assert event['target_type'] == 'api_key'
+    assert event['target_name'].startswith('Device Link Access Key (')
+    assert [change['field'] for change in event['changes']] == [
+        'token_role',
+        'expires_at',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_device_login_succeeds_when_its_key_cannot_be_read_back(
+    accounts, monkeypatch
+):
+    # Arrange
+    monkeypatch.setattr(
+        'storage.api_key_store.ApiKeyStore.list_api_keys',
+        AsyncMock(side_effect=RuntimeError('database unavailable')),
+    )
+
+    # Act
+    response = _device_login(accounts)
+
+    # Assert
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['managed', 'byor'])
+async def test_rotating_an_llm_key_is_recorded(accounts, kind):
+    # Act
+    response = accounts.client.post(f'/api/keys/llm/{kind}/refresh')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(accounts)
+    assert (event['action'], event['category']) == ('llm_key.rotated', 'api_key')
+    assert (event['actor_email'], event['ip']) == ('alice@acme.org', 'testclient')
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'llm_key',
+        kind,
+        kind,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_llm_key_rotation_records_nothing(accounts):
+    # Arrange: the member brought their own LLM key, so there is none to rotate.
+    accounts.managed_keys.rotate_managed_llm_key.return_value = ManagedLlmKeyRotation(
+        status=ManagedLlmKeyStatus.BYOK
+    )
+
+    # Act
+    response = accounts.client.post('/api/keys/llm/managed/refresh')
+
+    # Assert
+    assert response.status_code == 400
+    assert _events(accounts) == []
+
+
+@pytest.mark.asyncio
+async def test_keys_and_service_account_credentials_are_never_recorded(
+    accounts, audit_stream
+):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+    account = _create_account(accounts)
+
+    # Act
+    accounts.client.put(
+        f'{account}/secrets/GITHUB_TOKEN',
+        json={'value': SECRET_VALUE, 'description': DESCRIPTION},
+    )
+    accounts.client.put(f'{account}/git-connection', json=GITHUB_APP)
+    accounts.client.put(f'{account}/git-connection', json=BITBUCKET_TOKEN)
+    api_key = _create_api_key(accounts)['key']
+    accounts.client.post('/api/keys/llm/managed/refresh')
+    byor_key = accounts.client.post('/api/keys/llm/byor/refresh').json()['key']
+
+    # Assert: the table, the API and the log stream each hold the events, and
+    # none of them holds a key, a token or a secret value.
+    assert byor_key == BYOR_LLM_KEY
+    async with accounts.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(accounts))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        for action in (
+            'service_account.secret.set',
+            'service_account.git_connection.set',
+            'api_key.created',
+            'llm_key.rotated',
+        ):
+            assert action in recorded
+        for credential in (
+            SECRET_VALUE,
+            DESCRIPTION,
+            GITHUB_APP['private_key'],
+            BITBUCKET_TOKEN['token'],
+            api_key,
+            MANAGED_LLM_KEY,
+            BYOR_LLM_KEY,
+        ):
+            assert credential not in recorded
+
+
+# Members, invitations and the organization itself.
+
+TEAM_STORES = (
+    'audit_event_store',
+    'org_git_claim_store',
+    'org_invitation_store',
+    'org_member_store',
+    'org_store',
+    'role_store',
+    'user_store',
+)
+
+
+@pytest.fixture
+async def team(
+    monkeypatch, async_session_maker, session_maker, create_org, create_user
+):
+    """An org with an Owner and a Member, the Owner signed in with a browser.
+
+    The routes run on the test database. Only what leaves the server is
+    replaced: LiteLLM, the invitation email, the rate limiter and the license.
+    """
+    for module in TEAM_STORES:
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    # The recorder looks an account up when it is given only the account's ID.
+    monkeypatch.setattr(
+        'server.services.audit_service.a_session_maker', async_session_maker
+    )
+    with session_maker() as session:
+        session.add_all(
+            [
+                Role(name='owner', rank=10),
+                Role(name='admin', rank=20),
+                Role(name='member', rank=1000),
+            ]
+        )
+        session.commit()
+        roles = {role.name: role.id for role in session.scalars(select(Role))}
+    org = create_org(name='Acme', contact_name='Olivia', contact_email='it@acme.org')
+    owner = create_user(email='olivia@acme.org')
+    member = create_user(email='mark@acme.org')
+
+    def join(user, role):
+        with session_maker() as session:
+            session.add(
+                OrgMember(
+                    org_id=org.id,
+                    user_id=user.id,
+                    role_id=roles[role],
+                    llm_api_key='sk-member',
+                    status='active',
+                )
+            )
+            session.commit()
+
+    join(owner, 'owner')
+    join(member, 'member')
+
+    # Who the next request comes from. A session carries the user's email.
+    session = SimpleNamespace(user=owner)
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_email = AsyncMock(side_effect=lambda: session.user.email)
+    user_auth.is_service_account.return_value = False
+    user_auth.get_target_org_id_for_permission_check = AsyncMock(return_value=None)
+    for module in ('server.services.audit_service', 'server.auth.org_context'):
+        monkeypatch.setattr(
+            f'{module}.get_user_auth', AsyncMock(return_value=user_auth)
+        )
+    monkeypatch.setattr(
+        audit_events.feature_flag_service, 'resolve', AsyncMock(return_value=True)
+    )
+
+    litellm_settings = SimpleNamespace(
+        agent_settings=SimpleNamespace(
+            llm=SimpleNamespace(api_key=SecretStr('sk-member'))
+        )
+    )
+    for target, replacement in {
+        'server.services.org_member_service.LiteLlmManager.remove_user_from_team': AsyncMock(),
+        'storage.org_store.LiteLlmManager.update_team': AsyncMock(),
+        'storage.org_service.LiteLlmManager.get_user_team_info': AsyncMock(
+            return_value=None
+        ),
+        'storage.org_service.OrgService.create_litellm_integration': AsyncMock(
+            return_value=litellm_settings
+        ),
+        'server.services.org_invitation_service.SMTPEmailService.send_invitation_email': MagicMock(),
+        'server.services.org_invitation_service.check_can_add_user': AsyncMock(),
+        'server.routes.org_invitations.check_rate_limit_by_user_id': AsyncMock(),
+        'server.routes.orgs.invalidate_org_claim_cache': AsyncMock(),
+    }.items():
+        monkeypatch.setattr(target, replacement)
+
+    app = FastAPI()
+    for router in (
+        org_router,
+        invitation_router,
+        accept_router,
+        audit_events.audit_events_router,
+        audit_events.admin_audit_events_router,
+    ):
+        app.include_router(router)
+    app.dependency_overrides[get_user_id] = lambda: str(session.user.id)
+    app.dependency_overrides[get_user_settings_store] = lambda: None
+    with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
+        yield SimpleNamespace(
+            client=client,
+            org=org,
+            owner=owner,
+            member=member,
+            session=session,
+            join=join,
+            roles=roles,
+            create_user=create_user,
+            create_org=create_org,
+            session_maker=async_session_maker,
+            base=f'/api/organizations/{org.id}',
+        )
+
+
+def _sign_in_request() -> Request:
+    """A request that signs a user in: it has an address, but no session yet."""
+    return Request(
+        {
+            'type': 'http',
+            'method': 'GET',
+            'path': '/oauth/keycloak/callback',
+            'query_string': b'',
+            'headers': [(b'user-agent', b'audit-test/1.0')],
+            'client': ('203.0.113.9', 50000),
+        }
+    )
+
+
+async def _stored_org_events(team, org_id):
+    """An org's events as stored, for an org whose audit log no one can open."""
+    async with team.session_maker() as session:
+        rows = await session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.org_id == org_id)
+            .order_by(AuditEvent.id)
+        )
+        return list(rows)
+
+
+def _invite(team, *emails, role='member'):
+    response = team.client.post(
+        f'{team.base}/members/invite', json={'emails': list(emails), 'role': role}
+    )
+    assert response.status_code == 201, response.text
+    return {item['email']: item['id'] for item in response.json()['successful']}
+
+
+@pytest.mark.asyncio
+async def test_changing_a_member_role_records_the_old_and_new_role(team):
+    # Act
+    response = team.client.patch(
+        f'{team.base}/members/{team.member.id}', json={'role': 'admin'}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(team)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'org.member.role_changed',
+        'category': 'member',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(team.owner.id),
+        'actor_email': 'olivia@acme.org',
+        'actor_role': 'owner',
+        'auth_method': 'session',
+        'target_type': 'org_member',
+        'target_id': str(team.member.id),
+        'target_name': 'mark@acme.org',
+        'changes': [{'field': 'role', 'old': 'member', 'new': 'admin'}],
+        'metadata': {},
+        'ip': 'testclient',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_setting_the_role_a_member_already_has_records_nothing(team):
+    # Act
+    response = team.client.patch(
+        f'{team.base}/members/{team.member.id}', json={'role': 'member'}
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert _events(team) == []
+
+
+@pytest.mark.asyncio
+async def test_removing_a_member_records_who_was_removed(team):
+    # Act
+    response = team.client.delete(f'{team.base}/members/{team.member.id}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(team)
+    assert event['action'] == 'org.member.removed'
+    assert event['actor_email'] == 'olivia@acme.org'
+    assert (event['target_id'], event['target_name']) == (
+        str(team.member.id),
+        'mark@acme.org',
+    )
+    assert event['changes'] == [{'field': 'role', 'old': 'member', 'new': None}]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_member_change_records_nothing(team):
+    # Arrange
+    team.session.user = team.member
+
+    # Act
+    response = team.client.delete(f'{team.base}/members/{team.owner.id}')
+
+    # Assert
+    assert response.status_code == 403
+    team.session.user = team.owner
+    assert _events(team) == []
+
+
+@pytest.mark.asyncio
+async def test_inviting_people_records_one_event_for_each_invitation(team):
+    # Act
+    invited = _invite(team, 'ann@acme.org', 'ben@acme.org', role='admin')
+
+    # Assert
+    events = _events(team)
+    assert [event['action'] for event in events] == ['org.member.invited'] * 2
+    assert {(event['target_id'], event['target_name']) for event in events} == {
+        (str(invitation_id), email) for email, invitation_id in invited.items()
+    }
+    for invited_event in events:
+        assert invited_event['target_type'] == 'org_invitation'
+        assert invited_event['changes'] == [
+            {'field': 'role', 'old': None, 'new': 'admin'}
+        ]
+
+
+@pytest.mark.asyncio
+async def test_revoking_an_invitation_is_recorded(team):
+    # Arrange
+    invited = _invite(team, 'ann@acme.org')
+
+    # Act
+    response = team.client.delete(
+        f'{team.base}/members/invite/{invited["ann@acme.org"]}'
+    )
+
+    # Assert
+    assert response.status_code == 204
+    event = _events(team)[0]
+    assert event['action'] == 'org.invitation.revoked'
+    assert (event['target_id'], event['target_name']) == (
+        str(invited['ann@acme.org']),
+        'ann@acme.org',
+    )
+
+
+@pytest.mark.asyncio
+async def test_accepting_an_invitation_records_the_person_who_joined(team):
+    # Arrange
+    invited = _invite(team, 'ann@acme.org', role='admin')
+    invitation = await OrgInvitationStore.get_invitation_by_id(invited['ann@acme.org'])
+    ann = team.create_user(email='ann@acme.org')
+    team.session.user = ann
+
+    # Act
+    response = team.client.post(
+        '/api/organizations/members/invite/accept', json={'token': invitation.token}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(team)[0]
+    assert event['action'] == 'org.invitation.accepted'
+    assert (event['actor_user_id'], event['actor_email'], event['actor_role']) == (
+        str(ann.id),
+        'ann@acme.org',
+        'admin',
+    )
+    assert event['auth_method'] == 'session'
+    assert (event['target_type'], event['target_name']) == (
+        'org_invitation',
+        'ann@acme.org',
+    )
+    assert event['changes'] == [{'field': 'role', 'old': None, 'new': 'admin'}]
+
+
+@pytest.mark.asyncio
+async def test_an_invitation_accepted_while_signing_in_names_who_signed_in(team):
+    # Arrange: the invited person signs in, and the invitation is accepted for
+    # them. The request has no session to read the actor from.
+    invited = _invite(team, 'ann@acme.org')
+    invitation = await OrgInvitationStore.get_invitation_by_id(invited['ann@acme.org'])
+    ann = team.create_user(email='ann@acme.org')
+    team.join(ann, 'member')
+    team.session.user = None
+
+    # Act
+    await record_invitation_accepted(
+        _sign_in_request(), str(ann.id), invitation, signing_in=ann
+    )
+
+    # Assert
+    team.session.user = team.owner
+    event = _events(team)[0]
+    assert event['action'] == 'org.invitation.accepted'
+    assert (event['actor_user_id'], event['actor_email'], event['actor_role']) == (
+        str(ann.id),
+        'ann@acme.org',
+        'member',
+    )
+    assert event['auth_method'] is None
+    assert event['ip'] == '203.0.113.9'
+
+
+@pytest.mark.asyncio
+async def test_a_person_who_joins_by_signing_in_is_recorded_as_the_actor(team):
+    # Arrange: a join through a sign-up link, the default org or a mapped group.
+    ann = team.create_user(email='ann@acme.org')
+    team.join(ann, 'member')
+    team.session.user = None
+
+    # Act
+    await record_member_joined(_sign_in_request(), ann, team.org.id, 'member')
+
+    # Assert
+    team.session.user = team.owner
+    (event,) = _events(team)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'org.member.joined',
+        'category': 'member',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(ann.id),
+        'actor_email': 'ann@acme.org',
+        'actor_role': 'member',
+        'auth_method': None,
+        'target_type': 'org_member',
+        'target_id': str(ann.id),
+        'target_name': 'ann@acme.org',
+        'changes': [{'field': 'role', 'old': None, 'new': 'member'}],
+        'metadata': {},
+        'ip': '203.0.113.9',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('created', 'action', 'changes'),
+    [
+        (
+            True,
+            'org.created',
+            [{'field': 'owner', 'old': None, 'new': 'olivia@acme.org'}],
+        ),
+        (False, 'org.member.joined', [{'field': 'role', 'old': None, 'new': 'member'}]),
+    ],
+)
+async def test_signing_in_to_the_default_org_records_creating_or_joining_it(
+    team, created, action, changes
+):
+    # Act
+    await record_default_org_change(
+        _sign_in_request(), team.owner, team.org, created=created
+    )
+
+    # Assert
+    (event,) = _events(team)
+    assert (event['action'], event['changes']) == (action, changes)
+    assert event['actor_email'] == 'olivia@acme.org'
+
+
+@pytest.mark.asyncio
+async def test_renaming_an_org_records_the_old_and_new_name(team):
+    # Act
+    response = team.client.patch(
+        team.base,
+        json={'name': 'Acme Corp', 'enable_shared_conversation_discovery': False},
+    )
+
+    # Assert: the switch that was turned off shows its old and new value too.
+    assert response.status_code == 200, response.text
+    (event,) = _events(team)
+    assert event['action'] == 'org.updated'
+    assert event['category'] == 'organization'
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org',
+        str(team.org.id),
+        'Acme Corp',
+    )
+    assert event['changes'] == [
+        {'field': 'enable_shared_conversation_discovery', 'old': True, 'new': False},
+        {'field': 'name', 'old': 'Acme', 'new': 'Acme Corp'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_the_name_an_org_already_has_records_nothing(team):
+    # Act
+    response = team.client.patch(team.base, json={'name': 'Acme'})
+
+    # Assert
+    assert response.status_code == 200
+    assert _events(team) == []
+
+
+def _delete_org(team, monkeypatch):
+    """Delete the team's org through its route, as its Owner.
+
+    Deleting an org deletes its memberships, so afterwards neither the org's
+    name nor the Owner's role can be read.
+    """
+
+    async def delete_org(user_id, org_id):
+        async with team.session_maker() as session:
+            await session.execute(
+                text('DELETE FROM org_member WHERE org_id = :id'), {'id': org_id}
+            )
+            await session.execute(
+                text('DELETE FROM org WHERE id = :id'), {'id': org_id}
+            )
+            await session.commit()
+        return team.org
+
+    monkeypatch.setattr(
+        'server.routes.orgs.OrgService.delete_org_with_cleanup', delete_org
+    )
+    return team.client.delete(team.base)
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_org_keeps_its_name_and_its_owner_in_the_event(
+    team, monkeypatch
+):
+    # Act
+    response = _delete_org(team, monkeypatch)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_org_events(team, team.org.id)
+    assert event.action == 'org.deleted'
+    assert (event.org_name, event.target_name) == ('Acme', 'Acme')
+    assert (event.actor_email, event.actor_role) == ('olivia@acme.org', 'owner')
+
+
+@pytest.mark.asyncio
+async def test_a_super_admin_still_sees_the_name_of_a_deleted_org(team, monkeypatch):
+    # Arrange
+    _delete_org(team, monkeypatch)
+    team.session.user = team.create_user(email='root@acme.org')
+    monkeypatch.setattr(
+        'server.auth.authorization.get_user_super_role',
+        AsyncMock(return_value=SimpleNamespace(name='admin')),
+    )
+
+    # Act
+    response = team.client.get(INSTANCE_URL)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    assert [
+        (event['action'], event['org_name']) for event in response.json()['items']
+    ] == [('org.deleted', 'Acme')]
+
+
+@pytest.mark.asyncio
+async def test_creating_an_org_records_its_owner(team, monkeypatch):
+    # Arrange: only a Super Admin can create an org.
+    team.session.user = team.create_user(email='root@acme.org')
+    monkeypatch.setattr(
+        'server.auth.authorization.get_user_super_role',
+        AsyncMock(return_value=SimpleNamespace(name='admin')),
+    )
+    created = team.create_org(
+        name='Beta', contact_name='Mark', contact_email='mark@acme.org'
+    )
+    monkeypatch.setattr(
+        'server.routes.orgs.OrgService.create_org_with_owner',
+        AsyncMock(return_value=created),
+    )
+
+    # Act
+    response = team.client.post(
+        '/api/organizations',
+        json={
+            'name': 'Beta',
+            'contact_name': 'Mark',
+            'contact_email': 'mark@acme.org',
+            'owner_user_id': str(team.member.id),
+        },
+    )
+
+    # Assert
+    assert response.status_code == 201, response.text
+    (event,) = await _stored_org_events(team, created.id)
+    assert event.action == 'org.created'
+    assert (event.actor_email, event.target_name) == ('root@acme.org', 'Beta')
+    assert event.changes == [{'field': 'owner', 'old': None, 'new': 'mark@acme.org'}]
+
+
+@pytest.mark.asyncio
+async def test_claiming_a_git_organization_is_recorded(team):
+    # Act
+    response = team.client.post(
+        f'{team.base}/git-claims',
+        json={'provider': 'github', 'git_organization': 'Acme-Inc'},
+    )
+
+    # Assert
+    assert response.status_code == 201, response.text
+    (event,) = _events(team)
+    assert event['action'] == 'org.git_claim.added'
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org_git_claim',
+        response.json()['id'],
+        'github/acme-inc',
+    )
+
+
+@pytest.mark.asyncio
+async def test_removing_a_git_organization_claim_is_recorded(team):
+    # Arrange
+    claim = team.client.post(
+        f'{team.base}/git-claims',
+        json={'provider': 'github', 'git_organization': 'Acme-Inc'},
+    ).json()
+
+    # Act
+    response = team.client.delete(f'{team.base}/git-claims/{claim["id"]}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(team)[0]
+    assert event['action'] == 'org.git_claim.removed'
+    assert (event['target_id'], event['target_name']) == (
+        claim['id'],
+        'github/acme-inc',
+    )
+
+
+def _member_with_the_org_selected(team):
+    """A Member whose selected organization is the team's."""
+    ann = team.create_user(email='ann@acme.org', current_org_id=team.org.id)
+    team.join(ann, 'member')
+    return ann
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_records_who_signed_in_through_which_provider(team):
+    # Arrange: the request that signs Ann in has no session to read her from.
+    ann = _member_with_the_org_selected(team)
+    team.session.user = None
+
+    # Act
+    await record_auth_event(
+        _sign_in_request(),
+        'auth.login.succeeded',
+        ann,
+        signing_in=True,
+        provider='Okta',
+    )
+
+    # Assert
+    team.session.user = team.owner
+    (event,) = _events(team)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'auth.login.succeeded',
+        'category': 'auth',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(ann.id),
+        'actor_email': 'ann@acme.org',
+        'actor_role': 'member',
+        'auth_method': None,
+        'target_type': 'user',
+        'target_id': str(ann.id),
+        'target_name': 'ann@acme.org',
+        'changes': [],
+        'metadata': {'identity_provider': 'Okta'},
+        'ip': '203.0.113.9',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_sign_in_has_no_actor_and_names_the_account(team):
+    # Arrange: only the account's ID is known when the sign-in is refused.
+    ann = _member_with_the_org_selected(team)
+
+    # Act
+    await record_sign_in_refused(
+        _sign_in_request(), 'Okta', 'account_disabled', user_id=str(ann.id)
+    )
+
+    # Assert
+    (event,) = _events(team)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'auth.login.failed',
+        'category': 'auth',
+        'outcome': 'failure',
+        'actor_type': 'anonymous',
+        'actor_user_id': None,
+        'actor_email': None,
+        'actor_role': None,
+        'auth_method': None,
+        'target_type': 'user',
+        'target_id': str(ann.id),
+        'target_name': 'ann@acme.org',
+        'changes': [],
+        'metadata': {'identity_provider': 'Okta', 'reason': 'account_disabled'},
+        'ip': '203.0.113.9',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_sign_in_for_an_unknown_email_belongs_to_no_org(team):
+    # Act
+    await record_sign_in_refused(
+        _sign_in_request(),
+        'Login with Password',
+        'invalid_credentials',
+        email='nobody@acme.org',
+    )
+
+    # Assert: no org lists the event, and it names the email that was tried.
+    assert _events(team) == []
+    (stored,) = await _stored_org_events(team, None)
+    assert (stored.action, stored.target_id, stored.target_name) == (
+        'auth.login.failed',
+        None,
+        'nobody@acme.org',
+    )
+
+
+@pytest.mark.asyncio
+async def test_signing_out_is_recorded(team):
+    # Arrange
+    ann = _member_with_the_org_selected(team)
+    team.session.user = ann
+
+    # Act
+    await record_sign_out(_sign_in_request(), str(ann.id))
+
+    # Assert
+    team.session.user = team.owner
+    (event,) = _events(team)
+    assert (event['action'], event['outcome']) == ('auth.logout', 'success')
+    assert (event['actor_email'], event['auth_method']) == ('ann@acme.org', 'session')
+    assert (event['target_type'], event['target_name']) == ('user', 'ann@acme.org')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'forwarded_for',
+    ['203.0.113.7', '203.0.113.7, 172.18.0.3'],
+    ids=['proxy', 'https-then-proxy'],
+)
+async def test_a_compose_install_records_the_callers_address_not_the_proxys(
+    audit, forwarded_for
+):
+    # Act
+    _create_secret_through_compose(
+        audit, peer='172.18.0.5', forwarded_for=forwarded_for
+    )
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['ip'] == '203.0.113.7'
+
+
+@pytest.mark.asyncio
+async def test_a_compose_install_ignores_a_forwarded_address_from_outside_its_proxies(
+    audit,
+):
+    # Act
+    _create_secret_through_compose(
+        audit, peer='198.51.100.9', forwarded_for='203.0.113.7'
+    )
+
+    # Assert
+    (event,) = _events(audit)
+    assert event['ip'] == '198.51.100.9'
+
+
+# Organization settings and budgets.
+
+ORG_LLM_KEY = 'sk-canary-org-llm-key'
+
+
+def _save_org_defaults(team, **settings):
+    response = team.client.patch(f'{team.base}/settings', json=settings)
+    assert response.status_code == 200, response.text
+
+
+@pytest.fixture
+def session_org(team, monkeypatch):
+    """``team``, for the routes that take the org from the session, not the path.
+
+    The app settings service runs on the test database, in one session that is
+    committed when the request ends, as its injector does.
+    """
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_effective_org_id = AsyncMock(return_value=team.org.id)
+    user_auth.get_target_org_id_for_permission_check = AsyncMock(
+        return_value=team.org.id
+    )
+    for module in ('server.auth.org_context', 'server.routes.orgs'):
+        monkeypatch.setattr(
+            f'{module}.get_user_auth', AsyncMock(return_value=user_auth)
+        )
+
+    async def app_settings_service():
+        async with team.session_maker() as session:
+            yield OrgAppSettingsService(
+                store=OrgAppSettingsStore(db_session=session),
+                user_context=SimpleNamespace(
+                    get_user_id=AsyncMock(return_value=str(team.owner.id)),
+                    user_auth=user_auth,
+                ),
+            )
+            await session.commit()
+
+    team.client.app.dependency_overrides[orgs._org_app_settings_injector.depends] = (
+        app_settings_service
+    )
+    return team
+
+
+@pytest.fixture
+def budgets(team, monkeypatch):
+    """``team`` with the budget service on the test database.
+
+    The service runs in one session that is committed when the request ends,
+    as its injector does. Only its steps that reach LiteLLM are replaced.
+    """
+    monkeypatch.setattr(
+        'storage.lite_llm_manager.is_litellm_enabled', AsyncMock(return_value=True)
+    )
+    for step, result in {
+        '_begin_budget_edit': None,
+        '_sync_litellm_budgets': None,
+        '_get_financial_snapshot': BudgetFinancialSnapshotResult(
+            snapshot=None, status='unavailable'
+        ),
+    }.items():
+        monkeypatch.setattr(OrgBudgetService, step, AsyncMock(return_value=result))
+
+    async def budget_service():
+        async with team.session_maker() as session:
+            yield OrgBudgetService(db_session=session)
+            await session.commit()
+
+    team.client.app.dependency_overrides[orgs._org_budget_service_injector.depends] = (
+        budget_service
+    )
+    team.budget_url = f'{team.base}/budgets'
+    team.member_budget_url = f'{team.base}/budgets/overrides/{team.member.id}'
+    return team
+
+
+@pytest.mark.asyncio
+async def test_changing_the_default_model_records_the_old_and_new_model(team):
+    # Arrange
+    _save_org_defaults(
+        team, agent_settings_diff={'llm': {'model': 'anthropic/claude-sonnet-4'}}
+    )
+
+    # Act
+    _save_org_defaults(
+        team,
+        agent_settings_diff={'llm': {'model': 'openai/gpt-5', 'api_key': ORG_LLM_KEY}},
+    )
+
+    # Assert: the API key is named, without a value.
+    event = _events(team)[0]
+    assert event['action'] == 'org.updated'
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org',
+        str(team.org.id),
+        'Acme',
+    )
+    assert (event['actor_email'], event['actor_role']) == ('olivia@acme.org', 'owner')
+    assert {
+        'field': 'agent_settings.llm.model',
+        'old': 'anthropic/claude-sonnet-4',
+        'new': 'openai/gpt-5',
+    } in event['changes']
+    assert {'field': 'llm_api_key'} in event['changes']
+
+
+@pytest.mark.asyncio
+async def test_saving_the_org_settings_it_already_has_records_nothing(team):
+    # Arrange
+    settings = {
+        'agent_settings_diff': {
+            'llm': {'model': 'openai/gpt-5', 'api_key': ORG_LLM_KEY}
+        },
+        'conversation_settings_diff': {'confirmation_mode': True},
+    }
+    _save_org_defaults(team, **settings)
+    recorded = len(_events(team))
+
+    # Act
+    _save_org_defaults(team, **settings)
+
+    # Assert
+    assert len(_events(team)) == recorded == 1
+
+
+@pytest.mark.asyncio
+async def test_an_org_api_key_is_never_recorded(team, audit_stream):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+
+    # Act
+    _save_org_defaults(
+        team,
+        agent_settings_diff={'llm': {'model': 'openai/gpt-5', 'api_key': ORG_LLM_KEY}},
+        search_api_key=SECRET_VALUE,
+    )
+
+    # Assert: the table, the API and the log stream each hold the event, and
+    # none of them holds a key.
+    async with team.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(team))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        assert 'search_api_key' in recorded
+        assert ORG_LLM_KEY not in recorded
+        assert SECRET_VALUE not in recorded
+
+
+@pytest.mark.asyncio
+async def test_the_legacy_llm_route_records_the_same_org_update(session_org):
+    # Act
+    response = session_org.client.post(
+        '/api/organizations/llm',
+        json={'agent_settings_diff': {'llm': {'model': 'openai/gpt-5'}}},
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(session_org)
+    assert (event['action'], event['target_name']) == ('org.updated', 'Acme')
+    assert 'agent_settings.llm.model' in [
+        change['field'] for change in event['changes']
+    ]
+
+
+@pytest.mark.asyncio
+async def test_app_settings_are_recorded_with_their_old_and_new_values(session_org):
+    # Act
+    response = session_org.client.post(
+        '/api/organizations/app',
+        json={
+            'enable_proactive_conversation_starters': False,
+            'max_budget_per_task': 5,
+        },
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(session_org)
+    assert (event['action'], event['target_name']) == ('org.updated', 'Acme')
+    assert event['changes'] == [
+        {'field': 'enable_proactive_conversation_starters', 'old': True, 'new': False},
+        {'field': 'max_budget_per_task', 'old': None, 'new': 5.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_changing_the_budget_records_the_old_and_new_values(budgets):
+    # Arrange
+    budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Act
+    response = budgets.client.patch(
+        budgets.budget_url,
+        json={'monthly_limit': 800, 'limit_reached_instructions': 'Ask finance'},
+    )
+
+    # Assert: the instructions are free text, so they are named only.
+    assert response.status_code == 200, response.text
+    event = _events(budgets)[0]
+    assert (event['action'], event['category']) == ('org.budget.updated', 'budget')
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org_budget',
+        str(budgets.org.id),
+        'Organization budget',
+    )
+    assert event['changes'] == [
+        {'field': 'limit_reached_instructions'},
+        {'field': 'monthly_limit', 'old': 500.0, 'new': 800.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_the_budget_it_already_has_records_nothing(budgets):
+    # Arrange
+    budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Act
+    response = budgets.client.patch(
+        budgets.budget_url, json={'monthly_limit': 500, 'reset_day': 1}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    assert len(_events(budgets)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_budget_change_is_saved_before_it_is_recorded(budgets, monkeypatch):
+    # Arrange: read the stored limit at the moment the event is recorded.
+    stored = []
+
+    async def record(*args, **kwargs):
+        async with budgets.session_maker() as session:
+            stored.append(
+                await session.scalar(
+                    text('SELECT monthly_limit FROM org_budget_settings')
+                )
+            )
+
+    monkeypatch.setattr('server.routes.orgs.record_audit_event', record)
+
+    # Act
+    budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Assert
+    assert stored == [500.0]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_budget_change_records_nothing(budgets, monkeypatch):
+    # Arrange
+    monkeypatch.setattr(
+        OrgBudgetService,
+        'update_budget_settings',
+        AsyncMock(side_effect=BudgetChangeRejectedError()),
+    )
+
+    # Act
+    response = budgets.client.patch(budgets.budget_url, json={'monthly_limit': 500})
+
+    # Assert
+    assert response.status_code == 503
+    assert _events(budgets) == []
+
+
+@pytest.mark.asyncio
+async def test_setting_a_member_budget_records_the_member_and_the_limit(budgets):
+    # Arrange
+    budgets.client.put(
+        budgets.member_budget_url, json={'monthly_limit': 50, 'is_disabled': False}
+    )
+
+    # Act
+    response = budgets.client.put(
+        budgets.member_budget_url, json={'monthly_limit': 80, 'is_disabled': False}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(budgets)[0]
+    assert event['action'] == 'org.budget.override.set'
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'org_budget_override',
+        str(budgets.member.id),
+        'mark@acme.org',
+    )
+    assert event['changes'] == [{'field': 'monthly_limit', 'old': 50.0, 'new': 80.0}]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_member_budget_records_what_it_was(budgets):
+    # Arrange
+    budgets.client.put(
+        budgets.member_budget_url, json={'monthly_limit': 50, 'is_disabled': False}
+    )
+
+    # Act
+    response = budgets.client.delete(budgets.member_budget_url)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    event = _events(budgets)[0]
+    assert (event['action'], event['target_name']) == (
+        'org.budget.override.removed',
+        'mark@acme.org',
+    )
+    assert event['changes'] == [
+        {'field': 'is_disabled', 'old': False, 'new': None},
+        {'field': 'monthly_limit', 'old': 50.0, 'new': None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_member_budget_that_is_not_set_records_nothing(budgets):
+    # Act
+    response = budgets.client.delete(budgets.member_budget_url)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    assert _events(budgets) == []
+
+
+# Instance admin: what a Super Admin does to users, organizations and the instance.
+
+INSTANCE_STORES = (
+    'audit_event_store',
+    'auth_provider_store',
+    'auth_provider_user_store',
+    'feature_flag_store',
+    'instance_operational_settings',
+    'oauth_token_store',
+    'org_member_store',
+    'org_store',
+    'role_store',
+    'user_store',
+)
+PROVIDERS_URL = '/api/admin/oauth-providers'
+FLAGS_URL = '/api/admin/feature-flags'
+CLIENT_SECRET = 'canary-client-secret'
+LOGO = (
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42m'
+    'NkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+)
+OKTA = {
+    'kind': 'OAuthProviderDetails',
+    'provider_type': 'enterprise_sso',
+    'client_id': 'okta-client',
+    'client_secret': CLIENT_SECRET,
+    'token_url': 'https://acme.okta.com/token',
+}
+
+
+@pytest.fixture
+async def instance(
+    monkeypatch, async_session_maker, session_maker, create_org, create_user
+):
+    """A Super Admin, signed in with a browser, and an org with one Member.
+
+    The routes run on the test database. Only what leaves the server is
+    replaced: LiteLLM, Keycloak, the identity provider behind an account and
+    the license.
+    """
+    for module in INSTANCE_STORES:
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+    for module in ('instance_admin', 'oauth_providers_admin', 'super_admins'):
+        monkeypatch.setattr(
+            f'server.routes.{module}.a_session_maker', async_session_maker
+        )
+    jwt = JwtService(
+        keys=[EncryptionKey(kid='test', key=SecretStr('test-key'), active=True)]
+    )
+    monkeypatch.setattr('storage.encrypt_utils.get_jwt_service', lambda: jwt)
+    with session_maker() as session:
+        session.add_all(
+            [
+                Role(name='owner', rank=10),
+                Role(name='admin', rank=20),
+                Role(name='member', rank=1000),
+            ]
+        )
+        session.commit()
+        roles = {role.name: role.id for role in session.scalars(select(Role))}
+    org = create_org(name='Acme')
+    root = create_user(email='root@acme.org', role_id=roles['admin'])
+    member = create_user(email='mark@acme.org')
+    with session_maker() as session:
+        session.add(
+            OrgMember(
+                org_id=org.id,
+                user_id=member.id,
+                role_id=roles['member'],
+                llm_api_key='sk-member',
+                status='active',
+            )
+        )
+        session.commit()
+
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_email = AsyncMock(return_value=root.email)
+    user_auth.is_service_account.return_value = False
+    user_auth.get_target_org_id_for_permission_check = AsyncMock(return_value=None)
+    for module in ('server.services.audit_service', 'server.auth.org_context'):
+        monkeypatch.setattr(
+            f'{module}.get_user_auth', AsyncMock(return_value=user_auth)
+        )
+    litellm_settings = SimpleNamespace(
+        agent_settings=SimpleNamespace(
+            llm=SimpleNamespace(api_key=SecretStr('sk-member'))
+        )
+    )
+    for target, replacement in {
+        'server.auth.authorization.get_user_super_role': AsyncMock(
+            return_value=SimpleNamespace(name='admin')
+        ),
+        'server.routes.admin_users.AdminUserLifecycleService': lambda: (
+            AdminUserLifecycleService(
+                session_factory=async_session_maker, remote=AsyncMock()
+            )
+        ),
+        'server.services.org_member_service.LiteLlmManager.remove_user_from_team': AsyncMock(),
+        'server.routes.instance_admin.LiteLlmManager.delete_user': AsyncMock(),
+        'server.routes.instance_admin.TokenManager.delete_keycloak_user': AsyncMock(),
+        'storage.org_service.OrgService.create_litellm_integration': AsyncMock(
+            return_value=litellm_settings
+        ),
+        'server.routes.oauth_providers_admin.check_sso_licensed': MagicMock(),
+        'server.routes.oauth_providers_admin.invalidate_user_id_cache': AsyncMock(),
+    }.items():
+        monkeypatch.setattr(target, replacement)
+
+    app = FastAPI()
+    for router in (
+        admin_user_router,
+        super_admin_router,
+        admin_users_router,
+        instance_admin_router,
+        oauth_provider_admin_router,
+        feature_flag_router,
+    ):
+        app.include_router(router)
+    app.dependency_overrides[get_user_id] = lambda: str(root.id)
+    with TestClient(app, headers={'User-Agent': 'audit-test/1.0'}) as client:
+        yield SimpleNamespace(
+            client=client,
+            org=org,
+            root=root,
+            member=member,
+            create_org=create_org,
+            create_user=create_user,
+            session_maker=async_session_maker,
+        )
+
+
+async def _events_in_order(instance):
+    """Every audit event in the table, oldest first."""
+    return sorted(await _stored_events(instance), key=lambda event: event.id)
+
+
+async def _actions_in_order(instance):
+    return [event.action for event in await _events_in_order(instance)]
+
+
+def _add_provider(instance, **details):
+    """Add the SSO provider ``Okta`` and return the URL of its routes."""
+    response = instance.client.post(
+        PROVIDERS_URL,
+        json={'title': 'Okta', 'is_idp': True, 'details': {**OKTA, **details}},
+    )
+    assert response.status_code == 201, response.text
+    return f'{PROVIDERS_URL}/{response.json()["id"]}'
+
+
+def _fail_first_read(monkeypatch, store, name):
+    """Make the store read ``name`` fail once, as a lost database connection would."""
+    read = getattr(store, name)
+    failures = [RuntimeError('database unavailable')]
+
+    async def read_once_failing(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(store, name, read_once_failing)
+
+
+@pytest.mark.asyncio
+async def test_disabling_a_user_records_who_did_it_and_from_where(instance):
+    # Act
+    response = instance.client.patch(
+        f'/api/admin/directory/users/{instance.member.id}', json={'status': 'inactive'}
+    )
+
+    # Assert: the event is instance-wide, with the Super Admin as its actor.
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.category, event.outcome) == (
+        'user.disabled',
+        'user',
+        'success',
+    )
+    assert event.org_id is None
+    assert (event.actor_user_id, event.actor_email) == (
+        instance.root.id,
+        'root@acme.org',
+    )
+    assert (event.target_type, event.target_id, event.target_name) == (
+        'user',
+        str(instance.member.id),
+        'mark@acme.org',
+    )
+    assert (event.auth_method, event.ip, event.user_agent) == (
+        'session',
+        'testclient',
+        'audit-test/1.0',
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('method', 'path', 'action'),
+    [
+        ('POST', '/api/admin/users/{user_id}/disable', 'user.disabled'),
+        ('POST', '/api/admin/users/{user_id}/enable', 'user.enabled'),
+        ('DELETE', '/api/admin/users/{user_id}', 'user.deleted'),
+        ('DELETE', '/api/admin/directory/users/{user_id}', 'user.deleted'),
+    ],
+)
+async def test_enabling_disabling_and_deleting_a_user_are_recorded(
+    instance, method, path, action
+):
+    # Act
+    response = instance.client.request(
+        method, path.format(user_id=instance.member.id), params={'notify': False}
+    )
+
+    # Assert
+    assert response.status_code < 300, response.text
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.target_name) == (action, 'mark@acme.org')
+    assert event.actor_email == 'root@acme.org'
+
+
+@pytest.mark.asyncio
+async def test_granting_super_admin_records_the_new_super_admin(instance):
+    # Act
+    response = instance.client.post(
+        '/api/admin/super-admins', json={'email': 'mark@acme.org'}
+    )
+
+    # Assert
+    assert response.status_code == 201, response.text
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.org_id) == ('instance.super_admin.granted', None)
+    assert (event.target_type, event.target_id, event.target_name) == (
+        'user',
+        str(instance.member.id),
+        'mark@acme.org',
+    )
+
+
+@pytest.mark.asyncio
+async def test_granting_super_admin_to_a_super_admin_records_nothing(instance):
+    # Arrange
+    body = {'user_id': str(instance.member.id)}
+    instance.client.post('/api/admin/super-admins', json=body)
+
+    # Act
+    response = instance.client.post('/api/admin/super-admins', json=body)
+
+    # Assert
+    assert response.status_code == 201
+    assert await _actions_in_order(instance) == ['instance.super_admin.granted']
+
+
+@pytest.mark.asyncio
+async def test_revoking_super_admin_is_recorded(instance):
+    # Arrange
+    instance.client.post(
+        '/api/admin/super-admins', json={'user_id': str(instance.member.id)}
+    )
+
+    # Act
+    response = instance.client.delete(f'/api/admin/super-admins/{instance.member.id}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = (await _events_in_order(instance))[-1]
+    assert (event.action, event.target_name) == (
+        'instance.super_admin.revoked',
+        'mark@acme.org',
+    )
+
+
+@pytest.mark.asyncio
+async def test_suspending_an_org_is_recorded_in_that_org(instance):
+    # Act
+    response = instance.client.patch(
+        f'/api/admin/organizations/{instance.org.id}', json={'status': 'suspended'}
+    )
+
+    # Assert: stored under the org, so its Admins see what the Super Admin did.
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_org_events(instance, instance.org.id)
+    assert (event.action, event.target_name) == ('org.status_changed', 'Acme')
+    assert event.actor_email == 'root@acme.org'
+    assert event.changes == [{'field': 'status', 'old': 'active', 'new': 'suspended'}]
+
+
+@pytest.mark.asyncio
+async def test_setting_the_status_an_org_already_has_records_nothing(instance):
+    # Act
+    response = instance.client.patch(
+        f'/api/admin/organizations/{instance.org.id}', json={'status': 'active'}
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert await _stored_events(instance) == []
+
+
+@pytest.mark.asyncio
+async def test_a_status_change_whose_old_status_cannot_be_read_names_the_field(
+    instance, monkeypatch
+):
+    # Arrange: the org cannot be read before the change.
+    _fail_first_read(monkeypatch, OrgStore, 'get_org_by_id')
+
+    # Act
+    response = instance.client.patch(
+        f'/api/admin/organizations/{instance.org.id}', json={'status': 'suspended'}
+    )
+
+    # Assert: no old value, since an empty one would be wrong.
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_org_events(instance, instance.org.id)
+    assert event.action == 'org.status_changed'
+    assert event.changes == [{'field': 'status'}]
+
+
+@pytest.mark.asyncio
+async def test_an_org_deleted_by_a_super_admin_keeps_its_name_in_the_event(
+    instance, monkeypatch
+):
+    # Arrange: afterwards the org's name can no longer be read.
+    async def delete_org(user_id, org_id, allow_super_admin):
+        async with instance.session_maker() as session:
+            await session.execute(
+                text('DELETE FROM org_member WHERE org_id = :id'), {'id': org_id}
+            )
+            await session.execute(
+                text('DELETE FROM org WHERE id = :id'), {'id': org_id}
+            )
+            await session.commit()
+        return instance.org
+
+    monkeypatch.setattr(
+        'server.routes.instance_admin.OrgService.delete_org_with_cleanup', delete_org
+    )
+
+    # Act
+    response = instance.client.delete(f'/api/admin/organizations/{instance.org.id}')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_org_events(instance, instance.org.id)
+    assert event.action == 'org.deleted'
+    assert (event.org_name, event.target_name) == ('Acme', 'Acme')
+    assert event.actor_email == 'root@acme.org'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('body', 'action', 'change'),
+    [
+        (
+            {'action': 'set_role', 'role': 'admin'},
+            'org.member.role_changed',
+            {'field': 'role', 'old': 'member', 'new': 'admin'},
+        ),
+        (
+            {'action': 'suspend'},
+            'org.member.status_changed',
+            {'field': 'status', 'old': 'active', 'new': 'inactive'},
+        ),
+        (
+            {'action': 'remove'},
+            'org.member.removed',
+            {'field': 'role', 'old': 'member', 'new': None},
+        ),
+    ],
+)
+async def test_a_membership_changed_by_a_super_admin_is_recorded_in_its_org(
+    instance, body, action, change
+):
+    # Act
+    response = instance.client.post(
+        f'/api/admin/directory/users/{instance.member.id}/groups',
+        json={**body, 'org_ids': [str(instance.org.id)]},
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_org_events(instance, instance.org.id)
+    assert (event.action, event.category) == (action, 'member')
+    assert (event.target_id, event.target_name) == (
+        str(instance.member.id),
+        'mark@acme.org',
+    )
+    assert event.changes == [change]
+
+
+@pytest.mark.asyncio
+async def test_a_user_added_to_an_org_by_a_super_admin_is_recorded_there(instance):
+    # Arrange
+    other = instance.create_org(name='Beta')
+
+    # Act
+    response = instance.client.post(
+        f'/api/admin/directory/users/{instance.member.id}/groups',
+        json={'action': 'add', 'role': 'admin', 'org_ids': [str(other.id)]},
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.org_id, event.org_name) == (
+        'org.member.added',
+        other.id,
+        'Beta',
+    )
+    assert event.changes == [{'field': 'role', 'old': None, 'new': 'admin'}]
+
+
+@pytest.mark.asyncio
+async def test_adding_an_sso_provider_records_its_settings_and_names_its_secret(
+    instance,
+):
+    # Act
+    _add_provider(instance)
+
+    # Assert
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.category, event.target_name) == (
+        'instance.auth_provider.created',
+        'auth_provider',
+        'Okta',
+    )
+    changes = {change['field']: change for change in event.changes}
+    assert changes['details.client_id'] == {
+        'field': 'details.client_id',
+        'old': None,
+        'new': 'okta-client',
+    }
+    assert changes['details.client_secret'] == {'field': 'details.client_secret'}
+
+
+@pytest.mark.asyncio
+async def test_editing_an_sso_provider_records_the_old_and_new_values(instance):
+    # Arrange
+    provider = _add_provider(instance)
+
+    # Act
+    response = instance.client.patch(
+        provider,
+        json={
+            'title': 'Okta SSO',
+            'details': {
+                **OKTA,
+                'client_secret': 'canary-rotated-secret',
+                'token_url': 'https://acme.okta.com/oauth2/token',
+            },
+        },
+    )
+
+    # Assert: a new secret is listed by name, without its value.
+    assert response.status_code == 200, response.text
+    event = (await _events_in_order(instance))[-1]
+    assert (event.action, event.target_name) == (
+        'instance.auth_provider.updated',
+        'Okta SSO',
+    )
+    assert event.changes == [
+        {
+            'field': 'details.token_url',
+            'old': 'https://acme.okta.com/token',
+            'new': 'https://acme.okta.com/oauth2/token',
+        },
+        {'field': 'title', 'old': 'Okta', 'new': 'Okta SSO'},
+        {'field': 'details.client_secret'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_an_sso_provider_unchanged_records_nothing(instance):
+    # Arrange
+    provider = _add_provider(instance)
+
+    # Act
+    response = instance.client.patch(provider, json={'title': 'Okta', 'details': OKTA})
+
+    # Assert
+    assert response.status_code == 200, response.text
+    assert await _actions_in_order(instance) == ['instance.auth_provider.created']
+
+
+@pytest.mark.asyncio
+async def test_removing_an_sso_provider_is_recorded(instance):
+    # Arrange
+    provider = _add_provider(instance)
+
+    # Act
+    response = instance.client.delete(provider)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    event = (await _events_in_order(instance))[-1]
+    assert (event.action, event.target_name) == (
+        'instance.auth_provider.deleted',
+        'Okta',
+    )
+
+
+@pytest.mark.asyncio
+async def test_moving_a_user_link_records_the_old_and_new_user(instance):
+    # Arrange: Mark's Okta identity is linked to his account.
+    provider = _add_provider(instance)
+    link = await AuthProviderUserStore().link(
+        oauth_provider_id=int(provider.rsplit('/', 1)[1]),
+        user_id=instance.member.id,
+        external_subject_id='00u1',
+        external_email='mark@okta.example',
+    )
+    other = instance.create_user(email='mary@acme.org')
+
+    # Act
+    response = instance.client.patch(
+        f'{provider}/users/{link.id}', json={'user_id': str(other.id)}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = (await _events_in_order(instance))[-1]
+    assert (event.action, event.target_name) == (
+        'instance.auth_provider.user_link.updated',
+        'mark@okta.example',
+    )
+    assert event.changes == [
+        {'field': 'user_id', 'old': str(instance.member.id), 'new': str(other.id)}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_turning_on_a_feature_flag_records_the_old_and_new_value(instance):
+    # Arrange
+    instance.client.post(FLAGS_URL, json={'key': 'ENABLE_FACTORIES'})
+
+    # Act
+    response = instance.client.patch(
+        f'{FLAGS_URL}/ENABLE_FACTORIES', json={'enabled': True}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    created, updated = await _events_in_order(instance)
+    assert (created.action, created.target_name) == (
+        'instance.feature_flag.created',
+        'ENABLE_FACTORIES',
+    )
+    assert (updated.action, updated.category, updated.org_id) == (
+        'instance.feature_flag.updated',
+        'feature_flag',
+        None,
+    )
+    assert updated.changes == [{'field': 'enabled', 'old': False, 'new': True}]
+
+
+@pytest.mark.asyncio
+async def test_saving_a_feature_flag_unchanged_records_nothing(instance):
+    # Arrange
+    instance.client.post(FLAGS_URL, json={'key': 'ENABLE_FACTORIES', 'enabled': True})
+
+    # Act
+    response = instance.client.patch(
+        f'{FLAGS_URL}/ENABLE_FACTORIES', json={'enabled': True}
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert await _actions_in_order(instance) == ['instance.feature_flag.created']
+
+
+@pytest.mark.asyncio
+async def test_a_flag_change_whose_old_value_cannot_be_read_names_the_field(
+    instance, monkeypatch
+):
+    # Arrange: the flag cannot be read before the change.
+    instance.client.post(FLAGS_URL, json={'key': 'ENABLE_FACTORIES'})
+    _fail_first_read(monkeypatch, FeatureFlagStore, 'get_flag')
+
+    # Act
+    response = instance.client.patch(
+        f'{FLAGS_URL}/ENABLE_FACTORIES', json={'enabled': True}
+    )
+
+    # Assert: no old value, since an empty one would be wrong.
+    assert response.status_code == 200, response.text
+    updated = (await _events_in_order(instance))[-1]
+    assert updated.action == 'instance.feature_flag.updated'
+    assert updated.changes == [{'field': 'enabled'}]
+
+
+@pytest.mark.asyncio
+async def test_adding_and_removing_a_feature_flag_rule_are_recorded(instance):
+    # Arrange
+    instance.client.post(FLAGS_URL, json={'key': 'ENABLE_FACTORIES'})
+    rule = {'effect': 'include', 'org_id': str(instance.org.id)}
+
+    # Act
+    added = instance.client.post(f'{FLAGS_URL}/ENABLE_FACTORIES/rules', json=rule)
+    rule_id = added.json()['rules'][0]['id']
+    removed = instance.client.delete(f'{FLAGS_URL}/ENABLE_FACTORIES/rules/{rule_id}')
+
+    # Assert: the rule's organization is shown when it is added and removed.
+    assert (added.status_code, removed.status_code) == (201, 200)
+    _, added_event, removed_event = await _events_in_order(instance)
+    assert (added_event.action, removed_event.action) == (
+        'instance.feature_flag.rule.added',
+        'instance.feature_flag.rule.removed',
+    )
+    org_id = {'field': 'org_id', 'old': None, 'new': str(instance.org.id)}
+    assert org_id in added_event.changes
+    assert {**org_id, 'old': org_id['new'], 'new': None} in removed_event.changes
+
+
+@pytest.mark.asyncio
+async def test_a_rule_of_another_flag_is_not_removed_through_this_flag(instance):
+    # Arrange
+    for key in ('ENABLE_FACTORIES', 'ENABLE_REPORTS'):
+        instance.client.post(FLAGS_URL, json={'key': key})
+    added = instance.client.post(
+        f'{FLAGS_URL}/ENABLE_REPORTS/rules', json={'effect': 'include'}
+    )
+    rule_id = added.json()['rules'][0]['id']
+
+    # Act
+    removed = instance.client.delete(f'{FLAGS_URL}/ENABLE_FACTORIES/rules/{rule_id}')
+
+    # Assert: the rule stays on its flag, and no removal is recorded.
+    assert removed.status_code == 404
+    assert instance.client.get(f'{FLAGS_URL}/ENABLE_REPORTS').json()['rules']
+    assert 'instance.feature_flag.rule.removed' not in await _actions_in_order(instance)
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_feature_flag_is_recorded(instance):
+    # Arrange
+    instance.client.post(FLAGS_URL, json={'key': 'ENABLE_FACTORIES'})
+
+    # Act
+    response = instance.client.delete(f'{FLAGS_URL}/ENABLE_FACTORIES')
+
+    # Assert
+    assert response.status_code == 204, response.text
+    event = (await _events_in_order(instance))[-1]
+    assert (event.action, event.target_name) == (
+        'instance.feature_flag.deleted',
+        'ENABLE_FACTORIES',
+    )
+
+
+@pytest.mark.asyncio
+async def test_changing_the_company_name_and_logo_names_the_logo_only(instance):
+    # Act
+    response = instance.client.patch(
+        '/api/admin/instance-settings', json={'company_name': 'Acme', 'logo': LOGO}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.target_name) == (
+        'instance.settings.updated',
+        'Instance settings',
+    )
+    assert event.changes == [
+        {'field': 'company_name', 'old': None, 'new': 'Acme'},
+        {'field': 'logo'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_changing_an_operational_setting_records_the_old_and_new_value(
+    instance,
+):
+    # Arrange
+    url = '/api/admin/operational-settings'
+    instance.client.patch(url, json={'concurrent_sandboxes': 5})
+
+    # Act
+    response = instance.client.patch(url, json={'concurrent_sandboxes': 8})
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = (await _events_in_order(instance))[-1]
+    assert (event.action, event.target_name) == (
+        'instance.settings.updated',
+        'Operational settings',
+    )
+    assert event.changes == [{'field': 'concurrent_sandboxes', 'old': 5, 'new': 8}]
+
+
+@pytest.mark.asyncio
+async def test_saving_instance_settings_unchanged_records_nothing(instance):
+    # Arrange
+    instance.client.patch('/api/admin/instance-settings', json={'company_name': 'Acme'})
+
+    # Act
+    response = instance.client.patch(
+        '/api/admin/instance-settings', json={'company_name': 'Acme'}
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert await _actions_in_order(instance) == ['instance.settings.updated']
+
+
+@pytest.mark.asyncio
+async def test_provider_secrets_and_the_logo_are_never_recorded(instance, audit_stream):
+    # Act
+    provider = _add_provider(instance)
+    instance.client.patch(
+        provider, json={'details': {**OKTA, 'client_secret': f'{CLIENT_SECRET}-2'}}
+    )
+    instance.client.patch('/api/admin/instance-settings', json={'logo': LOGO})
+
+    # Assert: the table and the log stream each hold the three events, and
+    # neither holds a client secret or the logo.
+    async with instance.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, logged):
+        for action in (
+            'instance.auth_provider.created',
+            'instance.auth_provider.updated',
+            'instance.settings.updated',
+        ):
+            assert action in recorded
+        for value in (CLIENT_SECRET, LOGO):
+            assert value not in recorded

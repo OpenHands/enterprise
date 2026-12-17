@@ -87,6 +87,15 @@ class ProviderConnectionNotFoundError(LookupError):
             'which does not exist. Update the profile or recreate the connection.'
         )
 
+    @property
+    def org_default_detail(self) -> str:
+        """The 422 detail for an org default LLM linked to this missing connection."""
+        return (
+            "The organization's default LLM references provider connection "
+            f"'{self.connection_id}', which does not exist. Choose an existing "
+            'provider connection or remove the link.'
+        )
+
 
 class ProviderConnectionLimitExceededError(ValueError):
     """Raised when creating a connection would exceed the configured limit."""

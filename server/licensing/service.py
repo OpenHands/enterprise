@@ -54,6 +54,7 @@ from server.licensing.verification import (
     read_offline_license,
     verify_signed_license,
 )
+from storage.instance_settings_store import InstanceSettingsStore
 
 VALIDATE_PATH = '/api/v1/licenses/validate'
 REQUEST_TIMEOUT_SECONDS = 10.0
@@ -111,11 +112,13 @@ class LicenseService:
         config: LicenseConfig,
         *,
         config_loader: Callable[[], Awaitable[LicenseConfig]] | None = None,
+        check_recorder: Callable[[datetime, bool], Awaitable[None]] | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         clock: Callable[[], datetime] | None = None,
     ):
         self.config = config
         self._config_loader = config_loader
+        self._check_recorder = check_recorder
         self._http_client_factory = http_client_factory or (
             lambda: httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS)
         )
@@ -124,6 +127,9 @@ class LicenseService:
         self._checked = False
         self._last_checked_at: datetime | None = None
         self._last_error: str | None = None
+        # Whether the last check was written to the database. None when no
+        # check was written or tried.
+        self._last_check_recorded: bool | None = None
         self._task: asyncio.Task[None] | None = None
 
     # Status
@@ -238,6 +244,7 @@ class LicenseService:
         self._checked = False
         self._last_checked_at = None
         self._last_error = None
+        self._last_check_recorded = None
         return True
 
     async def check_now(self) -> LicenseStatus:
@@ -256,6 +263,8 @@ class LicenseService:
             return self.status()
         self._checked = True
         self._last_checked_at = self._clock()
+        if not self.config.offline:
+            await self._record_check(succeeded=self._last_error is None)
         current = self.status()
         logger.info(
             'license_check_finished',
@@ -267,6 +276,28 @@ class LicenseService:
             },
         )
         return current
+
+    @property
+    def last_check_recorded(self) -> bool | None:
+        """Whether the last check was written to the database.
+
+        False means the write failed, so other replicas don't report this check.
+        """
+        return self._last_check_recorded
+
+    async def _record_check(self, *, succeeded: bool) -> None:
+        # The record only reports to the Super Admin page, so a failed write
+        # must not change the check's result.
+        self._last_check_recorded = None
+        if self._check_recorder is None or self._last_checked_at is None:
+            return
+        try:
+            await self._check_recorder(self._last_checked_at, succeeded)
+        except Exception:
+            self._last_check_recorded = False
+            logger.warning('license_check_record_failed', exc_info=True)
+        else:
+            self._last_check_recorded = True
 
     async def _check_online(self, license_key: str) -> None:
         try:
@@ -313,8 +344,19 @@ class LicenseService:
 
     async def _request_validation(self, license_key: str) -> object:
         url = f'{self.config.license_server_url}{VALIDATE_PATH}'
+        request_body = {'license_key': license_key}
+        try:
+            instance_id = await InstanceSettingsStore.get_or_create_instance_id()
+        except Exception as e:
+            logger.warning(
+                'license_check_instance_id_unavailable',
+                extra={'error_type': type(e).__name__},
+            )
+        else:
+            request_body['instance_id'] = str(instance_id)
+
         async with self._http_client_factory() as client:
-            response = await client.post(url, json={'license_key': license_key})
+            response = await client.post(url, json=request_body)
         response.raise_for_status()
         return response.json()
 
@@ -364,7 +406,9 @@ def get_license_service() -> LicenseService:
     global _license_service
     if _license_service is None:
         _license_service = LicenseService(
-            LicenseConfig.from_env(), config_loader=load_license_config
+            LicenseConfig.from_env(),
+            config_loader=load_license_config,
+            check_recorder=InstanceSettingsStore.record_license_check,
         )
     return _license_service
 

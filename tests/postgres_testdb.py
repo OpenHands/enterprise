@@ -220,8 +220,10 @@ def _run_migrations(server: PostgresServer, database: str) -> None:
     run_alembic(server, database, 'upgrade', 'head')
 
 
-def run_alembic(server: PostgresServer, database: str, *args: str) -> None:
-    """Run ``alembic <args>`` against ``database``."""
+def run_alembic(
+    server: PostgresServer, database: str, *args: str
+) -> subprocess.CompletedProcess[str]:
+    """Run ``alembic <args>`` against ``database``; the result holds its output."""
     # Run alembic out of process: importing ``migrations/env.py`` here would
     # reconfigure logging for the whole pytest session (alembic.ini sets the
     # root logger to DEBUG).
@@ -256,6 +258,16 @@ def run_alembic(server: PostgresServer, database: str, *args: str) -> None:
             f' (exit code {result.returncode}):'
             f'\n{result.stdout}\n{result.stderr}'
         )
+    return result
+
+
+def rerun_migration(test_database: TestDatabase, revision: str) -> None:
+    """Run ``revision`` again: downgrade to the revision before it, then upgrade to head.
+
+    The migrations after ``revision`` are downgraded and re-applied with it.
+    """
+    for args in (('downgrade', f'{revision}-1'), ('upgrade', 'head')):
+        run_alembic(test_database.server, test_database.name, *args)
 
 
 def _empty_tables(server: PostgresServer, database: str) -> None:

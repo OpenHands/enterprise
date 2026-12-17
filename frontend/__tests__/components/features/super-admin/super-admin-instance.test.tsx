@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createRoutesStub } from "react-router";
@@ -13,6 +13,7 @@ import translations from "#/i18n/translation.json";
 import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { readImageFileAsDataUrl } from "#/utils/org/instance-logo";
 import { server } from "#/mocks/node";
+import * as ToastHandlers from "#/utils/custom-toast-handlers";
 
 // jsdom cannot decode images, so resizing the picked file is stubbed.
 vi.mock("#/utils/org/instance-logo", () => ({
@@ -578,6 +579,30 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_canvas_apps",
     },
     {
+      label: "Let Org Admins choose sandbox access (beta)",
+      description: "Let Org Admins choose sandbox access",
+      testId: "super-admin-instance-enable-org-sandbox-specs",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS",
+      flagKey: "ENABLE_ORG_SANDBOX_SPECS",
+      configFlag: "enable_org_sandbox_specs",
+    },
+    {
+      label: "Enable Secret Proxy (beta)",
+      description: "Enable Secret Proxy (beta)",
+      testId: "super-admin-instance-enable-secret-proxy",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY",
+      flagKey: "ENABLE_SECRET_PROXY",
+      configFlag: "enable_secret_proxy",
+    },
+    {
+      label: "Enable Audit Log (beta)",
+      description: "Show Org Owners and Admins the Audit Log",
+      testId: "super-admin-instance-enable-audit-log",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG",
+      flagKey: "ENABLE_AUDIT_LOG",
+      configFlag: "enable_audit_log",
+    },
+    {
       label:
         "Limit GitHub repository search to organizations with the App installed",
       description:
@@ -710,6 +735,84 @@ describe("Super Admin Instance page", () => {
     },
   );
 
+  describe("categorized sections", () => {
+    it.each([
+      [
+        "super-admin-instance-section-general",
+        "SUPER_ADMIN$INSTANCE_SECTION_GENERAL",
+        ["super-admin-instance-setup-guide"],
+      ],
+      [
+        "super-admin-instance-section-people-access",
+        "SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS",
+        [
+          "super-admin-instance-enable-service-accounts",
+          "super-admin-instance-enable-audit-log",
+        ],
+      ],
+      [
+        "super-admin-instance-section-models-agents",
+        "SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS",
+        ["super-admin-instance-enable-agent-profiles"],
+      ],
+      [
+        "super-admin-instance-section-features-integrations",
+        "SUPER_ADMIN$INSTANCE_SECTION_FEATURES_INTEGRATIONS",
+        [
+          "super-admin-instance-enable-org-mcp-servers",
+          "super-admin-instance-enable-factories",
+          "super-admin-instance-enable-canvas-apps",
+          "super-admin-instance-enable-org-sandbox-specs",
+          "super-admin-instance-enable-secret-proxy",
+          "super-admin-instance-scope-github-repo-search",
+        ],
+      ],
+    ])(
+      "shows the %s heading over its controls",
+      async (sectionTestId, headingKey, controlTestIds) => {
+        // Arrange
+        vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+          createMockWebClientConfig(),
+        );
+
+        // Act
+        await renderInstancePage();
+
+        // Assert
+        const section = screen.getByRole("region", { name: headingKey });
+        expect(section).toHaveAttribute("data-testid", sectionTestId);
+        controlTestIds.forEach((controlTestId) =>
+          expect(
+            within(section).getByTestId(controlTestId),
+          ).toBeInTheDocument(),
+        );
+      },
+    );
+
+    it("puts the personal workspace switch under People & Access", async () => {
+      // Arrange
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+        createMockWebClientConfig(),
+      );
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        within(
+          screen.getByTestId("super-admin-instance-section-people-access"),
+        ).getByLabelText("SUPER_ADMIN$INSTANCE_AUTO_ORG"),
+      ).toBeInTheDocument();
+      expect(translations.SUPER_ADMIN$INSTANCE_SECTION_PEOPLE_ACCESS.en).toBe(
+        "People & Access",
+      );
+      expect(translations.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS.en).toBe(
+        "Models & Agent Defaults",
+      );
+    });
+  });
+
   it("turns on every Agent Profiles config flag when its switch is saved", async () => {
     // Arrange
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(
@@ -743,5 +846,100 @@ describe("Super Admin Instance page", () => {
         enable_org_agent_profiles: true,
       }),
     );
+  });
+
+  it("offers no org-created sandbox spec limits while Sandbox Access is on", async () => {
+    // Arrange: OHE-4441 took spec CRUD from Org Admins, so its limits went too.
+    const config = createMockWebClientConfig();
+    config.feature_flags.enable_org_sandbox_specs = true;
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
+
+    // Act
+    await renderInstancePage();
+
+    // Assert
+    await screen.findByTestId("super-admin-instance-enable-org-sandbox-specs");
+    expect(
+      screen.queryByTestId("org-sandbox-spec-limits"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("SUPER_ADMIN$INSTANCE_ENABLE_ORG_SANDBOX_SPECS_HINT"),
+    ).toBeInTheDocument();
+  });
+
+  describe("how long audit events are kept", () => {
+    const RETENTION_URL = "/api/admin/audit-log-retention";
+
+    function mockSavedRetention(retentionDays: number) {
+      mockSuperAdminConfig();
+      server.use(
+        http.get(RETENTION_URL, () =>
+          HttpResponse.json({ retention_days: retentionDays }),
+        ),
+      );
+    }
+
+    it("shows the saved retention", async () => {
+      // Arrange
+      mockSavedRetention(90);
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        await screen.findByTestId("instance-audit-log-retention-days"),
+      ).toHaveValue("90");
+    });
+
+    it("saves a new retention", async () => {
+      // Arrange
+      mockSavedRetention(90);
+      const putBodies: unknown[] = [];
+      server.use(
+        http.put(RETENTION_URL, async ({ request }) => {
+          const body = await request.json();
+          putBodies.push(body);
+          return HttpResponse.json(body);
+        }),
+      );
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId(
+        "instance-audit-log-retention-days",
+      );
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "30");
+      await user.click(
+        screen.getByTestId("instance-audit-log-retention-submit"),
+      );
+
+      // Assert
+      await waitFor(() => expect(putBodies).toEqual([{ retention_days: 30 }]));
+    });
+
+    it("does not save a retention outside 1 to 3650 days", async () => {
+      // Arrange
+      mockSavedRetention(90);
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId(
+        "instance-audit-log-retention-days",
+      );
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "0");
+
+      // Assert
+      expect(
+        screen.getByText("SUPER_ADMIN$INSTANCE_AUDIT_LOG_RETENTION_INVALID"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("instance-audit-log-retention-submit"),
+      ).toBeDisabled();
+    });
   });
 });

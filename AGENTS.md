@@ -68,7 +68,11 @@ uvx "uv@${UV_VERSION}" lock
 
 This ensures that lockfile updates only contain actual dependency changes, not tool version migration artifacts.
 
-SDK 1.63 requires LiteLLM >=1.108.3; keep the tested exact 1.108.3 pin until the GPT-5 import compatibility with 1.109+ is verified. Its Pydantic >=2.14.3 floor also applies to the mypy hook environment. The filelock >=4.2.1 security floor requires a newer virtualenv: virtualenv 21.2.4 requires filelock <4.
+`pyproject.toml` currently pins SDK 1.67.0, LiteLLM 1.108.3, and
+`filelock>=4.3.2`. The lockfile resolves Pydantic 2.14.4 and virtualenv
+21.15.6; the separate mypy pre-commit environment pins the same SDK and
+Pydantic versions in `dev_config/python/.pre-commit-config.yaml`. Check both
+environments when updating these dependencies.
 
 ## PR-Specific Artifacts (`.pr/` directory)
 
@@ -491,3 +495,9 @@ Called by `workspace.get_llm()` in the SDK to retrieve LLM config with the API k
 - `.github/workflows/issue-opened.yml` has a second issue-opened job that auto-applies `good first issue` after the duplicate check completes.
 - The duplicate check is used only as a veto/guardrail for `good first issue` automation: duplicate or overlapping-scope issues should not be auto-labeled.
 - The OpenHands classifier logic for newcomer suitability lives in `scripts/issue_good_first_issue_check_openhands.py`, with focused unit coverage in `tests/unit/test_issue_good_first_issue_check_openhands.py`.
+
+### Super-admin user sandbox quotas
+
+- The edit-user modal uses `UserSandboxQuotaSetting` through TanStack hooks and `quotaService`.
+- `GET /api/admin/quota/users/{user_id}/quota` returns the stored global override, not the effective limit. Both GET and PUT require `MANAGE_ORG_QUOTA` and reject organization-bound API keys.
+- Override values are `null` (inherit org/deployment), `-1` (unlimited), or a positive integer up to 2147483647. User overrides take precedence in every organization.

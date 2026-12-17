@@ -23,7 +23,6 @@ from pydantic import SecretStr
 
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.utils.encryption_key import EncryptionKey
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 AUD = JwtAudience.SESSION
 
@@ -173,12 +172,10 @@ class TestJwtService:
         # Create a token without kid header using PyJWT directly,
         # signed with the default key's secret (key2 is newest active).
         default_secret = sample_keys[1].key.get_secret_value()
-        payload = {'user_id': '123'}
+        payload = {'user_id': '123', 'aud': AUD.value}
         token = jwt.encode(payload, default_secret, algorithm='HS256')
 
-        decoded = jwt_service.verify_jws_token(
-            token, audience=AUD, accept_unscoped=lambda _: True
-        )
+        decoded = jwt_service.verify_jws_token(token, audience=AUD)
         assert decoded['user_id'] == '123'
 
     def test_jws_token_verification_no_kid_header_wrong_secret(self, jwt_service):
@@ -226,56 +223,15 @@ class TestJwtService:
         with pytest.raises(jwt.InvalidTokenError, match='Token verification failed'):
             jwt_service.verify_jws_token(token, audience=JwtAudience.SESSION)
 
-    def test_jws_token_for_another_audience_never_reaches_accept_unscoped(
-        self, jwt_service
-    ):
-        token = jwt_service.create_jws_token(
-            {'user_id': '123'}, audience=JwtAudience.SECRET_LOOKUP
+    def test_jws_token_without_an_audience_is_rejected(self, jwt_service):
+        key_id = jwt_service.default_key_id
+        secret = jwt_service.get_key(key_id).key.get_secret_value()
+        token = jwt.encode(
+            {'user_id': '123'}, secret, algorithm='HS256', headers={'kid': key_id}
         )
-
-        with pytest.raises(jwt.InvalidTokenError, match='Token verification failed'):
-            jwt_service.verify_jws_token(
-                token, audience=JwtAudience.SESSION, accept_unscoped=lambda _: True
-            )
-
-    def test_unscoped_jws_token_rejected_without_accept_unscoped(self, jwt_service):
-        token = mint_unscoped_jws_token(jwt_service, {'user_id': '123'})
 
         with pytest.raises(jwt.InvalidTokenError, match='Token verification failed'):
             jwt_service.verify_jws_token(token, audience=AUD)
-
-    def test_unscoped_jws_token_accepted_when_accept_unscoped_allows_it(
-        self, jwt_service
-    ):
-        token = mint_unscoped_jws_token(jwt_service, {'user_id': '123'})
-
-        decoded = jwt_service.verify_jws_token(
-            token,
-            audience=AUD,
-            accept_unscoped=lambda payload: payload.get('user_id') == '123',
-        )
-
-        assert decoded['user_id'] == '123'
-
-    def test_unscoped_jws_token_rejected_when_accept_unscoped_refuses_it(
-        self, jwt_service
-    ):
-        token = mint_unscoped_jws_token(jwt_service, {'user_id': '123'})
-
-        with pytest.raises(jwt.InvalidTokenError, match='Token verification failed'):
-            jwt_service.verify_jws_token(
-                token, audience=AUD, accept_unscoped=lambda _: False
-            )
-
-    def test_expired_unscoped_jws_token_rejected_even_when_accepted(self, jwt_service):
-        token = mint_unscoped_jws_token(
-            jwt_service, {'user_id': '123'}, expires_in=timedelta(seconds=-10)
-        )
-
-        with pytest.raises(jwt.InvalidTokenError, match='Token verification failed'):
-            jwt_service.verify_jws_token(
-                token, audience=AUD, accept_unscoped=lambda _: True
-            )
 
     def test_jwe_token_round_trip_default_key(self, jwt_service):
         """Test JWE token creation and decryption round trip with default key."""

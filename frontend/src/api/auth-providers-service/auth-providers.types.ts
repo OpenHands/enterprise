@@ -39,12 +39,10 @@ export interface OAuthProviderDetails {
   userinfo_url: string | null;
   scopes: string[] | null;
   permitted_drift_seconds: number;
-  /** For a Keycloak-federated login row: the git provider whose real token
-   * is additionally fetched from Keycloak after login. ``null`` otherwise. */
-  legacy_keycloak_type: Exclude<
-    OAuthProviderBrand,
-    "enterprise_sso" | "jira" | "jira_dc"
-  > | null;
+  /** For a Keycloak-federated login row: the ``id`` of the git provider whose
+   * real token is additionally fetched from Keycloak after login. ``null``
+   * otherwise. */
+  legacy_keycloak_git_provider_id: number | null;
   /** Conversation secret name a linked user's access token is exposed
    * under (with OAuth v2 login enabled). ``null`` keeps it out. */
   named_secret: string | null;

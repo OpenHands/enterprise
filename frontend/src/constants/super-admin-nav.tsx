@@ -5,9 +5,12 @@ import {
   Cpu,
   KeyRound,
   LayoutDashboard,
+  Plug,
+  ScrollText,
   ServerCog,
   ShieldCheck,
   Users,
+  Workflow,
 } from "lucide-react";
 import { SettingsNavItem } from "#/constants/settings-nav";
 
@@ -17,9 +20,13 @@ export const SUPER_ADMIN_PATHS = {
   organizations: "/super-admin/organizations",
   users: "/super-admin/users",
   admins: "/super-admin/admins",
+  auditLog: "/super-admin/audit-log",
   instance: "/super-admin/instance",
   authProviders: "/super-admin/auth-providers",
-  warmRuntimes: "/super-admin/warm-runtimes",
+  automations: "/super-admin/automations",
+  sandboxSpecs: "/super-admin/sandbox-specs",
+  sandboxQuotas: "/super-admin/sandbox-specs/quotas",
+  proxyAllowlist: "/super-admin/proxy-allowlist",
   license: "/super-admin/license",
 } as const;
 
@@ -66,11 +73,31 @@ export const SUPER_ADMIN_NAV_ITEMS: SettingsNavItem[] = [
     text: "SUPER_ADMIN$NAV_ADMINS",
     subtitle: "SUPER_ADMIN$ADMINS_SUBLINE",
   },
+  // Listed only while the audit log is turned on (see `SuperAdminLayout`).
+  {
+    icon: <ScrollText className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.auditLog,
+    text: "SETTINGS$NAV_AUDIT_LOG",
+    subtitle: "SUPER_ADMIN$AUDIT_LOG_SUBLINE",
+  },
   {
     icon: <ServerCog className="size-4" strokeWidth={2} aria-hidden />,
     to: SUPER_ADMIN_PATHS.instance,
     text: "SUPER_ADMIN$NAV_INSTANCE",
     subtitle: "SUPER_ADMIN$INSTANCE_SUBLINE",
+  },
+  {
+    icon: <Workflow className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.automations,
+    text: "SUPER_ADMIN$POLICY_AUTOMATIONS",
+    subtitle: "SUPER_ADMIN$POLICY_AUTOMATIONS_HINT",
+  },
+  {
+    icon: <Cpu className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.sandboxSpecs,
+    text: "SUPER_ADMIN$POLICY_SANDBOXES",
+    subtitle: "SUPER_ADMIN$SANDBOXES_SUBLINE",
+    includeDescendants: true,
   },
   {
     icon: <KeyRound className="size-4" strokeWidth={2} aria-hidden />,
@@ -79,10 +106,10 @@ export const SUPER_ADMIN_NAV_ITEMS: SettingsNavItem[] = [
     subtitle: "SUPER_ADMIN$AUTH_PROVIDERS_SUBLINE",
   },
   {
-    icon: <Cpu className="size-4" strokeWidth={2} aria-hidden />,
-    to: SUPER_ADMIN_PATHS.warmRuntimes,
-    text: "SUPER_ADMIN$NAV_WARM_RUNTIMES",
-    subtitle: "SUPER_ADMIN$WARM_RUNTIMES_SUBLINE",
+    icon: <Plug className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.proxyAllowlist,
+    text: "SUPER_ADMIN$NAV_PROXY_ALLOWLIST",
+    subtitle: "SUPER_ADMIN$PROXY_ALLOWLIST_SUBLINE",
   },
   {
     icon: <BadgeCheck className="size-4" strokeWidth={2} aria-hidden />,

@@ -51,6 +51,8 @@ const SAAS_ONLY_PATHS = [
   "/settings/usage-monitoring",
   "/settings/budgets",
   "/settings/service-accounts",
+  "/settings/sandbox-access",
+  "/settings/audit-log",
   "/settings/your-budget",
 ];
 
@@ -257,11 +259,12 @@ export const clientLoader = async ({ request }: Route.ClientLoaderArgs) => {
     }
 
     if (adminOnlyPermission) {
-      if (
-        !user ||
-        !permissions.includes(adminOnlyPermission) ||
-        isPersonalOrg
-      ) {
+      // A user without the permission is redirected, except on the Audit Log
+      // page, which shows its own no-access state.
+      const redirectForPermission =
+        !permissions.includes(adminOnlyPermission) &&
+        pathname !== "/settings/audit-log";
+      if (!user || redirectForPermission || isPersonalOrg) {
         return replace("/settings");
       }
     }
@@ -320,8 +323,9 @@ function SettingsScreen() {
   }, [navItems, location.pathname]);
 
   const routeHandle = matches.find((m) => m.pathname === location.pathname)
-    ?.handle as { hideTitle?: boolean } | undefined;
+    ?.handle as { hideTitle?: boolean; wideContent?: boolean } | undefined;
   const shouldHideTitle = routeHandle?.hideTitle === true;
+  const wideContent = routeHandle?.wideContent === true;
 
   return (
     <main
@@ -332,6 +336,7 @@ function SettingsScreen() {
       <div className="min-h-0 flex-1">
         <SettingsLayout
           navigationItems={navItems}
+          wideContent={wideContent}
           topBanner={
             shouldShowOrgWideBadge ? (
               <OrgWideSettingsBadge variant={orgWideBadgeVariant} />

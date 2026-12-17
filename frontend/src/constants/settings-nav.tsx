@@ -3,9 +3,11 @@ import {
   BarChart2,
   Bot,
   Briefcase,
+  Cpu,
   DollarSign,
   LayoutDashboard,
   Route,
+  ScrollText,
   Shield,
   Users,
   Wallet,
@@ -23,6 +25,7 @@ import UserIcon from "#/icons/user.svg?react";
 export type SettingsNavSection = "org" | "settings" | "user" | "billing";
 
 export interface SettingsNavItem {
+  includeDescendants?: boolean;
   icon: React.ReactElement;
   to: string;
   text: string;
@@ -64,6 +67,13 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
     section: "org",
   },
   {
+    icon: <ScrollText className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/audit-log",
+    text: "SETTINGS$NAV_AUDIT_LOG",
+    subtitle: "SETTINGS$PAGE_AUDIT_LOG_SUBLINE",
+    section: "org",
+  },
+  {
     icon: <Bot className="size-4" strokeWidth={2} aria-hidden />,
     to: "/settings/service-accounts",
     text: "SETTINGS$NAV_SERVICE_ACCOUNTS",
@@ -82,6 +92,13 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
     to: "/settings/credits",
     text: "SETTINGS$NAV_CREDITS",
     subtitle: "SETTINGS$PAGE_CREDITS_SUBLINE",
+    section: "org",
+  },
+  {
+    icon: <Cpu className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/sandbox-access",
+    text: "SETTINGS$NAV_SANDBOX_ACCESS",
+    subtitle: "SETTINGS$PAGE_SANDBOX_ACCESS_SUBLINE",
     section: "org",
   },
   {

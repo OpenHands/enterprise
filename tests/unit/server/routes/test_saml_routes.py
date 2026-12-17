@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 from urllib.parse import parse_qs, urlparse
 from uuid import UUID, uuid4
 
@@ -548,6 +548,32 @@ def test_acs_adds_the_user_to_the_orgs_mapped_to_their_groups(client, jwt_svc):
     )
 
 
+def test_acs_records_each_org_joined_through_a_mapped_group(client, jwt_svc):
+    platform, operations = uuid4(), uuid4()
+
+    with (
+        patch.object(
+            saml,
+            'add_user_to_mapped_orgs',
+            new=AsyncMock(return_value=[platform, operations]),
+        ),
+        patch.object(saml, 'record_member_joined', new=AsyncMock()) as joined,
+    ):
+        response, _, fake_user = _acs_with_new_user(
+            client,
+            jwt_svc,
+            _group_mapped_provider(),
+            name_id='ext-1',
+            attributes=GROUPS_ATTRIBUTES,
+        )
+
+    assert response.status_code == 302
+    assert joined.await_args_list == [
+        call(ANY, fake_user, platform, 'member'),
+        call(ANY, fake_user, operations, 'member'),
+    ]
+
+
 def test_acs_does_not_add_a_disabled_user_to_mapped_orgs(client, jwt_svc):
     provider = _group_mapped_provider()
 
@@ -562,6 +588,148 @@ def test_acs_does_not_add_a_disabled_user_to_mapped_orgs(client, jwt_svc):
         )
 
     add_to_orgs.assert_not_awaited()
+
+
+SIGN_IN_ATTRIBUTES = {'mail': ['user@example.com']}
+
+
+def test_acs_records_the_sign_in_in_the_audit_log(client, jwt_svc):
+    # Arrange
+    with patch.object(saml, 'record_auth_event', new=AsyncMock()) as recorded:
+        # Act
+        _, _, fake_user = _acs_with_new_user(
+            client,
+            jwt_svc,
+            _fake_saml_provider(),
+            name_id='ext-1',
+            attributes=SIGN_IN_ATTRIBUTES,
+        )
+
+    # Assert
+    recorded.assert_awaited_once_with(
+        ANY, 'auth.login.succeeded', fake_user, signing_in=True, provider='Acme SSO'
+    )
+
+
+def test_acs_records_a_disabled_user_as_a_refused_sign_in(client, jwt_svc):
+    # Arrange
+    with patch.object(saml, 'record_sign_in_refused', new=AsyncMock()) as refused:
+        # Act
+        _, _, fake_user = _acs_with_new_user(
+            client,
+            jwt_svc,
+            _fake_saml_provider(),
+            name_id='ext-1',
+            attributes=SIGN_IN_ATTRIBUTES,
+            disabled=True,
+        )
+
+    # Assert
+    refused.assert_awaited_once_with(
+        ANY, 'Acme SSO', 'account_disabled', user_id=str(fake_user.id)
+    )
+
+
+@pytest.mark.parametrize(
+    ('refusal', 'reason'),
+    [
+        (UserLimitReachedError(1), 'user_limit_reached'),
+        (
+            saml.HTTPException(status_code=403, detail='No new registrations'),
+            'No new registrations',
+        ),
+    ],
+)
+def test_acs_records_an_identity_that_is_not_accepted(client, jwt_svc, refusal, reason):
+    # Arrange
+    with (
+        patch.object(
+            saml, 'resolve_or_create_user', new=AsyncMock(side_effect=refusal)
+        ),
+        patch.object(saml, 'record_sign_in_refused', new=AsyncMock()) as refused,
+        patch.object(saml, 'record_auth_event', new=AsyncMock()) as recorded,
+    ):
+        # Act
+        _acs_with_new_user(
+            client,
+            jwt_svc,
+            _fake_saml_provider(),
+            name_id='ext-1',
+            attributes=SIGN_IN_ATTRIBUTES,
+        )
+
+    # Assert
+    refused.assert_awaited_once_with(ANY, 'Acme SSO', reason, email='user@example.com')
+    recorded.assert_not_awaited()
+
+
+def test_acs_records_a_replayed_response_as_a_refused_sign_in(client, jwt_svc):
+    # Arrange
+    with (
+        patch.object(
+            saml.SamlReplayStore, 'consume', new=AsyncMock(return_value=False)
+        ),
+        patch.object(saml, 'record_sign_in_refused', new=AsyncMock()) as refused,
+    ):
+        # Act
+        _acs_with_new_user(
+            client,
+            jwt_svc,
+            _fake_saml_provider(),
+            name_id='ext-1',
+            attributes=SIGN_IN_ATTRIBUTES,
+        )
+
+    # Assert
+    refused.assert_awaited_once_with(ANY, 'Acme SSO', 'replayed_response')
+
+
+def test_acs_records_an_invalid_response_as_a_refused_sign_in(client, jwt_svc):
+    # Arrange
+    relay_state = _relay_state(jwt_svc)
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc)
+        )
+        stack.enter_context(
+            patch.object(
+                provider_identity.AuthProviderStore,
+                'get_by_id',
+                new=AsyncMock(return_value=_fake_saml_provider()),
+            )
+        )
+        for p in _patch_auth_process_response(authenticated=False, errors=['invalid']):
+            stack.enter_context(p)
+        refused = stack.enter_context(
+            patch.object(saml, 'record_sign_in_refused', new=AsyncMock())
+        )
+
+        # Act
+        client.post(
+            '/saml/1/acs',
+            data={'SAMLResponse': 'bogus', 'RelayState': relay_state},
+        )
+
+    # Assert
+    refused.assert_awaited_once_with(ANY, 'Acme SSO', 'invalid_response')
+
+
+def test_acs_records_nothing_for_a_request_without_a_relay_state(client, jwt_svc):
+    # Arrange
+    with (
+        patch('storage.encrypt_utils.get_jwt_service', return_value=jwt_svc),
+        patch.object(
+            provider_identity.AuthProviderStore,
+            'get_by_id',
+            new=AsyncMock(return_value=_fake_saml_provider()),
+        ),
+        patch.object(saml, 'record_sign_in_refused', new=AsyncMock()) as refused,
+    ):
+        # Act
+        client.post('/saml/1/acs', data={'SAMLResponse': 'x'})
+
+    # Assert
+    refused.assert_not_awaited()
 
 
 def test_acs_login_success_sets_cookie_and_redirects(client, jwt_svc):

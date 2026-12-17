@@ -122,6 +122,22 @@ async def test_user_in_a_mapped_group_joins_the_organization_as_a_member(
     assert memberships[platform.id].llm_api_key.get_secret_value() == MEMBER_LLM_KEY
 
 
+async def test_reports_only_the_organizations_the_user_was_added_to(
+    new_user, create_org, session_maker, roles
+):
+    """The caller records each new membership in the audit log."""
+    user = new_user()
+    joined, already_in = create_org(), create_org()
+    _add_membership(session_maker, already_in.id, user.id, roles['member'])
+    mappings = _mappings(Platform=joined.id, Operations=already_in.id)
+
+    added = await add_user_to_mapped_orgs(
+        mappings, str(user.id), ['Platform', 'Operations']
+    )
+
+    assert added == [joined.id]
+
+
 async def test_user_on_their_personal_workspace_lands_in_the_organization(
     new_user, create_org, session_maker
 ):

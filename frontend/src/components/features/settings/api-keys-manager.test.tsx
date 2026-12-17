@@ -14,6 +14,7 @@ const mockApiKeys: ApiKey[] = vi.hoisted(() => [
     not_before: null,
     expires_at: null,
     org_id: null,
+    token_role: "read_only",
   },
   {
     id: "2",
@@ -207,5 +208,29 @@ describe("ApiKeysManager - scope column", () => {
     const row = screen.getByText("Orphaned Key").closest("tr");
     expect(row).not.toBeNull();
     expect(row!.textContent).toContain("org-no-l");
+  });
+});
+
+describe("ApiKeysManager - access level column", () => {
+  it("shows the access level of a key", () => {
+    // Act
+    renderManager();
+
+    // Assert
+    const row = screen.getByText("Active Key").closest("tr");
+    expect(row!.textContent).toContain(
+      "SETTINGS$API_KEY_ACCESS_LEVEL_READ_ONLY",
+    );
+  });
+
+  it("shows a key without an access level as full access", () => {
+    // Act
+    renderManager();
+
+    // Assert
+    const row = screen.getByText("Acme Key").closest("tr");
+    expect(row!.textContent).toContain(
+      "SETTINGS$API_KEY_ACCESS_LEVEL_FULL_ACCESS",
+    );
   });
 });

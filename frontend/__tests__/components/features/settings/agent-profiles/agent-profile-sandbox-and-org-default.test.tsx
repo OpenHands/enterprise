@@ -9,6 +9,7 @@ import {
   agentProfileFormStateFromProfile,
   buildAgentProfileSaveInput,
   newAgentProfileFormState,
+  type SandboxOption,
 } from "#/components/features/settings/agent-profiles/agent-profile-form-state";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
 
@@ -155,6 +156,116 @@ describe("Agent Profile sandbox image", () => {
 
       expect(options.map((o) => o.textContent)).toContain(
         "SETTINGS$AGENT_PROFILE_SANDBOX_IMAGE_UNAVAILABLE:registry.example/gone:1",
+      );
+    });
+  });
+});
+
+describe("Agent Profile sandbox grouping strategy", () => {
+  const credentialForm: AcpCredentialForm = {
+    fields: [],
+    values: {},
+    setValue: () => {},
+    secretExists: () => false,
+    hasValueFor: () => false,
+    conflicts: [],
+    isDirty: false,
+    save: async () => true,
+    reset: () => {},
+    isSaving: false,
+  };
+
+  function renderForm(sandboxGroupingStrategy: SandboxOption) {
+    const onChange = vi.fn();
+    render(
+      <AgentProfileForm
+        state={{ ...newAgentProfileFormState(deps), sandboxGroupingStrategy }}
+        onChange={onChange}
+        isDisabled={false}
+        isAcpEnabled={false}
+        acpProviders={[]}
+        llmProfiles={[]}
+        schema={null}
+        tools={[]}
+        mcpServers={[]}
+        secrets={[]}
+        skills={[]}
+        credentialForm={credentialForm}
+      />,
+    );
+    return onChange;
+  }
+
+  async function openDropdown() {
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByTestId("agent-profile-sandbox-grouping-strategy"),
+    );
+    return user;
+  }
+
+  it.each([
+    { stored: undefined, option: "NO_GROUPING" },
+    { stored: "FEWEST_CONVERSATIONS" as const, option: "GROUP_BY_NEWEST" },
+  ])(
+    "edits a profile stored with $stored as $option and saves that option",
+    ({ stored, option }) => {
+      // Arrange: a profile that has not chosen starts a new sandbox; one that
+      // chose an earlier way of sharing sandboxes still shares them.
+      const profile = {
+        agent_kind: "openhands" as const,
+        id: "p1",
+        name: "reviewer",
+        revision: 1,
+        llm_profile_ref: "Default",
+        sandbox_grouping_strategy: stored,
+      };
+
+      // Act
+      const state = agentProfileFormStateFromProfile(profile, deps);
+
+      // Assert
+      expect(state.sandboxGroupingStrategy).toBe(option);
+      expect(
+        buildAgentProfileSaveInput(state, deps).sandbox_grouping_strategy,
+      ).toBe(option);
+    },
+  );
+
+  it("sets the option picked from the dropdown", async () => {
+    // Arrange
+    const onChange = renderForm("NO_GROUPING");
+
+    // Act
+    const user = await openDropdown();
+    await user.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$SANDBOX_GROUPING_GROUP_BY_NEWEST",
+      }),
+    );
+
+    // Assert
+    expect(onChange).toHaveBeenCalledWith({
+      sandboxGroupingStrategy: "GROUP_BY_NEWEST",
+    });
+  });
+
+  it("offers the two sandbox options, each with a description", async () => {
+    // Arrange
+    renderForm("NO_GROUPING");
+
+    // Act
+    await openDropdown();
+
+    // Assert
+    expect(screen.getAllByRole("option")).toHaveLength(2);
+    ["NO_GROUPING", "GROUP_BY_NEWEST"].forEach((key) => {
+      expect(
+        screen.getByRole("option", {
+          name: `SETTINGS$SANDBOX_GROUPING_${key}`,
+        }),
+      ).toHaveAccessibleDescription(
+        `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION`,
       );
     });
   });

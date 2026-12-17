@@ -84,6 +84,9 @@ class WebClientFeatureFlags(BaseModel):
     # UI-level only -- the agent-profiles API is not gated.
     enable_agent_context_page: bool = False
     enable_agent_profiles_page: bool = False
+    # Canvas's consolidated /agents UI has a rollout independent of the
+    # self-hosted Agent Profiles capability.
+    enable_unified_agent_profiles: bool = False
     # ``enable_org_agent_profiles`` lets org admins add, edit and delete the
     # organization's shared Agent Profiles on that page (OHE-3088). Set from
     # ENABLE_ORG_AGENT_PROFILES. UI-level only -- the ``scope=org`` API and
@@ -111,9 +114,9 @@ class WebClientFeatureFlags(BaseModel):
     # page, where a Super Admin approves apps for an organization and members
     # switch them on, and the server serves
     # /api/organizations/{org_id}/canvas-extensions (403 otherwise).
-    # Database-only: resolved per request from the ENABLE_CANVAS_APPS flag a
-    # Super Admin sets, never from the environment. Default False because an
-    # enabled app runs its code in the browser with the user's own session.
+    # Database-only: the global switch of the ENABLE_CANVAS_APPS flag a Super
+    # Admin sets, never the environment. Default False because an enabled app
+    # runs its code in the browser with the user's own session.
     enable_canvas_apps: bool = False
     # Org Model Router (OHE-3508): when true, the settings shell shows the
     # org "Model Router" page and the server serves
@@ -135,6 +138,32 @@ class WebClientFeatureFlags(BaseModel):
     # to the env var of the same name, so a Super Admin can toggle it without
     # a redeploy. Default False keeps searching personal repos.
     github_scope_repo_search_to_installations: bool = False
+    # Org sandbox access (OHE-4441): when true, the settings shell shows Org
+    # Admins the "Sandbox Access" page and the server serves
+    # /api/organizations/{org_id}/sandbox-access (403 otherwise). Only Super
+    # Admins ever create, edit or delete sandbox specs; an org's saved
+    # allowlist is enforced whether this is on or not.
+    # Database-only: resolved per request from the ENABLE_ORG_SANDBOX_SPECS
+    # flag a Super Admin sets, never from the environment. Default False.
+    enable_org_sandbox_specs: bool = False
+    # Proxy secret delivery (OHE-4274), a Super Admin beta: the
+    # ENABLE_SECRET_PROXY database flag's Instance switch, never from the
+    # environment. Default False. It does not by itself offer proxy delivery:
+    # an organization also needs an explicit allowlist rule on that flag and
+    # the operator transport, and the settings page asks
+    # GET /api/v1/secrets/proxy-delivery for its current organization.
+    enable_secret_proxy: bool = False
+    # Whether the operator configured the secret proxy transport
+    # (SECRET_PROXY_ENABLED with SECRET_PROXY_CONTROL_TOKEN). Shown next to
+    # the Instance switch; without it no organization is eligible.
+    secret_proxy_transport_configured: bool = False
+    # Audit log (OHE-4287): when true, the settings shell shows Org Owners and
+    # Admins the "Audit log" page, the Super Admin dashboard shows its own, and
+    # the server serves /api/organizations/{org_id}/audit-events and
+    # /api/admin/audit-events (403 otherwise). Events are recorded whether or
+    # not this is on. Database-only: resolved per request from the
+    # ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
+    enable_audit_log: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

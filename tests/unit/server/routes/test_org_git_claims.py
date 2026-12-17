@@ -186,7 +186,10 @@ class TestClaimGitOrganization:
         ):
             # Act
             response = await claim_git_organization(
-                org_id=org_id, request=request, user_id=user_id
+                http_request=MagicMock(),
+                org_id=org_id,
+                request=request,
+                user_id=user_id,
             )
 
         # Assert
@@ -225,7 +228,10 @@ class TestClaimGitOrganization:
             # Act & Assert
             with pytest.raises(Exception) as exc_info:
                 await claim_git_organization(
-                    org_id=org_id, request=request, user_id=user_id
+                    http_request=MagicMock(),
+                    org_id=org_id,
+                    request=request,
+                    user_id=user_id,
                 )
 
             assert exc_info.value.status_code == status.HTTP_409_CONFLICT
@@ -249,7 +255,10 @@ class TestClaimGitOrganization:
             # Act & Assert
             with pytest.raises(Exception) as exc_info:
                 await claim_git_organization(
-                    org_id=org_id, request=request, user_id=user_id
+                    http_request=MagicMock(),
+                    org_id=org_id,
+                    request=request,
+                    user_id=user_id,
                 )
 
             assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -285,7 +294,10 @@ class TestClaimGitOrganization:
             # Act & Assert
             with pytest.raises(Exception) as exc_info:
                 await claim_git_organization(
-                    org_id=org_id, request=request, user_id=user_id
+                    http_request=MagicMock(),
+                    org_id=org_id,
+                    request=request,
+                    user_id=user_id,
                 )
 
             assert exc_info.value.status_code == status.HTTP_409_CONFLICT
@@ -317,7 +329,7 @@ class TestDisconnectGitOrganization:
         ) as mock_delete:
             # Act
             result = await disconnect_git_organization(
-                org_id=org_id, claim_id=claim.id, user_id=user_id
+                request=MagicMock(), org_id=org_id, claim_id=claim.id, user_id=user_id
             )
 
         # Assert
@@ -341,7 +353,10 @@ class TestDisconnectGitOrganization:
             # Act & Assert
             with pytest.raises(Exception) as exc_info:
                 await disconnect_git_organization(
-                    org_id=org_id, claim_id=claim_id, user_id=user_id
+                    request=MagicMock(),
+                    org_id=org_id,
+                    claim_id=claim_id,
+                    user_id=user_id,
                 )
 
             assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
@@ -363,7 +378,10 @@ class TestDisconnectGitOrganization:
             # Act & Assert
             with pytest.raises(Exception) as exc_info:
                 await disconnect_git_organization(
-                    org_id=org_id, claim_id=claim_id, user_id=user_id
+                    request=MagicMock(),
+                    org_id=org_id,
+                    claim_id=claim_id,
+                    user_id=user_id,
                 )
 
             assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -433,6 +451,7 @@ class TestGitClaimChangesClearCachedLookup:
             ),
         ):
             response = await claim_git_organization(
+                http_request=MagicMock(),
                 org_id=org_id,
                 request=GitOrgClaimRequest(
                     provider=f' {provider.upper()} ', git_organization='  OpenHands '
@@ -465,6 +484,7 @@ class TestGitClaimChangesClearCachedLookup:
             ),
         ):
             await claim_git_organization(
+                http_request=MagicMock(),
                 org_id=org_id,
                 request=GitOrgClaimRequest(
                     provider='github', git_organization='OpenHands'
@@ -495,7 +515,7 @@ class TestGitClaimChangesClearCachedLookup:
             AsyncMock(return_value=claim),
         ):
             await disconnect_git_organization(
-                org_id=org_id, claim_id=claim.id, user_id=user_id
+                request=MagicMock(), org_id=org_id, claim_id=claim.id, user_id=user_id
             )
 
         assert claim_cache.data == {}
@@ -518,7 +538,10 @@ class TestGitClaimChangesClearCachedLookup:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await disconnect_git_organization(
-                    org_id=org_id, claim_id=uuid.uuid4(), user_id=user_id
+                    request=MagicMock(),
+                    org_id=org_id,
+                    claim_id=uuid.uuid4(),
+                    user_id=user_id,
                 )
 
         assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
@@ -543,6 +566,7 @@ class TestGitClaimChangesClearCachedLookup:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await claim_git_organization(
+                    http_request=MagicMock(),
                     org_id=org_id,
                     request=GitOrgClaimRequest(
                         provider='github', git_organization='OpenHands'
@@ -586,6 +610,7 @@ class TestGitClaimChangesClearCachedLookup:
             ),
         ):
             response = await claim_git_organization(
+                http_request=MagicMock(),
                 org_id=org_id,
                 request=GitOrgClaimRequest(
                     provider='azure_devops', git_organization='Fabrikam'
@@ -624,7 +649,7 @@ class TestGitClaimChangesClearCachedLookup:
             ) as mock_delete,
         ):
             result = await disconnect_git_organization(
-                org_id=org_id, claim_id=claim.id, user_id=user_id
+                request=MagicMock(), org_id=org_id, claim_id=claim.id, user_id=user_id
             )
 
         assert result == {'message': 'Git organization claim removed successfully'}

@@ -4,12 +4,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
+from fastapi.routing import APIRoute
 from keycloak.exceptions import KeycloakConnectionError
 from pydantic import SecretStr
 
 from openhands.app_server.integrations.provider import ProviderToken, ProviderType
 from openhands.app_server.secrets.secrets_models import Secrets
+from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.user_auth.user_auth import AuthType
 from server.auth.auth_error import (
     AuthError,
@@ -108,6 +110,15 @@ def mock_token_manager():
         )
         mock_tm.get_idp_token = AsyncMock(return_value='github_token')
         yield mock_tm
+
+
+def _keycloak_cookie(payload: dict) -> str:
+    """Sign ``payload`` as a ``keycloak_auth`` cookie, with the audience the server checks."""
+    from storage.encrypt_utils import get_jwt_service
+
+    return get_jwt_service().create_jws_token(
+        payload, audience=JwtAudience.KEYCLOAK_SESSION
+    )
 
 
 @pytest.fixture
@@ -884,6 +895,90 @@ async def test_saas_user_auth_from_bearer_success(active_user_guard):
         mock_token_manager.refresh.assert_not_called()
 
 
+def _scoped_key_request(method: str, path: str, token_role: str):
+    """A request carrying an API key that has an access level."""
+    request = MagicMock()
+    request.headers = {'Authorization': 'Bearer test_api_key'}
+    request.method = method
+    request.scope = {'route': APIRoute(path, endpoint=lambda: None, methods=[method])}
+    validation_result = ApiKeyValidationResult(
+        user_id='test_user_id',
+        org_id=None,
+        key_id=42,
+        key_name='Dashboard Key',
+        org_member_exists=False,
+        token_role=token_role,
+    )
+    api_key_store = MagicMock()
+    api_key_store.validate_api_key = AsyncMock(return_value=validation_result)
+    return request, api_key_store
+
+
+@pytest.mark.asyncio
+async def test_saas_user_auth_from_bearer_allows_route_within_access_level(
+    active_user_guard,
+):
+    """A key with an access level authenticates on a route the level lists."""
+    # Arrange
+    request, api_key_store = _scoped_key_request(
+        'GET', '/api/v1/app-conversations/search', 'read_only'
+    )
+
+    with patch('server.auth.saas_user_auth.ApiKeyStore') as mock_api_key_store_cls:
+        mock_api_key_store_cls.get_instance.return_value = api_key_store
+
+        # Act
+        result = await saas_user_auth_from_bearer(request)
+
+    # Assert
+    assert isinstance(result, SaasUserAuth)
+    assert result.api_key_token_role == 'read_only'
+
+
+@pytest.mark.asyncio
+async def test_saas_user_auth_from_bearer_refuses_route_outside_access_level(
+    active_user_guard,
+):
+    """A key with an access level gets 403 on a route the level does not list."""
+    # Arrange
+    request, api_key_store = _scoped_key_request(
+        'POST', '/api/v1/app-conversations', 'read_only'
+    )
+
+    with patch('server.auth.saas_user_auth.ApiKeyStore') as mock_api_key_store_cls:
+        mock_api_key_store_cls.get_instance.return_value = api_key_store
+
+        # Act
+        with pytest.raises(HTTPException) as exc_info:
+            await saas_user_auth_from_bearer(request)
+
+    # Assert
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    'token_role, expected',
+    [
+        pytest.param(None, True, id='full access'),
+        pytest.param('agent_runner', True, id='level with sandbox access'),
+        pytest.param('read_only', False, id='level without sandbox access'),
+    ],
+)
+def test_allows_sandbox_credentials_follows_access_level(token_role, expected):
+    # Arrange
+    user_auth = SaasUserAuth(
+        user_id='test_user_id',
+        refresh_token=SecretStr(''),
+        api_key_token_role=token_role,
+    )
+
+    # Act
+    result = user_auth.allows_sandbox_credentials()
+
+    # Assert
+    assert result is expected
+
+
 @pytest.mark.asyncio
 async def test_saas_user_auth_from_bearer_rejects_bound_key_without_membership(
     active_user_guard,
@@ -1080,7 +1175,7 @@ async def test_saas_user_auth_from_signed_token(mock_config, active_user_guard):
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     # Mock UserAuthorizationStore to avoid database access
     with patch(
@@ -1427,7 +1522,7 @@ async def test_saas_user_auth_from_signed_token_blocked_domain(
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     with patch(
         'server.auth.saas_user_auth.UserAuthorizationStore'
@@ -1464,7 +1559,7 @@ async def test_saas_user_auth_from_signed_token_allowed_domain(
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     with patch(
         'server.auth.saas_user_auth.UserAuthorizationStore'
@@ -1501,7 +1596,7 @@ async def test_saas_user_auth_from_signed_token_domain_blocking_inactive(
         'access_token': access_token,
         'refresh_token': 'test_refresh_token',
     }
-    signed_token = jwt.encode(token_payload, 'test_secret', algorithm='HS256')
+    signed_token = _keycloak_cookie(token_payload)
 
     with patch(
         'server.auth.saas_user_auth.UserAuthorizationStore'

@@ -335,3 +335,69 @@ def test_a_non_oauth_provider_has_no_gitlab_base_url():
 
     assert oauth_v2_refresh.get_gitlab_base_url(provider) is None
     assert oauth_v2_refresh.get_gitlab_host(provider) is None
+
+
+def _github_provider(*, token_url=None, authorization_url=None) -> AuthProvider:
+    return AuthProvider(
+        title='GitHub',
+        details=OAuthProviderDetails(
+            provider_type=ProviderType.GITHUB,
+            client_id='cid',
+            token_url=token_url,
+            authorization_url=authorization_url,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ('token_url', 'authorization_url', 'host'),
+    [
+        ('https://github.com/login/oauth/access_token', None, 'github.com'),
+        (None, 'https://github.com/login/oauth/authorize', 'github.com'),
+        (
+            'https://ghe.example.com/login/oauth/access_token',
+            'https://ghe.example.com/login/oauth/authorize',
+            'ghe.example.com',
+        ),
+        (
+            None,
+            'https://ghe.example.com:8443/login/oauth/authorize',
+            'ghe.example.com:8443',
+        ),
+        (None, None, None),
+        ('https://example.com/token', 'https://example.com/auth', None),
+    ],
+)
+def test_github_host_comes_from_the_oauth_endpoints(token_url, authorization_url, host):
+    provider = _github_provider(
+        token_url=token_url, authorization_url=authorization_url
+    )
+
+    assert oauth_v2_refresh.get_github_host(provider) == host
+    assert oauth_v2_refresh.get_provider_host(provider) == host
+
+
+def test_provider_host_is_none_for_a_provider_that_cannot_be_self_hosted():
+    provider = AuthProvider(
+        title='Bitbucket',
+        details=OAuthProviderDetails(
+            provider_type=ProviderType.BITBUCKET,
+            client_id='cid',
+            token_url='https://bitbucket.org/site/oauth2/access_token',
+        ),
+    )
+
+    assert oauth_v2_refresh.get_provider_host(provider) is None
+
+
+def test_provider_host_delegates_to_gitlab():
+    provider = _gitlab_provider(token_url='https://gitlab.example.com/oauth/token')
+
+    assert oauth_v2_refresh.get_provider_host(provider) == 'gitlab.example.com'
+
+
+def test_a_non_oauth_provider_has_no_provider_host():
+    provider = AuthProvider(title='Password', details=PasswordProviderDetails())
+
+    assert oauth_v2_refresh.get_github_host(provider) is None
+    assert oauth_v2_refresh.get_provider_host(provider) is None

@@ -55,7 +55,7 @@ TRICKY_OPTS=(-f "file with space.yml" -p "it's \"quoted\"; \$HOME *" --profile "
   assert_failure 42
   assert_docker_calls "compose version" "info" "compose up --wait"
   assert_stderr --partial "container app is unhealthy"
-  assert_stderr --partial "did not start (docker compose exited with code 42)"
+  assert_stderr --partial "Docker Compose could not confirm startup (exit code 42). Some services may still be running."
   refute_output --partial "is running"
   assert_printed_command_runs "$(text_after "Logs:" "$stderr")" compose logs
   assert_printed_command_runs "$(text_after "Containers:" "$stderr")" compose ps --all

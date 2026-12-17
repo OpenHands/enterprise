@@ -1,11 +1,14 @@
 from datetime import datetime
 
+import httpx
+
 from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.integrations.github.service.base import GitHubMixinBase
 from openhands.app_server.integrations.service_types import (
     OwnerType,
     ProviderType,
     Repository,
+    UnknownException,
 )
 from openhands.app_server.utils.logger import openhands_logger as logger
 
@@ -307,7 +310,18 @@ class GitHubReposMixin(GitHubMixinBase):
             return [self._parse_repository(repo) for repo in all_repos]
 
         # Default case (public search or slash query)
-        response, _ = await self._make_request(url, params)
+        try:
+            response, _ = await self._make_request(url, params)
+        except UnknownException as e:
+            # GitHub answers 422 when the searched org does not exist or the token
+            # cannot see it. For a search, that means no results.
+            cause = e.__cause__
+            if (
+                isinstance(cause, httpx.HTTPStatusError)
+                and cause.response.status_code == 422
+            ):
+                return []
+            raise
         repo_items = response.get('items', [])
         return [self._parse_repository(repo) for repo in repo_items]
 

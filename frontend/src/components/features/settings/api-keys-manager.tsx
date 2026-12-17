@@ -11,6 +11,7 @@ import {
   displaySuccessToast,
 } from "#/utils/custom-toast-handlers";
 import { mutateWithToast } from "#/utils/mutate-with-toast";
+import { API_KEY_ACCESS_LEVEL_TEXT } from "./api-key-access-level-text";
 import { CreateApiKeyModal } from "./create-api-key-modal";
 import { DeleteApiKeyModal } from "./delete-api-key-modal";
 import { NewApiKeyModal } from "./new-api-key-modal";
@@ -353,39 +354,44 @@ function ApiKeysTable({ apiKeys, isLoading, onDeleteKey }: ApiKeysTableProps) {
       <HorizontalScrollFade>
         <table
           className="w-full table-fixed"
-          style={settingsListTableMinWidthStyle(6)}
+          style={settingsListTableMinWidthStyle(7)}
         >
           <thead className={settingsListTableHeadClassName}>
             <tr>
               <th
-                className={cn(settingsListTableHeaderCellClassName, "w-[22%]")}
+                className={cn(settingsListTableHeaderCellClassName, "w-[18%]")}
               >
                 {t(I18nKey.SETTINGS$NAME)}
               </th>
               <th
                 className={cn(settingsListTableHeaderCellClassName, "w-[16%]")}
               >
-                {t(I18nKey.SETTINGS$CREATED_AT)}
-              </th>
-              <th
-                className={cn(settingsListTableHeaderCellClassName, "w-[16%]")}
-              >
-                {t(I18nKey.SETTINGS$LAST_USED)}
+                {t(I18nKey.SETTINGS$API_KEY_ACCESS_LEVEL)}
               </th>
               <th
                 className={cn(settingsListTableHeaderCellClassName, "w-[14%]")}
               >
+                {t(I18nKey.SETTINGS$CREATED_AT)}
+              </th>
+              <th
+                className={cn(settingsListTableHeaderCellClassName, "w-[14%]")}
+              >
+                {t(I18nKey.SETTINGS$LAST_USED)}
+              </th>
+              <th
+                className={cn(settingsListTableHeaderCellClassName, "w-[12%]")}
+              >
                 {t(I18nKey.SETTINGS$API_KEY_STATUS)}
               </th>
               <th
-                className={cn(settingsListTableHeaderCellClassName, "w-[22%]")}
+                className={cn(settingsListTableHeaderCellClassName, "w-[18%]")}
               >
                 {t(I18nKey.SETTINGS$API_KEY_SCOPE)}
               </th>
               <th
                 className={cn(
                   settingsListTableHeaderCellClassName,
-                  "w-[10%] min-w-12 text-right",
+                  "w-[8%] min-w-12 text-right",
                 )}
               >
                 {t(I18nKey.SETTINGS$ACTIONS)}
@@ -412,6 +418,15 @@ function ApiKeysTable({ apiKeys, isLoading, onDeleteKey }: ApiKeysTableProps) {
                     title={key.name}
                   >
                     {key.name}
+                  </td>
+                  <td className={cn(settingsListTableCellClassName, "min-w-0")}>
+                    <span className="inline-flex max-w-full items-center truncate rounded-md px-2 py-0.5 text-xs font-medium bg-[var(--oh-surface-raised)] text-[var(--oh-muted)]">
+                      {t(
+                        API_KEY_ACCESS_LEVEL_TEXT[
+                          key.token_role ?? "full_access"
+                        ].name,
+                      )}
+                    </span>
                   </td>
                   <td
                     className={cn(

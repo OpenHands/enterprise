@@ -29,7 +29,6 @@ from server.auth.auth_error import (
 )
 from server.auth.saas_user_auth import SaasUserAuth
 from server.middleware import OAUTH_V2_COOKIE_NAME, SetAuthCookieMiddleware
-from tests.unit.unscoped_jws import mint_unscoped_jws_token
 
 
 @contextmanager
@@ -313,14 +312,6 @@ def _tos_request(cookies: dict[str, str]):
                 )
             },
             id='openhands_auth',
-        ),
-        pytest.param(
-            {
-                OAUTH_V2_COOKIE_NAME: mint_unscoped_jws_token(
-                    _REAL_JWT_SERVICE, _SESSION_CLAIMS
-                )
-            },
-            id='openhands_auth minted before audiences',
         ),
         pytest.param(
             {

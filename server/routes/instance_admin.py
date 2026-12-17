@@ -18,8 +18,8 @@ from typing import Literal
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
@@ -29,7 +29,12 @@ from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.utils.http_session import httpx_verify_option
 from openhands.app_server.utils.logger import openhands_logger as logger
-from server.auth.authorization import Permission, RoleName, require_permission
+from server.auth.authorization import (
+    Permission,
+    RoleName,
+    get_user_org_role,
+    require_permission,
+)
 from server.auth.constants import AUTOMATION_SERVICE_URL
 from server.auth.token_manager import TokenManager
 from server.constants import ROLE_MEMBER, ROLE_OWNER, ROLE_SERVICE_ACCOUNT
@@ -42,21 +47,48 @@ from server.routes.admin_pagination import (
     page_meta,
     parse_page_offset,
 )
-from server.routes.admin_users import _operate
+from server.routes.admin_users import _operate, _record_lifecycle
 from server.routes.org_models import (
     OrgAuthorizationError,
     OrgDatabaseError,
     OrgNotFoundError,
     OrphanedUserError,
 )
+from server.services.audit_service import (
+    CATEGORY_INSTANCE,
+    CATEGORY_MEMBER,
+    CATEGORY_ORGANIZATION,
+    INSTANCE_SETTINGS_UPDATED,
+    ORG_DELETED,
+    ORG_MEMBER_ADDED,
+    ORG_MEMBER_REMOVED,
+    ORG_MEMBER_ROLE_CHANGED,
+    ORG_MEMBER_STATUS_CHANGED,
+    ORG_STATUS_CHANGED,
+    TARGET_INSTANCE_SETTING,
+    TARGET_ORG,
+    TARGET_ORG_MEMBER,
+    USER_DELETED,
+    USER_DISABLED,
+    USER_ENABLED,
+    audit_snapshot,
+    field_changes,
+    record_audit_event,
+)
 from server.services.email_service import EmailService
 from server.services.org_member_service import OrgMemberService
 from server.verified_models.default_profile import DEFAULT_LLM_PROFILE_NAME
+from storage import sandbox_spec_access_store
 from storage.agent_profile_resolution import load_llm_profiles, member_mcp_config
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import OAuthProviderDetails
 from storage.auth_tokens import AuthTokens
 from storage.database import a_session_maker
+from storage.instance_operational_settings import (
+    InstanceOperationalSettings,
+    read_operational_settings,
+    update_operational_settings,
+)
 from storage.instance_settings import InstanceSettings
 from storage.lite_llm_manager import LiteLlmManager
 from storage.oauth_token import OAuthToken
@@ -108,6 +140,7 @@ class AdminOrgResponse(BaseModel):
     contact_name: str | None = None
     member_count: int = 0
     is_personal: bool = False
+    has_sandbox_access_policy: bool = False
     status: OrgStatus = 'active'
 
 
@@ -349,6 +382,10 @@ async def list_admin_organizations(
                 contact_name=org.contact_name,
                 member_count=member_counts.get(org.id, 0),
                 is_personal=personal,
+                has_sandbox_access_policy=(
+                    org.allowed_sandbox_spec_names is not None
+                    or org.default_sandbox_spec_name is not None
+                ),
                 status=_org_status(org),
             )
             for org, personal in rows
@@ -362,6 +399,7 @@ async def list_admin_organizations(
     response_model=AdminOrgResponse,
 )
 async def update_admin_organization_status(
+    request: Request,
     org_id: UUID,
     body: AdminOrgStatusUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
@@ -373,6 +411,7 @@ async def update_admin_organization_status(
             detail='Cannot suspend a personal workspace',
         )
 
+    previous = await audit_snapshot(OrgStore.get_org_by_id(org_id))
     try:
         org = await OrgStore.set_org_status(org_id, body.status)
     except ValueError as exc:
@@ -386,6 +425,27 @@ async def update_admin_organization_status(
         )
 
     member_count = await OrgMemberStore.get_org_members_count(org_id)
+    if previous is None:
+        # The organization as it was could not be read: name the status only.
+        changes = [{'field': 'status'}]
+    else:
+        changes = field_changes(
+            TARGET_ORG,
+            {'status': _org_status(previous)},
+            {'status': _org_status(org)},
+        )
+    if changes:
+        await record_audit_event(
+            request,
+            user_id=caller_user_id,
+            org_id=org_id,
+            action=ORG_STATUS_CHANGED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG,
+            target_id=str(org_id),
+            target_name=org.name,
+            changes=changes,
+        )
     logger.info(
         'admin:organizations:status',
         extra={
@@ -403,6 +463,30 @@ async def update_admin_organization_status(
         is_personal=False,
         status=_org_status(org),
     )
+
+
+@instance_admin_router.delete(
+    '/organizations/{org_id}/sandbox-access',
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def reset_admin_organization_sandbox_access(
+    org_id: UUID,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> Response:
+    """Remove a team's saved sandbox policy, even when org editing is disabled."""
+    if await _is_personal_workspace(org_id):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, 'Cannot reset a personal workspace.'
+        )
+    async with a_session_maker() as session:
+        if not await sandbox_spec_access_store.reset_org_spec_policy(session, org_id):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, 'Organization not found.')
+        await session.commit()
+    logger.info(
+        'org_sandbox_access:reset',
+        extra={'caller_user_id': caller_user_id, 'org_id': str(org_id)},
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def _user_matches(term: str):
@@ -611,6 +695,7 @@ async def get_admin_user(
     response_model=AdminUserResponse,
 )
 async def update_admin_user_status(
+    request: Request,
     user_id: UUID,
     body: AdminUserStatusUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
@@ -637,6 +722,13 @@ async def update_admin_user_status(
     await _operate(
         user_id, 'disable_user' if disabled else 'enable_user', caller_user_id
     )
+    await _record_lifecycle(
+        request,
+        caller_user_id,
+        USER_DISABLED if disabled else USER_ENABLED,
+        str(user_id),
+        user.email,
+    )
     user.is_disabled = disabled
 
     logger.info(
@@ -655,6 +747,7 @@ async def update_admin_user_status(
     status_code=status.HTTP_200_OK,
 )
 async def delete_admin_user(
+    request: Request,
     user_id: UUID,
     notify: bool = True,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
@@ -770,6 +863,9 @@ async def delete_admin_user(
                     extra={'target_user_id': str(user_id), 'error': str(exc)},
                 )
 
+    await _record_lifecycle(
+        request, caller_user_id, USER_DELETED, str(user_id), user.email
+    )
     logger.info(
         'admin:users:delete',
         extra={'caller_user_id': caller_user_id, 'target_user_id': str(user_id)},
@@ -922,11 +1018,59 @@ async def _add_selected_memberships(
         )
 
 
+async def _record_membership_changes(
+    request: Request,
+    caller_user_id: str,
+    user: User,
+    org_ids: list[UUID],
+    before: AdminUserResponse,
+    after: AdminUserResponse,
+) -> None:
+    """Record what a groups update changed in each selected organization.
+
+    Each event is stored under its organization. A membership that kept its
+    role and status records nothing.
+    """
+    old = {membership.org_id: membership for membership in before.memberships}
+    new = {membership.org_id: membership for membership in after.memberships}
+    for org_id in dict.fromkeys(org_ids):
+        was, now = old.get(str(org_id)), new.get(str(org_id))
+        changed: list[tuple[str, str]] = []
+        if was is None and now is not None:
+            changed.append((ORG_MEMBER_ADDED, 'role'))
+        elif was is not None and now is None:
+            changed.append((ORG_MEMBER_REMOVED, 'role'))
+        elif was is not None and now is not None:
+            if was.role != now.role:
+                changed.append((ORG_MEMBER_ROLE_CHANGED, 'role'))
+            if was.status != now.status:
+                changed.append((ORG_MEMBER_STATUS_CHANGED, 'status'))
+        for action, field in changed:
+            await record_audit_event(
+                request,
+                user_id=caller_user_id,
+                org_id=org_id,
+                action=action,
+                category=CATEGORY_MEMBER,
+                target_type=TARGET_ORG_MEMBER,
+                target_id=str(user.id),
+                target_name=user.email or str(user.id),
+                changes=[
+                    {
+                        'field': field,
+                        'old': getattr(was, field, None),
+                        'new': getattr(now, field, None),
+                    }
+                ],
+            )
+
+
 @instance_admin_router.post(
     '/directory/users/{user_id}/groups',
     response_model=AdminUserResponse,
 )
 async def update_admin_user_groups(
+    request: Request,
     user_id: UUID,
     body: AdminUserGroupsUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
@@ -946,6 +1090,8 @@ async def update_admin_user_groups(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail='User not found'
         )
+
+    before = await audit_snapshot(_admin_user_response(user))
 
     if body.action in ('suspend', 'resume'):
         membership_status = 'inactive' if body.action == 'suspend' else 'active'
@@ -978,7 +1124,12 @@ async def update_admin_user_groups(
             'org_ids': [str(org_id) for org_id in body.org_ids],
         },
     )
-    return await _admin_user_response(user)
+    after = await _admin_user_response(user)
+    if before is not None:
+        await _record_membership_changes(
+            request, caller_user_id, user, body.org_ids, before, after
+        )
+    return after
 
 
 @instance_admin_router.delete(
@@ -986,6 +1137,7 @@ async def update_admin_user_groups(
     status_code=status.HTTP_200_OK,
 )
 async def delete_admin_organization(
+    request: Request,
     org_id: UUID,
     user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> dict:
@@ -1005,6 +1157,8 @@ async def delete_admin_organization(
         'admin:organizations:delete',
         extra={'caller_user_id': user_id, 'org_id': str(org_id)},
     )
+    # A membership is deleted with the organization: read the role first.
+    actor_role = await audit_snapshot(get_user_org_role(user_id, org_id))
     try:
         deleted_org = await OrgService.delete_org_with_cleanup(
             user_id=user_id,
@@ -1032,6 +1186,18 @@ async def delete_admin_organization(
             detail=str(exc),
         ) from exc
 
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=ORG_DELETED,
+        category=CATEGORY_ORGANIZATION,
+        target_type=TARGET_ORG,
+        target_id=str(org_id),
+        target_name=deleted_org.name,
+        org_name=deleted_org.name,
+        actor_role=actor_role.name if actor_role else None,
+    )
     return {
         'message': 'Organization deleted successfully',
         'organization': {
@@ -1041,6 +1207,31 @@ async def delete_admin_organization(
             'contact_email': deleted_org.contact_email,
         },
     }
+
+
+async def _record_settings_update(
+    request: Request,
+    caller_user_id: str,
+    target_id: str,
+    target_name: str,
+    old: dict,
+    new: dict,
+) -> None:
+    """Record the instance settings a request changed, if any."""
+    changes = field_changes(TARGET_INSTANCE_SETTING, old, new)
+    if changes:
+        await record_audit_event(
+            request,
+            user_id=caller_user_id,
+            # Instance-wide: the settings belong to no organization.
+            org_id=None,
+            action=INSTANCE_SETTINGS_UPDATED,
+            category=CATEGORY_INSTANCE,
+            target_type=TARGET_INSTANCE_SETTING,
+            target_id=target_id,
+            target_name=target_name,
+            changes=changes,
+        )
 
 
 def _instance_settings_response(
@@ -1076,6 +1267,7 @@ async def get_instance_settings(
     response_model=InstanceSettingsResponse,
 )
 async def update_instance_settings(
+    request: Request,
     body: InstanceSettingsUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> InstanceSettingsResponse:
@@ -1086,15 +1278,68 @@ async def update_instance_settings(
         if settings is None:
             settings = InstanceSettings(id=1)
             session.add(settings)
+        previous = {field: getattr(settings, field) for field in changes}
         for field, value in changes.items():
             setattr(settings, field, value)
         await session.commit()
 
+    await _record_settings_update(
+        request,
+        caller_user_id,
+        'instance_settings',
+        'Instance settings',
+        previous,
+        changes,
+    )
     logger.info(
         'admin:instance_settings:update',
         extra={'caller_user_id': caller_user_id, 'fields': sorted(changes)},
     )
     return _instance_settings_response(settings)
+
+
+@instance_admin_router.get(
+    '/operational-settings', response_model=InstanceOperationalSettings
+)
+async def get_operational_settings(
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> InstanceOperationalSettings:
+    return InstanceOperationalSettings.model_validate(await read_operational_settings())
+
+
+@instance_admin_router.patch(
+    '/operational-settings', response_model=InstanceOperationalSettings
+)
+async def patch_operational_settings(
+    request: Request,
+    body: InstanceOperationalSettings,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> InstanceOperationalSettings:
+    previous = await audit_snapshot(read_operational_settings())
+    try:
+        result = await update_operational_settings(body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=exc.errors(include_input=False, include_context=False)[0]['msg'],
+        ) from exc
+    if previous is not None:
+        await _record_settings_update(
+            request,
+            caller_user_id,
+            'operational_settings',
+            'Operational settings',
+            previous,
+            result.model_dump(exclude_none=True),
+        )
+    logger.info(
+        'admin:operational_settings:update',
+        extra={
+            'caller_user_id': caller_user_id,
+            'fields': sorted(body.model_fields_set),
+        },
+    )
+    return result
 
 
 async def _org_has_automation(org_id: UUID, request: Request) -> bool:

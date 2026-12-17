@@ -1,4 +1,7 @@
-"""The instance ID: created once, shared by every replica, never changed."""
+"""The instance ID: created once, shared by every replica, never changed.
+
+And the audit log retention, whose saves each replace the value before them.
+"""
 
 import asyncio
 from unittest.mock import patch
@@ -55,3 +58,21 @@ async def test_racing_replicas_all_get_the_first_id(store_db):
         settings = await session.get(InstanceSettings, 1)
     assert settings is not None
     assert settings.instance_id == ids[0]
+
+
+async def test_racing_retention_saves_each_replace_the_value_saved_before_them(
+    store_db,
+):
+    saved = [30, 60, 90, 120, 180, 240, 300, 330]
+
+    replaced = await asyncio.gather(
+        *(
+            InstanceSettingsStore.replace_audit_log_retention_days(days)
+            for days in saved
+        )
+    )
+
+    # One chain from the default of 365: every value is replaced exactly once,
+    # except the last one saved, which is the retention now.
+    kept = await InstanceSettingsStore.get_audit_log_retention_days()
+    assert sorted(replaced) == sorted({365, *saved} - {kept})
