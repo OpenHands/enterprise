@@ -291,6 +291,20 @@ describe("Audit log route", () => {
     expect(row.getByText("example.action.without_a_label")).toBeInTheDocument();
   });
 
+  it("shows the whole action label on hover, where a long one is cut off", async () => {
+    // Arrange
+    serveEvents([auditEvent({ action: "org.status_changed" })]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(
+      row.getByText("AUDIT_LOG$ACTION_ORG_STATUS_CHANGED"),
+    ).toHaveAttribute("title", "AUDIT_LOG$ACTION_ORG_STATUS_CHANGED");
+  });
+
   it("shows the identity provider of a sign-in", async () => {
     // Arrange
     serveEvents([

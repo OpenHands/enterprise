@@ -149,6 +149,7 @@ function AuditEventRow({
       : t(I18nKey.AUDIT_LOG$FIELD_CHANGED, { field: change.field });
 
   const actionLabel = ACTION_LABELS[event.action];
+  const action = actionLabel ? t(actionLabel) : event.action;
   const changeSummary = event.changes.map(describeChange).join(" · ");
   // A sign-in changes nothing: its summary is the identity provider and, when
   // the sign-in was refused, the reason.
@@ -194,8 +195,8 @@ function AuditEventRow({
         )}
       </td>
       <td className={settingsListTableCellClassName}>
-        <div className="truncate text-content-2">
-          {actionLabel ? t(actionLabel) : event.action}
+        <div className="truncate text-content-2" title={action}>
+          {action}
         </div>
         {event.outcome !== "success" && (
           <span
