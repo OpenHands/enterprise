@@ -10,9 +10,12 @@ from fastapi import HTTPException
 from server.routes.service import (
     CreateUserApiKeyRequest,
     OrgMemberInfoResponse,
+    authorize_brokered_gitlab_run,
     delete_user_api_key,
     get_or_create_api_key_for_user,
     get_org_member_info,
+    reclaim_brokered_gitlab_sandbox,
+    retire_brokered_gitlab_run,
     validate_service_api_key,
 )
 
@@ -642,3 +645,43 @@ class TestGetOrgMemberInfo:
 
         assert exc_info.value.status_code == code
         get_user.assert_not_awaited()
+
+
+class TestBrokeredGitlabRunRoutesNeedTheServiceKey:
+    """Only the automations service may authorize, retire or reclaim a run.
+
+    A user or service account API key, or the bearer of another run, is not the
+    service key, so it changes no run.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('provided', [None, 'sk-oh-service-account-key'])
+    @pytest.mark.parametrize(
+        ('handler', 'effect'),
+        [
+            (authorize_brokered_gitlab_run, 'authorize_attempt'),
+            (retire_brokered_gitlab_run, 'retire_attempt'),
+            (
+                reclaim_brokered_gitlab_sandbox,
+                'server.gitlab_relay.brokered_allocation.reclaim_brokered_allocation',
+            ),
+        ],
+    )
+    async def test_a_key_other_than_the_service_key_changes_no_run(
+        self, handler, effect, provided
+    ):
+        target = effect if '.' in effect else f'server.routes.service.{effect}'
+        with (
+            patch('server.routes.service.AUTOMATIONS_SERVICE_KEY', 'test-key'),
+            patch(target, new=AsyncMock()) as mutate,
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await handler(
+                    user_id=uuid.uuid4(),
+                    org_id=uuid.uuid4(),
+                    run_id=uuid.uuid4(),
+                    x_service_api_key=provided,
+                )
+
+        assert exc_info.value.status_code == 401
+        mutate.assert_not_awaited()

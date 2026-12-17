@@ -372,6 +372,60 @@ class GitLabBrokerRequest(BaseModel):
     access: Literal['read', 'read_write'] = 'read'
 
 
+class GitHubBrokerRequest(BaseModel):
+    """Broker GitHub.com access to one private repository.
+
+    For an automation (through the brokered automation route), or, in the
+    default-off interactive beta, for a new interactive conversation of a
+    member who linked the deployment's GitHub App.
+    """
+
+    model_config = {'extra': 'forbid'}
+
+    repository: str = Field(min_length=3, max_length=140)
+    access: Literal['read', 'read_write'] = 'read'
+
+
+class BrokeredAutomationStart(BaseModel):
+    """Saved GitLab scope supplied by the authenticated Automation service."""
+
+    model_config = {'extra': 'forbid'}
+
+    run_id: UUID
+    project_id: int = Field(gt=0)
+    host: str = Field(min_length=1, max_length=253)
+    provider: Literal['gitlab', 'github'] = 'gitlab'
+    app_id: int | None = Field(default=None, gt=0, strict=True)
+    installation_id: int | None = Field(default=None, gt=0, strict=True)
+    github_repository: str | None = Field(default=None, min_length=3, max_length=140)
+    github_access: Literal['read', 'read_write'] | None = None
+
+    @model_validator(mode='after')
+    def validate_provider_binding(self) -> 'BrokeredAutomationStart':
+        github_scope = (
+            self.app_id,
+            self.installation_id,
+            self.github_repository,
+            self.github_access,
+        )
+        if self.provider == 'github':
+            if self.host != 'github.com' or any(
+                value is None for value in github_scope
+            ):
+                raise ValueError(
+                    'GitHub brokering requires github.com and a complete App repository scope'
+                )
+        elif any(value is not None for value in github_scope):
+            raise ValueError(
+                'GitLab brokering does not take a GitHub App repository scope'
+            )
+        return self
+
+    @property
+    def plugin_path(self) -> str:
+        return f'/workspace/.automation/automation-{self.run_id}-finish-required'
+
+
 class AppConversationStartRequest(OpenHandsModel):
     """Start conversation request object.
 
@@ -470,6 +524,20 @@ class AppConversationStartRequest(OpenHandsModel):
             'instead of starting without it.'
         ),
     )
+    brokered_automation: BrokeredAutomationStart | None = None
+    github_broker: GitHubBrokerRequest | None = Field(
+        default=None,
+        description=(
+            'Brokered GitHub.com access: the conversation starts in a new '
+            'sandbox that reaches only this private repository, through the '
+            'relay, and holds no GitHub credential. Automations use the '
+            'brokered automation route. An interactive start needs the '
+            'interactive beta for its organization, the GitHub account linked '
+            'through the GitHub App, and no source conversation, sandbox or '
+            'additional repositories; it is refused otherwise.'
+        ),
+    )
+
     gitlab_broker: GitLabBrokerRequest | None = Field(
         default=None,
         description=(

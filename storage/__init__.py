@@ -2,6 +2,7 @@ from storage.api_key import ApiKey
 from storage.auth_tokens import AuthTokens
 from storage.billing_session import BillingSession
 from storage.billing_session_type import BillingSessionType
+from storage.brokered_sandbox_allocation import BrokeredSandboxAllocation
 from storage.conversation_work import ConversationWork
 from storage.daily_sandbox_usage import DailySandboxUsage
 from storage.feedback import ConversationFeedback, Feedback
@@ -58,6 +59,7 @@ __all__ = [
     'AuthTokens',
     'BillingSession',
     'BillingSessionType',
+    'BrokeredSandboxAllocation',
     'ConversationFeedback',
     'StoredConversationMetadataSaas',
     'ConversationWork',

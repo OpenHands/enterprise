@@ -27,9 +27,8 @@ from openhands.app_server.integrations.provider import (
     SecretDelivery,
     secret_scope_fields,
 )
-from openhands.app_server.user.auth_user_context import is_broker_withheld_secret_name
 from openhands.sdk.secret import StaticSecret
-from server.gitlab_relay.policy import gitlab_suppressed_for_sandbox
+from server.gitlab_relay.policy import withheld_sandbox_secret_names
 from server.secret_proxy.config import get_settings
 from server.secret_proxy.eligibility import (
     eligible_org_ids,
@@ -234,10 +233,10 @@ async def launch_secrets(
         for name, row in rows.items()
         if name not in taken and (names is None or name in names) and row.proxy_hosts
     }
-    withheld_names = [name for name in rows if is_broker_withheld_secret_name(name)]
-    if withheld_names and await gitlab_suppressed_for_sandbox(sandbox_id):
-        for name in withheld_names:
-            del rows[name]
+    for name in await withheld_sandbox_secret_names(
+        sandbox_id, rows, require_record=True
+    ):
+        del rows[name]
     if not rows:
         return {}
     await verify_sandbox_egress(sandbox_service, sandbox_id)
@@ -421,16 +420,20 @@ async def _drop_withheld_credential_rows(
     The policy is consulted once per sandbox, and only for sandboxes holding a
     withheld credential grant. Existing rows are left in place.
     """
-    suppressed: dict[str, bool] = {}
-    kept: list[tuple[Any, Any, Any]] = []
-    for placeholder, encrypted_value, hosts, sandbox_id, secret_name in rows:
-        if is_broker_withheld_secret_name(secret_name):
-            if sandbox_id not in suppressed:
-                suppressed[sandbox_id] = await gitlab_suppressed_for_sandbox(sandbox_id)
-            if suppressed[sandbox_id]:
-                continue
-        kept.append((placeholder, encrypted_value, hosts))
-    return kept
+    names_by_sandbox: dict[str, set[str]] = {}
+    for _, _, _, sandbox_id, secret_name in rows:
+        names_by_sandbox.setdefault(sandbox_id, set()).add(secret_name)
+    withheld = {
+        sandbox_id: await withheld_sandbox_secret_names(
+            sandbox_id, names, require_record=True
+        )
+        for sandbox_id, names in names_by_sandbox.items()
+    }
+    return [
+        (placeholder, encrypted_value, hosts)
+        for placeholder, encrypted_value, hosts, sandbox_id, secret_name in rows
+        if secret_name not in withheld[sandbox_id]
+    ]
 
 
 def _config_from_rows(rows: list[Any]) -> dict[str, Any]:

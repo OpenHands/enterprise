@@ -239,8 +239,50 @@ async def require_brokered_launch_available() -> str:
     return base_url
 
 
+async def authorize_gitlab_launch(
+    user_context: Any,
+    *,
+    org_id: UUID | None,
+    git_provider_id: int | None,
+    project_ref: str | int,
+    access: str,
+) -> BrokeredScope:
+    """Authorize an exact GitLab project before a new sandbox is provisioned.
+
+    The caller supplies the authenticated organization context and checks relay
+    availability and trigger-specific launch constraints first.
+    """
+    if org_id is None:
+        raise GitLabBrokerError(
+            403, 'gitlab_relay_no_org', 'Brokered GitLab needs an organization.'
+        )
+    # Before anything reads the user's GitLab authorization. Never falls back
+    # to a direct start: the caller gets the refusal.
+    if not await gitlab_relay_allowed_for_org(org_id):
+        raise GitLabBrokerError(
+            403,
+            'gitlab_relay_org_not_enabled',
+            'Brokered GitLab is not enabled for this organization.',
+        )
+    user_id = await user_context.get_user_id()
+    if not user_id:
+        raise GitLabBrokerError(401, 'gitlab_relay_no_user', 'Sign in first.')
+    return await confirm_scope(
+        user_context,
+        user_id=UUID(str(user_id)),
+        org_id=org_id,
+        git_provider_id=git_provider_id,
+        project_ref=project_ref,
+        access=access,
+    )
+
+
 async def plan_brokered_launch(
-    request: Any, user_context: Any, org_id: UUID | None
+    request: Any,
+    user_context: Any,
+    org_id: UUID | None,
+    *,
+    brokered_automation: Any = None,
 ) -> BrokeredScope:
     """Validate a start request's GitLab broker choice."""
     from openhands.app_server.app_conversation.app_conversation_models import (
@@ -249,9 +291,26 @@ async def plan_brokered_launch(
 
     choice = request.gitlab_broker
     await require_brokered_launch_available()
-    if request.trigger != ConversationTrigger.GUI:
+    trigger = (
+        ConversationTrigger.AUTOMATION
+        if brokered_automation is not None
+        else ConversationTrigger.GUI
+    )
+    if request.trigger != trigger:
         raise GitLabBrokerError(
             400, 'gitlab_relay_interactive_only', 'Brokered GitLab is interactive only.'
+        )
+    if brokered_automation is not None and (
+        request.source_conversation_id is not None
+        or request.plugins
+        or request.secrets
+        or request.client_tools
+        or request.git_provider_id is None
+    ):
+        raise GitLabBrokerError(
+            400,
+            'gitlab_relay_automation_scope',
+            'Unsupported brokered automation start.',
         )
     if (
         request.sandbox_id is not None
@@ -276,29 +335,29 @@ async def plan_brokered_launch(
         raise GitLabBrokerError(
             422, 'gitlab_relay_project_unsupported', 'The project path is unsupported.'
         )
-    if org_id is None:
-        raise GitLabBrokerError(
-            403, 'gitlab_relay_no_org', 'Brokered GitLab needs an organization.'
-        )
-    # Before anything reads the user's GitLab authorization. Never falls back
-    # to a direct start: the caller gets the refusal.
-    if not await gitlab_relay_allowed_for_org(org_id):
-        raise GitLabBrokerError(
-            403,
-            'gitlab_relay_org_not_enabled',
-            'Brokered GitLab is not enabled for this organization.',
-        )
-    user_id = await user_context.get_user_id()
-    if not user_id:
-        raise GitLabBrokerError(401, 'gitlab_relay_no_user', 'Sign in first.')
-    return await confirm_scope(
+    project_ref = (
+        brokered_automation.project_id
+        if brokered_automation is not None
+        else choice.project
+    )
+    scope = await authorize_gitlab_launch(
         user_context,
-        user_id=UUID(str(user_id)),
         org_id=org_id,
         git_provider_id=request.git_provider_id,
-        project_ref=choice.project,
+        project_ref=project_ref,
         access=choice.access,
     )
+    if brokered_automation is not None and (
+        scope.project_id != brokered_automation.project_id
+        or scope.gitlab_host != brokered_automation.host
+        or scope.project_path != choice.project
+    ):
+        raise GitLabBrokerError(
+            409,
+            'gitlab_relay_automation_scope_changed',
+            'The saved GitLab project changed.',
+        )
+    return scope
 
 
 def refuse_direct_gitlab_in_enforced_org(
@@ -314,7 +373,11 @@ def refuse_direct_gitlab_in_enforced_org(
 
 
 async def mint_lease_for_current_pod(
-    scope: BrokeredScope, sandbox_id: str, conversation_id: UUID
+    scope: BrokeredScope,
+    sandbox_id: str,
+    conversation_id: UUID,
+    *,
+    automation_attempt: bool = False,
 ) -> tuple[str, GitLabRelayLease]:
     """Bind the sandbox's current pod, then mint its lease.
 
@@ -342,9 +405,14 @@ async def mint_lease_for_current_pod(
             project_id=scope.project_id,
             project_path=scope.project_path,
             access=scope.access,
+            provider=getattr(scope, 'provider', 'gitlab'),
+            github_app_id=getattr(scope, 'github_app_id', None),
+            github_installation_id=getattr(scope, 'github_installation_id', None),
+            github_connection_version=getattr(scope, 'github_connection_version', None),
         ),
         pod_uid=pod.pod_uid,
         ttl=timedelta(seconds=LEASE_TTL_SECONDS),
+        automation_attempt=automation_attempt,
     )
     _logger.info(
         'gitlab_relay:lease_minted',
@@ -388,8 +456,15 @@ async def reconfirm_after_owner_resume(
             'gitlab_relay:resume_without_lease', extra={'sandbox_id': sandbox_id}
         )
         return None
+    from server.gitlab_relay.automation_attempt import is_automation_attempt
     from server.services.secret_lookup_service import is_active_org_member
 
+    # An automation gets Git only through its original run. Resume can
+    # never reissue a leased credential after that run is retired.
+    if await is_automation_attempt(
+        latest.user_id, latest.org_id, latest.conversation_id
+    ):
+        return None
     if not await is_active_org_member(str(latest.user_id), latest.org_id):
         return None
     # The sandbox stays brokered, so it gets no direct GitLab credential

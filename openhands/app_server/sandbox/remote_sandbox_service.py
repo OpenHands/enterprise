@@ -737,6 +737,7 @@ class RemoteSandboxService(SandboxService):
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
         profile_sandbox: AgentProfileSandboxSpec | None = None,
         gitlab_access: SandboxGitLabAccess = SandboxGitLabAccess.DIRECT,
+        brokered_run_id: UUID | None = None,
     ) -> SandboxInfo:
         """Start a new sandbox by creating a remote runtime.
 
@@ -801,19 +802,48 @@ class RemoteSandboxService(SandboxService):
             # Prepare start request. The webhook key is held only here and in the
             # request; the database gets its hash.
             callback_key = await self._store_callback_key(stored_sandbox)
+            brokered_identity = (
+                (brokered_run_id, UUID(user_id), credential_org_id)
+                if brokered_run_id is not None and user_id and credential_org_id
+                else None
+            )
+            # Once dispatch is recorded, brokered reclamation owns the row.
+            brokered_dispatch_marked = False
             try:
                 start_request = await self.build_sandbox_start_request(
                     sandbox_spec, sandbox_id, environment, callback_key=callback_key
                 )
+                if brokered_run_id is not None:
+                    from server.gitlab_relay.brokered_allocation import (
+                        mark_brokered_runtime_dispatch,
+                        mark_brokered_runtime_not_allocated,
+                    )
 
-                # Start the runtime
-                response = await self._send_runtime_api_request(
-                    'POST',
-                    '/start',
-                    json=start_request,
-                )
+                    assert brokered_identity is not None
+                    await mark_brokered_runtime_dispatch(
+                        self.db_session, *brokered_identity, sandbox_id
+                    )
+                    brokered_dispatch_marked = True
+                try:
+                    response = await self._send_runtime_api_request(
+                        'POST',
+                        '/start',
+                        json=start_request,
+                    )
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    if brokered_identity is not None:
+                        with anyio.CancelScope(shield=True):
+                            await mark_brokered_runtime_not_allocated(
+                                self.db_session, *brokered_identity, stored_sandbox
+                            )
+                    raise
                 if egress_group and response.status_code == 400:
                     # runtime-api refuses an unusable group before allocating.
+                    if brokered_identity is not None:
+                        with anyio.CancelScope(shield=True):
+                            await mark_brokered_runtime_not_allocated(
+                                self.db_session, *brokered_identity, stored_sandbox
+                            )
                     raise SandboxError(
                         'Runtime API refused to start a sandbox in egress group '
                         f'{egress_group!r}: {_runtime_api_error_message(response)}',
@@ -824,7 +854,8 @@ class RemoteSandboxService(SandboxService):
                 if egress_group:
                     await self._verify_fresh_grouped_runtime(runtime_data, egress_group)
             except BaseException:
-                await self._discard_unstarted_row(stored_sandbox, callback_key)
+                if not brokered_dispatch_marked:
+                    await self._discard_unstarted_row(stored_sandbox, callback_key)
                 raise
 
             # Store the session_api_key hash for efficient lookups
@@ -1307,6 +1338,10 @@ class RemoteSandboxService(SandboxService):
         except httpx.HTTPError:
             _logger.exception(f'Error pausing sandbox {sandbox_id}', stack_info=True)
             return False
+
+    async def confirm_brokered_runtime_exists(self, sandbox_id: str) -> None:
+        """Confirm an ambiguous start allocated a Runtime before reclamation."""
+        await self._get_runtime(sandbox_id)
 
     async def delete_sandbox(self, sandbox_id: str) -> bool:
         """Delete a sandbox by stopping its runtime.

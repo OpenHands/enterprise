@@ -118,7 +118,9 @@ async def test_launch_restricted_credentials_follow_sandbox_policy(
 ):
     await _store_policy_test_tokens(personal_store)
     policy = AsyncMock(return_value=suppressed)
-    monkeypatch.setattr(proxy_service, 'gitlab_suppressed_for_sandbox', policy)
+    monkeypatch.setattr(
+        'server.gitlab_relay.policy.gitlab_suppressed_for_sandbox', policy
+    )
 
     launched = await _launch(org_id)
 
@@ -134,7 +136,9 @@ async def test_sync_drops_credential_grants_and_keeps_unrelated_grant(
 ):
     await _store_policy_test_tokens(personal_store)
     policy = AsyncMock(return_value=False)
-    monkeypatch.setattr(proxy_service, 'gitlab_suppressed_for_sandbox', policy)
+    monkeypatch.setattr(
+        'server.gitlab_relay.policy.gitlab_suppressed_for_sandbox', policy
+    )
     launched = await _launch(org_id)
     assert {GITLAB_NAME, OTHER_NAME, 'openhands_api_key', 'MCP_API_KEY'} <= set(
         launched

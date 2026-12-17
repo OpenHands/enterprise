@@ -51,6 +51,7 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
 from openhands.app_server.sandbox.sandbox_store import (
     DOCKER_BACKEND,
     REMOTE_BACKEND,
+    SandboxGitLabAccess,
     StoredSandbox,
     hash_callback_key,
 )
@@ -975,6 +976,55 @@ class TestSandboxLifecycle:
         with patch('base62.encodebytes', return_value='test-sandbox-123'):
             with pytest.raises(SandboxError, match='Failed to start sandbox'):
                 await remote_sandbox_service.start_sandbox()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('runtime_error', 'expect_not_allocated'),
+        [
+            (httpx.ConnectError('synthetic connection refusal'), True),
+            (httpx.ReadTimeout('synthetic response timeout'), False),
+        ],
+    )
+    async def test_brokered_start_releases_fence_only_before_transmission(
+        self,
+        remote_sandbox_service,
+        mock_user_context,
+        monkeypatch,
+        runtime_error,
+        expect_not_allocated,
+    ):
+        from server.gitlab_relay import brokered_allocation
+
+        run_id, user_id, org_id = uuid4(), uuid4(), uuid4()
+        sandbox_id = 'synthetic-reserved-sandbox'
+        mock_user_context.get_user_id.return_value = str(user_id)
+        mock_user_context.resolver_org_id = org_id
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        remote_sandbox_service.db_session.add = MagicMock()
+        dispatch = AsyncMock()
+        not_allocated = AsyncMock()
+        monkeypatch.setattr(
+            brokered_allocation, 'mark_brokered_runtime_dispatch', dispatch
+        )
+        monkeypatch.setattr(
+            brokered_allocation, 'mark_brokered_runtime_not_allocated', not_allocated
+        )
+        remote_sandbox_service.httpx_client.request.side_effect = runtime_error
+
+        with pytest.raises(SandboxError, match='Failed to start sandbox'):
+            await remote_sandbox_service.start_sandbox(
+                sandbox_id=sandbox_id,
+                gitlab_access=SandboxGitLabAccess.BROKERED,
+                brokered_run_id=run_id,
+            )
+
+        dispatch.assert_awaited_once_with(
+            remote_sandbox_service.db_session, run_id, user_id, org_id, sandbox_id
+        )
+        request = remote_sandbox_service.httpx_client.request
+        request.assert_awaited_once()
+        assert request.await_args.args[0] == 'POST'
+        assert not_allocated.await_count == int(expect_not_allocated)
 
     @pytest.mark.asyncio
     async def test_start_sandbox_with_sysbox_runtime(self, remote_sandbox_service):

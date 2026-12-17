@@ -18,6 +18,7 @@ the broker-only org list is not applied.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from enum import Enum
 from uuid import UUID
 
@@ -61,6 +62,40 @@ async def gitlab_suppressed_for_sandbox(sandbox_id: str | None) -> bool:
     return is_broker_enforced_for_org(record.credential_org_id)
 
 
+async def github_suppressed_for_sandbox(
+    sandbox_id: str, *, require_record: bool = False
+) -> bool:
+    from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+    try:
+        record = await GitLabRelayLeaseStore.get_sandbox_record(sandbox_id)
+    except Exception:
+        _logger.warning('github_broker:sandbox_mode_lookup_failed', exc_info=True)
+        return True
+    if record is None:
+        return require_record
+    return record.gitlab_access == SandboxGitLabAccess.BROKERED_GITHUB.value
+
+
+async def withheld_sandbox_secret_names(
+    sandbox_id: str, names: Iterable[str], *, require_record: bool = False
+) -> set[str]:
+    from openhands.app_server.user.auth_user_context import (
+        is_broker_withheld_secret_name,
+    )
+
+    candidates = set(names)
+    if candidates and await github_suppressed_for_sandbox(
+        sandbox_id, require_record=require_record
+    ):
+        # A saved custom secret can contain a GitHub credential under any name.
+        return candidates
+    gitlab = {name for name in candidates if is_broker_withheld_secret_name(name)}
+    if gitlab and await gitlab_suppressed_for_sandbox(sandbox_id):
+        return gitlab
+    return set()
+
+
 class GitLabCredentialScopeError(Exception):
     """A user context that must withhold GitLab credentials cannot."""
 
@@ -83,6 +118,16 @@ async def scope_user_context_to_sandbox(user_context: object, sandbox_id: str) -
         raise GitLabCredentialScopeError(
             'GitLab credentials cannot be withheld for this sandbox'
         )
+    auth = getattr(user_context, 'user_auth', None)
+    is_service_account = getattr(auth, 'is_service_account', None)
+    service_account = callable(is_service_account) and is_service_account() is True
+    if await github_suppressed_for_sandbox(sandbox_id, require_record=service_account):
+        suppress = getattr(user_context, 'suppress_github_broker_credentials', None)
+        if not callable(suppress):
+            raise GitLabCredentialScopeError(
+                'GitHub credentials cannot be withheld for this sandbox'
+            )
+        suppress()
 
 
 class GitLabGrantScope(str, Enum):

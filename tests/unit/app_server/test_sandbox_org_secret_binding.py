@@ -47,6 +47,8 @@ async def org_lookup(
         'storage.org_store',
         'storage.saas_secrets_store',
         'storage.org_secrets_store',
+        # The secret withholding policy reads the sandbox row through this store.
+        'storage.gitlab_relay_lease_store',
     ):
         monkeypatch.setattr(f'{module}.a_session_maker', async_session_maker)
     monkeypatch.setattr(
@@ -84,9 +86,9 @@ async def org_lookup(
 
 @pytest.mark.asyncio
 async def test_owner_switch_does_not_retarget_sandbox_secrets(
-    org_lookup, session_maker
+    direct_sandbox_lookup, session_maker
 ):
-    sandbox, org_a, org_b, user = org_lookup
+    sandbox, org_a, org_b, user = direct_sandbox_lookup
     values = []
     for org in (org_a, org_b, org_a):
         with session_maker() as session:
@@ -114,7 +116,7 @@ async def test_owner_switch_does_not_retarget_sandbox_secrets(
 )
 @pytest.mark.parametrize('lookup', ['value', 'names'])
 async def test_lookup_requires_live_origin_membership(
-    org_lookup,
+    direct_sandbox_lookup,
     session_maker,
     create_org,
     create_user,
@@ -130,7 +132,7 @@ async def test_lookup_requires_live_origin_membership(
     from storage.org import Org
 
     monkeypatch.setattr(logger, 'propagate', True)
-    sandbox, org_a, org_b, user = org_lookup
+    sandbox, org_a, org_b, user = direct_sandbox_lookup
     assert (await get_secret_value('DB_SYNC_CANARY', sandbox)).body == b'fake-a'
     with session_maker() as session:
         if change == 'removed':
@@ -180,8 +182,10 @@ async def test_lookup_requires_live_origin_membership(
 
 
 @pytest.mark.asyncio
-async def test_membership_in_other_org_is_not_required(org_lookup, session_maker):
-    sandbox, org_a, org_b, user = org_lookup
+async def test_membership_in_other_org_is_not_required(
+    direct_sandbox_lookup, session_maker
+):
+    sandbox, org_a, org_b, user = direct_sandbox_lookup
     with session_maker() as session:
         session.delete(session.get(OrgMember, (org_b.id, user.id)))
         session.get(User, user.id).current_org_id = org_b.id
@@ -264,11 +268,9 @@ async def test_launch_captures_effective_org_instead_of_current_org(
 
 
 @pytest.fixture
-async def direct_sandbox_lookup(org_lookup, async_session_maker, monkeypatch):
+async def direct_sandbox_lookup(org_lookup, async_session_maker):
+    """``org_lookup`` with its sandbox persisted as a direct-mode row."""
     sandbox, org_a, _, user = org_lookup
-    monkeypatch.setattr(
-        'storage.gitlab_relay_lease_store.a_session_maker', async_session_maker
-    )
     async with async_session_maker() as session:
         session.add(
             StoredSandbox(
