@@ -64,11 +64,22 @@ def session_fingerprint(session_api_key_hash: str) -> str:
 
 
 def looks_like_sandbox_jwt(token: str) -> bool:
-    """Whether ``token`` has the shape of a JWT.
+    """Whether ``token`` claims to be an agent token.
 
-    API keys (``sk-oh-...``) never contain a dot.
+    Only routes the request: the audience is read without checking the
+    signature, and ``verify_agent_token`` does the real check. Any other token
+    (an API key, or a JWT for another purpose) is left to its own verifier.
     """
-    return token.count('.') == 2
+    if token.count('.') != 2:
+        return False
+    try:
+        claims = jwt.decode(
+            token,
+            options={'verify_signature': False, 'verify_aud': False},
+        )
+    except jwt.InvalidTokenError:
+        return False
+    return claims.get('aud') == JwtAudience.SANDBOX_AGENT.value
 
 
 def mint_agent_token(

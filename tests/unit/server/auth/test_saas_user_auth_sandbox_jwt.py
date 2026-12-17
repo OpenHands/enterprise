@@ -42,6 +42,7 @@ class _Sandboxes:
 def stores_on_test_db(monkeypatch, async_session_maker):
     for module in (
         'server.auth.saas_user_auth',
+        'storage.api_key_store',
         'storage.user_store',
         'storage.org_member_store',
         'storage.role_store',
@@ -248,10 +249,7 @@ async def test_a_token_of_another_audience_is_not_a_bearer_credential(member):
     )
 
     with _sandbox_service(_record(member.user_id, member.org_id)):
-        with pytest.raises(HTTPException) as exc:
-            await saas_user_auth_from_bearer(_request(token))
-
-    assert exc.value.status_code == 401
+        assert await saas_user_auth_from_bearer(_request(token)) is None
 
 
 @pytest.mark.asyncio

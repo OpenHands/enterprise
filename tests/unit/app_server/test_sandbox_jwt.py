@@ -156,3 +156,15 @@ class TestLooksLikeSandboxJwt:
     @pytest.mark.parametrize('key', ['sk-oh-abcdef', 'random_urlsafe_key', '', 'a.b'])
     def test_other_keys_do_not(self, key):
         assert not looks_like_sandbox_jwt(key)
+
+    @pytest.mark.parametrize(
+        'audience', [a for a in JwtAudience if a is not JwtAudience.SANDBOX_AGENT]
+    )
+    def test_a_token_for_another_audience_does_not(self, audience):
+        token = make_jwt_service().create_jws_token(
+            payload={'sub': USER}, audience=audience
+        )
+        assert not looks_like_sandbox_jwt(token)
+
+    def test_a_malformed_three_part_string_does_not(self):
+        assert not looks_like_sandbox_jwt('not.a.jwt')
