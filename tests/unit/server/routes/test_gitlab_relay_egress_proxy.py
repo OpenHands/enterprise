@@ -12,6 +12,7 @@ import base64
 import logging
 import ssl
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -367,6 +368,20 @@ def test_an_unusable_trust_bundle_is_refused(monkeypatch, tmp_path, kind):
     monkeypatch.setenv('GIT_EGRESS_PROXY_CA_BUNDLE', path)
     with pytest.raises(GitEgressProxyMisconfigured):
         git_egress_client(TIMEOUT)
+
+
+def test_default_tls_trust_does_not_import_the_relay_environment(pki, monkeypatch):
+    monkeypatch.setenv('SSL_CERT_FILE', pki.bundle)
+    monkeypatch.setenv('SSL_CERT_DIR', str(Path(pki.bundle).parent))
+    context = git_egress_proxy._tls_context(None)
+
+    assert context.check_hostname
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    expected = ssl.PEM_cert_to_DER_cert(Path(pki.bundle).read_text())
+    assert expected not in context.get_ca_certs(binary_form=True)
+    assert expected in git_egress_proxy._tls_context(pki.bundle).get_ca_certs(
+        binary_form=True
+    )
 
 
 def test_the_egress_client_is_explicit_verified_and_ignores_the_environment(

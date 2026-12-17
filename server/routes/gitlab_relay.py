@@ -518,7 +518,6 @@ def _deny(exc: RelayDenied, lease: GitLabRelayLease | None, op: str | None):
 async def relay(relay_path: str, request: Request) -> Response:
     lease: GitLabRelayLease | None = None
     operation: RelayOperation | None = None
-    forward_client: httpx.AsyncClient | None = None
     try:
         if not (
             is_gitlab_relay_enabled()
@@ -554,27 +553,23 @@ async def relay(relay_path: str, request: Request) -> Response:
         if operation.writes and lease.access != LEASE_ACCESS_READ_WRITE:
             raise RelayDenied(403, 'read_only')
         await _verify_sender(lease, _socket_peer(request))
-        if lease.provider == 'github':
-            token = await _resolve_github_token(lease)
-        elif lease.provider == 'github_user':
-            token = await _resolve_github_user_token(lease, operation)
-        elif lease.provider == 'gitlab':
+        if lease.provider not in _EGRESS_PROXY_PROVIDERS:
+            raise RelayDenied(403, 'unknown_provider')
+        if lease.provider == 'gitlab':
             if not is_gitlab_relay_enabled():
                 raise RelayDenied(404, 'disabled')
             if not await gitlab_relay_allowed_for_org(lease.org_id):
                 raise RelayDenied(403, 'org_not_enabled')
-            # Before any token: an unusable egress setting refuses, and never
-            # falls back to a direct connection.
-            forward_client = _get_forward_client(lease.provider, lease.gitlab_host)
+        # Refuse invalid transport settings before acquiring any provider token.
+        forward_client = _get_forward_client(lease.provider, lease.gitlab_host)
+        if lease.provider == 'github':
+            token = await _resolve_github_token(lease)
+        elif lease.provider == 'github_user':
+            token = await _resolve_github_user_token(lease, operation)
+        else:
             token = await _resolve_gitlab_token(lease)
             # Check the upstream project before reading any of the Git body.
             await _revalidate_project(lease, token)
-        else:
-            raise RelayDenied(403, 'unknown_provider')
-        if forward_client is None:
-            # GitHub: after its own checks and token mint, before any of the
-            # Git body is read.
-            forward_client = _get_forward_client(lease.provider, lease.gitlab_host)
     except RelayDenied as exc:
         return _deny(exc, lease, operation.service if operation else None)
     except Exception:

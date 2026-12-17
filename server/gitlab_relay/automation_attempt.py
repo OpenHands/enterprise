@@ -4,11 +4,15 @@ from datetime import UTC, datetime, timedelta
 from hmac import compare_digest
 from uuid import UUID
 
+from fastapi import HTTPException, Request
+from fastapi.routing import APIRoute
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from server.auth.access_levels import AUTOMATION_ATTEMPT_ROLE
 from storage.api_key import ApiKey
 from storage.api_key_store import ApiKeyStore
+from storage.brokered_sandbox_allocation import BrokeredSandboxAllocation
 from storage.database import a_session_maker
 from storage.gitlab_relay_lease import GitLabRelayLease
 from storage.user import User
@@ -16,6 +20,7 @@ from storage.user import User
 # ApiKey.expires_at is stored as naive UTC. The fixed sentinel is checked
 # before consulting a replica's clock.
 _RETIRED_AT = datetime(1970, 1, 1)
+_ATTEMPT_KEY_PREFIX = ApiKeyStore.make_system_key_name('gitlab-automation-')
 
 
 class AutomationAuthorizationRetired(ValueError):
@@ -23,7 +28,90 @@ class AutomationAuthorizationRetired(ValueError):
 
 
 def _key_name(run_id: UUID) -> str:
-    return ApiKeyStore.make_system_key_name(f'gitlab-automation-{run_id}')
+    return f'{_ATTEMPT_KEY_PREFIX}{run_id}'
+
+
+def is_automation_attempt_key(name: str | None) -> bool:
+    return name is not None and name.startswith(_ATTEMPT_KEY_PREFIX)
+
+
+async def enforce_attempt_scope(
+    request: Request, key_name: str | None, user_id: str, org_id: UUID | None
+) -> None:
+    """Allow only fresh launch and same-run polling, attachment and cleanup.
+
+    The dedicated launch route checks the service key and the run bearer
+    against its body. Polling must remain scoped even for legacy attempt keys
+    whose token_role was originally NULL.
+    """
+    denied = HTTPException(403, 'Run credential does not authorize this request')
+    if org_id is None or not is_automation_attempt_key(key_name):
+        raise denied
+    assert key_name is not None
+    try:
+        run_id = UUID(key_name.removeprefix(_ATTEMPT_KEY_PREFIX))
+    except ValueError:
+        raise denied from None
+    route = request.scope.get('route')
+    if not isinstance(route, APIRoute):
+        raise denied
+
+    operation = request.method, route.path
+    if operation == ('POST', '/api/v1/app-conversations/brokered-automation'):
+        return
+    if operation == ('GET', '/api/v1/app-conversations'):
+        ids = request.query_params.getlist('ids')
+        try:
+            if len(ids) == 1 and UUID(ids[0]) == run_id:
+                return
+        except ValueError:
+            pass
+        raise denied
+    if operation == ('GET', '/api/v1/app-conversations/start-tasks'):
+        ids = request.query_params.getlist('ids')
+        if len(ids) != 1:
+            raise denied
+        try:
+            task_id = UUID(ids[0])
+        except ValueError:
+            raise denied from None
+        # Import here to keep the conversation service independent of auth
+        # initialization.
+        from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+            StoredAppConversationStartTask,
+        )
+
+        async with a_session_maker() as session:
+            task = await session.get(StoredAppConversationStartTask, task_id)
+            if task and task.created_by_user_id == user_id:
+                intent = task.request.brokered_automation
+                if intent is not None and intent.run_id == run_id:
+                    return
+        raise denied
+
+    if operation == ('GET', '/api/v1/sandboxes'):
+        ids = request.query_params.getlist('id')
+        if len(ids) != 1:
+            raise denied
+        sandbox_id = ids[0]
+    elif operation in (
+        ('DELETE', '/api/v1/sandboxes/{sandbox_id}'),
+        ('POST', '/api/v1/sandboxes/{sandbox_id}/pause'),
+    ):
+        sandbox_id = request.path_params.get('sandbox_id')
+    else:
+        raise denied
+    async with a_session_maker() as session:
+        allocation = await session.get(BrokeredSandboxAllocation, run_id)
+        if (
+            allocation is not None
+            and str(allocation.user_id) == user_id
+            and allocation.org_id == org_id
+            and sandbox_id
+            and allocation.sandbox_id == sandbox_id
+        ):
+            return
+    raise denied
 
 
 async def lock_automation_owner(session: AsyncSession, user_id: UUID) -> None:
@@ -64,6 +152,7 @@ async def authorize_attempt(user_id: UUID, org_id: UUID, run_id: UUID) -> str:
                 org_id=org_id,
                 name=_key_name(run_id),
                 expires_at=now + timedelta(minutes=10),
+                token_role=AUTOMATION_ATTEMPT_ROLE,
             )
         )
         return key
@@ -109,6 +198,7 @@ async def retire_attempt(user_id: UUID, org_id: UUID, run_id: UUID) -> None:
                     org_id=org_id,
                     name=_key_name(run_id),
                     expires_at=_RETIRED_AT,
+                    token_role=AUTOMATION_ATTEMPT_ROLE,
                 )
             )
         else:

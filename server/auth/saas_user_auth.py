@@ -33,6 +33,7 @@ from openhands.app_server.user_auth.user_auth import (
     UserAuth,
 )
 from server.auth.access_levels import (
+    AUTOMATION_ATTEMPT_ROLE,
     SANDBOXES_CONNECT,
     enforce_access_level,
     has_scope,
@@ -1636,10 +1637,24 @@ async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
                 },
             )
             return None
-        if validation_result.token_role is not None:
-            enforce_access_level(
-                request, validation_result.token_role, validation_result.key_id
+        from server.gitlab_relay.automation_attempt import (
+            enforce_attempt_scope,
+            is_automation_attempt_key,
+        )
+
+        token_role = validation_result.token_role
+        if token_role == AUTOMATION_ATTEMPT_ROLE or is_automation_attempt_key(
+            validation_result.key_name
+        ):
+            await enforce_attempt_scope(
+                request,
+                validation_result.key_name,
+                validation_result.user_id,
+                validation_result.org_id,
             )
+            token_role = AUTOMATION_ATTEMPT_ROLE
+        elif token_role is not None:
+            enforce_access_level(request, token_role, validation_result.key_id)
         # API-key auth is intentionally decoupled from the Keycloak offline
         # session: we do NOT load an offline token or refresh here. A valid API
         # key alone authenticates the request. Any provider/access token needed
@@ -1654,7 +1669,7 @@ async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
             api_key_org_id=validation_result.org_id,
             api_key_id=validation_result.key_id,
             api_key_name=validation_result.key_name,
-            api_key_token_role=validation_result.token_role,
+            api_key_token_role=token_role,
             _active_user_validated=True,
         )
     except HTTPException:

@@ -250,12 +250,15 @@ async def test_an_upstream_auth_failure_never_prompts_the_sandbox(
 async def test_a_misconfigured_egress_proxy_refuses_github(
     seams, github, monkeypatch, provider
 ):
-    github(provider)
+    broker = github(provider)
     monkeypatch.setenv('GIT_EGRESS_PROXY_URL', '')
     async with _client() as client:
         response = await _discover(client)
 
     assert response.status_code == 503
+    broker.connection.assert_not_awaited()
+    broker.mint.assert_not_awaited()
+    broker.user_token.assert_not_awaited()
     assert seams.upstream.requests == []
 
 

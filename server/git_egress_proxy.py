@@ -12,11 +12,11 @@ Settings (environment, read at call time):
   misconfigured, as is a bundle without a URL or a blank bundle.
 - ``GIT_EGRESS_PROXY_CA_BUNDLE``: optional path to a PEM bundle that is then
   the *only* trust for the TLS session inside the tunnel (for a proxy that
-  terminates and re-signs TLS). Unset: the system trust store.
+  terminates and re-signs TLS). Unset: the certifi public trust bundle.
 
 When the URL is set, the client reaches the provider only through that proxy:
-``trust_env`` is off, so ``HTTP(S)_PROXY`` / ``NO_PROXY`` / ``SSL_CERT_FILE``
-are ignored, and there is no fallback to a direct connection. Any setting that
+``trust_env`` is off and TLS uses an explicit trust file, so proxy settings
+and ``SSL_CERT_FILE`` / ``SSL_CERT_DIR`` from the environment are ignored, and there is no fallback to a direct connection. Any setting that
 does not validate raises :class:`GitEgressProxyMisconfigured`, so the caller
 fails closed. TLS to the provider is always verified (hostname and chain);
 redirects are never followed. The proxy URL can carry no credentials, path or
@@ -30,6 +30,7 @@ import ssl
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+import certifi
 import httpx
 
 PROXY_URL_ENV = 'GIT_EGRESS_PROXY_URL'
@@ -92,12 +93,12 @@ def git_egress_proxy_settings() -> GitEgressProxySettings | None:
 
 def _tls_context(ca_bundle: str | None) -> ssl.SSLContext:
     try:
-        # With ``cafile`` the context trusts exactly that bundle; without it,
-        # the system store. Hostname checking and CERT_REQUIRED stay on.
-        context = ssl.create_default_context(cafile=ca_bundle)
+        # Passing a file explicitly prevents OpenSSL from reading ambient
+        # trust settings. Hostname checking and CERT_REQUIRED stay on.
+        context = ssl.create_default_context(cafile=ca_bundle or certifi.where())
     except (OSError, ssl.SSLError) as exc:
         raise GitEgressProxyMisconfigured('ca_bundle') from exc
-    if ca_bundle is not None and not context.get_ca_certs():
+    if not context.get_ca_certs():
         raise GitEgressProxyMisconfigured('ca_bundle')
     return context
 
