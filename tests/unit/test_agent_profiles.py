@@ -1982,7 +1982,7 @@ class TestProfileSecretScope:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, _id, _revision, refs, _sandbox, _grouping = result
+        _dump, _id, _revision, refs, _sandbox, _grouping, _level = result
         assert refs == ['DATADOG_API_KEY']
 
 
@@ -2009,7 +2009,7 @@ class TestPersonalProfileLaunch:
         org, member, pid = self._personal()
         result = self._store()._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        settings, resolved_id, revision, refs, _sandbox, _grouping = result
+        settings, resolved_id, revision, refs, _sandbox, _grouping, _level = result
         assert (resolved_id, revision, refs) == (pid, 0, ['allowed'])
         assert settings['tools'] == []
         assert settings['llm']['model'] == 'gpt-4o'
