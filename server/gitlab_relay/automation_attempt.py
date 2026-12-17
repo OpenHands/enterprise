@@ -6,6 +6,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
+from pydantic import ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -77,16 +78,29 @@ async def enforce_attempt_scope(
             raise denied from None
         # Import here to keep the conversation service independent of auth
         # initialization.
+        from openhands.app_server.app_conversation.app_conversation_models import (
+            AppConversationStartRequest,
+        )
         from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
             StoredAppConversationStartTask,
         )
 
         async with a_session_maker() as session:
             task = await session.get(StoredAppConversationStartTask, task_id)
-            if task and task.created_by_user_id == user_id:
-                intent = task.request.brokered_automation
-                if intent is not None and intent.run_id == run_id:
-                    return
+        if (
+            task is None
+            or task.deleted_at is not None
+            or task.created_by_user_id != user_id
+        ):
+            raise denied
+        # The JSON column returns the stored data on reads.
+        try:
+            start = AppConversationStartRequest.model_validate(task.request)
+        except ValidationError:
+            raise denied from None
+        intent = start.brokered_automation
+        if intent is not None and intent.run_id == run_id:
+            return
         raise denied
 
     if operation == ('GET', '/api/v1/sandboxes'):

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -39,7 +40,14 @@ def scope(monkeypatch):
     allocation = SimpleNamespace(user_id=user, org_id=org, sandbox_id=sandbox)
     launch = SimpleNamespace(
         created_by_user_id=str(user),
-        request=SimpleNamespace(brokered_automation=SimpleNamespace(run_id=run)),
+        deleted_at=None,
+        request={
+            'brokered_automation': {
+                'run_id': str(run),
+                'project_id': 42,
+                'host': 'gitlab.example.com',
+            }
+        },
     )
 
     async def fetch(model, identifier):
@@ -52,7 +60,9 @@ def scope(monkeypatch):
         yield SimpleNamespace(get=AsyncMock(side_effect=fetch))
 
     monkeypatch.setattr(automation_attempt, 'a_session_maker', session)
-    return SimpleNamespace(run=run, user=str(user), org=org, sandbox=sandbox, task=task)
+    return SimpleNamespace(
+        run=run, user=str(user), org=org, sandbox=sandbox, task=task, launch=launch
+    )
 
 
 async def test_automation_attempt_scope_permits_its_run(scope):
@@ -96,3 +106,25 @@ async def test_automation_attempt_scope_rejects_unrelated_access(scope):
                 request, automation_attempt._key_name(scope.run), scope.user, scope.org
             )
         assert caught.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'deleted_at': datetime(2026, 1, 1, tzinfo=UTC)},
+        {'request': {'brokered_automation': {'run_id': 'not-a-uuid'}}},
+        {'request': None},
+    ],
+    ids=['soft-deleted', 'invalid-json', 'missing-request'],
+)
+async def test_automation_attempt_scope_rejects_unusable_start_tasks(scope, change):
+    for name, value in change.items():
+        setattr(scope.launch, name, value)
+    request = _request(
+        'GET', '/api/v1/app-conversations/start-tasks', query=f'ids={scope.task}'
+    )
+    with pytest.raises(HTTPException) as caught:
+        await automation_attempt.enforce_attempt_scope(
+            request, automation_attempt._key_name(scope.run), scope.user, scope.org
+        )
+    assert caught.value.status_code == 403
