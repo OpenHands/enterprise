@@ -270,7 +270,9 @@ def _sanitize_changes(
     value_fields = _VALUE_FIELDS.get(target_type, frozenset())
     return [
         {'field': change['field'], 'old': change.get('old'), 'new': change.get('new')}
-        if change['field'] in value_fields
+        # A change that only names its field, as when the value from before
+        # the change could not be read, stays that way.
+        if change['field'] in value_fields and change.keys() & {'old', 'new'}
         else {'field': change['field']}
         for change in changes
     ]
