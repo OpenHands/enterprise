@@ -1115,7 +1115,7 @@ def _resume_user_context():
 
 
 async def _resume(user_context, sandbox_service=None):
-    from unittest.mock import MagicMock
+    import asyncio
 
     if sandbox_service is None:
         # Not a SandboxService: its success counts as a pod change.
@@ -1123,8 +1123,11 @@ async def _resume(user_context, sandbox_service=None):
         sandbox_service.resume_sandbox.return_value = True
 
     def create_task(coroutine):
+        # A finished restoration: a pod-changing resume waits for it.
         coroutine.close()
-        return MagicMock()
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        return future
 
     with (
         patch.object(
@@ -1268,7 +1271,9 @@ async def test_concurrent_resumes_revoke_and_reissue_once(beta_on):
 
     def create_task(coroutine):
         coroutine.close()
-        return Mock()
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        return future
 
     with (
         patch.object(
