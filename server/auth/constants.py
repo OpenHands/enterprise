@@ -72,6 +72,19 @@ JIRA_DC_CLIENT_ID = os.getenv('JIRA_DC_CLIENT_ID', '').strip()
 JIRA_DC_CLIENT_SECRET = os.getenv('JIRA_DC_CLIENT_SECRET', '').strip()
 JIRA_DC_BASE_URL = os.getenv('JIRA_DC_BASE_URL', '').strip()
 JIRA_DC_ENABLE_OAUTH = os.getenv('JIRA_DC_ENABLE_OAUTH', '1') in ('1', 'true')
+# Jira email domains that are aliases of the domain on users' OpenHands
+# accounts, as comma-separated alias=primary pairs
+# (one.example.com=example.com). A Jira email that matches no account is
+# looked up again at the primary domain. Empty by default: addresses must
+# match exactly.
+JIRA_DC_EMAIL_DOMAIN_ALIASES = {
+    alias.strip().lstrip('@').lower(): primary.strip().lstrip('@').lower()
+    for alias, _, primary in (
+        pair.partition('=')
+        for pair in os.getenv('JIRA_DC_EMAIL_DOMAIN_ALIASES', '').split(',')
+    )
+    if alias.strip() and primary.strip()
+}
 JIRA_DC_SERVICE_ACCOUNT_EMAIL = os.getenv('JIRA_DC_SERVICE_ACCOUNT_EMAIL', '').strip()
 JIRA_DC_SERVICE_ACCOUNT_PAT = os.getenv('JIRA_DC_SERVICE_ACCOUNT_PAT', '').strip()
 # Timeout (s) for server-side calls to Jira DC; configurable for slow on-prem.

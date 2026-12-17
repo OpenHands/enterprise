@@ -209,6 +209,109 @@ class TestAuthenticateUser:
         assert user_auth is None
         jira_dc_manager.integration_store.get_or_create_active_email_link.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_authenticate_user_email_mode_matches_alias_domain(
+        self,
+        jira_dc_manager,
+        mock_token_manager,
+        sample_jira_dc_user,
+        sample_user_auth,
+    ):
+        """A Jira email on an alias domain resolves to the account on the
+        primary domain."""
+        accounts = {'user@company.com': 'test_keycloak_id'}
+        mock_token_manager.get_user_id_from_user_email.side_effect = (
+            lambda email: accounts.get(email.lower())
+        )
+        jira_dc_manager.integration_store.get_active_user_by_keycloak_id_and_workspace = AsyncMock(
+            return_value=sample_jira_dc_user
+        )
+
+        with (
+            patch('integrations.jira_dc.jira_dc_manager.JIRA_DC_ENABLE_OAUTH', False),
+            patch(
+                'integrations.jira_dc.jira_dc_manager.JIRA_DC_EMAIL_DOMAIN_ALIASES',
+                {'one.company.com': 'company.com'},
+            ),
+            patch(
+                'integrations.jira_dc.jira_dc_manager.get_user_auth_from_keycloak_id',
+                return_value=sample_user_auth,
+            ),
+        ):
+            jira_dc_user, user_auth = await jira_dc_manager.authenticate_user(
+                'User@One.Company.com', 'real_jira_key_from_webhook', 1
+            )
+
+        assert jira_dc_user == sample_jira_dc_user
+        assert user_auth == sample_user_auth
+        jira_dc_manager.integration_store.get_active_user_by_keycloak_id_and_workspace.assert_called_once_with(
+            'test_keycloak_id', 1
+        )
+
+    @pytest.mark.asyncio
+    async def test_authenticate_user_email_mode_prefers_exact_address_over_alias(
+        self,
+        jira_dc_manager,
+        mock_token_manager,
+        sample_jira_dc_user,
+        sample_user_auth,
+    ):
+        """An account on the Jira email itself wins over one on the primary
+        domain."""
+        accounts = {
+            'user@one.company.com': 'alias_domain_account',
+            'user@company.com': 'primary_domain_account',
+        }
+        mock_token_manager.get_user_id_from_user_email.side_effect = (
+            lambda email: accounts.get(email.lower())
+        )
+        jira_dc_manager.integration_store.get_active_user_by_keycloak_id_and_workspace = AsyncMock(
+            return_value=sample_jira_dc_user
+        )
+
+        with (
+            patch('integrations.jira_dc.jira_dc_manager.JIRA_DC_ENABLE_OAUTH', False),
+            patch(
+                'integrations.jira_dc.jira_dc_manager.JIRA_DC_EMAIL_DOMAIN_ALIASES',
+                {'one.company.com': 'company.com'},
+            ),
+            patch(
+                'integrations.jira_dc.jira_dc_manager.get_user_auth_from_keycloak_id',
+                return_value=sample_user_auth,
+            ),
+        ):
+            await jira_dc_manager.authenticate_user(
+                'user@one.company.com', 'real_jira_key_from_webhook', 1
+            )
+
+        jira_dc_manager.integration_store.get_active_user_by_keycloak_id_and_workspace.assert_called_once_with(
+            'alias_domain_account', 1
+        )
+
+    @pytest.mark.asyncio
+    async def test_authenticate_user_email_mode_does_not_match_unlisted_domain(
+        self, jira_dc_manager, mock_token_manager
+    ):
+        """Only a configured alias domain is matched on the primary domain."""
+        accounts = {'user@company.com': 'test_keycloak_id'}
+        mock_token_manager.get_user_id_from_user_email.side_effect = (
+            lambda email: accounts.get(email.lower())
+        )
+
+        with (
+            patch('integrations.jira_dc.jira_dc_manager.JIRA_DC_ENABLE_OAUTH', False),
+            patch(
+                'integrations.jira_dc.jira_dc_manager.JIRA_DC_EMAIL_DOMAIN_ALIASES',
+                {'one.company.com': 'company.com'},
+            ),
+        ):
+            jira_dc_user, user_auth = await jira_dc_manager.authenticate_user(
+                'user@other.com', 'real_jira_key_from_webhook', 1
+            )
+
+        assert jira_dc_user is None
+        assert user_auth is None
+
 
 class TestGetRepositories:
     """Test repository retrieval functionality."""
@@ -1123,6 +1226,44 @@ class TestReceiveMessage:
         jira_dc_manager._send_error_comment.assert_called_once()
         sent_msg = jira_dc_manager._send_error_comment.call_args.args[1]
         assert 'linked' in sent_msg.lower()
+
+    @pytest.mark.asyncio
+    async def test_receive_message_alias_domain_account_not_linked_sends_link_message(
+        self,
+        jira_dc_manager,
+        mock_token_manager,
+        sample_comment_webhook_payload,
+        sample_jira_dc_workspace,
+    ):
+        """An account found through an alias domain is asked to link it, not
+        to sign up."""
+        sample_comment_webhook_payload['comment']['author']['emailAddress'] = (
+            'user@one.company.com'
+        )
+        jira_dc_manager.integration_store.get_workspace_by_name.return_value = (
+            sample_jira_dc_workspace
+        )
+        jira_dc_manager.authenticate_user = AsyncMock(return_value=(None, None))
+        jira_dc_manager._send_error_comment = AsyncMock()
+        accounts = {'user@company.com': 'kc-user-123'}
+        mock_token_manager.get_user_id_from_user_email.side_effect = (
+            lambda email: accounts.get(email.lower())
+        )
+
+        message = Message(
+            source=SourceType.JIRA_DC,
+            message={'payload': sample_comment_webhook_payload},
+        )
+        with patch(
+            'integrations.jira_dc.jira_dc_manager.JIRA_DC_EMAIL_DOMAIN_ALIASES',
+            {'one.company.com': 'company.com'},
+        ):
+            await jira_dc_manager.receive_message(message)
+
+        jira_dc_manager._send_error_comment.assert_called_once()
+        sent_msg = jira_dc_manager._send_error_comment.call_args.args[1]
+        assert 'linked' in sent_msg.lower()
+        assert "haven't created an OpenHands account" not in sent_msg
 
     @pytest.mark.asyncio
     async def test_receive_message_get_issue_details_failed(
