@@ -70,19 +70,34 @@ class AuditEventStore:
     """Every method opens its own session and commits what it changes."""
 
     @staticmethod
-    async def insert(event: dict[str, Any]) -> None:
-        """Add one event, keyed by column name.
+    async def insert(event: dict[str, Any]) -> bool:
+        """Add one event, keyed by column name, and tell whether it was added.
 
-        A second insert with the same ``event_id`` is ignored, so recording
-        the same change twice leaves one row.
+        A second insert with the same ``event_id`` is ignored and returns
+        ``False``, so recording the same change twice leaves one row.
         """
         async with a_session_maker() as session:
-            await session.execute(
+            added = await session.scalar(
                 pg_insert(AuditEvent)
                 .values(**event)
                 .on_conflict_do_nothing(index_elements=['event_id'])
+                .returning(AuditEvent.id)
             )
             await session.commit()
+        return added is not None
+
+    @staticmethod
+    async def latest_occurred_at(source: str, since: datetime) -> datetime | None:
+        """When the newest event from ``source`` happened, looking back no
+        further than ``since``. ``None`` when there is none.
+        """
+        async with a_session_maker() as session:
+            return await session.scalar(
+                select(AuditEvent.occurred_at)
+                .where(AuditEvent.source == source, AuditEvent.occurred_at >= since)
+                .order_by(AuditEvent.occurred_at.desc())
+                .limit(1)
+            )
 
     @staticmethod
     async def list_for_org(
