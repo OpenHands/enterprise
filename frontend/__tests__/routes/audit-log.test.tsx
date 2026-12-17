@@ -605,6 +605,23 @@ describe("Audit log route", () => {
     await waitFor(() => expect(requestedFilters.at(-1)).toEqual(filters));
   });
 
+  it.each([
+    ["AUDIT_LOG$CATEGORY_USER", "user"],
+    ["AUDIT_LOG$CATEGORY_AUTH_PROVIDER", "auth_provider"],
+    ["AUDIT_LOG$CATEGORY_FEATURE_FLAG", "feature_flag"],
+  ])("narrows the list to the %s category", async (option, category) => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await pickFilter(user, "category", option);
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual({ category }));
+  });
+
   it("narrows the list to one member of the organization", async () => {
     // Arrange
     const requestedFilters = serveEvents([auditEvent()]);
