@@ -521,6 +521,8 @@ async def test_a_saved_license_that_cannot_be_read_does_not_block_a_new_one(
     assert saved.status_code == 200
     assert _identity(saved.json())['kind'] == 'key'
     audit_log.assert_awaited_once()
+    # No old kind: an empty one would read as an install with no license.
+    assert audit_log.await_args.kwargs['changes'] == [{'field': 'license_key'}]
 
 
 @pytest.mark.usefixtures('super_admin')

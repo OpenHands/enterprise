@@ -258,9 +258,9 @@ async def refresh_license(
     return await _configured_license(fresh=True)
 
 
-def _license_kind(config: LicenseConfig | None) -> str | None:
+def _license_kind(config: LicenseConfig) -> str | None:
     """``key`` or ``offline``, or ``None`` without a license."""
-    if config is None or not config.configured:
+    if not config.configured:
         return None
     return 'offline' if config.offline or config.license_key is None else 'key'
 
@@ -303,7 +303,8 @@ async def save_license(
             ) from e
 
     # Read for the audit log only: a saved license that can no longer be
-    # read must not block saving a new one.
+    # read must not block saving a new one. The environment has no license
+    # (refused above), so this is the license saved before.
     previous = await audit_snapshot(load_license_config())
     await InstanceSettingsStore.save_license(
         license_key=license_key, offline_license=offline_license
@@ -322,10 +323,16 @@ async def save_license(
         target_id='license',
         target_name='License',
         changes=[
-            *field_changes(
-                TARGET_LICENSE,
-                {'kind': _license_kind(previous)},
-                {'kind': 'key' if license_key is not None else 'offline'},
+            # Without the license as it was, the kind is not compared: an
+            # empty old kind would read as an install that had no license.
+            *(
+                field_changes(
+                    TARGET_LICENSE,
+                    {'kind': _license_kind(previous)},
+                    {'kind': 'key' if license_key is not None else 'offline'},
+                )
+                if previous is not None
+                else []
             ),
             # The license itself is listed by name only.
             {'field': 'license_key' if license_key is not None else 'offline_license'},

@@ -130,10 +130,8 @@ async def _after_flag_change(key: str, response: Response | None = None) -> None
         )
 
 
-def _flag_values(flag) -> dict[str, Any] | None:
+def _flag_values(flag) -> dict[str, Any]:
     """The settings of a flag that an audit event compares."""
-    if flag is None:
-        return None
     return {'description': flag.description, 'enabled': flag.enabled}
 
 
@@ -253,7 +251,7 @@ async def update_flag(
     user_id: str = Depends(require_permission(Permission.MANAGE_FEATURE_FLAGS)),
 ) -> FlagModel:
     """Update a flag's description and/or enabled state."""
-    previous = _flag_values(await audit_snapshot(FeatureFlagStore.get_flag(key)))
+    previous = await audit_snapshot(FeatureFlagStore.get_flag(key))
     updated = await FeatureFlagStore.update_flag(
         key=key, description=body.description, enabled=body.enabled
     )
@@ -263,7 +261,15 @@ async def update_flag(
         )
     feature_flag_service.invalidate(key)
     await _after_flag_change(key, response)
-    changes = field_changes(TARGET_FEATURE_FLAG, previous, _flag_values(updated))
+    if previous is None:
+        # The flag as it was could not be read: name what the request set.
+        changes = [
+            {'field': field} for field in sorted(body.model_dump(exclude_none=True))
+        ]
+    else:
+        changes = field_changes(
+            TARGET_FEATURE_FLAG, _flag_values(previous), _flag_values(updated)
+        )
     if changes:
         await _audit(request, user_id, FEATURE_FLAG_UPDATED, key, changes)
     return await _flag_to_model(key)
@@ -334,7 +340,7 @@ async def delete_rule(
 ) -> FlagModel:
     """Remove a targeting rule from a flag."""
     rules = await audit_snapshot(FeatureFlagStore.list_rules(key))
-    deleted = await FeatureFlagStore.delete_rule(rule_id)
+    deleted = await FeatureFlagStore.delete_rule(rule_id, flag_key=key)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail='Rule not found'

@@ -947,7 +947,10 @@ async def idp_signup(
     if user.role_id is not None and (
         existing is None or existing.role_id != user.role_id
     ):
-        # The first user of an install, or a claimed account, became super admin.
+        # Sign-up only succeeds while no Super Admin has a password, so this
+        # account bootstraps the install. Whether the role came from being the
+        # first user, from SUPER_ADMIN_EMAILS or from claiming the account, it
+        # is recorded, unless the account already held it.
         await _record_account_event(
             request, SUPER_ADMIN_GRANTED, CATEGORY_INSTANCE, user
         )

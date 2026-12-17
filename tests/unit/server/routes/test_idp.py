@@ -987,12 +987,22 @@ class TestIdpSignup:
         # Assert: the completed login records the password with the sign-in.
         assert mock_complete.call_args.kwargs['password_set'] is True
 
-    def test_a_new_first_admin_is_recorded_in_the_audit_log(self, client):
-        # Arrange: the first user of an install is created with the super role.
+    @pytest.mark.parametrize(
+        'super_admin_emails',
+        [frozenset(), frozenset({'dev@example.com'})],
+        ids=['first_user', 'listed_in_super_admin_emails'],
+    )
+    def test_a_new_first_admin_is_recorded_in_the_audit_log(
+        self, client, super_admin_emails
+    ):
+        # Arrange: the first user of an install, or a user listed in
+        # SUPER_ADMIN_EMAILS, is created with the super role.
         user = _mock_user(user_id=derive_idp_user_id('dev@example.com'))
         user.role_id = 2
         with (
             _available(has_password_super_admin=False),
+            patch('server.routes.idp.SUPER_ADMIN_EMAILS', super_admin_emails),
+            patch('storage.user_store.SUPER_ADMIN_EMAILS', super_admin_emails),
             patch(
                 'server.routes.idp.UserStore.get_user_by_id',
                 new_callable=AsyncMock,

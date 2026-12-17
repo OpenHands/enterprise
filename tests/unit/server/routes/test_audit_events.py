@@ -72,10 +72,12 @@ from server.services.org_budget_service import (
 from storage.audit_event import AuditEvent
 from storage.audit_event_store import AuditEventStore
 from storage.auth_provider_user_store import AuthProviderUserStore
+from storage.feature_flag_store import FeatureFlagStore
 from storage.org_app_settings_store import OrgAppSettingsStore
 from storage.org_invitation_store import OrgInvitationStore
 from storage.org_member import OrgMember
 from storage.org_secrets_store import OrgSecretsStore
+from storage.org_store import OrgStore
 from storage.role import Role
 from storage.saas_settings_store import ManagedLlmKeyRotation, ManagedLlmKeyStatus
 
@@ -2943,6 +2945,19 @@ def _add_provider(instance, **details):
     return f'{PROVIDERS_URL}/{response.json()["id"]}'
 
 
+def _fail_first_read(monkeypatch, store, name):
+    """Make the store read ``name`` fail once, as a lost database connection would."""
+    read = getattr(store, name)
+    failures = [RuntimeError('database unavailable')]
+
+    async def read_once_failing(*args, **kwargs):
+        if failures:
+            raise failures.pop()
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(store, name, read_once_failing)
+
+
 @pytest.mark.asyncio
 async def test_disabling_a_user_records_who_did_it_and_from_where(instance):
     # Act
@@ -3076,6 +3091,25 @@ async def test_setting_the_status_an_org_already_has_records_nothing(instance):
     # Assert
     assert response.status_code == 200
     assert await _stored_events(instance) == []
+
+
+@pytest.mark.asyncio
+async def test_a_status_change_whose_old_status_cannot_be_read_names_the_field(
+    instance, monkeypatch
+):
+    # Arrange: the org cannot be read before the change.
+    _fail_first_read(monkeypatch, OrgStore, 'get_org_by_id')
+
+    # Act
+    response = instance.client.patch(
+        f'/api/admin/organizations/{instance.org.id}', json={'status': 'suspended'}
+    )
+
+    # Assert: no old value, since an empty one would be wrong.
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_org_events(instance, instance.org.id)
+    assert event.action == 'org.status_changed'
+    assert event.changes == [{'field': 'status'}]
 
 
 @pytest.mark.asyncio
@@ -3331,6 +3365,26 @@ async def test_saving_a_feature_flag_unchanged_records_nothing(instance):
 
 
 @pytest.mark.asyncio
+async def test_a_flag_change_whose_old_value_cannot_be_read_names_the_field(
+    instance, monkeypatch
+):
+    # Arrange: the flag cannot be read before the change.
+    instance.client.post(FLAGS_URL, json={'key': 'ENABLE_FACTORIES'})
+    _fail_first_read(monkeypatch, FeatureFlagStore, 'get_flag')
+
+    # Act
+    response = instance.client.patch(
+        f'{FLAGS_URL}/ENABLE_FACTORIES', json={'enabled': True}
+    )
+
+    # Assert: no old value, since an empty one would be wrong.
+    assert response.status_code == 200, response.text
+    updated = (await _events_in_order(instance))[-1]
+    assert updated.action == 'instance.feature_flag.updated'
+    assert updated.changes == [{'field': 'enabled'}]
+
+
+@pytest.mark.asyncio
 async def test_adding_and_removing_a_feature_flag_rule_are_recorded(instance):
     # Arrange
     instance.client.post(FLAGS_URL, json={'key': 'ENABLE_FACTORIES'})
@@ -3351,6 +3405,25 @@ async def test_adding_and_removing_a_feature_flag_rule_are_recorded(instance):
     org_id = {'field': 'org_id', 'old': None, 'new': str(instance.org.id)}
     assert org_id in added_event.changes
     assert {**org_id, 'old': org_id['new'], 'new': None} in removed_event.changes
+
+
+@pytest.mark.asyncio
+async def test_a_rule_of_another_flag_is_not_removed_through_this_flag(instance):
+    # Arrange
+    for key in ('ENABLE_FACTORIES', 'ENABLE_REPORTS'):
+        instance.client.post(FLAGS_URL, json={'key': key})
+    added = instance.client.post(
+        f'{FLAGS_URL}/ENABLE_REPORTS/rules', json={'effect': 'include'}
+    )
+    rule_id = added.json()['rules'][0]['id']
+
+    # Act
+    removed = instance.client.delete(f'{FLAGS_URL}/ENABLE_FACTORIES/rules/{rule_id}')
+
+    # Assert: the rule stays on its flag, and no removal is recorded.
+    assert removed.status_code == 404
+    assert instance.client.get(f'{FLAGS_URL}/ENABLE_REPORTS').json()['rules']
+    assert 'instance.feature_flag.rule.removed' not in await _actions_in_order(instance)
 
 
 @pytest.mark.asyncio

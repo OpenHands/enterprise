@@ -412,7 +412,6 @@ async def update_admin_organization_status(
         )
 
     previous = await audit_snapshot(OrgStore.get_org_by_id(org_id))
-    previous_status = _org_status(previous) if previous else None
     try:
         org = await OrgStore.set_org_status(org_id, body.status)
     except ValueError as exc:
@@ -426,7 +425,16 @@ async def update_admin_organization_status(
         )
 
     member_count = await OrgMemberStore.get_org_members_count(org_id)
-    if previous_status != _org_status(org):
+    if previous is None:
+        # The organization as it was could not be read: name the status only.
+        changes = [{'field': 'status'}]
+    else:
+        changes = field_changes(
+            TARGET_ORG,
+            {'status': _org_status(previous)},
+            {'status': _org_status(org)},
+        )
+    if changes:
         await record_audit_event(
             request,
             user_id=caller_user_id,
@@ -436,9 +444,7 @@ async def update_admin_organization_status(
             target_type=TARGET_ORG,
             target_id=str(org_id),
             target_name=org.name,
-            changes=[
-                {'field': 'status', 'old': previous_status, 'new': _org_status(org)}
-            ],
+            changes=changes,
         )
     logger.info(
         'admin:organizations:status',
