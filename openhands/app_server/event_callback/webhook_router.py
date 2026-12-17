@@ -567,6 +567,13 @@ async def on_conversation_update(
             app_conversation_info, preserve_title=True
         )
 
+    if agent.agent_kind != 'acp':
+        from server.services.free_model_conversation_limit import (
+            schedule_record_conversation,
+        )
+
+        schedule_record_conversation(conversation_info.id, sandbox_record, agent.llm)
+
     # Register SetTitleCallbackProcessor for new conversations created via webhook.
     # This enables auto-titling for conversations created directly on the agent-server
     # (e.g., automation runs) that notify the app-server via webhook.

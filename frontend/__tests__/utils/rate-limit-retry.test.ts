@@ -24,6 +24,16 @@ describe("rate limit retry helpers", () => {
     expect(isRateLimitError(createAxiosError(500))).toBe(false);
   });
 
+  it.each([
+    "daily_sandbox_limit_reached",
+    "daily_free_model_conversation_limit_reached",
+  ])("does not retry a 429 with daily limit code %s", (code) => {
+    const error = {
+      response: { status: 429, data: { detail: { code } } },
+    } as unknown as AxiosError;
+    expect(isRateLimitError(error)).toBe(false);
+  });
+
   it("uses AxiosHeaders get() before falling back to enumerable headers", () => {
     const headers = {
       "retry-after": "5",

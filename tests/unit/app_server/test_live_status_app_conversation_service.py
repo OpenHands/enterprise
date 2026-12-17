@@ -3552,6 +3552,38 @@ class TestLiveStatusAppConversationService:
         self.mock_app_conversation_start_task_service.save_app_conversation_start_task.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_start_app_conversation_is_refused_past_the_free_model_limit(
+        self,
+    ):
+        """The launch LLM is checked against the limit before anything is saved."""
+        from server.services.free_model_conversation_limit import (
+            DailyFreeModelConversationLimitReached,
+        )
+
+        self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
+        self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
+        check = AsyncMock(side_effect=DailyFreeModelConversationLimitReached(3, 3))
+        self.service._wait_for_sandbox_start = Mock()
+        request = AppConversationStartRequest(llm_model='openhands/deepseek-v4.1-flash')
+
+        with (
+            patch(
+                'server.services.free_model_conversation_limit.check_can_start', check
+            ),
+            pytest.raises(DailyFreeModelConversationLimitReached) as exc_info,
+        ):
+            async for _ in self.service.start_app_conversation(request):
+                pass
+
+        assert exc_info.value.status_code == 429
+        user_id, user_context, llm = check.await_args.args
+        assert user_id == 'test_user_123'
+        assert user_context is self.mock_user_context
+        assert llm.model == 'openhands/deepseek-v4.1-flash'
+        self.mock_app_conversation_start_task_service.save_app_conversation_start_task.assert_not_called()
+        self.service._wait_for_sandbox_start.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_start_app_conversation_defaults_trigger_on_first_task(self):
         """The start task already carries the defaulted trigger."""
         self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')

@@ -1249,6 +1249,15 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             agent_settings = agent_settings.model_copy(update={'llm': default_llm})
             user = user.model_copy(update={'agent_settings': agent_settings})
 
+        if isinstance(agent_settings, OpenHandsAgentSettings):
+            from server.services.free_model_conversation_limit import check_can_start
+
+            await check_can_start(
+                user_id,
+                self.user_context,
+                self._configure_llm(user, request.llm_model),
+            )
+
         # Org Model Router "Run on first message": the launch carries the
         # router only when the org activated one (SaasSettingsStore inlines
         # it). An explicit per-launch LLM pick is a stronger signal than the
