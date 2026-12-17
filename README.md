@@ -86,6 +86,17 @@ To run other published versions, set any of these (shell or `.env`):
 | `AUTOMATION_IMAGE` | `ghcr.io/openhands/automation:<version>` | `ghcr.io/openhands/automation:main` |
 | `AGENT_CANVAS_IMAGE` | `ghcr.io/openhands/agent-canvas:<version>` | `ghcr.io/openhands/agent-canvas:main` |
 
+To send the automation service's heavy read-only queries to a PostgreSQL read replica instead of the bundled database, set these (shell or `.env`). The replica is optional: leave `AUTOMATION_READ_DB_HOST` unset and everything uses the primary. The automation image must be 1.41.1 or later.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `AUTOMATION_READ_DB_HOST` | unset | Replica host. Setting it turns the replica on. |
+| `AUTOMATION_READ_DB_PORT` | `5432` | |
+| `AUTOMATION_READ_DB_NAME` | primary's | Database name on the replica. |
+| `AUTOMATION_READ_DB_USER` | primary's | Use a read-only role. Compose does not create it. |
+| `AUTOMATION_READ_DB_PASS` | primary's | |
+| `AUTOMATION_READ_DB_SSL_MODE` | primary's | `disable`, `prefer` or `require`. |
+
 For moving tags such as `main`, add `--pull always` to `docker compose up`. After upgrading from an older checkout, run `docker compose down` first so the proxy picks up the new routing.
 
 #### Use Podman instead of Docker
