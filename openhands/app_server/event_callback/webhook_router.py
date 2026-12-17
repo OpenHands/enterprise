@@ -61,6 +61,9 @@ from openhands.app_server.event_callback.sql_event_callback_service import (
     invoke_callback,
 )
 from openhands.app_server.integrations.provider import ProviderType
+from openhands.app_server.integrations.service_types import (
+    MissingProviderTokenError,
+)
 from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.services.injector import InjectorState
@@ -1103,6 +1106,8 @@ async def get_secret(
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     except (InvalidTokenError, SessionExpiredError) as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
+    except MissingProviderTokenError:
+        raise HTTPException(404, 'No such provider')
 
 
 class MCPOAuthStateUpdate(BaseModel):
