@@ -39,7 +39,7 @@ import {
 } from "#/utils/custom-toast-handlers";
 import { formControlBackNavButtonClassName } from "#/utils/form-control-classes";
 import { parseMcpConfig } from "#/utils/mcp-config";
-import { getAvailableApiKeyAccessLevels } from "#/utils/org/permission-checks";
+import { getAvailableSandboxPermissionLevels } from "#/utils/org/permission-checks";
 import {
   orgMcpServerDescription,
   toOrgMcpServerView,
@@ -141,9 +141,7 @@ export function AgentProfilesView() {
   // Only the SaaS server issues sandbox credentials a level can narrow.
   const sandboxPermissionLevels =
     config?.app_mode === "saas"
-      ? getAvailableApiKeyAccessLevels(me?.permissions ?? []).filter(
-          (level) => level !== "full_access",
-        )
+      ? getAvailableSandboxPermissionLevels(me?.permissions ?? [])
       : undefined;
   // Same query as the ACP credential form, so the list is fetched once.
   const secretsQuery = useSearchSecrets();
