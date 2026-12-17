@@ -30,6 +30,7 @@ const CATEGORY_LABELS: Record<string, I18nKey> = {
   user: I18nKey.AUDIT_LOG$CATEGORY_USER,
   auth_provider: I18nKey.AUDIT_LOG$CATEGORY_AUTH_PROVIDER,
   feature_flag: I18nKey.AUDIT_LOG$CATEGORY_FEATURE_FLAG,
+  automation: I18nKey.AUDIT_LOG$CATEGORY_AUTOMATION,
 };
 
 const OUTCOME_LABELS: Record<string, I18nKey> = {

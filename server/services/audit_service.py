@@ -12,6 +12,10 @@ routes that handle one record through ``record_member_joined``,
 the sign-in itself through ``record_auth_event`` and ``record_sign_in_refused``.
 A sign-out is recorded through ``record_sign_out``.
 
+Another service reports a change it made through
+``POST /api/service/audit-events``, which records it with
+``record_service_audit_event``. The ``source`` of that event names the service.
+
 No secret value is written to an event. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
 recorded by name. An attempt is recorded from the route path alone, never from
@@ -40,7 +44,7 @@ from storage.audit_event_store import AuditEventStore
 from storage.database import a_session_maker
 from storage.org_store import OrgStore
 from storage.role_store import RoleStore
-from storage.user import User
+from storage.user import ACCOUNT_TYPE_SERVICE, User
 
 if TYPE_CHECKING:
     from storage.org import Org
@@ -453,6 +457,76 @@ def audit_attempt(
             raise
 
     return dependency
+
+
+async def record_service_audit_event(
+    *,
+    source: str,
+    event_id: UUID,
+    occurred_at: datetime,
+    org_id: UUID,
+    action: str,
+    category: str,
+    actor_user_id: UUID | None,
+    actor_type: str | None,
+    target_type: str,
+    target_id: str,
+    target_name: str | None,
+    changes: list[dict[str, Any]],
+) -> None:
+    """Record a change in ``org_id`` that the service ``source`` made and reported.
+
+    The actor is ``actor_user_id``: the email address, the role in ``org_id``
+    and whether it is a service account are read here. A change that no user
+    made has ``actor_type`` instead, and no actor. The event has no IP address
+    and no browser: the request comes from the service, not from the actor.
+
+    Unlike ``record_audit_event`` this raises when the event cannot be
+    written, so the service keeps the event and sends it again. An
+    ``event_id`` that is already recorded is ignored.
+    """
+    actor_email: str | None = None
+    actor_role: str | None = None
+    if actor_user_id:
+        actor_type = 'user'
+        async with a_session_maker() as session:
+            user = await session.get(User, actor_user_id)
+        # A user who was deleted since the change has no row to read.
+        if user:
+            if user.account_type == ACCOUNT_TYPE_SERVICE:
+                actor_type = 'service_account'
+            actor_email = user.email
+            role = await get_user_org_role(str(actor_user_id), org_id)
+            if role:
+                actor_role = role.name
+            elif await is_instance_super_admin(str(actor_user_id)):
+                actor_role = ACTOR_ROLE_SUPER_ADMIN
+    org = await OrgStore.get_org_by_id(org_id)
+    event: dict[str, Any] = {
+        'event_id': event_id,
+        'occurred_at': occurred_at,
+        'action': action,
+        'category': category,
+        'outcome': 'success',
+        'org_id': org_id,
+        'org_name': org.name if org else None,
+        'actor_type': actor_type,
+        'actor_user_id': actor_user_id,
+        'actor_email': actor_email,
+        'actor_role': actor_role,
+        'auth_method': None,
+        'target_type': target_type,
+        'target_id': target_id,
+        'target_name': target_name,
+        'changes': _sanitize_changes(target_type, changes),
+        'metadata': {},
+        'ip': None,
+        'user_agent': None,
+        'request_id': request_id_var.get(),
+        'source': source,
+    }
+    audit_logger.info('audit_event', extra={'log_type': 'audit', **event})
+    await AuditEventStore.insert(event)
 
 
 async def record_api_key_created(

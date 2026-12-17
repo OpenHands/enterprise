@@ -274,6 +274,10 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
         'POST',
         '/api/service/users/{user_id}/orgs/{org_id}/secret-lookups',
     ): 'automations service route, authenticated by the service key',
+    (
+        'POST',
+        '/api/service/audit-events',
+    ): 'automations service route, authenticated by the service key',
     ('POST', '/integration/gitlab/reinstall-webhook'): _PROVIDER,
     ('POST', '/integration/jira/workspaces/unlink'): _PROVIDER,
     ('POST', '/integration/jira-dc/workspaces/status'): _PROVIDER,
