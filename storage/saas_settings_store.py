@@ -140,6 +140,7 @@ class ResolvedAgentProfile(NamedTuple):
     secret_refs: list[str] | None
     sandbox_spec_id: str | None
     sandbox_grouping_strategy: SandboxGroupingStrategy | None
+    sandbox_permission_level: str | None
 
 
 def managed_llm_key_config_from_model(
@@ -416,6 +417,7 @@ class SaasSettingsStore(SettingsStore):
                 if grouping_strategy in SandboxGroupingStrategy
                 else None
             ),
+            profile.sandbox_permission_level,
         )
 
     @staticmethod
@@ -831,6 +833,9 @@ class SaasSettingsStore(SettingsStore):
                 )
                 kwargs['active_agent_profile_sandbox_grouping_strategy'] = (
                     resolved.sandbox_grouping_strategy
+                )
+                kwargs['active_agent_profile_sandbox_permission_level'] = (
+                    resolved.sandbox_permission_level
                 )
                 # Which collection the launched profile came from, read by
                 # conversation-start's secrets setup: an org-scoped profile

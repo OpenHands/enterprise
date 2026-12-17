@@ -236,6 +236,7 @@ async def start_sandbox_with_agent_profile(
         spec_id=user.active_agent_profile_sandbox_spec_id,
         grouping_strategy=user.active_agent_profile_sandbox_grouping_strategy,
         profile_id=launched,
+        permission_level=user.active_agent_profile_sandbox_permission_level,
     )
     shared = (
         request.allow_shared_sandbox

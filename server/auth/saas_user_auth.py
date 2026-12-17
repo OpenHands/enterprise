@@ -16,11 +16,12 @@ from tenacity import (
 
 from openhands.app_server.integrations.provider import (
     PROVIDER_TOKEN_TYPE,
-    CustomSecret,
     ProviderToken,
     ProviderType,
 )
+from openhands.app_server.sandbox.sandbox_jwt import FULL_ACCESS, looks_like_sandbox_jwt
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo
+from openhands.app_server.sandbox.session_auth import validate_agent_jwt
 from openhands.app_server.secrets.secrets_models import Secrets
 from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.settings.provider_connections import ProviderConnections
@@ -182,6 +183,8 @@ class SaasUserAuth(UserAuth):
     api_key_org_id: UUID | None = None  # Org bound to the API key used for auth
     api_key_id: int | None = None
     api_key_name: str | None = None
+    # Set when authenticated with the agent token of a sandbox.
+    sandbox_id: str | None = None
     # Access level of the API key; None means full access.
     api_key_token_role: str | None = None
     # Organization context fields - populated lazily via get_org_info()
@@ -643,19 +646,6 @@ class SaasUserAuth(UserAuth):
             return user_secrets
         secrets_store = await self.get_secrets_store()
         user_secrets = await secrets_store.load()
-
-        # Inject OPENHANDS_API_KEY (system-level, lazily generated)
-        openhands_api_key = await self._get_openhands_api_key()
-        if openhands_api_key:
-            custom_secrets = dict(user_secrets.custom_secrets) if user_secrets else {}
-            custom_secrets['OPENHANDS_API_KEY'] = CustomSecret(
-                secret=SecretStr(openhands_api_key),
-                description='OpenHands Cloud API Key for automations and integrations (system-managed)',
-            )
-            user_secrets = Secrets(
-                custom_secrets=custom_secrets,
-                provider_tokens=user_secrets.provider_tokens if user_secrets else {},
-            )
 
         self._secrets = user_secrets
         return user_secrets
@@ -1323,29 +1313,6 @@ class SaasUserAuth(UserAuth):
             )
         return mcp_api_key
 
-    async def _get_openhands_api_key(self) -> str:
-        """Get or create the user's OPENHANDS_API_KEY (system-level, non-deletable).
-
-        This key is automatically generated on first access and stored as a system
-        key that users cannot delete or modify. It is used for automations and
-        integrations.
-
-        The key is scoped to the request's *effective* organization (honoring
-        an ``X-Org-Id`` override or API-key binding) rather than the user's
-        persisted ``current_org_id``.
-        """
-        effective_org_id = await self.get_effective_org_id()
-        if effective_org_id is None:
-            raise ValueError(f'User {self.user_id} has no current organization')
-
-        api_key_store = ApiKeyStore.get_instance()
-        openhands_api_key = await api_key_store.get_or_create_system_api_key(
-            user_id=self.user_id,
-            org_id=effective_org_id,
-            name='OPENHANDS_API_KEY',
-        )
-        return openhands_api_key
-
     async def get_provider_connections(self) -> ProviderConnections:
         """The provider connections of the effective org, for a member of it.
 
@@ -1607,11 +1574,69 @@ def get_api_key_from_header(request: Request):
     return request.cookies.get('api_key')
 
 
+async def saas_user_auth_from_sandbox_jwt(request: Request, token: str) -> SaasUserAuth:
+    """Authenticate the agent token of a running sandbox.
+
+    The token acts as its owner, in the organization the sandbox was started
+    for, with the access level fixed at the sandbox's start. Every use is
+    logged. An owner who has left that organization no longer authenticates,
+    as with an organization-bound API key.
+    """
+    from storage.org_member_store import OrgMemberStore
+
+    claims, _ = await validate_agent_jwt(token)
+    user = await _require_active_user(claims.user_id)
+    org_id = UUID(claims.org_id) if claims.org_id else None
+    if (
+        org_id is not None
+        and await OrgMemberStore.get_org_member(org_id, UUID(claims.user_id)) is None
+        and await get_user_super_role(claims.user_id) is None
+    ):
+        logger.warning(
+            'sandbox_token_org_membership_missing',
+            extra={
+                'sandbox_id': claims.sandbox_id,
+                'user_id': claims.user_id,
+                'org_id': claims.org_id,
+            },
+        )
+        raise AuthError('Sandbox owner is not a member of the sandbox organization')
+    token_role = None if claims.level == FULL_ACCESS else claims.level
+    route = request.scope.get('route')
+    logger.info(
+        'sandbox_token_used',
+        extra={
+            'sandbox_id': claims.sandbox_id,
+            'user_id': claims.user_id,
+            'org_id': claims.org_id,
+            'level': claims.level,
+            'issued_at': claims.issued_at,
+            'method': request.method,
+            'route': getattr(route, 'path', request.url.path),
+        },
+    )
+    if token_role is not None:
+        enforce_access_level(request, token_role, 0)
+    return SaasUserAuth(
+        user_id=claims.user_id,
+        refresh_token=SecretStr(''),
+        auth_type=AuthType.BEARER,
+        account_type=user.account_type,
+        api_key_org_id=org_id,
+        api_key_name=f'sandbox:{claims.sandbox_id}',
+        sandbox_id=claims.sandbox_id,
+        api_key_token_role=token_role,
+        _active_user_validated=True,
+    )
+
+
 async def saas_user_auth_from_bearer(request: Request) -> SaasUserAuth | None:
     try:
         api_key = get_api_key_from_header(request)
         if not api_key:
             return None
+        if looks_like_sandbox_jwt(api_key):
+            return await saas_user_auth_from_sandbox_jwt(request, api_key)
 
         api_key_store = ApiKeyStore.get_instance()
         validation_result = await api_key_store.validate_api_key(api_key)

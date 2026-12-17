@@ -138,6 +138,10 @@ from openhands.app_server.pending_messages.pending_message_service import (
 )
 from openhands.app_server.sandbox.docker_sandbox_service import DockerSandboxService
 from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
+from openhands.app_server.sandbox.sandbox_jwt import (
+    FULL_ACCESS,
+    mint_agent_token,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     SandboxInfo,
@@ -298,6 +302,8 @@ _AZURE_DEVOPS_ACCESS_TOKEN_TIMEOUT = timedelta(hours=12)
 _GIT_CREDENTIAL_ACCESS_TOKEN_TIMEOUT = _AZURE_DEVOPS_ACCESS_TOKEN_TIMEOUT
 # Registering re-minted credential-helper JWTs in a resumed sandbox's conversations.
 _RESUME_SECRETS_TIMEOUT_SECONDS = 30.0
+# Name of the secret that carries the sandbox's agent token.
+AGENT_TOKEN_SECRET_NAME = 'OPENHANDS_API_KEY'
 
 
 async def _mint_azure_devops_access_token_for_user(
@@ -1313,6 +1319,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_grouping_strategy = getattr(
                 user, 'active_agent_profile_sandbox_grouping_strategy', None
             )
+            profile_permission_level = getattr(
+                user, 'active_agent_profile_sandbox_permission_level', None
+            )
             launched_profile = getattr(user, 'active_agent_profile_id', None)
             profile_sandbox = AgentProfileSandboxSpec(
                 spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None,
@@ -1324,6 +1333,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 profile_id=(
                     launched_profile
                     if isinstance(launched_profile, str) and launched_profile
+                    else None
+                ),
+                permission_level=(
+                    profile_permission_level
+                    if isinstance(profile_permission_level, str)
                     else None
                 ),
             )
@@ -2167,6 +2181,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # the profile decides the image. A launch without a profile joins
             # only sandboxes started without one.
             profile_id = profile_sandbox.profile_id if profile_sandbox else None
+            # The access level of a sandbox's credentials is fixed when it
+            # starts, so a launch that asks for another one needs its own.
+            permission_level = (
+                profile_sandbox.permission_level if profile_sandbox else None
+            ) or FULL_ACCESS
             running_sandboxes = []
             page_id = None
             while True:
@@ -2181,6 +2200,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                         and sandbox.credential_org_id == credential_org_id
                         and sandbox.started_by != SandboxStartedBy.SANDBOX_API
                         and sandbox.agent_profile_id == profile_id
+                        and (sandbox.sandbox_permission_level or FULL_ACCESS)
+                        == permission_level
                         # A brokered GitLab sandbox is never shared (OHE-4328).
                         and not await _is_brokered_sandbox(sandbox.id)
                     ):
@@ -2569,7 +2590,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         JWTs for the sandbox's owner, install the helpers the way
         ``run_setup_scripts`` does, and register the JWTs for output masking
         in every conversation the sandbox hosts, like the request builders do
-        at start. The caller treats a failure as best effort.
+        at start. The agent's own API token is minted again and registered the
+        same way, so a sandbox paused for longer than the token lives still
+        has a working one. The caller treats a failure as best effort.
 
         A brokered GitLab sandbox (OHE-4328) gets no GitLab helper. When its
         owner resumed it, the project and the owner's role are confirmed
@@ -2599,13 +2622,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         azure_devops_token = await _mint_azure_devops_access_token_for_user(
             self.user_context, self.jwt_service, self.web_url
         )
-        if not tokens and not azure_devops_token and not relay_lease:
-            return
-        await self._configure_git_credential_helpers(workspace, tokens)
-        await self._configure_azure_devops_git_credentials(
-            workspace, azure_devops_token, None
+        agent_token = _without_broker_withheld_secrets(
+            self._agent_token_secret(sandbox), self.user_context
         )
-        secrets: dict[str, StaticSecret] = {}
+        has_git_credentials = bool(tokens or azure_devops_token or relay_lease)
+        if not has_git_credentials and not agent_token:
+            return
+        if has_git_credentials:
+            await self._configure_git_credential_helpers(workspace, tokens)
+            await self._configure_azure_devops_git_credentials(
+                workspace, azure_devops_token, None
+            )
+        secrets: dict[str, StaticSecret] = dict(agent_token)
         self._register_git_credential_access_token_secrets(
             secrets, _with_gitlab_relay_lease(tokens, relay_lease)
         )
@@ -3209,6 +3237,40 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         """
         return compute_plan_path(working_dir, git_provider)
 
+    def _agent_token_secret(self, sandbox: SandboxInfo) -> dict[str, StaticSecret]:
+        """The ``OPENHANDS_API_KEY`` the agent in ``sandbox`` calls the API with.
+
+        A signed token for this sandbox, minted at every launch and resume under
+        the sandbox's current session key, so it works only until the sandbox is
+        paused, stopped or resumed and has the access level the sandbox was
+        started with. Empty when the sandbox has no owner or session key, or its
+        backend cannot check such a token.
+        """
+        if not isinstance(self.sandbox_service, RemoteSandboxService):
+            return {}
+        if not sandbox.created_by_user_id or not sandbox.session_api_key:
+            return {}
+        return {
+            AGENT_TOKEN_SECRET_NAME: StaticSecret(
+                value=SecretStr(
+                    mint_agent_token(
+                        self.jwt_service,
+                        sandbox_id=sandbox.id,
+                        user_id=sandbox.created_by_user_id,
+                        org_id=(
+                            str(sandbox.credential_org_id)
+                            if sandbox.credential_org_id
+                            else None
+                        ),
+                        level=sandbox.sandbox_permission_level,
+                        session_api_key=sandbox.session_api_key,
+                    )
+                ),
+                description='OpenHands API key for this sandbox (system-managed)',
+                **secret_scope_fields(CustomSecretScope.PERSONAL),
+            )
+        }
+
     async def _launch_custom_secrets(self, user: UserInfo) -> dict:
         """Custom secrets the conversation launches with.
 
@@ -3219,8 +3281,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         personal secrets (OHE-3088): every shared secret when the profile sets
         no ``secret_refs`` ("no profile restriction", OHE-3935), otherwise the
         listed names, resolved against the shared secrets rather than a
-        member's personal secret of the same name; the system-managed
-        ``OPENHANDS_API_KEY`` stays available. Should the effective org be
+        member's personal secret of the same name. Should the effective org be
         unknown (not a cloud/SaaS context), the org profile gets no custom
         secrets rather than the member's.
 
@@ -3272,8 +3333,6 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
             for name, secret in shared.items()
         }
-        if 'OPENHANDS_API_KEY' in secrets:
-            scoped['OPENHANDS_API_KEY'] = secrets['OPENHANDS_API_KEY']
         return scoped
 
     async def _add_proxy_delivered_secrets(
@@ -4462,6 +4521,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             git_provider_id,
         )
 
+        secrets.update(self._agent_token_secret(sandbox))
+
         # Merge API-provided secrets (they take precedence over existing ones)
         if api_secrets:
             from openhands.app_server.constants import (
@@ -4889,6 +4950,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             secrets[name] = source
         system_message_suffix = enrichment.system_message_suffix
 
+        secrets.update(self._agent_token_secret(sandbox))
         if api_secrets:
             from openhands.app_server.constants import (
                 validate_secret_name,
