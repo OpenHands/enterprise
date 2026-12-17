@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRoutesStub } from "react-router";
 import { http, HttpResponse } from "msw";
@@ -66,15 +72,22 @@ const auditEvent = (overrides: Partial<AuditEvent> = {}): AuditEvent => ({
   ...overrides,
 });
 
+/** Serves `items` for every request and returns the filters of each one. */
 function serveEvents(items: AuditEvent[]) {
+  const requestedFilters: Record<string, string>[] = [];
   server.use(
-    http.get(EVENTS_URL, () =>
-      HttpResponse.json({ items, next_page_id: null }),
-    ),
+    http.get(EVENTS_URL, ({ request }) => {
+      const { limit, ...filters } = Object.fromEntries(
+        new URL(request.url).searchParams,
+      );
+      requestedFilters.push(filters);
+      return HttpResponse.json({ items, next_page_id: null });
+    }),
   );
+  return requestedFilters;
 }
 
-function renderPage() {
+function renderPage(url = "/settings/audit-log") {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -83,10 +96,27 @@ function renderPage() {
   ]);
   render(
     <QueryClientProvider client={queryClient}>
-      <RouterStub initialEntries={["/settings/audit-log"]} />
+      <RouterStub initialEntries={[url]} />
     </QueryClientProvider>,
   );
 }
+
+const filterControl = async (name: string) =>
+  within(await screen.findByTestId(`audit-log-filter-${name}`)).getByRole(
+    "combobox",
+  );
+
+async function pickFilter(
+  user: ReturnType<typeof userEvent.setup>,
+  name: string,
+  option: string,
+) {
+  await user.click(await filterControl(name));
+  await user.click(await screen.findByRole("option", { name: option }));
+}
+
+// A typed filter reaches the list once typing has paused.
+const AFTER_TYPING = { timeout: 3000 };
 
 describe("Audit log route", () => {
   beforeEach(() => {
@@ -182,6 +212,22 @@ describe("Audit log route", () => {
     ["auth.login.failed", "AUDIT_LOG$ACTION_AUTH_LOGIN_FAILED"],
     ["auth.logout", "AUDIT_LOG$ACTION_AUTH_LOGOUT"],
     ["auth.password.set", "AUDIT_LOG$ACTION_AUTH_PASSWORD_SET"],
+    [
+      "instance.proxy_allowlist.created",
+      "AUDIT_LOG$ACTION_PROXY_ALLOWLIST_CREATED",
+    ],
+    [
+      "instance.proxy_allowlist.updated",
+      "AUDIT_LOG$ACTION_PROXY_ALLOWLIST_UPDATED",
+    ],
+    [
+      "instance.proxy_allowlist.deleted",
+      "AUDIT_LOG$ACTION_PROXY_ALLOWLIST_DELETED",
+    ],
+    [
+      "instance.audit_log_retention.updated",
+      "AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED",
+    ],
     ["user.created", "AUDIT_LOG$ACTION_USER_CREATED"],
     ["user.enabled", "AUDIT_LOG$ACTION_USER_ENABLED"],
     ["user.disabled", "AUDIT_LOG$ACTION_USER_DISABLED"],
@@ -235,16 +281,14 @@ describe("Audit log route", () => {
 
   it("shows the name of an action it has no label for", async () => {
     // Arrange
-    serveEvents([auditEvent({ action: "instance.proxy_allowlist.created" })]);
+    serveEvents([auditEvent({ action: "example.action.without_a_label" })]);
 
     // Act
     renderPage();
 
     // Assert
     const row = within(await screen.findByTestId("audit-event-row"));
-    expect(
-      row.getByText("instance.proxy_allowlist.created"),
-    ).toBeInTheDocument();
+    expect(row.getByText("example.action.without_a_label")).toBeInTheDocument();
   });
 
   it("shows the identity provider of a sign-in", async () => {
@@ -417,6 +461,25 @@ describe("Audit log route", () => {
     ).toBeInTheDocument();
   });
 
+  it("names the role of a Super Admin, in the row and in the whole event", async () => {
+    // Arrange
+    serveEvents([auditEvent({ actor_role: "superadmin" })]);
+    const user = userEvent.setup();
+    renderPage();
+    const row = await screen.findByTestId("audit-event-row");
+
+    // Act
+    await user.click(row);
+
+    // Assert
+    expect(within(row).getByText("ORG$ROLE_SUPERADMIN")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("audit-event-drawer")).getByText(
+        "ORG$ROLE_SUPERADMIN",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("shows no request ID for an event recorded without one", async () => {
     // Arrange
     serveEvents([auditEvent({ request_id: null })]);
@@ -519,6 +582,240 @@ describe("Audit log route", () => {
 
     // Assert
     expect(screen.queryByTestId("audit-event-drawer")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["category", "AUDIT_LOG$CATEGORY_SECRET", { category: "secret" }],
+    [
+      "action",
+      "AUDIT_LOG$ACTION_ORG_SECRET_DELETED",
+      { action: "org.secret.deleted" },
+    ],
+    ["outcome", "AUDIT_LOG$OUTCOME_DENIED", { outcome: "denied" }],
+  ])("narrows the list with the %s filter", async (name, option, filters) => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await pickFilter(user, name, option);
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual(filters));
+  });
+
+  it("narrows the list to one member of the organization", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    server.use(
+      http.get(`/api/organizations/${MOCK_TEAM_ORG_ACME.id}/members`, () =>
+        HttpResponse.json({
+          items: [{ email: "bob@acme.org" }],
+          current_page: 1,
+          per_page: 20,
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await pickFilter(user, "actor_email", "bob@acme.org");
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({ actor_email: "bob@acme.org" }),
+    );
+  });
+
+  it("narrows the list to the days from From through To", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    renderPage();
+    fireEvent.change(await screen.findByTestId("audit-log-filter-from"), {
+      target: { value: "2026-11-30" },
+    });
+    await waitFor(
+      () => expect(requestedFilters.at(-1)).toHaveProperty("occurred_at__gte"),
+      AFTER_TYPING,
+    );
+
+    // Act
+    fireEvent.change(screen.getByTestId("audit-log-filter-to"), {
+      target: { value: "2026-12-01" },
+    });
+
+    // Assert: from the start of the first day to the end of the last, in
+    // the time zone of the browser.
+    await waitFor(
+      () =>
+        expect(requestedFilters.at(-1)).toEqual({
+          occurred_at__gte: new Date("2026-11-30T00:00:00").toISOString(),
+          occurred_at__lt: new Date("2026-12-02T00:00:00").toISOString(),
+        }),
+      AFTER_TYPING,
+    );
+  });
+
+  it("narrows the list to what is typed in the search box", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.type(
+      await screen.findByTestId("audit-log-filter-search"),
+      "stripe",
+    );
+
+    // Assert
+    await waitFor(
+      () => expect(requestedFilters.at(-1)).toEqual({ search: "stripe" }),
+      AFTER_TYPING,
+    );
+  });
+
+  it("shows the list that a link with filters describes", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+
+    // Act
+    renderPage(
+      "/settings/audit-log?category=secret&outcome=denied&search=stripe",
+    );
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({
+        category: "secret",
+        outcome: "denied",
+        search: "stripe",
+      }),
+    );
+    expect(await filterControl("category")).toHaveValue(
+      "AUDIT_LOG$CATEGORY_SECRET",
+    );
+    expect(await filterControl("outcome")).toHaveValue(
+      "AUDIT_LOG$OUTCOME_DENIED",
+    );
+    expect(screen.getByTestId("audit-log-filter-search")).toHaveValue("stripe");
+  });
+
+  it("keeps the filters when it loads older events", async () => {
+    // Arrange
+    const requestedFilters: Record<string, string>[] = [];
+    server.use(
+      http.get(EVENTS_URL, ({ request }) => {
+        const { limit, ...filters } = Object.fromEntries(
+          new URL(request.url).searchParams,
+        );
+        requestedFilters.push(filters);
+        return HttpResponse.json(
+          filters.page_id
+            ? {
+                items: [auditEvent({ event_id: "event-2" })],
+                next_page_id: null,
+              }
+            : { items: [auditEvent()], next_page_id: "41" },
+        );
+      }),
+    );
+    const user = userEvent.setup();
+    renderPage("/settings/audit-log?outcome=denied");
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-load-more"));
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({
+        outcome: "denied",
+        page_id: "41",
+      }),
+    );
+  });
+
+  it("says when no event matches the filters", async () => {
+    // Arrange
+    serveEvents([]);
+
+    // Act
+    renderPage("/settings/audit-log?outcome=denied");
+
+    // Assert
+    expect(await screen.findByTestId("audit-log-no-match")).toHaveTextContent(
+      "AUDIT_LOG$NO_MATCH_TITLE",
+    );
+    expect(screen.queryByTestId("audit-log-empty")).not.toBeInTheDocument();
+  });
+
+  it("lists every event again when the filters are cleared from an empty result", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([]);
+    const user = userEvent.setup();
+    renderPage("/settings/audit-log?outcome=denied");
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-clear-filters"));
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual({}));
+  });
+
+  it("clears every filter at once", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage("/settings/audit-log?category=secret&search=stripe");
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-filters-clear"));
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual({}));
+    expect(await filterControl("category")).toHaveValue("");
+    await waitFor(() =>
+      expect(screen.getByTestId("audit-log-filter-search")).toHaveValue(""),
+    );
+  });
+
+  it("lists the events of the target that a link names", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+
+    // Act
+    renderPage(
+      "/settings/audit-log?target_type=org_secret&target_id=STRIPE_KEY",
+    );
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters.at(-1)).toEqual({
+        target_type: "org_secret",
+        target_id: "STRIPE_KEY",
+      }),
+    );
+    expect(screen.getByTestId("audit-log-filter-target")).toBeInTheDocument();
+  });
+
+  it("lists every event again when the target of a link is removed", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage(
+      "/settings/audit-log?target_type=org_secret&target_id=STRIPE_KEY",
+    );
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-filter-target"));
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual({}));
+    expect(
+      screen.queryByTestId("audit-log-filter-target"),
+    ).not.toBeInTheDocument();
   });
 });
 

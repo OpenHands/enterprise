@@ -6,6 +6,7 @@ import {
   KeyRound,
   LayoutDashboard,
   Plug,
+  ScrollText,
   ServerCog,
   ShieldCheck,
   Users,
@@ -19,6 +20,7 @@ export const SUPER_ADMIN_PATHS = {
   organizations: "/super-admin/organizations",
   users: "/super-admin/users",
   admins: "/super-admin/admins",
+  auditLog: "/super-admin/audit-log",
   instance: "/super-admin/instance",
   authProviders: "/super-admin/auth-providers",
   automations: "/super-admin/automations",
@@ -70,6 +72,13 @@ export const SUPER_ADMIN_NAV_ITEMS: SettingsNavItem[] = [
     to: SUPER_ADMIN_PATHS.admins,
     text: "SUPER_ADMIN$NAV_ADMINS",
     subtitle: "SUPER_ADMIN$ADMINS_SUBLINE",
+  },
+  // Listed only while the audit log is turned on (see `SuperAdminLayout`).
+  {
+    icon: <ScrollText className="size-4" strokeWidth={2} aria-hidden />,
+    to: SUPER_ADMIN_PATHS.auditLog,
+    text: "SETTINGS$NAV_AUDIT_LOG",
+    subtitle: "SUPER_ADMIN$AUDIT_LOG_SUBLINE",
   },
   {
     icon: <ServerCog className="size-4" strokeWidth={2} aria-hidden />,

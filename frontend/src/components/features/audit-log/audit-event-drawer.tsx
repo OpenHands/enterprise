@@ -101,7 +101,9 @@ export function AuditEventDrawer({
             <div>{event.actor_email ?? "-"}</div>
             {event.actor_role && (
               <div className="text-xs text-muted capitalize">
-                {event.actor_role}
+                {event.actor_role === "superadmin"
+                  ? t(I18nKey.ORG$ROLE_SUPERADMIN)
+                  : event.actor_role}
               </div>
             )}
             {event.actor_user_id && (

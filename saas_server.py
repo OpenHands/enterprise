@@ -52,6 +52,7 @@ from server.routes.agent_profiles import router as agent_profiles_router  # noqa
 from server.routes.analytics_events import analytics_events_router  # noqa: E402
 from server.routes.api_keys import api_router as api_keys_router  # noqa: E402
 from server.routes.audit_events import (  # noqa: E402
+    admin_audit_events_router,
     audit_events_router,
     audit_log_retention_router,
 )
@@ -269,6 +270,7 @@ base_app.include_router(invitation_router)  # Static member paths precede /{user
 base_app.include_router(org_router)  # Add routes for organization management
 base_app.include_router(org_secrets_router)  # Org-shared secrets CRUD
 base_app.include_router(audit_events_router)  # Organization audit log
+base_app.include_router(admin_audit_events_router)  # Instance audit log (super admin)
 base_app.include_router(audit_log_retention_router)  # How long events are kept
 base_app.include_router(org_mcp_servers_router)  # Org-scoped MCP server listings
 base_app.include_router(org_canvas_apps_router)  # Org-approved Agent Canvas Apps

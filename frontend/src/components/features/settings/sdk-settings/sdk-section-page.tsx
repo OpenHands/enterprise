@@ -184,6 +184,7 @@ export function SdkSectionPage({
   settingsSources,
   scope = "personal",
   header,
+  renderFieldAddon,
   extraDirty = false,
   buildPayload,
   onSaveSuccess,
@@ -202,6 +203,11 @@ export function SdkSectionPage({
   scope?: SettingsScope;
 
   header?: (props: SdkSectionHeaderProps) => React.ReactNode;
+  /** Extra controls rendered directly below a schema field, in the same cell. */
+  renderFieldAddon?: (
+    fieldKey: string,
+    props: SdkSectionHeaderProps,
+  ) => React.ReactNode;
   extraDirty?: boolean;
   /**
    * Customize the save payload. Receives the wrapped default payload (e.g.
@@ -609,6 +615,13 @@ export function SdkSectionPage({
       view,
     }) ?? false;
 
+  const sectionProps: SdkSectionHeaderProps = {
+    values: flatValues,
+    isDisabled: isReadOnly,
+    view,
+    onChange: handleFieldChange,
+  };
+
   return (
     <div data-testid={testId} className="h-full relative">
       <ViewToggle
@@ -624,12 +637,7 @@ export function SdkSectionPage({
       />
 
       <div className="flex flex-col gap-6">
-        {header?.({
-          values: flatValues,
-          isDisabled: isReadOnly,
-          view,
-          onChange: handleFieldChange,
-        })}
+        {header?.(sectionProps)}
 
         {resolvedSources.map((src) => {
           if (!src.filteredSchema) return null;
@@ -649,19 +657,31 @@ export function SdkSectionPage({
               className="flex flex-col gap-4"
             >
               <div className="grid gap-4 xl:grid-cols-2">
-                {section.fields.map((field) => (
-                  <SchemaField
-                    key={field.key}
-                    field={field}
-                    value={sourceValues[field.key]}
-                    isDisabled={
-                      isReadOnly || (lockedFieldKeys?.has(field.key) ?? false)
-                    }
-                    onChange={(nextValue) =>
-                      handleFieldChange(field.key, nextValue)
-                    }
-                  />
-                ))}
+                {section.fields.map((field) => {
+                  const schemaField = (
+                    <SchemaField
+                      key={field.key}
+                      field={field}
+                      value={sourceValues[field.key]}
+                      isDisabled={
+                        isReadOnly || (lockedFieldKeys?.has(field.key) ?? false)
+                      }
+                      onChange={(nextValue) =>
+                        handleFieldChange(field.key, nextValue)
+                      }
+                    />
+                  );
+                  // Wrap unconditionally so the field doesn't remount (and
+                  // lose focus) when its addon appears or disappears.
+                  return renderFieldAddon ? (
+                    <div key={field.key} className="flex flex-col gap-4">
+                      {schemaField}
+                      {renderFieldAddon(field.key, sectionProps)}
+                    </div>
+                  ) : (
+                    schemaField
+                  );
+                })}
               </div>
             </section>
           ));

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Sequence
 from uuid import UUID
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import Select, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from storage.audit_event import AuditEvent
@@ -14,6 +15,55 @@ from storage.database import a_session_maker
 
 # How many events the retention purge deletes in one transaction.
 PURGE_BATCH_SIZE = 10_000
+
+
+@dataclass(frozen=True)
+class AuditEventFilter:
+    """What narrows a list of events. Every value that is set has to match."""
+
+    occurred_at__gte: datetime | None = None
+    occurred_at__lt: datetime | None = None
+    category: str | None = None
+    action: str | None = None
+    outcome: str | None = None
+    # The whole address, in any case.
+    actor_email: str | None = None
+    # Part of the actor's email address or of the target's name, in any case.
+    search: str | None = None
+    target_type: str | None = None
+    target_id: str | None = None
+
+
+def _narrowed(
+    query: Select[tuple[AuditEvent]], filters: AuditEventFilter
+) -> Select[tuple[AuditEvent]]:
+    """``query`` with every filter that is set."""
+    if filters.occurred_at__gte:
+        query = query.where(AuditEvent.occurred_at >= filters.occurred_at__gte)
+    if filters.occurred_at__lt:
+        query = query.where(AuditEvent.occurred_at < filters.occurred_at__lt)
+    if filters.category:
+        query = query.where(AuditEvent.category == filters.category)
+    if filters.action:
+        query = query.where(AuditEvent.action == filters.action)
+    if filters.outcome:
+        query = query.where(AuditEvent.outcome == filters.outcome)
+    if filters.actor_email:
+        query = query.where(
+            func.lower(AuditEvent.actor_email) == filters.actor_email.lower()
+        )
+    if filters.search:
+        query = query.where(
+            or_(
+                AuditEvent.actor_email.icontains(filters.search, autoescape=True),
+                AuditEvent.target_name.icontains(filters.search, autoescape=True),
+            )
+        )
+    if filters.target_type:
+        query = query.where(AuditEvent.target_type == filters.target_type)
+    if filters.target_id:
+        query = query.where(AuditEvent.target_id == filters.target_id)
+    return query
 
 
 class AuditEventStore:
@@ -36,10 +86,45 @@ class AuditEventStore:
 
     @staticmethod
     async def list_for_org(
-        org_id: UUID, before_id: int | None, limit: int
+        org_id: UUID, before_id: int | None, limit: int, filters: AuditEventFilter
     ) -> Sequence[AuditEvent]:
-        """An organization's events, newest first, older than ``before_id``."""
-        query = select(AuditEvent).where(AuditEvent.org_id == org_id)
+        """An organization's events that match ``filters``, newest first, older
+        than ``before_id``.
+        """
+        query = _narrowed(
+            select(AuditEvent).where(AuditEvent.org_id == org_id), filters
+        )
+        if before_id is not None:
+            query = query.where(AuditEvent.id < before_id)
+        async with a_session_maker() as session:
+            result = await session.execute(
+                query.order_by(AuditEvent.id.desc()).limit(limit)
+            )
+            return result.scalars().all()
+
+    @staticmethod
+    async def list_for_instance(
+        before_id: int | None,
+        limit: int,
+        filters: AuditEventFilter,
+        *,
+        org_id: UUID | None = None,
+        instance_only: bool = False,
+        actor_role: str | None = None,
+    ) -> Sequence[AuditEvent]:
+        """Events of every organization and of none that match ``filters``,
+        newest first, older than ``before_id``.
+
+        ``instance_only`` keeps the events with no organization, and ``org_id``
+        those of one organization. ``actor_role`` matches exactly.
+        """
+        query = _narrowed(select(AuditEvent), filters)
+        if instance_only:
+            query = query.where(AuditEvent.org_id.is_(None))
+        elif org_id is not None:
+            query = query.where(AuditEvent.org_id == org_id)
+        if actor_role:
+            query = query.where(AuditEvent.actor_role == actor_role)
         if before_id is not None:
             query = query.where(AuditEvent.id < before_id)
         async with a_session_maker() as session:
