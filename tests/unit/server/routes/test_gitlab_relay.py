@@ -48,6 +48,7 @@ def _lease(access='read_write', **overrides):
         project_id=42,
         project_path=PROJECT_PATH,
         access=access,
+        provider='gitlab',
         pod_uid='pod-uid-1',
         created_at=datetime.now(UTC),
         expires_at=datetime.now(UTC) + timedelta(hours=1),

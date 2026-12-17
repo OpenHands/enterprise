@@ -74,6 +74,16 @@ class GitLabRelayLease(Base):
     # ``path_with_namespace`` when the lease was minted; the relay URL names it.
     project_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     access: Mapped[str] = mapped_column(String(16), nullable=False)
+    provider: Mapped[str] = mapped_column(
+        String(16), nullable=False, default='gitlab', server_default='gitlab'
+    )
+    github_app_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    github_installation_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True
+    )
+    github_connection_version: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     pod_uid: Mapped[str] = mapped_column(String(128), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

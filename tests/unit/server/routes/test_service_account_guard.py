@@ -190,6 +190,10 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     ): _RUN_NEEDS,
     ('DELETE', '/api/v1/app-conversations/{conversation_id}'): _RUN_NEEDS,
     ('POST', '/api/v1/app-conversations/stream-start'): _RUN_NEEDS,
+    (
+        'POST',
+        '/api/v1/app-conversations/brokered-automation',
+    ): 'brokered automation launch; needs the service key and the bearer of its run',
     ('POST', '/api/v1/conversations/{conversation_id}/pending-messages'): _RUN_NEEDS,
     ('POST', '/api/v1/sandboxes'): _RUN_NEEDS,
     ('POST', '/api/v1/sandboxes/start-with-agent-profile'): _RUN_NEEDS,
@@ -273,6 +277,18 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     (
         'POST',
         '/api/service/users/{user_id}/orgs/{org_id}/secret-lookups',
+    ): 'automations service route, authenticated by the service key',
+    (
+        'POST',
+        '/api/service/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/authorization',
+    ): 'automations service route, authenticated by the service key',
+    (
+        'DELETE',
+        '/api/service/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/authorization',
+    ): 'automations service route, authenticated by the service key',
+    (
+        'DELETE',
+        '/api/service/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/sandbox',
     ): 'automations service route, authenticated by the service key',
     ('POST', '/integration/gitlab/reinstall-webhook'): _PROVIDER,
     ('POST', '/integration/jira/workspaces/unlink'): _PROVIDER,

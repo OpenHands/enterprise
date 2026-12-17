@@ -26,8 +26,15 @@ is decided afresh:
 Request and response bodies are streamed, never buffered or replayed;
 upstream redirects are refused; upstream TLS is always verified (the corporate
 forward proxy, if configured through the standard proxy environment, carries
-it end to end). A push already authorized and streaming finishes; the next
-request is decided again. Logs carry ids and decisions only.
+it end to end). With ``GIT_EGRESS_PROXY_URL`` set (``server.git_egress_proxy``),
+the final Git forward of a GitLab, GitHub App installation (``github``) or
+GitHub App user (``github_user``) lease, and only it, goes through that
+explicit ``CONNECT`` proxy instead, never directly and without the proxy
+environment; a setting that does not validate refuses the request, and a
+GitHub lease must then name exactly ``github.com``. Provider API calls (project
+lookup, token mint and refresh) keep the client above. A push already
+authorized and streaming finishes; the next request is decided again. Logs
+carry ids and decisions only.
 """
 
 from __future__ import annotations
@@ -47,6 +54,20 @@ from starlette.background import BackgroundTask
 
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_store import SandboxGitLabAccess
+from server.git_egress_proxy import (
+    GitEgressProxyMisconfigured,
+    aclose_git_egress_clients,
+    git_egress_client,
+)
+from server.github_broker.config import (
+    github_broker_allowed_for_org,
+    is_github_broker_enabled,
+)
+from server.github_broker.token_adapter import (
+    GitHubBrokerRefusal,
+    load_github_connection,
+    mint_repository_token,
+)
 from server.gitlab_relay.config import (
     is_gitlab_relay_enabled,
     relay_direct_listener_declared,
@@ -195,12 +216,22 @@ def _socket_peer(request: Request) -> str | None:
     return host if isinstance(host, str) and host else None
 
 
+# An automation's installation grant and an interactive member's App user
+# grant (``server.github_broker.interactive``).
+_GITHUB_LEASE_PROVIDERS = frozenset({'github', 'github_user'})
+
+
 async def _verify_sender(lease: GitLabRelayLease, peer: str | None) -> None:
     """The caller must be the lease's pod, as the Runtime API sees it now."""
     record = await GitLabRelayLeaseStore.get_sandbox_record(lease.sandbox_id)
+    expected_access = (
+        SandboxGitLabAccess.BROKERED_GITHUB.value
+        if lease.provider in _GITHUB_LEASE_PROVIDERS
+        else SandboxGitLabAccess.BROKERED.value
+    )
     if (
         record is None
-        or record.gitlab_access != SandboxGitLabAccess.BROKERED.value
+        or record.gitlab_access != expected_access
         or record.created_by_user_id != str(lease.user_id)
         or record.credential_org_id != lease.org_id
     ):
@@ -215,6 +246,81 @@ async def _verify_sender(lease: GitLabRelayLease, peer: str | None) -> None:
         raise RelayDenied(403, 'pod_uid_mismatch')
     if pod.pod_ip != peer:
         raise RelayDenied(403, 'peer_mismatch')
+
+
+async def _resolve_github_token(lease: GitLabRelayLease) -> str:
+    from server.services.secret_lookup_service import is_active_org_member
+
+    if not is_github_broker_enabled() or not github_broker_allowed_for_org(
+        lease.org_id
+    ):
+        raise RelayDenied(403, 'org_not_enabled')
+    if (
+        lease.gitlab_host != 'github.com'
+        or lease.github_app_id is None
+        or lease.github_installation_id is None
+        or lease.github_connection_version is None
+    ):
+        raise RelayDenied(403, 'github_lease_binding')
+    if not await is_active_org_member(str(lease.user_id), lease.org_id):
+        raise RelayDenied(403, 'membership')
+    try:
+        connection = await load_github_connection(
+            lease.org_id,
+            lease.user_id,
+            app_id=lease.github_app_id,
+            installation_id=lease.github_installation_id,
+        )
+        if connection.updated_at != lease.github_connection_version:
+            raise GitHubBrokerRefusal('connection_changed')
+        token = await mint_repository_token(
+            _get_upstream_client(),
+            app_id=lease.github_app_id,
+            installation_id=lease.github_installation_id,
+            private_key=connection.credentials['private_key'],
+            repository_id=lease.project_id,
+            repository=lease.project_path,
+            access=lease.access,
+        )
+    except GitHubBrokerRefusal as exc:
+        raise RelayDenied(
+            503 if exc.transient else 403, f'github_{exc.reason}'
+        ) from None
+    return token.get_secret_value()
+
+
+def _github_interactive_broker_enabled() -> bool:
+    from server.github_broker.interactive import (
+        is_github_interactive_broker_enabled,
+    )
+
+    return is_github_interactive_broker_enabled()
+
+
+async def _resolve_github_user_token(
+    lease: GitLabRelayLease, operation: RelayOperation
+) -> str:
+    """The interactive member's current GitHub App user token.
+
+    Every binding of the lease and the member's GitHub access for this
+    operation is checked again first; nothing falls back to an installation
+    token or a saved token.
+    """
+    from server.github_broker.interactive import (
+        GitHubUserAccessRefusal,
+        resolve_relay_user_token,
+    )
+
+    try:
+        return await resolve_relay_user_token(
+            lease, writes=operation.writes, client=_get_upstream_client()
+        )
+    except GitHubUserAccessRefusal as exc:
+        if exc.reason == 'org_not_enabled':
+            raise RelayDenied(403, 'org_not_enabled') from None
+        raise RelayDenied(
+            503 if exc.transient else 403, f'github_user_{exc.reason}'
+        ) from None
 
 
 async def _resolve_gitlab_token(lease: GitLabRelayLease) -> str:
@@ -258,6 +364,13 @@ async def _resolve_gitlab_token(lease: GitLabRelayLease) -> str:
 
 
 _upstream_client: httpx.AsyncClient | None = None
+_UPSTREAM_TIMEOUT = httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0)
+
+# Lease providers whose final Git forward uses the egress proxy when one is
+# configured.
+_EGRESS_PROXY_PROVIDERS = frozenset({'gitlab'}) | _GITHUB_LEASE_PROVIDERS
+# The only Git host a GitHub lease may reach through the egress proxy.
+_GITHUB_EGRESS_HOST = 'github.com'
 
 
 def _get_upstream_client() -> httpx.AsyncClient:
@@ -271,17 +384,43 @@ def _get_upstream_client() -> httpx.AsyncClient:
             verify=ssl.create_default_context(),
             follow_redirects=False,
             trust_env=True,
-            timeout=httpx.Timeout(connect=15.0, read=600.0, write=600.0, pool=15.0),
+            timeout=_UPSTREAM_TIMEOUT,
         )
     return _upstream_client
 
 
+def _get_forward_client(provider: str, host: str) -> httpx.AsyncClient:
+    """The client for the final Git forward of a ``provider`` lease to ``host``.
+
+    For a provider in ``_EGRESS_PROXY_PROVIDERS``: the explicit egress proxy
+    when one is configured, else the upstream client; an unusable egress
+    setting refuses. Never a fallback between the two. Through the egress
+    proxy a GitHub lease reaches exactly ``github.com``; any other host
+    refuses. Any other provider keeps the upstream client and reads no egress
+    setting. Provider API calls never use this client.
+    """
+    if provider not in _EGRESS_PROXY_PROVIDERS:
+        return _get_upstream_client()
+    try:
+        egress = git_egress_client(_UPSTREAM_TIMEOUT)
+    except GitEgressProxyMisconfigured as exc:
+        raise RelayDenied(503, 'egress_proxy_misconfigured') from exc
+    if egress is None:
+        return _get_upstream_client()
+    if provider in _GITHUB_LEASE_PROVIDERS and host != _GITHUB_EGRESS_HOST:
+        raise RelayDenied(403, 'egress_host')
+    return egress
+
+
 async def aclose_upstream_client() -> None:
-    """Close the GitLab client at listener shutdown."""
+    """Close the upstream and egress clients at listener shutdown."""
     global _upstream_client
     client, _upstream_client = _upstream_client, None
-    if client is not None:
-        await client.aclose()
+    try:
+        if client is not None:
+            await client.aclose()
+    finally:
+        await aclose_git_egress_clients()
 
 
 # The project lookup is small and must not hold a git request open: a short
@@ -380,7 +519,11 @@ async def relay(relay_path: str, request: Request) -> Response:
     lease: GitLabRelayLease | None = None
     operation: RelayOperation | None = None
     try:
-        if not is_gitlab_relay_enabled():
+        if not (
+            is_gitlab_relay_enabled()
+            or is_github_broker_enabled()
+            or _github_interactive_broker_enabled()
+        ):
             raise RelayDenied(404, 'disabled')
         if request.scope.get(RELAY_LISTENER_SCOPE_KEY) is not True:
             raise RelayDenied(404, 'not_relay_listener')
@@ -410,19 +553,30 @@ async def relay(relay_path: str, request: Request) -> Response:
         if operation.writes and lease.access != LEASE_ACCESS_READ_WRITE:
             raise RelayDenied(403, 'read_only')
         await _verify_sender(lease, _socket_peer(request))
-        if not await gitlab_relay_allowed_for_org(lease.org_id):
-            raise RelayDenied(403, 'org_not_enabled')
-        token = await _resolve_gitlab_token(lease)
-        # Last check, same host and token as the forward; nothing of the git
-        # body has been read yet. Point-in-time only (see _revalidate_project).
-        await _revalidate_project(lease, token)
+        if lease.provider not in _EGRESS_PROXY_PROVIDERS:
+            raise RelayDenied(403, 'unknown_provider')
+        if lease.provider == 'gitlab':
+            if not is_gitlab_relay_enabled():
+                raise RelayDenied(404, 'disabled')
+            if not await gitlab_relay_allowed_for_org(lease.org_id):
+                raise RelayDenied(403, 'org_not_enabled')
+        # Refuse invalid transport settings before acquiring any provider token.
+        forward_client = _get_forward_client(lease.provider, lease.gitlab_host)
+        if lease.provider == 'github':
+            token = await _resolve_github_token(lease)
+        elif lease.provider == 'github_user':
+            token = await _resolve_github_user_token(lease, operation)
+        else:
+            token = await _resolve_gitlab_token(lease)
+            # Check the upstream project before reading any of the Git body.
+            await _revalidate_project(lease, token)
     except RelayDenied as exc:
         return _deny(exc, lease, operation.service if operation else None)
     except Exception:
         _logger.warning('gitlab_relay:check_failed', exc_info=True)
         return Response(status_code=503)
 
-    return await _forward(request, lease, operation, token)
+    return await _forward(request, lease, operation, token, forward_client)
 
 
 async def _forward(
@@ -430,6 +584,7 @@ async def _forward(
     lease: GitLabRelayLease,
     operation: RelayOperation,
     token: str,
+    client: httpx.AsyncClient,
 ) -> Response:
     url = f'https://{lease.gitlab_host}/{lease.project_path}.git/{operation.tail}'
     if operation.query:
@@ -441,10 +596,12 @@ async def _forward(
     }
     if request.method == 'POST' and 'content-length' in request.headers:
         headers['content-length'] = request.headers['content-length']
-    basic = base64.b64encode(f'oauth2:{token}'.encode()).decode()
+    username = (
+        'x-access-token' if lease.provider in _GITHUB_LEASE_PROVIDERS else 'oauth2'
+    )
+    basic = base64.b64encode(f'{username}:{token}'.encode()).decode()
     headers['authorization'] = f'Basic {basic}'
     headers['user-agent'] = 'openhands-gitlab-relay'
-    client = _get_upstream_client()
     upstream_request = client.build_request(
         request.method,
         url,

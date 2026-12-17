@@ -26,6 +26,10 @@ from server.logger import logger
 # Accepted when creating a key; stored as NULL.
 FULL_ACCESS = 'full_access'
 
+# Issued only by the brokered run lifecycle. The SaaS authenticator gates
+# every request to its specific run before credential-bearing reads.
+AUTOMATION_ATTEMPT_ROLE = 'internal_automation_attempt'
+
 # The session key of a sandbox, and the routes that read its filesystem.
 SANDBOXES_CONNECT = 'sandboxes:connect'
 AUTOMATIONS_WRITE_OWN = 'automation:automations:write:own'
@@ -361,6 +365,8 @@ def has_scope(token_role: str | None, scope: str) -> bool:
     """
     if token_role is None:
         return True
+    if token_role == AUTOMATION_ATTEMPT_ROLE:
+        return scope == SANDBOXES_CONNECT
     level = ACCESS_LEVELS.get(token_role)
     return level is not None and scope in level.scopes
 

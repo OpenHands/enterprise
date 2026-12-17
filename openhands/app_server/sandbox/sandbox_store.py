@@ -55,6 +55,7 @@ class SandboxGitLabAccess(StrEnum):
 
     DIRECT = 'direct'
     BROKERED = 'brokered'
+    BROKERED_GITHUB = 'brokered_github'
 
 
 class LifecycleState(StrEnum):
@@ -114,7 +115,7 @@ class StoredSandbox(Base):
     __tablename__ = 'v1_remote_sandbox'
     __table_args__ = (
         CheckConstraint(
-            "gitlab_access IN ('direct', 'brokered')",
+            "gitlab_access IN ('direct', 'brokered', 'brokered_github')",
             name='ck_v1_remote_sandbox_gitlab_access',
         ),
         Index(

@@ -24,6 +24,11 @@ from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.auth import secrets_equal
 from openhands.app_server.utils.env_var_validation import validate_env_var_name
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.gitlab_relay.automation_attempt import (
+    AutomationAuthorizationRetired,
+    authorize_attempt,
+    retire_attempt,
+)
 from server.services.secret_lookup_service import (
     CONSUMER_CLAIM,
     DEFAULT_TTL_SECONDS,
@@ -372,6 +377,70 @@ async def get_org_member_info(
         if user.is_disabled or user.deletion_pending
         else _membership_status(org_member.status, str(user_uuid), org_id),
     )
+
+
+@service_router.post(
+    '/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/authorization'
+)
+async def authorize_brokered_gitlab_run(
+    user_id: UUID,
+    org_id: UUID,
+    run_id: UUID,
+    x_service_api_key: str | None = Header(default=None, alias='X-Service-API-Key'),
+) -> dict[str, str]:
+    await validate_service_api_key(x_service_api_key)
+    if not await is_active_org_member(str(user_id), org_id):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, 'Active organization membership required'
+        )
+    try:
+        key = await authorize_attempt(user_id, org_id, run_id)
+    except AutomationAuthorizationRetired:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, 'Run authorization is closed'
+        ) from None
+    return {'key': key}
+
+
+@service_router.delete(
+    '/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/authorization',
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def retire_brokered_gitlab_run(
+    user_id: UUID,
+    org_id: UUID,
+    run_id: UUID,
+    x_service_api_key: str | None = Header(default=None, alias='X-Service-API-Key'),
+) -> None:
+    await validate_service_api_key(x_service_api_key)
+    await retire_attempt(user_id, org_id, run_id)
+
+
+@service_router.delete(
+    '/users/{user_id}/orgs/{org_id}/brokered-gitlab-runs/{run_id}/sandbox',
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def reclaim_brokered_gitlab_sandbox(
+    user_id: UUID,
+    org_id: UUID,
+    run_id: UUID,
+    x_service_api_key: str | None = Header(default=None, alias='X-Service-API-Key'),
+) -> None:
+    from server.gitlab_relay.brokered_allocation import (
+        BrokeredAllocationRefused,
+        reclaim_brokered_allocation,
+    )
+
+    await validate_service_api_key(x_service_api_key)
+    try:
+        await reclaim_brokered_allocation(run_id, user_id, org_id)
+    except BrokeredAllocationRefused:
+        raise HTTPException(status.HTTP_409_CONFLICT, 'Allocation mismatch') from None
+    except Exception:
+        logger.warning('Brokered sandbox reclaim is pending: run=%s', run_id)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, 'Sandbox reclaim is pending'
+        ) from None
 
 
 @service_router.delete('/users/{user_id}/orgs/{org_id}/api-keys/{key_name}')

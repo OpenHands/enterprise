@@ -9,6 +9,7 @@ import pytest
 from openhands.app_server.app_conversation.app_conversation_models import (
     AdditionalRepositoryRequest,
     AppConversationStartRequest,
+    BrokeredAutomationStart,
     ConversationTrigger,
     GitLabBrokerRequest,
 )
@@ -105,6 +106,24 @@ def test_urls_carry_no_credential():
 )
 def test_unsupported_project_paths(path):
     assert not valid_project_path(path)
+
+
+async def test_brokered_automation_reuses_the_project_authorization(available):
+    context, service = _context()
+    saved = BrokeredAutomationStart(
+        run_id=uuid.uuid4(), project_id=42, host='gitlab.example.com'
+    )
+    request = _request(
+        trigger=ConversationTrigger.AUTOMATION,
+        brokered_automation=saved,
+        git_provider_id=9,
+    )
+
+    scope = await plan_brokered_launch(request, context, ORG, brokered_automation=saved)
+
+    assert scope.project_id == 42
+    assert scope.gitlab_host == 'gitlab.example.com'
+    assert service._make_request.await_args.args[0].endswith('/projects/42')
 
 
 async def test_a_confirmed_private_project_is_the_scope(available):
@@ -370,6 +389,10 @@ def resume_store(available):
     with (
         patch('storage.gitlab_relay_lease_store.GitLabRelayLeaseStore', store),
         patch(
+            'server.gitlab_relay.automation_attempt.is_automation_attempt',
+            new=AsyncMock(return_value=False),
+        ),
+        patch(
             'server.services.secret_lookup_service.is_active_org_member',
             new=AsyncMock(return_value=True),
         ) as member,
@@ -490,6 +513,10 @@ def _resume_store():
 async def _resume(context, store):
     with (
         patch('storage.gitlab_relay_lease_store.GitLabRelayLeaseStore', store),
+        patch(
+            'server.gitlab_relay.automation_attempt.is_automation_attempt',
+            new=AsyncMock(return_value=False),
+        ),
         patch(
             'server.services.secret_lookup_service.is_active_org_member',
             new=AsyncMock(return_value=True),

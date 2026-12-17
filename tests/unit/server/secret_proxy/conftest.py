@@ -69,6 +69,7 @@ def secret_proxy_transport(async_session_maker, jwt_service, flag_db, monkeypatc
     No organization is eligible yet: the Instance switch has no row.
     """
     for module in (
+        'storage.gitlab_relay_lease_store',
         'storage.saas_secrets_store',
         'storage.org_secrets_store',
         'server.secret_proxy.service',
