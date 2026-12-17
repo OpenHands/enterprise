@@ -5,10 +5,12 @@ organization itself, its settings and its budgets are changed through their own
 routes and the result is read back from
 ``GET /api/organizations/{org_id}/audit-events``, so every test checks what an
 Admin opening the audit log would see. The instance-wide log is read from
-``GET /api/admin/audit-events``, as a Super Admin reads it. The retention is set
-through ``/api/admin/audit-log-retention`` and enforced by the maintenance run.
+``GET /api/admin/audit-events``, as a Super Admin reads it. Either log is
+downloaded as a file from its ``/export`` route. The retention is set through
+``/api/admin/audit-log-retention`` and enforced by the maintenance run.
 """
 
+import csv
 import json
 import logging
 import re
@@ -77,6 +79,8 @@ COMPOSE_FILE = Path(__file__).resolve().parents[4] / 'docker-compose.yml'
 USER_ID = str(uuid4())
 RETENTION_URL = '/api/admin/audit-log-retention'
 INSTANCE_URL = '/api/admin/audit-events'
+ORG_EXPORT_URL = '/api/organizations/{org_id}/audit-events/export'
+INSTANCE_EXPORT_URL = f'{INSTANCE_URL}/export'
 SECRET_VALUE = 'canary-secret-value'
 DESCRIPTION = 'canary-description'
 HOSTS = ['api.example.com', 'files.example.com']
@@ -273,6 +277,25 @@ def _instance_events(audit, **filters):
     response = audit.client.get(INSTANCE_URL, params=filters)
     assert response.status_code == 200, response.text
     return response.json()['items']
+
+
+def _export(audit, url=ORG_EXPORT_URL, **params):
+    """The download of the org's audit log, or of the log at ``url``."""
+    response = audit.client.get(url.format(org_id=audit.org_id), params=params)
+    assert response.status_code == 200, response.text
+    return response
+
+
+def _exported_events(audit, url=ORG_EXPORT_URL, **filters):
+    """The events of an NDJSON export, in the order of the file."""
+    exported = _export(audit, url, format='ndjson', **filters)
+    return [json.loads(line) for line in exported.text.splitlines()]
+
+
+def _exported_rows(audit, **filters):
+    """The rows under the header of a CSV export, in the order of the file."""
+    exported = _export(audit, format='csv', **filters)
+    return list(csv.DictReader(StringIO(exported.text)))
 
 
 async def _stored_events(audit):
@@ -1116,6 +1139,306 @@ async def test_the_instance_audit_log_is_read_one_page_at_a_time(audit):
     ]
     assert [event['target_name'] for event in second['items']] == ['FIRST_KEY']
     assert second['next_page_id'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('filters', [{}, {'search': 'STRIPE', 'outcome': 'success'}])
+async def test_an_export_has_the_events_of_the_list_in_the_same_order(audit, filters):
+    # Arrange
+    _record_secret_history(audit)
+    listed = _events(audit, **filters)
+
+    # Act
+    exported = _exported_events(audit, **filters)
+
+    # Assert: one event per line, with the fields of the API.
+    assert listed
+    assert exported == listed
+
+
+@pytest.mark.asyncio
+async def test_a_csv_export_has_a_row_for_each_event_under_the_fields_of_the_api(
+    audit,
+):
+    # Arrange
+    _create_secret(audit)
+    audit.client.delete(f'{audit.base}/secrets/STRIPE_KEY')
+    listed = _events(audit)
+
+    # Act
+    rows = _exported_rows(audit)
+
+    # Assert: a list or an object is JSON in its cell, and nothing is an empty
+    # cell.
+    assert [
+        {
+            name: json.loads(cell) if name in ('changes', 'metadata') else cell or None
+            for name, cell in row.items()
+        }
+        for row in rows
+    ] == listed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('file_format', 'media_type'),
+    [('csv', 'text/csv'), ('ndjson', 'application/x-ndjson')],
+)
+async def test_an_export_is_downloaded_as_a_file_of_its_format(
+    audit, file_format, media_type
+):
+    # Act
+    exported = _export(audit, format=file_format)
+
+    # Assert
+    assert exported.headers['content-type'].startswith(media_type)
+    assert re.fullmatch(
+        rf'attachment; filename="audit_log_export_\d{{8}}_\d{{6}}\.{file_format}"',
+        exported.headers['content-disposition'],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('params', [{}, {'format': 'xlsx'}])
+async def test_an_export_with_no_format_or_an_unknown_one_is_rejected(audit, params):
+    # Act
+    response = audit.client.get(f'{audit.base}/audit-events/export', params=params)
+
+    # Assert
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_csv_cell_that_starts_like_a_formula_is_exported_as_text(audit):
+    # Arrange: a request can carry any User-Agent.
+    audit.client.post(
+        f'{audit.base}/secrets',
+        json={'name': 'STRIPE_KEY', 'value': SECRET_VALUE},
+        headers={'User-Agent': '=HYPERLINK("https://example.com")'},
+    )
+
+    # Act
+    (row,) = _exported_rows(audit)
+
+    # Assert
+    assert row['user_agent'] == '\'=HYPERLINK("https://example.com")'
+
+
+@pytest.mark.asyncio
+async def test_an_export_reads_the_events_past_its_first_batch(audit, monkeypatch):
+    # Arrange: five events, read two at a time.
+    monkeypatch.setattr(audit_events, 'EXPORT_BATCH_SIZE', 2)
+    names = ['FIRST_KEY', 'SECOND_KEY', 'THIRD_KEY', 'FOURTH_KEY', 'FIFTH_KEY']
+    for name in names:
+        _create_secret(audit, name)
+
+    # Act
+    rows = _exported_rows(audit)
+
+    # Assert: every event once, newest first, under one header.
+    assert [row['target_name'] for row in rows] == names[::-1]
+
+
+@pytest.mark.asyncio
+async def test_an_export_stops_at_the_most_events_a_file_holds(audit, monkeypatch):
+    # Arrange: five events, and a file that holds four.
+    monkeypatch.setattr(audit_events, 'EXPORT_BATCH_SIZE', 2)
+    monkeypatch.setattr(audit_events, 'EXPORT_MAX_EVENTS', 4)
+    for name in ('FIRST_KEY', 'SECOND_KEY', 'THIRD_KEY', 'FOURTH_KEY', 'FIFTH_KEY'):
+        _create_secret(audit, name)
+
+    # Act
+    exported = _exported_events(audit)
+
+    # Assert: the four newest.
+    assert [event['target_name'] for event in exported] == [
+        'FIFTH_KEY',
+        'FOURTH_KEY',
+        'THIRD_KEY',
+        'SECOND_KEY',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_export_is_recorded_with_who_made_it_and_the_filters_it_used(audit):
+    # Act
+    _export(
+        audit,
+        format='csv',
+        category='secret',
+        occurred_at__gte='2026-12-01T00:00:00+00:00',
+    )
+
+    # Assert
+    (event,) = _events(audit)
+    assert (event['action'], event['category']) == ('audit_log.exported', 'audit_log')
+    assert (event['actor_email'], event['actor_role']) == ('alice@acme.org', 'admin')
+    assert event['metadata'] == {
+        'format': 'csv',
+        'filters': {
+            'category': 'secret',
+            'occurred_at__gte': '2026-12-01T00:00:00+00:00',
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('file_format', ['csv', 'ndjson'])
+async def test_an_export_never_holds_a_secret_value_or_a_description(
+    audit, file_format
+):
+    # Arrange
+    _create_secret(audit, description=DESCRIPTION)
+    audit.client.put(
+        f'{audit.base}/secrets/STRIPE_KEY', json={'description': f'new {DESCRIPTION}'}
+    )
+    _replace_value(audit, 'STRIPE_KEY', f'new {SECRET_VALUE}')
+
+    # Act
+    exported = _export(audit, format=file_format).text
+
+    # Assert
+    assert 'org.secret.value_replaced' in exported
+    assert SECRET_VALUE not in exported
+    assert DESCRIPTION not in exported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('role', 'status_code'), [('owner', 200), ('admin', 200), ('member', 403)]
+)
+async def test_only_owners_and_admins_can_export_the_audit_log(
+    audit, role, status_code
+):
+    # Arrange
+    audit.role.name = role
+
+    # Act
+    response = audit.client.get(
+        f'{audit.base}/audit-events/export', params={'format': 'csv'}
+    )
+
+    # Assert
+    assert response.status_code == status_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('url', [ORG_EXPORT_URL, INSTANCE_EXPORT_URL])
+async def test_the_audit_log_cannot_be_exported_while_it_is_turned_off(audit, url):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+    audit.flag.return_value = False
+
+    # Act
+    response = audit.client.get(
+        url.format(org_id=audit.org_id), params={'format': 'csv'}
+    )
+
+    # Assert
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_a_super_admin_exports_the_events_of_every_org_and_of_the_instance(
+    audit, create_org
+):
+    # Arrange: a change in each of two orgs, then an instance-wide one.
+    other_org = create_org(name='Beta')
+    _create_secret(audit)
+    audit.client.post(
+        f'/api/organizations/{other_org.id}/secrets',
+        json={'name': 'BETA_KEY', 'value': SECRET_VALUE},
+    )
+    _sign_in_as_super_admin(audit)
+    audit.client.put(RETENTION_URL, json={'retention_days': 30})
+    listed = _instance_events(audit)
+
+    # Act
+    exported = _exported_events(audit, INSTANCE_EXPORT_URL)
+
+    # Assert: the events of the list, each with its organization.
+    assert [event['org_id'] for event in exported] == [
+        None,
+        str(other_org.id),
+        str(audit.org_id),
+    ]
+    assert exported == listed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('filters', 'actions'),
+    [
+        ({'instance_only': True}, ['instance.audit_log_retention.updated']),
+        (
+            {'actor_role': 'admin', 'action': 'org.secret.deleted'},
+            ['org.secret.deleted'],
+        ),
+    ],
+)
+async def test_an_instance_export_can_be_narrowed(audit, filters, actions):
+    # Arrange: an Admin creates and deletes a secret, a Super Admin changes the
+    # retention.
+    _create_secret(audit)
+    audit.client.delete(f'{audit.base}/secrets/STRIPE_KEY')
+    _sign_in_as_super_admin(audit)
+    audit.client.put(RETENTION_URL, json={'retention_days': 30})
+
+    # Act
+    exported = _exported_events(audit, INSTANCE_EXPORT_URL, **filters)
+
+    # Assert
+    assert [event['action'] for event in exported] == actions
+
+
+@pytest.mark.asyncio
+async def test_an_instance_export_can_be_narrowed_to_one_org(audit, create_org):
+    # Arrange
+    other_org = create_org()
+    _create_secret(audit)
+    audit.client.post(
+        f'/api/organizations/{other_org.id}/secrets',
+        json={'name': 'BETA_KEY', 'value': SECRET_VALUE},
+    )
+    _sign_in_as_super_admin(audit)
+
+    # Act
+    exported = _exported_events(audit, INSTANCE_EXPORT_URL, org_id=str(other_org.id))
+
+    # Assert
+    assert [event['target_name'] for event in exported] == ['BETA_KEY']
+
+
+@pytest.mark.asyncio
+async def test_an_instance_export_is_recorded_as_an_instance_wide_event(audit):
+    # Arrange
+    _sign_in_as_super_admin(audit)
+
+    # Act: narrowed to one organization.
+    _export(audit, INSTANCE_EXPORT_URL, format='ndjson', org_id=str(audit.org_id))
+
+    # Assert: it belongs to no organization, and names the one it was narrowed to.
+    (event,) = await _stored_events(audit)
+    assert event.action == 'audit_log.exported'
+    assert event.org_id is None
+    assert (event.actor_email, event.actor_role) == ('alice@acme.org', 'superadmin')
+    assert event.event_metadata == {
+        'format': 'ndjson',
+        'filters': {'org_id': str(audit.org_id)},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['owner', 'admin'])
+async def test_an_org_owner_or_admin_cannot_export_the_instance_audit_log(audit, role):
+    # Arrange: the signed-in user has an org role and no instance role.
+    audit.role.name = role
+
+    # Act
+    response = audit.client.get(INSTANCE_EXPORT_URL, params={'format': 'csv'})
+
+    # Assert
+    assert response.status_code == 403
 
 
 @pytest.mark.asyncio

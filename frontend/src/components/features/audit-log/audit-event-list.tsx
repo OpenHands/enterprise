@@ -92,6 +92,7 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
     I18nKey.AUDIT_LOG$ACTION_PROXY_ALLOWLIST_DELETED,
   "instance.audit_log_retention.updated":
     I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED,
+  "audit_log.exported": I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED,
 };
 
 const cellClassName = cn(
@@ -119,10 +120,18 @@ function AuditEventRow({
   const actionLabel = ACTION_LABELS[event.action];
   const changeSummary = event.changes.map(describeChange).join(" · ");
   // A sign-in changes nothing: its summary is the identity provider and, when
-  // the sign-in was refused, the reason.
+  // the sign-in was refused, the reason. An export changes nothing either: its
+  // summary is the file format and the filters it used.
   const summary =
     changeSummary ||
-    [event.metadata.identity_provider, event.metadata.reason]
+    [
+      event.metadata.identity_provider,
+      event.metadata.reason,
+      event.metadata.format,
+      ...Object.entries(event.metadata.filters ?? {}).map(
+        ([name, value]) => `${name}: ${String(value)}`,
+      ),
+    ]
       .filter((value) => typeof value === "string")
       .join(" · ");
   // A refused sign-in has no actor.

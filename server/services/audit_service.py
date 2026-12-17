@@ -68,6 +68,8 @@ TARGET_ORG_BUDGET = 'org_budget'
 TARGET_ORG_BUDGET_OVERRIDE = 'org_budget_override'
 CATEGORY_AUTH = 'auth'
 TARGET_USER = 'user'
+CATEGORY_AUDIT_LOG = 'audit_log'
+TARGET_AUDIT_LOG = 'audit_log'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -79,6 +81,7 @@ PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
 PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
 
 AUDIT_LOG_RETENTION_UPDATED = 'instance.audit_log_retention.updated'
+AUDIT_LOG_EXPORTED = 'audit_log.exported'
 
 API_KEY_CREATED = 'api_key.created'
 API_KEY_DELETED = 'api_key.deleted'
