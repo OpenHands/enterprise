@@ -10,8 +10,15 @@ export interface AuditEventChange {
   new?: unknown;
 }
 
-/** One audited change in an organization (`AuditEventItem`). */
+/**
+ * One audited change (`AuditEventItem`). The instance-wide API also says which
+ * organization it happened in (`InstanceAuditEventItem`).
+ */
 export interface AuditEvent {
+  /** Only from the instance-wide API. Null for an instance-wide event. */
+  org_id?: string | null;
+  /** The name when the event happened: it stays after a rename or a delete. */
+  org_name?: string | null;
   event_id: string;
   occurred_at: string;
   action: string;
@@ -39,6 +46,30 @@ export interface AuditEventPage {
   next_page_id: string | null;
 }
 
+/**
+ * Filters of an audit log. Each one narrows the list. `org_id`, `instance_only`
+ * and `actor_role` are for the instance-wide log only.
+ */
+export interface AuditEventFilters {
+  org_id?: string;
+  /** Only the events with no organization. */
+  instance_only?: boolean;
+  actor_role?: string;
+  /** ISO time with an offset: only the events at or after it. */
+  occurred_at__gte?: string;
+  /** ISO time with an offset: only the events before it. */
+  occurred_at__lt?: string;
+  category?: string;
+  action?: string;
+  outcome?: string;
+  /** The actor's whole email address. */
+  actor_email?: string;
+  /** Part of the actor's email address or of the target's name. */
+  search?: string;
+  target_type?: string;
+  target_id?: string;
+}
+
 /** How many days audit events are kept before they are deleted. */
 export interface AuditLogRetention {
   retention_days: number;
@@ -51,15 +82,39 @@ const RETENTION_PATH = "/api/admin/audit-log-retention";
 /**
  * The audit log of an organization. Needs the `view_audit_log` permission
  * and the `enable_audit_log` feature flag. The retention needs neither: any
- * signed-in user can read it, and a Super Admin sets it.
+ * signed-in user can read it, and a Super Admin sets it. The instance-wide log
+ * needs a Super Admin and the same feature flag.
  */
 export const auditEventsService = {
   /** One page of events, newest first. `pageId` is a previous page's `next_page_id`. */
-  list: async (orgId: string, pageId: string | null) => {
+  list: async (
+    orgId: string,
+    filters: AuditEventFilters,
+    pageId: string | null,
+  ) => {
     const { data } = await openHands.get<AuditEventPage>(
       `/api/organizations/${orgId}/audit-events`,
       {
-        params: { limit: PAGE_SIZE, ...(pageId ? { page_id: pageId } : {}) },
+        params: {
+          limit: PAGE_SIZE,
+          ...filters,
+          ...(pageId ? { page_id: pageId } : {}),
+        },
+      },
+    );
+    return data;
+  },
+
+  /** One page of the events of every organization and of the instance. */
+  listAll: async (filters: AuditEventFilters, pageId: string | null) => {
+    const { data } = await openHands.get<AuditEventPage>(
+      "/api/admin/audit-events",
+      {
+        params: {
+          limit: PAGE_SIZE,
+          ...filters,
+          ...(pageId ? { page_id: pageId } : {}),
+        },
       },
     );
     return data;

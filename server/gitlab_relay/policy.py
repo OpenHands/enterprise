@@ -188,13 +188,13 @@ async def gitlab_bound_sandbox_grant_allowed(
 ) -> bool:
     """Whether a GitLab reference bound to one sandbox may resolve (OHE-4328).
 
-    The caller has verified that the request's session key belongs to
-    ``sandbox_id``. That sandbox's persisted row must exist, belong to
-    ``user_id``, hold its credentials in the signed ``org_id`` and be direct;
-    the org must not be broker-only. There is no missing-row fallback, with
-    the deployment switch on or off, and brokered sandboxes of the user in
-    other orgs do not matter: the token reaches only this sandbox. Any
-    failure refuses.
+    The caller has verified that the request's callback key (or, for a sandbox
+    without one, its session key) belongs to ``sandbox_id``. That sandbox's
+    persisted row must exist, belong to ``user_id``, hold its credentials in the
+    signed ``org_id`` and be direct; the org must not be broker-only. There is
+    no missing-row fallback, with the deployment switch on or off, and brokered
+    sandboxes of the user in other orgs do not matter: the token reaches only
+    this sandbox. Any failure refuses.
     """
     try:
         from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
