@@ -26,6 +26,7 @@ import { useToolCatalog } from "#/hooks/query/use-tool-catalog";
 import SkillsService from "#/api/skills-service";
 import type { MarketplaceRegistration } from "#/types/settings";
 import { useLlmProfiles } from "#/hooks/query/use-llm-profiles";
+import { useMe } from "#/hooks/query/use-me";
 import { useSandboxSpecs } from "#/hooks/query/use-sandbox-specs";
 import { useSettings } from "#/hooks/query/use-settings";
 import { useAcpCredentialForm } from "#/hooks/use-acp-credential-form";
@@ -38,6 +39,7 @@ import {
 } from "#/utils/custom-toast-handlers";
 import { formControlBackNavButtonClassName } from "#/utils/form-control-classes";
 import { parseMcpConfig } from "#/utils/mcp-config";
+import { getAvailableApiKeyAccessLevels } from "#/utils/org/permission-checks";
 import {
   orgMcpServerDescription,
   toOrgMcpServerView,
@@ -135,6 +137,14 @@ export function AgentProfilesView() {
   const { data: llmProfilesData } = useLlmProfiles();
   const { data: sandboxSpecsPage, isLoading: sandboxSpecsLoading } =
     useSandboxSpecs();
+  const { data: me } = useMe();
+  // Only the SaaS server issues sandbox credentials a level can narrow.
+  const sandboxPermissionLevels =
+    config?.app_mode === "saas"
+      ? getAvailableApiKeyAccessLevels(me?.permissions ?? []).filter(
+          (level) => level !== "full_access",
+        )
+      : undefined;
   // Same query as the ACP credential form, so the list is fetched once.
   const secretsQuery = useSearchSecrets();
   const orgSecrets = useOrgSecrets();
@@ -682,6 +692,7 @@ export function AgentProfilesView() {
         orgMcpServersEnabled={orgMcpEnabled}
         sandboxSpecIds={(sandboxSpecsPage?.items ?? []).map(({ id }) => id)}
         sandboxSpecsLoading={sandboxSpecsLoading}
+        sandboxPermissionLevels={sandboxPermissionLevels}
       />
 
       <div className="flex justify-start gap-3 pt-4">

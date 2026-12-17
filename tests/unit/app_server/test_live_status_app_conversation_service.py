@@ -8433,6 +8433,52 @@ class TestLiveStatusAppConversationService:
             == f'/test/workspace/{conversation_id.hex}'
         )
 
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    async def test_start_gives_the_new_sandbox_the_permission_level_of_the_profile(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """The launch's profile snapshot supplies the access level of the new
+        sandbox's credentials."""
+        conversation_id = uuid4()
+        self._arrange_start_app_conversation(
+            conversation_id, mock_conversation_info_class, mock_remote_workspace_class
+        )
+        self.service._seed_sandbox_profiles = AsyncMock()
+        self.service._process_pending_messages = AsyncMock()
+        user = _TestUserInfo(
+            id='test_user_123',
+            sandbox_grouping_strategy=SandboxGroupingStrategy.NO_GROUPING,
+            active_agent_profile_id='profile-1',
+            active_agent_profile_sandbox_permission_level='read_only',
+        )
+        user.agent_settings = OpenHandsAgentSettings(llm=LLM(model='gpt-4'))
+        self.mock_user_context.get_user_info = AsyncMock(return_value=user)
+        seen: list[AgentProfileSandboxSpec | None] = []
+
+        async def wait_for_sandbox(task, profile_sandbox=None):
+            seen.append(profile_sandbox)
+            task.sandbox_id = self.mock_sandbox.id
+            yield task
+
+        self.service._wait_for_sandbox_start = wait_for_sandbox
+
+        async for _ in self.service._start_app_conversation(
+            AppConversationStartRequest(conversation_id=conversation_id)
+        ):
+            pass
+
+        assert seen == [
+            AgentProfileSandboxSpec(
+                spec_id=None, profile_id='profile-1', permission_level='read_only'
+            )
+        ]
+
     @pytest.mark.asyncio
     async def test_configure_llm_and_mcp_with_custom_remote_servers(self):
         """Test _configure_llm_and_mcp merges custom remote servers."""

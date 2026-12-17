@@ -1310,6 +1310,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             profile_grouping_strategy = getattr(
                 user, 'active_agent_profile_sandbox_grouping_strategy', None
             )
+            profile_permission_level = getattr(
+                user, 'active_agent_profile_sandbox_permission_level', None
+            )
             launched_profile = getattr(user, 'active_agent_profile_id', None)
             profile_sandbox = AgentProfileSandboxSpec(
                 spec_id=profile_spec_id if isinstance(profile_spec_id, str) else None,
@@ -1321,6 +1324,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 profile_id=(
                     launched_profile
                     if isinstance(launched_profile, str) and launched_profile
+                    else None
+                ),
+                permission_level=(
+                    profile_permission_level
+                    if isinstance(profile_permission_level, str)
                     else None
                 ),
             )

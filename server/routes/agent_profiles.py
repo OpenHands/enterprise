@@ -101,6 +101,7 @@ from openhands.sdk.profiles import (
 )
 from openhands.sdk.profiles.agent_profile_store import PROFILE_NAME_PATTERN
 from openhands.sdk.settings import apply_agent_settings_diff
+from server.auth.access_levels import ACCESS_LEVELS, FULL_ACCESS
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.constants import LITE_LLM_API_URL
@@ -720,6 +721,16 @@ def _reject_unknown_sandbox_grouping_strategy(profile: AgentProfile) -> None:
         )
 
 
+def _reject_unknown_sandbox_permission_level(profile: AgentProfile) -> None:
+    """422 unless the profile's permission level is one this deployment knows."""
+    level = profile.sandbox_permission_level
+    if level is not None and level != FULL_ACCESS and level not in ACCESS_LEVELS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Sandbox permission level '{level}' is not supported",
+        )
+
+
 def _with_canonical_sandbox_grouping_strategy(profile: AgentProfile) -> AgentProfile:
     """The profile with its sandbox option reduced to one of the two.
 
@@ -1025,14 +1036,16 @@ async def save_agent_profile(
     other side already owns ``name`` (the org collection for a personal save; a
     member's personal collection for an org save). 422 when ``sandbox.spec_id``
     names a sandbox spec this deployment does not offer, or when
-    ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value.
-    A retired sharing strategy is saved as ``GROUP_BY_NEWEST``.
+    ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value, or
+    when ``sandbox_permission_level`` is neither ``full_access`` nor an access
+    level. A retired sharing strategy is saved as ``GROUP_BY_NEWEST``.
     """
     # Validation needs no row lock, and the secret-name lookup opens its own
     # session, so both run before the collection is locked.
     profile = _validate_profile_body(name, body)
     await _reject_unknown_sandbox_spec(profile, sandbox_spec_service)
     _reject_unknown_sandbox_grouping_strategy(profile)
+    _reject_unknown_sandbox_permission_level(profile)
     profile = _with_canonical_sandbox_grouping_strategy(profile)
     if scope == 'org':
         await _enforce_org_profile_constraints(profile, effective_org_id)
