@@ -3164,6 +3164,33 @@ async def test_a_workspace_whose_jira_webhook_cannot_be_installed_is_recorded_in
 
 
 @pytest.mark.asyncio
+async def test_a_jira_data_center_workspace_stored_before_its_save_fails_is_recorded(
+    integrations,
+):
+    # Arrange: the Owner's own Jira link is to another workspace.
+    _save_workspace(integrations, 'jira-dc')
+
+    # Act: the second workspace is stored, then the Owner's link to it is refused.
+    response = integrations.client.post(
+        '/integration/jira-dc/workspaces',
+        json={
+            'workspace_name': 'jira2.acme.org',
+            'webhook_secret': WEBHOOK_SECRET,
+            'svc_acc_email': 'bot@acme.org',
+            'svc_acc_api_key': SERVICE_TOKEN,
+            'is_active': True,
+        },
+    )
+
+    # Assert
+    assert response.status_code == 400, response.text
+    assert [(e['action'], e['target_name']) for e in _events(integrations)] == [
+        ('integration.workspace.linked', 'jira2.acme.org'),
+        ('integration.workspace.linked', JIRA_DC_HOST),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_pausing_a_jira_data_center_workspace_records_the_old_and_new_status(
     integrations,
 ):
@@ -3304,6 +3331,41 @@ async def test_removing_an_azure_devops_webhook_is_recorded(integrations):
 
     # Assert
     assert response.status_code == 200, response.text
+    (event,) = _events(integrations)
+    assert event['action'] == 'integration.webhook.removed'
+    assert event['target_name'] == 'azure_devops/Acme'
+
+
+@pytest.mark.asyncio
+async def test_azure_devops_hooks_deleted_before_a_failure_are_recorded(
+    integrations,
+):
+    # Arrange: two hooks, and Azure fails to delete the second.
+    webhook_url = azure_devops.azure_devops_webhook_url()
+    integrations.azure.list_service_hook_subscriptions.return_value = [
+        {
+            'id': 'pr-hook',
+            'eventType': azure_devops.AZURE_DEVOPS_PR_COMMENT_EVENT,
+            'consumerInputs': {'url': webhook_url},
+        },
+        {
+            'id': 'work-hook',
+            'eventType': azure_devops.AZURE_DEVOPS_WORK_ITEM_COMMENT_EVENT,
+            'consumerInputs': {'url': webhook_url},
+        },
+    ]
+    integrations.azure.delete_service_hook_subscription.side_effect = [
+        None,
+        RuntimeError('Azure DevOps is unavailable'),
+    ]
+
+    # Act
+    response = integrations.client.post(
+        '/integration/azure-devops/uninstall-webhook', params={'organization': 'acme'}
+    )
+
+    # Assert
+    assert response.status_code == 500, response.text
     (event,) = _events(integrations)
     assert event['action'] == 'integration.webhook.removed'
     assert event['target_name'] == 'azure_devops/Acme'
