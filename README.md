@@ -86,7 +86,7 @@ To run other published versions, set any of these (shell or `.env`):
 | `AUTOMATION_IMAGE` | `ghcr.io/openhands/automation:<version>` | `ghcr.io/openhands/automation:main` |
 | `AGENT_CANVAS_IMAGE` | `ghcr.io/openhands/agent-canvas:<version>` | `ghcr.io/openhands/agent-canvas:main` |
 
-To send the automation service's heavy read-only queries to a PostgreSQL read replica instead of the bundled database, set these (shell or `.env`). The replica is optional: leave `AUTOMATION_READ_DB_HOST` unset and everything uses the primary. The automation image must be 1.41.1 or later.
+To send the automation service's heavy read-only queries to a PostgreSQL read replica instead of the bundled database, set these (shell or `.env`). The replica is optional: leave `AUTOMATION_READ_DB_HOST` unset and everything uses the primary. This needs an automation image that includes OpenHands/automation#891. No release up to 1.42.0 has it, so set `AUTOMATION_IMAGE=ghcr.io/openhands/automation:main` until one does.
 
 | Variable | Default | Notes |
 | --- | --- | --- |
