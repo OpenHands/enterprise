@@ -3650,7 +3650,7 @@ wheels = [
 
 [[package]]
 name = "openhands-agent-server"
-version = "1.72.0"
+version = "1.73.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiosqlite" },
@@ -3668,9 +3668,9 @@ dependencies = [
     { name = "websockets" },
     { name = "wsproto" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/98/ce/aa88e1c98df1658066690444a9effbd63332b22eeb6552ed403b6b794841/openhands_agent_server-1.72.0.tar.gz", hash = "sha256:8804b3f55e2154e41645f390929c2aa5f70769d8e229608448285c1f7d3ccb6d", size = 482876, upload-time = "2026-12-16T14:45:21.578Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/1a/e4a366ed83b0748b5774fcef5e1b4281f0022a7b18407f081168dd2dc23b/openhands_agent_server-1.73.0.tar.gz", hash = "sha256:4d352dc47731a354b09638ce346951f90e9da35c5cf97302fbae4de7676e30cd", size = 483092, upload-time = "2026-12-17T14:06:52.432Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/c6/38687ec32d16f6c61073f5bc2f5e998304a87d410a1052440ea788a6f61a/openhands_agent_server-1.72.0-py3-none-any.whl", hash = "sha256:4e59326493fa2e1412119122b7cc08e86ec7488a93b108a9e869c161c34cc7b1", size = 550592, upload-time = "2026-12-16T14:45:15.865Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/d9/877048db510bc3b2a30b7cdf3d18e7dd8c39f0d6c4670f29a592a2506d16/openhands_agent_server-1.73.0-py3-none-any.whl", hash = "sha256:9117ca91fa38eb8938832a7776d849ab34c03c78c12a67b838affd6d2c49aa87", size = 550901, upload-time = "2026-12-17T14:06:47.916Z" },
 ]
 
 [[package]]
@@ -3881,9 +3881,9 @@ requires-dist = [
     { name = "memory-profiler", specifier = "==0.61.0" },
     { name = "numpy", specifier = "==2.5.5" },
     { name = "openai", specifier = "==2.33.0" },
-    { name = "openhands-agent-server", specifier = "==1.72.0" },
-    { name = "openhands-sdk", specifier = "==1.72.0" },
-    { name = "openhands-tools", specifier = "==1.72.0" },
+    { name = "openhands-agent-server", specifier = "==1.73.0" },
+    { name = "openhands-sdk", specifier = "==1.73.0" },
+    { name = "openhands-tools", specifier = "==1.73.0" },
     { name = "opentelemetry-api", specifier = "==1.39.1" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", specifier = "==1.39.1" },
     { name = "orjson", specifier = "==3.13.0" },
@@ -3980,7 +3980,7 @@ test = [
 
 [[package]]
 name = "openhands-sdk"
-version = "1.72.0"
+version = "1.73.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -4004,14 +4004,14 @@ dependencies = [
     { name = "tree-sitter-bash" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5c/bc/69aa2f76802dd9aea544b59dde3159ad25ecab7bca49e2ba23fa47c58cdd/openhands_sdk-1.72.0.tar.gz", hash = "sha256:3abb4226e909058f520e5cc414b68284a8432c0b21ad3fcb9000884f48bd8f95", size = 932202, upload-time = "2026-12-16T14:45:22.503Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/27/26ce51f10fe17b2cf4864de28e720b8fbbfa2af56418677b6f703d847fa9/openhands_sdk-1.73.0.tar.gz", hash = "sha256:5c3152cb93ac132eb5f966134f51d5a83c6e0d1c77ac6ec44c53a6b3d0fb2b8f", size = 933100, upload-time = "2026-12-17T14:06:53.414Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0a/4a/29effe64e707dcdde0689503198688681abd9c756d829a0691fb37b19642/openhands_sdk-1.72.0-py3-none-any.whl", hash = "sha256:c193cdb6a9b85908daff5b67725ebef74f9e34dd7f81b0bb1ef295a82a9799a9", size = 1095885, upload-time = "2026-12-16T14:45:17.499Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/0c/5d2f173c8a6cbfdc73b2c9655cf5f826698d20474428ac7661c4a2d89822/openhands_sdk-1.73.0-py3-none-any.whl", hash = "sha256:98fc268f6e0c3dd126e9461e20e3423fe9541c6fa919af2ecbfc8a9ebd0afc6b", size = 1096866, upload-time = "2026-12-17T14:06:49.205Z" },
 ]
 
 [[package]]
 name = "openhands-tools"
-version = "1.72.0"
+version = "1.73.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "binaryornot" },
@@ -4028,9 +4028,9 @@ dependencies = [
     { name = "tree-sitter" },
     { name = "tree-sitter-bash" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/48/be/3c9684f4990597f887cfd2d0359d044f2459ef7d9d526e42261877f50d66/openhands_tools-1.72.0.tar.gz", hash = "sha256:453dedb6323f0d8b751b80b122e311529c3980649decdafb05f4358e7fe328d1", size = 202070, upload-time = "2026-12-16T14:45:23.458Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3b/ad/13af980207f253dfff49de8c931b99f19093d748375e8f299a6de9da2a65/openhands_tools-1.73.0.tar.gz", hash = "sha256:0315a0e85875d5d426cf7f290ab07cd71731acbda79ea3233b9f308bd372cc19", size = 202043, upload-time = "2026-12-17T14:06:54.325Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b0/be/5535a1c87c056a8924e9084dce34cc5baab648ec7dd2fa5e707a96e6b364/openhands_tools-1.72.0-py3-none-any.whl", hash = "sha256:2d7dfa43e9b57b6972e256efc26994772a93ec01051b295d495886370bd1fe87", size = 260143, upload-time = "2026-12-16T14:45:19.364Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/42/1436c1517b89af18557ceb009a5da4986fa90449652de51fe32dc09faaca/openhands_tools-1.73.0-py3-none-any.whl", hash = "sha256:6724818e868443e37dc8ddf7648dd1daf50f7ae4c71be9ccaf24fcbb12959b3c", size = 260145, upload-time = "2026-12-17T14:06:50.354Z" },
 ]
 
 [[package]]
@@ -4546,7 +4546,7 @@ name = "protobuf-py"
 version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
+    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/71/2a/6a08d3a3ddbfd745f987c5ff22129a979ea74319fbfe5b9d59c7a6730d25/protobuf_py-0.6.0.tar.gz", hash = "sha256:be6b8d84ba54380ca5e5e50f20e4dd42df81c845cf9dc8c021f147d8c516b341", size = 161533, upload-time = "2026-09-30T06:45:41.388Z" }
@@ -4976,7 +4976,7 @@ dependencies = [
     { name = "pyobjc-framework-avkit", marker = "(platform_release >= '13.0' and sys_platform != 'darwin') or (platform_release >= '13' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-avrouting", marker = "(platform_release >= '22.0' and sys_platform != 'darwin') or (platform_release >= '22' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-backgroundassets", marker = "(platform_release >= '22.0' and sys_platform != 'darwin') or (platform_release >= '22' and sys_platform == 'darwin')" },
-    { name = "pyobjc-framework-browserenginekit", marker = "(platform_release >= '23.4' and sys_platform != 'darwin') or (platform_release >= '23.4' and sys_platform == 'darwin')" },
+    { name = "pyobjc-framework-browserenginekit", marker = "platform_release >= '23.4' and (sys_platform != 'darwin' or sys_platform == 'darwin')" },
     { name = "pyobjc-framework-businesschat", marker = "(platform_release >= '18.0' and sys_platform != 'darwin') or (platform_release >= '18' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-calendarstore", marker = "(platform_release >= '9.0' and sys_platform != 'darwin') or (platform_release >= '9' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-callkit", marker = "(platform_release >= '20.0' and sys_platform != 'darwin') or (platform_release >= '20' and sys_platform == 'darwin')" },
@@ -5024,7 +5024,7 @@ dependencies = [
     { name = "pyobjc-framework-fileproviderui", marker = "(platform_release >= '19.0' and sys_platform != 'darwin') or (platform_release >= '19' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-findersync", marker = "(platform_release >= '14.0' and sys_platform != 'darwin') or (platform_release >= '14' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-fsevents", marker = "(platform_release >= '9.0' and sys_platform != 'darwin') or (platform_release >= '9' and sys_platform == 'darwin')" },
-    { name = "pyobjc-framework-fskit", marker = "(platform_release >= '24.4' and sys_platform != 'darwin') or (platform_release >= '24.4' and sys_platform == 'darwin')" },
+    { name = "pyobjc-framework-fskit", marker = "platform_release >= '24.4' and (sys_platform != 'darwin' or sys_platform == 'darwin')" },
     { name = "pyobjc-framework-gamecenter", marker = "(platform_release >= '12.0' and sys_platform != 'darwin') or (platform_release >= '12' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-gamecontroller", marker = "(platform_release >= '13.0' and sys_platform != 'darwin') or (platform_release >= '13' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-gamekit", marker = "(platform_release >= '12.0' and sys_platform != 'darwin') or (platform_release >= '12' and sys_platform == 'darwin')" },
@@ -5087,7 +5087,7 @@ dependencies = [
     { name = "pyobjc-framework-safariservices", marker = "(platform_release >= '16.0' and sys_platform != 'darwin') or (platform_release >= '16' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-safetykit", marker = "(platform_release >= '22.0' and sys_platform != 'darwin') or (platform_release >= '22' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-scenekit", marker = "(platform_release >= '11.0' and sys_platform != 'darwin') or (platform_release >= '11' and sys_platform == 'darwin')" },
-    { name = "pyobjc-framework-screencapturekit", marker = "(platform_release >= '21.4' and sys_platform != 'darwin') or (platform_release >= '21.4' and sys_platform == 'darwin')" },
+    { name = "pyobjc-framework-screencapturekit", marker = "platform_release >= '21.4' and (sys_platform != 'darwin' or sys_platform == 'darwin')" },
     { name = "pyobjc-framework-screensaver" },
     { name = "pyobjc-framework-screentime", marker = "(platform_release >= '20.0' and sys_platform != 'darwin') or (platform_release >= '20' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-scriptingbridge", marker = "(platform_release >= '9.0' and sys_platform != 'darwin') or (platform_release >= '9' and sys_platform == 'darwin')" },
@@ -5095,7 +5095,7 @@ dependencies = [
     { name = "pyobjc-framework-security" },
     { name = "pyobjc-framework-securityfoundation" },
     { name = "pyobjc-framework-securityinterface" },
-    { name = "pyobjc-framework-securityui", marker = "(platform_release >= '24.4' and sys_platform != 'darwin') or (platform_release >= '24.4' and sys_platform == 'darwin')" },
+    { name = "pyobjc-framework-securityui", marker = "platform_release >= '24.4' and (sys_platform != 'darwin' or sys_platform == 'darwin')" },
     { name = "pyobjc-framework-sensitivecontentanalysis", marker = "(platform_release >= '23.0' and sys_platform != 'darwin') or (platform_release >= '23' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-servicemanagement", marker = "(platform_release >= '10.0' and sys_platform != 'darwin') or (platform_release >= '10' and sys_platform == 'darwin')" },
     { name = "pyobjc-framework-sharedwithyou", marker = "(platform_release >= '22.0' and sys_platform != 'darwin') or (platform_release >= '22' and sys_platform == 'darwin')" },
