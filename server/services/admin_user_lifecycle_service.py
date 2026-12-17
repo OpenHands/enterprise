@@ -46,7 +46,10 @@ class AdminUserLifecycleService:
         self.remote = remote or UserLifecycleRemote()
 
     async def disable_user(self, user_id: str):
-        return await self._operate(user_id, 'disable')
+        result = await self._operate(user_id, 'disable')
+        if result is not None:
+            await self._pause_sandboxes(UUID(user_id))
+        return result
 
     async def enable_user(self, user_id: str):
         return await self._operate(user_id, 'enable')
@@ -68,6 +71,41 @@ class AdminUserLifecycleService:
         """
         await self._delete_service_account_sandboxes(UUID(user_id))
         return await self._operate(user_id, 'delete', service_account=True)
+
+    async def _pause_sandboxes(self, uid: UUID) -> None:
+        """Pause every running sandbox the user created."""
+        # Local imports to avoid circular dependencies.
+        from openhands.app_server.config import get_sandbox_service
+        from openhands.app_server.services.injector import InjectorState
+        from openhands.app_server.user.specifiy_user_context import (
+            USER_CONTEXT_ATTR,
+            SpecifyUserContext,
+        )
+
+        async with self.session_factory() as session:
+            has_sandboxes = await session.scalar(
+                select(StoredSandbox.id)
+                .where(StoredSandbox.created_by_user_id == str(uid))
+                .limit(1)
+            )
+        if has_sandboxes is None:
+            return
+        state = InjectorState()
+        setattr(state, USER_CONTEXT_ATTR, SpecifyUserContext(user_id=str(uid)))
+        try:
+            async with get_sandbox_service(state) as sandbox_service:
+                paused = await sandbox_service.pause_old_sandboxes(0)
+        except Exception as exc:
+            logger.exception(
+                'Disabled user sandbox pause failed', extra={'user_id': str(uid)}
+            )
+            raise LifecycleCleanupError(
+                'Lifecycle cleanup incomplete; user remains disabled. Retry the same operation.'
+            ) from exc
+        logger.info(
+            'Disabled user sandboxes paused',
+            extra={'user_id': str(uid), 'sandbox_ids': paused},
+        )
 
     async def _delete_service_account_sandboxes(self, uid: UUID) -> None:
         """Delete every sandbox the service account created.
