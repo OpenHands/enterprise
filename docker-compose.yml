@@ -218,6 +218,7 @@ services:
     environment:
       <<: *app-environment
       OH_WORKER_SCHEDULED_JOBS_APP_CONVERSATION_START_TASK_CLEAN: 'true'
+      OH_WORKER_SCHEDULED_JOBS_MAINTENANCE_TASKS: 'true'
     restart: unless-stopped
 
 volumes:
