@@ -63,6 +63,7 @@ from openhands.app_server.event_callback.sql_event_callback_service import (
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
+from openhands.app_server.sandbox.session_auth import require_callback_key_claims
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.types import SessionExpiredError
@@ -348,6 +349,7 @@ async def valid_sandbox(
                 raise HTTPException(
                     status.HTTP_401_UNAUTHORIZED, detail='Invalid callback key'
                 )
+            await require_callback_key_claims(callback_key, sandbox_record)
         else:
             assert session_api_key is not None
             sandbox_record = (
@@ -873,6 +875,8 @@ async def _sandbox_id_for_credentials(
                 record = await sandbox_service.get_sandbox_record_by_callback_key(
                     callback_key
                 )
+                if record is not None:
+                    await require_callback_key_claims(callback_key, record)
             else:
                 assert session_api_key is not None
                 record = await sandbox_service.get_sandbox_record_by_session_api_key(

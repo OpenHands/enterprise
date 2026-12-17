@@ -20,6 +20,7 @@ from storage.org_secrets_store import OrgSecretsStore
 from storage.role import Role
 from storage.saas_secrets_store import SaasSecretsStore
 from storage.user import User
+from tests.jwt_support import make_jwt_service
 
 
 @pytest.fixture
@@ -60,10 +61,6 @@ async def org_lookup(
         return SaasSecretsStore(user_id, jwt, effective_org_id=effective_org_id)
 
     monkeypatch.setattr(SaasSecretsStore, 'get_instance', secrets_store)
-    # System key provisioning is separate from the custom-secret lookup under test.
-    monkeypatch.setattr(
-        SaasUserAuth, '_get_openhands_api_key', AsyncMock(return_value='')
-    )
     for org, value in ((org_a, 'fake-a'), (org_b, 'fake-b')):
         await OrgSecretsStore(org.id, jwt).create_shared(
             name='DB_SYNC_CANARY',
@@ -491,6 +488,7 @@ async def resolver_sandbox_factory(async_session_maker, monkeypatch):
                     user_context=context,
                     httpx_client=client,
                     db_session=session,
+                    jwt_service=make_jwt_service(),
                 )
                 monkeypatch.setattr(
                     service,

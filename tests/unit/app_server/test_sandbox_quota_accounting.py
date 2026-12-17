@@ -22,6 +22,7 @@ from openhands.app_server.shared import server_config
 from openhands.app_server.user.user_models import UserInfo
 from server.services.daily_sandbox_quota_service import DailySandboxQuotaService
 from storage.user import User
+from tests.jwt_support import make_jwt_service
 
 
 @dataclass
@@ -74,6 +75,7 @@ async def sandbox_quota(app_db_session, async_session_maker, create_user, monkey
             user_context=user_context_override or user_context,
             httpx_client=AsyncMock(),
             db_session=db_session,
+            jwt_service=make_jwt_service(),
         )
         service.pause_old_sandboxes = AsyncMock(return_value=[])
         service._init_environment = AsyncMock(return_value={})
@@ -166,6 +168,7 @@ async def test_wait_timeout_refunds_and_running_keeps_reservation(
             user_context=user_context,
             httpx_client=AsyncMock(),
             db_session=db_session,
+            jwt_service=make_jwt_service(),
         )
         service.pause_old_sandboxes = AsyncMock(return_value=[])
         service._init_environment = AsyncMock(return_value={})

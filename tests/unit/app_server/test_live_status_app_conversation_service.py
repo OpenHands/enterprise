@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sys
+import time
 import types
 import zipfile
 from datetime import datetime
@@ -487,6 +488,91 @@ class TestLiveStatusAppConversationService:
                     name=AGENT_SERVER, url='http://agent-server:8000', port=60000
                 )
             ],
+        )
+
+    def _use_real_jwt_service(self):
+        from tests.jwt_support import make_jwt_service
+
+        self.service.jwt_service = make_jwt_service()
+
+    def test_agent_token_secret_is_a_signed_token_for_the_sandbox(self):
+        from openhands.app_server.sandbox.sandbox_jwt import (
+            SandboxJwtKind,
+            verify_sandbox_jwt,
+        )
+
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        org_id = uuid4()
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        sandbox.credential_org_id = org_id
+        sandbox.sandbox_permission_level = 'read_only'
+
+        secrets = self.service._agent_token_secret(sandbox)
+
+        assert set(secrets) == {'OPENHANDS_API_KEY'}
+        claims = verify_sandbox_jwt(
+            self.service.jwt_service,
+            secrets['OPENHANDS_API_KEY'].get_value(),
+            SandboxJwtKind.AGENT,
+        )
+        assert claims.sandbox_id == 'sb-1'
+        assert claims.user_id == 'test_user_123'
+        assert claims.org_id == str(org_id)
+        assert claims.level == 'read_only'
+        assert secrets['OPENHANDS_API_KEY'].scope == 'personal'
+
+    def test_agent_token_secret_defaults_to_full_access(self):
+        from openhands.app_server.sandbox.sandbox_jwt import (
+            SandboxJwtKind,
+            verify_sandbox_jwt,
+        )
+
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+
+        secrets = self.service._agent_token_secret(
+            self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        )
+
+        claims = verify_sandbox_jwt(
+            self.service.jwt_service,
+            secrets['OPENHANDS_API_KEY'].get_value(),
+            SandboxJwtKind.AGENT,
+        )
+        assert claims.level == 'full_access'
+
+    def test_agent_token_secret_is_minted_afresh_on_every_call(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+
+        first = self.service._agent_token_secret(sandbox)
+        time.sleep(1.1)
+        second = self.service._agent_token_secret(sandbox)
+
+        assert (
+            first['OPENHANDS_API_KEY'].get_value()
+            != second['OPENHANDS_API_KEY'].get_value()
+        )
+
+    def test_agent_token_secret_is_empty_for_a_sandbox_without_an_owner(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        sandbox.created_by_user_id = None
+
+        assert self.service._agent_token_secret(sandbox) == {}
+
+    def test_agent_token_secret_is_empty_where_the_backend_cannot_check_it(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock()
+
+        assert (
+            self.service._agent_token_secret(
+                self._sandbox(SandboxStatus.RUNNING, 'session-key')
+            )
+            == {}
         )
 
     @pytest.mark.asyncio
@@ -3813,7 +3899,6 @@ class TestLiveStatusAppConversationService:
         self.mock_user_context.get_secrets = AsyncMock(
             return_value={
                 'PERSONAL_TOKEN': StaticSecret(value=SecretStr('mine')),
-                'OPENHANDS_API_KEY': StaticSecret(value=SecretStr('oh')),
             }
         )
         self.mock_user_context.get_effective_org_id = AsyncMock(
@@ -3842,11 +3927,7 @@ class TestLiveStatusAppConversationService:
         # none of the launching member's own (OHE-3935).
         secrets = await self._launch_org_profile_secrets(None)
 
-        assert set(secrets) == {
-            'SHARED_DATADOG_KEY',
-            'ORG_SONARQUBE_TOKEN',
-            'OPENHANDS_API_KEY',
-        }
+        assert set(secrets) == {'SHARED_DATADOG_KEY', 'ORG_SONARQUBE_TOKEN'}
         assert secrets['SHARED_DATADOG_KEY'].get_value() == 'dd'
         # Org-shared secrets must be advertised as the organization's
         # identity, not the launching member's.
@@ -3863,7 +3944,7 @@ class TestLiveStatusAppConversationService:
     ):
         secrets = await self._launch_org_profile_secrets(['ORG_SONARQUBE_TOKEN'])
 
-        assert set(secrets) == {'ORG_SONARQUBE_TOKEN', 'OPENHANDS_API_KEY'}
+        assert set(secrets) == {'ORG_SONARQUBE_TOKEN'}
         assert secrets['ORG_SONARQUBE_TOKEN'].scope == 'organization'
         assert secrets['ORG_SONARQUBE_TOKEN'].scope == 'organization'
 
@@ -3878,7 +3959,7 @@ class TestLiveStatusAppConversationService:
 
         secrets = await self._launch_org_profile_secrets(None, org_id=personal_org_id)
 
-        assert set(secrets) == {'PERSONAL_TOKEN', 'OPENHANDS_API_KEY'}
+        assert set(secrets) == {'PERSONAL_TOKEN'}
         assert secrets['PERSONAL_TOKEN'].get_value() == 'mine'
 
     @pytest.mark.asyncio
@@ -3893,7 +3974,7 @@ class TestLiveStatusAppConversationService:
             ['SHARED_DATADOG_KEY'], org_id=personal_org_id
         )
 
-        assert set(secrets) == {'PERSONAL_TOKEN', 'OPENHANDS_API_KEY'}
+        assert set(secrets) == {'PERSONAL_TOKEN'}
 
     @pytest.mark.asyncio
     async def test_build_request_without_a_profile_launches_the_default_set(self):
@@ -4459,6 +4540,7 @@ class TestLiveStatusAppConversationService:
         running_sandbox.status = SandboxStatus.RUNNING
         running_sandbox.created_by_user_id = user_id
         running_sandbox.agent_profile_id = None
+        running_sandbox.sandbox_permission_level = None
         running_sandbox.created_at = datetime(2026, 10, 1)
 
         other_user_sandbox = Mock(spec=SandboxInfo)
@@ -4550,12 +4632,14 @@ class TestLiveStatusAppConversationService:
         started_by: SandboxStartedBy | None = None,
         sandbox_image: str | None = None,
         agent_profile_id: str | None = None,
+        sandbox_permission_level: str | None = None,
     ) -> SandboxInfo:
         return SandboxInfo(
             id=sandbox_id,
             created_by_user_id='test_user_123',
             started_by=started_by,
             agent_profile_id=agent_profile_id,
+            sandbox_permission_level=sandbox_permission_level,
             sandbox_spec_id=sandbox_spec_id,
             sandbox_image=sandbox_image,
             status=SandboxStatus.RUNNING,
@@ -4712,6 +4796,41 @@ class TestLiveStatusAppConversationService:
 
         # Assert
         assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'sandbox_level, launch_level, joins',
+        [
+            pytest.param('read_only', 'read_only', True, id='same level'),
+            pytest.param('read_only', None, False, id='launch wants full access'),
+            pytest.param(None, 'read_only', False, id='sandbox has full access'),
+            pytest.param(None, None, True, id='both full access by default'),
+            pytest.param(None, 'full_access', True, id='full access spelled out'),
+        ],
+    )
+    async def test_find_running_sandbox_for_user_joins_only_a_sandbox_of_the_same_level(
+        self, sandbox_level, launch_level, joins
+    ):
+        sandbox = self._running_sandbox(
+            'sbx',
+            'ghcr.io/openhands/agent-server:1.57.0-python',
+            datetime(2026, 10, 1),
+            SandboxStartedBy.APP_CONVERSATION,
+            agent_profile_id='profile-1',
+            sandbox_permission_level=sandbox_level,
+        )
+        self._search_returns(sandbox)
+
+        result = await self.service._find_running_sandbox_for_user(
+            AgentProfileSandboxSpec(
+                spec_id=None,
+                grouping_strategy=SandboxGroupingStrategy.GROUP_BY_NEWEST,
+                profile_id='profile-1',
+                permission_level=launch_level,
+            )
+        )
+
+        assert (result is sandbox) is joins
 
     @pytest.mark.asyncio
     async def test_wait_for_sandbox_start_records_a_new_sandbox_as_conversation_started(
@@ -11319,6 +11438,7 @@ def _resume_restore_service(*, providers, azure_token=None, conversations=(), po
         'restore_git_credentials_after_resume',
         '_mask_secrets_in_sandbox_conversations',
         '_sandbox_git_provider_ids',
+        '_agent_token_secret',
     ):
         setattr(
             service,

@@ -25,6 +25,10 @@ from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.final_metrics import persist_sandbox_final_metrics
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
+from openhands.app_server.sandbox.sandbox_jwt import (
+    SandboxJwtKind,
+    mint_sandbox_jwt,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -65,6 +69,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
 from openhands.app_server.sandbox.sandbox_store import (
     CALLBACK_KEY_HEADER,
     REMOTE_BACKEND,
+    LifecycleState,
     SandboxGitLabAccess,
     StoredSandbox,
     generate_callback_key,
@@ -73,6 +78,8 @@ from openhands.app_server.sandbox.sandbox_store import (
     get_stored_sandbox_by_callback_key,
     get_stored_sandbox_by_session_api_key,
     hash_callback_key,
+    mark_paused,
+    mark_running,
     sandbox_started_by,
     search_stored_sandboxes,
     secure_select,
@@ -82,6 +89,7 @@ from openhands.app_server.sandbox.sandbox_store import (
 )
 from openhands.app_server.sandbox.unload import unload_sandbox_conversations
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.settings.settings_models import (
     SandboxGroupingStrategy,
     grouped_workspace_dir,
@@ -131,6 +139,8 @@ def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
         created_by_user_id=stored_sandbox.created_by_user_id,
         credential_org_id=stored_sandbox.credential_org_id,
         has_callback_key=stored_sandbox.callback_key_hash is not None,
+        sandbox_permission_level=stored_sandbox.sandbox_permission_level,
+        running=stored_sandbox.lifecycle_state == LifecycleState.RUNNING,
     )
 
 
@@ -184,6 +194,7 @@ class RemoteSandboxService(SandboxService):
     user_context: UserContext
     httpx_client: httpx.AsyncClient
     db_session: AsyncSession
+    jwt_service: JwtService
     # Sandboxes started by this instance whose quota reservation is not yet
     # confirmed by the sandbox reaching RUNNING: sandbox_id -> user_id.
     # wait_for_sandbox_running settles each entry (keep on success, refund
@@ -271,6 +282,7 @@ class RemoteSandboxService(SandboxService):
             credential_org_id=stored.credential_org_id,
             started_by=sandbox_started_by(stored),
             agent_profile_id=stored.agent_profile_id,
+            sandbox_permission_level=stored.sandbox_permission_level,
             sandbox_spec_id=sandbox_spec_id,
             sandbox_image=stored.sandbox_image,
             status=status,
@@ -310,6 +322,8 @@ class RemoteSandboxService(SandboxService):
                 f'Refreshed session_api_key_hash for sandbox {stored.id} from its '
                 'running runtime'
             )
+        if stored.lifecycle_state != LifecycleState.RUNNING:
+            mark_running(stored)
 
     def _get_sandbox_status_from_runtime(
         self, runtime: dict[str, Any] | None
@@ -629,6 +643,11 @@ class RemoteSandboxService(SandboxService):
 
         return _to_sandbox_record(stored_sandbox)
 
+    async def get_sandbox_record(self, sandbox_id: str) -> SandboxRecord | None:
+        """Get persisted sandbox identity by id — DB lookup only."""
+        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
+
     async def get_sandbox_record_by_callback_key(
         self, callback_key: str
     ) -> SandboxRecord | None:
@@ -777,6 +796,9 @@ class RemoteSandboxService(SandboxService):
                 started_by=started_by.value,
                 agent_profile_id=(
                     profile_sandbox.profile_id if profile_sandbox else None
+                ),
+                sandbox_permission_level=(
+                    profile_sandbox.permission_level if profile_sandbox else None
                 ),
                 sandbox_spec_id=sandbox_spec.id,
                 sandbox_image=(
@@ -957,10 +979,32 @@ class RemoteSandboxService(SandboxService):
         """
         if not self.web_url or stored_sandbox.callback_key_hash is not None:
             return None
-        callback_key = generate_callback_key()
+        callback_key = self._new_callback_key(stored_sandbox)
         stored_sandbox.callback_key_hash = hash_callback_key(callback_key)
         await self.db_session.commit()
         return callback_key
+
+    def _new_callback_key(self, stored_sandbox: StoredSandbox) -> str:
+        """A signed token naming the sandbox and its owner.
+
+        Only its hash is stored, so a lookup finds the row and the claims are
+        checked against it. A sandbox without an owner (a system sandbox) has no
+        user to name and gets a random key.
+        """
+        if not stored_sandbox.created_by_user_id:
+            return generate_callback_key()
+        return mint_sandbox_jwt(
+            self.jwt_service,
+            sandbox_id=stored_sandbox.id,
+            user_id=stored_sandbox.created_by_user_id,
+            org_id=(
+                str(stored_sandbox.credential_org_id)
+                if stored_sandbox.credential_org_id
+                else None
+            ),
+            level=stored_sandbox.sandbox_permission_level,
+            kind=SandboxJwtKind.CALLBACK,
+        )
 
     async def _settle_callback_key(
         self,
@@ -1267,6 +1311,7 @@ class RemoteSandboxService(SandboxService):
             _logger.info(
                 f'Updated session_api_key_hash for sandbox {sandbox_id} after resume'
             )
+        mark_running(stored_sandbox)
         return SandboxResumeOutcome.RESUMED
 
     async def pause_sandbox(self, sandbox_id: str) -> bool:
@@ -1293,6 +1338,7 @@ class RemoteSandboxService(SandboxService):
                 # Security: Invalidate the session API key hash to prevent
                 # leaked keys from being used while the sandbox is paused.
                 stored_sandbox.session_api_key_hash = None
+                mark_paused(stored_sandbox)
 
             response = await self._send_runtime_api_request(
                 'POST',
@@ -1906,6 +1952,7 @@ class RemoteSandboxServiceInjector(SandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
+            get_jwt_service,
             get_sandbox_spec_service,
             get_user_context,
         )
@@ -1929,6 +1976,7 @@ class RemoteSandboxServiceInjector(SandboxServiceInjector):
             get_sandbox_spec_service(state, request) as sandbox_spec_service,
             get_httpx_client(state, request) as httpx_client,
             get_db_session(state, request) as db_session,
+            get_jwt_service(state, request) as jwt_service,
         ):
             yield RemoteSandboxService(
                 sandbox_spec_service=sandbox_spec_service,
@@ -1942,4 +1990,5 @@ class RemoteSandboxServiceInjector(SandboxServiceInjector):
                 user_context=user_context,
                 httpx_client=httpx_client,
                 db_session=db_session,
+                jwt_service=jwt_service,
             )

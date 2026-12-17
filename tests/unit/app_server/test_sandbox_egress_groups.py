@@ -47,6 +47,7 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     resolve_sandbox_spec,
 )
 from openhands.app_server.user.user_context import UserContext
+from tests.jwt_support import make_jwt_service
 
 _LOG = logging.getLogger(__name__)
 API_URL = 'https://runtime-api.example.com'
@@ -263,6 +264,7 @@ def _service(specs: SandboxSpecService, api: _RuntimeApi) -> RemoteSandboxServic
         user_context=user_context,
         httpx_client=client,
         db_session=db_session,
+        jwt_service=make_jwt_service(),
     )
     service.pause_old_sandboxes = AsyncMock(return_value=[])
     # Daily quota metering is covered elsewhere; keep it out of these starts.

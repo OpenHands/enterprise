@@ -276,6 +276,15 @@ class SandboxService(ABC):
         Return None if no sandbox matches the key.
         """
 
+    async def get_sandbox_record(self, sandbox_id: str) -> SandboxRecord | None:
+        """Get persisted sandbox identity by id, without querying the runtime.
+
+        Only a backend whose rows say whether the sandbox is running can answer
+        for the signed sandbox tokens. Every other backend has none, so no
+        token is accepted.
+        """
+        return None
+
     async def get_sandbox_record_by_callback_key(
         self, callback_key: str
     ) -> SandboxRecord | None:

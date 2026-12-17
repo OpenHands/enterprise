@@ -34,6 +34,11 @@ from openhands.app_server.sandbox.remote_sandbox_service import (
     RemoteSandboxService,
     _hash_session_api_key,
 )
+from openhands.app_server.sandbox.sandbox_jwt import (
+    FULL_ACCESS,
+    SandboxJwtKind,
+    verify_sandbox_jwt,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -51,12 +56,16 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
 from openhands.app_server.sandbox.sandbox_store import (
     DOCKER_BACKEND,
     REMOTE_BACKEND,
+    LifecycleState,
     StoredSandbox,
     hash_callback_key,
+    mark_paused,
+    mark_running,
 )
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from tests.jwt_support import make_jwt_service
 
 
 @pytest.fixture
@@ -134,6 +143,7 @@ def remote_sandbox_service(
         user_context=mock_user_context,
         httpx_client=mock_httpx_client,
         db_session=mock_db_session,
+        jwt_service=make_jwt_service(),
     )
 
 
@@ -1660,6 +1670,7 @@ class TestBuildSandboxStartRequest:
             user_context=AsyncMock(spec=UserContext),
             httpx_client=AsyncMock(spec=httpx.AsyncClient),
             db_session=AsyncMock(spec=AsyncSession),
+            jwt_service=make_jwt_service(),
         )
         spec = SandboxSpecInfo(
             id='test-image:latest',
@@ -1692,6 +1703,7 @@ class TestBuildSandboxStartRequest:
             user_context=AsyncMock(spec=UserContext),
             httpx_client=AsyncMock(spec=httpx.AsyncClient),
             db_session=AsyncMock(spec=AsyncSession),
+            jwt_service=make_jwt_service(),
         )
         spec = RemoteSandboxSpecInfo(
             id='test-image:latest',
@@ -1729,6 +1741,7 @@ class TestBuildSandboxStartRequest:
             user_context=AsyncMock(spec=UserContext),
             httpx_client=AsyncMock(spec=httpx.AsyncClient),
             db_session=AsyncMock(spec=AsyncSession),
+            jwt_service=make_jwt_service(),
         )
         spec = SandboxSpecInfo(
             id='test-image:latest',
@@ -3746,6 +3759,7 @@ class TestDeleteSandboxKeyHandling:
             user_context=mock_user_context,
             httpx_client=AsyncMock(spec=httpx.AsyncClient),
             db_session=real_session,
+            jwt_service=make_jwt_service(),
         )
 
     @pytest.mark.asyncio
@@ -4391,3 +4405,137 @@ class TestWebhookKeyIsStoredBeforeTheRuntimeCall:
 
         async with async_session_maker() as session:
             assert await session.get(StoredSandbox, 'failed') is None
+
+
+class TestSandboxAccessToken:
+    """The callback key is a signed token, and the row says whether it counts."""
+
+    @staticmethod
+    async def _start(service, profile_sandbox=None, user_id='test-user-123'):
+        response = MagicMock()
+        response.json.return_value = {
+            **create_runtime_data(),
+            'webhooks_configured': True,
+        }
+        service.httpx_client.request.return_value = response
+        service.pause_old_sandboxes = AsyncMock(return_value=[])
+        service.db_session.add = MagicMock()
+        service.user_context.get_user_id = AsyncMock(return_value=user_id)
+        await service.start_sandbox(
+            sandbox_id='sbx-jwt', profile_sandbox=profile_sandbox
+        )
+        body = service.httpx_client.request.call_args.kwargs['json']
+        return body, service.db_session.add.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_the_callback_key_names_the_sandbox_and_its_owner(
+        self, remote_sandbox_service
+    ):
+        body, stored = await self._start(remote_sandbox_service)
+
+        key = body['webhooks'][0]['headers']['X-Callback-Key']
+        claims = verify_sandbox_jwt(make_jwt_service(), key, SandboxJwtKind.CALLBACK)
+        assert claims.sandbox_id == 'sbx-jwt'
+        assert claims.user_id == 'test-user-123'
+        assert claims.level == FULL_ACCESS
+        assert stored.callback_key_hash == hash_callback_key(key)
+
+    @pytest.mark.asyncio
+    async def test_the_level_of_the_profile_is_stored_and_signed(
+        self, remote_sandbox_service
+    ):
+        profile = AgentProfileSandboxSpec(
+            spec_id=None, profile_id='p-1', permission_level='read_only'
+        )
+
+        body, stored = await self._start(
+            remote_sandbox_service, profile_sandbox=profile
+        )
+
+        key = body['webhooks'][0]['headers']['X-Callback-Key']
+        claims = verify_sandbox_jwt(make_jwt_service(), key, SandboxJwtKind.CALLBACK)
+        assert stored.sandbox_permission_level == 'read_only'
+        assert claims.level == 'read_only'
+
+    @pytest.mark.asyncio
+    async def test_a_start_without_a_profile_stores_no_level(
+        self, remote_sandbox_service
+    ):
+        _, stored = await self._start(remote_sandbox_service)
+
+        assert stored.sandbox_permission_level is None
+
+    @pytest.mark.asyncio
+    async def test_a_new_sandbox_is_running(self, remote_sandbox_service):
+        _, stored = await self._start(remote_sandbox_service)
+
+        assert stored.lifecycle_state == LifecycleState.RUNNING
+
+    @pytest.mark.asyncio
+    async def test_the_record_carries_the_level_and_running_state(
+        self, remote_sandbox_service
+    ):
+        stored = create_stored_sandbox()
+        stored.sandbox_permission_level = 'read_only'
+        mark_running(stored)
+        remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+
+        record = await remote_sandbox_service.get_sandbox_record('test-sandbox-123')
+
+        assert record.sandbox_permission_level == 'read_only'
+        assert record.running is True
+        assert record.created_by_user_id == 'test-user-123'
+
+    @pytest.mark.asyncio
+    async def test_a_paused_sandbox_is_not_running(self, remote_sandbox_service):
+        stored = create_stored_sandbox()
+        mark_running(stored)
+        mark_paused(stored)
+        remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+
+        record = await remote_sandbox_service.get_sandbox_record('test-sandbox-123')
+
+        assert record.running is False
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_sandbox_has_no_record(self, remote_sandbox_service):
+        remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=None)
+
+        assert await remote_sandbox_service.get_sandbox_record('nope') is None
+
+    @pytest.mark.asyncio
+    async def test_pause_stops_the_tokens_from_counting(self, remote_sandbox_service):
+        stored = create_stored_sandbox(session_api_key_hash='h')
+        mark_running(stored)
+        remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+        remote_sandbox_service._get_runtime = AsyncMock(
+            return_value=create_runtime_data(status='paused')
+        )
+        response = MagicMock()
+        response.status_code = 200
+        remote_sandbox_service.httpx_client.request.return_value = response
+
+        assert await remote_sandbox_service.pause_sandbox('test-sandbox-123') is True
+
+        record = await remote_sandbox_service.get_sandbox_record('test-sandbox-123')
+        assert record.running is False
+
+    @pytest.mark.asyncio
+    async def test_resume_makes_the_tokens_count_again(self, remote_sandbox_service):
+        stored = create_stored_sandbox()
+        mark_running(stored)
+        mark_paused(stored)
+        remote_sandbox_service._get_stored_sandbox = AsyncMock(return_value=stored)
+        remote_sandbox_service._get_runtime = AsyncMock(
+            return_value=create_runtime_data(status='paused')
+        )
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {'session_api_key': 'new-session-key'}
+        remote_sandbox_service.httpx_client.request.return_value = response
+
+        assert await remote_sandbox_service.resume_sandbox('test-sandbox-123') is True
+
+        record = await remote_sandbox_service.get_sandbox_record('test-sandbox-123')
+        assert record.running is True

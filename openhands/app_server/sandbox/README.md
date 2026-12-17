@@ -41,6 +41,12 @@ must not need the plaintext session key (a sandbox may hold only its hash):
   (the SDK's `workspace.get_secrets()`) keeps using the session key it got from
   the app API. A wrong callback key is never rescued by a valid session key, and
   the two keys are never interchangeable.
+- The callback key of a sandbox with an owner is a signed token
+  (`sandbox_jwt.py`, `JwtAudience.SANDBOX_ACCESS`, `kind=callback`) with the
+  sandbox id, the owner, the org and a permission level. Only its hash is
+  stored, and the claims are checked against the row: the sandbox must exist,
+  belong to the owner, be running, and have the same level. A sandbox started
+  before this change keeps its random key, which is accepted on the hash alone.
 - `GET` and `PUT /sandboxes/{id}/credential-bindings/CODEX_AUTH_JSON` take an
   `X-Access-Token` that Enterprise signed for the sandbox
   (`JwtAudience.CODEX_CREDENTIAL_BINDING`). The agent server stores a binding's
@@ -363,3 +369,20 @@ on the volume still decrypt.
   The app does not initialize it again until the sandbox is paused and resumed.
 - As on E2B, pods must be able to reach `OH_WEB_URL` (or
   `AGENT_SANDBOX_WEBHOOK_BASE_URL`), because there is no polling fallback.
+
+## Agent token (`OPENHANDS_API_KEY`)
+
+Each conversation launch and resume hands the agent a signed token
+(`kind=agent`) as the `OPENHANDS_API_KEY` secret. It is a bearer credential on
+the user API, but unlike a stored API key it is tied to one sandbox:
+
+- It acts as the sandbox's owner, in the org the sandbox was started under.
+- It stops working while the sandbox is not running, and when the owner is
+  disabled or leaves the org. Each use is logged as `sandbox_token_used`.
+- It expires after `SANDBOX_AGENT_TOKEN_TTL_SECONDS` (default 14 days). Every
+  launch and resume mints a new one. `SANDBOX_CALLBACK_TOKEN_TTL_SECONDS`
+  (default 365 days) bounds the callback key the same way.
+- Its permission level is the access level of the sandbox, recorded in
+  `sandbox_permission_level` when the sandbox starts and enforced with the same
+  route list as API-key access levels (`server/auth/access_levels.py`). No level
+  means full access. A launch only joins a shared sandbox of its own level.
