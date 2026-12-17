@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Lock } from "lucide-react";
 import { AuditEventFilterBar } from "#/components/features/audit-log/audit-event-filter-bar";
 import { AuditEventList } from "#/components/features/audit-log/audit-event-list";
+import { SecretHistorySummary } from "#/components/features/audit-log/secret-history-summary";
 import {
   useAuditEvents,
   useAuditLogRetention,
@@ -73,6 +74,9 @@ function AuditLogEvents() {
         actorEmails={(members?.items ?? []).map((member) => member.email)}
         onActorSearchChange={setActorSearch}
       />
+      {filters.secret_history && (
+        <SecretHistorySummary name={filters.secret_history} />
+      )}
       <AuditEventList
         query={query}
         onClearFilters={hasFilters ? clearFilters : undefined}

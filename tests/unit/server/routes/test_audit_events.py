@@ -270,6 +270,32 @@ def _record_secret_history(audit):
     audit.client.delete(f'{audit.base}/secrets/MISSING')
 
 
+def _rename_secret(audit, name, new_name):
+    response = audit.client.put(f'{audit.base}/secrets/{name}', json={'name': new_name})
+    assert response.status_code == 200, response.text
+
+
+def _secret_summaries(audit):
+    """What the log says about each secret of the org, by the secret's name:
+    who created it, who changed it last and what that change was.
+    """
+    response = audit.client.get(f'{audit.base}/audit-events/secrets')
+    assert response.status_code == 200, response.text
+    return {
+        item['name']: (
+            item['created'] and item['created']['actor_email'],
+            item['last_changed']['actor_email'],
+            item['last_changed']['action'],
+        )
+        for item in response.json()['items']
+    }
+
+
+async def _purge_events_so_far():
+    """Remove every event recorded until now, as the retention does to old ones."""
+    await AuditEventStore.purge_before(datetime.now(UTC) + timedelta(minutes=1))
+
+
 def _sign_in_as_super_admin(audit):
     superadmin = MagicMock()
     superadmin.name = 'admin'
@@ -864,6 +890,81 @@ async def test_the_next_page_stays_inside_the_filters(audit):
 
 
 @pytest.mark.asyncio
+async def test_a_secret_history_follows_the_secret_through_a_rename(audit):
+    # Arrange
+    _create_secret(audit, 'STRIPE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+    _rename_secret(audit, 'STRIPE_KEY', 'STRIPE_LIVE_KEY')
+    _replace_value(audit, 'STRIPE_LIVE_KEY', 'next-value')
+
+    # Act
+    history = _events(audit, secret_history='STRIPE_LIVE_KEY')
+
+    # Assert
+    assert [(event['action'], event['target_name']) for event in history] == [
+        ('org.secret.value_replaced', 'STRIPE_LIVE_KEY'),
+        ('org.secret.updated', 'STRIPE_LIVE_KEY'),
+        ('org.secret.created', 'STRIPE_KEY'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_secret_history_keeps_apart_two_secrets_that_had_the_same_name(audit):
+    # Arrange: STRIPE_KEY is renamed, then a new secret takes the name.
+    _create_secret(audit, 'STRIPE_KEY')
+    _rename_secret(audit, 'STRIPE_KEY', 'STRIPE_LIVE_KEY')
+    audit.user_auth.get_user_email.return_value = 'bob@acme.org'
+    _create_secret(audit, 'STRIPE_KEY')
+
+    # Act
+    renamed = _events(audit, secret_history='STRIPE_LIVE_KEY')
+    newer = _events(audit, secret_history='STRIPE_KEY')
+
+    # Assert
+    assert [(event['action'], event['actor_email']) for event in renamed] == [
+        ('org.secret.updated', 'alice@acme.org'),
+        ('org.secret.created', 'alice@acme.org'),
+    ]
+    assert [(event['action'], event['actor_email']) for event in newer] == [
+        ('org.secret.created', 'bob@acme.org')
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_secret_history_starts_at_the_oldest_event_the_log_still_has(audit):
+    # Arrange: the retention has removed the creation.
+    _create_secret(audit, 'STRIPE_KEY')
+    await _purge_events_so_far()
+    _replace_value(audit, 'STRIPE_KEY', 'next-value')
+    _rename_secret(audit, 'STRIPE_KEY', 'STRIPE_LIVE_KEY')
+
+    # Act
+    history = _events(audit, secret_history='STRIPE_LIVE_KEY')
+
+    # Assert
+    assert [(event['action'], event['target_name']) for event in history] == [
+        ('org.secret.updated', 'STRIPE_LIVE_KEY'),
+        ('org.secret.value_replaced', 'STRIPE_KEY'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_secret_history_can_be_narrowed_like_the_rest_of_the_log(audit):
+    # Arrange
+    _create_secret(audit, 'STRIPE_KEY')
+    _rename_secret(audit, 'STRIPE_KEY', 'STRIPE_LIVE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+
+    # Act
+    created = _target_names(
+        audit, secret_history='STRIPE_LIVE_KEY', action='org.secret.created'
+    )
+
+    # Assert
+    assert created == ['STRIPE_KEY']
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('role', 'status_code'), [('owner', 200), ('admin', 200), ('member', 403)]
 )
@@ -914,6 +1015,157 @@ async def test_changes_are_recorded_while_the_audit_log_is_turned_off(audit):
     # Assert
     audit.flag.return_value = True
     assert _actions(audit) == ['org.secret.created']
+
+
+@pytest.mark.asyncio
+async def test_the_secret_summary_names_who_created_a_secret_and_who_changed_it_last(
+    audit,
+):
+    # Arrange
+    _create_secret(audit, 'STRIPE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+    audit.user_auth.get_user_email.return_value = 'bob@acme.org'
+    _replace_value(audit, 'STRIPE_KEY', 'next-value')
+
+    # Act
+    summaries = _secret_summaries(audit)
+
+    # Assert
+    assert summaries == {
+        'STRIPE_KEY': ('alice@acme.org', 'bob@acme.org', 'org.secret.value_replaced'),
+        'OPENAI_KEY': ('alice@acme.org', 'alice@acme.org', 'org.secret.created'),
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_secret_summary_lists_a_renamed_secret_under_its_new_name(audit):
+    # Arrange
+    _create_secret(audit, 'STRIPE_KEY')
+    audit.user_auth.get_user_email.return_value = 'bob@acme.org'
+    _rename_secret(audit, 'STRIPE_KEY', 'STRIPE_LIVE_KEY')
+
+    # Act
+    summaries = _secret_summaries(audit)
+
+    # Assert
+    assert summaries == {
+        'STRIPE_LIVE_KEY': ('alice@acme.org', 'bob@acme.org', 'org.secret.updated')
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_secret_summary_leaves_out_a_deleted_secret(audit):
+    # Arrange
+    _create_secret(audit, 'STRIPE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+    audit.client.delete(f'{audit.base}/secrets/OPENAI_KEY')
+
+    # Act
+    summaries = _secret_summaries(audit)
+
+    # Assert
+    assert list(summaries) == ['STRIPE_KEY']
+
+
+@pytest.mark.asyncio
+async def test_the_secret_summary_names_the_creator_of_the_secret_that_exists_now(
+    audit,
+):
+    # Arrange: a deleted secret had the same name.
+    _create_secret(audit, 'STRIPE_KEY')
+    audit.client.delete(f'{audit.base}/secrets/STRIPE_KEY')
+    audit.user_auth.get_user_email.return_value = 'bob@acme.org'
+    _create_secret(audit, 'STRIPE_KEY')
+
+    # Act
+    summaries = _secret_summaries(audit)
+
+    # Assert
+    assert summaries == {
+        'STRIPE_KEY': ('bob@acme.org', 'bob@acme.org', 'org.secret.created')
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_secret_summary_has_no_creator_once_the_creation_left_the_log(audit):
+    # Arrange: the retention has removed both creations. OPENAI_KEY is not
+    # changed afterwards, so the log has nothing on it.
+    _create_secret(audit, 'STRIPE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+    await _purge_events_so_far()
+    audit.user_auth.get_user_email.return_value = 'bob@acme.org'
+    _replace_value(audit, 'STRIPE_KEY', 'next-value')
+
+    # Act
+    summaries = _secret_summaries(audit)
+
+    # Assert
+    assert summaries == {
+        'STRIPE_KEY': (None, 'bob@acme.org', 'org.secret.value_replaced')
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_change_is_not_the_last_change_of_a_secret(audit):
+    # Arrange
+    _create_secret(audit, 'STRIPE_KEY')
+    _request_as_member(audit, 'DELETE', '/secrets/STRIPE_KEY')
+
+    # Act
+    summaries = _secret_summaries(audit)
+
+    # Assert
+    assert summaries == {
+        'STRIPE_KEY': ('alice@acme.org', 'alice@acme.org', 'org.secret.created')
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('role', 'status_code'), [('owner', 200), ('admin', 200), ('member', 403)]
+)
+async def test_only_owners_and_admins_can_read_the_secret_summary(
+    audit, role, status_code
+):
+    # Arrange
+    audit.role.name = role
+
+    # Act
+    response = audit.client.get(f'{audit.base}/audit-events/secrets')
+
+    # Assert
+    assert response.status_code == status_code
+
+
+@pytest.mark.asyncio
+async def test_the_secrets_of_another_organization_are_not_summarized(
+    audit, create_org
+):
+    # Arrange
+    _create_secret(audit)
+    other_org = create_org()
+
+    # Act
+    response = audit.client.get(
+        f'/api/organizations/{other_org.id}/audit-events/secrets'
+    )
+
+    # Assert
+    assert response.json() == {'items': []}
+
+
+@pytest.mark.asyncio
+async def test_the_secret_summary_cannot_be_read_while_the_audit_log_is_turned_off(
+    audit,
+):
+    # Arrange
+    audit.flag.return_value = False
+
+    # Act
+    response = audit.client.get(f'{audit.base}/audit-events/secrets')
+
+    # Assert
+    assert response.status_code == 403
 
 
 @pytest.mark.asyncio

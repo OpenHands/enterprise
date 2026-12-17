@@ -36,13 +36,15 @@ vi.mock("#/query-client-config", () => ({
   queryClient: mockQueryClient,
 }));
 
-// The global `t` mock returns keys verbatim; expose `days` here so the
-// retention the page states can be asserted.
+// The global `t` mock returns keys verbatim; expose `days` and `actor` here so
+// the retention and the people the page names can be asserted.
 vi.mock("react-i18next", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react-i18next")>()),
   useTranslation: () => ({
-    t: (key: string, options?: { days?: number }) =>
-      typeof options?.days === "number" ? `${key}:${options.days}` : key,
+    t: (key: string, options?: { days?: number; actor?: string }) => {
+      if (typeof options?.days === "number") return `${key}:${options.days}`;
+      return options?.actor ? `${key}:${options.actor}` : key;
+    },
     i18n: { language: "en", exists: () => false },
   }),
 }));
@@ -829,6 +831,76 @@ describe("Audit log route", () => {
       }),
     );
     expect(screen.getByTestId("audit-log-filter-target")).toBeInTheDocument();
+  });
+
+  it("lists the history of the secret that a link names", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+
+    // Act
+    renderPage("/settings/audit-log?secret_history=STRIPE_KEY");
+
+    // Assert
+    await waitFor(() =>
+      expect(requestedFilters).toContainEqual({ secret_history: "STRIPE_KEY" }),
+    );
+    expect(screen.getByTestId("audit-log-filter-target")).toBeInTheDocument();
+  });
+
+  it("says who created the secret of a history and who last replaced its value", async () => {
+    // Arrange
+    server.use(
+      http.get(EVENTS_URL, ({ request }) => {
+        const action = new URL(request.url).searchParams.get("action");
+        const newest =
+          action === "org.secret.value_replaced"
+            ? auditEvent({ action, actor_email: "bob@acme.org" })
+            : auditEvent();
+        return HttpResponse.json({ items: [newest], next_page_id: null });
+      }),
+    );
+
+    // Act
+    renderPage("/settings/audit-log?secret_history=STRIPE_KEY");
+
+    // Assert
+    const summary = await screen.findByTestId("audit-log-secret-summary");
+    expect(summary).toHaveTextContent(
+      "AUDIT_LOG$SECRET_CREATED_BY:alice@acme.org",
+    );
+    expect(summary).toHaveTextContent(
+      "AUDIT_LOG$SECRET_VALUE_REPLACED_BY:bob@acme.org",
+    );
+  });
+
+  it("says when a history has no creation and no replaced value", async () => {
+    // Arrange
+    serveEvents([]);
+
+    // Act
+    renderPage("/settings/audit-log?secret_history=STRIPE_KEY");
+
+    // Assert
+    const summary = await screen.findByTestId("audit-log-secret-summary");
+    expect(summary).toHaveTextContent("AUDIT_LOG$SECRET_CREATOR_UNKNOWN");
+    expect(summary).toHaveTextContent("AUDIT_LOG$SECRET_VALUE_NOT_REPLACED");
+  });
+
+  it("lists every event again when the history of a link is removed", async () => {
+    // Arrange
+    const requestedFilters = serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage("/settings/audit-log?secret_history=STRIPE_KEY");
+    await screen.findByTestId("audit-log-secret-summary");
+
+    // Act
+    await user.click(screen.getByTestId("audit-log-filter-target"));
+
+    // Assert
+    await waitFor(() => expect(requestedFilters.at(-1)).toEqual({}));
+    expect(
+      screen.queryByTestId("audit-log-secret-summary"),
+    ).not.toBeInTheDocument();
   });
 
   it("lists every event again when the target of a link is removed", async () => {

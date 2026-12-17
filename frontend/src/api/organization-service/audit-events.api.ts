@@ -68,6 +68,19 @@ export interface AuditEventFilters {
   search?: string;
   target_type?: string;
   target_id?: string;
+  /**
+   * The name an organization secret has now: only its events, under every
+   * name it has had. For an organization's log only.
+   */
+  secret_history?: string;
+}
+
+/** Who created an organization secret and who changed it last. */
+export interface OrgSecretAuditSummary {
+  name: string;
+  /** Null for a secret that is older than audit logging. */
+  created: AuditEvent | null;
+  last_changed: AuditEvent;
 }
 
 /** How many days audit events are kept before they are deleted. */
@@ -91,12 +104,13 @@ export const auditEventsService = {
     orgId: string,
     filters: AuditEventFilters,
     pageId: string | null,
+    limit = PAGE_SIZE,
   ) => {
     const { data } = await openHands.get<AuditEventPage>(
       `/api/organizations/${orgId}/audit-events`,
       {
         params: {
-          limit: PAGE_SIZE,
+          limit,
           ...filters,
           ...(pageId ? { page_id: pageId } : {}),
         },
@@ -118,6 +132,17 @@ export const auditEventsService = {
       },
     );
     return data;
+  },
+
+  /**
+   * Who created each secret of an organization and who changed it last, from
+   * the audit log. A secret with no event is not listed.
+   */
+  listSecretSummaries: async (orgId: string) => {
+    const { data } = await openHands.get<{ items: OrgSecretAuditSummary[] }>(
+      `/api/organizations/${orgId}/audit-events/secrets`,
+    );
+    return data.items;
   },
 
   getRetention: async () => {
