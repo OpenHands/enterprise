@@ -3769,12 +3769,11 @@ class TestLiveStatusAppConversationService:
     @pytest.mark.parametrize('acp', [False, True])
     @pytest.mark.asyncio
     async def test_scoped_profile_keeps_azure_devops_helper_token_masked(self, acp):
-        from openhands.sdk.conversation.secret_registry import SecretRegistry
-        from openhands.sdk.settings import ACPAgentSettings
-
         from openhands.app_server.sandbox.sandbox_service import (
             AZURE_DEVOPS_SECRETS_ACCESS_TOKEN_VARIABLE,
         )
+        from openhands.sdk.conversation.secret_registry import SecretRegistry
+        from openhands.sdk.settings import ACPAgentSettings
 
         self.mock_user.active_agent_profile_secret_refs = []
         self.mock_user_context.get_secrets = AsyncMock(return_value={})
@@ -3800,12 +3799,11 @@ class TestLiveStatusAppConversationService:
     @pytest.mark.parametrize('acp', [False, True])
     @pytest.mark.asyncio
     async def test_scoped_profile_keeps_git_credential_helper_token_masked(self, acp):
-        from openhands.sdk.conversation.secret_registry import SecretRegistry
-        from openhands.sdk.settings import ACPAgentSettings
-
         from openhands.app_server.sandbox.sandbox_service import (
             GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX,
         )
+        from openhands.sdk.conversation.secret_registry import SecretRegistry
+        from openhands.sdk.settings import ACPAgentSettings
 
         self.mock_user.active_agent_profile_secret_refs = []
         self.mock_user_context.get_secrets = AsyncMock(return_value={})
@@ -7439,7 +7437,6 @@ class TestLiveStatusAppConversationService:
     ):
         """A self-hosted install with no default model refuses an unselected launch."""
         from openhands.sdk.settings import default_agent_settings
-
         from server import constants
 
         llm = {'model': default_agent_settings().llm.model, **llm}
@@ -8245,12 +8242,11 @@ class TestLiveStatusAppConversationService:
     ):
         """A profile overwritten after validation (same id, next revision, an
         unsurfaced provider) must reach neither the build nor the provenance."""
-        from openhands.sdk.settings import ACPAgentSettings
-
         from openhands.app_server.app_conversation.app_conversation_models import (
             ACP_SERVER_TAG_KEY,
             AGENT_PROFILE_REVISION_TAG_KEY,
         )
+        from openhands.sdk.settings import ACPAgentSettings
 
         self._arrange_start_app_conversation(
             uuid4(), mock_conversation_info_class, mock_remote_workspace_class
@@ -9271,7 +9267,6 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_no_params(self):
         """Test _construct_initial_message_with_plugin_params with plugins but no parameters."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
-
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9295,7 +9290,6 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_creates_new_message(self):
         """Test _construct_initial_message_with_plugin_params creates message when no initial message."""
         from openhands.agent_server.models import TextContent
-
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9322,7 +9316,6 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_appends_to_message(self):
         """Test _construct_initial_message_with_plugin_params appends to existing message."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
-
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9355,7 +9348,6 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_preserves_role(self):
         """Test _construct_initial_message_with_plugin_params preserves message role."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
-
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9376,7 +9368,6 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_empty_content(self):
         """Test _construct_initial_message_with_plugin_params handles empty content list."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
-
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9396,7 +9387,6 @@ class TestPluginHandling:
     def test_construct_initial_message_with_multiple_plugins(self):
         """Test _construct_initial_message_with_plugin_params handles multiple plugins."""
         from openhands.agent_server.models import TextContent
-
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -10962,11 +10952,10 @@ class TestACPProviderAllowlistAtServiceStart:
 
     @staticmethod
     def _service_with_saved_provider(acp_server: str):
-        from openhands.sdk.settings import ACPAgentSettings
-
         from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
             LiveStatusAppConversationService,
         )
+        from openhands.sdk.settings import ACPAgentSettings
 
         service = object.__new__(LiveStatusAppConversationService)
         user_context = Mock()
