@@ -1190,3 +1190,69 @@ async def test_login_idp_reconcile_failure_does_not_block_startup(no_role_rows):
     mock_init.assert_called_once()
     no_role_rows.assert_awaited_once()
     assert mock_logger.exception.call_args.args == ('login_idp_reconcile_failed',)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_aenter_stores_the_deployment_resolver_label():
+    """Startup saves OH_RESOLVER_LABEL over the label a Super Admin saved."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch('server.app_lifespan.saas_app_lifespan_service.init_analytics_service'),
+        patch(
+            'server.app_lifespan.saas_app_lifespan_service.OH_RESOLVER_LABEL',
+            'oh-pinned',
+        ),
+        patch(
+            'storage.instance_settings_store.InstanceSettingsStore.replace_resolver_label',
+            new_callable=AsyncMock,
+        ) as mock_replace,
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    mock_replace.assert_awaited_once_with('oh-pinned')
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_aenter_keeps_the_saved_resolver_label_when_the_deployment_sets_none():
+    """Without OH_RESOLVER_LABEL, startup leaves the saved label alone."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch('server.app_lifespan.saas_app_lifespan_service.init_analytics_service'),
+        patch('server.app_lifespan.saas_app_lifespan_service.OH_RESOLVER_LABEL', ''),
+        patch(
+            'storage.instance_settings_store.InstanceSettingsStore.replace_resolver_label',
+            new_callable=AsyncMock,
+        ) as mock_replace,
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    mock_replace.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_resolver_label_store_failure_does_not_block_startup(no_role_rows):
+    """A failed save of the deployment label is logged; startup continues."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch('server.app_lifespan.saas_app_lifespan_service.init_analytics_service'),
+        patch(
+            'server.app_lifespan.saas_app_lifespan_service.OH_RESOLVER_LABEL',
+            'oh-pinned',
+        ),
+        patch(
+            'storage.instance_settings_store.InstanceSettingsStore.replace_resolver_label',
+            new_callable=AsyncMock,
+            side_effect=RuntimeError('database down'),
+        ),
+        patch('server.app_lifespan.saas_app_lifespan_service.logger') as mock_logger,
+    ):
+        await SaasAppLifespanService().__aenter__()
+
+    no_role_rows.assert_awaited_once()
+    assert mock_logger.exception.call_args.args == ('resolver_label_env_store_failed',)

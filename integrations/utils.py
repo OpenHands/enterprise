@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import os
 import re
+import time
+from typing import NamedTuple
 from urllib.parse import unquote
 
 from jinja2 import Environment, FileSystemLoader
 
 from openhands.app_server.integrations.service_types import Repository
+from openhands.app_server.utils.logger import openhands_logger as logger
 from server.constants import WEB_HOST
 from server.services.daily_sandbox_quota_service import usage_limit_message
+from storage.instance_settings_store import (
+    DEFAULT_RESOLVER_LABEL,
+    InstanceSettingsStore,
+)
 
 # ---- DO NOT REMOVE ----
 # WARNING: Langfuse depends on the WEB_HOST environment variable being set to track events.
@@ -143,32 +150,54 @@ OPENHANDS_RESOLVER_TEMPLATES_DIR = (
 _jinja_env = Environment(loader=FileSystemLoader(OPENHANDS_RESOLVER_TEMPLATES_DIR))
 
 
-def get_oh_labels(web_host: str) -> tuple[str, str]:
-    """Get the OpenHands labels based on the web host.
+class OhLabels(NamedTuple):
+    """The resolver trigger: an issue label and the mention made of it."""
 
-    An explicit ``OH_RESOLVER_LABEL`` environment variable takes precedence and
-    lets each deployment declare its own trigger macro (issue label + mention)
-    without a code change. When it is unset, the macro is inferred from
-    ``web_host`` for backward compatibility.
+    oh_label: str
+    inline_oh_label: str
 
-    Args:
-        web_host: The web host string to check
+
+# How long a loaded resolver label is used before it is read again. A label a
+# Super Admin saves applies within this many seconds, on every replica.
+_OH_LABEL_TTL_SECONDS = 5
+_oh_label = DEFAULT_RESOLVER_LABEL
+_oh_label_loaded_at: float | None = None
+
+
+def get_oh_labels() -> OhLabels:
+    """Get the OpenHands labels in use now.
+
+    This is the label ``refresh_oh_labels`` last loaded: the one a Super Admin
+    saved or ``OH_RESOLVER_LABEL`` set at boot, otherwise 'openhands'.
 
     Returns:
-        A tuple of (oh_label, inline_oh_label) where:
-        - oh_label is OH_RESOLVER_LABEL when set; otherwise 'openhands-exp' for
-          staging/local hosts and 'openhands' for everything else
-        - inline_oh_label is oh_label prefixed with '@'
+        (oh_label, inline_oh_label), where inline_oh_label is oh_label
+        prefixed with '@'
     """
-    override = os.getenv('OH_RESOLVER_LABEL', '').strip()
-    if override:
-        return override, f'@{override}'
+    return OhLabels(_oh_label, f'@{_oh_label}')
 
-    web_host = web_host.strip()
-    is_staging_or_local = 'staging' in web_host or 'local' in web_host
-    oh_label = 'openhands-exp' if is_staging_or_local else 'openhands'
-    inline_oh_label = '@openhands-exp' if is_staging_or_local else '@openhands'
-    return oh_label, inline_oh_label
+
+async def refresh_oh_labels() -> None:
+    """Load the resolver label from the instance settings.
+
+    The integration webhook routes depend on this, so it runs before a webhook
+    is handled and a saved label applies without a restart. The label is read
+    at most once per ``_OH_LABEL_TTL_SECONDS``. A failed read keeps the label
+    loaded before, so a webhook is never dropped over it.
+    """
+    global _oh_label, _oh_label_loaded_at
+    now = time.monotonic()
+    if (
+        _oh_label_loaded_at is not None
+        and now - _oh_label_loaded_at < _OH_LABEL_TTL_SECONDS
+    ):
+        return
+    try:
+        _oh_label = await InstanceSettingsStore.get_resolver_label()
+    except Exception:
+        logger.exception('resolver_label_refresh_failed', stack_info=True)
+        return
+    _oh_label_loaded_at = now
 
 
 def get_summary_instruction():

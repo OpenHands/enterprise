@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from integrations.azure_devops.azure_devops_service import SaaSAzureDevOpsService
 from integrations.models import Message, SourceType
-from integrations.utils import HOST_URL, IS_LOCAL_DEPLOYMENT
+from integrations.utils import HOST_URL, IS_LOCAL_DEPLOYMENT, refresh_oh_labels
 from openhands.app_server.integrations.azure_devops.service.base import (
     AzureDevOpsApiError,
 )
@@ -707,7 +707,9 @@ async def uninstall_azure_devops_webhook(
         ) from e
 
 
-@azure_devops_integration_router.post('/azure-devops/events')
+@azure_devops_integration_router.post(
+    '/azure-devops/events', dependencies=[Depends(refresh_oh_labels)]
+)
 async def azure_devops_events(
     request: Request,
     background_tasks: BackgroundTasks,

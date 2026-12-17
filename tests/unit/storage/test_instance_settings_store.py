@@ -1,6 +1,8 @@
 """The instance ID: created once, shared by every replica, never changed.
 
 And the audit log retention, whose saves each replace the value before them.
+
+And the resolver label, which is the default until one is saved.
 """
 
 import asyncio
@@ -76,3 +78,18 @@ async def test_racing_retention_saves_each_replace_the_value_saved_before_them(
     # except the last one saved, which is the retention now.
     kept = await InstanceSettingsStore.get_audit_log_retention_days()
     assert sorted(replaced) == sorted({365, *saved} - {kept})
+
+
+async def test_the_resolver_label_is_openhands_until_one_is_saved(store_db):
+    label = await InstanceSettingsStore.get_resolver_label()
+
+    assert label == 'openhands'
+
+
+async def test_saving_a_resolver_label_returns_the_label_it_replaced(store_db):
+    await InstanceSettingsStore.replace_resolver_label('oh-agent')
+
+    replaced = await InstanceSettingsStore.replace_resolver_label('oh-reviewer')
+
+    assert replaced == 'oh-agent'
+    assert await InstanceSettingsStore.get_resolver_label() == 'oh-reviewer'

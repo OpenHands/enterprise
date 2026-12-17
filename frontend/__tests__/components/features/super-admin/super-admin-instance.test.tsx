@@ -942,4 +942,135 @@ describe("Super Admin Instance page", () => {
       ).toBeDisabled();
     });
   });
+
+  describe("the label that starts OpenHands", () => {
+    const RESOLVER_LABEL_URL = "/api/admin/resolver-label";
+
+    function mockSavedLabel(
+      resolverLabel: string,
+      envResolverLabel: string | null = null,
+    ) {
+      mockSuperAdminConfig();
+      server.use(
+        http.get(RESOLVER_LABEL_URL, () =>
+          HttpResponse.json({
+            resolver_label: resolverLabel,
+            env_resolver_label: envResolverLabel,
+          }),
+        ),
+      );
+    }
+
+    it("shows the label in use under Features & Integrations", async () => {
+      // Arrange
+      mockSavedLabel("oh-agent");
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      const section = screen.getByTestId(
+        "super-admin-instance-section-features-integrations",
+      );
+      expect(
+        await within(section).findByTestId("instance-resolver-label-input"),
+      ).toHaveValue("oh-agent");
+      expect(
+        screen.queryByTestId("instance-resolver-label-env-notice"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("saves a new label", async () => {
+      // Arrange
+      mockSavedLabel("openhands");
+      const putBodies: unknown[] = [];
+      server.use(
+        http.put(RESOLVER_LABEL_URL, async ({ request }) => {
+          putBodies.push(await request.json());
+          return HttpResponse.json({
+            resolver_label: "oh-agent",
+            env_resolver_label: null,
+          });
+        }),
+      );
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId("instance-resolver-label-input");
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "oh-agent");
+      await user.click(screen.getByTestId("instance-resolver-label-submit"));
+
+      // Assert
+      await waitFor(() =>
+        expect(putBodies).toEqual([{ resolver_label: "oh-agent" }]),
+      );
+    });
+
+    it("does not save an empty label", async () => {
+      // Arrange
+      mockSavedLabel("openhands");
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId("instance-resolver-label-input");
+
+      // Act
+      await user.clear(field);
+
+      // Assert
+      expect(
+        screen.getByText("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_INVALID"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("instance-resolver-label-submit"),
+      ).toBeDisabled();
+    });
+
+    it("does not save a label with characters a provider rejects", async () => {
+      // Arrange
+      mockSavedLabel("openhands");
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId("instance-resolver-label-input");
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "oh agent");
+
+      // Assert
+      expect(
+        screen.getByText("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_INVALID"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("instance-resolver-label-submit"),
+      ).toBeDisabled();
+    });
+
+    it("says when the label comes from the deployment configuration", async () => {
+      // Arrange
+      mockSavedLabel("oh-pinned", "oh-pinned");
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        await screen.findByTestId("instance-resolver-label-env-notice"),
+      ).toHaveTextContent("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_FROM_ENV");
+    });
+
+    it("says a restart sets a changed label back to the deployment's", async () => {
+      // Arrange
+      mockSavedLabel("oh-agent", "oh-pinned");
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        await screen.findByTestId("instance-resolver-label-env-notice"),
+      ).toHaveTextContent("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_ENV_RESET");
+    });
+  });
 });

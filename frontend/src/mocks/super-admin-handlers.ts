@@ -6,6 +6,7 @@ import {
 } from "#/api/license-service/license-service.api";
 import {
   InstanceSettings,
+  ResolverLabel,
   SetupGuideSteps,
   SetupState,
   SetupStateUpdate,
@@ -13,6 +14,13 @@ import {
 import { requestWantsFreshSa } from "./mock-fresh-sa";
 
 let operationalSettings: Record<string, unknown> = {};
+
+const MOCK_RESOLVER_LABEL: ResolverLabel = {
+  resolver_label: "openhands",
+  env_resolver_label: null,
+};
+
+let resolverLabel = { ...MOCK_RESOLVER_LABEL };
 
 const MOCK_SUPER_ADMINS = [
   { user_id: "99", email: "me@acme.org" },
@@ -335,6 +343,7 @@ export const resetSuperAdminMockState = () => {
   adminUsers = [...MOCK_ADMIN_USERS];
   freshSaAdminApplied = false;
   instanceSettings = { ...MOCK_INSTANCE_SETTINGS };
+  resolverLabel = { ...MOCK_RESOLVER_LABEL };
   configuredLicense = { ...MOCK_NO_LICENSE };
   setupState = { ...MOCK_SETUP_STATE };
 };
@@ -347,6 +356,15 @@ export const SUPER_ADMIN_HANDLERS = [
     const updates = (await request.json()) as Record<string, unknown>;
     operationalSettings = { ...operationalSettings, ...updates };
     return HttpResponse.json(operationalSettings);
+  }),
+  http.get("/api/admin/resolver-label", () => HttpResponse.json(resolverLabel)),
+  http.put("/api/admin/resolver-label", async ({ request }) => {
+    const update = (await request.json()) as Pick<
+      ResolverLabel,
+      "resolver_label"
+    >;
+    resolverLabel = { ...resolverLabel, ...update };
+    return HttpResponse.json(resolverLabel);
   }),
   http.get("/api/admin/super-admins", ({ request }) =>
     HttpResponse.json(paginate(superAdmins, request)),

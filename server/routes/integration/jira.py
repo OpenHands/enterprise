@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from integrations.jira.jira_manager import JIRA_CLOUD_API_URL, JiraManager
 from integrations.models import Message, SourceType
-from integrations.utils import HOST_URL
+from integrations.utils import HOST_URL, refresh_oh_labels
 from openhands.analytics import get_analytics_service, resolve_analytics_context
 from openhands.app_server.user_auth import reject_service_account
 from openhands.app_server.user_auth.user_auth import get_user_auth
@@ -365,7 +365,7 @@ async def _resolve_workspace_secrets(
     )
 
 
-@jira_integration_router.post('/events')
+@jira_integration_router.post('/events', dependencies=[Depends(refresh_oh_labels)])
 async def jira_events(
     request: Request,
     background_tasks: BackgroundTasks,

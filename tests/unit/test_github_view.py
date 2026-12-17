@@ -1,65 +1,88 @@
-from unittest import TestCase, mock
-from unittest.mock import MagicMock, patch
+from unittest import TestCase
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
 
-from integrations.github.github_view import GithubFactory, GithubIssue, get_oh_labels
+from integrations import utils as integration_utils
+from integrations.github.github_view import GithubFactory, GithubIssue
 from integrations.models import Message, SourceType
 from integrations.types import UserData
+from integrations.utils import get_oh_labels, refresh_oh_labels
+from storage.instance_settings_store import InstanceSettingsStore
 
 
-class TestGithubLabels(TestCase):
-    def test_labels_with_staging(self):
-        oh_label, inline_oh_label = get_oh_labels('staging.all-hands.dev')
-        self.assertEqual(oh_label, 'openhands-exp')
-        self.assertEqual(inline_oh_label, '@openhands-exp')
+def _issue_comment(body: str) -> Message:
+    return Message(
+        source=SourceType.GITHUB,
+        message={
+            'payload': {
+                'action': 'created',
+                'comment': {'body': body},
+                'issue': {'number': 1},
+            }
+        },
+    )
 
-    def test_labels_with_staging_v2(self):
-        oh_label, inline_oh_label = get_oh_labels('main.staging.all-hands.dev')
-        self.assertEqual(oh_label, 'openhands-exp')
-        self.assertEqual(inline_oh_label, '@openhands-exp')
 
-    def test_labels_with_local(self):
-        oh_label, inline_oh_label = get_oh_labels('localhost:3000')
-        self.assertEqual(oh_label, 'openhands-exp')
-        self.assertEqual(inline_oh_label, '@openhands-exp')
+@pytest.fixture
+def no_loaded_label(monkeypatch):
+    """Start from the default label with nothing loaded, and restore it after."""
+    monkeypatch.setattr(integration_utils, '_oh_label', 'openhands')
+    monkeypatch.setattr(integration_utils, '_oh_label_loaded_at', None)
 
-    def test_labels_with_prod(self):
-        oh_label, inline_oh_label = get_oh_labels('app.all-hands.dev')
-        self.assertEqual(oh_label, 'openhands')
-        self.assertEqual(inline_oh_label, '@openhands')
 
-    def test_labels_with_spaces(self):
-        """Test that spaces are properly stripped"""
-        oh_label, inline_oh_label = get_oh_labels('  local  ')
-        self.assertEqual(oh_label, 'openhands-exp')
-        self.assertEqual(inline_oh_label, '@openhands-exp')
+@pytest.mark.asyncio
+async def test_a_saved_label_starts_the_resolver_in_place_of_the_default(
+    no_loaded_label,
+):
+    # Arrange
+    with patch.object(
+        InstanceSettingsStore,
+        'get_resolver_label',
+        AsyncMock(return_value='oh-agent'),
+    ):
+        # Act
+        await refresh_oh_labels()
 
-    @mock.patch.dict('os.environ', {'OH_RESOLVER_LABEL': 'openhands-dev'})
-    def test_labels_with_override(self):
-        """An explicit OH_RESOLVER_LABEL overrides host inference."""
-        oh_label, inline_oh_label = get_oh_labels('app.all-hands.dev')
-        self.assertEqual(oh_label, 'openhands-dev')
-        self.assertEqual(inline_oh_label, '@openhands-dev')
+    # Assert
+    assert get_oh_labels() == ('oh-agent', '@oh-agent')
+    assert GithubFactory.is_issue_comment(_issue_comment('@oh-agent please help'))
+    assert not GithubFactory.is_issue_comment(_issue_comment('@openhands please help'))
 
-    @mock.patch.dict('os.environ', {'OH_RESOLVER_LABEL': '  openhands-dev  '})
-    def test_labels_override_is_stripped(self):
-        """The override is trimmed before use."""
-        oh_label, inline_oh_label = get_oh_labels('staging.all-hands.dev')
-        self.assertEqual(oh_label, 'openhands-dev')
-        self.assertEqual(inline_oh_label, '@openhands-dev')
 
-    @mock.patch.dict('os.environ', {'OH_RESOLVER_LABEL': ''})
-    def test_labels_empty_override_falls_back(self):
-        """An empty override falls back to host inference."""
-        oh_label, inline_oh_label = get_oh_labels('staging.all-hands.dev')
-        self.assertEqual(oh_label, 'openhands-exp')
-        self.assertEqual(inline_oh_label, '@openhands-exp')
+@pytest.mark.asyncio
+async def test_a_loaded_label_is_not_read_again_within_the_cache_time(
+    no_loaded_label,
+):
+    # Arrange
+    read_label = AsyncMock(return_value='oh-agent')
+    with patch.object(InstanceSettingsStore, 'get_resolver_label', read_label):
+        await refresh_oh_labels()
+
+        # Act
+        await refresh_oh_labels()
+
+    # Assert
+    read_label.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_keeps_the_label_in_use(no_loaded_label):
+    # Arrange
+    with patch.object(
+        InstanceSettingsStore,
+        'get_resolver_label',
+        AsyncMock(side_effect=RuntimeError('database down')),
+    ):
+        # Act
+        await refresh_oh_labels()
+
+    # Assert
+    assert get_oh_labels() == ('openhands', '@openhands')
 
 
 class TestGithubCommentCaseInsensitivity(TestCase):
-    @mock.patch('integrations.github.github_view.INLINE_OH_LABEL', '@openhands')
     def test_issue_comment_case_insensitivity(self):
         # Test with lowercase mention
         message_lower = Message(

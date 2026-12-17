@@ -19,7 +19,11 @@ from integrations.gitlab.webhook_installation import (
 )
 from integrations.models import Message, SourceType
 from integrations.types import GitLabResourceType
-from integrations.utils import GITLAB_WEBHOOK_URL, IS_LOCAL_DEPLOYMENT
+from integrations.utils import (
+    GITLAB_WEBHOOK_URL,
+    IS_LOCAL_DEPLOYMENT,
+    refresh_oh_labels,
+)
 from openhands.app_server.integrations.gitlab.gitlab_service import GitLabServiceImpl
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.user_auth import get_user_id
@@ -100,7 +104,9 @@ async def verify_gitlab_signature(
         raise HTTPException(status_code=403, detail="Request signatures didn't match!")
 
 
-@gitlab_integration_router.post('/gitlab/events')
+@gitlab_integration_router.post(
+    '/gitlab/events', dependencies=[Depends(refresh_oh_labels)]
+)
 async def gitlab_events(
     request: Request,
     x_gitlab_token: str = Header(None),
