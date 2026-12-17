@@ -9,11 +9,18 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import ScalarSelect, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
+    StoredConversationMetadata,
+)
 from openhands.app_server.config import get_sandbox_service
-from openhands.app_server.sandbox.sandbox_store import get_credential_org_id
+from openhands.app_server.sandbox.sandbox_models import SandboxStatus
+from openhands.app_server.sandbox.sandbox_store import (
+    StoredSandbox,
+    get_credential_org_id,
+)
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.specifiy_user_context import (
     USER_CONTEXT_ATTR,
@@ -37,6 +44,7 @@ LIMIT_ENV_VAR = 'OH_DAILY_FREE_MODEL_CONVERSATION_LIMIT'
 LIMIT_REACHED_CODE = 'daily_free_model_conversation_limit_reached'
 
 _background: set[asyncio.Task] = set()
+_pausing: set[str] = set()
 
 
 def configured_limit() -> int | None:
@@ -51,9 +59,28 @@ def _today_start() -> datetime:
     return datetime.combine(datetime.now(UTC).date(), datetime.min.time(), tzinfo=UTC)
 
 
+def _next_reset() -> datetime:
+    return _today_start() + timedelta(days=1)
+
+
+def _log_event(
+    event: str, user_id: str, limit: int, used: int, **extra: object
+) -> None:
+    logger.warning(
+        f'free_model_conversation_limit:{event}',
+        extra={
+            'user_id': user_id,
+            'limit': limit,
+            'used': used,
+            'reset_at': _next_reset().isoformat(),
+            **extra,
+        },
+    )
+
+
 class DailyFreeModelConversationLimitReached(HTTPException):
     def __init__(self, limit: int, used: int):
-        reset_at = _today_start() + timedelta(days=1)
+        reset_at = _next_reset()
         self.limit = limit
         self.used = used
         self.reset_at = reset_at
@@ -114,6 +141,20 @@ async def count_today(session: AsyncSession, user_id: str) -> int:
     return count or 0
 
 
+async def _count_today_until(
+    session: AsyncSession, user_id: str, counted_at: ScalarSelect
+) -> int:
+    """Count the user's conversations counted today up to ``counted_at``."""
+    count = await session.scalar(
+        select(func.count()).where(
+            StoredConversationMetadataSaas.user_id == UUID(user_id),
+            StoredConversationMetadataSaas.free_model_counted_at >= _today_start(),
+            StoredConversationMetadataSaas.free_model_counted_at <= counted_at,
+        )
+    )
+    return count or 0
+
+
 async def check_can_start(
     user_id: str | None, user_context: UserContext, llm: LLM
 ) -> None:
@@ -129,55 +170,116 @@ async def check_can_start(
             return
         used = await count_today(session, user_id)
     if used >= limit:
+        _log_event('start_refused', user_id, limit, used)
         raise DailyFreeModelConversationLimitReached(limit, used)
+
+
+async def check_can_resume(sandbox_id: str, user_id: str | None) -> None:
+    """Raise HTTP 429 while the sandbox holds a conversation past today's limit."""
+    limit = configured_limit()
+    if limit is None or not user_id:
+        return
+    latest_counted_at = (
+        select(func.max(StoredConversationMetadataSaas.free_model_counted_at))
+        .join(
+            StoredConversationMetadata,
+            StoredConversationMetadata.conversation_id
+            == StoredConversationMetadataSaas.conversation_id,
+        )
+        .where(
+            StoredConversationMetadata.sandbox_id == sandbox_id,
+            StoredConversationMetadataSaas.user_id == UUID(user_id),
+        )
+        .scalar_subquery()
+    )
+    async with a_session_maker() as session:
+        if await _count_today_until(session, user_id, latest_counted_at) <= limit:
+            return
+        org_id = await session.scalar(
+            select(StoredSandbox.credential_org_id).where(
+                StoredSandbox.id == sandbox_id
+            )
+        )
+        if await _is_exempt(session, user_id, org_id):
+            return
+        used = await count_today(session, user_id)
+    _log_event('resume_refused', user_id, limit, used, sandbox_id=sandbox_id)
+    raise DailyFreeModelConversationLimitReached(limit, used)
 
 
 async def record_conversation(
     conversation_id: UUID, sandbox: SandboxRecord, llm: LLM
 ) -> None:
-    """Count a conversation the first time it runs on a free managed model."""
+    """Count a free-model conversation once; pause its sandbox while over the limit."""
     limit = configured_limit()
     user_id = sandbox.created_by_user_id
     if limit is None or not user_id or not _uses_managed_key(llm):
         return
+    conversation = (
+        StoredConversationMetadataSaas.conversation_id == str(conversation_id),
+        StoredConversationMetadataSaas.user_id == UUID(user_id),
+    )
+    created_today = (
+        select(StoredConversationMetadata.conversation_id)
+        .where(
+            StoredConversationMetadata.conversation_id == str(conversation_id),
+            StoredConversationMetadata.created_at >= _today_start(),
+        )
+        .exists()
+    )
     async with a_session_maker() as session:
         if not await _runs_free_model(session, llm.model):
             return
-        counted = await session.scalar(
+        await session.execute(
             update(StoredConversationMetadataSaas)
             .where(
-                StoredConversationMetadataSaas.conversation_id == str(conversation_id),
-                StoredConversationMetadataSaas.user_id == UUID(user_id),
+                *conversation,
                 StoredConversationMetadataSaas.free_model_counted_at.is_(None),
+                created_today,
             )
             .values(free_model_counted_at=datetime.now(UTC))
-            .returning(StoredConversationMetadataSaas.conversation_id)
         )
         await session.commit()
-        if counted is None or await _is_exempt(
-            session, user_id, sandbox.credential_org_id
-        ):
+        counted_at = (
+            select(StoredConversationMetadataSaas.free_model_counted_at)
+            .where(*conversation)
+            .scalar_subquery()
+        )
+        if await _count_today_until(session, user_id, counted_at) <= limit:
+            return
+        if await _is_exempt(session, user_id, sandbox.credential_org_id):
             return
         used = await count_today(session, user_id)
-    if used <= limit:
-        return
 
     # A conversation created directly on an agent-server cannot be refused.
-    state = InjectorState()
-    setattr(state, USER_CONTEXT_ATTR, SpecifyUserContext(user_id=user_id))
-    async with get_sandbox_service(state) as sandbox_service:
-        paused = await sandbox_service.pause_sandbox(sandbox.id)
-    logger.warning(
-        'free_model_conversation_limit:sandbox_paused',
-        extra={
-            'user_id': user_id,
-            'sandbox_id': sandbox.id,
-            'conversation_id': str(conversation_id),
-            'limit': limit,
-            'used': used,
-            'paused': paused,
-        },
-    )
+    paused = await _pause_if_running(sandbox.id, user_id)
+    if paused is not None:
+        _log_event(
+            'sandbox_paused',
+            user_id,
+            limit,
+            used,
+            sandbox_id=sandbox.id,
+            conversation_id=str(conversation_id),
+            paused=paused,
+        )
+
+
+async def _pause_if_running(sandbox_id: str, user_id: str) -> bool | None:
+    """Pause a running sandbox; None when it is not running or already being paused."""
+    if sandbox_id in _pausing:
+        return None
+    _pausing.add(sandbox_id)
+    try:
+        state = InjectorState()
+        setattr(state, USER_CONTEXT_ATTR, SpecifyUserContext(user_id=user_id))
+        async with get_sandbox_service(state) as sandbox_service:
+            info = await sandbox_service.get_sandbox(sandbox_id)
+            if info is None or info.status != SandboxStatus.RUNNING:
+                return None
+            return await sandbox_service.pause_sandbox(sandbox_id)
+    finally:
+        _pausing.discard(sandbox_id)
 
 
 def schedule_record_conversation(

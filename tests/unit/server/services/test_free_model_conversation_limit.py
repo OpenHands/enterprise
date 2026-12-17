@@ -1,18 +1,23 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from openhands.app_server.sandbox.sandbox_models import SandboxRecord
+from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
+    StoredConversationMetadata,
+)
+from openhands.app_server.sandbox.sandbox_models import SandboxRecord, SandboxStatus
+from openhands.app_server.sandbox.sandbox_store import StoredSandbox
 from server.services import free_model_conversation_limit as limit_module
 from server.services.free_model_conversation_limit import (
     LIMIT_ENV_VAR,
     LIMIT_REACHED_CODE,
     DailyFreeModelConversationLimitReached,
+    check_can_resume,
     check_can_start,
     configured_limit,
     count_today,
@@ -71,10 +76,21 @@ async def seeded(async_session_maker: async_sessionmaker):
 @pytest.fixture
 def add_conversation(async_session_maker: async_sessionmaker):
     async def _add(
-        user: User, org_id: uuid.UUID | None = None, counted_at: datetime | None = None
+        user: User,
+        org_id: uuid.UUID | None = None,
+        counted_at: datetime | None = None,
+        created_at: datetime | None = None,
+        sandbox_id: str = 'sandbox-1',
     ) -> str:
         conversation_id = str(uuid.uuid4())
         async with async_session_maker() as session:
+            session.add(
+                StoredConversationMetadata(
+                    conversation_id=conversation_id,
+                    sandbox_id=sandbox_id,
+                    created_at=created_at or datetime.now(UTC),
+                )
+            )
             session.add(
                 StoredConversationMetadataSaas(
                     conversation_id=conversation_id,
@@ -93,9 +109,11 @@ def _user_context(org_id: uuid.UUID | None) -> SimpleNamespace:
     return SimpleNamespace(resolver_org_id=org_id)
 
 
-def _sandbox(user: User, org_id: uuid.UUID | None = None) -> SandboxRecord:
+def _sandbox(
+    user: User, org_id: uuid.UUID | None = None, sandbox_id: str = 'sandbox-1'
+) -> SandboxRecord:
     return SandboxRecord(
-        id='sandbox-1',
+        id=sandbox_id,
         created_by_user_id=str(user.id),
         credential_org_id=org_id or user.current_org_id,
     )
@@ -118,6 +136,7 @@ async def test_unset_limit_allows_and_records_nothing():
         patch.object(limit_module, 'a_session_maker', session_maker),
     ):
         await check_can_start(str(uuid.uuid4()), _user_context(None), FREE)
+        await check_can_resume('s', str(uuid.uuid4()))
         await record_conversation(
             uuid.uuid4(), SandboxRecord(id='s', created_by_user_id='u'), FREE
         )
@@ -140,10 +159,22 @@ async def test_at_the_limit_is_refused(seeded, create_user, add_conversation):
     for _ in range(3):
         await add_conversation(user, counted_at=now)
 
-    with pytest.raises(DailyFreeModelConversationLimitReached) as exc_info:
+    with (
+        patch.object(limit_module, 'logger') as logger,
+        pytest.raises(DailyFreeModelConversationLimitReached) as exc_info,
+    ):
         await check_can_start(str(user.id), _user_context(user.current_org_id), FREE)
 
     error = exc_info.value
+    logger.warning.assert_called_once_with(
+        'free_model_conversation_limit:start_refused',
+        extra={
+            'user_id': str(user.id),
+            'limit': 3,
+            'used': 3,
+            'reset_at': error.detail['reset_at'],
+        },
+    )
     assert error.status_code == 429
     assert error.detail['code'] == LIMIT_REACHED_CODE
     assert error.detail['limit'] == 3
@@ -246,6 +277,9 @@ async def _counted_at(
 @pytest.fixture
 def sandbox_service():
     service = MagicMock()
+    service.get_sandbox = AsyncMock(
+        return_value=SimpleNamespace(status=SandboxStatus.RUNNING)
+    )
     service.pause_sandbox = AsyncMock(return_value=True)
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=service)
@@ -324,3 +358,196 @@ async def test_schedule_skips_when_unset_or_not_managed():
         with patch.dict('os.environ', {LIMIT_ENV_VAR: '3'}):
             schedule_record_conversation(uuid.uuid4(), sandbox, BYOK_BASE_URL)
     create_task.assert_not_called()
+
+
+def _counted(n: int, start: datetime | None = None) -> list[datetime]:
+    """Distinct times earlier today, in order, before anything counted next."""
+    if start is None:
+        start = max(
+            limit_module._today_start(), datetime.now(UTC) - timedelta(minutes=1)
+        )
+    return [start + timedelta(seconds=i) for i in range(n)]
+
+
+@pytest.mark.asyncio
+async def test_over_limit_conversation_pauses_its_sandbox_on_every_update(
+    seeded, create_user, add_conversation, sandbox_service
+):
+    user = create_user()
+    other_user = create_user()
+    times = _counted(4)
+    within = [
+        await add_conversation(user, counted_at=at, sandbox_id='sandbox-within')
+        for at in times[:3]
+    ]
+    others = await add_conversation(
+        other_user, counted_at=times[3], sandbox_id='sandbox-other'
+    )
+    over = await add_conversation(user, sandbox_id='sandbox-over')
+
+    with patch.object(limit_module, 'logger') as logger:
+        await record_conversation(
+            uuid.UUID(over), _sandbox(user, sandbox_id='sandbox-over'), FREE
+        )
+        await record_conversation(
+            uuid.UUID(over), _sandbox(user, sandbox_id='sandbox-over'), FREE
+        )
+        for conversation_id in within:
+            await record_conversation(
+                uuid.UUID(conversation_id),
+                _sandbox(user, sandbox_id='sandbox-within'),
+                FREE,
+            )
+        await record_conversation(
+            uuid.UUID(others), _sandbox(other_user, sandbox_id='sandbox-other'), FREE
+        )
+
+    assert sandbox_service.pause_sandbox.await_args_list == [
+        call('sandbox-over'),
+        call('sandbox-over'),
+    ]
+    assert logger.warning.call_count == 2
+    logger.warning.assert_called_with(
+        'free_model_conversation_limit:sandbox_paused',
+        extra={
+            'user_id': str(user.id),
+            'limit': 3,
+            'used': 4,
+            'reset_at': limit_module._next_reset().isoformat(),
+            'sandbox_id': 'sandbox-over',
+            'conversation_id': over,
+            'paused': True,
+        },
+    )
+
+
+@pytest.mark.parametrize('status', [SandboxStatus.PAUSED, SandboxStatus.STARTING])
+@pytest.mark.asyncio
+async def test_over_limit_update_leaves_a_sandbox_that_is_not_running(
+    seeded, create_user, add_conversation, sandbox_service, status
+):
+    user = create_user()
+    for at in _counted(3):
+        await add_conversation(user, counted_at=at)
+    over = await add_conversation(user)
+    sandbox_service.get_sandbox.return_value = SimpleNamespace(status=status)
+
+    with patch.object(limit_module, 'logger') as logger:
+        await record_conversation(uuid.UUID(over), _sandbox(user), FREE)
+
+    sandbox_service.pause_sandbox.assert_not_called()
+    logger.warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_already_being_paused_is_not_paused_again(
+    seeded, create_user, add_conversation, sandbox_service
+):
+    user = create_user()
+    for at in _counted(3):
+        await add_conversation(user, counted_at=at)
+    over = await add_conversation(user)
+
+    with patch.object(limit_module, '_pausing', {'sandbox-1'}):
+        await record_conversation(uuid.UUID(over), _sandbox(user), FREE)
+
+    sandbox_service.pause_sandbox.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_conversation_created_on_a_previous_day_is_not_counted(
+    seeded, create_user, add_conversation, async_session_maker, sandbox_service
+):
+    user = create_user()
+    for at in _counted(3):
+        await add_conversation(user, counted_at=at)
+    midnight = limit_module._today_start()
+    old = await add_conversation(user, created_at=midnight - timedelta(seconds=1))
+    new = await add_conversation(user, created_at=midnight)
+
+    await record_conversation(uuid.UUID(old), _sandbox(user), FREE)
+    assert await _counted_at(async_session_maker, old) is None
+    sandbox_service.pause_sandbox.assert_not_called()
+
+    await record_conversation(uuid.UUID(new), _sandbox(user), FREE)
+    assert await _counted_at(async_session_maker, new) is not None
+    sandbox_service.pause_sandbox.assert_awaited_once_with('sandbox-1')
+
+
+@pytest.mark.asyncio
+async def test_resume_is_refused_only_for_the_sandbox_past_the_limit(
+    seeded, create_user, add_conversation
+):
+    user = create_user()
+    other_user = create_user()
+    times = _counted(4)
+    await add_conversation(user, counted_at=times[0], sandbox_id='sandbox-over')
+    for at in times[1:3]:
+        await add_conversation(user, counted_at=at, sandbox_id='sandbox-within')
+    await add_conversation(user, counted_at=times[3], sandbox_id='sandbox-over')
+    await add_conversation(user, sandbox_id='sandbox-paid')
+    for at in times:
+        await add_conversation(other_user, counted_at=at, sandbox_id='sandbox-over')
+
+    with (
+        patch.object(limit_module, 'logger') as logger,
+        pytest.raises(DailyFreeModelConversationLimitReached) as exc_info,
+    ):
+        await check_can_resume('sandbox-over', str(user.id))
+
+    error = exc_info.value
+    assert error.status_code == 429
+    assert error.detail['code'] == LIMIT_REACHED_CODE
+    assert error.detail['limit'] == 3
+    assert error.detail['used'] == 4
+    assert error.detail['reset_at'] == limit_module._next_reset().isoformat()
+    logger.warning.assert_called_once_with(
+        'free_model_conversation_limit:resume_refused',
+        extra={
+            'user_id': str(user.id),
+            'limit': 3,
+            'used': 4,
+            'reset_at': error.detail['reset_at'],
+            'sandbox_id': 'sandbox-over',
+        },
+    )
+    await check_can_resume('sandbox-within', str(user.id))
+    await check_can_resume('sandbox-paid', str(user.id))
+    await check_can_resume('sandbox-unknown', str(user.id))
+
+
+@pytest.mark.asyncio
+async def test_resume_is_allowed_after_the_daily_reset(
+    seeded, create_user, add_conversation
+):
+    user = create_user()
+    yesterday = limit_module._today_start() - timedelta(hours=1)
+    for at in _counted(5, yesterday):
+        await add_conversation(user, counted_at=at, sandbox_id='sandbox-over')
+
+    await check_can_resume('sandbox-over', str(user.id))
+
+
+@pytest.mark.parametrize('exempt', ['user', 'org'])
+@pytest.mark.asyncio
+async def test_resume_is_allowed_for_exempt_users_and_orgs(
+    seeded, create_user, create_org, add_conversation, async_session_maker, exempt
+):
+    org = create_org(daily_sandbox_limit=-1 if exempt == 'org' else None)
+    user = create_user(
+        current_org_id=org.id, daily_sandbox_limit=-1 if exempt == 'user' else None
+    )
+    async with async_session_maker() as session:
+        session.add(
+            StoredSandbox(
+                id='sandbox-over',
+                created_by_user_id=str(user.id),
+                credential_org_id=org.id,
+                sandbox_spec_id='spec',
+            )
+        )
+        await session.commit()
+    for at in _counted(5):
+        await add_conversation(user, counted_at=at, sandbox_id='sandbox-over')
+
+    await check_can_resume('sandbox-over', str(user.id))
