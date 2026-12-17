@@ -2,7 +2,7 @@
 
 All Hands Mode lets the members of an org send follow-up messages to the
 conversations of an automation that runs as a service account. The org switch
-is on for every org; nothing is sent until an automation turns the mode on.
+is off for every org, the ones that exist too: an Org Admin turns it on.
 
 Revision ID: 252
 Revises: 251
@@ -27,7 +27,7 @@ def upgrade() -> None:
             'enable_all_hands_mode',
             sa.Boolean(),
             nullable=False,
-            server_default=sa.true(),
+            server_default=sa.false(),
         ),
     )
 

@@ -68,13 +68,15 @@ function ManageOrg() {
     !!organization &&
     organization.is_personal !== true;
   // All Hands Mode is for automations that run as a service account, which
-  // only team orgs have, and only while service accounts are turned on.
+  // only team orgs have, and only while service accounts are turned on. It is
+  // a Super Admin beta: the switch shows only while that flag is on.
   const canEditAllHandsMode =
     !!me &&
     hasPermission("edit_org_settings") &&
     !!organization &&
     organization.is_personal !== true &&
-    config?.feature_flags?.enable_service_accounts === true;
+    config?.feature_flags?.enable_service_accounts === true &&
+    config?.feature_flags?.enable_all_hands_mode === true;
   // In org-only installs with a single visible org, git claims are not
   // needed while the server routes unclaimed automation events to the
   // default org: resolver conversations follow the user's current org.
@@ -200,7 +202,7 @@ function ManageOrg() {
         <div className="mt-2 w-full border-t border-[var(--oh-border)] pt-6">
           <SettingsSwitch
             testId="all-hands-mode-switch"
-            isToggled={organization?.enable_all_hands_mode !== false}
+            isToggled={organization?.enable_all_hands_mode === true}
             onToggle={handleToggleAllHandsMode}
             isDisabled={updateAllHandsMode.isPending}
             hint={t(I18nKey.ORG$ALL_HANDS_MODE_HINT)}

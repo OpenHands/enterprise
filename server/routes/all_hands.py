@@ -89,7 +89,9 @@ class AllHandsMessageResponse(BaseModel):
 
 
 class AllHandsStateResponse(BaseModel):
-    enabled: bool = Field(description='Both All Hands Mode switches are on')
+    enabled: bool = Field(
+        description='All Hands Mode is on for the instance, the org and the automation'
+    )
     can_send: bool
     blocked_reason: BlockedReason | None = Field(
         default=None, description='Why the caller cannot send, when it cannot'

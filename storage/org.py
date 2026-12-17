@@ -83,11 +83,12 @@ class Org(Base):
         nullable=False, server_default=true()
     )
     # Org Admin switch for All Hands Mode ("All Hands Mode" on Settings >
-    # Organization), on for every org by default. While it is off, no member
+    # Organization), off for every org by default. While it is off, no member
     # can follow up on a service account automation's conversation, whatever
-    # the automation's own setting says.
+    # the automation's own setting says. The switch shows only while the Super
+    # Admin's ENABLE_ALL_HANDS_MODE flag is on, and does nothing without it.
     enable_all_hands_mode: Mapped[bool] = mapped_column(
-        nullable=False, server_default=true()
+        nullable=False, server_default=false()
     )
     # Org Admin switch "Require confirmation" (Organization Defaults >
     # Verification), off by default. While on, the org's own

@@ -2,9 +2,10 @@
 
 Org members follow up on the conversation of an automation that runs as a
 service account. The routes, the queue and the audit log are real. Faked: Redis
-(fakeredis), the automation service (a mock HTTP transport, so the real client
-code runs) and the conversation's sandbox with its agent server (``Sandbox``),
-which records every message it is given and who the server acted as.
+(fakeredis), the Super Admin's instance flag, the automation service (a mock
+HTTP transport, so the real client code runs) and the conversation's sandbox
+with its agent server (``Sandbox``), which records every message it is given
+and who the server acted as.
 """
 
 import asyncio
@@ -136,7 +137,17 @@ def _providing(value):
 
 @pytest.fixture
 def org(create_org) -> Org:
-    return create_org()
+    """An org whose admin turned All Hands Mode on. It is off by default."""
+    return create_org(enable_all_hands_mode=True)
+
+
+@pytest.fixture(autouse=True)
+def instance_flag(monkeypatch) -> AsyncMock:
+    """The Super Admin's All Hands Mode (beta) flag: on, unless a test turns
+    it off with ``instance_flag.return_value = False``."""
+    flag = AsyncMock(return_value=True)
+    monkeypatch.setattr(all_hands_service.feature_flag_service, 'resolve', flag)
+    return flag
 
 
 @pytest.fixture
@@ -338,6 +349,7 @@ async def test_heartbeat_lists_everyone_who_has_the_conversation_open(
     ('case', 'blocked_reason'),
     [
         ('on', None),
+        ('instance-flag-off', 'disabled'),
         ('org-switch-off', 'disabled'),
         ('automation-switch-off', 'disabled'),
         ('runs-as-someone-else', 'disabled'),
@@ -350,13 +362,16 @@ async def test_heartbeat_says_whether_the_caller_can_send_and_why_not(
     client,
     session_maker,
     org,
+    instance_flag,
     automation,
     sandbox,
     conversation_id,
     case,
     blocked_reason,
 ):
-    if case == 'org-switch-off':
+    if case == 'instance-flag-off':
+        instance_flag.return_value = False
+    elif case == 'org-switch-off':
         with session_maker() as session:
             session.execute(
                 update(Org).where(Org.id == org.id).values(enable_all_hands_mode=False)
@@ -406,6 +421,7 @@ async def test_message_runs_as_the_service_account_when_the_agent_is_free(
 @pytest.mark.parametrize(
     ('case', 'status_code'),
     [
+        ('instance-flag-off', 403),
         ('automation-switch-off', 403),
         ('run-still-going', 409),
         ('sandbox-gone', 410),
@@ -413,9 +429,11 @@ async def test_message_runs_as_the_service_account_when_the_agent_is_free(
     ],
 )
 async def test_message_is_refused_when_the_caller_cannot_send(
-    client, automation, sandbox, conversation_id, case, status_code
+    client, instance_flag, automation, sandbox, conversation_id, case, status_code
 ):
-    if case == 'automation-switch-off':
+    if case == 'instance-flag-off':
+        instance_flag.return_value = False
+    elif case == 'automation-switch-off':
         automation.enabled = False
     elif case == 'run-still-going':
         automation.run_active = True

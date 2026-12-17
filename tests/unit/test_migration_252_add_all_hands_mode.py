@@ -1,4 +1,4 @@
-"""Real-DB test for migration 252: existing orgs get All Hands Mode on."""
+"""Real-DB test for migration 252: existing orgs get All Hands Mode off."""
 
 import uuid
 
@@ -8,7 +8,7 @@ from sqlalchemy.engine import Engine
 from tests import postgres_testdb
 
 
-def test_upgrade_turns_all_hands_mode_on_for_existing_orgs(
+def test_upgrade_leaves_all_hands_mode_off_for_existing_orgs(
     engine: Engine, test_database: postgres_testdb.TestDatabase
 ):
     # Arrange
@@ -38,4 +38,4 @@ def test_upgrade_turns_all_hands_mode_on_for_existing_orgs(
             text('SELECT enable_all_hands_mode FROM org WHERE id = :id'),
             {'id': org_id},
         ).scalar_one()
-    assert enabled is True
+    assert enabled is False

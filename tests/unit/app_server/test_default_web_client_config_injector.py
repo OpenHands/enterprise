@@ -1741,12 +1741,14 @@ _FACTORIES_FLAGS = ('enable_factories',)
 _CANVAS_APPS_FLAGS = ('enable_canvas_apps',)
 _ORG_SANDBOX_SPECS_FLAGS = ('enable_org_sandbox_specs',)
 _AUDIT_LOG_FLAGS = ('enable_audit_log',)
+_ALL_HANDS_MODE_FLAGS = ('enable_all_hands_mode',)
 _ALL_FLAGS = (
     _SWITCH_FLAGS
     + _FACTORIES_FLAGS
     + _CANVAS_APPS_FLAGS
     + _ORG_SANDBOX_SPECS_FLAGS
     + _AUDIT_LOG_FLAGS
+    + _ALL_HANDS_MODE_FLAGS
 )
 
 
@@ -1761,9 +1763,10 @@ class TestInstanceFeatureSwitches:
     """The Agent Profiles and Organization MCP Servers flags resolve from the
     ENABLE_AGENT_PROFILES and ENABLE_ORG_MCP_SERVERS database flags first, then
     from the value the environment gave each web-client flag. Factories,
-    Agent Canvas Apps, org-managed Sandbox Specs and the Audit Log resolve from
-    the ENABLE_FACTORIES, ENABLE_CANVAS_APPS, ENABLE_ORG_SANDBOX_SPECS and
-    ENABLE_AUDIT_LOG database flags only.
+    Agent Canvas Apps, org-managed Sandbox Specs, the Audit Log and All Hands
+    Mode resolve from the ENABLE_FACTORIES, ENABLE_CANVAS_APPS,
+    ENABLE_ORG_SANDBOX_SPECS, ENABLE_AUDIT_LOG and ENABLE_ALL_HANDS_MODE
+    database flags only.
 
     The feature flag service runs for real against the test database; only
     the global config and the unrelated integrated-IDP lookup are stubbed.
@@ -1834,6 +1837,13 @@ class TestInstanceFeatureSwitches:
                 },
                 (),
             ),
+            (
+                {
+                    'ENABLE_ALL_HANDS_MODE': 'true',
+                    'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_ALL_HANDS_MODE': 'true',
+                },
+                (),
+            ),
         ],
         ids=[
             'unset',
@@ -1844,6 +1854,7 @@ class TestInstanceFeatureSwitches:
             'canvas-apps-env-ignored',
             'org-sandbox-specs-env-ignored',
             'audit-log-env-ignored',
+            'all-hands-mode-env-ignored',
         ],
     )
     async def test_env_value_when_no_row(self, flag_db, env, expected_on):
@@ -1875,6 +1886,9 @@ class TestInstanceFeatureSwitches:
             key='ENABLE_ORG_SANDBOX_SPECS', enabled=row_enabled
         )
         await FeatureFlagStore.create_flag(key='ENABLE_AUDIT_LOG', enabled=row_enabled)
+        await FeatureFlagStore.create_flag(
+            key='ENABLE_ALL_HANDS_MODE', enabled=row_enabled
+        )
 
         # Act
         flags = await self._flags(
@@ -1884,6 +1898,7 @@ class TestInstanceFeatureSwitches:
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_CANVAS_APPS': env_value,
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_ORG_SANDBOX_SPECS': env_value,
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_AUDIT_LOG': env_value,
+                'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_ALL_HANDS_MODE': env_value,
             }
         )
 
@@ -1900,6 +1915,7 @@ class TestInstanceFeatureSwitches:
             ('ENABLE_CANVAS_APPS', _CANVAS_APPS_FLAGS),
             ('ENABLE_ORG_SANDBOX_SPECS', _ORG_SANDBOX_SPECS_FLAGS),
             ('ENABLE_AUDIT_LOG', _AUDIT_LOG_FLAGS),
+            ('ENABLE_ALL_HANDS_MODE', _ALL_HANDS_MODE_FLAGS),
         ],
     )
     async def test_switch_turns_on_only_its_own_flags(self, flag_db, key, switched_on):
