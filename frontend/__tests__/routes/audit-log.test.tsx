@@ -229,6 +229,7 @@ describe("Audit log route", () => {
       "AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED",
     ],
     ["user.created", "AUDIT_LOG$ACTION_USER_CREATED"],
+    ["user.updated", "AUDIT_LOG$ACTION_USER_UPDATED"],
     ["user.enabled", "AUDIT_LOG$ACTION_USER_ENABLED"],
     ["user.disabled", "AUDIT_LOG$ACTION_USER_DISABLED"],
     ["user.deleted", "AUDIT_LOG$ACTION_USER_DELETED"],
@@ -267,6 +268,16 @@ describe("Audit log route", () => {
       "instance.feature_flag.rule.removed",
       "AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_REMOVED",
     ],
+    ["instance.sandbox_spec.created", "AUDIT_LOG$ACTION_SANDBOX_SPEC_CREATED"],
+    ["instance.sandbox_spec.updated", "AUDIT_LOG$ACTION_SANDBOX_SPEC_UPDATED"],
+    ["instance.sandbox_spec.deleted", "AUDIT_LOG$ACTION_SANDBOX_SPEC_DELETED"],
+    [
+      "instance.sandbox_spec.access.updated",
+      "AUDIT_LOG$ACTION_SANDBOX_SPEC_ACCESS_UPDATED",
+    ],
+    ["instance.model.created", "AUDIT_LOG$ACTION_MODEL_CREATED"],
+    ["instance.model.updated", "AUDIT_LOG$ACTION_MODEL_UPDATED"],
+    ["instance.model.deleted", "AUDIT_LOG$ACTION_MODEL_DELETED"],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
@@ -623,6 +634,8 @@ describe("Audit log route", () => {
     ["AUDIT_LOG$CATEGORY_USER", "user"],
     ["AUDIT_LOG$CATEGORY_AUTH_PROVIDER", "auth_provider"],
     ["AUDIT_LOG$CATEGORY_FEATURE_FLAG", "feature_flag"],
+    ["AUDIT_LOG$CATEGORY_SANDBOX_SPEC", "sandbox_spec"],
+    ["AUDIT_LOG$CATEGORY_MODEL", "model"],
   ])("narrows the list to the %s category", async (option, category) => {
     // Arrange
     const requestedFilters = serveEvents([auditEvent()]);

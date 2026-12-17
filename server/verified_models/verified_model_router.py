@@ -6,7 +6,7 @@ for one release (see OpenHands/enterprise#350 for the rollout plan).
 """
 
 import logging
-from typing import Annotated, AsyncGenerator
+from typing import Annotated, Any, AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
@@ -22,6 +22,16 @@ from openhands.app_server.services.db_session import get_db_session
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.utils.llm import ModelsResponse, get_supported_llm_models
 from server.email_validation import get_admin_user_id
+from server.services.audit_service import (
+    CATEGORY_MODEL,
+    MODEL_CREATED,
+    MODEL_DELETED,
+    MODEL_UPDATED,
+    TARGET_MODEL,
+    audit_snapshot,
+    field_changes,
+    record_audit_event,
+)
 from server.verified_models.verified_model_models import (
     VerifiedModel,
     VerifiedModelCreate,
@@ -59,6 +69,34 @@ def _litellm_sync_error_response(exc: LiteLLMSyncError) -> HTTPException:
     )
 
 
+# The switches of a model. An audit event shows their old and new value.
+_AUDITED_FIELDS = {'is_enabled', 'is_verified', 'is_free', 'is_default'}
+
+
+async def _audit(
+    request: Request,
+    user_id: str,
+    action: str,
+    provider: str,
+    model_name: str,
+    changes: list[dict[str, Any]],
+) -> None:
+    """Record a change the caller made to the model catalogue."""
+    model = f'{provider}/{model_name}'
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        # Instance-wide: the catalogue belongs to no organization.
+        org_id=None,
+        action=action,
+        category=CATEGORY_MODEL,
+        target_type=TARGET_MODEL,
+        target_id=model,
+        target_name=model,
+        changes=changes,
+    )
+
+
 @api_router.get('')
 @legacy_api_router.get('')
 async def search_verified_models(
@@ -89,6 +127,7 @@ async def search_verified_models(
 @api_router.post('', status_code=201)
 @legacy_api_router.post('', status_code=201)
 async def create_verified_model(
+    request: Request,
     data: VerifiedModelCreate,
     user_id: str = Depends(get_admin_user_id),
     verified_model_service: VerifiedModelService = Depends(
@@ -96,6 +135,9 @@ async def create_verified_model(
     ),
 ) -> VerifiedModel:
     """Create a new verified model."""
+    changes = field_changes(
+        TARGET_MODEL, None, data.model_dump(include=_AUDITED_FIELDS)
+    )
     try:
         model = await verified_model_service.create_verified_model(
             model_name=data.model_name,
@@ -105,19 +147,27 @@ async def create_verified_model(
             is_free=data.is_free,
             is_default=data.is_default,
         )
-        return model
     except ValueError as ex:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(ex),
         ) from ex
     except LiteLLMSyncError as ex:
+        # The model is saved: only its propagation to LiteLLM failed.
+        await _audit(
+            request, user_id, MODEL_CREATED, data.provider, data.model_name, changes
+        )
         raise _litellm_sync_error_response(ex) from ex
+    await _audit(
+        request, user_id, MODEL_CREATED, data.provider, data.model_name, changes
+    )
+    return model
 
 
 @api_router.put('/{provider}/{model_name:path}')
 @legacy_api_router.put('/{provider}/{model_name:path}')
 async def update_verified_model(
+    request: Request,
     provider: str,
     model_name: str,
     data: VerifiedModelUpdate,
@@ -127,6 +177,16 @@ async def update_verified_model(
     ),
 ) -> VerifiedModel:
     """Update a verified model by provider and model name."""
+    requested = data.model_dump(exclude_none=True)
+    previous = await audit_snapshot(
+        verified_model_service.get_model(model_name, provider)
+    )
+    if previous is None:
+        # The model as it was could not be read: name what the request set.
+        changes = [{'field': field} for field in sorted(requested)]
+    else:
+        old = previous.model_dump(include=_AUDITED_FIELDS)
+        changes = field_changes(TARGET_MODEL, old, {**old, **requested})
     try:
         model = await verified_model_service.update_verified_model(
             model_name=model_name,
@@ -137,18 +197,24 @@ async def update_verified_model(
             is_default=data.is_default,
         )
     except LiteLLMSyncError as ex:
+        # The model is saved: only its propagation to LiteLLM failed.
+        if changes:
+            await _audit(request, user_id, MODEL_UPDATED, provider, model_name, changes)
         raise _litellm_sync_error_response(ex) from ex
     if not model:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f'Model {provider}/{model_name} not found',
         )
+    if changes:
+        await _audit(request, user_id, MODEL_UPDATED, provider, model_name, changes)
     return model
 
 
 @api_router.delete('/{provider}/{model_name:path}')
 @legacy_api_router.delete('/{provider}/{model_name:path}')
 async def delete_verified_model(
+    request: Request,
     provider: str,
     model_name: str,
     user_id: str = Depends(get_admin_user_id),
@@ -161,14 +227,17 @@ async def delete_verified_model(
         await verified_model_service.delete_verified_model(
             model_name=model_name, provider=provider
         )
-        return True
     except ValueError as ex:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(ex),
         ) from ex
     except LiteLLMSyncError as ex:
+        # The model is deleted: only the propagation to LiteLLM failed.
+        await _audit(request, user_id, MODEL_DELETED, provider, model_name, [])
         raise _litellm_sync_error_response(ex) from ex
+    await _audit(request, user_id, MODEL_DELETED, provider, model_name, [])
+    return True
 
 
 class SaaSLLMModelService(DefaultLLMModelService):
