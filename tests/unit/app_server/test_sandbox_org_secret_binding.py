@@ -20,7 +20,6 @@ from storage.org_secrets_store import OrgSecretsStore
 from storage.role import Role
 from storage.saas_secrets_store import SaasSecretsStore
 from storage.user import User
-from tests.jwt_support import make_jwt_service
 
 
 @pytest.fixture
@@ -488,7 +487,6 @@ async def resolver_sandbox_factory(async_session_maker, monkeypatch):
                     user_context=context,
                     httpx_client=client,
                     db_session=session,
-                    jwt_service=make_jwt_service(),
                 )
                 monkeypatch.setattr(
                     service,

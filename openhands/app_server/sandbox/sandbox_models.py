@@ -58,9 +58,9 @@ class SandboxRecord(BaseModel):
     owner and credential organization). Use this when you need to authenticate a session key or verify
     ownership without paying for a runtime API round-trip.
 
-    ``running`` is whether the app last left the sandbox running, from the
-    database alone. It is False unless the backend sets it, so a credential
-    that requires it fails closed.
+    ``session_api_key_hash`` is None while the sandbox is paused, stopped or
+    deleted, and changes on every resume. A credential that carries a
+    fingerprint of it therefore stops working with the sandbox.
 
     Use ``SandboxInfo`` when you additionally need live status, exposed URLs,
     or the plain-text session key returned by the runtime.
@@ -71,7 +71,7 @@ class SandboxRecord(BaseModel):
     credential_org_id: UUID | None = None
     has_callback_key: bool = False
     sandbox_permission_level: str | None = None
-    running: bool = False
+    session_api_key_hash: str | None = None
 
 
 class SandboxTermination(BaseModel):

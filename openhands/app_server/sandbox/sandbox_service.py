@@ -279,9 +279,9 @@ class SandboxService(ABC):
     async def get_sandbox_record(self, sandbox_id: str) -> SandboxRecord | None:
         """Get persisted sandbox identity by id, without querying the runtime.
 
-        Only a backend whose rows say whether the sandbox is running can answer
-        for the signed sandbox tokens. Every other backend has none, so no
-        token is accepted.
+        Only a backend that keeps the session key hash in its rows can answer
+        for the agent token. Every other backend has none, so no token is
+        accepted.
         """
         return None
 

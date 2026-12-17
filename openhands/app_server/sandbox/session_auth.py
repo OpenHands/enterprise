@@ -36,9 +36,8 @@ from openhands.app_server.sandbox.sandbox_jwt import (
     FULL_ACCESS,
     SandboxJwtClaims,
     SandboxJwtError,
-    SandboxJwtKind,
-    require_callback_jwt_matches,
-    verify_sandbox_jwt,
+    session_fingerprint,
+    verify_agent_token,
 )
 from openhands.app_server.sandbox.sandbox_models import (
     SandboxInfo,
@@ -169,16 +168,6 @@ async def validate_session_key_ownership(
         )
 
 
-async def require_callback_key_claims(callback_key: str, record: SandboxRecord) -> None:
-    """Check the claims of a callback key that is a signed token.
-
-    ``record`` is the row the key's hash matched. See
-    ``require_callback_jwt_matches``.
-    """
-    async with get_jwt_service(InjectorState()) as jwt_service:
-        require_callback_jwt_matches(jwt_service, callback_key, record)
-
-
 async def _authenticate_record(
     sandbox_service: SandboxService,
     callback_key: str | None,
@@ -196,7 +185,6 @@ async def _authenticate_record(
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED, detail='Invalid callback key'
             )
-        await require_callback_key_claims(callback_key, record)
         return record
 
     assert session_api_key is not None
@@ -389,9 +377,10 @@ async def validate_sandbox_access_token(
 async def validate_agent_jwt(token: str) -> tuple[SandboxJwtClaims, SandboxRecord]:
     """Authenticate the agent token a sandbox's agent presents as a bearer token.
 
-    The signature and expiry say who minted it. The database says whether it
-    still counts: the sandbox must exist, belong to the token's user, be
-    running, and still hold the access level the token carries.
+    The signature and expiry say who minted it. The sandbox row says whether it
+    still counts: the sandbox must exist, belong to the token's user, hold the
+    access level the token carries, and still have the session key the token was
+    minted under. Pause, stop and delete clear that key and resume replaces it.
 
     Raises:
         HTTPException(401): for any of those failing.
@@ -401,7 +390,7 @@ async def validate_agent_jwt(token: str) -> tuple[SandboxJwtClaims, SandboxRecor
     )
     async with get_jwt_service(InjectorState()) as jwt_service:
         try:
-            claims = verify_sandbox_jwt(jwt_service, token, SandboxJwtKind.AGENT)
+            claims = verify_agent_token(jwt_service, token)
         except SandboxJwtError as exc:
             raise invalid from exc
 
@@ -412,9 +401,13 @@ async def validate_agent_jwt(token: str) -> tuple[SandboxJwtClaims, SandboxRecor
 
     if (
         record is None
-        or not record.running
+        or record.session_api_key_hash is None
         or record.created_by_user_id != claims.user_id
         or (record.sandbox_permission_level or FULL_ACCESS) != claims.level
+        or not secrets.compare_digest(
+            session_fingerprint(record.session_api_key_hash),
+            claims.session_fingerprint,
+        )
     ):
         _logger.warning(
             'Sandbox agent token rejected',

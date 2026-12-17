@@ -7,19 +7,23 @@ members are real rows.
 
 import contextlib
 import logging
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
 
-from openhands.app_server.sandbox.sandbox_jwt import SandboxJwtKind, mint_sandbox_jwt
+from openhands.app_server.sandbox.sandbox_jwt import mint_agent_token
 from openhands.app_server.sandbox.sandbox_models import SandboxRecord
+from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
+from openhands.app_server.services.jwt_service import JwtAudience
 from server.auth.auth_error import AuthError
 from server.auth.saas_user_auth import SaasUserAuth, saas_user_auth_from_bearer
 from tests.jwt_support import make_jwt_service
 
 SANDBOX_ID = 'sbx-agent'
+SESSION_KEY = 'session-key-1'
 LISTED_ROUTE = ('GET', '/api/v1/app-conversations/search')
 UNLISTED_ROUTE = ('POST', '/api/v1/app-conversations')
 
@@ -67,24 +71,27 @@ def _sandbox_service(record: SandboxRecord | None):
         yield
 
 
-def _record(user_id, org_id, *, level=None, running=True) -> SandboxRecord:
+def _record(user_id, org_id, *, level=None, session_key=SESSION_KEY) -> SandboxRecord:
+    """The row of a sandbox; ``session_key=None`` is one that is paused."""
     return SandboxRecord(
         id=SANDBOX_ID,
         created_by_user_id=str(user_id),
         credential_org_id=org_id,
         sandbox_permission_level=level,
-        running=running,
+        session_api_key_hash=(
+            hash_session_api_key(session_key) if session_key else None
+        ),
     )
 
 
-def _token(user_id, org_id, *, level=None, kind=SandboxJwtKind.AGENT) -> str:
-    return mint_sandbox_jwt(
+def _token(user_id, org_id, *, level=None, session_key=SESSION_KEY) -> str:
+    return mint_agent_token(
         make_jwt_service(),
         sandbox_id=SANDBOX_ID,
         user_id=str(user_id),
         org_id=str(org_id) if org_id else None,
         level=level,
-        kind=kind,
+        session_api_key=session_key,
     )
 
 
@@ -163,11 +170,34 @@ async def test_a_restricted_sandbox_is_refused_on_a_route_its_level_does_not_lis
 async def test_a_paused_sandbox_token_is_refused(member):
     token = _token(member.user_id, member.org_id)
 
-    with _sandbox_service(_record(member.user_id, member.org_id, running=False)):
+    with _sandbox_service(_record(member.user_id, member.org_id, session_key=None)):
         with pytest.raises(HTTPException) as exc:
             await saas_user_auth_from_bearer(_request(token))
 
     assert exc.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_a_token_from_before_a_resume_stays_dead_after_it(member):
+    old_token = _token(member.user_id, member.org_id, session_key='before-pause')
+    resumed = _record(member.user_id, member.org_id, session_key='after-resume')
+
+    with _sandbox_service(resumed):
+        with pytest.raises(HTTPException) as exc:
+            await saas_user_auth_from_bearer(_request(old_token))
+
+    assert exc.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_a_token_minted_on_resume_works_after_it(member):
+    new_token = _token(member.user_id, member.org_id, session_key='after-resume')
+    resumed = _record(member.user_id, member.org_id, session_key='after-resume')
+
+    with _sandbox_service(resumed):
+        auth = await saas_user_auth_from_bearer(_request(new_token))
+
+    assert auth.sandbox_id == SANDBOX_ID
 
 
 @pytest.mark.asyncio
@@ -205,8 +235,17 @@ async def test_a_token_for_another_owner_than_the_row_is_refused(member, create_
 
 
 @pytest.mark.asyncio
-async def test_a_callback_token_is_not_a_bearer_credential(member):
-    token = _token(member.user_id, member.org_id, kind=SandboxJwtKind.CALLBACK)
+async def test_a_token_of_another_audience_is_not_a_bearer_credential(member):
+    token = make_jwt_service().create_jws_token(
+        payload={
+            'sub': str(member.user_id),
+            'sandbox_id': SANDBOX_ID,
+            'level': 'full_access',
+            'skf': 'x',
+        },
+        expires_in=timedelta(hours=1),
+        audience=JwtAudience.CODEX_CREDENTIAL_BINDING,
+    )
 
     with _sandbox_service(_record(member.user_id, member.org_id)):
         with pytest.raises(HTTPException) as exc:

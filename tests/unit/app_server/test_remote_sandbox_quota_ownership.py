@@ -22,7 +22,6 @@ from openhands.app_server.sandbox.sandbox_store import (
     hash_session_api_key,
 )
 from openhands.app_server.user.specifiy_user_context import ADMIN, SpecifyUserContext
-from tests.jwt_support import make_jwt_service
 
 
 @pytest.fixture
@@ -85,7 +84,6 @@ async def quota_service(async_session_maker):
             user_context=ADMIN,
             httpx_client=client,
             db_session=session,
-            jwt_service=make_jwt_service(),
         )
         yield service, runtimes, requests
 

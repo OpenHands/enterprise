@@ -6,7 +6,6 @@ import io
 import json
 import os
 import sys
-import time
 import types
 import zipfile
 from datetime import datetime
@@ -495,12 +494,14 @@ class TestLiveStatusAppConversationService:
 
         self.service.jwt_service = make_jwt_service()
 
-    def test_agent_token_secret_is_a_signed_token_for_the_sandbox(self):
-        from openhands.app_server.sandbox.sandbox_jwt import (
-            SandboxJwtKind,
-            verify_sandbox_jwt,
+    def _agent_claims(self, secrets):
+        from openhands.app_server.sandbox.sandbox_jwt import verify_agent_token
+
+        return verify_agent_token(
+            self.service.jwt_service, secrets['OPENHANDS_API_KEY'].get_value()
         )
 
+    def test_agent_token_secret_is_a_signed_token_for_the_sandbox(self):
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
         org_id = uuid4()
@@ -511,11 +512,7 @@ class TestLiveStatusAppConversationService:
         secrets = self.service._agent_token_secret(sandbox)
 
         assert set(secrets) == {'OPENHANDS_API_KEY'}
-        claims = verify_sandbox_jwt(
-            self.service.jwt_service,
-            secrets['OPENHANDS_API_KEY'].get_value(),
-            SandboxJwtKind.AGENT,
-        )
+        claims = self._agent_claims(secrets)
         assert claims.sandbox_id == 'sb-1'
         assert claims.user_id == 'test_user_123'
         assert claims.org_id == str(org_id)
@@ -523,11 +520,6 @@ class TestLiveStatusAppConversationService:
         assert secrets['OPENHANDS_API_KEY'].scope == 'personal'
 
     def test_agent_token_secret_defaults_to_full_access(self):
-        from openhands.app_server.sandbox.sandbox_jwt import (
-            SandboxJwtKind,
-            verify_sandbox_jwt,
-        )
-
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
 
@@ -535,25 +527,28 @@ class TestLiveStatusAppConversationService:
             self._sandbox(SandboxStatus.RUNNING, 'session-key')
         )
 
-        claims = verify_sandbox_jwt(
-            self.service.jwt_service,
-            secrets['OPENHANDS_API_KEY'].get_value(),
-            SandboxJwtKind.AGENT,
-        )
-        assert claims.level == 'full_access'
+        assert self._agent_claims(secrets).level == 'full_access'
 
-    def test_agent_token_secret_is_minted_afresh_on_every_call(self):
+    def test_agent_token_secret_is_bound_to_the_current_session_key(self):
+        from openhands.app_server.sandbox.sandbox_jwt import session_fingerprint
+        from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
+
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
-        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
 
-        first = self.service._agent_token_secret(sandbox)
-        time.sleep(1.1)
-        second = self.service._agent_token_secret(sandbox)
+        before = self.service._agent_token_secret(
+            self._sandbox(SandboxStatus.RUNNING, 'key-before-resume')
+        )
+        after = self.service._agent_token_secret(
+            self._sandbox(SandboxStatus.RUNNING, 'key-after-resume')
+        )
 
+        assert self._agent_claims(before).session_fingerprint == session_fingerprint(
+            hash_session_api_key('key-before-resume')
+        )
         assert (
-            first['OPENHANDS_API_KEY'].get_value()
-            != second['OPENHANDS_API_KEY'].get_value()
+            self._agent_claims(before).session_fingerprint
+            != self._agent_claims(after).session_fingerprint
         )
 
     def test_agent_token_secret_is_empty_for_a_sandbox_without_an_owner(self):
@@ -563,6 +558,15 @@ class TestLiveStatusAppConversationService:
         sandbox.created_by_user_id = None
 
         assert self.service._agent_token_secret(sandbox) == {}
+
+    def test_agent_token_secret_is_empty_for_a_sandbox_without_a_session_key(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+
+        assert (
+            self.service._agent_token_secret(self._sandbox(SandboxStatus.PAUSED, None))
+            == {}
+        )
 
     def test_agent_token_secret_is_empty_where_the_backend_cannot_check_it(self):
         self._use_real_jwt_service()
@@ -3765,11 +3769,12 @@ class TestLiveStatusAppConversationService:
     @pytest.mark.parametrize('acp', [False, True])
     @pytest.mark.asyncio
     async def test_scoped_profile_keeps_azure_devops_helper_token_masked(self, acp):
+        from openhands.sdk.conversation.secret_registry import SecretRegistry
+        from openhands.sdk.settings import ACPAgentSettings
+
         from openhands.app_server.sandbox.sandbox_service import (
             AZURE_DEVOPS_SECRETS_ACCESS_TOKEN_VARIABLE,
         )
-        from openhands.sdk.conversation.secret_registry import SecretRegistry
-        from openhands.sdk.settings import ACPAgentSettings
 
         self.mock_user.active_agent_profile_secret_refs = []
         self.mock_user_context.get_secrets = AsyncMock(return_value={})
@@ -3795,11 +3800,12 @@ class TestLiveStatusAppConversationService:
     @pytest.mark.parametrize('acp', [False, True])
     @pytest.mark.asyncio
     async def test_scoped_profile_keeps_git_credential_helper_token_masked(self, acp):
+        from openhands.sdk.conversation.secret_registry import SecretRegistry
+        from openhands.sdk.settings import ACPAgentSettings
+
         from openhands.app_server.sandbox.sandbox_service import (
             GIT_CREDENTIAL_ACCESS_TOKEN_VARIABLE_PREFIX,
         )
-        from openhands.sdk.conversation.secret_registry import SecretRegistry
-        from openhands.sdk.settings import ACPAgentSettings
 
         self.mock_user.active_agent_profile_secret_refs = []
         self.mock_user_context.get_secrets = AsyncMock(return_value={})
@@ -7433,6 +7439,7 @@ class TestLiveStatusAppConversationService:
     ):
         """A self-hosted install with no default model refuses an unselected launch."""
         from openhands.sdk.settings import default_agent_settings
+
         from server import constants
 
         llm = {'model': default_agent_settings().llm.model, **llm}
@@ -8238,11 +8245,12 @@ class TestLiveStatusAppConversationService:
     ):
         """A profile overwritten after validation (same id, next revision, an
         unsurfaced provider) must reach neither the build nor the provenance."""
+        from openhands.sdk.settings import ACPAgentSettings
+
         from openhands.app_server.app_conversation.app_conversation_models import (
             ACP_SERVER_TAG_KEY,
             AGENT_PROFILE_REVISION_TAG_KEY,
         )
-        from openhands.sdk.settings import ACPAgentSettings
 
         self._arrange_start_app_conversation(
             uuid4(), mock_conversation_info_class, mock_remote_workspace_class
@@ -9263,6 +9271,7 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_no_params(self):
         """Test _construct_initial_message_with_plugin_params with plugins but no parameters."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
+
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9286,6 +9295,7 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_creates_new_message(self):
         """Test _construct_initial_message_with_plugin_params creates message when no initial message."""
         from openhands.agent_server.models import TextContent
+
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9312,6 +9322,7 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_appends_to_message(self):
         """Test _construct_initial_message_with_plugin_params appends to existing message."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
+
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9344,6 +9355,7 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_preserves_role(self):
         """Test _construct_initial_message_with_plugin_params preserves message role."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
+
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9364,6 +9376,7 @@ class TestPluginHandling:
     def test_construct_initial_message_with_plugin_params_empty_content(self):
         """Test _construct_initial_message_with_plugin_params handles empty content list."""
         from openhands.agent_server.models import SendMessageRequest, TextContent
+
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -9383,6 +9396,7 @@ class TestPluginHandling:
     def test_construct_initial_message_with_multiple_plugins(self):
         """Test _construct_initial_message_with_plugin_params handles multiple plugins."""
         from openhands.agent_server.models import TextContent
+
         from openhands.app_server.app_conversation.app_conversation_models import (
             PluginSpec,
         )
@@ -10948,10 +10962,11 @@ class TestACPProviderAllowlistAtServiceStart:
 
     @staticmethod
     def _service_with_saved_provider(acp_server: str):
+        from openhands.sdk.settings import ACPAgentSettings
+
         from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
             LiveStatusAppConversationService,
         )
-        from openhands.sdk.settings import ACPAgentSettings
 
         service = object.__new__(LiveStatusAppConversationService)
         user_context = Mock()

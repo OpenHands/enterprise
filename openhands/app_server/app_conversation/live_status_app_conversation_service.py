@@ -140,8 +140,7 @@ from openhands.app_server.sandbox.docker_sandbox_service import DockerSandboxSer
 from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
 from openhands.app_server.sandbox.sandbox_jwt import (
     FULL_ACCESS,
-    SandboxJwtKind,
-    mint_sandbox_jwt,
+    mint_agent_token,
 )
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
@@ -3181,19 +3180,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     def _agent_token_secret(self, sandbox: SandboxInfo) -> dict[str, StaticSecret]:
         """The ``OPENHANDS_API_KEY`` the agent in ``sandbox`` calls the API with.
 
-        A signed token for this sandbox, minted at every launch and resume, so it
-        works only while the sandbox runs and has the access level the sandbox
-        was started with. Empty when the sandbox has no owner or its backend
-        cannot check such a token.
+        A signed token for this sandbox, minted at every launch and resume under
+        the sandbox's current session key, so it works only until the sandbox is
+        paused, stopped or resumed and has the access level the sandbox was
+        started with. Empty when the sandbox has no owner or session key, or its
+        backend cannot check such a token.
         """
         if not isinstance(self.sandbox_service, RemoteSandboxService):
             return {}
-        if not sandbox.created_by_user_id:
+        if not sandbox.created_by_user_id or not sandbox.session_api_key:
             return {}
         return {
             AGENT_TOKEN_SECRET_NAME: StaticSecret(
                 value=SecretStr(
-                    mint_sandbox_jwt(
+                    mint_agent_token(
                         self.jwt_service,
                         sandbox_id=sandbox.id,
                         user_id=sandbox.created_by_user_id,
@@ -3203,7 +3203,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                             else None
                         ),
                         level=sandbox.sandbox_permission_level,
-                        kind=SandboxJwtKind.AGENT,
+                        session_api_key=sandbox.session_api_key,
                     )
                 ),
                 description='OpenHands API key for this sandbox (system-managed)',

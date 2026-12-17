@@ -19,7 +19,6 @@ from server.services.admin_user_lifecycle_service import (
 from storage.role import Role
 from storage.user import User
 from storage.user_data_cleanup import UserCleanupConflict
-from tests.jwt_support import make_jwt_service
 
 
 @pytest.fixture
@@ -441,7 +440,6 @@ def sandbox_service(async_session_maker):
                 user_context=getattr(state, USER_CONTEXT_ATTR),
                 httpx_client=client,
                 db_session=session,
-                jwt_service=make_jwt_service(),
             )
             yield service
             await session.commit()
