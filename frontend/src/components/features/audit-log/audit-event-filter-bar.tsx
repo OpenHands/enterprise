@@ -27,6 +27,9 @@ const CATEGORY_LABELS: Record<string, I18nKey> = {
   auth: I18nKey.AUDIT_LOG$CATEGORY_AUTH,
   proxy: I18nKey.AUDIT_LOG$CATEGORY_PROXY,
   instance: I18nKey.AUDIT_LOG$CATEGORY_INSTANCE,
+  user: I18nKey.AUDIT_LOG$CATEGORY_USER,
+  auth_provider: I18nKey.AUDIT_LOG$CATEGORY_AUTH_PROVIDER,
+  feature_flag: I18nKey.AUDIT_LOG$CATEGORY_FEATURE_FLAG,
 };
 
 const OUTCOME_LABELS: Record<string, I18nKey> = {
