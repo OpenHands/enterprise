@@ -93,6 +93,20 @@ export const getAvailableApiKeyAccessLevels = (
 };
 
 /**
+ * Get the access levels a user can give the credentials of a new sandbox:
+ * the levels they could create an API key with, minus full access, which is
+ * what a profile without a level already gets. Auditor and admin levels are
+ * offered only to those whose role holds them.
+ * @param userPermissions all permissions for active user (from `/me`)
+ */
+export const getAvailableSandboxPermissionLevels = (
+  userPermissions: readonly string[],
+): ApiKeyAccessLevel[] =>
+  getAvailableApiKeyAccessLevels(userPermissions).filter(
+    (level) => level !== "full_access",
+  );
+
+/**
  * Get a list of roles that a user has permission to assign to other users
  * @param userPermissions all permissions for active user (from `/me`)
  * @returns an array of roles (strings) the user can change other users to

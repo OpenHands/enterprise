@@ -54,6 +54,7 @@ from server.routes.org_models import (
     OrgNotFoundError,
     OrphanedUserError,
 )
+from server.routes.org_sandbox_access import _policy_values
 from server.services.audit_service import (
     CATEGORY_INSTANCE,
     CATEGORY_MEMBER,
@@ -65,6 +66,7 @@ from server.services.audit_service import (
     ORG_MEMBER_ROLE_CHANGED,
     ORG_MEMBER_STATUS_CHANGED,
     ORG_STATUS_CHANGED,
+    ORG_UPDATED,
     TARGET_INSTANCE_SETTING,
     TARGET_ORG,
     TARGET_ORG_MEMBER,
@@ -470,6 +472,7 @@ async def update_admin_organization_status(
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def reset_admin_organization_sandbox_access(
+    request: Request,
     org_id: UUID,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> Response:
@@ -479,9 +482,27 @@ async def reset_admin_organization_sandbox_access(
             status.HTTP_403_FORBIDDEN, 'Cannot reset a personal workspace.'
         )
     async with a_session_maker() as session:
+        # Locked first, so the policy read here is the one the reset removes.
+        await sandbox_spec_access_store.lock_spec_policy_changes(session)
+        previous = await sandbox_spec_access_store.get_org_spec_policy(session, org_id)
         if not await sandbox_spec_access_store.reset_org_spec_policy(session, org_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, 'Organization not found.')
+        org_name = await session.scalar(select(Org.name).where(Org.id == org_id))
         await session.commit()
+    # Both settings are columns of the org, so this is an update of the org.
+    changes = field_changes(TARGET_ORG, _policy_values(previous), None)
+    if changes:
+        await record_audit_event(
+            request,
+            user_id=caller_user_id,
+            org_id=org_id,
+            action=ORG_UPDATED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG,
+            target_id=str(org_id),
+            target_name=org_name,
+            changes=changes,
+        )
     logger.info(
         'org_sandbox_access:reset',
         extra={'caller_user_id': caller_user_id, 'org_id': str(org_id)},
