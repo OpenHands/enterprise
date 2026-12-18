@@ -21,12 +21,18 @@ export const GITHUB_PROVIDER: AuthProvider = {
     userinfo_url: null,
     scopes: ["repo"],
     permitted_drift_seconds: 60,
-    legacy_keycloak_type: null,
+    legacy_keycloak_git_provider_id: null,
     named_secret: "GITHUB_TOKEN",
     attribute_mapping: {},
   },
   created_at: "2024-01-01T00:00:00Z",
   updated_at: "2024-01-01T00:00:00Z",
+};
+
+export const GITHUB_ENTERPRISE_PROVIDER: AuthProvider = {
+  ...GITHUB_PROVIDER,
+  id: 6,
+  title: "GitHub Enterprise",
 };
 
 export const KEYCLOAK_GITHUB_LOGIN_PROVIDER: AuthProvider = {
@@ -49,7 +55,7 @@ export const KEYCLOAK_GITHUB_LOGIN_PROVIDER: AuthProvider = {
     userinfo_url: "https://auth.example.com/userinfo",
     scopes: ["openid", "email", "profile"],
     permitted_drift_seconds: 60,
-    legacy_keycloak_type: "github",
+    legacy_keycloak_git_provider_id: 1,
     named_secret: null,
     attribute_mapping: {},
   },

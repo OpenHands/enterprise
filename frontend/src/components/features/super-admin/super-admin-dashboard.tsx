@@ -13,8 +13,10 @@ import {
 import {
   AGENT_COLORS,
   TIME_WINDOWS,
+  conversationSortValue,
   formatCost,
   rowsToCsv,
+  sortRows,
 } from "#/components/features/admin-dashboard/usage-dashboard-utils";
 import { organizationService } from "#/api/organization-service/organization-service.api";
 import { useClickOutsideElement } from "#/hooks/use-click-outside-element";
@@ -38,7 +40,7 @@ const TABS = ["overview", "users", "models", "conversations"] as const;
 type TabType = (typeof TABS)[number];
 
 // All statuses, so the Conversations tab lists every conversation the Users
-// tab counts. The org-level usage dashboard starts at "running".
+// tab counts.
 const DEFAULT_CONVERSATION_STATUS = "";
 
 function selectedOrgLabel(
@@ -183,25 +185,11 @@ function filterConversations(
     return matchesSearch && matchesStatus && matchesSandbox;
   });
 
-  const direction = sortOrder === "asc" ? 1 : -1;
-  return [...filtered].sort((left, right) => {
-    if (sortBy === "accumulated_cost") {
-      return (left.accumulated_cost - right.accumulated_cost) * direction;
-    }
-    if (sortBy === "total_tokens") {
-      return (left.total_tokens - right.total_tokens) * direction;
-    }
-    if (sortBy === "created_at") {
-      return (
-        ((left.created_at ?? "").localeCompare(right.created_at ?? "") || 0) *
-        direction
-      );
-    }
-    return (
-      ((left.updated_at ?? "").localeCompare(right.updated_at ?? "") || 0) *
-      direction
-    );
-  });
+  return sortRows(
+    filtered,
+    (row) => conversationSortValue(row, sortBy),
+    sortOrder === "asc" ? "asc" : "desc",
+  );
 }
 
 export function SuperAdminDashboard() {

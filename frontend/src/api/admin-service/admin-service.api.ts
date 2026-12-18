@@ -1,5 +1,9 @@
 import { openHands } from "../open-hands-axios";
-import { AdminFeatureFlag, AdminUserPage } from "./admin.types";
+import {
+  AdminFeatureFlag,
+  AdminUserPage,
+  GitLabRelayTargets,
+} from "./admin.types";
 
 /**
  * Admin Service API - instance-wide, super-admin-only endpoints that are
@@ -84,6 +88,30 @@ export const adminService = {
     const { data } = await openHands.patch<AdminFeatureFlag>(
       `/api/admin/feature-flags/${encodeURIComponent(key)}`,
       update,
+    );
+    return data;
+  },
+
+  /** The GitLab HTTPS Relay switch and the organizations it is enabled for. */
+  getGitLabRelayTargets: async (): Promise<GitLabRelayTargets> => {
+    const { data } = await openHands.get<GitLabRelayTargets>(
+      "/api/admin/gitlab-relay/organizations",
+    );
+    return data;
+  },
+
+  /** Enables GitLab HTTPS Relay for one organization. Idempotent. */
+  includeGitLabRelayOrg: async (orgId: string): Promise<GitLabRelayTargets> => {
+    const { data } = await openHands.put<GitLabRelayTargets>(
+      `/api/admin/gitlab-relay/organizations/${encodeURIComponent(orgId)}`,
+    );
+    return data;
+  },
+
+  /** Stops GitLab HTTPS Relay for one organization. Idempotent. */
+  excludeGitLabRelayOrg: async (orgId: string): Promise<GitLabRelayTargets> => {
+    const { data } = await openHands.delete<GitLabRelayTargets>(
+      `/api/admin/gitlab-relay/organizations/${encodeURIComponent(orgId)}`,
     );
     return data;
   },

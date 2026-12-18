@@ -4,9 +4,15 @@ This module tests environment variable handling in DefaultWebClientConfigInjecto
 """
 
 import os
+import uuid
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from openhands.agent_server.env_parser import from_env
+from openhands.app_server.web_client.default_web_client_config_injector import (
+    DefaultWebClientConfigInjector,
+)
 
 
 class TestGetPosthogClientKey:
@@ -452,6 +458,29 @@ class TestGetFeatureFlags:
             config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
 
         assert config.feature_flags.enable_agent_canvas_banner is True
+
+    @pytest.mark.parametrize(
+        'env,expected',
+        [
+            ({}, False),
+            ({'ENABLE_UNIFIED_AGENT_PROFILES': '1'}, True),
+            (
+                {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_UNIFIED_AGENT_PROFILES': 'true'},
+                True,
+            ),
+            (
+                {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_UNIFIED_AGENT_PROFILES': 'false'},
+                False,
+            ),
+        ],
+    )
+    def test_unified_agent_profiles_rollout_flag(self, env, expected):
+        with patch.dict(os.environ, env, clear=True):
+            config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
+
+        flags = config.feature_flags.model_dump()
+        assert flags['enable_unified_agent_profiles'] is expected
+        assert flags['enable_agent_profiles_page'] is False
 
     def test_enable_super_admin_false_by_default(self):
         """When ENABLE_SUPER_ADMIN is unset, the Super Admin flag is False."""
@@ -1094,6 +1123,9 @@ class TestUserProvisioningEnabled:
             async def resolve(self, key, default=None):
                 return False
 
+            async def is_switched_on(self, key):
+                return False
+
             async def get_global_flags(self):
                 return {}
 
@@ -1135,6 +1167,9 @@ class TestRequireVerifiedEmails:
 
         class _FakeFeatureFlagService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
             async def get_global_flags(self):
@@ -1330,6 +1365,9 @@ class TestResolveFlag:
             async def resolve(self, key, default=None):
                 return True
 
+            async def is_switched_on(self, key):
+                return False
+
             async def get_global_flags(self):
                 return {'ENABLE_BILLING': True}
 
@@ -1361,6 +1399,9 @@ class TestResolveFlag:
 
         class _FakeService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         class _FakeGlobalConfig:
@@ -1395,6 +1436,9 @@ class TestResolveFlag:
 
         class _FakeService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         class _FakeGlobalConfig:
@@ -1432,6 +1476,9 @@ class TestResolveFlag:
             async def resolve(self, key, default=None):
                 return False
 
+            async def is_switched_on(self, key):
+                return False
+
         class _FakeGlobalConfig:
             app_mode = AppMode.SAAS
 
@@ -1464,6 +1511,9 @@ class TestResolveFlag:
 
         class _FakeService:
             async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         class _FakeGlobalConfig:
@@ -1688,7 +1738,16 @@ _AGENT_PROFILES_FLAGS = (
 _ORG_MCP_SERVERS_FLAGS = ('enable_org_mcp_servers',)
 _SWITCH_FLAGS = _AGENT_PROFILES_FLAGS + _ORG_MCP_SERVERS_FLAGS
 _FACTORIES_FLAGS = ('enable_factories',)
-_ALL_FLAGS = _SWITCH_FLAGS + _FACTORIES_FLAGS
+_CANVAS_APPS_FLAGS = ('enable_canvas_apps',)
+_ORG_SANDBOX_SPECS_FLAGS = ('enable_org_sandbox_specs',)
+_AUDIT_LOG_FLAGS = ('enable_audit_log',)
+_ALL_FLAGS = (
+    _SWITCH_FLAGS
+    + _FACTORIES_FLAGS
+    + _CANVAS_APPS_FLAGS
+    + _ORG_SANDBOX_SPECS_FLAGS
+    + _AUDIT_LOG_FLAGS
+)
 
 
 def _structured_switch_env(value: str) -> dict[str, str]:
@@ -1701,8 +1760,10 @@ def _structured_switch_env(value: str) -> dict[str, str]:
 class TestInstanceFeatureSwitches:
     """The Agent Profiles and Organization MCP Servers flags resolve from the
     ENABLE_AGENT_PROFILES and ENABLE_ORG_MCP_SERVERS database flags first, then
-    from the value the environment gave each web-client flag. Factories
-    resolves from the ENABLE_FACTORIES database flag only.
+    from the value the environment gave each web-client flag. Factories,
+    Agent Canvas Apps, org-managed Sandbox Specs and the Audit Log resolve from
+    the ENABLE_FACTORIES, ENABLE_CANVAS_APPS, ENABLE_ORG_SANDBOX_SPECS and
+    ENABLE_AUDIT_LOG database flags only.
 
     The feature flag service runs for real against the test database; only
     the global config and the unrelated integrated-IDP lookup are stubbed.
@@ -1752,6 +1813,27 @@ class TestInstanceFeatureSwitches:
                 },
                 (),
             ),
+            (
+                {
+                    'ENABLE_CANVAS_APPS': 'true',
+                    'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_CANVAS_APPS': 'true',
+                },
+                (),
+            ),
+            (
+                {
+                    'ENABLE_ORG_SANDBOX_SPECS': 'true',
+                    'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_ORG_SANDBOX_SPECS': 'true',
+                },
+                (),
+            ),
+            (
+                {
+                    'ENABLE_AUDIT_LOG': 'true',
+                    'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_AUDIT_LOG': 'true',
+                },
+                (),
+            ),
         ],
         ids=[
             'unset',
@@ -1759,6 +1841,9 @@ class TestInstanceFeatureSwitches:
             'bare-env-on',
             'one-bare-flag-on',
             'factories-env-ignored',
+            'canvas-apps-env-ignored',
+            'org-sandbox-specs-env-ignored',
+            'audit-log-env-ignored',
         ],
     )
     async def test_env_value_when_no_row(self, flag_db, env, expected_on):
@@ -1783,12 +1868,22 @@ class TestInstanceFeatureSwitches:
             key='ENABLE_ORG_MCP_SERVERS', enabled=row_enabled
         )
         await FeatureFlagStore.create_flag(key='ENABLE_FACTORIES', enabled=row_enabled)
+        await FeatureFlagStore.create_flag(
+            key='ENABLE_CANVAS_APPS', enabled=row_enabled
+        )
+        await FeatureFlagStore.create_flag(
+            key='ENABLE_ORG_SANDBOX_SPECS', enabled=row_enabled
+        )
+        await FeatureFlagStore.create_flag(key='ENABLE_AUDIT_LOG', enabled=row_enabled)
 
         # Act
         flags = await self._flags(
             {
                 **_structured_switch_env(env_value),
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_FACTORIES': env_value,
+                'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_CANVAS_APPS': env_value,
+                'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_ORG_SANDBOX_SPECS': env_value,
+                'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_AUDIT_LOG': env_value,
             }
         )
 
@@ -1802,6 +1897,9 @@ class TestInstanceFeatureSwitches:
             ('ENABLE_AGENT_PROFILES', _AGENT_PROFILES_FLAGS),
             ('ENABLE_ORG_MCP_SERVERS', _ORG_MCP_SERVERS_FLAGS),
             ('ENABLE_FACTORIES', _FACTORIES_FLAGS),
+            ('ENABLE_CANVAS_APPS', _CANVAS_APPS_FLAGS),
+            ('ENABLE_ORG_SANDBOX_SPECS', _ORG_SANDBOX_SPECS_FLAGS),
+            ('ENABLE_AUDIT_LOG', _AUDIT_LOG_FLAGS),
         ],
     )
     async def test_switch_turns_on_only_its_own_flags(self, flag_db, key, switched_on):
@@ -1815,6 +1913,83 @@ class TestInstanceFeatureSwitches:
 
         # Assert
         assert flags == {flag: flag in switched_on for flag in _ALL_FLAGS}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('row_enabled', 'effect'),
+        [
+            (True, 'include'),
+            (True, 'exclude'),
+            (False, 'include'),
+        ],
+    )
+    async def test_canvas_apps_follow_the_switch_whatever_its_rules(
+        self, flag_db, row_enabled, effect
+    ):
+        """Org-targeted rules do not hide Apps; the per-org routes apply them."""
+        # Arrange
+        import uuid
+
+        from storage.feature_flag import FeatureFlagRuleEffect
+        from storage.feature_flag_store import FeatureFlagStore
+
+        await FeatureFlagStore.create_flag(
+            key='ENABLE_CANVAS_APPS', enabled=row_enabled
+        )
+        await FeatureFlagStore.create_rule(
+            'ENABLE_CANVAS_APPS',
+            FeatureFlagRuleEffect(effect),
+            org_id=str(uuid.uuid4()),
+        )
+
+        # Act
+        flags = await self._flags({})
+
+        # Assert
+        assert flags == {
+            flag: row_enabled and flag in _CANVAS_APPS_FLAGS for flag in _ALL_FLAGS
+        }
+
+    @pytest.mark.asyncio
+    async def test_canvas_apps_off_when_service_absent(self):
+        """OSS installs without the enterprise service never show Apps."""
+        # Arrange
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        # Act
+        with patch(
+            'builtins.__import__',
+            side_effect=ImportError('no enterprise package'),
+        ):
+            result = await mod._is_flag_switched_on('ENABLE_CANVAS_APPS')
+
+        # Assert
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_canvas_apps_off_when_the_lookup_fails(self):
+        """A database error hides Apps instead of failing the config endpoint."""
+        # Arrange
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        # Act
+        with (
+            patch(
+                'server.services.feature_flag_service.FeatureFlagStore.get_flag',
+                new_callable=AsyncMock,
+                side_effect=RuntimeError('db down'),
+            ),
+            patch.object(mod.logger, 'warning') as warning,
+        ):
+            result = await mod._is_flag_switched_on('ENABLE_CANVAS_APPS')
+
+        # Assert
+        assert result is False
+        assert 'ENABLE_CANVAS_APPS' in warning.call_args.args[0]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('env_value', [True, False])
@@ -1834,6 +2009,72 @@ class TestInstanceFeatureSwitches:
 
         # Assert
         assert result is env_value
+
+
+class TestSecretProxyFlag:
+    """``enable_secret_proxy`` is the Super Admin Instance switch of the
+    ENABLE_SECRET_PROXY database flag only, like ``enable_factories``: no env
+    input, and the org allowlist rules do not turn it off.
+    ``secret_proxy_transport_configured`` follows the operator's env."""
+
+    async def _flags(self, monkeypatch, env):
+        from openhands.app_server.types import AppMode
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        class _FakeGlobalConfig:
+            app_mode = AppMode.SAAS
+
+        monkeypatch.delenv('SECRET_PROXY_ENABLED', raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        with (
+            patch(
+                'openhands.app_server.config.get_global_config',
+                return_value=_FakeGlobalConfig(),
+            ),
+            patch.object(mod, '_resolve_enable_integrated_idp', return_value=False),
+        ):
+            config = await mod.DefaultWebClientConfigInjector().get_web_client_config()
+        return config.feature_flags
+
+    @pytest.mark.asyncio
+    async def test_off_by_default_even_with_the_transport(self, flag_db, monkeypatch):
+        # Act
+        flags = await self._flags(monkeypatch, _SECRET_PROXY_TRANSPORT_ENV)
+
+        # Assert
+        assert flags.enable_secret_proxy is False
+        assert flags.secret_proxy_transport_configured is True
+
+    @pytest.mark.asyncio
+    async def test_instance_switch_with_an_allowlist_rule_reads_on(
+        self, flag_db, monkeypatch
+    ):
+        # Arrange
+        from storage.feature_flag import FeatureFlagRuleEffect
+        from storage.feature_flag_store import FeatureFlagStore
+
+        await FeatureFlagStore.create_flag(key='ENABLE_SECRET_PROXY', enabled=True)
+        await FeatureFlagStore.create_rule(
+            'ENABLE_SECRET_PROXY',
+            FeatureFlagRuleEffect.INCLUDE,
+            org_id=str(uuid.uuid4()),
+        )
+
+        # Act
+        flags = await self._flags(monkeypatch, {})
+
+        # Assert
+        assert flags.enable_secret_proxy is True
+        assert flags.secret_proxy_transport_configured is False
+
+
+_SECRET_PROXY_TRANSPORT_ENV = {
+    'SECRET_PROXY_ENABLED': 'true',
+    'SECRET_PROXY_CONTROL_TOKEN': 'test-control-token',
+}
 
 
 class TestResolveEnableIntegratedIdp:
@@ -1878,6 +2119,9 @@ class TestResolveEnableIntegratedIdp:
                 # Mirrors the env-var fallback _resolve_flag would otherwise
                 # use; irrelevant to this test, which only asserts on
                 # enable_integrated_idp.
+                return False
+
+            async def is_switched_on(self, key):
                 return False
 
         fake_module = types.ModuleType('server.services.feature_flag_service')

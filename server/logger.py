@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import sys
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import TextIO
@@ -24,6 +25,24 @@ SITE_PACKAGES_PREFIX = (
 )
 # Make the JSON easy to read in the console - useful for non cloud environments
 LOG_JSON_FOR_CONSOLE = int(os.getenv('LOG_JSON_FOR_CONSOLE', '0'))
+
+# The ID of the HTTP request being handled, set by ``RequestIdMiddleware``
+# (``server/middleware.py``). None outside a request.
+request_id_var: ContextVar[str | None] = ContextVar('request_id', default=None)
+
+
+class RequestIdFilter(logging.Filter):
+    """Put the ID of the current request on a log line.
+
+    An audit event carries the same ID, so it can be matched to the log lines
+    of its request.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        request_id = request_id_var.get()
+        if request_id:
+            record.request_id = request_id
+        return True
 
 
 def format_stack(stack: str) -> list[str]:
@@ -86,6 +105,7 @@ def setup_json_logger(
     )
 
     handler.setFormatter(formatter)
+    handler.addFilter(RequestIdFilter())
     logger.addHandler(handler)
     logger.setLevel(level)
 

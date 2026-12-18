@@ -19,6 +19,7 @@ from openhands.agent_server.utils import utc_now
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.docker_sandbox_spec_service import get_docker_client
+from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
     ManagedSandboxServiceInjector,
@@ -45,8 +46,10 @@ from openhands.app_server.sandbox.sandbox_service import (
     WEBHOOK_CALLBACK_VARIABLE,
     SandboxService,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
+    agent_profile_spec_lookup,
     resolve_sandbox_spec,
 )
 from openhands.app_server.sandbox.sandbox_store import (
@@ -67,6 +70,7 @@ from openhands.app_server.settings.settings_models import (
 )
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.docker_utils import sandbox_url_for_app_server
+from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
 STARTUP_GRACE_SECONDS = 15
@@ -140,6 +144,7 @@ class DockerSandboxService(ManagedSandboxService):
     """
 
     backend: ClassVar[str] = DOCKER_BACKEND
+    egress_group_support: ClassVar[bool | None] = False
 
     sandbox_spec_service: SandboxSpecService
     container_name_prefix: str
@@ -260,6 +265,7 @@ class DockerSandboxService(ManagedSandboxService):
                 created_by_user_id=stored_sandbox.created_by_user_id,
                 credential_org_id=stored_sandbox.credential_org_id,
                 started_by=sandbox_started_by(stored_sandbox),
+                agent_profile_id=stored_sandbox.agent_profile_id,
                 sandbox_spec_id=stored_sandbox.sandbox_spec_id,
                 status=SandboxStatus.MISSING,
                 session_api_key=None,
@@ -317,6 +323,7 @@ class DockerSandboxService(ManagedSandboxService):
             created_by_user_id=stored_sandbox.created_by_user_id,
             credential_org_id=stored_sandbox.credential_org_id,
             started_by=sandbox_started_by(stored_sandbox),
+            agent_profile_id=stored_sandbox.agent_profile_id,
             sandbox_spec_id=stored_sandbox.sandbox_spec_id,
             status=status,
             session_api_key=session_api_key,
@@ -454,6 +461,7 @@ class DockerSandboxService(ManagedSandboxService):
         sandbox_id: str | None = None,
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> SandboxInfo:
         """Start a new sandbox."""
         # Every sandbox has an owner. Check before pause_old_sandboxes, which
@@ -461,8 +469,9 @@ class DockerSandboxService(ManagedSandboxService):
         user_id = await require_user_id(self.user_context)
         credential_org_id = await get_credential_org_id(self.user_context)
 
+        limit = await instance_sandbox_limit(self.max_num_sandboxes, self.db_session)
         # Warn about port collision risk when using host network mode with multiple sandboxes
-        if self.use_host_network and self.max_num_sandboxes > 1:
+        if self.use_host_network and limit > 1:
             _logger.warning(
                 'Host network mode is enabled with max_num_sandboxes > 1. '
                 'Multiple sandboxes will attempt to bind to the same ports, '
@@ -470,16 +479,16 @@ class DockerSandboxService(ManagedSandboxService):
                 'max_num_sandboxes=1 when using host network mode.'
             )
 
-        # Enforce sandbox limits by cleaning up old sandboxes
-        await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
-
-        user_default_spec_id = await self.user_context.get_default_sandbox_spec_id()
         sandbox_spec = await resolve_sandbox_spec(
             sandbox_spec_id,
-            user_default_spec_id,
             self.sandbox_spec_service,
             _logger,
+            agent_profile_spec_lookup(self.user_context, profile_sandbox),
+            profile_spec_fallback=self.egress_group_support is False,
         )
+
+        # Enforce sandbox limits only after resolving the requested spec.
+        await self.pause_old_sandboxes(limit - 1)
 
         # Generate a sandbox id if none was provided
         if sandbox_id is None:
@@ -493,6 +502,7 @@ class DockerSandboxService(ManagedSandboxService):
         env_vars = sandbox_spec.initial_env.copy()
         if extra_env:
             env_vars.update(extra_env)
+        await apply_public_skill_policy(env_vars, self.db_session)
         env_vars[SESSION_API_KEY_VARIABLE] = session_api_key
         app_url = (self.sandbox_web_url or '').rstrip('/') or (
             f'http://host.docker.internal:{self.host_port}'
@@ -578,6 +588,7 @@ class DockerSandboxService(ManagedSandboxService):
             created_by_user_id=user_id,
             credential_org_id=credential_org_id,
             started_by=started_by.value,
+            agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
             sandbox_spec_id=sandbox_spec.id,
             session_api_key_hash=hash_session_api_key(session_api_key),
         )

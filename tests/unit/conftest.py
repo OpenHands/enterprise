@@ -3,7 +3,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import pytest
@@ -54,6 +54,10 @@ from storage.org_member import OrgMember
 from storage.org_user_budget_override import OrgUserBudgetOverride  # noqa: F401
 from storage.quota_increase_request import QuotaIncreaseRequest  # noqa: F401
 from storage.role import Role
+from storage.sandbox_spec_access import (  # noqa: F401
+    StoredSandboxSpecAccess,
+    StoredSandboxSpecOrgGrant,
+)
 from storage.slack_conversation import SlackConversation  # noqa: F401
 from storage.stored_conversation_metadata import StoredConversationMetadata
 from storage.stored_conversation_metadata_saas import (
@@ -77,6 +81,38 @@ def allow_short_context_windows():
             os.environ.pop('ALLOW_SHORT_CONTEXT_WINDOWS', None)
         else:
             os.environ['ALLOW_SHORT_CONTEXT_WINDOWS'] = old
+
+
+@pytest.fixture(autouse=True)
+def no_brokered_gitlab_sandbox_rows(request):
+    """A world without brokered GitLab sandboxes, for tests without a database.
+
+    The brokered GitLab policy (OHE-4328) reads a sandbox's persisted access
+    mode on every credential path, with ``GITLAB_RELAY_ENABLED`` off too, and
+    fails closed when it cannot. Most unit tests run without an app database,
+    so the lease store answers as an empty one would: no sandbox row, no
+    brokered sandbox, no lease. A test that asks for ``async_session_maker``
+    reads real rows; one that patches the store itself overrides this.
+    """
+    if 'async_session_maker' in request.fixturenames:
+        yield
+        return
+    from storage.gitlab_relay_lease_store import GitLabRelayLeaseStore
+
+    with (
+        patch.object(
+            GitLabRelayLeaseStore, 'get_sandbox_record', AsyncMock(return_value=None)
+        ),
+        patch.object(
+            GitLabRelayLeaseStore,
+            'user_has_brokered_sandbox',
+            AsyncMock(return_value=False),
+        ),
+        patch.object(
+            GitLabRelayLeaseStore, 'revoke_for_sandbox', AsyncMock(return_value=0)
+        ),
+    ):
+        yield
 
 
 @pytest.fixture
@@ -243,6 +279,32 @@ def create_user(
             session.refresh(user)
             session.expunge(user)
         return user
+
+    return _create
+
+
+@pytest.fixture
+def create_org_member(
+    session_maker: sessionmaker, create_user: Callable[..., User]
+) -> Callable[..., OrgMember]:
+    """Factory for ``org_member`` rows: a new user joins ``org_id``."""
+
+    def _create(org_id: UUID, user_id: UUID | None = None, **kwargs) -> OrgMember:
+        user = create_user(id=user_id or uuid.uuid4(), current_org_id=org_id)
+        kwargs.setdefault('llm_api_key', 'k')
+        kwargs.setdefault('status', 'active')
+        with session_maker() as session:
+            if 'role_id' not in kwargs:
+                role = Role(name=f'member-{uuid.uuid4().hex[:8]}', rank=3)
+                session.add(role)
+                session.flush()
+                kwargs['role_id'] = role.id
+            member = OrgMember(org_id=org_id, user_id=user.id, **kwargs)
+            session.add(member)
+            session.commit()
+            session.refresh(member)
+            session.expunge(member)
+        return member
 
     return _create
 

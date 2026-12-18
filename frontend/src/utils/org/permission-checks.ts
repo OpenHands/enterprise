@@ -1,3 +1,4 @@
+import { ApiKeyAccessLevel } from "#/api/api-keys";
 import { organizationService } from "#/api/organization-service/organization-service.api";
 import { getSelectedOrganizationIdFromStore } from "#/stores/selected-organization-store";
 import {
@@ -63,6 +64,47 @@ export const getActiveOrganizationUser = async (): Promise<
     return undefined;
   }
 };
+
+/**
+ * Get the API key access levels a user can create a key with. The backend
+ * refuses the others (``server/routes/api_keys.py``).
+ * @param userPermissions all permissions for active user (from `/me`)
+ * @returns the access levels, narrowest first
+ */
+export const getAvailableApiKeyAccessLevels = (
+  userPermissions: readonly string[],
+): ApiKeyAccessLevel[] => {
+  const levels: ApiKeyAccessLevel[] = [
+    "read_only",
+    "agent_runner",
+    "automation_builder",
+  ];
+  if (userPermissions.includes("view_org_conversations")) {
+    levels.push("org_auditor");
+  }
+  if (userPermissions.includes("edit_org_settings")) {
+    levels.push("org_admin");
+  }
+  if (userPermissions.includes("create_organization")) {
+    levels.push("provisioner");
+  }
+  levels.push("full_access");
+  return levels;
+};
+
+/**
+ * Get the access levels a user can give the credentials of a new sandbox:
+ * the levels they could create an API key with, minus full access, which is
+ * what a profile without a level already gets. Auditor and admin levels are
+ * offered only to those whose role holds them.
+ * @param userPermissions all permissions for active user (from `/me`)
+ */
+export const getAvailableSandboxPermissionLevels = (
+  userPermissions: readonly string[],
+): ApiKeyAccessLevel[] =>
+  getAvailableApiKeyAccessLevels(userPermissions).filter(
+    (level) => level !== "full_access",
+  );
 
 /**
  * Get a list of roles that a user has permission to assign to other users

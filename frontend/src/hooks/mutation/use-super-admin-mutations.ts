@@ -15,6 +15,7 @@ import {
 import { retrieveAxiosErrorMessage } from "#/utils/retrieve-axios-error-message";
 import { SUPER_ADMIN_QUERY_KEYS } from "#/hooks/query/use-super-admin";
 import { LICENSE_QUERY_KEYS } from "#/hooks/query/use-license-status";
+import { ORG_SANDBOX_ACCESS_QUERY_KEY } from "#/hooks/query/use-org-sandbox-access";
 import { QUERY_KEYS } from "#/hooks/query/query-keys";
 import { adminService } from "#/api/admin-service/admin-service.api";
 import type {
@@ -62,6 +63,30 @@ export const useRevokeSuperAdmin = () => {
     onError: (error) => {
       displayErrorToast(
         retrieveAxiosErrorMessage(error) || t(I18nKey.SUPER_ADMIN$REVOKE_ERROR),
+      );
+    },
+  });
+};
+
+export const useResetSuperAdminSandboxAccess = () => {
+  const queryClient = useQueryClient();
+  const { t } = useTranslation();
+
+  return useMutation({
+    mutationFn: superAdminService.resetSandboxAccess,
+    onSuccess: (_, orgId) => {
+      displaySuccessToast(t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS_SUCCESS));
+      void queryClient.invalidateQueries({
+        queryKey: SUPER_ADMIN_QUERY_KEYS.organizations,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: [ORG_SANDBOX_ACCESS_QUERY_KEY, orgId],
+      });
+    },
+    onError: (error) => {
+      displayErrorToast(
+        retrieveAxiosErrorMessage(error) ||
+          t(I18nKey.SUPER_ADMIN$RESET_SANDBOX_ACCESS_ERROR),
       );
     },
   });
@@ -320,4 +345,55 @@ export const useSetFactoriesEnabled = () =>
     key: "ENABLE_FACTORIES",
     description: "Enable Factories",
     configFlags: ["enable_factories"],
+  });
+
+/** Writes the ``ENABLE_CANVAS_APPS`` database flag. */
+export const useSetCanvasAppsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_CANVAS_APPS",
+    description: "Enable Agent Canvas Apps",
+    configFlags: ["enable_canvas_apps"],
+  });
+
+/**
+ * Writes the ``ENABLE_SECRET_PROXY`` database flag's Instance switch. The
+ * organizations that may use proxy delivery are that flag's include rules;
+ * the switch on its own admits none. Turning it off revokes live grants.
+ */
+export const useSetSecretProxyEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_SECRET_PROXY",
+    description: "Enable Secret Proxy (beta)",
+    configFlags: ["enable_secret_proxy"],
+  });
+
+/**
+ * Writes the ``ENABLE_ORG_SANDBOX_SPECS`` database flag, which shows Org Admins
+ * Organization > Sandbox Access (OHE-4441).
+ */
+export const useSetOrgSandboxSpecsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_ORG_SANDBOX_SPECS",
+    description: "Let Org Admins choose sandbox access",
+    configFlags: ["enable_org_sandbox_specs"],
+  });
+
+/**
+ * Writes the switch of the ``ENABLE_GITLAB_RELAY`` database flag. On its own
+ * it enables no organization: the organizations are added one at a time
+ * through ``/api/admin/gitlab-relay``. No web-client config flag follows it.
+ */
+export const useSetGitLabRelayEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_GITLAB_RELAY",
+    description: "Enable GitLab HTTPS Relay (beta) for chosen organizations",
+    configFlags: [],
+  });
+
+/** Writes the ``ENABLE_AUDIT_LOG`` database flag. */
+export const useSetAuditLogEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_AUDIT_LOG",
+    description: "Show Org Owners and Admins the Audit Log",
+    configFlags: ["enable_audit_log"],
   });

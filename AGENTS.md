@@ -68,7 +68,11 @@ uvx "uv@${UV_VERSION}" lock
 
 This ensures that lockfile updates only contain actual dependency changes, not tool version migration artifacts.
 
-SDK 1.63 requires LiteLLM >=1.108.3; keep the tested exact 1.108.3 pin until the GPT-5 import compatibility with 1.109+ is verified. Its Pydantic >=2.14.3 floor also applies to the mypy hook environment. The filelock >=4.2.1 security floor requires a newer virtualenv: virtualenv 21.2.4 requires filelock <4.
+`pyproject.toml` currently pins SDK 1.67.0, LiteLLM 1.108.3, and
+`filelock>=4.3.2`. The lockfile resolves Pydantic 2.14.4 and virtualenv
+21.15.6; the separate mypy pre-commit environment pins the same SDK and
+Pydantic versions in `dev_config/python/.pre-commit-config.yaml`. Check both
+environments when updating these dependencies.
 
 ## PR-Specific Artifacts (`.pr/` directory)
 
@@ -171,7 +175,7 @@ The SaaS/enterprise modules extend the OpenHands app server (`openhands/`). They
 Worklogs are named, append-only logs scoped to a factory (factories live in the automation service, OpenHands/automation#725). A license-gated Enterprise feature: every worklog route uses `require_feature('worklogs')`; the deleted-factory route and the orphan-purge maintenance task are not gated.
 
 - `storage/worklog.py`, `storage/worklog_store.py`: tables and operations. `worklogs.factory_id` has no foreign key (the factory is in another database). Entries are never updated or deleted by the API; an org delete cascades; `delete_user_data` nulls `author_id` and drops `api_key_name` from `details` on a deleted user's entries.
-- `server/routes/worklogs.py`: people use `/api/organizations/{org_id}/factories/{factory_id}/...` (read: `VIEW_AUTOMATIONS`, write: `MANAGE_AUTOMATIONS`); automation runs use `/api/service/worklog/...` with a run token. The author and provenance are set by the server: `provenance` is `ui` (browser session), `api_key`, `service_account` or `automation` (run token), and `details` records the API key (`api_key_id`, `api_key_name`, `key_kind` of `system`, `mcp` or `user`). A `system` key is the `OPENHANDS_API_KEY` injected into sandboxes, so it points at an agent but does not prove one. Entry lists take `order=asc|desc` (default `asc`, oldest first), `since` (entries after a cursor or timestamp) and `before` (entries before one). `next_cursor` goes back as `since` with `asc` and as `before` with `desc`.
+- `server/routes/worklogs.py`: people use `/api/organizations/{org_id}/factories/{factory_id}/...` (read: `VIEW_AUTOMATIONS`, write: `MANAGE_AUTOMATIONS`); automation runs use `/api/service/worklog/...` with a run token. The author and provenance are set by the server: `provenance` is `ui` (browser session), `api_key`, `service_account` or `automation` (run token), and `details` records the API key (`api_key_id`, `api_key_name`, `key_kind` of `system`, `mcp` or `user`). A `system` key is the one `POST /api/service/users/{user_id}/orgs/{org_id}/api-keys` creates, so it points at an agent but does not prove one. The `OPENHANDS_API_KEY` of a sandbox is a signed sandbox token instead, not a stored key (`openhands/app_server/sandbox/README.md`). Entry lists take `order=asc|desc` (default `asc`, oldest first), `since` (entries after a cursor or timestamp) and `before` (entries before one). `next_cursor` goes back as `since` with `asc` and as `before` with `desc`.
 - Factory run token (`server/auth/factory_run_token.py`, `aud` `factory`, HKDF info `openhands-factory-run-token-v1`): minted by the automation service, HS256 with a key HKDF-derived from `AUTOMATIONS_SERVICE_KEY`; only signature, `aud` and `exp` are checked. `tests/unit/server/auth/test_factory_run_token.py` and the automation repo's `tests/test_factory_token.py` commit the same test vector.
 - A person's first access to a factory asks the automation service (`GET {AUTOMATION_SERVICE_URL}/v1/service/factories`) whether it exists: unknown is 404, unreachable is 503. The run-token path makes no call.
 - `POST /api/service/orgs/{org_id}/factories/{factory_id}/deleted` (service key) is the notification the automation service sends after a factory delete; Enterprise removes the factory's worklogs in response. `WorklogOrphanPurgeProcessor`, enqueued by `run_maintenance_tasks.py`, repairs a missed one and never purges when a lookup fails.
@@ -491,3 +495,9 @@ Called by `workspace.get_llm()` in the SDK to retrieve LLM config with the API k
 - `.github/workflows/issue-opened.yml` has a second issue-opened job that auto-applies `good first issue` after the duplicate check completes.
 - The duplicate check is used only as a veto/guardrail for `good first issue` automation: duplicate or overlapping-scope issues should not be auto-labeled.
 - The OpenHands classifier logic for newcomer suitability lives in `scripts/issue_good_first_issue_check_openhands.py`, with focused unit coverage in `tests/unit/test_issue_good_first_issue_check_openhands.py`.
+
+### Super-admin user sandbox quotas
+
+- The edit-user modal uses `UserSandboxQuotaSetting` through TanStack hooks and `quotaService`.
+- `GET /api/admin/quota/users/{user_id}/quota` returns the stored global override, not the effective limit. Both GET and PUT require `MANAGE_ORG_QUOTA` and reject organization-bound API keys.
+- Override values are `null` (inherit org/deployment), `-1` (unlimited), or a positive integer up to 2147483647. User overrides take precedence in every organization.

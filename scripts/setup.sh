@@ -27,7 +27,7 @@ docker compose "$@" up --wait
 status=$?
 if [ "$status" -ne 0 ]; then
   echo >&2
-  echo "OpenHands Enterprise did not start (docker compose exited with code $status)." >&2
+  echo "Docker Compose could not confirm startup (exit code $status). Some services may still be running." >&2
   echo "Logs:         $compose_cmd logs" >&2
   echo "Containers:   $compose_cmd ps --all" >&2
   exit "$status"

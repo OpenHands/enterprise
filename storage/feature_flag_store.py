@@ -346,10 +346,14 @@ class FeatureFlagStore:
     async def _delete_rule(
         rule_id: int,
         session: AsyncSession,
+        flag_key: str | None = None,
     ) -> bool:
-        result = await session.execute(
-            select(FeatureFlagRule).where(FeatureFlagRule.id == rule_id)
-        )
+        query = select(FeatureFlagRule).where(FeatureFlagRule.id == rule_id)
+        if flag_key is not None:
+            query = query.join(
+                FeatureFlag, FeatureFlag.id == FeatureFlagRule.flag_id
+            ).where(FeatureFlag.key == flag_key)
+        result = await session.execute(query)
         rule = result.scalars().first()
         if rule:
             await session.delete(rule)
@@ -361,12 +365,18 @@ class FeatureFlagStore:
     async def delete_rule(
         rule_id: int,
         session: Optional[AsyncSession] = None,
+        flag_key: str | None = None,
     ) -> bool:
-        """Delete a rule by id. Returns True if deleted, False if not found."""
+        """Delete a rule by id. Returns True if deleted, False if not found.
+
+        With ``flag_key``, a rule of another flag counts as not found.
+        """
         if session is not None:
-            return await FeatureFlagStore._delete_rule(rule_id, session)
+            return await FeatureFlagStore._delete_rule(rule_id, session, flag_key)
         async with a_session_maker() as new_session:
-            deleted = await FeatureFlagStore._delete_rule(rule_id, new_session)
+            deleted = await FeatureFlagStore._delete_rule(
+                rule_id, new_session, flag_key
+            )
             if deleted:
                 await new_session.commit()
             return deleted

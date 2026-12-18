@@ -57,6 +57,7 @@ from openhands.sdk import LLM, Agent
 from openhands.sdk.workspace import LocalWorkspace
 from server.customer_gateway import service as gw_service
 from server.customer_gateway.tokens import verify_inference_token
+from storage.customer_gateway_store import OrgGateway
 
 RELAY = 'https://app.example/api/customer-gateway/v1'
 ON_ENV = {
@@ -87,7 +88,7 @@ def _sandbox(owner_user_id: str, org_id) -> SandboxInfo:
 
 
 def _gw(org_id):
-    return gw_service.OrgGateway(
+    return OrgGateway(
         org_id,
         'gw',
         {
@@ -95,6 +96,7 @@ def _gw(org_id):
             'models': {'claude-sonnet': 'anthropic/claude-sonnet'},
         },
         datetime(2026, 11, 14, tzinfo=UTC),
+        kind='openai_compatible',
     )
 
 
@@ -142,6 +144,7 @@ def _build_real_service(
             disabled_skills=[],
             git_full_clone=False,
             agent_settings=None,
+            org_verification_requirement=None,
         )
     )
 
@@ -192,7 +195,7 @@ def _build_real_service(
         side_effect=_real_start_request_build(owner_user_id)
     )
 
-    async def mock_wait_for_sandbox(task):
+    async def mock_wait_for_sandbox(task, profile_sandbox=None):
         task.sandbox_id = sandbox.id
         yield task
 

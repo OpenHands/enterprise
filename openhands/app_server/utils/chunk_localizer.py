@@ -7,9 +7,11 @@ for a given query (e.g. edit draft produced by the agent).
 from pydantic import BaseModel
 from rapidfuzz.distance import LCSseq
 from tree_sitter import Node, Tree
-from tree_sitter_language_pack import DownloadError, get_parser
+from tree_sitter_language_pack import DownloadError, Pack
 
 from openhands.app_server.utils.logger import openhands_logger as logger
+
+_pack = Pack.new()
 
 
 class Chunk(BaseModel):
@@ -153,7 +155,7 @@ def create_chunks(
         raise ValueError(f'size must be a positive integer, got {size}')
 
     try:
-        parser = get_parser(language) if language is not None else None
+        parser = _pack.parser(language) if language is not None else None
     except (AttributeError, LookupError, DownloadError):
         logger.debug(f'Language {language} not supported. Falling back to raw string.')
         parser = None

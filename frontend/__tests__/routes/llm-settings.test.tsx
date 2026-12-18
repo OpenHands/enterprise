@@ -2590,7 +2590,11 @@ describe("LlmSettingsScreen", () => {
         expect(OrgProfilesService.saveProfile).toHaveBeenCalledWith(
           "3",
           "team-profile",
-          { include_secrets: true, preserve_existing_api_key: true },
+          {
+            include_secrets: true,
+            preserve_existing_api_key: true,
+            preserve_existing_extra_headers: true,
+          },
         );
       });
     });
@@ -2639,7 +2643,11 @@ describe("LlmSettingsScreen", () => {
         expect(OrgProfilesService.saveProfile).toHaveBeenCalledWith(
           "3",
           "team-profile",
-          { include_secrets: true, preserve_existing_api_key: false },
+          {
+            include_secrets: true,
+            preserve_existing_api_key: false,
+            preserve_existing_extra_headers: true,
+          },
         );
       });
       await waitFor(() => {
@@ -3446,6 +3454,89 @@ describe("LlmSettingsScreen", () => {
       });
     });
 
+    it("asks the backend to keep the edited profile's own extra_headers instead of the org defaults'", async () => {
+      // OHE-4372: an API-created profile carries headers that exist only on
+      // the profile; the org defaults hold different ones. (The provider-
+      // linked variant is covered server-side in test_org_profiles.py.)
+      vi.spyOn(
+        organizationService,
+        "getOrganizationSettings",
+      ).mockResolvedValue(
+        orgSettings({
+          extra_headers: { "X-Synthetic-Org-Default": "org-default-value" },
+        }),
+      );
+      vi.mocked(OrgProfilesService.getProfile).mockResolvedValue({
+        name: "openai_gpt-4o",
+        llm: {
+          model: "openai/gpt-4o",
+          extra_headers: { "X-Synthetic-Profile": "profile-only-value" },
+        },
+      });
+      const saveOrganizationSettingsSpy = vi
+        .spyOn(organizationService, "saveOrganizationSettings")
+        .mockResolvedValue({
+          agent_settings: {},
+          conversation_settings: {},
+          search_api_key: undefined,
+          llm_api_key_set: false,
+        });
+
+      await renderOrgDefaults();
+      await userEvent.click(await screen.findByTestId("save-button"));
+
+      await waitFor(() => {
+        expect(OrgProfilesService.saveProfile).toHaveBeenCalledWith(
+          "3",
+          "openai_gpt-4o",
+          {
+            include_secrets: true,
+            preserve_existing_api_key: true,
+            preserve_existing_extra_headers: true,
+          },
+        );
+      });
+      // The form patches the org defaults without object fields, so the
+      // profile's headers never leak into the defaults (or vice versa).
+      const { settings } = saveOrganizationSettingsSpy.mock.calls[0][0];
+      const llm = getPayloadAgentSettings(settings).llm as Record<
+        string,
+        unknown
+      >;
+      expect(llm).not.toHaveProperty("extra_headers");
+      // Saved as the edited profile itself, not as a new one.
+      expect(OrgProfilesService.renameProfile).not.toHaveBeenCalled();
+    });
+
+    it("does not ask to keep extra_headers when creating an org profile", async () => {
+      vi.spyOn(
+        organizationService,
+        "getOrganizationSettings",
+      ).mockResolvedValue(orgSettings({}));
+      vi.spyOn(
+        organizationService,
+        "saveOrganizationSettings",
+      ).mockResolvedValue({
+        agent_settings: {},
+        conversation_settings: {},
+        search_api_key: undefined,
+        llm_api_key_set: false,
+      });
+
+      await renderOrgDefaults("create");
+      await screen.findByTestId("llm-settings-form-basic");
+      await selectProvider("OpenAI");
+      await selectModel("gpt-4o");
+      await userEvent.click(screen.getByTestId("save-button"));
+
+      await waitFor(() => {
+        expect(OrgProfilesService.saveProfile).toHaveBeenCalled();
+      });
+      const [, , request] = vi.mocked(OrgProfilesService.saveProfile).mock
+        .calls[0];
+      expect(request).not.toHaveProperty("preserve_existing_extra_headers");
+    });
+
     it("starts the create form from schema defaults in the All view", async () => {
       vi.spyOn(
         organizationService,
@@ -3841,6 +3932,86 @@ describe("LlmSettingsScreen", () => {
         base_url: null,
       });
       expect(llm).not.toHaveProperty("api_key");
+    });
+  });
+
+  describe("no default model warning (self-hosted, empty profile list)", () => {
+    const selfHosted = { deployment_mode: "self_hosted" };
+
+    it.each([
+      ["personal", "admin", "SETTINGS$NO_DEFAULT_MODEL_ADMIN_HINT"],
+      ["org", "admin", "SETTINGS$NO_DEFAULT_MODEL_ADMIN_HINT"],
+      ["org", "member", "SETTINGS$NO_DEFAULT_MODEL_MEMBER_HINT"],
+    ] as const)(
+      "warns in the %s view for a self-hosted %s when conversations can't start",
+      async (scope, role, hint) => {
+        vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
+          buildSettings({ no_default_model: true }),
+        );
+
+        await renderLlmSettingsScreen({
+          appMode: "saas",
+          scope,
+          meData: buildOrganizationMember({ role }),
+          featureFlags: selfHosted,
+          view: "profiles",
+        });
+
+        expect(await screen.findByTestId("no-default-model")).toBeVisible();
+        expect(screen.getByText(hint)).toBeInTheDocument();
+      },
+    );
+
+    // An admin launching on an org default, a member on their saved model.
+    it.each([
+      ["personal", "admin"],
+      ["org", "admin"],
+      ["personal", "member"],
+      ["org", "member"],
+    ] as const)(
+      "does not warn in the %s view for a self-hosted %s whose launch has a model",
+      async (scope, role) => {
+        const getSettings = vi
+          .spyOn(SettingsService, "getSettings")
+          .mockResolvedValue(buildSettings({ no_default_model: false }));
+
+        await renderLlmSettingsScreen({
+          appMode: "saas",
+          scope,
+          meData: buildOrganizationMember({ role }),
+          featureFlags: selfHosted,
+          view: "profiles",
+        });
+
+        expect(
+          await screen.findByText("SETTINGS$PROFILES_EMPTY"),
+        ).toBeInTheDocument();
+        expect(getSettings).toHaveBeenCalled();
+        expect(screen.queryByTestId("no-default-model")).toBeNull();
+      },
+    );
+
+    it.each([
+      ["an older API", () => Promise.resolve(buildSettings())],
+      ["an error", () => Promise.reject(new Error("unavailable"))],
+    ])("does not warn while the status is unknown (%s)", async (_, load) => {
+      const getSettings = vi
+        .spyOn(SettingsService, "getSettings")
+        .mockImplementation(load);
+
+      await renderLlmSettingsScreen({
+        appMode: "saas",
+        scope: "org",
+        meData: buildOrganizationMember({ role: "member" }),
+        featureFlags: selfHosted,
+        view: "profiles",
+      });
+
+      await waitFor(() => expect(getSettings).toHaveBeenCalled());
+      expect(
+        await screen.findByText("SETTINGS$PROFILES_EMPTY"),
+      ).toBeInTheDocument();
+      expect(screen.queryByTestId("no-default-model")).toBeNull();
     });
   });
 });

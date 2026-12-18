@@ -3450,6 +3450,140 @@ class TestVerifyExistingKey:
                     openhands_type=True,
                 )
 
+    @staticmethod
+    def _key_info_client(status_code: int, info: dict | None = None):
+        response = MagicMock()
+        response.status_code = status_code
+        response.is_success = 200 <= status_code < 300
+        response.json.return_value = {'info': info}
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.get.return_value = response
+        return client
+
+    @pytest.mark.asyncio
+    async def test_strict_verify_finds_key_for_user_missing_from_user_info(self):
+        """A key LiteLLM holds is owned even when /user/info lists no keys."""
+        client = self._key_info_client(
+            200,
+            {
+                'user_id': 'test-user-id',
+                'team_id': 'test-org',
+                'key_alias': get_openhands_cloud_key_alias('test-user-id', 'test-org'),
+                'key_name': 'sk-...zzzz',
+            },
+        )
+
+        with patch.object(
+            LiteLlmManager, '_get_all_keys_for_user', new_callable=AsyncMock
+        ) as mock_get_keys:
+            mock_get_keys.return_value = []
+
+            result = await LiteLlmManager._verify_existing_key_strict(
+                client, 'raw-key-1234', 'test-user-id', 'test-org'
+            )
+
+        assert result is True
+        assert client.get.await_args.kwargs['params'] == {'key': 'raw-key-1234'}
+
+    @pytest.mark.asyncio
+    async def test_strict_verify_rejects_key_owned_by_another_user(self):
+        client = self._key_info_client(
+            200,
+            {
+                'user_id': 'someone-else',
+                'team_id': 'test-org',
+                'key_alias': get_openhands_cloud_key_alias('test-user-id', 'test-org'),
+            },
+        )
+
+        with patch.object(
+            LiteLlmManager, '_get_all_keys_for_user', new_callable=AsyncMock
+        ) as mock_get_keys:
+            mock_get_keys.return_value = []
+
+            result = await LiteLlmManager._verify_existing_key_strict(
+                client, 'raw-key-1234', 'test-user-id', 'test-org'
+            )
+
+        assert result is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'info',
+        [
+            {
+                'user_id': 'test-user-id',
+                'team_id': 'another-org',
+                'key_alias': get_openhands_cloud_key_alias(
+                    'test-user-id', 'another-org'
+                ),
+            },
+            {
+                'user_id': 'test-user-id',
+                'team_id': 'test-org',
+                'key_alias': 'some-other-alias',
+            },
+        ],
+        ids=['other_team', 'other_alias'],
+    )
+    async def test_strict_verify_rejects_key_of_another_team_or_alias(self, info):
+        client = self._key_info_client(200, info)
+
+        with patch.object(
+            LiteLlmManager, '_get_all_keys_for_user', new_callable=AsyncMock
+        ) as mock_get_keys:
+            mock_get_keys.return_value = []
+
+            result = await LiteLlmManager._verify_existing_key_strict(
+                client, 'raw-key-1234', 'test-user-id', 'test-org'
+            )
+
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_strict_verify_raises_when_key_lookup_cannot_connect(self):
+        client = AsyncMock(spec=httpx.AsyncClient)
+        client.get.side_effect = httpx.ConnectError('connection refused')
+
+        with patch.object(
+            LiteLlmManager, '_get_all_keys_for_user', new_callable=AsyncMock
+        ) as mock_get_keys:
+            mock_get_keys.return_value = []
+
+            with pytest.raises(RuntimeError, match='Unable to inspect LiteLLM keys'):
+                await LiteLlmManager._verify_existing_key_strict(
+                    client, 'raw-key-1234', 'test-user-id', 'test-org'
+                )
+
+    @pytest.mark.asyncio
+    async def test_strict_verify_returns_false_when_key_is_unknown(self):
+        client = self._key_info_client(404)
+
+        with patch.object(
+            LiteLlmManager, '_get_all_keys_for_user', new_callable=AsyncMock
+        ) as mock_get_keys:
+            mock_get_keys.return_value = []
+
+            result = await LiteLlmManager._verify_existing_key_strict(
+                client, 'raw-key-1234', 'test-user-id', 'test-org'
+            )
+
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_strict_verify_raises_when_key_lookup_fails(self):
+        client = self._key_info_client(500)
+
+        with patch.object(
+            LiteLlmManager, '_get_all_keys_for_user', new_callable=AsyncMock
+        ) as mock_get_keys:
+            mock_get_keys.return_value = []
+
+            with pytest.raises(RuntimeError, match='Unable to inspect LiteLLM keys'):
+                await LiteLlmManager._verify_existing_key_strict(
+                    client, 'raw-key-1234', 'test-user-id', 'test-org'
+                )
+
     @pytest.mark.asyncio
     async def test_verify_existing_key_handles_none_key_name(self):
         """Test _verify_existing_key handles None key_name gracefully."""

@@ -24,7 +24,7 @@ from keycloak.exceptions import (
     KeycloakError,
 )
 from pydantic import BaseModel, SecretStr, ValidationError
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from openhands.analytics import get_analytics_service
@@ -51,13 +51,25 @@ from server.auth.cookie_chunking import (
 from server.auth.gitlab_sync import schedule_gitlab_repo_sync
 from server.auth.recaptcha_service import recaptcha_service
 from server.auth.saas_user_auth import SaasUserAuth
+from server.auth.terms_of_service import (
+    CLOUD_LEGAL_DOCUMENT_VERSIONS,
+    has_accepted_current_tos,
+)
 from server.auth.token_manager import TokenManager
 from server.auth.user.user_authorizer import (
     UserAuthorizer,
     depends_user_authorizer,
 )
-from server.constants import IS_FEATURE_ENV
+from server.constants import DEPLOYMENT_MODE, IS_FEATURE_ENV
 from server.licensing.limits import UserLimitReachedError
+from server.services.audit_service import (
+    AUTH_LOGIN_SUCCEEDED,
+    record_auth_event,
+    record_default_org_change,
+    record_invitation_accepted,
+    record_sign_in_refused,
+    record_sign_out,
+)
 from server.services.org_invitation_service import (
     EmailMismatchError,
     InvitationExpiredError,
@@ -73,8 +85,9 @@ from server.utils.rate_limit_utils import (
 from server.utils.url_utils import get_cookie_domain, get_cookie_samesite, get_web_url
 from storage.auth_provider_details import GIT_PROVIDER_TYPES
 from storage.database import a_session_maker
-from storage.default_org_service import DefaultOrgBootstrapService
+from storage.default_org_service import DefaultOrgBootstrapService, MembershipOutcome
 from storage.instance_settings import InstanceSettings
+from storage.legal_document_acceptance import LegalDocumentAcceptance
 from storage.role import Role
 from storage.user import User
 from storage.user_store import UserStore
@@ -326,13 +339,29 @@ async def keycloak_callback(
             headers={'Retry-After': '1'},
         ) from exc
     logger.debug(f'user_info: {user_info}')
+    # The identity provider, as the audit log names it.
+    idp_name = user_info.identity_provider or 'keycloak'
     if ROLE_CHECK_ENABLED and user_info.roles is None:
+        await record_sign_in_refused(
+            request,
+            idp_name,
+            'missing_role',
+            user_id=user_info.sub,
+            email=user_info.email,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail='Missing required role'
         )
 
     authorization = await user_authorizer.authorize_user(user_info)
     if not authorization.success:
+        await record_sign_in_refused(
+            request,
+            idp_name,
+            authorization.error_detail or 'not_authorized',
+            user_id=user_info.sub,
+            email=user_info.email,
+        )
         # For duplicate_email errors, clean up the newly created Keycloak user
         # (only if they're not already in our UserStore, i.e., they're a new user)
         if authorization.error_detail == 'duplicate_email':
@@ -373,6 +402,9 @@ async def keycloak_callback(
         except UserLimitReachedError:
             logger.warning(
                 'keycloak_callback:user_limit_reached', extra={'user_id': user_id}
+            )
+            await record_sign_in_refused(
+                request, idp_name, 'user_limit_reached', email=email
             )
             return RedirectResponse(
                 f'{web_url}/login?user_limit_reached=true', status_code=302
@@ -441,7 +473,7 @@ async def keycloak_callback(
             keycloak_access_token=keycloak_access_token,
             keycloak_refresh_token=keycloak_refresh_token,
             secure=True if web_url.startswith('https') else False,
-            accepted_tos=user.accepted_tos is not None,
+            accepted_tos=has_accepted_current_tos(user.accepted_tos),
         )
         return response
 
@@ -456,6 +488,9 @@ async def keycloak_callback(
                     'user_id': user_id,
                     'email': email,
                 },
+            )
+            await record_sign_in_refused(
+                request, idp_name, 'recaptcha_blocked', user=user
             )
             error_url = f'{web_url}/login?recaptcha_blocked=true'
             return RedirectResponse(error_url, status_code=302)
@@ -487,6 +522,9 @@ async def keycloak_callback(
                         'user_id': user_id,
                     },
                 )
+                await record_sign_in_refused(
+                    request, idp_name, 'recaptcha_blocked', user=user
+                )
                 # Redirect to home with error parameter
                 error_url = f'{web_url}/login?recaptcha_blocked=true'
                 return RedirectResponse(error_url, status_code=302)
@@ -500,6 +538,7 @@ async def keycloak_callback(
     # Check email verification status
     email_verified = user_info.email_verified or False
     if not email_verified:
+        await record_sign_in_refused(request, idp_name, 'email_not_verified', user=user)
         # Send verification email with rate limiting to prevent abuse
         # Users who repeatedly login without verifying would otherwise trigger
         # unlimited verification emails
@@ -600,6 +639,9 @@ async def keycloak_callback(
                     extra={'user_id': user_id, 'idp': idp},
                     stack_info=True,
                 )
+                await record_sign_in_refused(
+                    request, idp_name, 'git_provider_login_failed', user=user
+                )
                 try:
                     await token_manager.logout(keycloak_refresh_token)
                 except KeycloakError:
@@ -670,7 +712,7 @@ async def keycloak_callback(
             f'?{param_str}'
         )
 
-    has_accepted_tos = user.accepted_tos is not None
+    has_accepted_tos = has_accepted_current_tos(user.accepted_tos)
 
     # Process invitation token if present (after email verification but before TOS)
     if invitation_token:
@@ -683,8 +725,11 @@ async def keycloak_callback(
                 },
             )
 
-            await OrgInvitationService.accept_invitation(
+            invitation = await OrgInvitationService.accept_invitation(
                 invitation_token, parse_uuid(user_id)
+            )
+            await record_invitation_accepted(
+                request, user_id, invitation, signing_in=user
             )
             logger.info(
                 'Invitation accepted during auth callback',
@@ -753,6 +798,10 @@ async def keycloak_callback(
         accepted_invitations = (
             await OrgInvitationService.accept_pending_invitations_for_user(user)
         )
+        for invitation in accepted_invitations:
+            await record_invitation_accepted(
+                request, user_id, invitation, signing_in=user
+            )
         if accepted_invitations:
             user = await UserStore.get_user_by_id(user_id) or user
     except Exception:
@@ -765,10 +814,17 @@ async def keycloak_callback(
         )
 
     try:
-        user = await DefaultOrgBootstrapService.apply_for_user(
+        user, default_org, outcome = await DefaultOrgBootstrapService.apply_for_user(
             user,
             is_new_user=is_new_user,
         )
+        if default_org and outcome is not MembershipOutcome.UNCHANGED:
+            await record_default_org_change(
+                request,
+                user,
+                default_org,
+                created=outcome is MembershipOutcome.CREATED,
+            )
     except Exception:
         logger.exception(
             'Unexpected error applying default organization bootstrap',
@@ -777,6 +833,11 @@ async def keycloak_callback(
             },
             stack_info=True,
         )
+
+    # Recorded here, once the user's organization is final.
+    await record_auth_event(
+        request, AUTH_LOGIN_SUCCEEDED, user, signing_in=True, provider=idp_name
+    )
 
     # If the user hasn't accepted the TOS, redirect to the TOS page
     if not has_accepted_tos:
@@ -1073,6 +1134,14 @@ def _parse_signup_attribution(body: dict) -> tuple[str, dict[str, str]]:
     return source, campaign
 
 
+def _lists_every_cloud_legal_document(documents: object) -> bool:
+    return (
+        isinstance(documents, list)
+        and all(isinstance(document, str) for document in documents)
+        and set(documents) == set(CLOUD_LEGAL_DOCUMENT_VERSIONS)
+    )
+
+
 @api_router.post('/accept_tos')
 async def accept_tos(request: Request):
     user_auth = cast(SaasUserAuth, await get_user_auth(request))
@@ -1110,6 +1179,14 @@ async def accept_tos(request: Request):
 
     # Get redirect URL from request body
     body = await request.json()
+    records_legal_documents = DEPLOYMENT_MODE == 'cloud'
+    if records_legal_documents and not _lists_every_cloud_legal_document(
+        body.get('accepted_documents')
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={'error': 'Every legal document must be accepted'},
+        )
     web_url = get_web_url(request)
     redirect_url = body.get('redirect_url', str(web_url))
 
@@ -1129,6 +1206,19 @@ async def accept_tos(request: Request):
             )
         first_acceptance = user.accepted_tos is None
         user.accepted_tos = accepted_tos
+        if records_legal_documents:
+            await session.execute(
+                insert(LegalDocumentAcceptance),
+                [
+                    {
+                        'user_id': uuid.UUID(user_id),
+                        'document': document,
+                        'version': version,
+                        'accepted_at': accepted_tos,
+                    }
+                    for document, version in CLOUD_LEGAL_DOCUMENT_VERSIONS.items()
+                ],
+            )
         # SaaS users consent to analytics via Terms of Service acceptance
         user.user_consents_to_analytics = True
         await session.commit()
@@ -1256,6 +1346,10 @@ async def logout(request: Request):
     # different auth surface.
     try:
         user_auth = cast(SaasUserAuth, await get_user_auth(request))
+        # Recorded before the Keycloak logout, so that its failure does not
+        # lose the event: the browser session is over either way.
+        if user_auth and user_auth.auth_type == AuthType.COOKIE:
+            await record_sign_out(request, user_auth.user_id)
         if (
             user_auth
             and user_auth.refresh_token

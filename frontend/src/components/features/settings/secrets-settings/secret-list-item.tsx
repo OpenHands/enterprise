@@ -1,3 +1,5 @@
+import { useTranslation } from "react-i18next";
+import { I18nKey } from "#/i18n/declaration";
 import { cn } from "#/utils/utils";
 import {
   settingsListIconActionButtonClassName,
@@ -31,6 +33,9 @@ export function SecretListItemSkeleton() {
 interface SecretListItemProps {
   title: string;
   description?: string;
+  /** Shows the "Proxy" badge: the secret is delivered through the secret
+   * proxy, so its value never enters a sandbox. */
+  isProxyDelivery?: boolean;
   /** When false, the edit and delete action buttons are hidden. The
    * parent component derives this from the secret's scope and the
    * current user's permissions. */
@@ -42,10 +47,13 @@ interface SecretListItemProps {
 export function SecretListItem({
   title,
   description,
+  isProxyDelivery = false,
   canEdit = true,
   onEdit,
   onDelete,
 }: SecretListItemProps) {
+  const { t } = useTranslation();
+
   return (
     <tr data-testid="secret-item" className={settingsListTableRowClassName}>
       <td
@@ -56,6 +64,14 @@ export function SecretListItem({
         title={title}
       >
         {title}
+        {isProxyDelivery ? (
+          <span
+            data-testid="secret-proxy-badge"
+            className="ml-2 inline-flex items-center rounded-full bg-blue-500/15 px-2 py-0.5 text-xs font-medium text-blue-300"
+          >
+            {t(I18nKey.SECRETS$PROXY_BADGE)}
+          </span>
+        ) : null}
       </td>
 
       <td

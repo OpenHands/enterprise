@@ -35,10 +35,10 @@ exists only to turn a would-be ``IntegrityError`` into a clean
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, SecretStr
 
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -49,6 +49,17 @@ from server.licensing.sso import (
     is_sso_login,
     is_sso_provider,
 )
+from server.services.audit_service import (
+    AUTH_PROVIDER_CREATED,
+    AUTH_PROVIDER_DELETED,
+    AUTH_PROVIDER_UPDATED,
+    AUTH_PROVIDER_USER_LINK_UPDATED,
+    CATEGORY_AUTH_PROVIDER,
+    TARGET_AUTH_PROVIDER,
+    TARGET_AUTH_PROVIDER_USER_LINK,
+    field_changes,
+    record_audit_event,
+)
 from server.services.automation_event_service import invalidate_user_id_cache
 from server.services.saml_metadata import (
     SamlIdpMetadata,
@@ -57,6 +68,7 @@ from server.services.saml_metadata import (
 )
 from storage.auth_provider import DEFAULT_AUTH_PROVIDER_COLOR, AuthProvider
 from storage.auth_provider_details import (
+    GIT_PROVIDER_TYPES,
     AuthProviderDetails,
     OAuthProviderDetails,
     PasswordProviderDetails,
@@ -234,6 +246,33 @@ async def _validate_password_idp_invariant(
         )
 
 
+async def _validate_legacy_keycloak_git_provider(
+    store: AuthProviderStore, details: AuthProviderDetails
+) -> None:
+    """Require ``legacy_keycloak_git_provider_id`` to name a git-provider row.
+
+    No-op unless ``details`` is an ``OAuthProviderDetails`` with the field set.
+    """
+    if not isinstance(details, OAuthProviderDetails):
+        return
+    git_provider_id = details.legacy_keycloak_git_provider_id
+    if git_provider_id is None:
+        return
+    git_provider = await store.get_by_id(git_provider_id)
+    if (
+        git_provider is None
+        or not isinstance(git_provider.details, OAuthProviderDetails)
+        or git_provider.details.provider_type not in GIT_PROVIDER_TYPES
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                'legacy_keycloak_git_provider_id must be the id of a git '
+                f'provider (got {git_provider_id})'
+            ),
+        )
+
+
 def _check_sso_licensed() -> None:
     """Refuse with 403 when the license doesn't include SSO."""
     try:
@@ -286,7 +325,7 @@ def _carry_forward_unset_oauth_fields(
     """Keep the existing value of every OAuth field the request left out.
 
     Mutates ``details`` in place so a client that doesn't know about a field
-    (e.g. ``legacy_keycloak_type``) can't silently reset it by editing the
+    (e.g. ``legacy_keycloak_git_provider_id``) can't silently reset it by editing the
     row. Fields sent explicitly -- including as ``null`` -- are respected.
     No-op unless both old and new ``details`` are ``OAuthProviderDetails``.
     """
@@ -298,6 +337,76 @@ def _carry_forward_unset_oauth_fields(
     for name in type(details).model_fields:
         if name not in details.model_fields_set:
             setattr(details, name, getattr(existing_details, name))
+
+
+_AUDITED_FIELDS = (
+    'title',
+    'kind',
+    'is_idp',
+    'icon',
+    'color',
+    'enabled',
+    'allow_registration',
+    'allow_match_by_email',
+)
+_SECRET_DETAILS = ('client_secret', 'sp_private_key')
+
+
+def _audit_values(provider: AuthProvider | None) -> dict[str, Any]:
+    """A provider's settings by field name, without its secrets."""
+    if provider is None:
+        return {}
+    details = provider.details.model_dump(
+        mode='json', exclude={'kind', *_SECRET_DETAILS}
+    )
+    return {
+        **{field: getattr(provider, field) for field in _AUDITED_FIELDS},
+        **{f'details.{field}': value for field, value in details.items()},
+    }
+
+
+def _secret(provider: AuthProvider | None, field: str) -> str | None:
+    value = getattr(provider.details, field, None) if provider else None
+    return value.get_secret_value() if value else None
+
+
+def _audit_changes(
+    old: AuthProvider | None, new: AuthProvider | None
+) -> list[dict[str, Any]]:
+    """What differs between two versions of a provider, for its audit event.
+
+    A secret is compared here and listed by name only, so its value never
+    reaches the audit log.
+    """
+    return [
+        *field_changes(TARGET_AUTH_PROVIDER, _audit_values(old), _audit_values(new)),
+        *(
+            {'field': f'details.{field}'}
+            for field in _SECRET_DETAILS
+            if _secret(old, field) != _secret(new, field)
+        ),
+    ]
+
+
+async def _audit(
+    request: Request,
+    user_id: str,
+    action: str,
+    provider: AuthProvider,
+    changes: list[dict[str, Any]],
+) -> None:
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        # Instance-wide: a provider belongs to no organization.
+        org_id=None,
+        action=action,
+        category=CATEGORY_AUTH_PROVIDER,
+        target_type=TARGET_AUTH_PROVIDER,
+        target_id=str(provider.id),
+        target_name=provider.title,
+        changes=changes,
+    )
 
 
 @oauth_provider_admin_router.get('', response_model=list[AuthProviderResponse])
@@ -358,6 +467,7 @@ async def get_oauth_provider(
     '', response_model=AuthProviderResponse, status_code=status.HTTP_201_CREATED
 )
 async def create_oauth_provider(
+    request: Request,
     body: CreateAuthProviderRequest,
     caller_user_id: str = Depends(
         require_permission(Permission.MANAGE_OAUTH_PROVIDERS)
@@ -368,6 +478,7 @@ async def create_oauth_provider(
     await _validate_password_idp_invariant(
         store, body.details, body.is_idp, exclude_id=None
     )
+    await _validate_legacy_keycloak_git_provider(store, body.details)
     if body.is_idp and is_sso_provider(body.details):
         _check_sso_licensed()
     _ensure_sp_keypair(body.details, existing_details=None)
@@ -382,6 +493,13 @@ async def create_oauth_provider(
         details=body.details,
     )
     created = await store.create(provider)
+    await _audit(
+        request,
+        caller_user_id,
+        AUTH_PROVIDER_CREATED,
+        created,
+        _audit_changes(None, created),
+    )
     logger.info(
         'oauth_providers_admin:create',
         extra={
@@ -397,6 +515,7 @@ async def create_oauth_provider(
     '/{provider_id}', response_model=AuthProviderResponse
 )
 async def update_oauth_provider(
+    request: Request,
     provider_id: int,
     body: UpdateAuthProviderRequest,
     caller_user_id: str = Depends(
@@ -425,6 +544,7 @@ async def update_oauth_provider(
     await _validate_password_idp_invariant(
         store, resulting_details, resulting_is_idp, exclude_id=provider_id
     )
+    await _validate_legacy_keycloak_git_provider(store, resulting_details)
     # SSO login that is already on can still be edited, so nobody is locked
     # out. Turning it on needs the license.
     if is_sso_login(
@@ -443,6 +563,9 @@ async def update_oauth_provider(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail='OAuth provider not found'
         )
+    changes = _audit_changes(existing, updated)
+    if changes:
+        await _audit(request, caller_user_id, AUTH_PROVIDER_UPDATED, updated, changes)
     logger.info(
         'oauth_providers_admin:update',
         extra={'caller_user_id': caller_user_id, 'provider_id': provider_id},
@@ -454,6 +577,7 @@ async def update_oauth_provider(
     '/{provider_id}', status_code=status.HTTP_204_NO_CONTENT
 )
 async def delete_oauth_provider(
+    request: Request,
     provider_id: int,
     caller_user_id: str = Depends(
         require_permission(Permission.MANAGE_OAUTH_PROVIDERS)
@@ -483,6 +607,7 @@ async def delete_oauth_provider(
             'authenticated with',
         )
     await AuthProviderStore().delete(provider_id)
+    await _audit(request, caller_user_id, AUTH_PROVIDER_DELETED, provider, [])
     logger.info(
         'oauth_providers_admin:delete',
         extra={
@@ -572,6 +697,7 @@ async def list_auth_provider_users(
     '/{provider_id}/users/{link_id}', response_model=AuthProviderUserResponse
 )
 async def update_auth_provider_user(
+    request: Request,
     provider_id: int,
     link_id: int,
     body: UpdateAuthProviderUserRequest,
@@ -641,6 +767,25 @@ async def update_auth_provider_user(
             provider.details.provider_type, updated.external_subject_id
         )
 
+    if old_user_id != body.user_id:
+        await record_audit_event(
+            request,
+            user_id=caller_user_id,
+            # Instance-wide: a provider belongs to no organization.
+            org_id=None,
+            action=AUTH_PROVIDER_USER_LINK_UPDATED,
+            category=CATEGORY_AUTH_PROVIDER,
+            target_type=TARGET_AUTH_PROVIDER_USER_LINK,
+            target_id=str(link_id),
+            target_name=updated.external_email or updated.external_subject_id,
+            changes=[
+                {
+                    'field': 'user_id',
+                    'old': str(old_user_id),
+                    'new': str(body.user_id),
+                }
+            ],
+        )
     logger.info(
         'oauth_providers_admin:update_user_link',
         extra={

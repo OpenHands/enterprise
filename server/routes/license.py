@@ -7,7 +7,7 @@ import json
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from openhands.app_server.user_auth import get_user_id
@@ -23,6 +23,14 @@ from server.licensing.verification import (
     LicenseVerificationError,
     ValidLicensePayload,
     read_offline_license,
+)
+from server.services.audit_service import (
+    CATEGORY_INSTANCE,
+    LICENSE_SAVED,
+    TARGET_LICENSE,
+    audit_snapshot,
+    field_changes,
+    record_audit_event,
 )
 from storage.database import a_session_maker
 from storage.instance_settings_store import InstanceSettingsStore
@@ -125,6 +133,14 @@ async def get_license_usage(
     )
 
 
+class LicenseLimitsResponse(BaseModel):
+    # None means unlimited.
+    users: int | None = None
+    orgs: int | None = None
+    conversations: int | None = None
+    sandboxes: int | None = None
+
+
 class ConfiguredLicenseResponse(BaseModel):
     """The license this install uses, without its secret parts."""
 
@@ -134,6 +150,19 @@ class ConfiguredLicenseResponse(BaseModel):
     kind: Literal['key', 'offline'] | None = None
     # The start of the license key, as Customer Center shows it.
     key_hint: str | None = None
+    # When this process last checked the license with Customer Center, and
+    # whether the check got a trusted answer. Both are None for an offline
+    # license, which never calls Customer Center, and before the first check.
+    last_checked_at: datetime | None = None
+    last_check_succeeded: bool | None = None
+    # Only a refresh sets this: whether its check was written to the database.
+    # False means other replicas and later page loads will not show it.
+    last_check_recorded: bool | None = None
+    # What the license grants. These are None unless the license is valid.
+    type: str | None = None
+    license_ends_at: datetime | None = None
+    features: LicenseFeaturesResponse | None = None
+    limits: LicenseLimitsResponse | None = None
 
 
 class LicenseUpdate(BaseModel):
@@ -145,18 +174,50 @@ class LicenseUpdate(BaseModel):
     )
 
 
-async def _configured_license() -> ConfiguredLicenseResponse:
+async def _license_details(*, fresh: bool = False) -> ConfiguredLicenseResponse:
+    """The last check, and what the license grants.
+
+    The last check is the one any replica recorded, so every replica reports
+    the same one. With ``fresh``, it is the check this replica just ran, read
+    from memory, and ``last_check_recorded`` says whether it was saved. What
+    the license grants is this replica's own answer.
+    """
+    service = get_license_service()
+    current = service.status()
+    details = ConfiguredLicenseResponse()
+    if not service.config.offline:
+        if fresh:
+            details.last_checked_at = current.last_checked_at
+            details.last_check_succeeded = current.last_error is None
+            details.last_check_recorded = service.last_check_recorded
+        else:
+            record = await InstanceSettingsStore.get_license_check()
+            details.last_checked_at = record.checked_at
+            details.last_check_succeeded = record.succeeded
+    payload = current.valid_payload
+    if payload is not None:
+        details.type = payload.type
+        details.license_ends_at = payload.license_ends_at
+        details.features = LicenseFeaturesResponse(**payload.features.model_dump())
+        details.limits = LicenseLimitsResponse(**payload.limits.model_dump())
+    return details
+
+
+async def _configured_license(*, fresh: bool = False) -> ConfiguredLicenseResponse:
     config = await load_license_config()
     if not config.configured:
         return ConfiguredLicenseResponse()
     source: Literal['environment', 'saved'] = (
         'environment' if LicenseConfig.from_env().configured else 'saved'
     )
+    response = await _license_details(fresh=fresh)
+    response.source = source
     if config.offline or config.license_key is None:
-        return ConfiguredLicenseResponse(source=source, kind='offline')
-    return ConfiguredLicenseResponse(
-        source=source, kind='key', key_hint=config.license_key[:KEY_HINT_LENGTH]
-    )
+        response.kind = 'offline'
+    else:
+        response.kind = 'key'
+        response.key_hint = config.license_key[:KEY_HINT_LENGTH]
+    return response
 
 
 @license_router.get('', response_model=ConfiguredLicenseResponse)
@@ -164,11 +225,49 @@ async def get_license(
     _: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> ConfiguredLicenseResponse:
     """The license this install uses. Requires ``MANAGE_SUPER_ADMINS``."""
+    service = get_license_service()
+    # A Super Admin may have saved a license on another replica.
+    if await service.reload():
+        await service.check_now()
     return await _configured_license()
+
+
+@license_router.post('/refresh', response_model=ConfiguredLicenseResponse)
+async def refresh_license(
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> ConfiguredLicenseResponse:
+    """Check the license with Customer Center now, without waiting for the next
+    scheduled check. Requires ``MANAGE_SUPER_ADMINS``.
+
+    A check that fails is not an HTTP error. The answer has
+    ``last_check_succeeded`` false, and the install keeps its last trusted
+    answer. The answer shows the check that just ran, never an older stored
+    one. ``last_check_recorded`` is false when the check could not be written
+    to the database. This refreshes the replica that gets the request. The
+    other replicas keep their own answers until their next check.
+    """
+    service = get_license_service()
+    await service.reload()
+    if not service.config.configured:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='This install has no license to refresh.',
+        )
+    await service.check_now()
+    logger.info('admin:license:refresh', extra={'caller_user_id': caller_user_id})
+    return await _configured_license(fresh=True)
+
+
+def _license_kind(config: LicenseConfig) -> str | None:
+    """``key`` or ``offline``, or ``None`` without a license."""
+    if not config.configured:
+        return None
+    return 'offline' if config.offline or config.license_key is None else 'key'
 
 
 @license_router.put('', response_model=ConfiguredLicenseResponse)
 async def save_license(
+    request: Request,
     body: LicenseUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> ConfiguredLicenseResponse:
@@ -203,12 +302,42 @@ async def save_license(
                 detail='This is not a valid offline license file.',
             ) from e
 
+    # Read for the audit log only: a saved license that can no longer be
+    # read must not block saving a new one. The environment has no license
+    # (refused above), so this is the license saved before.
+    previous = await audit_snapshot(load_license_config())
     await InstanceSettingsStore.save_license(
         license_key=license_key, offline_license=offline_license
     )
     service = get_license_service()
     if await service.reload():
         await service.check_now()
+    await record_audit_event(
+        request,
+        user_id=caller_user_id,
+        # Instance-wide: the license belongs to no organization.
+        org_id=None,
+        action=LICENSE_SAVED,
+        category=CATEGORY_INSTANCE,
+        target_type=TARGET_LICENSE,
+        target_id='license',
+        target_name='License',
+        changes=[
+            # Without the license as it was, the kind is not compared: an
+            # empty old kind would read as an install that had no license.
+            *(
+                field_changes(
+                    TARGET_LICENSE,
+                    {'kind': _license_kind(previous)},
+                    {'kind': 'key' if license_key is not None else 'offline'},
+                )
+                if previous is not None
+                else []
+            ),
+            # The license itself is listed by name only.
+            {'field': 'license_key' if license_key is not None else 'offline_license'},
+        ],
+    )
     logger.info(
         'admin:license:update',
         extra={

@@ -18,6 +18,11 @@ from storage.user import User
 
 BATCH_SIZE = 25
 
+BUDGET_PROCESSOR_TYPE = (
+    f'{OrgBudgetMaintenanceProcessor.__module__}.'
+    f'{OrgBudgetMaintenanceProcessor.__name__}'
+)
+
 
 def _chunked(values: list[str], size: int) -> list[list[str]]:
     return [values[i : i + size] for i in range(0, len(values), size)]
@@ -46,10 +51,6 @@ def _eligible_budget_org_ids(session) -> list[str]:
 
 def enqueue_budget_tasks(batch_size: int = BATCH_SIZE) -> int:
     with session_maker() as session:
-        processor_type = (
-            f'{OrgBudgetMaintenanceProcessor.__module__}.'
-            f'{OrgBudgetMaintenanceProcessor.__name__}'
-        )
         existing = (
             session.query(MaintenanceTask)
             .filter(
@@ -57,7 +58,7 @@ def enqueue_budget_tasks(batch_size: int = BATCH_SIZE) -> int:
                     [MaintenanceTaskStatus.PENDING, MaintenanceTaskStatus.WORKING]
                 )
             )
-            .filter(MaintenanceTask.processor_type == processor_type)
+            .filter(MaintenanceTask.processor_type == BUDGET_PROCESSOR_TYPE)
             .count()
         )
         if existing:
@@ -83,8 +84,7 @@ def enqueue_budget_tasks(batch_size: int = BATCH_SIZE) -> int:
 
 async def run() -> None:
     # Guard against LiteLLM's interactive device login on this headless entrypoint
-    # (OpenHands/enterprise#565); run_maintenance_tasks.main() installs it too, but
-    # this keeps the protection local to the entrypoint and is idempotent.
+    # (OpenHands/enterprise#565).
     from server.utils.litellm_interactive_login_guard import (
         install_litellm_interactive_login_guard,
     )
@@ -97,7 +97,12 @@ async def run() -> None:
     else:
         logger.info('No org budget settings found; skipping maintenance enqueue')
 
-    await run_maintenance_tasks.main()
+    # Only budget tasks run here. The rest of the queue belongs to
+    # run_maintenance_tasks, so an unrelated failing task cannot fail this job.
+    failed_task_count = await run_maintenance_tasks.run_tasks(BUDGET_PROCESSOR_TYPE)
+    if failed_task_count:
+        logger.error(f'{failed_task_count} budget maintenance task(s) failed')
+        raise SystemExit(1)
 
 
 def main() -> None:

@@ -28,7 +28,11 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ConversationTrigger,
 )
 from openhands.app_server.integrations.service_types import ProviderType
-from server.routes.integration.jira_dc import JiraDcLinkCreate, create_workspace_link
+from server.routes.integration.jira_dc import (
+    JiraDcLinkCreate,
+    create_workspace_link,
+    get_current_workspace_link,
+)
 from storage.auth_provider import AuthProvider
 from storage.auth_provider_details import OAuthProviderDetails
 from storage.auth_provider_user import AuthProviderUser
@@ -346,6 +350,59 @@ async def test_workspace_link_uses_jira_consent_without_a_matching_provider(
 
     assert json.loads(response.body)['redirect'] is True
     redis_client.setex.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_workspace_link_puts_the_provider_identity_on_an_email_match_link(
+    oauth_v2_login_on, jira_dc_db, create_user, create_jira_dc_provider, link_user
+):
+    # The install linked by email match before it switched to OAuth.
+    user = create_user()
+    await link_user(user.id, await create_jira_dc_provider(), jira_key='jdoe')
+    workspace_id = await _create_workspace()
+    await JiraDcIntegrationStore().get_or_create_active_email_link(
+        str(user.id), workspace_id
+    )
+
+    with _link_request(user.id) as redis_client:
+        response = await create_workspace_link(
+            MagicMock(), JiraDcLinkCreate(workspace_name=JIRA_HOST)
+        )
+
+    assert json.loads(response.body)['redirect'] is False
+    redis_client.setex.assert_not_called()
+    link = await JiraDcIntegrationStore().get_active_user_by_keycloak_id_and_workspace(
+        str(user.id), workspace_id
+    )
+    assert link is not None
+    assert link.jira_dc_user_id == 'jdoe'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('provider_host', 'connect_required'),
+    [(JIRA_HOST, False), ('other.example.com', True)],
+)
+async def test_settings_asks_to_connect_unless_a_provider_identifies_the_user(
+    oauth_v2_login_on,
+    jira_dc_db,
+    create_user,
+    create_jira_dc_provider,
+    link_user,
+    provider_host,
+    connect_required,
+):
+    user = create_user()
+    await link_user(user.id, await create_jira_dc_provider(host=provider_host))
+    workspace_id = await _create_workspace()
+    await JiraDcIntegrationStore().get_or_create_active_email_link(
+        str(user.id), workspace_id
+    )
+
+    with _link_request(user.id):
+        link = await get_current_workspace_link(MagicMock())
+
+    assert link.oauth_connect_required is connect_required
 
 
 # ---------------------------------------------------------------------------
