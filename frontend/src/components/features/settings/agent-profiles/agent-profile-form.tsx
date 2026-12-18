@@ -3,9 +3,11 @@ import type {
   AgentKind,
   AgentProfileScope,
 } from "#/api/agent-profiles-service/agent-profiles-service.api";
+import type { ApiKeyAccessLevel } from "#/api/api-keys";
 import type { ACPProviderConfig } from "#/api/option-service/option.types";
 import type { LlmProfileSummary } from "#/api/settings-service/profiles-service.api";
 import { AcpCredentialsSection } from "#/components/features/settings/acp-credentials-section";
+import { API_KEY_ACCESS_LEVEL_TEXT } from "#/components/features/settings/api-key-access-level-text";
 import { SchemaField } from "#/components/features/settings/sdk-settings/schema-field";
 import { SettingsDropdownInput } from "#/components/features/settings/settings-dropdown-input";
 import { SettingsInput } from "#/components/features/settings/settings-input";
@@ -42,6 +44,9 @@ import { ProfileScopeList, type ProfileScopeItem } from "./profile-scope-list";
 // Sentinel dropdown key for "the deployment default": real spec ids are image
 // references.
 const DEPLOYMENT_DEFAULT_KEY = "__deployment_default__";
+
+// Sentinel dropdown key for "no permission level", which is full access.
+const FULL_ACCESS_KEY = "__full_access__";
 
 // The sandbox options a profile offers, in the order they are listed.
 const SANDBOX_OPTIONS: SandboxOption[] = ["NO_GROUPING", "GROUP_BY_NEWEST"];
@@ -92,6 +97,11 @@ interface AgentProfileFormProps {
   sandboxSpecIds?: string[];
   /** True while the sandbox specs are still being fetched. */
   sandboxSpecsLoading?: boolean;
+  /**
+   * The access levels the editor may give a new sandbox's credentials. Left
+   * out where the server issues no sandbox credentials, which hides the field.
+   */
+  sandboxPermissionLevels?: ApiKeyAccessLevel[];
 }
 
 function toggleName(list: string[], name: string, checked: boolean): string[] {
@@ -127,6 +137,7 @@ export function AgentProfileForm({
   orgMcpServersEnabled = false,
   sandboxSpecIds = [],
   sandboxSpecsLoading = false,
+  sandboxPermissionLevels,
 }: AgentProfileFormProps) {
   const { t } = useTranslation();
   const isAcp = state.agentKind === "acp";
@@ -186,6 +197,18 @@ export function AgentProfileForm({
       ? I18nKey.SETTINGS$AGENT_PROFILE_ORG_SECRETS_HINT
       : I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE_HINT;
   }
+
+  // A saved level the editor's role cannot pick stays listed, so editing the
+  // profile does not silently replace it.
+  const permissionLevels =
+    sandboxPermissionLevels && state.sandboxPermissionLevel
+      ? [
+          ...new Set([
+            ...sandboxPermissionLevels,
+            state.sandboxPermissionLevel as ApiKeyAccessLevel,
+          ]),
+        ]
+      : sandboxPermissionLevels;
 
   // An explicit "deployment default" entry lets the spec be reset. A stored
   // spec the deployment stopped advertising stays listed, flagged, so it can
@@ -332,6 +355,45 @@ export function AgentProfileForm({
           }}
         />
       </section>
+
+      {/* Access level of the credentials inside a new sandbox; empty = full access */}
+      {permissionLevels && (
+        <section className="flex flex-col gap-2.5">
+          <SettingsDropdownInput
+            testId="agent-profile-sandbox-permission-level"
+            name="agent-profile-sandbox-permission-level"
+            label={t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_PERMISSION_LEVEL)}
+            items={[
+              {
+                key: FULL_ACCESS_KEY,
+                label: t(
+                  I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_PERMISSION_LEVEL_DEFAULT,
+                ),
+              },
+              ...permissionLevels.map((level) => ({
+                key: level,
+                label: t(API_KEY_ACCESS_LEVEL_TEXT[level].name),
+                description: t(API_KEY_ACCESS_LEVEL_TEXT[level].can),
+              })),
+            ]}
+            selectedKey={state.sandboxPermissionLevel ?? FULL_ACCESS_KEY}
+            isDisabled={isDisabled}
+            onSelectionChange={(key) =>
+              onChange({
+                sandboxPermissionLevel:
+                  key && key !== FULL_ACCESS_KEY ? String(key) : null,
+              })
+            }
+            wrapperClassName="w-full min-w-0 xl:max-w-[calc(50%-0.5rem)]"
+          />
+          <Typography.Text
+            testId="agent-profile-sandbox-permission-level-hint"
+            className="text-xs text-tertiary-alt"
+          >
+            {t(I18nKey.SETTINGS$AGENT_PROFILE_SANDBOX_PERMISSION_LEVEL_HINT)}
+          </Typography.Text>
+        </section>
+      )}
 
       {/* OpenHands: tools — the standard set shaped by two switches, or a hand-picked list */}
       {!isAcp && (

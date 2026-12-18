@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentProfileSummary } from "#/api/agent-profiles-service/agent-profiles-service.api";
+import type { ApiKeyAccessLevel } from "#/api/api-keys";
 import { AgentProfileForm } from "#/components/features/settings/agent-profiles/agent-profile-form";
 import { AgentProfileRow } from "#/components/features/settings/agent-profiles/agent-profile-row";
 import {
@@ -268,6 +269,176 @@ describe("Agent Profile sandbox grouping strategy", () => {
         `SETTINGS$SANDBOX_GROUPING_${key}_DESCRIPTION`,
       );
     });
+  });
+});
+
+describe("Agent Profile sandbox permission level", () => {
+  const credentialForm: AcpCredentialForm = {
+    fields: [],
+    values: {},
+    setValue: () => {},
+    secretExists: () => false,
+    hasValueFor: () => false,
+    conflicts: [],
+    isDirty: false,
+    save: async () => true,
+    reset: () => {},
+    isSaving: false,
+  };
+  const LEVELS: ApiKeyAccessLevel[] = ["read_only", "agent_runner"];
+
+  function renderForm(
+    sandboxPermissionLevel: string | null,
+    {
+      sandboxPermissionLevels = LEVELS,
+    }: { sandboxPermissionLevels?: ApiKeyAccessLevel[] | null } = {},
+  ) {
+    const onChange = vi.fn();
+    render(
+      <AgentProfileForm
+        state={{ ...newAgentProfileFormState(deps), sandboxPermissionLevel }}
+        onChange={onChange}
+        isDisabled={false}
+        isAcpEnabled={false}
+        acpProviders={[]}
+        llmProfiles={[]}
+        schema={null}
+        tools={[]}
+        mcpServers={[]}
+        secrets={[]}
+        skills={[]}
+        credentialForm={credentialForm}
+        sandboxPermissionLevels={sandboxPermissionLevels ?? undefined}
+      />,
+    );
+    return onChange;
+  }
+
+  async function openDropdown() {
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByTestId("agent-profile-sandbox-permission-level"),
+    );
+    return user;
+  }
+
+  const profile = {
+    agent_kind: "openhands" as const,
+    id: "p1",
+    name: "reviewer",
+    revision: 1,
+    llm_profile_ref: "Default",
+  };
+
+  it.each([
+    { stored: undefined, level: null },
+    { stored: null, level: null },
+    { stored: "full_access", level: null },
+    { stored: "read_only", level: "read_only" },
+  ])(
+    "edits a profile stored with $stored as $level and saves that level",
+    ({ stored, level }) => {
+      const state = agentProfileFormStateFromProfile(
+        { ...profile, sandbox_permission_level: stored },
+        deps,
+      );
+
+      expect(state.sandboxPermissionLevel).toBe(level);
+      expect(
+        buildAgentProfileSaveInput(state, deps).sandbox_permission_level,
+      ).toBe(level);
+    },
+  );
+
+  it("starts a new profile with full access", () => {
+    const state = newAgentProfileFormState(deps);
+
+    expect(state.sandboxPermissionLevel).toBeNull();
+    expect(
+      buildAgentProfileSaveInput(state, deps).sandbox_permission_level,
+    ).toBeNull();
+  });
+
+  it("saves the level of an ACP profile too", () => {
+    const state = {
+      ...newAgentProfileFormState(deps),
+      agentKind: "acp" as const,
+      acpCommandText: "npx -y some-acp-agent",
+      sandboxPermissionLevel: "read_only",
+    };
+
+    expect(
+      buildAgentProfileSaveInput(state, deps).sandbox_permission_level,
+    ).toBe("read_only");
+  });
+
+  it("offers full access first, then each level the editor may give", async () => {
+    renderForm(null);
+
+    await openDropdown();
+
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAccessibleName(
+      "SETTINGS$AGENT_PROFILE_SANDBOX_PERMISSION_LEVEL_DEFAULT",
+    );
+    expect(options[1]).toHaveAccessibleName(
+      "SETTINGS$API_KEY_ACCESS_LEVEL_READ_ONLY",
+    );
+    expect(options[1]).toHaveAccessibleDescription(
+      "SETTINGS$API_KEY_ACCESS_LEVEL_READ_ONLY_CAN",
+    );
+    expect(options[2]).toHaveAccessibleName(
+      "SETTINGS$API_KEY_ACCESS_LEVEL_AGENT_RUNNER",
+    );
+  });
+
+  it("sets the level picked from the dropdown", async () => {
+    const onChange = renderForm(null);
+
+    const user = await openDropdown();
+    await user.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$API_KEY_ACCESS_LEVEL_AGENT_RUNNER",
+      }),
+    );
+
+    expect(onChange).toHaveBeenCalledWith({
+      sandboxPermissionLevel: "agent_runner",
+    });
+  });
+
+  it("clears the level when full access is picked", async () => {
+    const onChange = renderForm("read_only");
+
+    const user = await openDropdown();
+    await user.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$AGENT_PROFILE_SANDBOX_PERMISSION_LEVEL_DEFAULT",
+      }),
+    );
+
+    expect(onChange).toHaveBeenCalledWith({ sandboxPermissionLevel: null });
+  });
+
+  it("keeps a saved level the editor's role cannot pick listed", async () => {
+    renderForm("org_admin");
+
+    await openDropdown();
+
+    expect(
+      screen.getByRole("option", {
+        name: "SETTINGS$API_KEY_ACCESS_LEVEL_ORG_ADMIN",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("hides the field where the server issues no sandbox credentials", () => {
+    renderForm(null, { sandboxPermissionLevels: null });
+
+    expect(
+      screen.queryByTestId("agent-profile-sandbox-permission-level"),
+    ).not.toBeInTheDocument();
   });
 });
 

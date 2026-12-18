@@ -91,6 +91,15 @@ export interface AgentProfileFormState {
   sandboxSpecId: string | null;
   /** ``sandbox_grouping_strategy``, as one of the two options offered. */
   sandboxGroupingStrategy: SandboxOption;
+  /** ``sandbox_permission_level``; ``null`` = full access. */
+  sandboxPermissionLevel: string | null;
+}
+
+/** A stored level of ``full_access`` means the same as none. */
+export function permissionLevelFromStored(
+  level: string | null | undefined,
+): string | null {
+  return level && level !== "full_access" ? level : null;
 }
 
 /**
@@ -161,6 +170,7 @@ export function newAgentProfileFormState(
     acpModel: "",
     sandboxSpecId: null,
     sandboxGroupingStrategy: "NO_GROUPING",
+    sandboxPermissionLevel: null,
   };
 }
 
@@ -198,6 +208,9 @@ export function agentProfileFormStateFromProfile(
     sandboxSpecId: profile.sandbox?.spec_id ?? null,
     sandboxGroupingStrategy: sandboxOptionFromStrategy(
       profile.sandbox_grouping_strategy,
+    ),
+    sandboxPermissionLevel: permissionLevelFromStored(
+      profile.sandbox_permission_level,
     ),
   };
 
@@ -338,6 +351,7 @@ export function buildAgentProfileSaveInput(
       secret_refs: secretRefs,
       sandbox,
       sandbox_grouping_strategy: state.sandboxGroupingStrategy,
+      sandbox_permission_level: state.sandboxPermissionLevel,
     };
   }
 
@@ -362,6 +376,7 @@ export function buildAgentProfileSaveInput(
     secret_refs: secretRefs,
     sandbox,
     sandbox_grouping_strategy: state.sandboxGroupingStrategy,
+    sandbox_permission_level: state.sandboxPermissionLevel,
     // One of the two carries the text; the other is cleared so a mode
     // switch never leaves both set.
     system_message_suffix:

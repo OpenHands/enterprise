@@ -28,6 +28,9 @@ from server.services.audit_service import (
     INSTANCE_SETTINGS_UPDATED,
     LICENSE_SAVED,
     LLM_KEY_ROTATED,
+    MODEL_CREATED,
+    MODEL_DELETED,
+    MODEL_UPDATED,
     ORG_BUDGET_OVERRIDE_REMOVED,
     ORG_BUDGET_OVERRIDE_SET,
     ORG_BUDGET_UPDATED,
@@ -51,6 +54,10 @@ from server.services.audit_service import (
     PROXY_ALLOWLIST_CREATED,
     PROXY_ALLOWLIST_DELETED,
     PROXY_ALLOWLIST_UPDATED,
+    SANDBOX_SPEC_ACCESS_UPDATED,
+    SANDBOX_SPEC_CREATED,
+    SANDBOX_SPEC_DELETED,
+    SANDBOX_SPEC_UPDATED,
     SERVICE_ACCOUNT_CREATED,
     SERVICE_ACCOUNT_DELETED,
     SERVICE_ACCOUNT_DISABLED,
@@ -68,6 +75,7 @@ from server.services.audit_service import (
     USER_ENABLED,
     USER_PROVISIONED,
     USER_SIGNUP_LINK_CREATED,
+    USER_UPDATED,
 )
 from tests.unit.server.routes.test_service_account_guard import _scan_saas_routes
 
@@ -190,12 +198,36 @@ AUDITED: dict[tuple[str, str], str] = {
         'DELETE',
         '/api/admin/feature-flags/{key}/rules/{rule_id}',
     ): FEATURE_FLAG_RULE_REMOVED,
+    ('DELETE', '/api/admin/organizations/{org_id}/sandbox-access'): ORG_UPDATED,
+    ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): ORG_UPDATED,
+    ('PUT', '/api/admin/quota/users/{user_id}/quota'): USER_UPDATED,
+    ('POST', '/api/admin/quota/requests/{request_id}/approve'): USER_UPDATED,
+    (
+        'PUT',
+        '/api/admin/gitlab-relay/organizations/{org_id}',
+    ): FEATURE_FLAG_RULE_ADDED,
+    (
+        'DELETE',
+        '/api/admin/gitlab-relay/organizations/{org_id}',
+    ): FEATURE_FLAG_RULE_REMOVED,
+    ('POST', '/api/admin/warm-runtimes'): SANDBOX_SPEC_CREATED,
+    ('PUT', '/api/admin/warm-runtimes/{name}'): SANDBOX_SPEC_UPDATED,
+    ('DELETE', '/api/admin/warm-runtimes/{name}'): SANDBOX_SPEC_DELETED,
+    ('PUT', '/api/admin/warm-runtimes/{name}/access'): SANDBOX_SPEC_ACCESS_UPDATED,
+    ('POST', '/api/admin/models'): MODEL_CREATED,
+    ('PUT', '/api/admin/models/{provider}/{model_name:path}'): MODEL_UPDATED,
+    ('DELETE', '/api/admin/models/{provider}/{model_name:path}'): MODEL_DELETED,
+    ('POST', '/api/admin/verified-models'): MODEL_CREATED,
+    ('PUT', '/api/admin/verified-models/{provider}/{model_name:path}'): MODEL_UPDATED,
+    (
+        'DELETE',
+        '/api/admin/verified-models/{provider}/{model_name:path}',
+    ): MODEL_DELETED,
 }
 
 # Not recorded yet. The ticket in the reason adds the events, and that change
 # moves its routes from EXEMPT to AUDITED.
 _PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
-_PHASE_6 = 'not recorded yet: instance admin events (OHE-4409)'
 _PHASE_7 = 'not recorded yet: integration events (OHE-4410)'
 
 # Never recorded: outside what the audit log covers (OHE-4287, "Not in scope").
@@ -249,23 +281,6 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('DELETE', '/api/agent-profiles/{profile_id}/org-default'): _PHASE_5,
     ('POST', '/api/billing/create-checkout-session'): _PHASE_5,
     ('POST', '/api/billing/create-customer-setup-session'): _PHASE_5,
-    ('DELETE', '/api/admin/organizations/{org_id}/sandbox-access'): _PHASE_6,
-    ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): _PHASE_6,
-    ('PUT', '/api/admin/quota/users/{user_id}/quota'): _PHASE_6,
-    ('POST', '/api/admin/quota/requests/{request_id}/approve'): _PHASE_6,
-    ('POST', '/api/admin/quota/requests/{request_id}/reject'): _PHASE_6,
-    ('PUT', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
-    ('POST', '/api/admin/warm-runtimes'): _PHASE_6,
-    ('PUT', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
-    ('DELETE', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
-    ('PUT', '/api/admin/warm-runtimes/{name}/access'): _PHASE_6,
-    ('POST', '/api/admin/models'): _PHASE_6,
-    ('PUT', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
-    ('DELETE', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
-    ('POST', '/api/admin/verified-models'): _PHASE_6,
-    ('PUT', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
-    ('DELETE', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
     ('POST', '/integration/jira/workspaces'): _PHASE_7,
     ('POST', '/integration/jira/workspaces/link'): _PHASE_7,
     ('POST', '/integration/jira/workspaces/unlink'): _PHASE_7,
@@ -447,6 +462,10 @@ EXEMPT: dict[tuple[str, str], str] = {
     ): 'wizard and setup guide progress of the first Super Admin; not a setting',
     ('POST', '/api/analytics/events'): 'records a frontend analytics event',
     ('POST', '/api/quota/increase-request'): 'answers 410 Gone',
+    (
+        'POST',
+        '/api/admin/quota/requests/{request_id}/reject',
+    ): 'closes a quota increase request; changes no limit or setting',
 }
 
 

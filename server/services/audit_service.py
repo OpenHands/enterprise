@@ -76,6 +76,10 @@ TARGET_AUTH_PROVIDER_USER_LINK = 'auth_provider_user_link'
 TARGET_LICENSE = 'license'
 CATEGORY_FEATURE_FLAG = 'feature_flag'
 TARGET_FEATURE_FLAG = 'feature_flag'
+CATEGORY_SANDBOX_SPEC = 'sandbox_spec'
+TARGET_SANDBOX_SPEC = 'sandbox_spec'
+CATEGORY_MODEL = 'model'
+TARGET_MODEL = 'model'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -126,6 +130,7 @@ AUTH_LOGOUT = 'auth.logout'
 AUTH_PASSWORD_SET = 'auth.password.set'
 
 USER_CREATED = 'user.created'
+USER_UPDATED = 'user.updated'
 USER_ENABLED = 'user.enabled'
 USER_DISABLED = 'user.disabled'
 USER_DELETED = 'user.deleted'
@@ -151,6 +156,15 @@ FEATURE_FLAG_UPDATED = 'instance.feature_flag.updated'
 FEATURE_FLAG_DELETED = 'instance.feature_flag.deleted'
 FEATURE_FLAG_RULE_ADDED = 'instance.feature_flag.rule.added'
 FEATURE_FLAG_RULE_REMOVED = 'instance.feature_flag.rule.removed'
+
+SANDBOX_SPEC_CREATED = 'instance.sandbox_spec.created'
+SANDBOX_SPEC_UPDATED = 'instance.sandbox_spec.updated'
+SANDBOX_SPEC_DELETED = 'instance.sandbox_spec.deleted'
+SANDBOX_SPEC_ACCESS_UPDATED = 'instance.sandbox_spec.access.updated'
+
+MODEL_CREATED = 'instance.model.created'
+MODEL_UPDATED = 'instance.model.updated'
+MODEL_DELETED = 'instance.model.deleted'
 
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
@@ -194,6 +208,7 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'enable_shared_conversation_discovery',
             'max_budget_per_task',
             'conversation_expiration',
+            'daily_sandbox_limit',
         }
     ),
     TARGET_ORG_BUDGET: frozenset(
@@ -250,6 +265,32 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'priority',
         }
     ),
+    TARGET_USER: frozenset({'daily_sandbox_limit'}),
+    # A spec's environment, command and args may hold a token: not listed.
+    TARGET_SANDBOX_SPEC: frozenset(
+        {
+            'image',
+            'working_dir',
+            'resources.requests.cpu',
+            'resources.requests.memory',
+            'resources.requests.ephemeral_storage',
+            'resources.limits.cpu',
+            'resources.limits.memory',
+            'resources.limits.ephemeral_storage',
+            'idle_seconds',
+            'persistent_storage_size',
+            'count',
+            'run_as_user',
+            'run_as_group',
+            'fs_group',
+            'fuse_s3_mount',
+            'image_pull_secrets',
+            'egress_group',
+            'is_private',
+            'org_ids',
+        }
+    ),
+    TARGET_MODEL: frozenset({'is_enabled', 'is_verified', 'is_free', 'is_default'}),
 }
 
 _AUTH_METHODS = {AuthType.COOKIE: 'session', AuthType.BEARER: 'api_key'}
