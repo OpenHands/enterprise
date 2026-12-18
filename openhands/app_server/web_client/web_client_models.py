@@ -110,6 +110,13 @@ class WebClientFeatureFlags(BaseModel):
     # Default False so every existing install keeps today's UI. UI-level
     # only -- the automation service's factories API is not gated.
     enable_factories: bool = False
+    # Factory dashboards (a factory's Overview page): when true, Agent Canvas
+    # shows the Overview of each factory on this instance. Database-only:
+    # resolved per request from the ENABLE_FACTORY_DASHBOARDS flag a Super
+    # Admin sets, never from the environment. Default False so every existing
+    # install keeps today's UI. UI-level only -- it has no effect unless
+    # enable_factories is on and the license grants factory_dashboards.
+    enable_factory_dashboards: bool = False
     # Agent Canvas Apps (OHE-3773): when true, Agent Canvas shows the Apps
     # page, where a Super Admin approves apps for an organization and members
     # switch them on, and the server serves

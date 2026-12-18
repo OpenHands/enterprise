@@ -119,6 +119,11 @@ export interface WebClientFeatureFlags {
    *  Resolved from the ENABLE_FACTORIES database flag only (no env var);
    *  off by default. */
   enable_factories?: boolean;
+  /** When true, Agent Canvas shows each factory's Overview page. Resolved
+   *  from the ENABLE_FACTORY_DASHBOARDS database flag only (no env var); off
+   *  by default. It also needs Factories on and a license that grants
+   *  factory_dashboards. */
+  enable_factory_dashboards?: boolean;
   /** When true, Agent Canvas shows the Apps page and the server serves the
    *  organization's approved apps. Resolved from the ENABLE_CANVAS_APPS
    *  database flag only (no env var); off by default (OHE-3773). */

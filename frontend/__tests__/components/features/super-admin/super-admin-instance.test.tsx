@@ -571,6 +571,14 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_factories",
     },
     {
+      label: "Enable Factory Dashboards (beta)",
+      description: "Enable Factory Dashboards",
+      testId: "super-admin-instance-enable-factory-dashboards",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_FACTORY_DASHBOARDS",
+      flagKey: "ENABLE_FACTORY_DASHBOARDS",
+      configFlag: "enable_factory_dashboards",
+    },
+    {
       label: "Enable Agent Canvas Apps (beta)",
       description: "Enable Agent Canvas Apps",
       testId: "super-admin-instance-enable-canvas-apps",

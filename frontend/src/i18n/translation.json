@@ -33914,6 +33914,23 @@
     "uk": "Enable Factories (beta)",
     "ca": "Enable Factories (beta)"
   },
+  "SUPER_ADMIN$INSTANCE_ENABLE_FACTORY_DASHBOARDS": {
+    "en": "Enable Factory Dashboards (beta)",
+    "ja": "Enable Factory Dashboards (beta)",
+    "zh-CN": "Enable Factory Dashboards (beta)",
+    "zh-TW": "Enable Factory Dashboards (beta)",
+    "ko-KR": "Enable Factory Dashboards (beta)",
+    "no": "Enable Factory Dashboards (beta)",
+    "it": "Enable Factory Dashboards (beta)",
+    "pt": "Enable Factory Dashboards (beta)",
+    "es": "Enable Factory Dashboards (beta)",
+    "ar": "Enable Factory Dashboards (beta)",
+    "fr": "Enable Factory Dashboards (beta)",
+    "tr": "Enable Factory Dashboards (beta)",
+    "de": "Enable Factory Dashboards (beta)",
+    "uk": "Enable Factory Dashboards (beta)",
+    "ca": "Enable Factory Dashboards (beta)"
+  },
   "SUPER_ADMIN$INSTANCE_ENABLE_GITLAB_RELAY": {
     "en": "Enable GitLab HTTPS Relay (beta)",
     "ja": "Enable GitLab HTTPS Relay (beta)",
@@ -42226,6 +42243,23 @@
     "de": "Worklogs",
     "uk": "Worklogs",
     "ca": "Worklogs"
+  },
+  "LICENSE$FEATURE_FACTORY_DASHBOARDS": {
+    "en": "Factory dashboards",
+    "ja": "Factory dashboards",
+    "zh-CN": "Factory dashboards",
+    "zh-TW": "Factory dashboards",
+    "ko-KR": "Factory dashboards",
+    "no": "Factory dashboards",
+    "it": "Factory dashboards",
+    "pt": "Factory dashboards",
+    "es": "Factory dashboards",
+    "ar": "Factory dashboards",
+    "fr": "Factory dashboards",
+    "tr": "Factory dashboards",
+    "de": "Factory dashboards",
+    "uk": "Factory dashboards",
+    "ca": "Factory dashboards"
   },
   "LICENSE$LIMIT_USERS": {
     "en": "Users",

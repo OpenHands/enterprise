@@ -21,7 +21,7 @@ const VALID_KEY: ConfiguredLicense = {
   last_check_recorded: null,
   type: "paid",
   license_ends_at: "2027-06-30T12:00:00Z",
-  features: { sso: true, worklogs: false },
+  features: { sso: true, worklogs: false, factory_dashboards: false },
   limits: { users: 50, orgs: null, conversations: 5000, sandboxes: null },
 };
 
@@ -103,8 +103,26 @@ describe("LicenseDetails", () => {
     expect(capabilities).not.toHaveTextContent("LICENSE$FEATURE_WORKLOGS");
   });
 
+  it("lists the factory dashboards capability when it is on", () => {
+    renderDetails({
+      ...VALID_KEY,
+      features: { sso: false, worklogs: false, factory_dashboards: true },
+    });
+
+    expect(screen.getByTestId("license-capabilities")).toHaveTextContent(
+      "LICENSE$FEATURE_FACTORY_DASHBOARDS",
+    );
+  });
+
   it("omits the capabilities list when every capability is off", () => {
-    renderDetails({ ...VALID_KEY, features: { sso: false, worklogs: false } });
+    renderDetails({
+      ...VALID_KEY,
+      features: {
+        sso: false,
+        worklogs: false,
+        factory_dashboards: false,
+      },
+    });
 
     expect(
       screen.queryByTestId("license-capabilities"),
