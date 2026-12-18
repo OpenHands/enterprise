@@ -19,6 +19,11 @@ Another service reports a change it made through
 ``POST /api/service/audit-events``, which records it with
 ``record_service_audit_event``. The ``source`` of that event names the service.
 
+A sign-in that Keycloak itself refuses never reaches a route. It is read from
+Keycloak's saved events (``server/services/keycloak_sign_in_events.py``) and
+recorded through ``record_keycloak_sign_in_failure``. The ``source`` of that
+event is ``keycloak``.
+
 No secret value is written to an event. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
 recorded by name. An attempt is recorded from the route path alone, never from
@@ -328,6 +333,9 @@ _AUTH_METHODS = {AuthType.COOKIE: 'session', AuthType.BEARER: 'api_key'}
 
 # ``actor_role`` of a Super Admin who has no role in the event's organization.
 ACTOR_ROLE_SUPER_ADMIN = 'superadmin'
+
+# ``source`` of an event read from Keycloak's saved events.
+SOURCE_KEYCLOAK = 'keycloak'
 
 # The stdout stream has its own logger, fixed at INFO: a higher LOG_LEVEL for
 # application logs must not silence the audit trail.
@@ -1024,3 +1032,55 @@ async def org_secret_summaries(
         secret = secrets.get(name)
         summaries.append((name, secret.created if secret else None, event))
     return summaries
+
+
+async def record_keycloak_sign_in_failure(
+    *,
+    event_id: UUID,
+    occurred_at: datetime,
+    provider: str,
+    reason: str | None,
+    user_id: str | None,
+    username: str | None,
+    ip: str | None,
+) -> None:
+    """Record a sign-in that Keycloak refused, read from its saved events.
+
+    The event is shaped like the one ``record_sign_in_refused`` writes: it has
+    no actor, and its target is the attempted account. That is the account of
+    ``user_id`` when Keycloak names one, else the ``username`` that was typed.
+    ``event_id``, ``occurred_at`` and ``ip`` are Keycloak's own.
+
+    A Keycloak event is read more than once, so the row is written first and
+    the stdout line only when the row is new. Unlike ``record_audit_event``
+    this raises when the event cannot be written: it is still in Keycloak, so
+    the next read records it.
+    """
+    user = await _find_user(user_id) if user_id else None
+    org_id = user.current_org_id if user else None
+    org = await OrgStore.get_org_by_id(org_id) if org_id else None
+    event: dict[str, Any] = {
+        'event_id': event_id,
+        'occurred_at': occurred_at,
+        'action': AUTH_LOGIN_FAILED,
+        'category': CATEGORY_AUTH,
+        'outcome': 'failure',
+        'org_id': org_id,
+        'org_name': org.name if org else None,
+        'actor_type': 'anonymous',
+        'actor_user_id': None,
+        'actor_email': None,
+        'actor_role': None,
+        'auth_method': None,
+        'target_type': TARGET_USER,
+        'target_id': str(user.id) if user else None,
+        'target_name': (user.email if user else None) or username,
+        'changes': [],
+        'metadata': {'identity_provider': provider, 'reason': reason},
+        'ip': ip,
+        'user_agent': None,
+        'request_id': None,
+        'source': SOURCE_KEYCLOAK,
+    }
+    if await AuditEventStore.insert(event):
+        audit_logger.info('audit_event', extra={'log_type': 'audit', **event})

@@ -75,6 +75,7 @@ from server.routes.service import service_router
 from server.routes.service_accounts import service_accounts_router
 from server.routes.super_admins import admin_users_router, super_admin_router
 from server.routes.warm_runtimes import warm_runtime_admin_router
+from server.services import keycloak_sign_in_events
 from server.services.admin_user_lifecycle_service import AdminUserLifecycleService
 from server.services.audit_service import (
     record_auth_event,
@@ -3063,6 +3064,187 @@ async def test_signing_out_is_recorded(team):
     assert (event['action'], event['outcome']) == ('auth.logout', 'success')
     assert (event['actor_email'], event['auth_method']) == ('ann@acme.org', 'session')
     assert (event['target_type'], event['target_name']) == ('user', 'ann@acme.org')
+
+
+# Sign-ins that fail inside Keycloak, read from the events it saves.
+
+
+@pytest.fixture
+def keycloak(monkeypatch):
+    """Keycloak's saved events, served as its Admin REST API serves them: the
+    asked type only, from ``dateFrom`` on, newest first, a page at a time.
+    """
+    saved = SimpleNamespace(events=[], queries=[])
+
+    async def a_get_events(query):
+        saved.queries.append(query)
+        matching = sorted(
+            (
+                event
+                for event in saved.events
+                if event['type'] == query['type'] and event['time'] >= query['dateFrom']
+            ),
+            key=lambda event: event['time'],
+            reverse=True,
+        )
+        return matching[query['first'] : query['first'] + query['max']]
+
+    monkeypatch.setattr(
+        keycloak_sign_in_events,
+        'get_keycloak_admin',
+        lambda: SimpleNamespace(a_get_events=a_get_events),
+    )
+    return saved
+
+
+def _keycloak_event(minutes_ago=5, **fields):
+    """A sign-in event as Keycloak saves it: by default, a wrong password."""
+    at = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=minutes_ago)
+    return {
+        'id': str(uuid4()),
+        'time': int(at.timestamp() * 1000),
+        'type': 'LOGIN_ERROR',
+        'realmId': 'allhands',
+        'clientId': 'allhands',
+        'ipAddress': '198.51.100.7',
+        'error': 'invalid_user_credentials',
+        'details': {'username': 'ann@acme.org'},
+    } | fields
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_that_fails_inside_keycloak_is_recorded_for_the_account(
+    team, keycloak
+):
+    # Arrange: Ann types a wrong password on Keycloak's own sign-in page.
+    ann = _member_with_the_org_selected(team)
+    failure = _keycloak_event(userId=str(ann.id))
+    keycloak.events.append(failure)
+
+    # Act
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+
+    # Assert: the event has Keycloak's own ID, time and address.
+    (event,) = _events(team)
+    occurred_at = datetime.fromisoformat(event.pop('occurred_at'))
+    assert occurred_at == datetime.fromtimestamp(failure['time'] / 1000, UTC)
+    assert event == {
+        'event_id': failure['id'],
+        'action': 'auth.login.failed',
+        'category': 'auth',
+        'outcome': 'failure',
+        'actor_type': 'anonymous',
+        'actor_user_id': None,
+        'actor_email': None,
+        'actor_role': None,
+        'auth_method': None,
+        'target_type': 'user',
+        'target_id': str(ann.id),
+        'target_name': 'ann@acme.org',
+        'changes': [],
+        'metadata': {
+            'identity_provider': 'keycloak',
+            'reason': 'invalid_user_credentials',
+        },
+        'ip': '198.51.100.7',
+        'user_agent': None,
+        'request_id': None,
+        'source': 'keycloak',
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_keycloak_failure_for_an_unknown_user_belongs_to_no_org(team, keycloak):
+    # Arrange: Keycloak names no account, only the username that was typed.
+    keycloak.events.append(
+        _keycloak_event(error='user_not_found', details={'username': 'nobody@acme.org'})
+    )
+
+    # Act
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+
+    # Assert: no org lists the event, and it names what was typed.
+    assert _events(team) == []
+    (stored,) = await _stored_org_events(team, None)
+    assert (stored.target_id, stored.target_name, stored.event_metadata) == (
+        None,
+        'nobody@acme.org',
+        {'identity_provider': 'keycloak', 'reason': 'user_not_found'},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_keycloak_failure_that_is_read_twice_is_recorded_once(
+    team, keycloak, audit_stream
+):
+    # Arrange
+    ann = _member_with_the_org_selected(team)
+    keycloak.events.append(_keycloak_event(userId=str(ann.id)))
+
+    # Act: the second read gets the same event from Keycloak again.
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+
+    # Assert: one event in the Audit Log and one line on the audit stream.
+    assert len(_events(team)) == 1
+    assert len([line for line in audit_stream.records if line.name == 'audit']) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_sign_in_that_succeeds_inside_keycloak_is_not_recorded(team, keycloak):
+    # Arrange: the app records a successful sign-in itself, when Ann comes back.
+    ann = _member_with_the_org_selected(team)
+    keycloak.events.append(
+        _keycloak_event(type='LOGIN', userId=str(ann.id), error=None)
+    )
+
+    # Act
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+
+    # Assert
+    assert _events(team) == []
+
+
+@pytest.mark.asyncio
+async def test_a_read_starts_just_before_the_newest_keycloak_failure_recorded(
+    team, keycloak
+):
+    # Arrange
+    failure = _keycloak_event()
+    keycloak.events.append(failure)
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+
+    # Act
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+
+    # Assert: the first read goes back a week, the next one a minute.
+    first, second = (query['dateFrom'] for query in keycloak.queries)
+    week_ago = (datetime.now(UTC) - timedelta(days=7)).timestamp() * 1000
+    assert first == pytest.approx(week_ago, abs=60_000)
+    assert second == failure['time'] - 60_000
+
+
+@pytest.mark.asyncio
+async def test_keycloak_failures_beyond_one_page_are_all_recorded(
+    team, keycloak, monkeypatch
+):
+    # Arrange: three failures, which Keycloak serves two to a page.
+    monkeypatch.setattr(keycloak_sign_in_events, 'PAGE_SIZE', 2)
+    keycloak.events.extend(
+        _keycloak_event(minutes_ago, details={'username': f'{name}@acme.org'})
+        for minutes_ago, name in ((3, 'first'), (2, 'second'), (1, 'third'))
+    )
+
+    # Act
+    await keycloak_sign_in_events.sync_keycloak_sign_in_failures()
+
+    # Assert: the oldest is recorded first.
+    stored = await _stored_org_events(team, None)
+    assert [event.target_name for event in stored] == [
+        'first@acme.org',
+        'second@acme.org',
+        'third@acme.org',
+    ]
 
 
 @pytest.mark.asyncio
