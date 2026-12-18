@@ -147,10 +147,6 @@ async def principal(
         return SaasSecretsStore(user_id, JWT, effective_org_id=effective_org_id)
 
     monkeypatch.setattr(SaasSecretsStore, 'get_instance', secrets_store)
-    # The system-managed key is provisioned separately; it is never handed out.
-    monkeypatch.setattr(
-        SaasUserAuth, '_get_openhands_api_key', AsyncMock(return_value='fake-oh-key')
-    )
     monkeypatch.setattr(service_routes, 'AUTOMATIONS_SERVICE_KEY', SERVICE_KEY)
     monkeypatch.setattr(service_routes, 'sandbox_secret_lookup_url', lambda: LOOKUP_URL)
 

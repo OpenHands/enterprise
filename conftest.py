@@ -19,7 +19,7 @@ import warnings
 import freezegun
 import pytest
 from tree_sitter_language_pack import Error as TreeSitterError
-from tree_sitter_language_pack import clean_cache, get_parser
+from tree_sitter_language_pack import Pack
 
 from tests import postgres_testdb
 
@@ -46,12 +46,13 @@ def _prewarm_tree_sitter_cache(attempts: int = 5) -> None:
     line 2 column 1") and is then served from the cache on every later call,
     so each retry has to clear the cache first.
     """
+    pack = Pack.new()
     for attempt in range(1, attempts + 1):
         try:
-            get_parser('python')
+            pack.parser('python')
             return
         except TreeSitterError as e:
-            clean_cache()
+            pack.clean_cache()
             if attempt == attempts:
                 warnings.warn(
                     f'Could not fetch tree-sitter parsers after {attempts} attempts: {e}',
