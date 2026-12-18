@@ -69,6 +69,10 @@ from openhands.app_server.sandbox.sandbox_store import (
 )
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from storage.org_observability import (
+    OtlpObservabilityBackend,
+    dump_org_observability,
+)
 
 NAMESPACE = 'openhands-sandboxes'
 POOL = 'openhands-agent-server'
@@ -1122,3 +1126,67 @@ async def test_start_persists_credential_organization(k8s, db_session):
     stored = await db_session.get(StoredSandbox, sandbox.id)
     assert stored.credential_org_id == org_id
     assert sandbox.credential_org_id == org_id
+
+
+ORG_OTLP = OtlpObservabilityBackend(
+    endpoint='https://otel.acme.example/v1/traces',
+    headers={'Authorization': SecretStr('Bearer acme')},
+)
+
+
+@pytest.mark.asyncio
+async def test_start_sends_the_org_tracing_backend_instead_of_the_deployment_one(
+    k8s, db_session, create_org, monkeypatch
+):
+    monkeypatch.setenv('LMNR_PROJECT_API_KEY', 'deployment-key')
+    org = create_org(observability_config=dump_org_observability(ORG_OTLP))
+    context = _user_context(OWNER_ID)
+    context.get_effective_org_id = AsyncMock(return_value=org.id)
+    agent_server = FakeAgentServer()
+
+    await _service(
+        db_session, k8s, user_context=context, httpx_client=agent_server
+    ).start_sandbox()
+
+    env = agent_server.init_post_bodies[0]['env']
+    assert env['LMNR_PROJECT_API_KEY'] == ''
+    assert env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] == ORG_OTLP.endpoint
+
+
+@pytest.mark.asyncio
+async def test_start_keeps_the_deployment_backend_for_an_org_without_one(
+    k8s, db_session, create_org, monkeypatch
+):
+    monkeypatch.setenv('LMNR_PROJECT_API_KEY', 'deployment-key')
+    org = create_org()
+    context = _user_context(OWNER_ID)
+    context.get_effective_org_id = AsyncMock(return_value=org.id)
+    agent_server = FakeAgentServer()
+
+    await _service(
+        db_session, k8s, user_context=context, httpx_client=agent_server
+    ).start_sandbox()
+
+    env = agent_server.init_post_bodies[0]['env']
+    assert env['LMNR_PROJECT_API_KEY'] == 'deployment-key'
+    assert 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT' not in env
+
+
+@pytest.mark.asyncio
+async def test_resume_sends_the_org_tracing_backend_again(
+    k8s, db_session, store, create_org
+):
+    """A resumed sandbox is a new dormant pod: its init must carry the org backend."""
+    org = create_org(observability_config=dump_org_observability(ORG_OTLP))
+    stored = _stored()
+    stored.credential_org_id = org.id
+    await store(stored)
+    k8s.add_claim(ready=SUSPENDED)
+    agent_server = FakeAgentServer()
+
+    assert await _service(db_session, k8s, httpx_client=agent_server).resume_sandbox(
+        CLAIM_NAME
+    )
+
+    env = agent_server.init_post_bodies[0]['env']
+    assert env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] == ORG_OTLP.endpoint

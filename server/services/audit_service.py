@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 
 CATEGORY_SECRET = 'secret'
 TARGET_ORG_SECRET = 'org_secret'
+TARGET_ORG_OBSERVABILITY = 'org_observability'
 CATEGORY_PROXY = 'proxy'
 TARGET_PROXY_ALLOWLIST_ENTRY = 'proxy_allowlist_entry'
 CATEGORY_INSTANCE = 'instance'
@@ -111,6 +112,9 @@ ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
 ORG_SECRET_VALUE_REPLACED = 'org.secret.value_replaced'
 ORG_SECRET_DELETED = 'org.secret.deleted'
+
+ORG_OBSERVABILITY_UPDATED = 'org.observability.updated'
+ORG_OBSERVABILITY_CLEARED = 'org.observability.cleared'
 
 PROXY_ALLOWLIST_CREATED = 'instance.proxy_allowlist.created'
 PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
@@ -204,6 +208,10 @@ INTEGRATION_WEBHOOK_REMOVED = 'integration.webhook.removed'
 # any other field is recorded by name only.
 _VALUE_FIELDS: dict[str, frozenset[str]] = {
     TARGET_ORG_SECRET: frozenset({'name', 'value_version', 'delivery', 'proxy_hosts'}),
+    # Credentials (the Laminar key, OTLP header values) are recorded by name only.
+    TARGET_ORG_OBSERVABILITY: frozenset(
+        {'kind', 'base_url', 'force_http', 'endpoint', 'protocol'}
+    ),
     TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
         {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
     ),

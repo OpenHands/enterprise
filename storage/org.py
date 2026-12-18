@@ -140,6 +140,12 @@ class Org(Base):
     mcp_servers: Mapped[dict[str, Any] | None] = mapped_column(
         EncryptedJSON, nullable=True
     )
+    # The org's own tracing backend, Laminar or OTLP (see
+    # ``storage.org_observability``). Encrypted because it carries the
+    # backend's credentials inline. NULL uses the deployment's backend.
+    observability_config: Mapped[dict[str, Any] | None] = mapped_column(
+        EncryptedJSON, nullable=True
+    )
     # Org-scoped Model Routers (SDK meta-profiles). Envelope is
     # ``{profiles: {<name>: MetaProfile}, active: <name> | null,
     # run_at_conversation_start: bool}`` (see OrgMetaProfiles). Plain JSON: a

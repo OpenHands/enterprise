@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from posixpath import dirname
 from typing import Any, AsyncGenerator, ClassVar
+from uuid import UUID
 
 import aiohttp
 import base62
@@ -37,6 +38,7 @@ from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxServiceInjector,
     ProviderOutcome,
 )
+from openhands.app_server.sandbox.org_observability_env import apply_org_observability
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -568,7 +570,11 @@ class K8sAgentSandboxService(ManagedSandboxService):
             self.db_session.add(stored_sandbox)
             await self.db_session.flush()
             await self._initialize_agent_server(
-                sandbox_name, sandbox_spec, session_api_key, extra_env=extra_env
+                sandbox_name,
+                sandbox_spec,
+                session_api_key,
+                credential_org_id,
+                extra_env=extra_env,
             )
         except BaseException:
             # Init is never retried: a pod that took a half-finished init is
@@ -605,6 +611,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
         sandbox_name: str,
         sandbox_spec: K8sAgentSandboxSpecInfo,
         session_api_key: str,
+        credential_org_id: UUID | None,
         allow_initialized: bool = False,
         extra_env: dict[str, str] | None = None,
     ) -> None:
@@ -622,6 +629,9 @@ class K8sAgentSandboxService(ManagedSandboxService):
         try:
             body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
             await apply_public_skill_policy(body['env'], self.db_session)
+            await apply_org_observability(
+                body['env'], credential_org_id, self.db_session
+            )
             response = await self.httpx_client.post(
                 f'{agent_server_url}/api/init',
                 json=body,
@@ -775,6 +785,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
             sandbox_name,
             await self._get_spec(stored_sandbox.sandbox_spec_id),
             session_api_key,
+            stored_sandbox.credential_org_id,
             allow_initialized=True,
         )
         return ProviderOutcome.CHANGED
