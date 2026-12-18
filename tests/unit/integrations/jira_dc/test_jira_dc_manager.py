@@ -1266,6 +1266,38 @@ class TestReceiveMessage:
         assert "haven't created an OpenHands account" not in sent_msg
 
     @pytest.mark.asyncio
+    async def test_receive_message_auth_provider_account_not_linked_sends_link_message(
+        self,
+        jira_dc_manager,
+        mock_token_manager,
+        sample_comment_webhook_payload,
+        sample_jira_dc_workspace,
+    ):
+        """An account known through a Jira DC auth provider login is asked to
+        link it, even when the Jira email matches no account."""
+        jira_dc_manager.integration_store.get_workspace_by_name.return_value = (
+            sample_jira_dc_workspace
+        )
+        jira_dc_manager.authenticate_user = AsyncMock(return_value=(None, None))
+        jira_dc_manager._send_error_comment = AsyncMock()
+        mock_token_manager.get_user_id_from_user_email.return_value = None
+
+        message = Message(
+            source=SourceType.JIRA_DC,
+            message={'payload': sample_comment_webhook_payload},
+        )
+        with patch(
+            'integrations.jira_dc.jira_dc_manager.find_user_id_by_jira_dc_key',
+            AsyncMock(return_value='kc-user-123'),
+        ):
+            await jira_dc_manager.receive_message(message)
+
+        jira_dc_manager._send_error_comment.assert_called_once()
+        sent_msg = jira_dc_manager._send_error_comment.call_args.args[1]
+        assert 'linked' in sent_msg.lower()
+        assert "haven't created an OpenHands account" not in sent_msg
+
+    @pytest.mark.asyncio
     async def test_receive_message_get_issue_details_failed(
         self,
         jira_dc_manager,
