@@ -20,6 +20,10 @@ import { useSelectedOrganizationId } from "#/context/use-selected-organization";
 import { usePermission } from "#/hooks/organizations/use-permissions";
 import { useSecretProxyAvailability } from "#/hooks/query/use-secret-proxy-availability";
 import { SecretDeliverySettings } from "#/api/secrets-service.types";
+import {
+  isSecretNameValid,
+  SECRET_NAME_PATTERN_SOURCE,
+} from "#/utils/secret-name-validation";
 
 const PROXY_HOSTS_EXAMPLE = "api.example.com, *.example.org";
 
@@ -82,6 +86,14 @@ export function SecretForm({
   const [isProxyDelivery, setIsProxyDelivery] = React.useState(
     !!initialProxyHosts?.length,
   );
+  const [name, setName] = React.useState(
+    mode === "edit" && selectedSecret ? selectedSecret : (initialName ?? ""),
+  );
+  const nameRuleId = React.useId();
+  const secretNameRule = t(I18nKey.SETTINGS$SECRET_NAME_PATTERN_TITLE);
+  // A locked prefill comes from the org MCP listing, whose own rule allows a
+  // leading underscore: validate only names the user can edit.
+  const isNameInvalid = !lockName && name !== "" && !isSecretNameValid(name);
 
   const selectedSecretObj =
     mode === "edit" && selectedSecret
@@ -173,6 +185,10 @@ export function SecretForm({
     if (name) {
       setError(null);
 
+      if (!lockName && !isSecretNameValid(name)) {
+        return;
+      }
+
       const isNameAlreadyUsed = secrets?.some(
         (secret) => secret.name === name && secret.name !== selectedSecret,
       );
@@ -242,15 +258,28 @@ export function SecretForm({
         label="Name"
         className="w-full max-w-[350px]"
         required
-        defaultValue={
-          mode === "edit" && selectedSecret
-            ? selectedSecret
-            : (initialName ?? "")
-        }
+        value={name}
+        onChange={setName}
         placeholder={t("SECRETS$API_KEY_EXAMPLE")}
-        pattern="^\S*$"
+        pattern={lockName ? undefined : SECRET_NAME_PATTERN_SOURCE}
+        title={lockName ? undefined : secretNameRule}
+        ariaDescribedBy={lockName ? undefined : nameRuleId}
+        ariaInvalid={isNameInvalid}
+        inputClassName={isNameInvalid ? "border-danger" : undefined}
         isReadOnly={lockName}
       />
+      {!lockName && (
+        <p
+          id={nameRuleId}
+          data-testid="name-input-rule"
+          className={cn(
+            "text-xs -mt-4",
+            isNameInvalid ? "text-danger" : "text-muted",
+          )}
+        >
+          {secretNameRule}
+        </p>
+      )}
       {error && <p className="text-red-500 text-sm">{error}</p>}
 
       <label className="flex flex-col gap-2.5 w-full max-w-[680px]">
@@ -366,7 +395,12 @@ export function SecretForm({
         >
           {t(I18nKey.BUTTON$CANCEL)}
         </BrandButton>
-        <BrandButton testId="submit-button" type="submit" variant="primary">
+        <BrandButton
+          testId="submit-button"
+          type="submit"
+          variant="primary"
+          isDisabled={isNameInvalid}
+        >
           {mode === "add" && t("SECRETS$ADD_SECRET")}
           {mode === "edit" && t("SECRETS$EDIT_SECRET")}
         </BrandButton>
