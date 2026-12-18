@@ -430,7 +430,6 @@ async def search_custom_secrets(
     Retrieves the names and descriptions of custom secrets for the authenticated user.
     Results are paginated and can be filtered by name.
 
-    In SaaS mode, includes the system-generated OPENHANDS_API_KEY which cannot be deleted.
     In SaaS mode, also includes org-shared secrets (scope=organization), with suffix
     deduplication applied so that a personal secret and an org-shared secret with the
     same base name are both listed as distinct entries.
@@ -457,24 +456,6 @@ async def search_custom_secrets(
             org_store = await OrgSecretsStore.get_instance(effective_org_id)
             shared_items = await org_store.list_shared()
 
-        # Also include OPENHANDS_API_KEY (system-generated, personal scope).
-        # It is not a stored custom secret, so flag it as system-managed:
-        # the personal update/delete endpoints cannot act on it.
-        system_managed_names: set[str] = set()
-        if user_secrets and user_secrets.custom_secrets:
-            personal_names = {name for name, _ in personal_items}
-            if 'OPENHANDS_API_KEY' in user_secrets.custom_secrets:
-                if 'OPENHANDS_API_KEY' not in personal_names:
-                    personal_items.append(
-                        (
-                            'OPENHANDS_API_KEY',
-                            user_secrets.custom_secrets[
-                                'OPENHANDS_API_KEY'
-                            ].description,
-                        )
-                    )
-                    system_managed_names.add('OPENHANDS_API_KEY')
-
         # Merge personal + shared with suffix dedup.
         # Personal secrets win the bare name; org-shared secrets that
         # collide get ``_2``, ``_3``, … appended (display-only).
@@ -491,7 +472,6 @@ async def search_custom_secrets(
                     name=effective_name,
                     description=desc,
                     scope=CustomSecretScope.PERSONAL,
-                    system_managed=name in system_managed_names,
                     delivery=SecretDelivery.PROXY
                     if is_proxy
                     else SecretDelivery.DIRECT,

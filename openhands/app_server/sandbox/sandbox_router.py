@@ -236,6 +236,7 @@ async def start_sandbox_with_agent_profile(
         spec_id=user.active_agent_profile_sandbox_spec_id,
         grouping_strategy=user.active_agent_profile_sandbox_grouping_strategy,
         profile_id=launched,
+        permission_level=user.active_agent_profile_sandbox_permission_level,
     )
     shared = (
         request.allow_shared_sandbox
@@ -318,15 +319,55 @@ async def resume_sandbox(
 
     Idempotent: a sandbox that is already STARTING or RUNNING returns 200
     without calling the runtime resume endpoint and without returning or
-    rotating its session key.
+    rotating its session key, and without waiting for anything.
+
+    A request that replaced a Remote Runtime API pod answers once the new
+    pod's credentials and LLM profiles are restored, or after ``_RESUME_RESTORE_WAIT_SECONDS``,
+    whichever is first; the restoration goes on either way.
     """
-    await resume_sandbox_for_user(sandbox_id, user_context, sandbox_service, db_session)
+    restore_task, pod_replaced = await _resume_and_schedule_restore(
+        sandbox_id, user_context, sandbox_service, db_session
+    )
+    if pod_replaced and restore_task is not None:
+        await _join_restore(sandbox_id, restore_task)
     return Success()
+
+
+# Below the common 60 second idle timeout of ingress proxies, so a slow pod
+# start still gets the 200 it got before this wait existed.
+_RESUME_RESTORE_WAIT_SECONDS = 45.0
+
+
+async def _join_restore(sandbox_id: str, restore_task: asyncio.Task[None]) -> None:
+    """Wait, bounded, for the restoration a pod-changing resume started.
+
+    Shielded: the timeout or a client disconnect stops only the wait, never
+    the restoration itself.
+    """
+    try:
+        await asyncio.wait_for(
+            asyncio.shield(restore_task), timeout=_RESUME_RESTORE_WAIT_SECONDS
+        )
+    except TimeoutError:
+        _logger.warning(
+            'sandbox_resume:restore_still_running',
+            extra={
+                'sandbox_id': sandbox_id,
+                'waited_seconds': _RESUME_RESTORE_WAIT_SECONDS,
+            },
+        )
+
+
+_pending_restores: set[asyncio.Task[None]] = set()
 
 
 class _ResumeOptions(TypedDict, total=False):
     resumer_user_id: str | None
     pod_changed: bool
+
+
+class _ScheduledResumeOptions(_ResumeOptions, total=False):
+    reseed_profiles: bool
 
 
 class _LegacyResumer(Protocol):
@@ -343,15 +384,31 @@ async def resume_sandbox_for_user(
 ) -> asyncio.Task[None] | None:
     """Resume and commit rotated credentials, returning the restoration task.
 
-    HTTP callers can return immediately; callers delivering a message can wait
-    for credential bindings and conversation hydration before sending it.
+    Callers delivering a message can wait for credential bindings and
+    conversation hydration before sending it.
     """
+    restore_task, _ = await _resume_and_schedule_restore(
+        sandbox_id, user_context, sandbox_service, db_session
+    )
+    return restore_task
+
+
+async def _resume_and_schedule_restore(
+    sandbox_id: str,
+    user_context: UserContext,
+    sandbox_service: SandboxService,
+    db_session: AsyncSession,
+) -> tuple[asyncio.Task[None] | None, bool]:
+    """``resume_sandbox_for_user``, also saying whether this call verifiably
+    replaced the pod: only the Remote Runtime API backend reads the runtime to
+    decide ``RESUMED``; the default reports any success as ``RESUMED``."""
     outcome = await _resume_with_outcome(sandbox_service, sandbox_id)
     if outcome == SandboxResumeOutcome.NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
     await db_session.commit()
     pod_changed = outcome != SandboxResumeOutcome.ALREADY_ACTIVE
+    pod_replaced = pod_changed and _replaces_pod_on_resume(sandbox_service)
     if pod_changed:
         # A resumed sandbox runs on a new pod: its relay lease must not
         # outlive the old one, whoever resumed it (OHE-4328). A no-op resume
@@ -363,14 +420,16 @@ async def resume_sandbox_for_user(
         # Who resumed matters only to a brokered GitLab sandbox whose pod
         # changed (OHE-4328); otherwise, with the beta off, the restore is
         # called exactly as before.
-        resume_options: _ResumeOptions = {}
+        resume_options: _ScheduledResumeOptions = {}
         if not pod_changed:
             # Nothing to re-check or mint: the running pod keeps its lease.
             resume_options['pod_changed'] = False
         elif _gitlab_relay_enabled():
             resume_options['resumer_user_id'] = await user_context.get_user_id()
+        if pod_replaced:
+            resume_options['reseed_profiles'] = True
         # Restore even without a saved identity: the default one is applied.
-        return asyncio.create_task(
+        restore_task = asyncio.create_task(
             _restore_git_user_settings_after_resume(
                 sandbox_id,
                 user_info.git_user_name,
@@ -378,6 +437,11 @@ async def resume_sandbox_for_user(
                 **resume_options,
             )
         )
+        # The loop holds tasks weakly; one that outlives its request must not
+        # be collected half way.
+        _pending_restores.add(restore_task)
+        restore_task.add_done_callback(_pending_restores.discard)
+        return restore_task, pod_replaced
     except Exception:
         _logger.warning(
             'Failed to load Git identity after resuming sandbox %s',
@@ -385,7 +449,18 @@ async def resume_sandbox_for_user(
             exc_info=True,
         )
 
-    return None
+    return None, pod_replaced
+
+
+def _replaces_pod_on_resume(sandbox_service: object) -> bool:
+    """Whether a ``RESUMED`` from this backend means a new pod with an empty
+    ``$HOME``: the Remote Runtime API backend, which decides it from the
+    runtime state."""
+    from openhands.app_server.sandbox.remote_sandbox_service import (
+        RemoteSandboxService,
+    )
+
+    return isinstance(sandbox_service, RemoteSandboxService)
 
 
 def _gitlab_relay_enabled() -> bool:
@@ -452,6 +527,7 @@ async def _restore_git_user_settings_after_resume(
     git_user_email: str | None,
     resumer_user_id: str | None = None,
     pod_changed: bool = True,
+    reseed_profiles: bool = False,
 ) -> None:
     """Restore Git identity and credentials after the sandbox's ephemeral home
     is recreated.
@@ -461,8 +537,11 @@ async def _restore_git_user_settings_after_resume(
 
     Also re-sends the Codex credential bindings the resumed agent server waits
     for before it hydrates those conversations, then re-applies the owner's org
-    verification floor. The floor and the Git restore are separate best-effort
-    steps: neither one's failure skips the other.
+    verification floor. With ``reseed_profiles`` (a verified Remote Runtime API
+    pod replacement), the owner's saved LLM profiles are mirrored back into
+    the recreated profile store after the Git restore.
+    The floor, the Git restore and the profiles are separate best-effort
+    steps: no one's failure skips another.
     """
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
@@ -491,22 +570,33 @@ async def _restore_git_user_settings_after_resume(
                 httpx_client,
                 sandbox_service._get_agent_server_url(sandbox),
             )
-
-            workspace = AsyncRemoteWorkspace(
-                host=sandbox_service._get_agent_server_url(sandbox),
-                api_key=sandbox.session_api_key,
-                working_dir=sandbox_spec.working_dir,
-            )
-            await configure_git_user_settings(
-                workspace,
-                git_user_name,
-                git_user_email,
-            )
-            await _restore_git_credentials(
-                sandbox,
-                workspace,
-                **_resumer_options(resumer_user_id, pod_changed),
-            )
+            try:
+                workspace = AsyncRemoteWorkspace(
+                    host=sandbox_service._get_agent_server_url(sandbox),
+                    api_key=sandbox.session_api_key,
+                    working_dir=sandbox_spec.working_dir,
+                )
+                await configure_git_user_settings(
+                    workspace,
+                    git_user_name,
+                    git_user_email,
+                )
+                await _restore_git_credentials(
+                    sandbox,
+                    workspace,
+                    **_resumer_options(resumer_user_id, pod_changed),
+                )
+            except Exception:
+                _logger.warning(
+                    'Failed to restore Git identity after resuming sandbox %s',
+                    sandbox_id,
+                    exc_info=True,
+                )
+            if reseed_profiles:
+                # Last, so slow profile requests never delay the Git helpers or
+                # a GitLab lease. Only after a verified pod replacement: a
+                # surviving profile store would only be re-pruned.
+                await _restore_llm_profiles(sandbox)
     except Exception:
         _logger.warning(
             'Failed to restore Git identity after resuming sandbox %s',
@@ -552,6 +642,39 @@ async def _restore_git_credentials(
         _logger.warning(
             'Failed to restore git credentials after resuming sandbox %s',
             sandbox.id,
+            exc_info=True,
+        )
+
+
+async def _restore_llm_profiles(sandbox: SandboxInfo) -> None:
+    """Mirror the owner's saved LLM profiles into a resumed sandbox.
+
+    The profile store lives under the ephemeral home, so a resumed pod starts
+    with none, and sub-agents with ``model: <profile>``, ``switch_llm`` and
+    fallback profiles cannot resolve one. Seeded the way a conversation start
+    seeds them, on the owner's behalf in the sandbox's credential org (never
+    the resumer's), with the sandbox's current session key. Its own step and
+    its own owner context: a failure is logged and never falls back to
+    sending credentials any other way.
+    """
+    if not sandbox.created_by_user_id or not sandbox.session_api_key:
+        return
+    # Imported lazily: see _reactivate_codex_credential_bindings.
+    from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
+        LiveStatusAppConversationService,
+    )
+
+    try:
+        user_context = await _get_user_context(sandbox)
+        state = InjectorState()
+        setattr(state, USER_CONTEXT_ATTR, user_context)
+        async with get_app_conversation_service(state) as service:
+            if isinstance(service, LiveStatusAppConversationService):
+                await service.restore_llm_profiles_after_resume(sandbox)
+    except Exception:
+        _logger.warning(
+            'llm_profiles:resume_restore_failed',
+            extra={'sandbox_id': sandbox.id},
             exc_info=True,
         )
 

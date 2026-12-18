@@ -2145,10 +2145,10 @@ class TestKeycloakCallbackRecaptcha:
             assert 'recaptcha_blocked=true' in result.headers['location']
 
     @pytest.mark.asyncio
-    async def test_login_extracts_ip_from_x_forwarded_for(
+    async def test_login_ignores_x_forwarded_for(
         self, mock_request, mock_background_tasks, create_keycloak_user_info
     ):
-        """Test that IP is extracted from X-Forwarded-For header when present."""
+        """Test that X-Forwarded-For does not change the IP sent to reCAPTCHA."""
         # Arrange
         state_data = {
             'redirect_url': 'https://example.com',
@@ -2158,8 +2158,9 @@ class TestKeycloakCallbackRecaptcha:
             json.dumps(state_data).encode()
         ).decode()
 
-        mock_request.headers = {'X-Forwarded-For': '192.168.1.1, 10.0.0.1'}
-        mock_request.client = None
+        mock_request.headers = {'X-Forwarded-For': '203.0.113.99'}
+        mock_request.client = MagicMock()
+        mock_request.client.host = '198.51.100.9'
 
         mock_assessment_result = MagicMock()
         mock_assessment_result.allowed = True
@@ -2238,7 +2239,7 @@ class TestKeycloakCallbackRecaptcha:
 
             # Assert
             call_args = mock_recaptcha_service.create_assessment.call_args
-            assert call_args[1]['user_ip'] == '192.168.1.1'
+            assert call_args[1]['user_ip'] == '198.51.100.9'
 
     @pytest.mark.asyncio
     async def test_login_uses_client_host_when_x_forwarded_for_missing(

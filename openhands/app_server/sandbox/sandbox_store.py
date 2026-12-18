@@ -163,6 +163,9 @@ class StoredSandbox(Base):
     callback_key_hash: Mapped[str | None] = mapped_column(
         String, nullable=True, index=True
     )
+    # Access level of the credentials the sandbox holds (``api_keys.token_role``
+    # names). Fixed at start. NULL is full access, which every earlier sandbox has.
+    sandbox_permission_level: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UtcDateTime, server_default=func.now(), index=True
     )

@@ -498,11 +498,6 @@ async def keycloak_callback(
         user_ip = request.client.host if request.client else 'unknown'
         user_agent = request.headers.get('User-Agent', '')
 
-        # Handle X-Forwarded-For for proxied requests
-        forwarded_for = request.headers.get('X-Forwarded-For')
-        if forwarded_for:
-            user_ip = forwarded_for.split(',')[0].strip()
-
         try:
             result = recaptcha_service.create_assessment(
                 token=recaptcha_token,
