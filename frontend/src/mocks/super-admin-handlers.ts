@@ -116,6 +116,8 @@ const MOCK_INSTANCE_SETTINGS: InstanceSettings = {
 
 let instanceSettings = { ...MOCK_INSTANCE_SETTINGS };
 
+let featureFlags: Record<string, boolean> = {};
+
 const MOCK_NO_LICENSE: ConfiguredLicense = {
   source: null,
   kind: null,
@@ -335,6 +337,7 @@ export const resetSuperAdminMockState = () => {
   adminUsers = [...MOCK_ADMIN_USERS];
   freshSaAdminApplied = false;
   instanceSettings = { ...MOCK_INSTANCE_SETTINGS };
+  featureFlags = {};
   configuredLicense = { ...MOCK_NO_LICENSE };
   setupState = { ...MOCK_SETUP_STATE };
 };
@@ -784,6 +787,30 @@ export const SUPER_ADMIN_HANDLERS = [
     const body = (await request.json()) as Partial<InstanceSettings>;
     instanceSettings = { ...instanceSettings, ...body };
     return HttpResponse.json(instanceSettings);
+  }),
+
+  http.post("/api/admin/feature-flags", async ({ request }) => {
+    const flag = (await request.json()) as {
+      key: string;
+      description?: string;
+      enabled: boolean;
+    };
+    featureFlags[flag.key] = flag.enabled;
+    return HttpResponse.json({
+      key: flag.key,
+      description: flag.description ?? null,
+      enabled: flag.enabled,
+    });
+  }),
+
+  http.patch("/api/admin/feature-flags/:key", async ({ params, request }) => {
+    const key = String(params.key);
+    if (!(key in featureFlags)) {
+      return HttpResponse.json({ detail: "Flag not found" }, { status: 404 });
+    }
+    const { enabled } = (await request.json()) as { enabled: boolean };
+    featureFlags[key] = enabled;
+    return HttpResponse.json({ key, description: null, enabled });
   }),
 
   http.get("/api/admin/setup-state", () =>

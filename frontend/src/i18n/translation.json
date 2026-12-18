@@ -42244,6 +42244,23 @@
     "uk": "Worklogs",
     "ca": "Worklogs"
   },
+  "LICENSE$FEATURE_FACTORY_DASHBOARDS": {
+    "en": "Factory dashboards",
+    "ja": "Factory dashboards",
+    "zh-CN": "Factory dashboards",
+    "zh-TW": "Factory dashboards",
+    "ko-KR": "Factory dashboards",
+    "no": "Factory dashboards",
+    "it": "Factory dashboards",
+    "pt": "Factory dashboards",
+    "es": "Factory dashboards",
+    "ar": "Factory dashboards",
+    "fr": "Factory dashboards",
+    "tr": "Factory dashboards",
+    "de": "Factory dashboards",
+    "uk": "Factory dashboards",
+    "ca": "Factory dashboards"
+  },
   "LICENSE$LIMIT_USERS": {
     "en": "Users",
     "ja": "ユーザー",

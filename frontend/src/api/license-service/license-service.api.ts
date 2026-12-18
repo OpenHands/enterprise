@@ -59,7 +59,11 @@ export interface ConfiguredLicense {
   // What the license grants. Null unless the license is valid.
   type: string | null;
   license_ends_at: string | null;
-  features: { sso: boolean; worklogs: boolean } | null;
+  features: {
+    sso: boolean;
+    worklogs: boolean;
+    factory_dashboards: boolean;
+  } | null;
   limits: LicenseLimits | null;
 }
 

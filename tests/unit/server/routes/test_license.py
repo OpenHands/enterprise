@@ -118,7 +118,11 @@ async def test_status_is_disabled_while_enforcement_is_off(monkeypatch, signer, 
     assert body['reason'] is None
     assert body['type'] is None
     assert body['license_ends_at'] is None
-    assert body['features'] == {'sso': True, 'worklogs': True}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': True,
+        'factory_dashboards': True,
+    }
 
 
 async def test_status_for_a_license_that_never_expires(monkeypatch, signer):
@@ -247,7 +251,26 @@ async def test_status_reports_the_worklogs_feature(monkeypatch, signer):
 
     body = await _get_status(monkeypatch, service)
 
-    assert body['features'] == {'sso': False, 'worklogs': True}
+    assert body['features'] == {
+        'sso': False,
+        'worklogs': True,
+        'factory_dashboards': False,
+    }
+
+
+async def test_status_reports_the_factory_dashboards_feature(monkeypatch, signer):
+    service = _service(
+        signer, valid_payload(features={'sso': False, 'factory_dashboards': True})
+    )
+    await service.check_now()
+
+    body = await _get_status(monkeypatch, service)
+
+    assert body['features'] == {
+        'sso': False,
+        'worklogs': False,
+        'factory_dashboards': True,
+    }
 
 
 async def test_status_reports_the_sso_feature(monkeypatch, signer):
@@ -256,7 +279,11 @@ async def test_status_reports_the_sso_feature(monkeypatch, signer):
 
     body = await _get_status(monkeypatch, service)
 
-    assert body['features'] == {'sso': False, 'worklogs': False}
+    assert body['features'] == {
+        'sso': False,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
 
 
 async def test_status_allows_every_feature_while_enforcement_is_off(
@@ -266,7 +293,11 @@ async def test_status_allows_every_feature_while_enforcement_is_off(
         monkeypatch, _service(signer, None, enforcement_enabled=False)
     )
 
-    assert body['features'] == {'sso': True, 'worklogs': True}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': True,
+        'factory_dashboards': True,
+    }
 
 
 @pytest.fixture
@@ -633,7 +664,11 @@ async def test_the_license_lists_its_last_check_and_what_it_grants(
     assert body['last_check_succeeded'] is True
     assert body['type'] == 'trial'
     assert body['license_ends_at'].startswith('2026-11-11T12:00:00')
-    assert body['features'] == {'sso': True, 'worklogs': False}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
     assert body['limits'] == {
         'users': 10,
         'orgs': None,
@@ -687,7 +722,11 @@ async def test_a_failed_refresh_reports_the_failure_and_keeps_the_last_answer(
     assert response.status_code == 200
     assert body['last_check_succeeded'] is False
     assert body['last_checked_at'] is not None
-    assert body['features'] == {'sso': True, 'worklogs': False}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
 
 
 @pytest.mark.usefixtures('super_admin')
@@ -886,7 +925,11 @@ async def test_refresh_reports_a_check_the_database_could_not_save(
     assert body['last_checked_at'].startswith('2026-11-01T12:00:00')
     assert body['last_check_succeeded'] is True
     assert body['last_check_recorded'] is False
-    assert body['features'] == {'sso': True, 'worklogs': False}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
 
 
 @pytest.mark.usefixtures('super_admin')
