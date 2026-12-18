@@ -1,8 +1,10 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { Lock } from "lucide-react";
+import { AuditEventExportMenu } from "#/components/features/audit-log/audit-event-export-menu";
 import { AuditEventFilterBar } from "#/components/features/audit-log/audit-event-filter-bar";
 import { AuditEventList } from "#/components/features/audit-log/audit-event-list";
+import { useSelectedOrganizationId } from "#/context/use-selected-organization";
 import {
   useAuditEvents,
   useAuditLogRetention,
@@ -85,20 +87,26 @@ function AuditLogEvents() {
 export default function AuditLogScreen() {
   const { t } = useTranslation();
   const { data: me } = useMe();
+  const { organizationId } = useSelectedOrganizationId();
   // `/me` permissions are what the backend enforces.
   const hasNoAccess = !!me && !me.permissions?.includes("view_audit_log");
 
   return (
     <div className="flex flex-col gap-6">
-      <header className="space-y-1">
-        <Typography.H2>{t(I18nKey.SETTINGS$NAV_AUDIT_LOG)}</Typography.H2>
-        <p
-          data-testid="settings-page-subtitle"
-          className="text-sm leading-5 text-muted"
-        >
-          {t(I18nKey.SETTINGS$PAGE_AUDIT_LOG_SUBLINE)}
-        </p>
-      </header>
+      <div className="flex items-start justify-between gap-4">
+        <header className="min-w-0 space-y-1">
+          <Typography.H2>{t(I18nKey.SETTINGS$NAV_AUDIT_LOG)}</Typography.H2>
+          <p
+            data-testid="settings-page-subtitle"
+            className="text-sm leading-5 text-muted"
+          >
+            {t(I18nKey.SETTINGS$PAGE_AUDIT_LOG_SUBLINE)}
+          </p>
+        </header>
+        {!hasNoAccess && organizationId && (
+          <AuditEventExportMenu orgId={organizationId} />
+        )}
+      </div>
       {hasNoAccess ? <AuditLogNoAccess /> : <AuditLogEvents />}
     </div>
   );

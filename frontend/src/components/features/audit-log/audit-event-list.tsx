@@ -148,6 +148,7 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
     I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_UPDATED,
   "integration.webhook.removed":
     I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED,
+  "audit_log.exported": I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED,
 };
 
 const cellClassName = cn(
@@ -176,10 +177,18 @@ function AuditEventRow({
   const action = actionLabel ? t(actionLabel) : event.action;
   const changeSummary = event.changes.map(describeChange).join(" · ");
   // A sign-in changes nothing: its summary is the identity provider and, when
-  // the sign-in was refused, the reason.
+  // the sign-in was refused, the reason. An export changes nothing either: its
+  // summary is the file format and the filters it used.
   const summary =
     changeSummary ||
-    [event.metadata.identity_provider, event.metadata.reason]
+    [
+      event.metadata.identity_provider,
+      event.metadata.reason,
+      event.metadata.format,
+      ...Object.entries(event.metadata.filters ?? {}).map(
+        ([name, value]) => `${name}: ${String(value)}`,
+      ),
+    ]
       .filter((value) => typeof value === "string")
       .join(" · ");
   // A refused sign-in has no actor.

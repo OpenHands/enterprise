@@ -89,6 +89,8 @@ CATEGORY_INTEGRATION = 'integration'
 TARGET_JIRA_WORKSPACE = 'jira_workspace'
 TARGET_JIRA_DC_WORKSPACE = 'jira_dc_workspace'
 TARGET_INTEGRATION_WEBHOOK = 'integration_webhook'
+CATEGORY_AUDIT_LOG = 'audit_log'
+TARGET_AUDIT_LOG = 'audit_log'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -100,6 +102,7 @@ PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
 PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
 
 AUDIT_LOG_RETENTION_UPDATED = 'instance.audit_log_retention.updated'
+AUDIT_LOG_EXPORTED = 'audit_log.exported'
 
 API_KEY_CREATED = 'api_key.created'
 API_KEY_DELETED = 'api_key.deleted'

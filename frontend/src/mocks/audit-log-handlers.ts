@@ -221,6 +221,19 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
     target_name: "gitlab/project/123",
     changes: [],
   },
+  // An export names its format and the filters it used.
+  {
+    action: "audit_log.exported",
+    category: "audit_log",
+    target_type: "audit_log",
+    target_id: null,
+    target_name: "Audit log",
+    changes: [],
+    metadata: {
+      format: "csv",
+      filters: { category: "secret", search: "stripe" },
+    },
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);

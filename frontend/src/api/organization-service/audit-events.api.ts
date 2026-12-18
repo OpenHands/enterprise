@@ -70,6 +70,9 @@ export interface AuditEventFilters {
   target_id?: string;
 }
 
+/** The file an export downloads: CSV for a spreadsheet, NDJSON for a SIEM. */
+export type AuditExportFormat = "csv" | "ndjson";
+
 /** How many days audit events are kept before they are deleted. */
 export interface AuditLogRetention {
   retention_days: number;
@@ -118,6 +121,26 @@ export const auditEventsService = {
       },
     );
     return data;
+  },
+
+  /**
+   * The address the browser downloads the events that match `filters` from,
+   * as one file. `orgId` is null for the instance-wide log. The server records
+   * each download as an event.
+   */
+  exportUrl: (
+    orgId: string | null,
+    filters: AuditEventFilters,
+    format: AuditExportFormat,
+  ) => {
+    const params = new URLSearchParams({ format });
+    Object.entries(filters).forEach(([name, value]) =>
+      params.set(name, String(value)),
+    );
+    const path = orgId
+      ? `/api/organizations/${orgId}/audit-events`
+      : "/api/admin/audit-events";
+    return `${path}/export?${params.toString()}`;
   },
 
   getRetention: async () => {

@@ -302,6 +302,7 @@ describe("Audit log route", () => {
       "integration.webhook.removed",
       "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED",
     ],
+    ["audit_log.exported", "AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED"],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
@@ -385,6 +386,32 @@ describe("Audit log route", () => {
       row.getByText("Login with Password · invalid_credentials"),
     ).toBeInTheDocument();
     expect(row.getByText("dave@acme.org")).toBeInTheDocument();
+  });
+
+  it("shows the format and the filters of an export", async () => {
+    // Arrange
+    serveEvents([
+      auditEvent({
+        action: "audit_log.exported",
+        category: "audit_log",
+        target_type: "audit_log",
+        target_id: null,
+        target_name: "Audit log",
+        metadata: {
+          format: "csv",
+          filters: { category: "secret", search: "stripe" },
+        },
+      }),
+    ]);
+
+    // Act
+    renderPage();
+
+    // Assert
+    const row = within(await screen.findByTestId("audit-event-row"));
+    expect(
+      row.getByText("csv · category: secret · search: stripe"),
+    ).toBeInTheDocument();
   });
 
   it("marks an attempt that was denied or failed", async () => {
@@ -885,6 +912,51 @@ describe("Audit log route", () => {
       screen.queryByTestId("audit-log-filter-target"),
     ).not.toBeInTheDocument();
   });
+
+  it("offers the events as a CSV and as an NDJSON download", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage();
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-export"));
+
+    // Assert
+    expect(screen.getByTestId("audit-log-export-csv")).toHaveAttribute(
+      "href",
+      `${EVENTS_URL}/export?format=csv`,
+    );
+    expect(screen.getByTestId("audit-log-export-ndjson")).toHaveAttribute(
+      "href",
+      `${EVENTS_URL}/export?format=ndjson`,
+    );
+  });
+
+  it("exports the events that match the filters", async () => {
+    // Arrange
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage(
+      "/settings/audit-log?category=secret&search=stripe&from=2026-11-30&to=2026-12-01",
+    );
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-export"));
+
+    // Assert: the days are sent as the list sends them.
+    const download = new URL(
+      screen.getByTestId("audit-log-export-csv").getAttribute("href") ?? "",
+      "http://localhost",
+    );
+    expect(Object.fromEntries(download.searchParams)).toEqual({
+      format: "csv",
+      category: "secret",
+      search: "stripe",
+      occurred_at__gte: new Date("2026-11-30T00:00:00").toISOString(),
+      occurred_at__lt: new Date("2026-12-02T00:00:00").toISOString(),
+    });
+  });
 });
 
 describe("Audit log access", () => {
@@ -1000,6 +1072,23 @@ describe("Audit log access", () => {
     );
     expect(screen.queryByTestId("audit-event-row")).not.toBeInTheDocument();
     expect(auditLogLinks()).toHaveLength(0);
+  });
+
+  it("offers no export to a member", async () => {
+    // Arrange
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+      configWithAuditLog(true),
+    );
+    vi.spyOn(organizationService, "getMe").mockResolvedValue(
+      userWithRole("member"),
+    );
+
+    // Act
+    renderSettings();
+
+    // Assert
+    await screen.findByTestId("audit-log-no-access");
+    expect(screen.queryByTestId("audit-log-export")).not.toBeInTheDocument();
   });
 
   it("keeps the Audit Log title for a member", async () => {
