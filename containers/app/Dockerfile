@@ -120,7 +120,8 @@ RUN mkdir -p $WORKSPACE_BASE
 
 # System packages and security updates for all packages with available fixes.
 # `--no-install-recommends` and `openssh-client` (not the `ssh` metapackage)
-# keep openssh-server, systemd and dbus out of the image.
+# keep openssh-server, systemd and dbus out of the image. `media-types` provides
+# /etc/mime.types, which Python's `mimetypes` needs to recognize types such as .docx.
 # Applying an unfiltered `apt-get upgrade` (rather than a curated list) ensures
 # Debian security advisories are picked up without the list going stale each
 # time a new CVE lands -- notably the full perl stack pulled in transitively by
@@ -133,7 +134,7 @@ RUN mkdir -p $WORKSPACE_BASE
 ADD http://deb.debian.org/debian-security/dists/trixie-security/InRelease /tmp/trixie-security-InRelease
 RUN rm -f /tmp/trixie-security-InRelease \
     && apt-get update -y \
-    && apt-get install -y --no-install-recommends curl git openssh-client sudo jq gettext \
+    && apt-get install -y --no-install-recommends curl git openssh-client sudo jq gettext media-types \
     && apt-get upgrade -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
