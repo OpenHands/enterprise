@@ -131,6 +131,8 @@ def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
         created_by_user_id=stored_sandbox.created_by_user_id,
         credential_org_id=stored_sandbox.credential_org_id,
         has_callback_key=stored_sandbox.callback_key_hash is not None,
+        sandbox_permission_level=stored_sandbox.sandbox_permission_level,
+        session_api_key_hash=stored_sandbox.session_api_key_hash,
     )
 
 
@@ -271,6 +273,7 @@ class RemoteSandboxService(SandboxService):
             credential_org_id=stored.credential_org_id,
             started_by=sandbox_started_by(stored),
             agent_profile_id=stored.agent_profile_id,
+            sandbox_permission_level=stored.sandbox_permission_level,
             sandbox_spec_id=sandbox_spec_id,
             sandbox_image=stored.sandbox_image,
             status=status,
@@ -629,6 +632,11 @@ class RemoteSandboxService(SandboxService):
 
         return _to_sandbox_record(stored_sandbox)
 
+    async def get_sandbox_record(self, sandbox_id: str) -> SandboxRecord | None:
+        """Get persisted sandbox identity by id — DB lookup only."""
+        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
+
     async def get_sandbox_record_by_callback_key(
         self, callback_key: str
     ) -> SandboxRecord | None:
@@ -777,6 +785,9 @@ class RemoteSandboxService(SandboxService):
                 started_by=started_by.value,
                 agent_profile_id=(
                     profile_sandbox.profile_id if profile_sandbox else None
+                ),
+                sandbox_permission_level=(
+                    profile_sandbox.permission_level if profile_sandbox else None
                 ),
                 sandbox_spec_id=sandbox_spec.id,
                 sandbox_image=(

@@ -49,6 +49,7 @@ MAX_OFFLINE_LICENSE_CHARS = 64 * 1024
 class LicenseFeaturesResponse(BaseModel):
     sso: bool
     worklogs: bool
+    factory_dashboards: bool
 
 
 class LicenseStatusResponse(BaseModel):
@@ -89,6 +90,7 @@ async def get_license_status() -> LicenseStatusResponse:
         features=LicenseFeaturesResponse(
             sso=service.has_feature('sso'),
             worklogs=service.has_feature('worklogs'),
+            factory_dashboards=service.has_feature('factory_dashboards'),
         ),
     )
     payload = current.payload

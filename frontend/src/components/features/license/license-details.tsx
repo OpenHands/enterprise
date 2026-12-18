@@ -12,6 +12,7 @@ import { cn } from "#/utils/utils";
 const CAPABILITY_LABELS = {
   sso: I18nKey.LICENSE$FEATURE_SSO,
   worklogs: I18nKey.LICENSE$FEATURE_WORKLOGS,
+  factory_dashboards: I18nKey.LICENSE$FEATURE_FACTORY_DASHBOARDS,
 } as const;
 
 const LIMIT_LABELS: Record<keyof LicenseLimits, I18nKey> = {

@@ -347,6 +347,14 @@ export const useSetFactoriesEnabled = () =>
     configFlags: ["enable_factories"],
   });
 
+/** Writes the ``ENABLE_FACTORY_DASHBOARDS`` database flag. */
+export const useSetFactoryDashboardsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_FACTORY_DASHBOARDS",
+    description: "Enable Factory Dashboards",
+    configFlags: ["enable_factory_dashboards"],
+  });
+
 /** Writes the ``ENABLE_CANVAS_APPS`` database flag. */
 export const useSetCanvasAppsEnabled = () =>
   useSetInstanceFeatureFlag({

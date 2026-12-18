@@ -11,6 +11,15 @@ export function useOperationalSettings() {
   });
 }
 
+export function useAutomationDeploymentTimeouts(enabled: boolean) {
+  return useQuery({
+    queryKey: ["super-admin", "automation-deployment-timeouts"],
+    queryFn: superAdminService.getAutomationDeploymentTimeouts,
+    enabled,
+    meta: { disableToast: true },
+  });
+}
+
 export function useUpdateOperationalSettings() {
   const queryClient = useQueryClient();
   return useMutation({
