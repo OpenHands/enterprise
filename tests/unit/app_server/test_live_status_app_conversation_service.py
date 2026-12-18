@@ -2290,6 +2290,71 @@ class TestLiveStatusAppConversationService:
         assert llm.extended_thinking_budget is None
 
     @pytest.mark.asyncio
+    async def test_configure_llm_applies_a_launch_reasoning_effort_override(self):
+        """The Home effort override replaces the profile effort for one launch."""
+        user_llm = LLM(
+            model='anthropic/claude-opus-4-7',
+            api_key=SecretStr('test-key'),
+            reasoning_effort='medium',
+        )
+        self.mock_user.agent_settings = self.mock_user.agent_settings.model_copy(
+            update={'llm': user_llm}
+        )
+        self.mock_user_context.get_mcp_api_key.return_value = None
+
+        llm, _ = await self.service._configure_llm_and_mcp(
+            self.mock_user,
+            None,
+            self.conversation_id,
+            selected_reasoning_effort='xhigh',
+        )
+
+        assert llm.reasoning_effort == 'xhigh'
+        # The saved profile is untouched, so a later launch keeps its effort.
+        assert self.mock_user.agent_settings.llm.reasoning_effort == 'medium'
+
+    @pytest.mark.asyncio
+    async def test_configure_llm_keeps_the_profile_effort_without_an_override(self):
+        """Omitting the override launches with the saved profile effort."""
+        user_llm = LLM(
+            model='anthropic/claude-opus-4-7',
+            api_key=SecretStr('test-key'),
+            reasoning_effort='medium',
+        )
+        self.mock_user.agent_settings = self.mock_user.agent_settings.model_copy(
+            update={'llm': user_llm}
+        )
+        self.mock_user_context.get_mcp_api_key.return_value = None
+
+        llm, _ = await self.service._configure_llm_and_mcp(
+            self.mock_user, None, self.conversation_id
+        )
+
+        assert llm.reasoning_effort == 'medium'
+
+    @pytest.mark.asyncio
+    async def test_configure_llm_applies_an_explicit_none_override(self):
+        """'none' disables thinking for the launch; omitting the key does not."""
+        user_llm = LLM(
+            model='anthropic/claude-opus-4-7',
+            api_key=SecretStr('test-key'),
+            reasoning_effort='high',
+        )
+        self.mock_user.agent_settings = self.mock_user.agent_settings.model_copy(
+            update={'llm': user_llm}
+        )
+        self.mock_user_context.get_mcp_api_key.return_value = None
+
+        llm, _ = await self.service._configure_llm_and_mcp(
+            self.mock_user,
+            None,
+            self.conversation_id,
+            selected_reasoning_effort='none',
+        )
+
+        assert llm.reasoning_effort == 'none'
+
+    @pytest.mark.asyncio
     async def test_configure_llm_and_mcp_openhands_model_uses_user_base_url(
         self,
     ):
@@ -2562,6 +2627,37 @@ class TestLiveStatusAppConversationService:
         request = AppConversationStartRequest.model_validate(json.loads(body))
         assert request.max_budget_per_run == expected
 
+    @pytest.mark.parametrize('effort', ['low', 'medium', 'high', 'xhigh', 'none'])
+    def test_app_conversation_start_request_accepts_a_reasoning_effort(self, effort):
+        request = AppConversationStartRequest.model_validate(
+            {'agent_launch_additions': {'selected_reasoning_effort': effort}}
+        )
+        assert request.agent_launch_additions is not None
+        assert request.agent_launch_additions.selected_reasoning_effort == effort
+
+    @pytest.mark.parametrize('effort', ['minimal', 'max', 'HIGH', '', 3, True])
+    def test_app_conversation_start_request_rejects_an_unknown_reasoning_effort(
+        self, effort
+    ):
+        # The router validates the body with this model, so these are 422s.
+        with pytest.raises(ValidationError):
+            AppConversationStartRequest.model_validate(
+                {'agent_launch_additions': {'selected_reasoning_effort': effort}}
+            )
+
+    def test_app_conversation_start_request_ignores_other_launch_additions(self):
+        """A Canvas sending only the router suffix still starts, as before."""
+        request = AppConversationStartRequest.model_validate(
+            {
+                'agent_launch_additions': {
+                    'system_message_suffix_append': 'route on first message',
+                    'skills': [{'name': 'x'}],
+                }
+            }
+        )
+        assert request.agent_launch_additions is not None
+        assert request.agent_launch_additions.selected_reasoning_effort is None
+
     @pytest.mark.parametrize(
         'budget, sdk_version',
         [(None, None), (None, '1.50.1'), (1.0, '1.59.0'), (1.0, '1.66.0')],
@@ -2805,6 +2901,33 @@ class TestLiveStatusAppConversationService:
         )
 
         assert [t.name for t in _runtime_agent(result).tools] == ['glob', 'grep']
+
+    @pytest.mark.parametrize(
+        'effort, expected', [('xhigh', 'xhigh'), (None, None)], ids=['set', 'unset']
+    )
+    @pytest.mark.asyncio
+    async def test_build_request_forwards_the_selected_reasoning_effort(
+        self, effort, expected
+    ):
+        """The launch-only effort reaches the LLM configuration step."""
+        self.mock_user_context.get_user_info.return_value = self.mock_user
+        real_llm = LLM(model='gpt-4', api_key=SecretStr('test-key'))
+        self.service._setup_secrets_for_git_providers = AsyncMock(return_value={})
+        configure = AsyncMock(return_value=(real_llm, {}))
+        self.service._configure_llm_and_mcp = configure
+
+        await self.service._build_start_conversation_request_for_user(
+            user=self.mock_user,
+            sandbox=self.mock_sandbox,
+            conversation_id=uuid4(),
+            initial_message=None,
+            system_message_suffix=None,
+            git_provider=None,
+            working_dir='/test/dir',
+            selected_reasoning_effort=effort,
+        )
+
+        assert configure.await_args.kwargs['selected_reasoning_effort'] == expected
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.get_registered_agent_definitions',
@@ -3328,7 +3451,11 @@ class TestLiveStatusAppConversationService:
         # The conversation's final secrets ride along so org MCP listings the
         # member has not connected to can be left out (OHE-3091).
         self.service._configure_llm_and_mcp.assert_called_once_with(
-            self.mock_user, 'gpt-4', test_conversation_id, secrets=ANY
+            self.mock_user,
+            'gpt-4',
+            test_conversation_id,
+            secrets=ANY,
+            selected_reasoning_effort=None,
         )
 
     @pytest.mark.asyncio
@@ -3751,6 +3878,35 @@ class TestLiveStatusAppConversationService:
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail == (
             'max_budget_per_run is not supported for ACP agent launches'
+        )
+        self.service._wait_for_sandbox_start.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_rejects_reasoning_effort_for_acp_agent_before_sandbox(
+        self,
+    ):
+        """An ACP agent owns its model, so a launch-time effort is refused."""
+        from openhands.sdk.settings import ACPAgentSettings
+
+        self.mock_user.agent_settings = ACPAgentSettings(
+            acp_server='claude-code',
+            agent_context=None,
+        )
+        self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
+        self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
+        self.service._wait_for_sandbox_start = Mock()
+        request = AppConversationStartRequest(
+            agent_launch_additions={'selected_reasoning_effort': 'high'}
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            async for _ in self.service._start_app_conversation(request):
+                pass
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == (
+            'agent_launch_additions.selected_reasoning_effort is not supported '
+            'for ACP agent launches'
         )
         self.service._wait_for_sandbox_start.assert_not_called()
 
@@ -6143,6 +6299,70 @@ class TestLiveStatusAppConversationService:
         body = posts['http://agent-server:8000/api/conversations']
         assert 'max_budget_per_run' in body
         assert body['max_budget_per_run'] == budget
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_forwards_the_selected_reasoning_effort(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """The Home effort override reaches the agent-server's start request
+        through the real request builder, on top of the saved profile effort."""
+        conversation_id = uuid4()
+        self._arrange_start_app_conversation(
+            conversation_id, mock_conversation_info_class, mock_remote_workspace_class
+        )
+        real_build = (
+            LiveStatusAppConversationService._build_start_conversation_request_for_user
+        )
+
+        async def build_with_real_builder(*args, **kwargs):
+            # Skills and hooks need a live workspace; the effort does not.
+            return await real_build(
+                self.service, *args, **{**kwargs, 'remote_workspace': None}
+            )
+
+        self.service._build_start_conversation_request_for_user = AsyncMock(
+            side_effect=build_with_real_builder
+        )
+        self.service._setup_secrets_for_git_providers = AsyncMock(return_value={})
+        # Keep the real LLM configuration; only MCP plumbing is stubbed out.
+        self.service._add_system_mcp_servers = AsyncMock()
+        self.service._merge_custom_mcp_config = Mock()
+        self.service._process_pending_messages = AsyncMock()
+
+        saved_llm = LLM(
+            model='gpt-4',
+            api_key=SecretStr('test-key'),
+            reasoning_effort='low',
+        )
+        self.mock_user.agent_settings = self.mock_user.agent_settings.model_copy(
+            update={'llm': saved_llm}
+        )
+
+        tasks = [
+            task
+            async for task in self.service._start_app_conversation(
+                AppConversationStartRequest(
+                    conversation_id=conversation_id,
+                    agent_launch_additions={'selected_reasoning_effort': 'xhigh'},
+                )
+            )
+        ]
+
+        assert tasks[-1].status == AppConversationStartTaskStatus.READY
+        posts = {
+            call.args[0]: call.kwargs['json']
+            for call in self.mock_httpx_client.post.await_args_list
+        }
+        body = posts['http://agent-server:8000/api/conversations']
+        assert body['agent']['llm']['reasoning_effort'] == 'xhigh'
+        # The saved profile is untouched, so the next launch keeps its effort.
+        assert self.mock_user.agent_settings.llm.reasoning_effort == 'low'
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
