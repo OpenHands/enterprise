@@ -303,7 +303,7 @@ const useSetInstanceFeatureFlag = ({
 export const useSetServiceAccountsEnabled = () =>
   useSetInstanceFeatureFlag({
     key: SERVICE_ACCOUNTS_FLAG_KEY,
-    description: "Enable Service Accounts (beta)",
+    description: "Enable Service Accounts",
     configFlags: ["enable_service_accounts"],
   });
 
