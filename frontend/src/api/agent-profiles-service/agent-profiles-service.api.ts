@@ -45,6 +45,8 @@ interface AgentProfileBase {
   sandbox?: AgentProfileSandbox | null;
   /** How new conversations share running sandboxes; ``null``/absent = the deployment default. */
   sandbox_grouping_strategy?: SandboxGroupingStrategy | null;
+  /** Access level of the credentials inside new sandboxes; ``null``/absent = full access. */
+  sandbox_permission_level?: string | null;
 }
 
 /** SDK ``ProfileSandboxSettings``: a sandbox spec the deployment advertises. */

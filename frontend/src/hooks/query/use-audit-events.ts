@@ -9,6 +9,7 @@ import {
   auditEventsService,
 } from "#/api/organization-service/audit-events.api";
 import { useSelectedOrganizationId } from "#/context/use-selected-organization";
+import { ORG_SECRETS_QUERY_KEY } from "#/hooks/query/use-get-secrets";
 
 export const AUDIT_EVENTS_QUERY_KEY = "audit-events";
 
@@ -37,6 +38,48 @@ export const useAuditEvents = (filters: AuditEventFilters) => {
       auditEventsService.list(organizationId!, filters, pageParam),
     getNextPageParam: (lastPage) => lastPage.next_page_id,
     initialPageParam: null,
+    enabled: !!organizationId,
+  });
+};
+
+/**
+ * Who created each secret of the selected organization and who changed it
+ * last. The key starts like the one of the organization's secrets, so a change
+ * to a secret loads both again.
+ */
+export const useOrgSecretAuditSummaries = ({
+  enabled,
+}: {
+  enabled: boolean;
+}) => {
+  const { organizationId } = useSelectedOrganizationId();
+
+  return useQuery({
+    queryKey: [ORG_SECRETS_QUERY_KEY, organizationId, "audit-summaries"],
+    queryFn: () => auditEventsService.listSecretSummaries(organizationId!),
+    enabled: enabled && !!organizationId,
+  });
+};
+
+/**
+ * The newest `action` that went through in the history of the organization
+ * secret that is named `name` now, or null when it has none.
+ */
+export const useSecretHistoryEvent = (name: string, action: string) => {
+  const { organizationId } = useSelectedOrganizationId();
+  const filters = { secret_history: name, action, outcome: "success" };
+
+  return useQuery({
+    queryKey: [AUDIT_EVENTS_QUERY_KEY, organizationId, "newest", filters],
+    queryFn: async () => {
+      const page = await auditEventsService.list(
+        organizationId!,
+        filters,
+        null,
+        1,
+      );
+      return page.items[0] ?? null;
+    },
     enabled: !!organizationId,
   });
 };

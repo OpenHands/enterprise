@@ -2,8 +2,9 @@
 
 On startup, optionally migrates the database, initializes PostHog analytics,
 logs role rows the code does not know, and prepares the sandbox specs (the
-Docker backend pulls missing images), then starts the background license check.
-On clean shutdown, stops the license check and flushes buffered events so none
+Docker backend pulls missing images), then starts the background license check
+and the background read of the sign-ins that failed inside Keycloak.
+On clean shutdown, stops both and flushes buffered events so none
 are lost when the server exits gracefully.
 """
 
@@ -133,6 +134,11 @@ class SaasAppLifespanService(AppLifespanService):
         await self._check_role_names()
         await self._prepare_sandbox_specs()
         get_license_service().start()
+        from server.services.keycloak_sign_in_events import (
+            start_keycloak_sign_in_event_sync,
+        )
+
+        start_keycloak_sign_in_event_sync()
         return self
 
     async def _reconcile_login_idps(self) -> None:
@@ -314,6 +320,11 @@ class SaasAppLifespanService(AppLifespanService):
             await self._pause_sandboxes()
 
         await get_license_service().stop()
+        from server.services.keycloak_sign_in_events import (
+            stop_keycloak_sign_in_event_sync,
+        )
+
+        await stop_keycloak_sign_in_event_sync()
 
         try:
             svc = get_analytics_service()

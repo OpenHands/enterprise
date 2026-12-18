@@ -349,6 +349,9 @@ export const resetSuperAdminMockState = () => {
 };
 
 export const SUPER_ADMIN_HANDLERS = [
+  http.get("/api/admin/automation-deployment-timeouts", () =>
+    HttpResponse.json({ default_run_duration: 600, max_run_duration: 1800 }),
+  ),
   http.get("/api/admin/operational-settings", () =>
     HttpResponse.json(operationalSettings),
   ),

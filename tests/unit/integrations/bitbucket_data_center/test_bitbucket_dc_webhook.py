@@ -356,6 +356,7 @@ async def test_enroll_bitbucket_dc_webhook_generates_secret_and_stores_row(
     mock_store.upsert_webhook_enrollment = AsyncMock(return_value=webhook)
 
     response = await enroll_bitbucket_dc_webhook(
+        request=MagicMock(),
         body=EnrollBitbucketDCWebhookRequest(
             resource=BitbucketDCResourceIdentifier(
                 project_key='PROJ',
@@ -405,6 +406,7 @@ async def test_reinstall_bitbucket_dc_webhook_installs_connection_scoped_url(
     mock_service_cls.return_value = service
 
     response = await reinstall_bitbucket_dc_webhook(
+        request=MagicMock(),
         body=BitbucketDCWebhookRequest(
             resource=BitbucketDCResourceIdentifier(
                 project_key='PROJ',
@@ -529,6 +531,7 @@ async def test_update_bitbucket_dc_webhook_id_records_webhook_id(mock_store):
     mock_store.update_webhook_id = AsyncMock(return_value=True)
 
     response = await update_bitbucket_dc_webhook_id(
+        request=MagicMock(),
         body=UpdateBitbucketDCWebhookIdRequest(
             resource=BitbucketDCResourceIdentifier(
                 project_key='PROJ',
