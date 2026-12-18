@@ -1060,7 +1060,7 @@ class TestRefreshManagedLlmApiKey:
             mock_delete_token,
         ):
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result == ManagedLlmApiKeyRefreshResponse(refreshed=True)
@@ -1083,7 +1083,7 @@ class TestRefreshManagedLlmApiKey:
             async_session_maker, user_id, org_id, verify_key_result=True
         ):
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result.refreshed is True
@@ -1107,7 +1107,7 @@ class TestRefreshManagedLlmApiKey:
             async_session_maker, user_id, org_id, verify_key_result=False
         ):
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result.refreshed is True
@@ -1138,7 +1138,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=org_id
                 )
 
         assert exc_info.value.status_code == 400
@@ -1160,7 +1160,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=org_id
                 )
 
         assert exc_info.value.status_code == 400
@@ -1193,7 +1193,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=other_org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=other_org_id
                 )
 
         assert exc_info.value.status_code == 404
@@ -1217,7 +1217,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             mock_delete_alias.side_effect = Exception('alias clear failed')
             result = await refresh_managed_llm_api_key(
-                user_id=user_id, effective_org_id=org_id
+                request=MagicMock(), user_id=user_id, effective_org_id=org_id
             )
 
         assert result == ManagedLlmApiKeyRefreshResponse(refreshed=True)
@@ -1238,7 +1238,7 @@ class TestRefreshManagedLlmApiKey:
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await refresh_managed_llm_api_key(
-                    user_id=user_id, effective_org_id=org_id
+                    request=MagicMock(), user_id=user_id, effective_org_id=org_id
                 )
 
         assert exc_info.value.status_code == 500
@@ -1656,6 +1656,15 @@ class TestApiKeyCreateValidation:
             )
         assert 'not_before must be earlier than expires_at' in str(exc_info.value)
 
+    def test_rejects_unknown_access_level(self):
+        """A ``token_role`` that names no access level is refused."""
+        from pydantic import ValidationError
+
+        from server.routes.api_keys import ApiKeyCreate
+
+        with pytest.raises(ValidationError):
+            ApiKeyCreate(name='typo', token_role='read-only')
+
 
 class TestCreateApiKeyRoute:
     """End-to-end tests for the ``POST /api/keys`` route."""
@@ -1714,6 +1723,7 @@ class TestCreateApiKeyRoute:
             ),
         ):
             result = await create_api_key(
+                request=MagicMock(),
                 key_data=ApiKeyCreate(name='AllOrgs', org_id=None),
                 user_id=str(uuid.uuid4()),
                 effective_org_id=uuid.uuid4(),
@@ -1772,6 +1782,7 @@ class TestCreateApiKeyRoute:
             ),
         ):
             result = await create_api_key(
+                request=MagicMock(),
                 key_data=ApiKeyCreate(name='Bound'),  # no org_id
                 user_id=str(uuid.uuid4()),
                 effective_org_id=effective_org,
@@ -1782,3 +1793,133 @@ class TestCreateApiKeyRoute:
         assert captured['org_id'] == effective_org
         assert captured['use_current_org_fallback'] is False
         assert result.org_id == effective_org
+
+    @staticmethod
+    def _created_key(name: str, org_id: uuid.UUID | None) -> MagicMock:
+        key = MagicMock()
+        key.id = 3
+        key.name = name
+        key.org_id = org_id
+        key.created_at = datetime.now(UTC)
+        key.last_used_at = None
+        key.not_before = None
+        key.expires_at = None
+        return key
+
+    @pytest.mark.asyncio
+    async def test_access_level_is_stored_and_returned(self):
+        """The chosen access level reaches the store and the response."""
+        from server.routes.api_keys import ApiKeyCreate, create_api_key
+
+        # Arrange
+        store_create = AsyncMock(return_value='sk-oh-fake')
+
+        with (
+            patch('server.routes.api_keys.api_key_store.create_api_key', store_create),
+            patch(
+                'server.routes.api_keys.api_key_store.list_api_keys',
+                AsyncMock(return_value=[self._created_key('Dashboard', None)]),
+            ),
+        ):
+            # Act
+            result = await create_api_key(
+                request=MagicMock(),
+                key_data=ApiKeyCreate(
+                    name='Dashboard', org_id=None, token_role='read_only'
+                ),
+                user_id=str(uuid.uuid4()),
+                effective_org_id=uuid.uuid4(),
+            )
+
+        # Assert
+        assert store_create.await_args.kwargs['token_role'] == 'read_only'
+        assert result.token_role == 'read_only'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('requested', [None, 'full_access'])
+    async def test_full_access_key_is_stored_without_a_level(self, requested):
+        """Omitting the level and asking for full access both store no level."""
+        from server.routes.api_keys import ApiKeyCreate, create_api_key
+
+        # Arrange
+        store_create = AsyncMock(return_value='sk-oh-fake')
+
+        with (
+            patch('server.routes.api_keys.api_key_store.create_api_key', store_create),
+            patch(
+                'server.routes.api_keys.api_key_store.list_api_keys',
+                AsyncMock(return_value=[self._created_key('Legacy', None)]),
+            ),
+        ):
+            # Act
+            result = await create_api_key(
+                request=MagicMock(),
+                key_data=ApiKeyCreate(name='Legacy', org_id=None, token_role=requested),
+                user_id=str(uuid.uuid4()),
+                effective_org_id=uuid.uuid4(),
+            )
+
+        # Assert
+        assert store_create.await_args.kwargs['token_role'] is None
+        assert result.token_role == 'full_access'
+
+    @pytest.mark.asyncio
+    async def test_refuses_access_level_the_callers_role_cannot_use(self):
+        """A member cannot create an org admin key."""
+        from server.routes.api_keys import ApiKeyCreate, create_api_key
+
+        # Arrange
+        store_create = AsyncMock(return_value='sk-oh-fake')
+
+        with (
+            patch('server.routes.api_keys.api_key_store.create_api_key', store_create),
+            patch(
+                'server.routes.api_keys.get_user_org_role',
+                AsyncMock(return_value=Role(name='member', rank=3)),
+            ),
+            patch(
+                'server.routes.api_keys.get_user_super_role',
+                AsyncMock(return_value=None),
+            ),
+        ):
+            # Act
+            with pytest.raises(HTTPException) as exc_info:
+                await create_api_key(
+                    request=MagicMock(),
+                    key_data=ApiKeyCreate(
+                        name='Admin', org_id=None, token_role='org_admin'
+                    ),
+                    user_id=str(uuid.uuid4()),
+                    effective_org_id=uuid.uuid4(),
+                )
+
+        # Assert
+        assert exc_info.value.status_code == 403
+        store_create.assert_not_awaited()
+
+
+class TestListApiKeysRoute:
+    @pytest.mark.asyncio
+    async def test_reports_the_access_level_of_each_key(self):
+        """A key without a level is reported as full access."""
+        from server.routes.api_keys import list_api_keys
+        from storage.api_key import ApiKey
+
+        # Arrange
+        now = datetime.now(UTC)
+        keys = [
+            ApiKey(id=1, name='Dashboard', created_at=now, token_role='read_only'),
+            ApiKey(id=2, name='Legacy', created_at=now, token_role=None),
+        ]
+
+        with patch(
+            'server.routes.api_keys.api_key_store.list_api_keys',
+            AsyncMock(return_value=keys),
+        ):
+            # Act
+            result = await list_api_keys(
+                user_id=str(uuid.uuid4()), effective_org_id=uuid.uuid4()
+            )
+
+        # Assert
+        assert [key.token_role for key in result] == ['read_only', 'full_access']

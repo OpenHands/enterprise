@@ -1,0 +1,15 @@
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "timestamp": "2026-01-01T00:00:00.000000",
+  "source": "environment",
+  "parent_id": null,
+  "code": "MarketplaceLoadError",
+  "detail": "Marketplace 'acme' (https://****@git.invalid/acme/skills.git) could not be loaded, so its plugin skills, agents and hooks are unavailable: Failed to fetch plugin from https://****@git.invalid/acme/skills.git",
+  "classification": {
+    "kind": "unknown",
+    "retryable": false,
+    "user_action": "none",
+    "error_id": null
+  },
+  "kind": "ConversationErrorEvent"
+}

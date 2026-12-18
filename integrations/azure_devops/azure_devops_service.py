@@ -97,7 +97,7 @@ class SaaSAzureDevOpsService(AzureDevOpsService):
 
     def _for_organization(self, organization: str) -> 'SaaSAzureDevOpsService':
         """A service with the same credentials, bound to one organization."""
-        service = SaaSAzureDevOpsService(
+        service = type(self)(
             user_id=self.user_id,
             external_auth_token=self.external_auth_token,
             external_auth_id=self.external_auth_id,
@@ -129,6 +129,8 @@ class SaaSAzureDevOpsService(AzureDevOpsService):
         )
 
     async def get_installations(self) -> list[str]:
+        if self.bound_to_organization:
+            return await super().get_installations()
         return await self.get_accessible_organizations()
 
     def _membership_cache_key(self) -> str | None:
@@ -366,6 +368,26 @@ class SaaSAzureDevOpsService(AzureDevOpsService):
         url = f'{self.base_url}/{project_enc}/_apis/git/repositories?api-version=7.1'
         response, _ = await self._make_request(url)
         return response.get('value') or []
+
+
+class ComposeAzureDevOpsService(SaaSAzureDevOpsService):
+    """Docker Compose default: discovery only for the repository picker.
+
+    Organization listing and repository listing/search span the organizations
+    the connected account belongs to. A configured organization, suggested
+    tasks and token handling behave as in the base service.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refresh = False
+        self.bound_to_organization = bool(self.organization)
+
+    async def get_latest_token(self) -> SecretStr | None:
+        return await AzureDevOpsService.get_latest_token(self)
+
+    async def get_suggested_tasks(self) -> list[SuggestedTask]:
+        return await AzureDevOpsService.get_suggested_tasks(self)
 
 
 def _raise_if_every_organization_rejected_the_token(

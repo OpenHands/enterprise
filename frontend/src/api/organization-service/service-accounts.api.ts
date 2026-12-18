@@ -17,6 +17,26 @@ export interface ServiceAccount {
   budget_limit_disabled: boolean;
 }
 
+export interface ServiceAccountGitConnection {
+  provider: "github" | "bitbucket_data_center";
+  host: string | null;
+  github_app_id: number | null;
+  github_installation_id: number | null;
+}
+
+export type ServiceAccountGitConnectionUpsert =
+  | {
+      provider: "github";
+      app_id: number;
+      installation_id: number;
+      private_key: string;
+    }
+  | {
+      provider: "bitbucket_data_center";
+      host: string;
+      token: string;
+    };
+
 interface ServiceAccountPage {
   items: ServiceAccount[];
   next_page_id: string | null;
@@ -82,6 +102,29 @@ export const serviceAccountsService = {
 
   delete: async (orgId: string, saId: string) => {
     await openHands.delete(`${basePath(orgId)}/${saId}`);
+  },
+
+  getGitConnection: async (orgId: string, saId: string) => {
+    const { data } = await openHands.get<ServiceAccountGitConnection | null>(
+      `${basePath(orgId)}/${saId}/git-connection`,
+    );
+    return data;
+  },
+
+  putGitConnection: async (
+    orgId: string,
+    saId: string,
+    body: ServiceAccountGitConnectionUpsert,
+  ) => {
+    const { data } = await openHands.put<ServiceAccountGitConnection>(
+      `${basePath(orgId)}/${saId}/git-connection`,
+      body,
+    );
+    return data;
+  },
+
+  deleteGitConnection: async (orgId: string, saId: string) => {
+    await openHands.delete(`${basePath(orgId)}/${saId}/git-connection`);
   },
 
   /** Names and descriptions of the service account's secrets. */

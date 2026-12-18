@@ -7,6 +7,7 @@ from email.mime.text import MIMEText
 from typing import TypedDict
 
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.constants import SIGNUP_LINK_EXPIRY_HOURS
 
 DEFAULT_FROM_EMAIL = 'OpenHands <no-reply@openhands.dev>'
 DEFAULT_WEB_HOST = 'https://app.all-hands.dev'
@@ -173,7 +174,7 @@ class SMTPEmailService:
             </p>
 
             <p style="color: #666; font-size: 14px;">
-                This invitation will expire in 7 days.
+                This invitation will expire in {SIGNUP_LINK_EXPIRY_HOURS} hours.
             </p>
 
             <p style="color: #666; font-size: 14px;">

@@ -92,8 +92,9 @@ class TestAcceptInvitationGetEndpoint:
         sign-in runs through the integrated password IDP, goes to that IDP's
         set-password form instead of a login page the invitee cannot pass."""
         signup_url = 'https://host/oauth/idp/invite?token=signed'
+        invitation = self._invitation()
         with (
-            self._patch_lookup(return_value=self._invitation()),
+            self._patch_lookup(return_value=invitation),
             self._patch_signup_url(return_value=signup_url) as mock_signup_url,
         ):
             response = client.get(
@@ -106,6 +107,7 @@ class TestAcceptInvitationGetEndpoint:
         assert mock_signup_url.call_args.args[1:] == (
             'invitee@example.com',
             'inv-test-token-123',
+            invitation.expires_at,
         )
 
     def test_get_accept_keeps_home_redirect_when_idp_onboarding_does_not_apply(
@@ -170,8 +172,8 @@ class TestAcceptInvitationPostEndpoint:
         app.include_router(accept_router)
 
         # Override the get_user_id dependency
-        app.dependency_overrides[get_user_id] = (
-            lambda: '87654321-4321-8765-4321-876543218765'
+        app.dependency_overrides[get_user_id] = lambda: (
+            '87654321-4321-8765-4321-876543218765'
         )
 
         return app
@@ -302,8 +304,8 @@ class TestCreateInvitationBatchEndpoint:
         app.include_router(invitation_router)
 
         # Override the get_user_id dependency
-        app.dependency_overrides[get_user_id] = (
-            lambda: '87654321-4321-8765-4321-876543218765'
+        app.dependency_overrides[get_user_id] = lambda: (
+            '87654321-4321-8765-4321-876543218765'
         )
 
         return app

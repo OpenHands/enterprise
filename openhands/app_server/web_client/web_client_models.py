@@ -38,8 +38,10 @@ class WebClientFeatureFlags(BaseModel):
     # ENABLE_ACP=false to hide it. UI-level only.
     enable_acp: bool = True
     deployment_mode: DeploymentMode | None = None
-    enable_onboarding: bool = False
     enable_automations: bool = True
+    # Mirrors ENABLE_SANDBOX_SELECTOR: lets users pick a sandbox spec for a
+    # single conversation. The server rejects sandbox_spec_id when it is off.
+    enable_sandbox_selector: bool = False
     enable_agent_canvas_banner: bool = False
     # When true, LLM API key export (BYOR) is enabled for every org regardless of
     # billing/credits. Mirrors the ENABLE_BYOR_EXPORT env var so the frontend can
@@ -82,18 +84,40 @@ class WebClientFeatureFlags(BaseModel):
     # UI-level only -- the agent-profiles API is not gated.
     enable_agent_context_page: bool = False
     enable_agent_profiles_page: bool = False
+    # Canvas's consolidated /agents UI has a rollout independent of the
+    # self-hosted Agent Profiles capability.
+    enable_unified_agent_profiles: bool = False
     # ``enable_org_agent_profiles`` lets org admins add, edit and delete the
     # organization's shared Agent Profiles on that page (OHE-3088). Set from
     # ENABLE_ORG_AGENT_PROFILES. UI-level only -- the ``scope=org`` API and
-    # its org-scope constraints are not gated.
+    # its org-scope constraints are not gated. Once a Super Admin sets the
+    # Agent Profiles switch, its ENABLE_AGENT_PROFILES database flag
+    # overrides the env value of all three flags (OHE-4152).
     enable_org_agent_profiles: bool = False
     # Org-scoped MCP servers (OHE-3091): when true, Settings > MCP shows the
     # organization's MCP server listings (admins manage them, members connect
     # to them) and both Agent Profile editors list them. Set from
     # ENABLE_ORG_MCP_SERVERS (or the OH_WEB_CLIENT_FEATURE_FLAGS_* form).
     # Default False so every existing install keeps today's settings UI.
-    # UI-level only -- the org MCP servers API is not gated.
+    # UI-level only -- the org MCP servers API is not gated. Once a Super
+    # Admin sets the Organization MCP Servers switch, its
+    # ENABLE_ORG_MCP_SERVERS database flag overrides the env value (OHE-4152).
     enable_org_mcp_servers: bool = False
+    # Factories (named groups of automations that run a software development
+    # process): when true, Agent Canvas shows the Factories sidebar entry and
+    # pages on this instance. Database-only: resolved per request from the
+    # ENABLE_FACTORIES flag a Super Admin sets, never from the environment.
+    # Default False so every existing install keeps today's UI. UI-level
+    # only -- the automation service's factories API is not gated.
+    enable_factories: bool = False
+    # Agent Canvas Apps (OHE-3773): when true, Agent Canvas shows the Apps
+    # page, where a Super Admin approves apps for an organization and members
+    # switch them on, and the server serves
+    # /api/organizations/{org_id}/canvas-extensions (403 otherwise).
+    # Database-only: the global switch of the ENABLE_CANVAS_APPS flag a Super
+    # Admin sets, never the environment. Default False because an enabled app
+    # runs its code in the browser with the user's own session.
+    enable_canvas_apps: bool = False
     # Org Model Router (OHE-3508): when true, the settings shell shows the
     # org "Model Router" page and the server serves
     # /api/organizations/{org_id}/meta-profiles and applies the active router
@@ -107,6 +131,39 @@ class WebClientFeatureFlags(BaseModel):
     # (ENABLE_SERVICE_ACCOUNTS) that falls back to the env var of the same
     # name, so a Super Admin can toggle it without a redeploy.
     enable_service_accounts: bool = False
+    # When true, the repository picker leaves out the user's personal GitHub
+    # repos and only shows those of the organizations the GitHub App is
+    # installed on. A database
+    # feature flag (GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS) that falls back
+    # to the env var of the same name, so a Super Admin can toggle it without
+    # a redeploy. Default False keeps searching personal repos.
+    github_scope_repo_search_to_installations: bool = False
+    # Org sandbox access (OHE-4441): when true, the settings shell shows Org
+    # Admins the "Sandbox Access" page and the server serves
+    # /api/organizations/{org_id}/sandbox-access (403 otherwise). Only Super
+    # Admins ever create, edit or delete sandbox specs; an org's saved
+    # allowlist is enforced whether this is on or not.
+    # Database-only: resolved per request from the ENABLE_ORG_SANDBOX_SPECS
+    # flag a Super Admin sets, never from the environment. Default False.
+    enable_org_sandbox_specs: bool = False
+    # Proxy secret delivery (OHE-4274), a Super Admin beta: the
+    # ENABLE_SECRET_PROXY database flag's Instance switch, never from the
+    # environment. Default False. It does not by itself offer proxy delivery:
+    # an organization also needs an explicit allowlist rule on that flag and
+    # the operator transport, and the settings page asks
+    # GET /api/v1/secrets/proxy-delivery for its current organization.
+    enable_secret_proxy: bool = False
+    # Whether the operator configured the secret proxy transport
+    # (SECRET_PROXY_ENABLED with SECRET_PROXY_CONTROL_TOKEN). Shown next to
+    # the Instance switch; without it no organization is eligible.
+    secret_proxy_transport_configured: bool = False
+    # Audit log (OHE-4287): when true, the settings shell shows Org Owners and
+    # Admins the "Audit log" page, the Super Admin dashboard shows its own, and
+    # the server serves /api/organizations/{org_id}/audit-events and
+    # /api/admin/audit-events (403 otherwise). Events are recorded whether or
+    # not this is on. Database-only: resolved per request from the
+    # ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
+    enable_audit_log: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

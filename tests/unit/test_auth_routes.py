@@ -1,6 +1,7 @@
 import base64
 import json
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -15,6 +16,7 @@ from openhands.app_server.services.jwt_service import JwtAudience
 from openhands.app_server.user_auth.user_auth import AuthType
 from server.auth.auth_error import AuthError, TokenRefreshError
 from server.auth.saas_user_auth import SaasUserAuth
+from server.auth.terms_of_service import CLOUD_LEGAL_DOCUMENT_VERSIONS
 from server.auth.user.default_user_authorizer import DefaultUserAuthorizer
 from server.auth.user.user_authorizer import UserAuthorizationResponse, UserAuthorizer
 from server.licensing.limits import UserLimitReachedError
@@ -27,6 +29,7 @@ from server.routes.auth import (
     logout,
     set_response_cookie,
 )
+from storage.default_org_service import MembershipOutcome
 from storage.instance_settings import InstanceSettings
 
 
@@ -206,6 +209,7 @@ async def test_keycloak_callback_user_not_authorized(
         mock_user_store.migrate_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Create mock user authorizer that denies authorization
@@ -356,11 +360,6 @@ async def test_keycloak_callback_success_with_valid_offline_token(
             new_callable=AsyncMock,
             return_value=1,
         ),
-        patch(
-            'server.routes.auth._should_redirect_to_onboarding',
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
     ):
         # Mock user with accepted_tos and analytics consent
         mock_user = MagicMock()
@@ -376,6 +375,7 @@ async def test_keycloak_callback_success_with_valid_offline_token(
         mock_user_store.migrate_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         mock_token_manager.get_keycloak_tokens = AsyncMock(
@@ -484,11 +484,6 @@ async def test_keycloak_callback_idp_token_store_failure_logs_out(
             new_callable=AsyncMock,
             return_value=1,
         ),
-        patch(
-            'server.routes.auth._should_redirect_to_onboarding',
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
     ):
         mock_user = MagicMock()
         mock_user.id = 'test_user_id'
@@ -502,6 +497,7 @@ async def test_keycloak_callback_idp_token_store_failure_logs_out(
         mock_user_store.migrate_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         mock_token_manager.get_keycloak_tokens = AsyncMock(
@@ -590,11 +586,6 @@ async def test_keycloak_callback_idp_store_failure_with_valid_stored_tokens_logs
             new_callable=AsyncMock,
             return_value=1,
         ),
-        patch(
-            'server.routes.auth._should_redirect_to_onboarding',
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
     ):
         mock_user = MagicMock()
         mock_user.id = 'test_user_id'
@@ -608,6 +599,7 @@ async def test_keycloak_callback_idp_store_failure_with_valid_stored_tokens_logs
         mock_user_store.migrate_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         mock_token_manager.get_keycloak_tokens = AsyncMock(
@@ -670,12 +662,10 @@ async def test_keycloak_callback_returns_first_super_admin_to_unfinished_install
     mock_user.current_org_id = user_id
     mock_user.accepted_tos = '2025-01-01'
     mock_user.user_consents_to_analytics = True
-    mock_user.onboarding_completed = False
 
     with (
         patch('server.routes.auth.ENABLE_SUPER_ADMIN', True),
         patch('server.routes.auth.a_session_maker', async_session_maker),
-        patch('server.routes.auth.DEPLOYMENT_MODE', 'self_hosted'),
         patch('server.routes.auth.token_manager') as mock_token_manager,
         patch('server.routes.auth.set_response_cookie'),
         patch('server.routes.auth.UserStore') as mock_user_store,
@@ -684,8 +674,8 @@ async def test_keycloak_callback_returns_first_super_admin_to_unfinished_install
         mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
-        mock_user_store.get_first_owner_in_org = AsyncMock(return_value=mock_user)
         mock_token_manager.get_keycloak_tokens = AsyncMock(
             return_value=('test_access_token', 'test_refresh_token')
         )
@@ -751,11 +741,6 @@ async def test_keycloak_callback_direct_login_no_idp_skips_token_storage(
             new_callable=AsyncMock,
             return_value=1,
         ),
-        patch(
-            'server.routes.auth._should_redirect_to_onboarding',
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
     ):
         mock_user = MagicMock()
         mock_user.id = 'test_user_id'
@@ -769,6 +754,7 @@ async def test_keycloak_callback_direct_login_no_idp_skips_token_storage(
         mock_user_store.migrate_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         mock_token_manager.get_keycloak_tokens = AsyncMock(
@@ -860,6 +846,7 @@ async def test_keycloak_callback_email_not_verified(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Act
@@ -927,6 +914,7 @@ async def test_keycloak_callback_email_not_verified_missing_field(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Act
@@ -997,6 +985,7 @@ async def test_keycloak_callback_email_verification_rate_limited(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Act
@@ -1056,11 +1045,6 @@ async def test_keycloak_callback_success_without_offline_token(
             new_callable=AsyncMock,
             return_value=1,
         ),
-        patch(
-            'server.routes.auth._should_redirect_to_onboarding',
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
     ):
         # Mock user with accepted_tos and analytics consent
         mock_user = MagicMock()
@@ -1076,6 +1060,7 @@ async def test_keycloak_callback_success_without_offline_token(
         mock_user_store.migrate_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         mock_token_manager.get_keycloak_tokens = AsyncMock(
@@ -1168,11 +1153,6 @@ async def test_keycloak_callback_redirects_to_keycloak_when_offline_token_invali
         patch('server.routes.auth.get_analytics_service'),
         patch('storage.org_store.OrgStore.get_org_by_id', new_callable=AsyncMock),
         patch('server.routes.auth.OrgInvitationService') as mock_invitation_service,
-        patch(
-            'server.routes.auth._should_redirect_to_onboarding',
-            new_callable=AsyncMock,
-            return_value=False,
-        ),
     ):
         # Mock user with accepted_tos
         mock_user = MagicMock()
@@ -1183,6 +1163,7 @@ async def test_keycloak_callback_redirects_to_keycloak_when_offline_token_invali
         mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         mock_token_manager.get_keycloak_tokens = AsyncMock(
@@ -1354,43 +1335,6 @@ async def test_keycloak_offline_callback_success(
         mock_token_manager.store_offline_token.assert_called_once_with(
             user_id='test_user_id', offline_token='test_refresh_token'
         )
-
-
-@pytest.mark.asyncio
-async def test_keycloak_offline_callback_redirects_to_onboarding(
-    mock_request, mock_background_tasks, create_keycloak_user_info
-):
-    """Test keycloak_offline_callback redirects to onboarding when needed."""
-    with (
-        patch('server.routes.auth.token_manager') as mock_token_manager,
-        patch('server.routes.auth.UserStore') as mock_user_store,
-        patch('server.routes.auth.set_response_cookie'),
-        patch(
-            'server.routes.auth._get_post_auth_redirect',
-            new_callable=AsyncMock,
-            return_value='http://localhost:8000/onboarding',
-        ),
-    ):
-        # Mock user with accepted_tos
-        mock_user = MagicMock()
-        mock_user.accepted_tos = '2025-01-01'
-        mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
-
-        mock_token_manager.get_keycloak_tokens = AsyncMock(
-            return_value=('test_access_token', 'test_refresh_token')
-        )
-        mock_token_manager.get_user_info = AsyncMock(
-            return_value=create_keycloak_user_info(sub='test_user_id')
-        )
-        mock_token_manager.store_offline_token = AsyncMock()
-
-        result = await keycloak_offline_callback(
-            'test_code', 'test_state', mock_request
-        )
-
-        assert isinstance(result, RedirectResponse)
-        assert result.status_code == 302
-        assert result.headers['location'] == 'http://localhost:8000/onboarding'
 
 
 @pytest.mark.asyncio
@@ -1572,6 +1516,7 @@ async def test_keycloak_callback_blocked_email_domain(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Create mock user authorizer that blocks the user
@@ -1645,6 +1590,7 @@ async def test_keycloak_callback_missing_email(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Act
@@ -1697,6 +1643,7 @@ async def test_keycloak_callback_duplicate_email_detected(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Create mock authorizer that returns duplicate_email error
@@ -1874,6 +1821,7 @@ async def test_keycloak_callback_duplicate_check_exception(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Act
@@ -1942,6 +1890,7 @@ async def test_keycloak_callback_no_duplicate_email(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Act - use successful authorizer (no duplicate detected)
@@ -2005,6 +1954,7 @@ async def test_keycloak_callback_no_email_in_user_info(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         # Act
@@ -2097,6 +2047,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2169,6 +2120,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2265,6 +2217,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2361,6 +2314,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2456,6 +2410,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2548,6 +2503,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2637,6 +2593,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2714,6 +2671,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2797,6 +2755,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2875,6 +2834,7 @@ class TestKeycloakCallbackRecaptcha:
             mock_user_store.create_user = AsyncMock(return_value=mock_user)
             mock_user_store.backfill_contact_name = AsyncMock()
             mock_user_store.backfill_user_email = AsyncMock()
+            mock_user_store.grant_super_admin_if_listed = AsyncMock()
             mock_user_store.record_login = AsyncMock()
 
             mock_user_auth_store.get_authorization_type = AsyncMock(return_value=None)
@@ -2930,6 +2890,7 @@ async def test_keycloak_callback_calls_backfill_user_email_for_existing_user(
         mock_user_store.create_user = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
         mock_user_store.backfill_user_email = AsyncMock()
+        mock_user_store.grant_super_admin_if_listed = AsyncMock()
         mock_user_store.record_login = AsyncMock()
 
         mock_token_manager.get_keycloak_tokens = AsyncMock(
@@ -3006,6 +2967,7 @@ async def test_accept_tos_tracks_only_first_signup_with_validated_entry(mock_req
     mock_request.json = AsyncMock(
         return_value={
             'redirect_url': '/offline',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
             'signup_entry_source': 'local_canvas',
             'utm_source': 'newsletter',
         }
@@ -3066,11 +3028,12 @@ async def test_accept_tos_stores_timezone_naive_datetime(mock_request):
     mock_user_auth.refresh_token = SecretStr('test_refresh_token')
     mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'http://example.com'})
-
-    # Mock user for onboarding check (user already completed onboarding)
-    mock_user_for_onboarding = MagicMock()
-    mock_user_for_onboarding.onboarding_completed = True
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': 'http://example.com',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
 
     with (
         patch(
@@ -3123,11 +3086,14 @@ async def test_accept_tos_preserves_offline_flow_redirect(mock_request):
     mock_user_auth.refresh_token = SecretStr('test_refresh_token')
     mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': offline_redirect_url})
-
-    mock_get_post_auth_redirect = AsyncMock(
-        return_value='http://example.com/onboarding'
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': offline_redirect_url,
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
     )
+
+    mock_get_post_auth_redirect = AsyncMock(return_value='http://example.com/install')
 
     with (
         patch(
@@ -3150,7 +3116,7 @@ async def test_accept_tos_preserves_offline_flow_redirect(mock_request):
         # _get_post_auth_redirect should NOT be called for offline flow
         mock_get_post_auth_redirect.assert_not_called()
 
-        # The redirect_url should be preserved (not overridden to onboarding)
+        # The redirect_url should be preserved (not overridden by the post-auth redirect)
         import json
 
         response_body = json.loads(result.body.decode())
@@ -3194,10 +3160,12 @@ async def test_accept_tos_succeeds_for_oauth_v2_cookie_session_without_tokens(
     mock_user_auth.access_token_expires_at = None
     mock_user_auth.idp_refresh_token_expires_at = None
 
-    mock_request.json = AsyncMock(return_value={'redirect_url': 'http://example.com'})
-
-    mock_user_for_onboarding = MagicMock()
-    mock_user_for_onboarding.onboarding_completed = True
+    mock_request.json = AsyncMock(
+        return_value={
+            'redirect_url': 'http://example.com',
+            'accepted_documents': list(CLOUD_LEGAL_DOCUMENT_VERSIONS),
+        }
+    )
 
     with (
         patch(
@@ -3623,6 +3591,7 @@ def _create_link_callback_mocks(create_keycloak_user_info):
     mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
     mock_user_store.backfill_contact_name = AsyncMock()
     mock_user_store.backfill_user_email = AsyncMock()
+    mock_user_store.grant_super_admin_if_listed = AsyncMock()
 
     return mock_token_manager, mock_user_store
 
@@ -3773,3 +3742,357 @@ async def test_keycloak_callback_link_return_rejects_login_only_provider(
 
     assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
     mock_token_manager.store_idp_tokens.assert_not_called()
+
+
+AUDITED_USER_ID = '11111111-1111-1111-1111-111111111111'
+
+
+@pytest.fixture
+def audited_sign_in(mock_request, mock_background_tasks, create_keycloak_user_info):
+    """A Keycloak sign-in that succeeds, with the audit log recorder replaced.
+
+    The sign-in joins the user to no organization unless a test says so.
+    """
+    user = MagicMock(
+        id=AUDITED_USER_ID, current_org_id='org', accepted_tos='2025-01-01'
+    )
+    with (
+        patch('server.routes.auth.token_manager') as token_manager,
+        patch('server.routes.auth.set_response_cookie'),
+        patch('server.routes.auth.UserStore') as user_store,
+        patch('server.routes.auth.get_analytics_service'),
+        patch(
+            'server.routes.auth._should_redirect_to_install',
+            new=AsyncMock(return_value=False),
+        ),
+        patch('server.routes.auth.OrgInvitationService') as invitations,
+        patch('server.routes.auth.DefaultOrgBootstrapService') as default_org,
+        patch(
+            'server.routes.auth.record_invitation_accepted', new_callable=AsyncMock
+        ) as invitation_accepted,
+        patch(
+            'server.routes.auth.record_default_org_change', new_callable=AsyncMock
+        ) as default_org_change,
+        patch(
+            'server.routes.auth.record_auth_event', new_callable=AsyncMock
+        ) as signed_in,
+        patch(
+            'server.routes.auth.record_sign_in_refused', new_callable=AsyncMock
+        ) as refused,
+    ):
+        user_store.get_user_by_id = AsyncMock(return_value=user)
+        user_store.backfill_contact_name = AsyncMock()
+        user_store.backfill_user_email = AsyncMock()
+        user_store.grant_super_admin_if_listed = AsyncMock()
+        user_store.record_login = AsyncMock()
+        token_manager.get_keycloak_tokens = AsyncMock(
+            return_value=('test_access_token', 'test_refresh_token')
+        )
+        token_manager.get_user_info = AsyncMock(
+            return_value=create_keycloak_user_info(
+                sub=AUDITED_USER_ID,
+                preferred_username='test_user',
+                identity_provider='github',
+                email_verified=True,
+            )
+        )
+        token_manager.get_idp_token_by_user_id = AsyncMock(
+            return_value='stored_access_token'
+        )
+        token_manager.store_idp_tokens = AsyncMock()
+        token_manager.validate_offline_token = AsyncMock(return_value=True)
+        invitations.accept_pending_invitations_for_user = AsyncMock(return_value=[])
+        default_org.apply_for_user = AsyncMock(
+            return_value=(user, None, MembershipOutcome.UNCHANGED)
+        )
+
+        async def sign_in(authorizer=None, **state):
+            state = {'redirect_url': 'https://example.com/', **state}
+            return await keycloak_callback(
+                code='test_code',
+                state=base64.urlsafe_b64encode(json.dumps(state).encode()).decode(),
+                request=mock_request,
+                background_tasks=mock_background_tasks,
+                user_authorizer=authorizer or create_mock_user_authorizer(),
+            )
+
+        yield SimpleNamespace(
+            sign_in=sign_in,
+            user=user,
+            request=mock_request,
+            token_manager=token_manager,
+            user_store=user_store,
+            invitations=invitations,
+            default_org=default_org,
+            invitation_accepted=invitation_accepted,
+            default_org_change=default_org_change,
+            signed_in=signed_in,
+            refused=refused,
+        )
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_an_invitation_accepted_by_its_token(
+    audited_sign_in,
+):
+    # Arrange
+    invitation = MagicMock()
+    audited_sign_in.invitations.accept_invitation = AsyncMock(return_value=invitation)
+
+    # Act
+    await audited_sign_in.sign_in(invitation_token='inv-test-token-123')
+
+    # Assert
+    audited_sign_in.invitation_accepted.assert_awaited_once_with(
+        audited_sign_in.request,
+        AUDITED_USER_ID,
+        invitation,
+        signing_in=audited_sign_in.user,
+    )
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_an_invitation_accepted_by_email_match(
+    audited_sign_in,
+):
+    # Arrange
+    invitation = MagicMock()
+    audited_sign_in.invitations.accept_pending_invitations_for_user = AsyncMock(
+        return_value=[invitation]
+    )
+
+    # Act
+    await audited_sign_in.sign_in()
+
+    # Assert
+    audited_sign_in.invitation_accepted.assert_awaited_once_with(
+        audited_sign_in.request,
+        AUDITED_USER_ID,
+        invitation,
+        signing_in=audited_sign_in.user,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('outcome', 'created'),
+    [(MembershipOutcome.ADDED, False), (MembershipOutcome.CREATED, True)],
+)
+async def test_keycloak_callback_records_joining_or_creating_the_default_org(
+    audited_sign_in, outcome, created
+):
+    # Arrange
+    org = MagicMock()
+    audited_sign_in.default_org.apply_for_user = AsyncMock(
+        return_value=(audited_sign_in.user, org, outcome)
+    )
+
+    # Act
+    await audited_sign_in.sign_in()
+
+    # Assert
+    audited_sign_in.default_org_change.assert_awaited_once_with(
+        audited_sign_in.request, audited_sign_in.user, org, created=created
+    )
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_nothing_when_no_membership_changes(
+    audited_sign_in,
+):
+    # Act
+    await audited_sign_in.sign_in()
+
+    # Assert
+    audited_sign_in.invitation_accepted.assert_not_awaited()
+    audited_sign_in.default_org_change.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_the_sign_in(audited_sign_in):
+    # Act
+    await audited_sign_in.sign_in()
+
+    # Assert
+    audited_sign_in.signed_in.assert_awaited_once_with(
+        audited_sign_in.request,
+        'auth.login.succeeded',
+        audited_sign_in.user,
+        signing_in=True,
+        provider='github',
+    )
+    audited_sign_in.refused.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('role_check', 'authorizer', 'reason'),
+    [
+        (True, create_mock_user_authorizer(), 'missing_role'),
+        (
+            False,
+            create_mock_user_authorizer(success=False, error_detail='blocked'),
+            'blocked',
+        ),
+    ],
+)
+async def test_keycloak_callback_records_a_sign_in_refused_before_the_account_is_read(
+    audited_sign_in, role_check, authorizer, reason
+):
+    # Arrange
+    with patch('server.routes.auth.ROLE_CHECK_ENABLED', role_check):
+        # Act
+        with pytest.raises(HTTPException):
+            await audited_sign_in.sign_in(authorizer=authorizer)
+
+    # Assert: the account is named by its ID, for the recorder to look up.
+    audited_sign_in.refused.assert_awaited_once_with(
+        audited_sign_in.request,
+        'github',
+        reason,
+        user_id=AUDITED_USER_ID,
+        email=None,
+    )
+    audited_sign_in.signed_in.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_a_new_user_past_the_license_limit(
+    audited_sign_in,
+):
+    # Arrange
+    audited_sign_in.user_store.get_user_by_id = AsyncMock(return_value=None)
+    audited_sign_in.user_store.create_user = AsyncMock(
+        side_effect=UserLimitReachedError(1)
+    )
+
+    # Act
+    await audited_sign_in.sign_in()
+
+    # Assert
+    audited_sign_in.refused.assert_awaited_once_with(
+        audited_sign_in.request, 'github', 'user_limit_reached', email=None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('recaptcha_token', [None, 'token'])
+async def test_keycloak_callback_records_a_sign_in_blocked_by_recaptcha(
+    audited_sign_in, recaptcha_token
+):
+    # Arrange: a missing token is refused, and so is a token that is assessed
+    # as not allowed.
+    with (
+        patch('server.routes.auth.RECAPTCHA_SITE_KEY', 'test-site-key'),
+        patch('server.routes.auth.recaptcha_service') as recaptcha,
+    ):
+        recaptcha.create_assessment.return_value = MagicMock(allowed=False)
+
+        # Act
+        await audited_sign_in.sign_in(recaptcha_token=recaptcha_token)
+
+    # Assert
+    audited_sign_in.refused.assert_awaited_once_with(
+        audited_sign_in.request,
+        'github',
+        'recaptcha_blocked',
+        user=audited_sign_in.user,
+    )
+    audited_sign_in.signed_in.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_a_sign_in_held_for_email_verification(
+    audited_sign_in, create_keycloak_user_info
+):
+    # Arrange
+    audited_sign_in.token_manager.get_user_info.return_value = (
+        create_keycloak_user_info(
+            sub=AUDITED_USER_ID, identity_provider='github', email_verified=False
+        )
+    )
+    with (
+        patch('server.routes.email.verify_email', AsyncMock()),
+        patch('server.routes.auth.check_rate_limit_by_user_id', AsyncMock()),
+    ):
+        # Act
+        await audited_sign_in.sign_in()
+
+    # Assert
+    audited_sign_in.refused.assert_awaited_once_with(
+        audited_sign_in.request,
+        'github',
+        'email_not_verified',
+        user=audited_sign_in.user,
+    )
+    audited_sign_in.signed_in.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_a_sign_in_refused_without_git_tokens(
+    audited_sign_in,
+):
+    # Arrange: no provider tokens are stored, and Keycloak cannot supply them.
+    audited_sign_in.token_manager.get_idp_token_by_user_id = AsyncMock(
+        return_value=None
+    )
+    audited_sign_in.token_manager.store_idp_tokens = AsyncMock(
+        side_effect=httpx.HTTPError('502 Bad Gateway')
+    )
+    audited_sign_in.token_manager.logout = AsyncMock()
+
+    # Act
+    await audited_sign_in.sign_in()
+
+    # Assert
+    audited_sign_in.refused.assert_awaited_once_with(
+        audited_sign_in.request,
+        'github',
+        'git_provider_login_failed',
+        user=audited_sign_in.user,
+    )
+    audited_sign_in.signed_in.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_records_no_sign_in_for_a_git_provider_link(
+    audited_sign_in,
+):
+    # Act: the return leg of linking a provider, for a user who is signed in.
+    await audited_sign_in.sign_in(link_provider='github')
+
+    # Assert
+    audited_sign_in.signed_in.assert_not_awaited()
+    audited_sign_in.refused.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('auth_type', 'signed_out'),
+    [(AuthType.COOKIE, ['test_user_id']), (AuthType.BEARER, [])],
+)
+async def test_logout_records_a_sign_out_for_a_browser_session_only(
+    auth_type, signed_out
+):
+    # Arrange
+    mock_request = MagicMock()
+    mock_request.state.user_auth = SaasUserAuth(
+        refresh_token=SecretStr('refresh-token'),
+        user_id='test_user_id',
+        auth_type=auth_type,
+    )
+    with (
+        patch('server.routes.auth.token_manager') as mock_token_manager,
+        patch(
+            'server.routes.auth.record_sign_out', new_callable=AsyncMock
+        ) as mock_sign_out,
+    ):
+        mock_token_manager.logout = AsyncMock()
+
+        # Act
+        await logout(mock_request)
+
+    # Assert
+    assert [c.args for c in mock_sign_out.await_args_list] == [
+        (mock_request, user_id) for user_id in signed_out
+    ]

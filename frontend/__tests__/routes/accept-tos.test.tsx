@@ -1,3 +1,4 @@
+import React from "react";
 import { render, screen } from "@testing-library/react";
 import { it, describe, expect, vi, beforeEach, afterEach } from "vitest";
 import userEvent from "@testing-library/user-event";
@@ -11,7 +12,6 @@ import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 import { useSelectedOrganizationStore } from "#/stores/selected-organization-store";
 import { getSignupEntry, rememberCloudEntry } from "#/utils/signup-attribution";
 
-// Mock the react-router hooks
 vi.mock("react-router", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react-router")>()),
   useNavigate: () => vi.fn(),
@@ -28,7 +28,6 @@ vi.mock("react-router", async (importOriginal) => ({
   useRevalidator: () => ({ revalidate: vi.fn() }),
 }));
 
-// Mock the axios instance
 vi.mock("#/api/open-hands-axios", () => ({
   openHands: {
     post: vi.fn(),
@@ -44,9 +43,25 @@ vi.mock("react-i18next", async (importOriginal) => ({
       options ? `${key} ${JSON.stringify(options)}` : key,
     i18n: { language: "en", exists: () => false },
   }),
+  // Render each linked span of a Trans string as its tag name.
+  Trans: ({
+    i18nKey,
+    components,
+  }: {
+    i18nKey: string;
+    components: Record<string, React.ReactElement>;
+  }) => (
+    <>
+      {i18nKey}
+      {Object.entries(components).map(([name, element]) =>
+        React.cloneElement(element, { key: name }, name),
+      )}
+    </>
+  ),
 }));
 
-// Mock the toast handlers
+const CLOUD_DOCUMENTS = ["terms_of_service", "privacy_policy"];
+
 vi.mock("#/utils/custom-toast-handlers", () => ({
   displayErrorToast: vi.fn(),
 }));
@@ -60,7 +75,6 @@ const createSaasConfig = (deploymentMode?: DeploymentMode) => {
   };
 };
 
-// Create a wrapper with QueryClientProvider
 const createWrapper = () => {
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -91,10 +105,10 @@ describe("AcceptTOS", () => {
     vi.resetAllMocks();
   });
 
-  it("should render a TOS checkbox that is unchecked by default", () => {
+  it("should render a TOS checkbox that is unchecked by default", async () => {
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = await screen.findByRole("checkbox");
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
 
     expect(checkbox).not.toBeChecked();
@@ -105,7 +119,7 @@ describe("AcceptTOS", () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = await screen.findByRole("checkbox");
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
 
     expect(continueButton).toBeDisabled();
@@ -121,7 +135,6 @@ describe("AcceptTOS", () => {
       "handleCaptureConsent",
     );
 
-    // Mock the API response
     vi.mocked(openHands.post).mockResolvedValue({
       data: { redirect_url: "/dashboard" },
     });
@@ -129,13 +142,12 @@ describe("AcceptTOS", () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = await screen.findByRole("checkbox");
     await user.click(checkbox);
 
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
     await user.click(continueButton);
 
-    // Wait for the mutation to complete
     await new Promise(process.nextTick);
 
     expect(handleCaptureConsentSpy).toHaveBeenCalledWith(
@@ -144,6 +156,7 @@ describe("AcceptTOS", () => {
     );
     expect(openHands.post).toHaveBeenCalledWith("/api/accept_tos", {
       redirect_url: "/dashboard",
+      accepted_documents: CLOUD_DOCUMENTS,
     });
   });
 
@@ -157,12 +170,13 @@ describe("AcceptTOS", () => {
     });
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
-    await user.click(screen.getByRole("checkbox"));
+    await user.click(await screen.findByRole("checkbox"));
     await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
 
     await new Promise(process.nextTick);
     expect(openHands.post).toHaveBeenCalledWith("/api/accept_tos", {
       redirect_url: "/dashboard",
+      accepted_documents: CLOUD_DOCUMENTS,
       signup_entry_source: "marketing_website",
       utm_source: "newsletter",
       utm_campaign: "launch",
@@ -171,7 +185,6 @@ describe("AcceptTOS", () => {
   });
 
   it("should handle external redirect URLs", async () => {
-    // Mock the API response with an external URL
     const externalUrl = "https://example.com/callback";
     vi.mocked(openHands.post).mockResolvedValue({
       data: { redirect_url: externalUrl },
@@ -180,16 +193,32 @@ describe("AcceptTOS", () => {
     const user = userEvent.setup();
     render(<AcceptTOS />, { wrapper: createWrapper() });
 
-    const checkbox = screen.getByRole("checkbox");
+    const checkbox = await screen.findByRole("checkbox");
     await user.click(checkbox);
 
     const continueButton = screen.getByRole("button", { name: "TOS$CONTINUE" });
     await user.click(continueButton);
 
-    // Wait for the mutation to complete
     await new Promise(process.nextTick);
 
     expect(window.location.href).toBe(externalUrl);
+  });
+
+  it("loads the server-rendered MCP consent page after accepting terms", async () => {
+    const destination = "/external-mcp/consent?request=opaque_handle";
+    const replace = vi.fn();
+    vi.stubGlobal("location", { origin: "https://example.com", replace });
+    vi.mocked(openHands.post).mockResolvedValue({
+      data: { redirect_url: destination },
+    });
+
+    const user = userEvent.setup();
+    render(<AcceptTOS />, { wrapper: createWrapper() });
+    await user.click(await screen.findByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
+    await new Promise(process.nextTick);
+
+    expect(replace).toHaveBeenCalledWith(destination);
   });
 
   it("should name OpenHands Enterprise and link its terms on a self-hosted install", async () => {
@@ -222,13 +251,23 @@ describe("AcceptTOS", () => {
         name: 'TOS$ACCEPT_PRODUCT_TERMS_OF_SERVICE {"product":"OpenHands Cloud"}',
       }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "TOS$TERMS" })).toHaveAttribute(
+    expect(
+      await screen.findByText("TOS$ACCEPT_CLOUD_TERMS"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "tos" })).toHaveAttribute(
       "href",
       "https://www.openhands.dev/tos",
     );
+    expect(
+      screen.queryByRole("link", { name: "promotion" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "privacy" })).toHaveAttribute(
+      "href",
+      "https://www.openhands.dev/privacy",
+    );
   });
 
-  it("should keep the generic terms wording when the deployment mode is unknown", async () => {
+  it("should keep the generic heading and show the cloud terms when the deployment mode is unknown", async () => {
     vi.spyOn(OptionService, "getConfig").mockResolvedValue(createSaasConfig());
 
     render(<AcceptTOS />, { wrapper: createWrapper() });
@@ -238,9 +277,34 @@ describe("AcceptTOS", () => {
         name: "TOS$ACCEPT_TERMS_OF_SERVICE",
       }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "TOS$TERMS" })).toHaveAttribute(
+    expect(await screen.findByRole("link", { name: "tos" })).toHaveAttribute(
       "href",
       "https://www.openhands.dev/tos",
     );
+  });
+
+  it("does not send the cloud legal documents from a self-hosted install", async () => {
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+      createSaasConfig("self_hosted"),
+    );
+    vi.mocked(openHands.post).mockResolvedValue({
+      data: { redirect_url: "/dashboard" },
+    });
+    const user = userEvent.setup();
+    render(<AcceptTOS />, { wrapper: createWrapper() });
+
+    expect(
+      await screen.findByRole("link", { name: "TOS$TERMS" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("TOS$ACCEPT_CLOUD_TERMS"),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox"));
+    await user.click(screen.getByRole("button", { name: "TOS$CONTINUE" }));
+    await new Promise(process.nextTick);
+
+    expect(openHands.post).toHaveBeenCalledWith("/api/accept_tos", {
+      redirect_url: "/dashboard",
+    });
   });
 });

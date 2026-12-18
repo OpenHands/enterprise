@@ -113,6 +113,41 @@ class TestSQLAppConversationStartTaskService:
         assert retrieved_task.status == sample_task.status
         assert retrieved_task.request == sample_task.request
 
+    async def test_save_and_get_task_keeps_whether_its_sandbox_was_warm(
+        self,
+        service: SQLAppConversationStartTaskService,
+        sample_task: AppConversationStartTask,
+    ):
+        """Whether the task's sandbox came from the warm pool survives a save."""
+        # Arrange
+        sample_task.sandbox_from_warm_pool = True
+
+        # Act
+        await service.save_app_conversation_start_task(sample_task)
+        retrieved_task = await service.get_app_conversation_start_task(sample_task.id)
+
+        # Assert
+        assert retrieved_task is not None
+        assert retrieved_task.sandbox_from_warm_pool is True
+
+    async def test_save_and_get_task_keeps_whether_sharing_fell_back(
+        self,
+        service: SQLAppConversationStartTaskService,
+        sample_task: AppConversationStartTask,
+    ):
+        """Whether a launch that asked to share a sandbox had to start a new one
+        survives a save."""
+        # Arrange
+        sample_task.sandbox_reuse_fallback = True
+
+        # Act
+        await service.save_app_conversation_start_task(sample_task)
+        retrieved_task = await service.get_app_conversation_start_task(sample_task.id)
+
+        # Assert
+        assert retrieved_task is not None
+        assert retrieved_task.sandbox_reuse_fallback is True
+
     async def test_get_nonexistent_task(
         self, service: SQLAppConversationStartTaskService
     ):

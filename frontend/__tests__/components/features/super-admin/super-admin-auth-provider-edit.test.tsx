@@ -9,8 +9,10 @@ import type {
   OAuthProviderDetails,
 } from "#/api/auth-providers-service/auth-providers.types";
 import { DEFAULT_AUTH_PROVIDER_COLOR } from "#/api/auth-providers-service/auth-providers.types";
+import { superAdminService } from "#/api/super-admin-service/super-admin-service.api";
 import { SuperAdminAuthProviderEdit } from "#/components/features/super-admin/super-admin-auth-provider-edit";
 import {
+  GITHUB_ENTERPRISE_PROVIDER,
   GITHUB_PROVIDER,
   KEYCLOAK_GITHUB_LOGIN_PROVIDER,
   PASSWORD_PROVIDER,
@@ -27,7 +29,7 @@ const NEW_OAUTH_DETAILS: OAuthProviderDetails = {
   userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo",
   scopes: ["openid", "email"],
   permitted_drift_seconds: 60,
-  legacy_keycloak_type: null,
+  legacy_keycloak_git_provider_id: null,
   named_secret: null,
   attribute_mapping: {},
 };
@@ -41,8 +43,37 @@ const NEW_OAUTH_PROVIDER: AuthProvider = {
   details: NEW_OAUTH_DETAILS,
 };
 
+const PLATFORM_ORG_ID = "11111111-1111-4111-8111-111111111111";
+const PLATFORM_MAPPING = { group: "Platform", org_id: PLATFORM_ORG_ID };
+const GROUP_MAPPING = "super-admin-auth-provider-group-org-mapping";
+
+/** The team organizations the mapping's organization picker offers. */
+function mockTeamOrganizations() {
+  return vi.spyOn(superAdminService, "listOrganizations").mockResolvedValue({
+    items: [
+      {
+        id: PLATFORM_ORG_ID,
+        name: "Platform Team",
+        contact_email: null,
+        contact_name: null,
+        member_count: 3,
+        is_personal: false,
+        status: "active",
+      },
+    ],
+    total: 1,
+    current_page: 1,
+    per_page: 100,
+  });
+}
+
 function renderEditPage(provider: AuthProvider) {
   vi.spyOn(authProvidersService, "getAuthProvider").mockResolvedValue(provider);
+  vi.spyOn(authProvidersService, "listAuthProviders").mockResolvedValue([
+    GITHUB_PROVIDER,
+    GITHUB_ENTERPRISE_PROVIDER,
+    KEYCLOAK_GITHUB_LOGIN_PROVIDER,
+  ]);
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -337,7 +368,7 @@ describe("Super Admin Auth Provider edit page", () => {
           userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo",
           scopes: ["openid", "email"],
           permitted_drift_seconds: 60,
-          legacy_keycloak_type: null,
+          legacy_keycloak_git_provider_id: null,
           named_secret: null,
           attribute_mapping: {},
         },
@@ -419,18 +450,20 @@ describe("Super Admin Auth Provider edit page", () => {
     ).toBeDisabled();
   });
 
-  it("loads legacy_keycloak_type and keeps it when another OAuth field is changed", async () => {
+  it("loads legacy_keycloak_git_provider_id and keeps it when another OAuth field is changed", async () => {
     const user = userEvent.setup();
     const updateAuthProvider = vi
       .spyOn(authProvidersService, "updateAuthProvider")
       .mockResolvedValue(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
     const form = await renderEditPage(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
 
-    expect(
-      within(form).getByTestId(
-        "super-admin-auth-provider-legacy-keycloak-type",
-      ),
-    ).toHaveValue("GitHub");
+    await waitFor(() =>
+      expect(
+        within(form).getByTestId(
+          "super-admin-auth-provider-legacy-keycloak-git-provider",
+        ),
+      ).toHaveValue("GitHub"),
+    );
 
     const scopesInput = within(form).getByTestId(
       "super-admin-auth-provider-scopes",
@@ -448,7 +481,41 @@ describe("Super Admin Auth Provider edit page", () => {
           details: expect.objectContaining({
             provider_type: "enterprise_sso",
             scopes: ["openid"],
-            legacy_keycloak_type: "github",
+            legacy_keycloak_git_provider_id: 1,
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("picks the Keycloak-federated git provider by id when several share a type", async () => {
+    const user = userEvent.setup();
+    const updateAuthProvider = vi
+      .spyOn(authProvidersService, "updateAuthProvider")
+      .mockResolvedValue(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
+    const form = await renderEditPage(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
+
+    await user.click(
+      await within(form).findByTestId(
+        "super-admin-auth-provider-legacy-keycloak-git-provider",
+      ),
+    );
+    expect(
+      screen.queryByRole("option", { name: "Log in with GitHub" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      await screen.findByRole("option", { name: "GitHub Enterprise" }),
+    );
+    await user.click(
+      within(form).getByTestId("super-admin-auth-provider-form-submit"),
+    );
+
+    await waitFor(() =>
+      expect(updateAuthProvider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 4,
+          details: expect.objectContaining({
+            legacy_keycloak_git_provider_id: GITHUB_ENTERPRISE_PROVIDER.id,
           }),
         }),
       ),
@@ -537,7 +604,7 @@ describe("Super Admin Auth Provider edit page", () => {
     );
   });
 
-  it("clears legacy_keycloak_type when the field is cleared", async () => {
+  it("clears legacy_keycloak_git_provider_id when the field is cleared", async () => {
     const user = userEvent.setup();
     const updateAuthProvider = vi
       .spyOn(authProvidersService, "updateAuthProvider")
@@ -545,8 +612,8 @@ describe("Super Admin Auth Provider edit page", () => {
     const form = await renderEditPage(KEYCLOAK_GITHUB_LOGIN_PROVIDER);
 
     await user.clear(
-      within(form).getByTestId(
-        "super-admin-auth-provider-legacy-keycloak-type",
+      await within(form).findByTestId(
+        "super-admin-auth-provider-legacy-keycloak-git-provider",
       ),
     );
     await user.click(
@@ -556,7 +623,9 @@ describe("Super Admin Auth Provider edit page", () => {
     await waitFor(() =>
       expect(updateAuthProvider).toHaveBeenCalledWith(
         expect.objectContaining({
-          details: expect.objectContaining({ legacy_keycloak_type: null }),
+          details: expect.objectContaining({
+            legacy_keycloak_git_provider_id: null,
+          }),
         }),
       ),
     );
@@ -1112,5 +1181,149 @@ describe("Super Admin Auth Provider edit page", () => {
         }),
       ),
     );
+  });
+
+  it("saves a group mapping with the id of the organization picked by name", async () => {
+    const user = userEvent.setup();
+    mockTeamOrganizations();
+    const updateAuthProvider = vi
+      .spyOn(authProvidersService, "updateAuthProvider")
+      .mockResolvedValue(NEW_OAUTH_PROVIDER);
+    const form = await renderEditPage(NEW_OAUTH_PROVIDER);
+
+    await user.click(within(form).getByTestId(`${GROUP_MAPPING}-add`));
+    await user.type(
+      within(form).getByTestId(`${GROUP_MAPPING}-group-0`),
+      "Platform",
+    );
+    await user.click(within(form).getByTestId(`${GROUP_MAPPING}-org-0`));
+    await user.click(
+      await screen.findByRole("option", { name: "Platform Team" }),
+    );
+    await user.click(
+      within(form).getByTestId("super-admin-auth-provider-form-submit"),
+    );
+
+    await waitFor(() =>
+      expect(updateAuthProvider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: expect.objectContaining({
+            group_org_mappings: [PLATFORM_MAPPING],
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("keeps Save disabled while a mapping has a group but no organization", async () => {
+    const user = userEvent.setup();
+    mockTeamOrganizations();
+    const form = await renderEditPage(NEW_OAUTH_PROVIDER);
+
+    await user.click(within(form).getByTestId(`${GROUP_MAPPING}-add`));
+    await user.type(
+      within(form).getByTestId(`${GROUP_MAPPING}-group-0`),
+      "Platform",
+    );
+
+    expect(
+      within(form).getByTestId("super-admin-auth-provider-form-submit"),
+    ).toBeDisabled();
+  });
+
+  it("shows a saved mapping with its group and organization name", async () => {
+    mockTeamOrganizations();
+
+    const form = await renderEditPage({
+      ...NEW_OAUTH_PROVIDER,
+      details: { ...NEW_OAUTH_DETAILS, group_org_mappings: [PLATFORM_MAPPING] },
+    });
+
+    expect(within(form).getByTestId(`${GROUP_MAPPING}-group-0`)).toHaveValue(
+      "Platform",
+    );
+    await waitFor(() =>
+      expect(within(form).getByTestId(`${GROUP_MAPPING}-org-0`)).toHaveValue(
+        "Platform Team",
+      ),
+    );
+  });
+
+  it("saves an empty mapping list when the last mapping is removed", async () => {
+    const user = userEvent.setup();
+    mockTeamOrganizations();
+    const updateAuthProvider = vi
+      .spyOn(authProvidersService, "updateAuthProvider")
+      .mockResolvedValue(NEW_OAUTH_PROVIDER);
+    const form = await renderEditPage({
+      ...NEW_OAUTH_PROVIDER,
+      details: { ...NEW_OAUTH_DETAILS, group_org_mappings: [PLATFORM_MAPPING] },
+    });
+
+    await user.click(within(form).getByTestId(`${GROUP_MAPPING}-remove-0`));
+    await user.click(
+      within(form).getByTestId("super-admin-auth-provider-form-submit"),
+    );
+
+    await waitFor(() =>
+      expect(updateAuthProvider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: expect.objectContaining({ group_org_mappings: [] }),
+        }),
+      ),
+    );
+  });
+
+  it("keeps a SAML provider's group mappings when another field is edited", async () => {
+    const user = userEvent.setup();
+    mockTeamOrganizations();
+    const updateAuthProvider = vi
+      .spyOn(authProvidersService, "updateAuthProvider")
+      .mockResolvedValue(SAML_PROVIDER);
+    const form = await renderEditPage({
+      ...SAML_PROVIDER,
+      details: {
+        kind: "SamlProviderDetails",
+        metadata_url: null,
+        idp_entity_id: "https://idp.example.com/entity",
+        sso_url: "https://idp.example.com/sso",
+        sso_binding: "redirect",
+        slo_url: null,
+        idp_x509_cert: null,
+        sp_private_key: null,
+        sp_x509_cert: null,
+        name_id_format: null,
+        attribute_mapping: {},
+        group_org_mappings: [PLATFORM_MAPPING],
+      },
+    });
+
+    const sloUrlInput = within(form).getByTestId(
+      "super-admin-auth-provider-slo-url",
+    );
+    await user.clear(sloUrlInput);
+    await user.type(sloUrlInput, "https://idp.example.com/slo-2");
+    await user.click(
+      within(form).getByTestId("super-admin-auth-provider-form-submit"),
+    );
+
+    await waitFor(() =>
+      expect(updateAuthProvider).toHaveBeenCalledWith(
+        expect.objectContaining({
+          details: expect.objectContaining({
+            kind: "SamlProviderDetails",
+            group_org_mappings: [PLATFORM_MAPPING],
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("offers no group mapping for a provider that is not used for login", async () => {
+    const form = await renderEditPage(GITHUB_PROVIDER);
+
+    expect(
+      within(form).queryByTestId(`${GROUP_MAPPING}s`),
+    ).not.toBeInTheDocument();
   });
 });

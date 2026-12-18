@@ -18,6 +18,10 @@ from server.routes.org_models import (
     OrgAppSettingsUpdate,
     OrgConcurrentModificationError,
 )
+from storage.agent_profile_resolution import (
+    check_org_default_provider_connection,
+    org_default_provider_connection_id,
+)
 from storage.lite_llm_manager import is_litellm_enabled
 from storage.org import Org
 from storage.org_store import OrgStore
@@ -79,9 +83,17 @@ class OrgAppSettingsStore:
             Org: The validated (and potentially updated) organization
         """
         gateway_enabled = await is_litellm_enabled()
-        if org.org_version < ORG_SETTINGS_VERSION or (
-            not gateway_enabled and OrgStore._needs_gateway_off_repair(org)
-        ):
+        if not self._needs_version_repair(org, gateway_enabled):
+            return org
+        # The repair rewrites ``agent_settings`` whole: lock the row and
+        # re-read it (``populate_existing`` refreshes the instance this session
+        # already holds), so a concurrent unlink and provider-connection delete
+        # is read back instead of overwritten with the link read earlier.
+        locked = await self._lock_and_reread(org.id)
+        if locked is None:
+            return org
+        org = locked
+        if self._needs_version_repair(org, gateway_enabled):
             org.org_version = ORG_SETTINGS_VERSION
             # Only rewrite the default LLM config for orgs still on the managed
             # default; BYOK orgs keep their custom model/base_url on upgrade.
@@ -95,6 +107,27 @@ class OrgAppSettingsStore:
             await self.db_session.refresh(org)
 
         return org
+
+    @staticmethod
+    def _needs_version_repair(org: Org, gateway_enabled: bool) -> bool:
+        return org.org_version < ORG_SETTINGS_VERSION or (
+            not gateway_enabled and OrgStore._needs_gateway_off_repair(org)
+        )
+
+    async def _lock_and_reread(self, org_id: UUID) -> Org | None:
+        """Lock the org row and refresh it from the database.
+
+        ``SELECT ... FOR UPDATE`` alone returns an instance this session
+        already loaded with its old attribute values; ``populate_existing``
+        overwrites them with the row as of the lock.
+        """
+        result = await self.db_session.execute(
+            select(Org)
+            .filter(Org.id == org_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalars().first()
 
     async def update_org_app_settings(
         self, org_id: UUID, update_data: OrgAppSettingsUpdate
@@ -122,10 +155,7 @@ class OrgAppSettingsStore:
         """
         logger = logging.getLogger(__name__)
 
-        result = await self.db_session.execute(
-            select(Org).filter(Org.id == org_id).with_for_update()
-        )
-        org = result.scalars().first()
+        org = await self._lock_and_reread(org_id)
 
         if not org:
             return None
@@ -214,11 +244,15 @@ class OrgAppSettingsStore:
         # and this is a diff to merge into the JSON column, not a value to set.
         agent_settings_diff = update_dict.pop('agent_settings_diff', None)
         if agent_settings_diff is not None:
+            previous_connection_id = org_default_provider_connection_id(
+                org.agent_settings
+            )
             org.agent_settings = OrgStore._merge_and_validate_settings(
                 org.agent_settings,
                 agent_settings_diff,
                 OpenHandsAgentSettings,
             ).model_dump(mode='json', exclude_unset=True)
+            check_org_default_provider_connection(org, previous_connection_id)
 
         # Update regular org fields
         for field, value in update_dict.items():

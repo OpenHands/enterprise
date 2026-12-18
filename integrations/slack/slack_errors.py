@@ -28,6 +28,11 @@ class SlackErrorCode(Enum):
     MISSING_SETTINGS = 'SLACK_ERR_008'
     MISSING_SLACK_SCOPES = 'SLACK_ERR_009'
     NO_REPOSITORY_SELECTED = 'SLACK_ERR_010'
+    THREAD_HAS_CONVERSATION = 'SLACK_ERR_011'
+    THREAD_CONVERSATION_STARTING = 'SLACK_ERR_012'
+    THREAD_MAPPING_CONFLICT = 'SLACK_ERR_013'
+    THREAD_CONVERSATION_UNCONFIRMED = 'SLACK_ERR_014'
+    THREAD_START_SUPERSEDED = 'SLACK_ERR_015'
     UNEXPECTED_ERROR = 'SLACK_ERR_999'
 
 
@@ -108,6 +113,33 @@ _USER_MESSAGES: dict[SlackErrorCode, str] = {
     SlackErrorCode.NO_REPOSITORY_SELECTED: (
         'Select at least one repository before pressing Start, or choose No Repository.'
     ),
+    SlackErrorCode.THREAD_HAS_CONVERSATION: (
+        'This thread already has an OpenHands conversation, so this request did not '
+        'start a new one and any repository selection was not used. '
+        'Mention me again in this thread to continue that conversation.'
+    ),
+    SlackErrorCode.THREAD_CONVERSATION_STARTING: (
+        '⏳ The OpenHands conversation for this thread is still starting, so this '
+        'request was not started and any repository selection was not used. '
+        'Wait a moment, then mention me again in this thread. '
+        'If this keeps happening, start a new thread.'
+    ),
+    SlackErrorCode.THREAD_MAPPING_CONFLICT: (
+        '⚠️ This thread is linked to more than one OpenHands conversation, so I '
+        'cannot tell which one to continue (ref: {code}). Please start a new '
+        'thread, or contact your OpenHands administrator.'
+    ),
+    SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED: (
+        '⚠️ The OpenHands conversation for this thread was requested, but I could '
+        'not confirm that it was created and connected to this thread, so I will '
+        'not start another one here (ref: {code}). If it appears in your '
+        'OpenHands conversations, continue it there; otherwise start a new thread.'
+    ),
+    SlackErrorCode.THREAD_START_SUPERSEDED: (
+        'This request stalled before its conversation was created, and the '
+        'thread was handed to a newer request, so it was stopped and nothing '
+        'was started. Mention me again in this thread if you still need it.'
+    ),
     SlackErrorCode.UNEXPECTED_ERROR: (
         'Uh oh! There was an unexpected error (ref: {code}). Please try again later.'
     ),
@@ -136,3 +168,16 @@ def get_user_message(error_code: SlackErrorCode, **kwargs) -> str:
         )
         # Return a generic error message with the code for debugging
         return f'An error occurred (ref: {error_code.value}). Please try again later.'
+
+
+# Raised when a Slack thread cannot be routed to a single conversation. They
+# reach the requester only, through the manager's error handler.
+SLACK_THREAD_ROUTING_ERRORS = frozenset(
+    {
+        SlackErrorCode.THREAD_HAS_CONVERSATION,
+        SlackErrorCode.THREAD_CONVERSATION_STARTING,
+        SlackErrorCode.THREAD_MAPPING_CONFLICT,
+        SlackErrorCode.THREAD_CONVERSATION_UNCONFIRMED,
+        SlackErrorCode.THREAD_START_SUPERSEDED,
+    }
+)

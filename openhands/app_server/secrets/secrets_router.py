@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from redis.asyncio.lock import Lock as RedisLock
 from redis.exceptions import LockError as RedisLockError
 
+from openhands.app_server.config import depends_user_context
 from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.errors import AuthError
 from openhands.app_server.integrations.provider import (
@@ -22,15 +23,23 @@ from openhands.app_server.integrations.provider import (
     ProviderType,
 )
 from openhands.app_server.integrations.utils import validate_provider_token
+from openhands.app_server.secrets.provider_token_secrets import (
+    get_provider_token_secret_specs,
+)
 from openhands.app_server.secrets.secrets_models import (
     CustomSecretCreate,
     CustomSecretPage,
     CustomSecretScope,
     CustomSecretWithoutValue,
+    OAuthTokenSecretList,
+    OAuthTokenSecretWithoutValue,
+    SecretDelivery,
+    SecretProxyAvailability,
     Secrets,
 )
 from openhands.app_server.secrets.secrets_store import SecretsStore
 from openhands.app_server.settings.settings_models import POSTProviderModel
+from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user_auth import (
     get_provider_tokens,
     get_secrets,
@@ -38,6 +47,7 @@ from openhands.app_server.user_auth import (
     get_user_id,
     reject_service_account,
 )
+from openhands.app_server.utils import secret_proxy_hooks
 from openhands.app_server.utils.dependencies import get_dependencies
 from openhands.app_server.utils.models import EditResponse
 from openhands.app_server.utils.redis import get_redis_client_async, redis_exceptions
@@ -62,6 +72,61 @@ def _validate_codex_auth_secret(name: str, value: str) -> None:
             detail=_INVALID_CODEX_AUTH_DETAIL,
         )
 
+
+async def _resolve_delivery(
+    incoming: CustomSecretWithoutValue,
+    existing: CustomSecret | None,
+    secrets_store: SecretsStore,
+    *,
+    with_value: bool,
+) -> tuple[SecretDelivery, tuple[str, ...]]:
+    """The delivery and approved hosts to store for a personal secret.
+
+    A request that does not name a delivery keeps the stored one, so a client
+    that predates the field, or a form shown while the beta is unavailable,
+    cannot turn a proxy secret into a direct one. A stored proxy secret is
+    never turned into a direct one (409). Setting up proxy delivery, or
+    changing a proxy secret's approved hosts, needs the store's organization
+    to be eligible for the beta; re-sending the stored hosts does not. A
+    request that brings no value (``with_value`` false) can remove approved
+    hosts of a proxy secret but never add one (409).
+    """
+    if 'delivery' not in incoming.model_fields_set:
+        delivery, proxy_hosts = (
+            (existing.delivery, existing.proxy_hosts)
+            if existing
+            else (SecretDelivery.DIRECT, ())
+        )
+    else:
+        delivery, proxy_hosts = incoming.delivery, tuple(incoming.proxy_hosts)
+        stored_hosts = (
+            set(existing.proxy_hosts)
+            if existing is not None and existing.delivery == SecretDelivery.PROXY
+            else None
+        )
+        if stored_hosts is not None and delivery != SecretDelivery.PROXY:
+            secret_proxy_hooks.refuse_downgrade()
+        unchanged = stored_hosts is not None and stored_hosts == set(proxy_hosts)
+        if delivery == SecretDelivery.PROXY and not unchanged:
+            await secret_proxy_hooks.require_available(
+                await secret_proxy_hooks.secrets_store_org_id(secrets_store)
+            )
+        if (
+            stored_hosts is not None
+            and not with_value
+            and not set(proxy_hosts) <= stored_hosts
+        ):
+            secret_proxy_hooks.refuse_new_hosts()
+    if delivery == SecretDelivery.PROXY and incoming.name == CODEX_AUTH_SECRET_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f'{CODEX_AUTH_SECRET_NAME} is a credential file and cannot use '
+            'proxy delivery',
+        )
+    return delivery, proxy_hosts
+
+
+user_context_dependency = depends_user_context()
 
 # Create router with /api/v1/secrets prefix
 router = APIRouter(
@@ -365,7 +430,6 @@ async def search_custom_secrets(
     Retrieves the names and descriptions of custom secrets for the authenticated user.
     Results are paginated and can be filtered by name.
 
-    In SaaS mode, includes the system-generated OPENHANDS_API_KEY which cannot be deleted.
     In SaaS mode, also includes org-shared secrets (scope=organization), with suffix
     deduplication applied so that a personal secret and an org-shared secret with the
     same base name are both listed as distinct entries.
@@ -383,6 +447,7 @@ async def search_custom_secrets(
         personal_items: list[
             tuple[str, str | None]
         ] = await secrets_store.list_personal()
+        personal_proxy_hosts = await secrets_store.list_personal_proxy_hosts()
 
         # Fetch org-shared secrets (names + descriptions only)
         effective_org_id = getattr(secrets_store, 'effective_org_id', None)
@@ -390,24 +455,6 @@ async def search_custom_secrets(
         if effective_org_id is not None:
             org_store = await OrgSecretsStore.get_instance(effective_org_id)
             shared_items = await org_store.list_shared()
-
-        # Also include OPENHANDS_API_KEY (system-generated, personal scope).
-        # It is not a stored custom secret, so flag it as system-managed:
-        # the personal update/delete endpoints cannot act on it.
-        system_managed_names: set[str] = set()
-        if user_secrets and user_secrets.custom_secrets:
-            personal_names = {name for name, _ in personal_items}
-            if 'OPENHANDS_API_KEY' in user_secrets.custom_secrets:
-                if 'OPENHANDS_API_KEY' not in personal_names:
-                    personal_items.append(
-                        (
-                            'OPENHANDS_API_KEY',
-                            user_secrets.custom_secrets[
-                                'OPENHANDS_API_KEY'
-                            ].description,
-                        )
-                    )
-                    system_managed_names.add('OPENHANDS_API_KEY')
 
         # Merge personal + shared with suffix dedup.
         # Personal secrets win the bare name; org-shared secrets that
@@ -419,12 +466,16 @@ async def search_custom_secrets(
             if name__contains and name__contains.lower() not in name.lower():
                 continue
             effective_name = _resolve_unique_name(name, taken_names)
+            is_proxy = name in personal_proxy_hosts
             all_secrets.append(
                 CustomSecretWithoutValue.model_construct(
                     name=effective_name,
                     description=desc,
                     scope=CustomSecretScope.PERSONAL,
-                    system_managed=name in system_managed_names,
+                    delivery=SecretDelivery.PROXY
+                    if is_proxy
+                    else SecretDelivery.DIRECT,
+                    proxy_hosts=personal_proxy_hosts[name] if is_proxy else [],
                 )
             )
             taken_names.add(effective_name)
@@ -438,6 +489,8 @@ async def search_custom_secrets(
                     name=effective_name,
                     description=shared.description,
                     scope=CustomSecretScope.ORGANIZATION,
+                    delivery=shared.delivery,
+                    proxy_hosts=shared.proxy_hosts,
                 )
             )
             taken_names.add(effective_name)
@@ -475,6 +528,42 @@ async def search_custom_secrets(
         next_page_id = page_items[-1].name if page_items else None
 
     return CustomSecretPage(items=page_items, next_page_id=next_page_id)
+
+
+@router.get('/proxy-delivery')
+async def get_secret_proxy_availability(
+    secrets_store: SecretsStore = Depends(get_secrets_store),
+) -> SecretProxyAvailability:
+    """Whether the caller's current organization may use proxy delivery.
+
+    The settings UI offers proxy delivery only when this is true. Every write
+    and grant path checks the same answer itself.
+    """
+    org_id = await secret_proxy_hooks.secrets_store_org_id(secrets_store)
+    return SecretProxyAvailability(available=await secret_proxy_hooks.available(org_id))
+
+
+@router.get('/oauth-tokens')
+async def list_oauth_token_secrets(
+    user_context: UserContext = user_context_dependency,
+) -> OAuthTokenSecretList:
+    """List the read-only OAuth access token secrets injected into sandboxes.
+
+    Names and descriptions only; token values are never returned. Uses the same
+    logic that builds the sandbox secrets, so the list matches what a new
+    sandbox receives.
+    """
+    specs = await get_provider_token_secret_specs(user_context)
+    return OAuthTokenSecretList(
+        items=[
+            OAuthTokenSecretWithoutValue(
+                name=spec.name,
+                description=spec.description,
+                provider=spec.provider_type,
+            )
+            for spec in sorted(specs, key=lambda spec: spec.name)
+        ]
+    )
 
 
 @router.post(
@@ -516,11 +605,19 @@ async def create_custom_secret(
             if secret_name in custom_secrets
             else ''
         )
+        delivery, proxy_hosts = await _resolve_delivery(
+            incoming_secret,
+            custom_secrets.get(secret_name),
+            secrets_store,
+            with_value=True,
+        )
         custom_secrets[secret_name] = CustomSecret(
             secret=secret_value,
             description=secret_description
             if secret_description is not None
             else existing_description,
+            delivery=delivery,
+            proxy_hosts=proxy_hosts,
         )
 
         # Create a new Secrets that preserves provider tokens
@@ -585,9 +682,14 @@ async def update_custom_secret(
                 detail=f'Secret {secret_name} already exists',
             )
 
+        delivery, proxy_hosts = await _resolve_delivery(
+            incoming_secret, existing_secret, secrets_store, with_value=False
+        )
         custom_secrets[secret_name] = CustomSecret(
             secret=existing_secret.secret,
             description=secret_description or '',
+            delivery=delivery,
+            proxy_hosts=proxy_hosts,
         )
 
         updated_secrets = Secrets(

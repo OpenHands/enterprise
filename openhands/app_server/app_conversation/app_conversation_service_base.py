@@ -30,8 +30,10 @@ from openhands.app_server.app_conversation.additional_repositories import (
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     AgentType,
+    AppConversationStartRequest,
     AppConversationStartTask,
     AppConversationStartTaskStatus,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.app_conversation_service import (
     AppConversationService,
@@ -49,21 +51,25 @@ from openhands.app_server.app_conversation.skill_loader import (
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo
 from openhands.app_server.settings.settings_models import MarketplaceRegistration
+from openhands.app_server.settings.verification_requirement import (
+    build_confirmation_policy,
+)
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils.git import (
     configure_git_user_settings,
     ensure_valid_git_branch_name,
+)
+from openhands.app_server.utils.public_extension_policy import (
+    instance_public_skills_enabled,
+    is_public_catalog_skill_source,
 )
 from openhands.sdk import Agent, LLMSummarizingCondenser
 from openhands.sdk.context import AgentContext
 from openhands.sdk.llm import LLM
 from openhands.sdk.secret import SecretSource
 from openhands.sdk.security import (
-    AlwaysConfirm,
     ConfirmationPolicyBase,
-    ConfirmRisky,
     LLMSecurityAnalyzer,
-    NeverConfirm,
     SecurityAnalyzerBase,
 )
 from openhands.sdk.skills import Skill
@@ -94,6 +100,15 @@ def _warn_unresolved_marketplace_sources(
 
 PRE_COMMIT_HOOK = '.git/hooks/pre-commit'
 PRE_COMMIT_LOCAL = '.git/hooks/pre-commit.local'
+SETUP_SCRIPT = '.openhands/setup.sh'
+SETUP_SCRIPT_TIMEOUT_SECONDS = 600
+# The agent server's own limit is a little later than ours, so ours is the one
+# that fires and the server still stops a command we lose track of.
+_SETUP_SCRIPT_SERVER_GRACE_SECONDS = 30
+_SETUP_SCRIPT_POLL_SECONDS = 1.0
+_SETUP_SCRIPT_STOP_TIMEOUT_SECONDS = 10.0
+# Consecutive failed output reads after which the result counts as unavailable.
+_SETUP_SCRIPT_MAX_READ_FAILURES = 3
 
 # Secret names that carry a user-configured GPG signing key (case-insensitive).
 # The secret value is the ASCII-armored private key (optionally base64-encoded)
@@ -149,6 +164,45 @@ def get_project_dir(
         repo_name = selected_repository.split('/')[-1]
         return f'{working_dir}/{repo_name}'
     return working_dir
+
+
+# The planner writes PLAN.md into a config directory under the project root
+# returned by ``get_project_dir``. GitHub/Forgejo and the no-provider case use
+# the SDK default ``.agents_tmp``; GitLab and Azure DevOps reject a leading dot
+# in the folder name, so the launch flow (and every reader of the plan) must
+# use ``agents-tmp-config`` there instead. Keep this in sync with the SDK's
+# ``openhands.tools.planning_file_editor`` defaults so Preview→Build reads
+# exactly the file the planner wrote, regardless of provider or grouping
+# strategy.
+PLAN_FILENAME = 'PLAN.md'
+DEFAULT_PLAN_CONFIG_DIR = '.agents_tmp'
+GITLAB_AZURE_PLAN_CONFIG_DIR = 'agents-tmp-config'
+
+
+def plan_config_dir(git_provider: ProviderType | None) -> str:
+    """The PLAN.md config directory for a provider.
+
+    GitLab and Azure DevOps cannot host a ``.agents_tmp`` folder (a leading
+    dot is invalid for them), so the plan lives in ``agents-tmp-config``;
+    every other provider, and the no-provider case, use the SDK default.
+    """
+    if git_provider in (ProviderType.GITLAB, ProviderType.AZURE_DEVOPS):
+        return GITLAB_AZURE_PLAN_CONFIG_DIR
+    return DEFAULT_PLAN_CONFIG_DIR
+
+
+def compute_plan_path(project_dir: str, git_provider: ProviderType | None) -> str:
+    """Absolute PLAN.md path the planner writes for ``project_dir`` and provider.
+
+    ``project_dir`` is the conversation's authoritative project root (see
+    ``get_project_dir``) — the primary repository's folder (or the working
+    folder when there is none), resolved from the launch-pinned working
+    directory, not the sandbox-spec base. The same resolution is used at
+    launch (where the planning tool is handed its ``plan_path``) and at read
+    time (Preview and Build), so the file read is the file written, across
+    grouping strategies and providers.
+    """
+    return f'{project_dir}/{plan_config_dir(git_provider)}/{PLAN_FILENAME}'
 
 
 # Per-conversation file holding the Azure DevOps exchange JWT the credential
@@ -253,6 +307,27 @@ _GIT_CREDENTIAL_TOKEN_SUBDIR = '.openhands/git-credentials'
 _GIT_CREDENTIAL_TOKEN_DIR = f'$HOME/{_GIT_CREDENTIAL_TOKEN_SUBDIR}'
 _GIT_CREDENTIAL_HELPER = '$HOME/.openhands/git-credential-helper'
 
+# Brokered GitLab (OHE-4328): the relay lease lives only in memory, and a
+# helper scoped to the relay's origin hands it to git. Nothing GitLab-bound is
+# persisted: the remote stays the plain project URL.
+_GITLAB_RELAY_LEASE_DIR = '/dev/shm/openhands-gitlab-relay'
+_GITLAB_RELAY_LEASE_FILE = f'{_GITLAB_RELAY_LEASE_DIR}/lease'
+_GITLAB_RELAY_HELPER = '$HOME/.openhands/gitlab-relay-credential-helper'
+_GITLAB_RELAY_USERNAME = 'openhands-relay'
+_GITLAB_RELAY_HELPER_SCRIPT = f"""#!/bin/sh
+if [ "$1" != "get" ]; then
+  exit 0
+fi
+cat > /dev/null
+lease_file="{_GITLAB_RELAY_LEASE_FILE}"
+if [ ! -r "$lease_file" ]; then
+  echo "openhands: no GitLab relay lease in this sandbox" >&2
+  exit 0
+fi
+printf 'username=%s\\n' "{_GITLAB_RELAY_USERNAME}"
+printf 'password=%s\\n' "$(cat "$lease_file")"
+"""
+
 # The git username each provider pairs with a token. Bitbucket tokens stored as
 # ``user:secret`` carry their own username, which the helper uses instead.
 _GIT_CREDENTIAL_USERNAMES = {
@@ -262,6 +337,34 @@ _GIT_CREDENTIAL_USERNAMES = {
     ProviderType.BITBUCKET_DATA_CENTER: 'x-token-auth',
     ProviderType.FORGEJO: 'x-access-token',
 }
+
+
+def credential_helper_key(
+    provider: ProviderType, git_provider_id: int | None = None
+) -> str:
+    """Name of a credential helper's token file and of its helper argument.
+
+    The provider's value, plus the connected row's id when the credential is
+    that of one row of a type the user connected several times, so rows of one
+    type never share a token file in a sandbox.
+    """
+    if git_provider_id is None:
+        return provider.value
+    return f'{provider.value}-{git_provider_id}'
+
+
+def parse_credential_helper_key(key: str) -> tuple[ProviderType, int | None]:
+    """The provider and connected row id a ``credential_helper_key`` names."""
+    value, _, suffix = key.partition('-')
+    return ProviderType(value), int(suffix) if suffix else None
+
+
+def request_git_provider_ids(request: AppConversationStartRequest) -> list[int]:
+    """The connected git providers a start request names, primary first."""
+    ids = [request.git_provider_id] + [
+        item.git_provider_id for item in request.additional_repositories or []
+    ]
+    return list(dict.fromkeys(i for i in ids if i is not None))
 
 
 def _git_credential_helper_script(web_url: str | None) -> str:
@@ -342,6 +445,8 @@ class AppConversationServiceBase(AppConversationService, ABC):
         agent_server_url: str,
         registered_marketplaces: list[MarketplaceRegistration] | None = None,
         additional_repositories: Sequence[AdditionalRepository] = (),
+        *,
+        load_public: bool | None = None,
     ) -> list[Skill]:
         """Load skills from all sources via the agent-server.
 
@@ -368,12 +473,14 @@ class AppConversationServiceBase(AppConversationService, ABC):
         Returns:
             List of merged Skill objects from all sources, or empty list on failure
         """
+        if not agent_server_url:
+            _logger.warning('No agent-server URL available, cannot load skills')
+            return []
+
+        if load_public is None:
+            load_public = await instance_public_skills_enabled()
         try:
             _logger.debug('Loading skills for V1 conversation via agent-server')
-
-            if not agent_server_url:
-                _logger.warning('No agent-server URL available, cannot load skills')
-                return []
 
             # Build org configs (authentication handled by app-server)
             org_configs = await build_org_configs(
@@ -404,13 +511,14 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 project_dir=project_dir,
                 org_configs=org_configs,
                 sandbox_config=sandbox_config,
-                load_public=True,
+                load_public=load_public,
                 load_user=True,
                 # Without a primary the project folder is the parent of the
                 # clones; their skills load per repository below instead.
                 load_project=bool(selected_repository) or not additional_repositories,
                 load_org=True,
                 registered_marketplaces=registered_marketplaces,
+                load_registered_marketplaces=True,
             )
 
             cloned = [
@@ -528,6 +636,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             Updated agent with skills loaded into context
         """
         agent_server_url = remote_workspace.host
+        load_public = await instance_public_skills_enabled()
         all_skills = await self.load_and_merge_all_skills(
             sandbox,
             selected_repository,
@@ -535,6 +644,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             agent_server_url,
             registered_marketplaces=registered_marketplaces,
             additional_repositories=additional_repositories,
+            load_public=load_public,
         )
 
         # Filter out disabled skills
@@ -542,10 +652,25 @@ class AppConversationServiceBase(AppConversationService, ABC):
             disabled_set = set(disabled_skills)
             all_skills = [s for s in all_skills if s.name not in disabled_set]
 
-        # Update agent with skills
-        agent = self._create_agent_with_skills(agent, all_skills)
-
-        return agent
+        # Preserve explicit and workspace skills while removing public catalog
+        # entries materialized by older versions of the settings loader.
+        if agent.agent_context is not None and not load_public:
+            context = agent.agent_context
+            agent = agent.model_copy(
+                update={
+                    'agent_context': context.model_copy(
+                        update={
+                            'load_public_skills': False,
+                            'skills': [
+                                skill
+                                for skill in context.skills
+                                if not is_public_catalog_skill_source(skill.source)
+                            ],
+                        }
+                    )
+                }
+            )
+        return self._create_agent_with_skills(agent, all_skills)
 
     async def run_setup_scripts(
         self,
@@ -564,6 +689,16 @@ class AppConversationServiceBase(AppConversationService, ABC):
         task._git_credential_prefixes = await self._configure_git_credential_helpers(
             workspace, getattr(task, '_git_credential_access_tokens', None)
         )
+        # A brokered GitLab sandbox reaches its project only through the relay
+        # (OHE-4328), the initial clone included.
+        relay_url = getattr(task, '_gitlab_relay_url', None)
+        if isinstance(relay_url, str):
+            await self._configure_gitlab_relay(
+                workspace,
+                relay_url,
+                task._gitlab_relay_clone_url,
+                task._gitlab_relay_lease,
+            )
         await self.clone_or_init_git_repo(task, workspace, sandbox)
 
         # Deliver this conversation's Azure DevOps credential (per conversation,
@@ -600,7 +735,23 @@ class AppConversationServiceBase(AppConversationService, ABC):
 
         task.status = AppConversationStartTaskStatus.RUNNING_SETUP_SCRIPT
         yield task
-        await self.maybe_run_setup_script(workspace, project_dir)
+        setup_warning = await self.maybe_run_setup_script(workspace, project_dir)
+        if setup_warning:
+            # As with additional repositories, the start goes on: the warning
+            # is kept in the task detail (after any clone failure) and given to
+            # the agent when the conversation is started.
+            setup_warning = f'Repository setup did not complete: {setup_warning}'
+            task._setup_script_warning = setup_warning
+            task.detail = (
+                f'{task.detail}\n{setup_warning}' if task.detail else setup_warning
+            )
+            _logger.warning(
+                'Repository setup script did not complete',
+                extra={
+                    'conversation_id': str(conversation_id),
+                    'detail': setup_warning,
+                },
+            )
 
         task.status = AppConversationStartTaskStatus.SETTING_UP_GIT_HOOKS
         yield task
@@ -907,10 +1058,18 @@ class AppConversationServiceBase(AppConversationService, ABC):
             return
 
         user_info = await self.user_context.get_user_info()
-        remote_repo_url: str = await self.user_context.get_authenticated_git_url(
-            request.selected_repository,
-            specified_provider=request.git_provider,
-        )
+        relay_clone_url = getattr(task, '_gitlab_relay_clone_url', None)
+        remote_repo_url: str
+        if isinstance(relay_clone_url, str):
+            # The plain GitLab URL: the sandbox's git rewrites it to the relay,
+            # and the remote it persists carries no credential (OHE-4328).
+            remote_repo_url = relay_clone_url
+        else:
+            remote_repo_url = await self.user_context.get_authenticated_git_url(
+                request.selected_repository,
+                specified_provider=request.git_provider,
+                git_provider_id=request.git_provider_id,
+            )
         if not remote_repo_url:
             raise ValueError('Missing either Git token or valid repository')
 
@@ -1015,6 +1174,13 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 return False
             if clean_url is not None:
                 await self._strip_origin_credentials(workspace, git_dir, prefixes)
+            # A conversation started in the workspace of another one keeps the
+            # checkout as it is: its branch and uncommitted changes stay.
+            if (
+                task is not None
+                and task.request.sandbox_workspace == SandboxWorkspace.SAME
+            ):
+                return True
 
         # Checkout the appropriate branch
         if branch:
@@ -1063,6 +1229,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 repository=item.repository,
                 branch=item.branch,
                 git_provider=item.git_provider,
+                git_provider_id=item.git_provider_id,
                 folder=folder,
                 path=f'{workspace.working_dir}/{folder}',
                 status=(
@@ -1102,6 +1269,7 @@ class AppConversationServiceBase(AppConversationService, ABC):
             remote_repo_url = await self.user_context.get_authenticated_git_url(
                 item.repository,
                 specified_provider=item.git_provider,
+                git_provider_id=item.git_provider_id,
             )
             if not remote_repo_url:
                 return failure
@@ -1158,6 +1326,83 @@ class AppConversationServiceBase(AppConversationService, ABC):
                 'Git remote set-url failed: '
                 f'{redact_url_credentials_in_text(result.stderr)}'
             )
+
+    async def _configure_gitlab_relay(
+        self,
+        workspace: AsyncRemoteWorkspace,
+        relay_url: str | None,
+        clone_url: str | None,
+        lease: str | None,
+    ) -> None:
+        """Route the brokered project's git through the relay (OHE-4328).
+
+        The lease goes to a mode-600 file in memory (``/dev/shm``), never into
+        a command, a URL or ``.git/config``. A credential helper scoped to the
+        relay's origin hands it to git; ``url.<relay>.insteadOf`` rewrites the
+        exact project URL, so clone, fetch and push all take the relay while
+        the remote git persists stays the plain GitLab URL. Both live in the
+        global config under ``$HOME``, which a paused sandbox loses: an owner
+        resume delivers them again with a new lease. Raises on any failure: a
+        brokered sandbox has no other way to reach the project.
+        """
+        if not relay_url or not clone_url or not lease:
+            raise ValueError('Brokered GitLab setup is incomplete')
+        import os
+
+        # OHE-4328: CA file for the relay URL only. Unset keeps git's trust.
+        ca_file = os.environ.get('GITLAB_RELAY_SANDBOX_CA_FILE', '').strip()
+        if ca_file and (
+            not ca_file.startswith('/')
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in ca_file)
+        ):
+            raise ValueError('GITLAB_RELAY_SANDBOX_CA_FILE must be an absolute path')
+        parsed = urlsplit(relay_url)
+        relay_origin = urlunsplit((parsed.scheme, parsed.netloc, '', '', ''))
+        setup = [
+            f'lease_dir={shlex.quote(_GITLAB_RELAY_LEASE_DIR)}',
+            'mkdir -p "$lease_dir"',
+            'chmod 700 "$lease_dir"',
+            'mkdir -p "$HOME/.openhands"',
+            f'helper="{_GITLAB_RELAY_HELPER}"',
+            f'printf %s {shlex.quote(_GITLAB_RELAY_HELPER_SCRIPT)} > "$helper"',
+            'chmod 700 "$helper"',
+        ]
+        result = await workspace.execute_command(' && '.join(setup), '/')
+        if result.exit_code:
+            raise ValueError('Brokered GitLab helper setup failed')
+        if not await self._upload_secret_file(
+            workspace, _GITLAB_RELAY_LEASE_FILE, lease
+        ):
+            raise ValueError('Brokered GitLab lease delivery failed')
+        helper_key = shlex.quote(f'credential.{relay_origin}.helper')
+        commands = [
+            f'chmod 600 {shlex.quote(_GITLAB_RELAY_LEASE_FILE)}',
+            f'helper="{_GITLAB_RELAY_HELPER}"',
+            # An empty entry first drops any helper inherited for the origin.
+            f'{{ git config --global --unset-all {helper_key} || true; }}',
+            f"git config --global --add {helper_key} ''",
+            f'git config --global --add {helper_key} "!\\"$helper\\""',
+            'git config --global '
+            f'{shlex.quote(f"credential.{relay_origin}.username")} '
+            f'{_GITLAB_RELAY_USERNAME}',
+            'git config --global '
+            f'{shlex.quote(f"http.{relay_origin}/.followRedirects")} false',
+            'git config --global --replace-all '
+            f'{shlex.quote(f"url.{relay_url}.insteadOf")} {shlex.quote(clone_url)}',
+        ]
+        if ca_file:
+            # Trust the relay CA for the relay repository URL only, before any
+            # clone, fetch or push. A missing mounted file fails the setup.
+            # (A sandbox-wide GIT_SSL_CAINFO would override this; the chart
+            # rejects one that differs.)
+            commands += [
+                f'test -r {shlex.quote(ca_file)}',
+                'git config --global --replace-all '
+                f'{shlex.quote(f"http.{relay_url}.sslCAInfo")} {shlex.quote(ca_file)}',
+            ]
+        result = await workspace.execute_command(' && '.join(commands), '/')
+        if result.exit_code:
+            raise ValueError('Brokered GitLab git configuration failed')
 
     async def _upload_secret_file(
         self, workspace: AsyncRemoteWorkspace, path: str, content: str
@@ -1298,21 +1543,22 @@ class AppConversationServiceBase(AppConversationService, ABC):
         """
         if not isinstance(access_tokens, Mapping) or not access_tokens:
             return set()
-        try:
-            provider_handler = await self.user_context.get_provider_handler()
-        except Exception as exc:
-            _logger.debug(f'No provider handler for git credential helpers: {exc}')
-            return set()
-
         # Each provider's git host, username and JWT, resolved before anything
         # touches the sandbox.
         targets: list[tuple[str, str, str, str]] = []
         for value, token in access_tokens.items():
             try:
-                provider = ProviderType(value)
+                provider, git_provider_id = parse_credential_helper_key(value)
             except ValueError:
                 continue
             if provider == ProviderType.AZURE_DEVOPS or not token:
+                continue
+            try:
+                provider_handler = await self.user_context.get_provider_handler(
+                    git_provider_id
+                )
+            except Exception as exc:
+                _logger.debug(f'No provider handler for git credential helpers: {exc}')
                 continue
             try:
                 protocol, host = provider_handler.get_git_host(provider)
@@ -1438,20 +1684,106 @@ class AppConversationServiceBase(AppConversationService, ABC):
         self,
         workspace: AsyncRemoteWorkspace,
         project_dir: str,
-    ):
+    ) -> str | None:
         """Run .openhands/setup.sh if it exists in the project root.
+
+        The agent server runs commands with /bin/sh, so the script is run by
+        bash explicitly (it may use bash syntax and need not be executable).
+        A repository without the script is a no-op. Its output is never read,
+        so bash gets /dev/null for stdin, stdout and stderr: a process the
+        script leaves running in the background then holds none of the agent
+        server's output pipes, which the server waits on before it reports the
+        exit code.
+
+        The command is started and polled with cooperative waits, so a long
+        script does not hold the event loop. One monotonic deadline bounds the
+        start, the polls and the wait; a command still running when it passes,
+        when its output is lost, or when the start is cancelled is stopped
+        with a bounded request. The launch is never retried.
 
         Args:
             workspace: Remote workspace for command execution.
             project_dir: Project root directory (repo root when a repo is selected).
-        """
-        setup_script = project_dir + '/.openhands/setup.sh'
 
-        await workspace.execute_command(
-            f'chmod +x {setup_script} && source {setup_script}',
-            cwd=project_dir,
-            timeout=600,
+        Returns:
+            None when the script succeeded or does not exist; otherwise a
+            warning that names only the script and, for an observed exit, its
+            exit code, never its output. Cancellation propagates.
+        """
+        setup_script = shlex.quote(f'{project_dir}/{SETUP_SCRIPT}')
+        command = (
+            f'if [ -f {setup_script} ]; then '
+            f'bash {setup_script} </dev/null >/dev/null 2>&1; fi'
         )
+        deadline = asyncio.timeout(SETUP_SCRIPT_TIMEOUT_SECONDS)
+        command_id: str | None = None
+        exit_code: Any = None
+        try:
+            async with deadline:
+                command_id = await workspace.start_command(
+                    command,
+                    cwd=project_dir,
+                    timeout=SETUP_SCRIPT_TIMEOUT_SECONDS
+                    + _SETUP_SCRIPT_SERVER_GRACE_SECONDS,
+                )
+                exit_code = await self._wait_for_setup_script_exit(
+                    workspace, command_id
+                )
+        except Exception as e:
+            if deadline.expired():
+                return (
+                    f'{SETUP_SCRIPT} did not finish within '
+                    f'{SETUP_SCRIPT_TIMEOUT_SECONDS} seconds.'
+                )
+            # The start or the output reads failed: no result to report. Only
+            # the type is logged; the message can carry a URL or a response.
+            _logger.info(
+                'No result from the repository setup script',
+                extra={'error_type': type(e).__name__},
+            )
+            return f'No result was received from {SETUP_SCRIPT}.'
+        finally:
+            if command_id is not None and exit_code is None:
+                await self._stop_setup_script(workspace, command_id)
+        if not isinstance(exit_code, int) or exit_code < 0:
+            # Not a shell exit status: the agent server reports -1 when it
+            # stops a command at its own limit or cannot run it.
+            return f'No exit status was received from {SETUP_SCRIPT}.'
+        if exit_code:
+            return f'{SETUP_SCRIPT} exited with code {exit_code}.'
+        return None
+
+    async def _wait_for_setup_script_exit(
+        self, workspace: AsyncRemoteWorkspace, command_id: str
+    ) -> Any:
+        """Poll the command's latest output until it carries an exit code."""
+        read_failures = 0
+        while True:
+            try:
+                output = await workspace.get_command_output(command_id)
+            except Exception:
+                read_failures += 1
+                if read_failures >= _SETUP_SCRIPT_MAX_READ_FAILURES:
+                    raise
+                output = None
+            else:
+                read_failures = 0
+            if output is not None and output.get('exit_code') is not None:
+                return output['exit_code']
+            await asyncio.sleep(_SETUP_SCRIPT_POLL_SECONDS)
+
+    async def _stop_setup_script(
+        self, workspace: AsyncRemoteWorkspace, command_id: str
+    ) -> None:
+        try:
+            async with asyncio.timeout(_SETUP_SCRIPT_STOP_TIMEOUT_SECONDS):
+                await workspace.stop_command(command_id)
+        except Exception as e:
+            # The agent server stops it at its own, later limit.
+            _logger.info(
+                'Could not stop the repository setup script',
+                extra={'error_type': type(e).__name__},
+            )
 
     async def maybe_setup_git_hooks(
         self,
@@ -1637,15 +1969,11 @@ class AppConversationServiceBase(AppConversationService, ABC):
     def _select_confirmation_policy(
         self, confirmation_mode: bool, security_analyzer: str | None
     ) -> ConfirmationPolicyBase:
-        """Choose confirmation policy using only mode flag and analyzer string."""
-        if not confirmation_mode:
-            return NeverConfirm()
+        """Choose confirmation policy using only mode flag and analyzer string.
 
-        analyzer_kind = (security_analyzer or '').lower()
-        if analyzer_kind == 'llm':
-            return ConfirmRisky()
-
-        return AlwaysConfirm()
+        Same mapping as launch and the org verification floor.
+        """
+        return build_confirmation_policy(confirmation_mode, security_analyzer)
 
     async def _set_security_analyzer_from_settings(
         self,

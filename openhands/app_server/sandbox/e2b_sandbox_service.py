@@ -24,6 +24,7 @@ from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.e2b_sandbox_spec_service import (
     E2BSandboxSpecInfo,
 )
+from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
     ManagedSandboxServiceInjector,
@@ -44,9 +45,13 @@ from openhands.app_server.sandbox.sandbox_models import (
 from openhands.app_server.sandbox.sandbox_service import (
     SandboxService,
 )
-from openhands.app_server.sandbox.sandbox_spec_models import SandboxSpecInfo
+from openhands.app_server.sandbox.sandbox_spec_models import (
+    AgentProfileSandboxSpec,
+    SandboxSpecInfo,
+)
 from openhands.app_server.sandbox.sandbox_spec_service import (
     SandboxSpecService,
+    agent_profile_spec_lookup,
     get_agent_server_env,
     resolve_sandbox_spec,
 )
@@ -62,6 +67,7 @@ from openhands.app_server.sandbox.sandbox_store import (
 )
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.user.specifiy_user_context import ADMIN
+from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 # Where the agent server keeps conversations and bash events inside a sandbox:
 # outside the workspace the agent works in and may serve on the app ports
@@ -146,6 +152,7 @@ class E2BSandboxService(ManagedSandboxService):
     """
 
     backend: ClassVar[str] = E2B_BACKEND
+    egress_group_support: ClassVar[bool | None] = False
 
     sandbox_spec_service: SandboxSpecService
     api_key: str
@@ -308,6 +315,7 @@ class E2BSandboxService(ManagedSandboxService):
             created_by_user_id=stored_sandbox.created_by_user_id,
             credential_org_id=stored_sandbox.credential_org_id,
             started_by=sandbox_started_by(stored_sandbox),
+            agent_profile_id=stored_sandbox.agent_profile_id,
             sandbox_spec_id=stored_sandbox.sandbox_spec_id,
             status=status,
             session_api_key=session_api_key,
@@ -408,6 +416,7 @@ class E2BSandboxService(ManagedSandboxService):
         sandbox_id: str | None = None,
         extra_env: dict[str, str] | None = None,
         started_by: SandboxStartedBy = SandboxStartedBy.SANDBOX_API,
+        profile_sandbox: AgentProfileSandboxSpec | None = None,
     ) -> SandboxInfo:
         """Start a new sandbox and initialize its agent server.
 
@@ -427,15 +436,17 @@ class E2BSandboxService(ManagedSandboxService):
         credential_org_id = await get_credential_org_id(self.user_context)
 
         # Enforce sandbox limits by cleaning up old sandboxes
-        await self.pause_old_sandboxes(self.max_num_sandboxes - 1)
+        await self.pause_old_sandboxes(
+            await instance_sandbox_limit(self.max_num_sandboxes, self.db_session) - 1
+        )
 
-        user_default_spec_id = await self.user_context.get_default_sandbox_spec_id()
         sandbox_spec = _as_e2b_spec(
             await resolve_sandbox_spec(
                 sandbox_spec_id,
-                user_default_spec_id,
                 self.sandbox_spec_service,
                 _logger,
+                agent_profile_spec_lookup(self.user_context, profile_sandbox),
+                profile_spec_fallback=self.egress_group_support is False,
             )
         )
 
@@ -486,6 +497,7 @@ class E2BSandboxService(ManagedSandboxService):
             created_by_user_id=user_id,
             credential_org_id=credential_org_id,
             started_by=started_by.value,
+            agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
             sandbox_spec_id=sandbox_spec.id,
             session_api_key_hash=hash_session_api_key(session_api_key),
             session_api_key=SecretStr(session_api_key),
@@ -512,6 +524,7 @@ class E2BSandboxService(ManagedSandboxService):
             created_by_user_id=user_id,
             credential_org_id=credential_org_id,
             started_by=started_by,
+            agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
             sandbox_spec_id=sandbox_spec.id,
             status=SandboxStatus.RUNNING,
             session_api_key=session_api_key,
@@ -544,9 +557,11 @@ class E2BSandboxService(ManagedSandboxService):
         init_api_key = _init_api_key(sandbox_spec)
         headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
         try:
+            body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
+            await apply_public_skill_policy(body['env'], self.db_session)
             response = await self.httpx_client.post(
                 f'{agent_server_url}/api/init',
-                json=self._build_init_request(sandbox_spec, session_api_key, extra_env),
+                json=body,
                 headers=headers,
             )
         except httpx.HTTPError as exc:

@@ -8,6 +8,8 @@ export interface ProfileScopeItem {
   description?: string | null;
   /** Organization-shared entries get an "Organization" badge. */
   scope?: "personal" | "organization";
+  /** A secret delivered through the secret proxy gets a "Proxy" badge. */
+  delivery?: "direct" | "proxy";
 }
 
 interface ProfileScopeListProps {
@@ -35,7 +37,7 @@ export function ProfileScopeList({
   const { t } = useTranslation();
   return (
     <ul data-testid={`${testId}-list`} className="flex flex-col gap-2.5">
-      {items.map(({ name, description, scope }) => (
+      {items.map(({ name, description, scope, delivery }) => (
         <li key={name} className="flex flex-col gap-0.5">
           <SettingsSwitch
             testId={`${testId}-${name}`}
@@ -51,6 +53,14 @@ export function ProfileScopeList({
                 className="ml-2 inline-flex items-center rounded-full bg-blue-500/15 px-2 py-0.5 text-xs font-medium text-blue-300"
               >
                 {t(I18nKey.SETTINGS$MARKETPLACE_SCOPE_ORG)}
+              </span>
+            ) : null}
+            {delivery === "proxy" ? (
+              <span
+                data-testid={`${testId}-${name}-proxy-badge`}
+                className="ml-2 inline-flex items-center rounded-full bg-blue-500/15 px-2 py-0.5 text-xs font-medium text-blue-300"
+              >
+                {t(I18nKey.SECRETS$PROXY_BADGE)}
               </span>
             ) : null}
           </SettingsSwitch>

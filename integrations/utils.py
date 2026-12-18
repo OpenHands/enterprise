@@ -8,6 +8,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from openhands.app_server.integrations.service_types import Repository
 from server.constants import WEB_HOST
+from server.services.daily_sandbox_quota_service import usage_limit_message
 
 # ---- DO NOT REMOVE ----
 # WARNING: Langfuse depends on the WEB_HOST environment variable being set to track events.
@@ -43,6 +44,14 @@ def get_session_expired_message(username: str | None = None) -> str:
     if username:
         return f'@{username} your session has expired. Please login again at [OpenHands Cloud]({HOST_URL}) and try again.'
     return f'Your session has expired. Please login again at [OpenHands Cloud]({HOST_URL}) and try again.'
+
+
+def get_usage_limit_message(username: str | None = None) -> str:
+    """Reply for a resolver job rejected by the daily sandbox quota."""
+    message = usage_limit_message(f'{HOST_URL}/settings/quota', markdown=True)
+    if username:
+        return f'@{username} there was an error starting the job: {message}'
+    return f'There was an error starting the job: {message}'
 
 
 def get_user_not_found_message(username: str | None = None) -> str:
@@ -82,6 +91,29 @@ def get_account_not_linked_message(username: str | None = None) -> str:
     if username:
         return f"@{username} you have an OpenHands account but haven't linked it to this workspace yet. Please link it at [OpenHands Cloud]({HOST_URL}) under Settings > Integrations and try again."
     return f"You have an OpenHands account but haven't linked it to this workspace yet. Please link it at [OpenHands Cloud]({HOST_URL}) under Settings > Integrations and try again."
+
+
+def get_jira_dc_not_connected_message(display_name: str | None = None) -> str:
+    """Get a message when a Jira DC user matches no connected account.
+
+    Used when Jira accounts are linked by OAuth. The Jira email then says
+    nothing about whether the user has an OpenHands account (it can be a
+    corporate alias of the one they signed up with), so the message covers
+    both an account that is not connected yet and no account at all.
+
+    Args:
+        display_name: Optional Jira display name to personalise the message.
+
+    Returns:
+        A formatted not-connected message in Jira Wiki Markup.
+    """
+    opening = f'Hi {display_name}, your' if display_name else 'Your'
+    return (
+        f"{opening} Jira account isn't connected to an OpenHands account yet. "
+        f'If you have an OpenHands account, connect Jira in '
+        f'[OpenHands Cloud|{HOST_URL}] under Settings → Integrations and try '
+        f"again. If you don't have one, sign up there first."
+    )
 
 
 def get_jira_dc_relink_message(display_name: str | None = None) -> str:

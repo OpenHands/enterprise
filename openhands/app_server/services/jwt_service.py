@@ -6,7 +6,7 @@ from base64 import b64decode, b64encode
 from datetime import timedelta
 from enum import StrEnum, unique
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable
+from typing import Any, AsyncGenerator
 
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
@@ -49,6 +49,9 @@ class JwtAudience(StrEnum):
     QUOTA_VERIFICATION = 'openhands:quota-verification'
     SIGNUP_LINK = 'openhands:signup-link'
     SLACK_OAUTH_STATE = 'openhands:slack-oauth-state'
+    INFERENCE = 'openhands:inference'
+    CODEX_CREDENTIAL_BINDING = 'openhands:codex-credential-binding'
+    SANDBOX_AGENT = 'openhands:sandbox-agent'
 
 
 class JwtService:
@@ -63,6 +66,8 @@ class JwtService:
         Raises:
             ValueError: If no keys are provided and config is not available
         """
+        if any(key.active and not key.verify_signatures for key in keys):
+            raise ValueError('Decrypt-only keys cannot be active')
         active_keys = [key for key in keys if key.active]
         if not active_keys:
             raise ValueError('At least one active key is required')
@@ -114,6 +119,8 @@ class JwtService:
 
         if key_id not in self._keys:
             raise ValueError(f"Key ID '{key_id}' not found")
+        if not self._keys[key_id].active:
+            raise ValueError(f"Key ID '{key_id}' is not active")
 
         # Add standard JWT claims
         now = utc_now()
@@ -140,7 +147,6 @@ class JwtService:
         key_id: str | None = None,
         *,
         audience: JwtAudience,
-        accept_unscoped: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         """Verify and decode a JWS token.
 
@@ -149,9 +155,6 @@ class JwtService:
             key_id: The key ID to use for verification. If None, extracts from
                     token's kid header.
             audience: The ``aud`` claim the token must carry.
-            accept_unscoped: Accepts a token with no ``aud`` claim when this
-                returns True for its payload. Such tokens were minted before
-                audiences existed; this is temporary, see the TODO below.
 
         Returns:
             The decoded JWT payload
@@ -160,49 +163,56 @@ class JwtService:
             ValueError: If token is invalid or key_id is not found
             jwt.InvalidTokenError: If token verification fails
         """
-        if key_id is None:
-            # Try to extract key_id from the token's kid header
-            try:
-                unverified_header = jwt.get_unverified_header(token)
-                key_id = unverified_header.get('kid')
-                if not key_id:
-                    # Legacy tokens created before key rotation support
-                    # don't carry a kid header — fall back to the default key.
-                    key_id = self._default_key_id
-            except jwt.DecodeError:
-                raise ValueError('Invalid JWT token format')
-
-        if key_id not in self._keys:
+        if key_id is not None and key_id not in self._keys:
             raise ValueError(f"Key ID '{key_id}' not found")
 
-        # Use the raw key for JWT verification
-        secret_key = self._keys[key_id].key.get_secret_value()
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.DecodeError:
+            raise ValueError('Invalid JWT token format')
+
+        if 'kid' in header:
+            token_key_id = header['kid']
+            if not isinstance(token_key_id, str) or token_key_id not in self._keys:
+                raise ValueError('JWT token has an unknown key ID')
+            if key_id is not None and key_id != token_key_id:
+                raise jwt.InvalidTokenError('Token verification failed')
+            key_id = token_key_id
+
+        if key_id is not None:
+            if not self._keys[key_id].verify_signatures:
+                raise jwt.InvalidTokenError('Token verification failed')
+            candidates = [self._keys[key_id]]
+        else:
+            candidates = [self._keys[self._default_key_id]] + [
+                key
+                for key in self._keys.values()
+                if key.verify_signatures and key.id != self._default_key_id
+            ]
+
+        for key in candidates:
+            try:
+                return self._verify_jws_signature(token, key, audience)
+            except jwt.InvalidSignatureError:
+                continue
+        raise jwt.InvalidTokenError('Token verification failed')
+
+    def _verify_jws_signature(
+        self,
+        token: str,
+        key: EncryptionKey,
+        audience: JwtAudience,
+    ) -> dict[str, Any]:
+        secret_key = key.key.get_secret_value()
 
         try:
             return jwt.decode(
                 token, secret_key, algorithms=['HS256'], audience=audience.value
             )
-        except jwt.MissingRequiredClaimError as e:
-            if e.claim != 'aud' or accept_unscoped is None:
-                raise jwt.InvalidTokenError('Token verification failed') from e
+        except jwt.InvalidSignatureError:
+            raise
         except jwt.InvalidTokenError as e:
             raise jwt.InvalidTokenError('Token verification failed') from e
-
-        # TODO(OHE-3812): remove after 2026-12-15 -- this fallback, the
-        # ``accept_unscoped`` parameter and every rule passed to it, plus
-        # tests/unit/unscoped_jws.py and the tests that use it. By then every
-        # token minted before audiences has expired (``openhands_auth`` cookies,
-        # the longest-lived, last 30 days). Self-hosted installs that upgrade
-        # straight from a pre-audience release to the removal release will sign
-        # their users out once.
-        # The token verified but has no ``aud``, so decoding without one is safe.
-        try:
-            payload = jwt.decode(token, secret_key, algorithms=['HS256'])
-        except jwt.InvalidTokenError as e:
-            raise jwt.InvalidTokenError('Token verification failed') from e
-        if not accept_unscoped(payload):
-            raise jwt.InvalidTokenError('Token verification failed')
-        return payload
 
     def create_jwe_token(
         self,
@@ -228,6 +238,8 @@ class JwtService:
 
         if key_id not in self._keys:
             raise ValueError(f"Key ID '{key_id}' not found")
+        if not self._keys[key_id].active:
+            raise ValueError(f"Key ID '{key_id}' is not active")
 
         # Add standard JWT claims
         now = utc_now()

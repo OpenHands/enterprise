@@ -30,6 +30,8 @@ class MembershipOutcome(Enum):
 
     ADDED = 'added'
     UNCHANGED = 'unchanged'
+    # The user created the default org and is its owner.
+    CREATED = 'created'
 
 
 @dataclass(frozen=True)
@@ -93,10 +95,18 @@ class DefaultOrgBootstrapService:
     """
 
     @staticmethod
-    async def apply_for_user(user: User, is_new_user: bool) -> User:
+    async def apply_for_user(
+        user: User, is_new_user: bool
+    ) -> tuple[User, Org | None, MembershipOutcome]:
+        """Apply the default org rules to a user who is signing in.
+
+        Returns the user, the default org, and what this call did to the
+        user's membership in it, which the caller records in the audit log.
+        The org is ``None`` when there is no default org for this user.
+        """
         config = get_default_org_config()
         if not config.enabled:
-            return user
+            return user, None, MembershipOutcome.UNCHANGED
 
         user_email = (user.email or '').strip().lower()
         if not user_email:
@@ -104,7 +114,7 @@ class DefaultOrgBootstrapService:
                 'default_org_bootstrap:user_missing_email',
                 extra={'user_id': str(user.id)},
             )
-            return user
+            return user, None, MembershipOutcome.UNCHANGED
 
         org, org_created_by_user = await DefaultOrgBootstrapService._get_or_create_org(
             config=config,
@@ -112,13 +122,14 @@ class DefaultOrgBootstrapService:
         )
 
         if not org:
-            return user
+            return user, None, MembershipOutcome.UNCHANGED
 
         outcome = await DefaultOrgBootstrapService._ensure_membership(
             org=org,
             user=user,
             auto_add_users=config.auto_add_users,
         )
+        change = MembershipOutcome.CREATED if org_created_by_user else outcome
 
         # Move the user into the default org on their first join (signup,
         # first auto-add, or having just created the org); never on later
@@ -152,9 +163,13 @@ class DefaultOrgBootstrapService:
                         'is_new_user': is_new_user,
                     },
                 )
-                return await UserStore.get_user_by_id(str(user.id)) or updated_user
+                return (
+                    await UserStore.get_user_by_id(str(user.id)) or updated_user,
+                    org,
+                    change,
+                )
 
-        return await UserStore.get_user_by_id(str(user.id)) or user
+        return await UserStore.get_user_by_id(str(user.id)) or user, org, change
 
     @staticmethod
     async def _get_or_create_org(

@@ -121,6 +121,11 @@ class SaveProfileRequest(BaseModel):
     # Set when the caller has no new key (UI key field left blank), so an
     # existing profile's stored key survives instead of the snapshotted one.
     preserve_existing_api_key: bool = False
+    # Set by the org LLM editor, which patches the visible settings and then
+    # snapshots them into the profile without sending an explicit LLM body.
+    # Keep the profile's own fields the editor omits while its destination is
+    # unchanged. The request name is retained for existing editor builds.
+    preserve_existing_extra_headers: bool = False
 
 
 class RenameProfileRequest(BaseModel):
@@ -179,6 +184,16 @@ def _resolve_provider_connection(org: Org, llm: LLM) -> LLM:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.profile_detail,
         ) from exc
+
+
+def _llm_destination(llm: LLM) -> tuple[str, str | None, str | None, str | None]:
+    """Identify the provider destination before carrying over private settings."""
+    provider = llm.model.split('/', 1)[0]
+    base_url = (llm.base_url or '').strip().rstrip('/') or None
+    bedrock_endpoint = (llm.aws_bedrock_runtime_endpoint or '').strip().rstrip(
+        '/'
+    ) or None
+    return provider, base_url, llm.provider_connection_id or None, bedrock_endpoint
 
 
 def _load_profiles(org: Org) -> LLMProfiles:
@@ -333,11 +348,14 @@ async def save_profile(
                 existing.provider_connection_id != llm.provider_connection_id
             )
             if relinked and not _load_connections(org).has(llm.provider_connection_id):
+                error = ProviderConnectionNotFoundError(llm.provider_connection_id)
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=ProviderConnectionNotFoundError(
-                        llm.provider_connection_id
-                    ).profile_detail,
+                    detail=(
+                        error.org_default_detail
+                        if request.llm is None
+                        else error.profile_detail
+                    ),
                 )
             # A linked profile reads its credentials from the connection at
             # activation/load time. Never keep an inline key or base_url
@@ -360,6 +378,33 @@ async def save_profile(
             )
             is None
         )
+        if (
+            request.preserve_existing_extra_headers
+            and request.llm is None
+            and existing is not None
+            and _llm_destination(existing) == _llm_destination(llm)
+        ):
+            # These fields are excluded from the org form. Keep the values
+            # (including empty values) from the profile being edited. Apply
+            # include_secrets here too: the profile store only strips api_key.
+            llm = llm.model_copy(
+                update={
+                    'extra_headers': existing.extra_headers,
+                    'litellm_extra_body': existing.litellm_extra_body,
+                    'capability_overrides': existing.capability_overrides,
+                    'aws_access_key_id': (
+                        existing.aws_access_key_id if include_secrets else None
+                    ),
+                    'aws_secret_access_key': (
+                        existing.aws_secret_access_key if include_secrets else None
+                    ),
+                    'aws_session_token': (
+                        existing.aws_session_token if include_secrets else None
+                    ),
+                    'auth_type': existing.auth_type,
+                    'subscription_vendor': existing.subscription_vendor,
+                }
+            )
         try:
             profiles.save(name, llm, include_secrets=include_secrets)
         except ProfileLimitExceededError as exc:
@@ -383,9 +428,10 @@ async def delete_profile(
     a Model Router names it as classifier or class target — all collections
     live on the same org row, so the ``SELECT ... FOR UPDATE`` lock makes the
     referrer checks and the delete atomic. Members' personal Agent Profiles
-    (``org_member.agent_profiles``) are checked the same way under their row
-    locks; the 409 reports only how many members reference it, since an admin
-    cannot see or repoint their profiles.
+    (``org_member.agent_profiles``) that reference it are moved, under their
+    row locks, to the organization's default LLM profile, since an admin cannot
+    see or repoint their profiles. With no other default to move them to, the
+    delete is refused with 409.
     """
     async with _org_profiles_transaction(org_id, user_id) as (
         session,
@@ -411,20 +457,37 @@ async def delete_profile(
             .scalars()
             .all()
         )
-        referencing_members = sum(
-            1
-            for member in members_with_profiles
-            if find_referrers(load_member_agent_profiles(member), name)
-        )
-        if referencing_members:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"LLM profile '{name}' is referenced by the personal agent "
-                    f'profiles of {referencing_members} member(s); they must '
-                    'repoint those profiles first.'
-                ),
-            )
+        referencing = []
+        for member in members_with_profiles:
+            personal = load_member_agent_profiles(member)
+            referrers = find_referrers(personal, name)
+            if referrers:
+                referencing.append((member, personal, referrers))
+        if referencing:
+            # A reference to a deleted LLM profile fails the member's launch,
+            # so move these to the default the org has once this one is gone
+            # (the live ``Default`` included).
+            remaining = profiles.model_copy(deep=True)
+            remaining.delete(name)
+            default_ref = materialize_default_llm_profile(
+                remaining, await get_openhands_default_model_name(session)
+            ).active
+            if default_ref is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"LLM profile '{name}' is used by the personal agent "
+                        f'profiles of {len(referencing)} member(s), and there '
+                        'is no other default LLM profile to move them to. Set '
+                        'another LLM profile as the default first.'
+                    ),
+                )
+            for member, personal, referrers in referencing:
+                for referrer in referrers:
+                    personal.set_llm_profile_ref(referrer, default_ref, old_ref=name)
+                member.agent_profiles = personal.model_dump(
+                    mode='json', context={'expose_secrets': True}
+                )
         # Same FK guard for the org's Model Routers (classifier / class
         # targets name LLM profiles). Only while the feature is on: a hidden
         # router must not block a visible action.

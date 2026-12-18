@@ -28,6 +28,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy.orm import joinedload
 
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -38,8 +39,27 @@ from server.auth.authorization import (
     has_permission,
     require_permission,
 )
-from server.constants import USER_PROVISIONING_ENABLED
-from server.routes.admin_users import _operate
+from server.auth.constants import ENABLE_SUPER_ADMIN
+from server.constants import DEPLOYMENT_MODE, USER_PROVISIONING_ENABLED
+from server.routes.admin_pagination import (
+    DEFAULT_PAGE_SIZE,
+    LimitQuery,
+    PageIdQuery,
+    PageMeta,
+    page_meta,
+    parse_page_offset,
+)
+from server.routes.admin_users import _operate, _record_lifecycle
+from server.services.audit_service import (
+    CATEGORY_INSTANCE,
+    SUPER_ADMIN_GRANTED,
+    SUPER_ADMIN_REVOKED,
+    TARGET_USER,
+    USER_DELETED,
+    audit_snapshot,
+    record_audit_event,
+)
+from storage.database import a_session_maker
 from storage.user import User
 from storage.user_store import SuperAdminRevokeResult, UserStore
 
@@ -52,16 +72,22 @@ async def _list_access_guard(
 ) -> str:
     """Auth guard for ``list_super_admins`` (OHE-3196).
 
-    When ``USER_PROVISIONING_ENABLED`` is on (managed-users / enterprise
-    mode), any authenticated user may list super-admins so non-superadmins
-    can discover who their instance administrators are. When the flag is
-    off, the listing stays superadmin-only via ``MANAGE_SUPER_ADMINS``
-    (unchanged behavior).
+    Any authenticated user may list super-admins, so non-superadmins can
+    discover who their instance administrators are, when either:
 
-    The flag is read at request time (not import time) so tests can flip
-    it by patching this module's ``USER_PROVISIONING_ENABLED``.
+    - ``USER_PROVISIONING_ENABLED`` is on (managed-users / enterprise mode), or
+    - ``ENABLE_SUPER_ADMIN`` is on and ``DEPLOYMENT_MODE`` is ``self_hosted``
+      (the Super Admin dashboard flag is also on in multi-tenant cloud, where
+      the roster must stay hidden from other tenants).
+
+    Otherwise the listing stays superadmin-only via ``MANAGE_SUPER_ADMINS``.
+
+    The settings are read at request time (not import time) so tests can flip
+    them by patching this module's constants.
     """
-    if USER_PROVISIONING_ENABLED:
+    if USER_PROVISIONING_ENABLED or (
+        ENABLE_SUPER_ADMIN and DEPLOYMENT_MODE == 'self_hosted'
+    ):
         if not user_id:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -107,14 +133,44 @@ class SuperAdminResponse(BaseModel):
     email: str | None = None
 
 
-class SuperAdminListResponse(BaseModel):
-    """The full set of current super admins."""
+class SuperAdminListResponse(PageMeta):
+    """One page of the current super admins."""
 
-    super_admins: list[SuperAdminResponse]
+    items: list[SuperAdminResponse]
 
 
 def _to_response(user) -> SuperAdminResponse:
     return SuperAdminResponse(user_id=str(user.id), email=user.email)
+
+
+def _is_super_admin(user: User | None) -> bool:
+    return (
+        user is not None
+        and user.role is not None
+        and user.role.name == RoleName.ADMIN.value
+    )
+
+
+async def _find_user(user_id: UUID) -> User | None:
+    """The user with their super role, read for the audit log."""
+    async with a_session_maker() as session:
+        return await session.get(User, user_id, options=[joinedload(User.role)])
+
+
+async def _audit(
+    request: Request, user_id: str, action: str, target_id: str, email: str | None
+) -> None:
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        # Instance-wide: the super role belongs to no organization.
+        org_id=None,
+        action=action,
+        category=CATEGORY_INSTANCE,
+        target_type=TARGET_USER,
+        target_id=target_id,
+        target_name=email or target_id,
+    )
 
 
 class SuperAdminStatusResponse(BaseModel):
@@ -152,17 +208,26 @@ async def get_my_super_admin_status(
 
 @super_admin_router.get('', response_model=SuperAdminListResponse)
 async def list_super_admins(
+    page_id: PageIdQuery = None,
+    limit: LimitQuery = DEFAULT_PAGE_SIZE,
     _: str = Depends(_list_access_guard),
 ) -> SuperAdminListResponse:
-    """List all current super admins.
+    """List the current super admins, one page at a time.
 
     Auth is flag-gated (OHE-3196): when ``USER_PROVISIONING_ENABLED`` is on,
-    any authenticated user may call this so non-superadmins can discover their
-    instance administrators. Otherwise it requires ``MANAGE_SUPER_ADMINS``
+    or ``ENABLE_SUPER_ADMIN`` is on in a self-hosted install, any authenticated
+    user may call this so non-superadmins can discover their instance
+    administrators. Otherwise it requires ``MANAGE_SUPER_ADMINS``
     (superadmin-only), as before.
     """
-    users = await UserStore.list_super_admins()
-    return SuperAdminListResponse(super_admins=[_to_response(u) for u in users])
+    offset = parse_page_offset(page_id)
+    users, total = await UserStore.list_super_admins_paginated(
+        offset=offset, limit=limit
+    )
+    return SuperAdminListResponse(
+        items=[_to_response(u) for u in users],
+        **page_meta(total, offset, limit),
+    )
 
 
 @super_admin_router.post(
@@ -171,6 +236,7 @@ async def list_super_admins(
     status_code=status.HTTP_201_CREATED,
 )
 async def grant_super_admin(
+    request: Request,
     body: GrantSuperAdminRequest,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> SuperAdminResponse:
@@ -196,6 +262,8 @@ async def grant_super_admin(
         target_user_id = body.user_id  # type: ignore[assignment]
 
     try:
+        # Read first: a grant to a current super admin records nothing.
+        previous = await audit_snapshot(_find_user(UUID(target_user_id)))
         user = await UserStore.grant_super_admin(target_user_id)
     except ValueError as exc:
         # Malformed user_id (not a UUID) or missing seeded admin role.
@@ -208,6 +276,10 @@ async def grant_super_admin(
             status_code=status.HTTP_404_NOT_FOUND, detail='User not found'
         )
 
+    if not _is_super_admin(previous):
+        await _audit(
+            request, caller_user_id, SUPER_ADMIN_GRANTED, target_user_id, user.email
+        )
     logger.info(
         'super_admins:grant',
         extra={'caller_user_id': caller_user_id, 'target_user_id': target_user_id},
@@ -217,6 +289,7 @@ async def grant_super_admin(
 
 @super_admin_router.delete('/{user_id}', response_model=SuperAdminResponse)
 async def revoke_super_admin(
+    request: Request,
     user_id: str,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> SuperAdminResponse:
@@ -258,6 +331,14 @@ async def revoke_super_admin(
             detail='Cannot remove the last remaining super admin',
         )
 
+    target = await audit_snapshot(_find_user(UUID(user_id)))
+    await _audit(
+        request,
+        caller_user_id,
+        SUPER_ADMIN_REVOKED,
+        user_id,
+        target.email if target else None,
+    )
     logger.info(
         'super_admins:revoke',
         extra={'caller_user_id': caller_user_id, 'target_user_id': user_id},
@@ -363,8 +444,12 @@ async def count_all_users(
 
 @admin_users_router.delete('/{user_id}', status_code=status.HTTP_204_NO_CONTENT)
 async def delete_user(
+    request: Request,
     user_id: UUID,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> None:
     """Delete an account after transferring shared resources and removing its personal workspace."""
-    await _operate(user_id, 'delete_user', caller_user_id)
+    result = await _operate(user_id, 'delete_user', caller_user_id)
+    await _record_lifecycle(
+        request, caller_user_id, USER_DELETED, result.user_id, result.email
+    )
