@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 from uuid import UUID
 
-from sqlalchemy import Select, delete, func, or_, select, text
+from sqlalchemy import ColumnElement, Select, and_, delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from storage.audit_event import AuditEvent
@@ -15,6 +15,20 @@ from storage.database import a_session_maker
 
 # How many events the retention purge deletes in one transaction.
 PURGE_BATCH_SIZE = 10_000
+
+
+@dataclass(frozen=True)
+class TargetHistory:
+    """One target whose events name it by several IDs, such as an organization
+    secret that was renamed.
+
+    Each span is an ID the target has had, the event ID its events under that
+    ID start at, and the event ID they end before. ``None`` leaves that end
+    open.
+    """
+
+    target_type: str
+    spans: tuple[tuple[str, int | None, int | None], ...]
 
 
 @dataclass(frozen=True)
@@ -32,6 +46,17 @@ class AuditEventFilter:
     search: str | None = None
     target_type: str | None = None
     target_id: str | None = None
+    target_history: TargetHistory | None = None
+
+
+def _in_span(target_id: str, start: int | None, end: int | None) -> ColumnElement[bool]:
+    """The events under ``target_id`` from event ``start`` up to event ``end``."""
+    clauses = [AuditEvent.target_id == target_id]
+    if start is not None:
+        clauses.append(AuditEvent.id >= start)
+    if end is not None:
+        clauses.append(AuditEvent.id < end)
+    return and_(*clauses)
 
 
 def _narrowed(
@@ -63,6 +88,11 @@ def _narrowed(
         query = query.where(AuditEvent.target_type == filters.target_type)
     if filters.target_id:
         query = query.where(AuditEvent.target_id == filters.target_id)
+    if filters.target_history:
+        query = query.where(
+            AuditEvent.target_type == filters.target_history.target_type,
+            or_(*(_in_span(*span) for span in filters.target_history.spans)),
+        )
     return query
 
 
@@ -145,6 +175,48 @@ class AuditEventStore:
         async with a_session_maker() as session:
             result = await session.execute(
                 query.order_by(AuditEvent.id.desc()).limit(limit)
+            )
+            return result.scalars().all()
+
+    @staticmethod
+    async def list_target_events(
+        org_id: UUID, target_type: str, actions: Collection[str]
+    ) -> Sequence[AuditEvent]:
+        """An organization's successful events with one of ``actions`` on the
+        targets of ``target_type``, oldest first.
+        """
+        async with a_session_maker() as session:
+            result = await session.execute(
+                select(AuditEvent)
+                .where(
+                    AuditEvent.org_id == org_id,
+                    AuditEvent.target_type == target_type,
+                    AuditEvent.outcome == 'success',
+                    AuditEvent.action.in_(actions),
+                )
+                .order_by(AuditEvent.id)
+            )
+            return result.scalars().all()
+
+    @staticmethod
+    async def latest_per_target(org_id: UUID, target_type: str) -> Sequence[AuditEvent]:
+        """The newest successful event under each target ID of ``target_type``
+        in an organization, in the order of the IDs.
+        """
+        newest = (
+            select(func.max(AuditEvent.id))
+            .where(
+                AuditEvent.org_id == org_id,
+                AuditEvent.target_type == target_type,
+                AuditEvent.outcome == 'success',
+            )
+            .group_by(AuditEvent.target_id)
+        )
+        async with a_session_maker() as session:
+            result = await session.execute(
+                select(AuditEvent)
+                .where(AuditEvent.id.in_(newest))
+                .order_by(AuditEvent.target_id)
             )
             return result.scalars().all()
 

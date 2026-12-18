@@ -43,6 +43,11 @@ from server.auth.constants import (
     AUTOMATION_EVENT_FORWARDING_ENABLED,
     AZURE_DEVOPS_WEBHOOK_SECRET,
 )
+from server.services.audit_service import (
+    INTEGRATION_WEBHOOK_INSTALLED,
+    INTEGRATION_WEBHOOK_REMOVED,
+    record_webhook_event,
+)
 from storage.azure_devops_webhook import AzureDevOpsWebhook
 from storage.azure_devops_webhook_store import AzureDevOpsWebhookStore
 from storage.redis import get_redis_client_async
@@ -512,6 +517,7 @@ async def _delete_subscriptions_best_effort(
 
 @azure_devops_integration_router.post('/azure-devops/reinstall-webhook')
 async def reinstall_azure_devops_webhook(
+    request: Request,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
     organization: str | None = None,
 ) -> AzureDevOpsWebhookInstallationResult:
@@ -609,6 +615,13 @@ async def reinstall_azure_devops_webhook(
                 'automation_subscription_ids': automation_subscription_ids,
             },
         )
+        await record_webhook_event(
+            request,
+            user_id=user_id,
+            action=INTEGRATION_WEBHOOK_INSTALLED,
+            provider=ProviderType.AZURE_DEVOPS.value,
+            resource=service.organization,
+        )
 
         return AzureDevOpsWebhookInstallationResult(
             organization=service.organization,
@@ -637,6 +650,7 @@ async def reinstall_azure_devops_webhook(
 
 @azure_devops_integration_router.post('/azure-devops/uninstall-webhook')
 async def uninstall_azure_devops_webhook(
+    request: Request,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
     organization: str | None = None,
 ) -> AzureDevOpsWebhookInstallationResult:
@@ -650,21 +664,38 @@ async def uninstall_azure_devops_webhook(
         deleted_work_item_subscription_id: str | None = None
         deleted_automation_subscription_ids: list[str] = []
 
-        for subscription in subscriptions:
-            subscription_id = _subscription_id(subscription)
-            if not subscription_id:
-                continue
-            if _matches_pr_comment_subscription(subscription, webhook_url=webhook_url):
-                await service.delete_service_hook_subscription(subscription_id)
-                deleted_pr_subscription_id = subscription_id
-            elif _matches_work_item_comment_subscription(
-                subscription, webhook_url=webhook_url
+        try:
+            for subscription in subscriptions:
+                subscription_id = _subscription_id(subscription)
+                if not subscription_id:
+                    continue
+                if _matches_pr_comment_subscription(
+                    subscription, webhook_url=webhook_url
+                ):
+                    await service.delete_service_hook_subscription(subscription_id)
+                    deleted_pr_subscription_id = subscription_id
+                elif _matches_work_item_comment_subscription(
+                    subscription, webhook_url=webhook_url
+                ):
+                    await service.delete_service_hook_subscription(subscription_id)
+                    deleted_work_item_subscription_id = subscription_id
+                elif _automation_hook(subscription, webhook_url=webhook_url):
+                    await service.delete_service_hook_subscription(subscription_id)
+                    deleted_automation_subscription_ids.append(subscription_id)
+        finally:
+            # A hook deleted before a later delete failed is gone too.
+            if (
+                deleted_pr_subscription_id
+                or deleted_work_item_subscription_id
+                or deleted_automation_subscription_ids
             ):
-                await service.delete_service_hook_subscription(subscription_id)
-                deleted_work_item_subscription_id = subscription_id
-            elif _automation_hook(subscription, webhook_url=webhook_url):
-                await service.delete_service_hook_subscription(subscription_id)
-                deleted_automation_subscription_ids.append(subscription_id)
+                await record_webhook_event(
+                    request,
+                    user_id=user_id,
+                    action=INTEGRATION_WEBHOOK_REMOVED,
+                    provider=ProviderType.AZURE_DEVOPS.value,
+                    resource=service.organization,
+                )
 
         try:
             await azure_devops_webhook_store.delete_webhook(service.organization)
