@@ -300,6 +300,13 @@ export const OSS_NAV_ITEMS: SettingsNavItem[] = [
     text: "SETTINGS$NAV_VERIFICATION",
     subtitle: "SETTINGS$PAGE_VERIFICATION_SUBLINE",
   },
+  // enterprise#1876 -- flag-gated (``enable_conversation_limits_page``).
+  {
+    icon: <Gauge className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/conversation-limits",
+    text: "SETTINGS$NAV_CONVERSATION_LIMITS",
+    subtitle: "SETTINGS$PAGE_CONVERSATION_LIMITS_SUBLINE",
+  },
   {
     icon: <ServerProcessIcon width={ICON_SIZE} height={ICON_SIZE} />,
     to: "/settings/mcp",

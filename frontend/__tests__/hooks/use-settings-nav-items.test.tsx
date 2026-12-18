@@ -10,6 +10,7 @@ import {
   getSettingsUserMenuItems,
 } from "#/hooks/use-settings-nav-items";
 import { WebClientFeatureFlags } from "#/api/option-service/option.types";
+import { isSettingsPageHidden } from "#/utils/settings-utils";
 import { organizationService } from "#/api/organization-service/organization-service.api";
 import { I18nKey } from "#/i18n/declaration";
 import { MOCK_ROLE_PERMISSIONS } from "#/mocks/org-handlers";
@@ -209,7 +210,20 @@ describe("useSettingsNavItems", () => {
   });
 
   it("should return OSS_NAV_ITEMS when app_mode is 'oss'", async () => {
-    mockConfig("oss");
+    const featureFlags: WebClientFeatureFlags = {
+      hide_llm_settings: false,
+      enable_billing: true,
+      enable_jira: false,
+      enable_jira_dc: false,
+      enable_linear: false,
+      hide_users_page: false,
+      hide_billing_page: false,
+      hide_integrations_page: false,
+    };
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue({
+      app_mode: "oss",
+      feature_flags: featureFlags,
+    } as Awaited<ReturnType<typeof OptionService.getConfig>>);
     mockMe.data = { role: "admin", permissions: MOCK_ROLE_PERMISSIONS.admin };
     const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
@@ -217,9 +231,9 @@ describe("useSettingsNavItems", () => {
       // OSS mode should return items matching OSS_NAV_ITEMS paths,
       // minus any items hidden behind a feature flag that's off by default.
       const navItems = getNavItems(result.current);
-      const ossPaths = OSS_NAV_ITEMS.map(
-        (item) => item.to,
-      );
+      const ossPaths = OSS_NAV_ITEMS.filter(
+        (item) => !isSettingsPageHidden(item.to, featureFlags),
+      ).map((item) => item.to);
       const resultPaths = navItems.map((item) =>
         item.type === "item" ? item.item.to : null,
       );

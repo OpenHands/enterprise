@@ -203,12 +203,13 @@ describe("UserContextMenu", () => {
       "/settings/condenser",
       "/settings/verification",
     ]);
-    // The Agent Context and Agent Profiles pages (OHE-3456) stay hidden
-    // until enable_agent_context_page / enable_agent_profiles_page are on,
-    // and this config leaves both off.
+    // The Agent Context, Agent Profiles (OHE-3456) and Conversation limits
+    // (enterprise#1876) pages stay hidden until their feature flags are on,
+    // and this config leaves them all off.
     const flagGatedPaths = new Set([
       "/settings/agent-context",
       "/settings/agents",
+      "/settings/conversation-limits",
     ]);
     const expectedItems = SAAS_NAV_ITEMS.filter(
       (item) =>
@@ -288,29 +289,38 @@ describe("UserContextMenu", () => {
   });
 
   describe("OSS mode", () => {
+    // Kept in a variable so the nav enumeration below filters with the same
+    // feature flags the mock config carries.
+    const ossConfig = createMockWebClientConfig({
+      app_mode: "oss",
+      feature_flags: {
+        enable_billing: false,
+        hide_llm_settings: false,
+        enable_jira: false,
+        enable_jira_dc: false,
+        enable_linear: false,
+        hide_users_page: false,
+        hide_billing_page: false,
+        hide_integrations_page: false,
+      },
+    });
+
     beforeEach(() => {
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createMockWebClientConfig({
-          app_mode: "oss",
-          feature_flags: {
-            enable_billing: false,
-            hide_llm_settings: false,
-            enable_jira: false,
-            enable_jira_dc: false,
-            enable_linear: false,
-            hide_users_page: false,
-            hide_billing_page: false,
-            hide_integrations_page: false,
-          },
-        }),
-      );
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(ossConfig);
     });
 
     it("should render OSS_NAV_ITEMS when in OSS mode", async () => {
       renderUserContextMenu({ onClose: vi.fn, onOpenInviteModal: vi.fn });
 
+      // Feature-flag-gated pages are dropped from the menu, the same way the
+      // settings rail drops them. The Conversation limits page
+      // (enterprise#1876) is off in this config.
+      const expectedItems = OSS_NAV_ITEMS.filter(
+        (item) => !isSettingsPageHidden(item.to, ossConfig.feature_flags),
+      );
+
       await waitFor(() => {
-        OSS_NAV_ITEMS.forEach((item) => {
+        expectedItems.forEach((item) => {
           expect(screen.getByText(item.text)).toBeInTheDocument();
         });
       });
