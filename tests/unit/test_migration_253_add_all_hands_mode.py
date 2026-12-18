@@ -1,4 +1,4 @@
-"""Real-DB test for migration 252: existing orgs get All Hands Mode off."""
+"""Real-DB test for migration 253: existing orgs get All Hands Mode off."""
 
 import uuid
 
@@ -13,7 +13,7 @@ def test_upgrade_leaves_all_hands_mode_off_for_existing_orgs(
 ):
     # Arrange
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'downgrade', '251'
+        test_database.server, test_database.name, 'downgrade', '252'
     )
     org_id = uuid.uuid4()
     with engine.begin() as conn:
@@ -29,7 +29,7 @@ def test_upgrade_leaves_all_hands_mode_off_for_existing_orgs(
 
     # Act
     postgres_testdb.run_alembic(
-        test_database.server, test_database.name, 'upgrade', '252'
+        test_database.server, test_database.name, 'upgrade', '253'
     )
 
     # Assert
