@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -1317,6 +1318,37 @@ async def update_instance_settings(
         extra={'caller_user_id': caller_user_id, 'fields': sorted(changes)},
     )
     return _instance_settings_response(settings)
+
+
+class AutomationDeploymentTimeouts(BaseModel):
+    default_run_duration: int = Field(strict=True, gt=0)
+    max_run_duration: int = Field(strict=True, gt=0)
+
+
+@instance_admin_router.get('/automation-deployment-timeouts')
+async def get_automation_deployment_timeouts(
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> AutomationDeploymentTimeouts | None:
+    service_key = os.getenv('AUTOMATIONS_SERVICE_KEY', '').strip()
+    if not AUTOMATION_SERVICE_URL or not service_key:
+        return None
+
+    try:
+        async with httpx.AsyncClient(
+            verify=httpx_verify_option(), timeout=_AUTOMATION_CHECK_TIMEOUT_SECONDS
+        ) as client:
+            response = await client.get(
+                f'{AUTOMATION_SERVICE_URL.rstrip("/")}/v1/service/deployment-timeouts',
+                headers={'X-Service-API-Key': service_key},
+            )
+            response.raise_for_status()
+            return AutomationDeploymentTimeouts.model_validate(response.json())
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.info(
+            'admin:automation_deployment_timeouts:unavailable',
+            extra={'error_type': type(exc).__name__},
+        )
+        return None
 
 
 @instance_admin_router.get(
