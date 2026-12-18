@@ -264,6 +264,9 @@ _CONVERSATION = 'conversation, sandbox and agent activity is out of scope'
 _PERSONAL = 'changes only the settings, secrets or connections of the caller'
 _CALLBACK = 'callback from a sandbox or an outside service; no signed-in user'
 _SERVICE = 'called by the automations service or one of its runs; no signed-in user'
+_SERVICE_EVENT = (
+    'records the event the calling service reports; that service names the action'
+)
 _WORKLOG = 'worklog content, not a setting'
 _APP_STORAGE = 'data a Canvas App stores, not a setting'
 _CHECK = 'changes nothing: a read, check, probe or dry run sent as POST'
@@ -412,6 +415,7 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('POST', '/api/service/orgs/{org_id}/factories/{factory_id}/deleted'): _SERVICE,
     ('POST', '/api/service/worklog/entries'): _SERVICE,
     ('POST', '/api/service/worklog/{worklog}/entries'): _SERVICE,
+    ('POST', '/api/service/audit-events'): _SERVICE_EVENT,
     ('POST', '/api/organizations/{org_id}/factories/{factory_id}/entries'): _WORKLOG,
     ('POST', '/api/organizations/{org_id}/factories/{factory_id}/worklogs'): _WORKLOG,
     (

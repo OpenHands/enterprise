@@ -305,6 +305,12 @@ describe("Audit log route", () => {
       "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED",
     ],
     ["audit_log.exported", "AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED"],
+    ["automation.created", "AUDIT_LOG$ACTION_AUTOMATION_CREATED"],
+    ["automation.updated", "AUDIT_LOG$ACTION_AUTOMATION_UPDATED"],
+    ["automation.enabled", "AUDIT_LOG$ACTION_AUTOMATION_ENABLED"],
+    ["automation.disabled", "AUDIT_LOG$ACTION_AUTOMATION_DISABLED"],
+    ["automation.deleted", "AUDIT_LOG$ACTION_AUTOMATION_DELETED"],
+    ["automation.run_as_changed", "AUDIT_LOG$ACTION_AUTOMATION_RUN_AS_CHANGED"],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);
@@ -415,6 +421,32 @@ describe("Audit log route", () => {
       row.getByText("csv · category: secret · search: stripe"),
     ).toBeInTheDocument();
   });
+
+  it.each([
+    ["system", "AUDIT_LOG$ACTOR_SYSTEM"],
+    ["git_sync", "AUDIT_LOG$ACTOR_GIT_SYNC"],
+  ])(
+    "names what made a change that no person made (%s)",
+    async (actorType, label) => {
+      // Arrange
+      serveEvents([
+        auditEvent({
+          action: "automation.disabled",
+          actor_type: actorType,
+          actor_user_id: null,
+          actor_email: null,
+          actor_role: null,
+        }),
+      ]);
+
+      // Act
+      renderPage();
+
+      // Assert
+      const row = within(await screen.findByTestId("audit-event-row"));
+      expect(row.getByText(label)).toBeInTheDocument();
+    },
+  );
 
   it("marks an attempt that was denied or failed", async () => {
     // Arrange
@@ -689,6 +721,7 @@ describe("Audit log route", () => {
     ["AUDIT_LOG$CATEGORY_FEATURE_FLAG", "feature_flag"],
     ["AUDIT_LOG$CATEGORY_SANDBOX_SPEC", "sandbox_spec"],
     ["AUDIT_LOG$CATEGORY_MODEL", "model"],
+    ["AUDIT_LOG$CATEGORY_AUTOMATION", "automation"],
   ])("narrows the list to the %s category", async (option, category) => {
     // Arrange
     const requestedFilters = serveEvents([auditEvent()]);

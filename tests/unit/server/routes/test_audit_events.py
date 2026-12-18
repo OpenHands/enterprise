@@ -71,6 +71,7 @@ from server.routes.org_invitations import accept_router, invitation_router
 from server.routes.org_secrets import org_secrets_router
 from server.routes.orgs import org_router
 from server.routes.quota import quota_admin_router
+from server.routes.service import service_router
 from server.routes.service_accounts import service_accounts_router
 from server.routes.super_admins import admin_users_router, super_admin_router
 from server.routes.warm_runtimes import warm_runtime_admin_router
@@ -5374,3 +5375,243 @@ async def test_integration_credentials_are_never_recorded(integrations, audit_st
             bitbucket_secret,
         ):
             assert credential not in recorded
+
+
+SERVICE_KEY = 'test-service-key'
+SERVICE_EVENTS_URL = '/api/service/audit-events'
+AUTOMATION_ID = str(uuid4())
+
+
+@pytest.fixture
+def automations(team, monkeypatch):
+    """``team``, with the automation service reporting the changes made in it.
+
+    The service authenticates with its key and names who made each change.
+    """
+    monkeypatch.setattr('server.routes.service.AUTOMATIONS_SERVICE_KEY', SERVICE_KEY)
+    team.client.app.include_router(service_router)
+    return team
+
+
+def _report(team, *, client=None, key=SERVICE_KEY, **fields):
+    """The automation service reports that the Owner edited an automation.
+
+    ``fields`` replace parts of that event.
+    """
+    event = {
+        'event_id': str(uuid4()),
+        'occurred_at': '2026-12-01T08:30:00+00:00',
+        'org_id': str(team.org.id),
+        'action': 'automation.updated',
+        'category': 'automation',
+        'actor_user_id': str(team.owner.id),
+        'target_type': 'automation',
+        'target_id': AUTOMATION_ID,
+        'target_name': 'Daily digest',
+        'changes': [{'field': 'name'}, {'field': 'trigger'}],
+    } | fields
+    return (client or team.client).post(
+        SERVICE_EVENTS_URL, json=event, headers={'X-Service-API-Key': key}
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_change_a_service_reports_is_recorded_as_the_users_own(automations):
+    # Arrange
+    event_id = str(uuid4())
+
+    # Act
+    response = _report(automations, event_id=event_id)
+
+    # Assert: the actor is read from the user's account, the time is the one
+    # the service gives, and the service's address and client are not recorded.
+    assert response.status_code == 204, response.text
+    (event,) = _events(automations)
+    del event['request_id']
+    assert datetime.fromisoformat(event.pop('occurred_at')) == datetime(
+        2026, 12, 1, 8, 30, tzinfo=UTC
+    )
+    assert event == {
+        'event_id': event_id,
+        'action': 'automation.updated',
+        'category': 'automation',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(automations.owner.id),
+        'actor_email': 'olivia@acme.org',
+        'actor_role': 'owner',
+        'auth_method': None,
+        'target_type': 'automation',
+        'target_id': AUTOMATION_ID,
+        'target_name': 'Daily digest',
+        'changes': [{'field': 'name'}, {'field': 'trigger'}],
+        'metadata': {},
+        'ip': None,
+        'user_agent': None,
+        'source': 'automations-service',
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_value_a_service_reports_is_never_recorded(automations, audit_stream):
+    # Act
+    response = _report(
+        automations,
+        changes=[{'field': 'prompt', 'old': SECRET_VALUE, 'new': f'{SECRET_VALUE}-2'}],
+    )
+
+    # Assert: the table and the log stream name the field, and hold no value.
+    assert response.status_code == 204, response.text
+    (event,) = _events(automations)
+    assert event['changes'] == [{'field': 'prompt'}]
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    assert 'automation.updated' in logged
+    assert SECRET_VALUE not in logged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('actor_type', ['system', 'git_sync'])
+async def test_a_reported_change_that_no_user_made_has_no_actor(
+    automations, actor_type
+):
+    # Act
+    response = _report(
+        automations,
+        action='automation.disabled',
+        actor_user_id=None,
+        actor_type=actor_type,
+    )
+
+    # Assert
+    assert response.status_code == 204, response.text
+    (event,) = _events(automations)
+    assert event['actor_type'] == actor_type
+    assert (event['actor_user_id'], event['actor_email'], event['actor_role']) == (
+        None,
+        None,
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_reported_change_by_a_service_account_is_recorded_as_one(automations):
+    # Arrange
+    bot = automations.create_user(
+        account_type='service', display_name='CI bot', current_org_id=automations.org.id
+    )
+
+    # Act
+    response = _report(automations, actor_user_id=str(bot.id))
+
+    # Assert
+    assert response.status_code == 204, response.text
+    (event,) = _events(automations)
+    assert (event['actor_type'], event['actor_user_id']) == (
+        'service_account',
+        str(bot.id),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_reported_change_by_a_super_admin_outside_the_org_names_that_role(
+    automations, monkeypatch
+):
+    # Arrange
+    root = automations.create_user(email='root@acme.org')
+    monkeypatch.setattr(
+        'server.auth.authorization.get_user_super_role',
+        AsyncMock(return_value=SimpleNamespace(name='admin')),
+    )
+
+    # Act
+    response = _report(automations, actor_user_id=str(root.id))
+
+    # Assert
+    assert response.status_code == 204, response.text
+    (event,) = _events(automations)
+    assert (event['actor_email'], event['actor_role']) == (
+        'root@acme.org',
+        'superadmin',
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_reported_change_by_a_user_who_was_deleted_since_is_still_recorded(
+    automations,
+):
+    # Arrange
+    deleted_user_id = str(uuid4())
+
+    # Act
+    response = _report(automations, actor_user_id=deleted_user_id)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    (event,) = _events(automations)
+    assert (event['actor_type'], event['actor_user_id']) == ('user', deleted_user_id)
+    assert (event['actor_email'], event['actor_role']) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_change_reported_twice_is_recorded_once(automations):
+    # Arrange
+    event_id = str(uuid4())
+    _report(automations, event_id=event_id)
+
+    # Act
+    response = _report(automations, event_id=event_id)
+
+    # Assert
+    assert response.status_code == 204, response.text
+    assert [event['event_id'] for event in _events(automations)] == [event_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['', 'wrong-key'])
+async def test_a_report_without_the_service_key_is_refused(automations, key):
+    # Act
+    response = _report(automations, key=key)
+
+    # Assert
+    assert response.status_code == 401
+    assert _events(automations) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'actor',
+    [
+        pytest.param({'actor_type': 'system'}, id='a user and a type'),
+        pytest.param({'actor_user_id': None}, id='neither'),
+        pytest.param(
+            {'actor_user_id': None, 'actor_type': 'anonymous'},
+            id='a type a service cannot report',
+        ),
+    ],
+)
+async def test_a_report_names_a_user_or_what_else_made_the_change(automations, actor):
+    # Act
+    response = _report(automations, **actor)
+
+    # Assert
+    assert response.status_code == 422
+    assert _events(automations) == []
+
+
+@pytest.mark.asyncio
+async def test_a_report_that_cannot_be_stored_is_not_acknowledged(
+    automations, monkeypatch
+):
+    # Arrange
+    monkeypatch.setattr(
+        AuditEventStore,
+        'insert',
+        AsyncMock(side_effect=RuntimeError('the database is down')),
+    )
+    client = TestClient(automations.client.app, raise_server_exceptions=False)
+
+    # Act
+    response = _report(automations, client=client)
+
+    # Assert: the service keeps the event and sends it again.
+    assert response.status_code == 500

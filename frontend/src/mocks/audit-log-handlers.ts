@@ -235,6 +235,34 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
       filters: { category: "secret", search: "stripe" },
     },
   },
+  // The automation service reports these. An edit names the changed fields.
+  {
+    action: "automation.updated",
+    category: "automation",
+    target_type: "automation",
+    target_name: "Daily digest",
+    changes: [{ field: "name" }, { field: "trigger" }],
+    auth_method: null,
+    ip: null,
+    user_agent: null,
+    source: "automations-service",
+  },
+  // The service turned the automation off by itself: there is no actor.
+  {
+    action: "automation.disabled",
+    category: "automation",
+    target_type: "automation",
+    target_name: "Daily digest",
+    changes: [],
+    actor_type: "system",
+    actor_user_id: null,
+    actor_email: null,
+    actor_role: null,
+    auth_method: null,
+    ip: null,
+    user_agent: null,
+    source: "automations-service",
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);

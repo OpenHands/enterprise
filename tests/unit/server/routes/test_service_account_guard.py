@@ -278,6 +278,10 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     ): 'automations service route, authenticated by the service key',
     (
         'POST',
+        '/api/service/audit-events',
+    ): 'automations service route, authenticated by the service key',
+    (
+        'POST',
         '/api/secret-proxy/api/v1/proxy/sync',
     ): 'secret proxy route, authenticated by the proxy control token',
     ('POST', '/integration/gitlab/reinstall-webhook'): _PROVIDER,

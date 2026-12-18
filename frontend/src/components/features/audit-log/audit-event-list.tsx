@@ -149,6 +149,20 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
   "integration.webhook.removed":
     I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED,
   "audit_log.exported": I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED,
+  "automation.created": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_CREATED,
+  "automation.updated": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_UPDATED,
+  "automation.enabled": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_ENABLED,
+  "automation.disabled": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_DISABLED,
+  "automation.deleted": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_DELETED,
+  "automation.run_as_changed":
+    I18nKey.AUDIT_LOG$ACTION_AUTOMATION_RUN_AS_CHANGED,
+};
+
+/** Labels of the actors that are not a person or a service account. */
+const ACTOR_TYPE_LABELS: Record<string, I18nKey> = {
+  anonymous: I18nKey.AUDIT_LOG$ACTOR_NOT_SIGNED_IN,
+  system: I18nKey.AUDIT_LOG$ACTOR_SYSTEM,
+  git_sync: I18nKey.AUDIT_LOG$ACTOR_GIT_SYNC,
 };
 
 const cellClassName = cn(
@@ -191,11 +205,10 @@ function AuditEventRow({
     ]
       .filter((value) => typeof value === "string")
       .join(" · ");
-  // A refused sign-in has no actor.
-  const actor =
-    event.actor_type === "anonymous"
-      ? t(I18nKey.AUDIT_LOG$ACTOR_NOT_SIGNED_IN)
-      : (event.actor_email ?? "-");
+  // A refused sign-in has no actor, and neither has a change that the
+  // automation service or Git Sync made by itself.
+  const actorTypeLabel = ACTOR_TYPE_LABELS[event.actor_type];
+  const actor = actorTypeLabel ? t(actorTypeLabel) : (event.actor_email ?? "-");
   // A deleted organization keeps the name it had; one with no name shows its id.
   const organization = event.org_name ?? event.org_id;
 
