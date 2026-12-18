@@ -51,18 +51,14 @@ function ResolverLabelField({ saved }: { saved: ResolverLabel }) {
         }
         autoComplete="off"
       />
-      {/* The deployment's label replaces the saved one at each start. */}
-      {saved.env_resolver_label ? (
+      {/* The deployment's label only starts the install off: once a label
+          is saved here, a restart leaves it alone. */}
+      {saved.env_resolver_label === saved.resolver_label ? (
         <p
           data-testid="instance-resolver-label-env-notice"
           className="text-xs text-[var(--oh-muted)]"
         >
-          {t(
-            saved.env_resolver_label === saved.resolver_label
-              ? I18nKey.SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_FROM_ENV
-              : I18nKey.SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_ENV_RESET,
-            { label: saved.env_resolver_label },
-          )}
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_FROM_ENV)}
         </p>
       ) : null}
       <BrandButton

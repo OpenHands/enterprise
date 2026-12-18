@@ -14,7 +14,8 @@ from storage.instance_settings import InstanceSettings
 # How many days audit events are kept until a Super Admin saves another value.
 DEFAULT_AUDIT_LOG_RETENTION_DAYS = 365
 
-# The resolver label until ``OH_RESOLVER_LABEL`` or a Super Admin sets another.
+# The resolver label until ``OH_RESOLVER_LABEL`` seeds another or a Super Admin
+# saves one.
 DEFAULT_RESOLVER_LABEL = 'openhands'
 
 
@@ -202,6 +203,24 @@ class InstanceSettingsStore:
                 select(InstanceSettings.resolver_label).where(InstanceSettings.id == 1)
             )
         return label or DEFAULT_RESOLVER_LABEL
+
+    @staticmethod
+    async def seed_resolver_label(label: str) -> None:
+        """Save the resolver label only if none is saved yet.
+
+        One statement creates the row or fills the empty column. Replicas that
+        start together therefore cannot store over a label saved in between.
+        """
+        stmt = insert(InstanceSettings).values(id=1, resolver_label=label)
+        async with a_session_maker() as session:
+            await session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[InstanceSettings.id],
+                    set_={'resolver_label': stmt.excluded.resolver_label},
+                    where=InstanceSettings.resolver_label.is_(None),
+                )
+            )
+            await session.commit()
 
     @staticmethod
     async def replace_resolver_label(label: str) -> str:

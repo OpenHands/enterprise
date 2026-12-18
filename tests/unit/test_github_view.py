@@ -1,8 +1,10 @@
+import time
 from unittest import TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
+from fastapi import HTTPException
 
 from integrations import utils as integration_utils
 from integrations.github.github_view import GithubFactory, GithubIssue
@@ -68,8 +70,10 @@ async def test_a_loaded_label_is_not_read_again_within_the_cache_time(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_read_keeps_the_label_in_use(no_loaded_label):
-    # Arrange
+async def test_a_failed_read_keeps_the_label_loaded_before(monkeypatch):
+    # Arrange: a label loaded long enough ago to be read again.
+    monkeypatch.setattr(integration_utils, '_oh_label', 'oh-agent')
+    monkeypatch.setattr(integration_utils, '_oh_label_loaded_at', time.monotonic() - 60)
     with patch.object(
         InstanceSettingsStore,
         'get_resolver_label',
@@ -79,7 +83,23 @@ async def test_a_failed_read_keeps_the_label_in_use(no_loaded_label):
         await refresh_oh_labels()
 
     # Assert
-    assert get_oh_labels() == ('openhands', '@openhands')
+    assert get_oh_labels() == ('oh-agent', '@oh-agent')
+
+
+@pytest.mark.asyncio
+async def test_a_webhook_is_refused_until_a_label_has_loaded(no_loaded_label):
+    # Arrange
+    with patch.object(
+        InstanceSettingsStore,
+        'get_resolver_label',
+        AsyncMock(side_effect=RuntimeError('database down')),
+    ):
+        # Act
+        with pytest.raises(HTTPException) as refused:
+            await refresh_oh_labels()
+
+    # Assert
+    assert refused.value.status_code == 503
 
 
 class TestGithubCommentCaseInsensitivity(TestCase):

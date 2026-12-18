@@ -2,7 +2,8 @@
 
 And the audit log retention, whose saves each replace the value before them.
 
-And the resolver label, which is the default until one is saved.
+And the resolver label, which is the default until one is saved, and which a
+seed sets only while none is saved.
 """
 
 import asyncio
@@ -93,3 +94,17 @@ async def test_saving_a_resolver_label_returns_the_label_it_replaced(store_db):
 
     assert replaced == 'oh-agent'
     assert await InstanceSettingsStore.get_resolver_label() == 'oh-reviewer'
+
+
+async def test_seeding_sets_the_resolver_label_when_none_is_saved(store_db):
+    await InstanceSettingsStore.seed_resolver_label('oh-pinned')
+
+    assert await InstanceSettingsStore.get_resolver_label() == 'oh-pinned'
+
+
+async def test_seeding_leaves_a_saved_resolver_label_alone(store_db):
+    await InstanceSettingsStore.replace_resolver_label('oh-agent')
+
+    await InstanceSettingsStore.seed_resolver_label('oh-pinned')
+
+    assert await InstanceSettingsStore.get_resolver_label() == 'oh-agent'

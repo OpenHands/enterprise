@@ -1,7 +1,7 @@
 """Add instance_settings.resolver_label: the issue label that starts the resolver.
 
-A Super Admin saves it on the Instance Settings page, and ``OH_RESOLVER_LABEL``
-overwrites it on each boot. NULL is the default.
+A Super Admin saves it on the Instance Settings page. ``OH_RESOLVER_LABEL``
+sets it at boot only while none is saved. NULL is the default.
 
 Revision ID: 253
 Revises: 252

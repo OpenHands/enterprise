@@ -1060,7 +1060,7 @@ describe("Super Admin Instance page", () => {
       ).toHaveTextContent("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_FROM_ENV");
     });
 
-    it("says a restart sets a changed label back to the deployment's", async () => {
+    it("says nothing about the deployment once another label is saved", async () => {
       // Arrange
       mockSavedLabel("oh-agent", "oh-pinned");
 
@@ -1069,8 +1069,11 @@ describe("Super Admin Instance page", () => {
 
       // Assert
       expect(
-        await screen.findByTestId("instance-resolver-label-env-notice"),
-      ).toHaveTextContent("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_ENV_RESET");
+        await screen.findByTestId("instance-resolver-label-input"),
+      ).toHaveValue("oh-agent");
+      expect(
+        screen.queryByTestId("instance-resolver-label-env-notice"),
+      ).not.toBeInTheDocument();
     });
   });
 });

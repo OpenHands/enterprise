@@ -6,6 +6,7 @@ import time
 from typing import NamedTuple
 from urllib.parse import unquote
 
+from fastapi import HTTPException, status
 from jinja2 import Environment, FileSystemLoader
 
 from openhands.app_server.integrations.service_types import Repository
@@ -168,7 +169,7 @@ def get_oh_labels() -> OhLabels:
     """Get the OpenHands labels in use now.
 
     This is the label ``refresh_oh_labels`` last loaded: the one a Super Admin
-    saved or ``OH_RESOLVER_LABEL`` set at boot, otherwise 'openhands'.
+    saved or ``OH_RESOLVER_LABEL`` seeded, otherwise 'openhands'.
 
     Returns:
         (oh_label, inline_oh_label), where inline_oh_label is oh_label
@@ -183,7 +184,13 @@ async def refresh_oh_labels() -> None:
     The integration webhook routes depend on this, so it runs before a webhook
     is handled and a saved label applies without a restart. The label is read
     at most once per ``_OH_LABEL_TTL_SECONDS``. A failed read keeps the label
-    loaded before, so a webhook is never dropped over it.
+    loaded before, so a webhook is not dropped over it.
+
+    Raises:
+        HTTPException: 503 when the read fails before any label has loaded.
+            There is then no label to keep, and the default may not be this
+            instance's label, so the webhook is refused instead of matched
+            against it.
     """
     global _oh_label, _oh_label_loaded_at
     now = time.monotonic()
@@ -194,8 +201,13 @@ async def refresh_oh_labels() -> None:
         return
     try:
         _oh_label = await InstanceSettingsStore.get_resolver_label()
-    except Exception:
+    except Exception as exc:
         logger.exception('resolver_label_refresh_failed', stack_info=True)
+        if _oh_label_loaded_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail='The resolver label could not be loaded',
+            ) from exc
         return
     _oh_label_loaded_at = now
 

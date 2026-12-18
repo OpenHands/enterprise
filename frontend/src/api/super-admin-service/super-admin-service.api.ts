@@ -94,7 +94,7 @@ export interface InstanceSettings {
 /** The issue label, and with "@" the mention, that starts OpenHands. */
 export interface ResolverLabel {
   resolver_label: string;
-  /** The label the deployment configuration sets at each start, if it sets one. */
+  /** The label the deployment configuration starts a new install with, if any. */
   env_resolver_label: string | null;
 }
 

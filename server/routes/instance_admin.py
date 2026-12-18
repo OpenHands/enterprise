@@ -245,7 +245,7 @@ class ResolverLabelResponse(BaseModel):
     """The issue label, and with ``@`` the mention, that starts the resolver."""
 
     resolver_label: str
-    # ``OH_RESOLVER_LABEL``, which each boot stores over ``resolver_label``.
+    # ``OH_RESOLVER_LABEL``, which boot saves while no label is saved.
     env_resolver_label: str | None = None
 
 
@@ -1442,7 +1442,7 @@ async def update_resolver_label(
     """Save the resolver label. Requires ``MANAGE_SUPER_ADMINS``.
 
     New issue and pull request events use it within seconds, with no restart.
-    When ``OH_RESOLVER_LABEL`` is set, the next boot stores that value over it.
+    It stays through a restart, also when ``OH_RESOLVER_LABEL`` is set.
     """
     previous = await InstanceSettingsStore.replace_resolver_label(body.resolver_label)
     await _record_settings_update(

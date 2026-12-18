@@ -32,6 +32,7 @@ from openhands.server.types import AppMode
 from server.constants import DEPLOYMENT_MODE, IS_FEATURE_ENV, OH_RESOLVER_LABEL
 from server.licensing import get_license_service
 from storage.database import sqlstate
+from storage.instance_settings_store import InstanceSettingsStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 # Must end inside stop_grace_period in docker-compose.yml, or Docker kills the app mid-pause.
@@ -102,9 +103,9 @@ class SaasAppLifespanService(AppLifespanService):
 
     On enter: runs ``alembic upgrade head`` when RUN_MIGRATIONS_ON_STARTUP is
     set, then initialises the PostHog analytics singleton from environment vars,
-    then creates missing login IDP rows, then stores the ``OH_RESOLVER_LABEL``
-    resolver label, then checks the role rows, then prepares the sandbox
-    specs. Uvicorn opens the port only after this.
+    then creates missing login IDP rows, then seeds the resolver label from
+    ``OH_RESOLVER_LABEL``, then checks the role rows, then prepares the
+    sandbox specs. Uvicorn opens the port only after this.
     On exit: calls ``analytics_service.shutdown()`` to flush any buffered events.
     """
 
@@ -130,7 +131,7 @@ class SaasAppLifespanService(AppLifespanService):
         )
         await self._reconcile_org_condenser_defaults()
         await self._reconcile_login_idps()
-        await self._store_env_resolver_label()
+        await self._seed_resolver_label()
         await self._check_role_names()
         await self._prepare_sandbox_specs()
         get_license_service().start()
@@ -154,22 +155,19 @@ class SaasAppLifespanService(AppLifespanService):
         except Exception:
             logger.exception('login_idp_reconcile_failed', stack_info=True)
 
-    async def _store_env_resolver_label(self) -> None:
-        """Save ``OH_RESOLVER_LABEL`` as the resolver label, when it is set.
+    async def _seed_resolver_label(self) -> None:
+        """Save ``OH_RESOLVER_LABEL`` as the resolver label if none is saved.
 
-        Each boot overwrites the label a Super Admin saved, so the deployment
-        configuration applies until a Super Admin changes the label again.
-        This never blocks startup: a failure is logged and the saved label
-        stays.
+        A saved label is left alone, whether an earlier boot seeded it or a
+        Super Admin saved it: a restart, a rollout or a new replica never
+        changes it. This never blocks startup: a failure is logged.
         """
         if not OH_RESOLVER_LABEL:
             return
-        from storage.instance_settings_store import InstanceSettingsStore
-
         try:
-            await InstanceSettingsStore.replace_resolver_label(OH_RESOLVER_LABEL)
+            await InstanceSettingsStore.seed_resolver_label(OH_RESOLVER_LABEL)
         except Exception:
-            logger.exception('resolver_label_env_store_failed', stack_info=True)
+            logger.exception('resolver_label_seed_failed', stack_info=True)
 
     async def _check_role_names(self) -> None:
         """Log an ERROR for each ``role`` row that has no ``RoleName``.
