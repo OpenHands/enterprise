@@ -16,6 +16,16 @@ from server.auth.authorization import (
     require_permission,
 )
 from server.auth.org_context import EFFECTIVE_ORG_ID, REJECT_X_ORG_ID_PATH_MISMATCH
+from server.services.audit_service import (
+    CATEGORY_ORGANIZATION,
+    CATEGORY_USER,
+    ORG_UPDATED,
+    TARGET_ORG,
+    TARGET_USER,
+    USER_UPDATED,
+    field_changes,
+    record_audit_event,
+)
 from server.services.daily_sandbox_quota_service import (
     EXEMPT_LIMIT,
     DailySandboxQuotaService,
@@ -25,6 +35,7 @@ from server.services.quota_increase_request_service import (
 )
 from storage.database import a_session_maker
 from storage.org import Org
+from storage.quota_increase_request import QuotaIncreaseRequest
 from storage.user import User
 
 quota_router = APIRouter(
@@ -146,21 +157,70 @@ async def list_pending_quota_requests(
     ]
 
 
+async def _record_user_quota(
+    request: Request,
+    caller_user_id: str,
+    user_id: UUID,
+    email: str | None,
+    old: int | None,
+    new: int | None,
+) -> None:
+    """Record a change of a user's global daily sandbox limit, if it changed."""
+    changes = field_changes(
+        TARGET_USER, {'daily_sandbox_limit': old}, {'daily_sandbox_limit': new}
+    )
+    if changes:
+        await record_audit_event(
+            request,
+            user_id=caller_user_id,
+            # Instance-wide: the limit applies in every organization.
+            org_id=None,
+            action=USER_UPDATED,
+            category=CATEGORY_USER,
+            target_type=TARGET_USER,
+            target_id=str(user_id),
+            target_name=email or str(user_id),
+            changes=changes,
+        )
+
+
 @quota_admin_router.post(
     '/requests/{request_id}/approve', response_model=QuotaIncreaseRequestResponse
 )
 async def approve_quota_request(
     request_id: int,
+    http_request: Request,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_ORG_QUOTA)),
 ) -> QuotaIncreaseRequestResponse:
     """Approve a quota increase request (admin only)."""
     async with a_session_maker() as session:
+        # Read for the audit log: the user of a request that is still pending,
+        # with the limit the approval replaces. Approving again changes nothing.
+        pending = (
+            await session.execute(
+                select(User.id, User.email, User.daily_sandbox_limit)
+                .join(QuotaIncreaseRequest, QuotaIncreaseRequest.user_id == User.id)
+                .where(
+                    QuotaIncreaseRequest.id == request_id,
+                    QuotaIncreaseRequest.status == QuotaIncreaseRequest.STATUS_PENDING,
+                )
+            )
+        ).one_or_none()
         service = QuotaIncreaseRequestService(session)
         request = await service.approve_request(
             request_id=request_id,
             approved_by_user_id=caller_user_id,
         )
 
+    if pending:
+        await _record_user_quota(
+            http_request,
+            caller_user_id,
+            pending.id,
+            pending.email,
+            pending.daily_sandbox_limit,
+            request.requested_limit,
+        )
     return QuotaIncreaseRequestResponse(
         id=request.id,
         status=request.status,
@@ -334,6 +394,7 @@ class OrgQuotaResponse(BaseModel):
 async def set_org_quota(
     org_id: UUID,
     body: OrgQuotaUpdateRequest,
+    request: Request,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_ORG_QUOTA)),
 ) -> OrgQuotaResponse:
     """Set or clear an org-level daily sandbox limit override.
@@ -355,9 +416,28 @@ async def set_org_quota(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail='Organization not found',
             )
+        previous_limit = org.daily_sandbox_limit
         org.daily_sandbox_limit = body.daily_sandbox_limit
         await session.commit()
 
+        # The limit is a column of the org, so this is an update of the org.
+        changes = field_changes(
+            TARGET_ORG,
+            {'daily_sandbox_limit': previous_limit},
+            {'daily_sandbox_limit': body.daily_sandbox_limit},
+        )
+        if changes:
+            await record_audit_event(
+                request,
+                user_id=caller_user_id,
+                org_id=org_id,
+                action=ORG_UPDATED,
+                category=CATEGORY_ORGANIZATION,
+                target_type=TARGET_ORG,
+                target_id=str(org_id),
+                target_name=org.name,
+                changes=changes,
+            )
         logger.info(
             'org_quota:set',
             extra={
@@ -441,9 +521,18 @@ async def set_user_quota(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail='User not found',
             )
+        previous_limit = user.daily_sandbox_limit
         user.daily_sandbox_limit = body.daily_sandbox_limit
         await session.commit()
 
+        await _record_user_quota(
+            request,
+            caller_user_id,
+            user.id,
+            user.email,
+            previous_limit,
+            body.daily_sandbox_limit,
+        )
         logger.info(
             'user_quota:set',
             extra={

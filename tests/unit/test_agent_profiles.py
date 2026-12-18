@@ -1008,7 +1008,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        _dump, resolved_id, _revision, _refs, _sandbox, _grouping, _level = result
         assert resolved_id == pid
 
     def test_stale_pointer_rejects_the_launch(self):
@@ -1034,7 +1034,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, resolved_id, revision, _refs, _sandbox, _grouping = result
+        dump, resolved_id, revision, _refs, _sandbox, _grouping, _level = result
         assert resolved_id == pid
         assert revision == 0
         assert dump['agent_kind'] == 'openhands'
@@ -1069,7 +1069,7 @@ class TestResolveActiveAgentProfile:
         )
 
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump, _resolved_id, _revision, _refs, _sandbox, _grouping, _level = result
         assert set(dump['mcp_config']) == {'shttp'}
         assert dump['mcp_config']['shttp']['auth'] == {
             'strategy': 'bearer',
@@ -1111,7 +1111,7 @@ class TestResolveActiveAgentProfile:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        dump, _resolved_id, _revision, _refs, _sandbox, _grouping = result
+        dump, _resolved_id, _revision, _refs, _sandbox, _grouping, _level = result
         assert dump['llm']['model'] == 'openhands/claude-opus-5'
         assert dump['llm'].get('base_url') is None
 
@@ -1128,7 +1128,7 @@ class TestResolveActiveAgentProfile:
             org, member, {}, None, override_agent_profile_id=pid
         )
         assert result is not None
-        _dump, resolved_id, _revision, _refs, _sandbox, _grouping = result
+        _dump, resolved_id, _revision, _refs, _sandbox, _grouping, _level = result
         assert resolved_id == pid
 
     def test_skips_a_grouping_strategy_the_deployment_no_longer_knows(self):
@@ -1150,6 +1150,24 @@ class TestResolveActiveAgentProfile:
 
         assert result is not None
         assert result.sandbox_grouping_strategy is None
+
+    def test_resolves_the_profile_sandbox_permission_level(self):
+        store = self._store()
+        org, pid = self._org_with(
+            OpenHandsAgentProfile(
+                name='reviewer',
+                llm_profile_ref='Default',
+                sandbox_permission_level='read_only',
+            )
+        )
+        member = MagicMock(spec=OrgMember)
+        member.agent_profiles = None
+        member.active_agent_profile_id = pid
+
+        result = store._resolve_active_agent_profile(org, member, {}, None)
+
+        assert result is not None
+        assert result.sandbox_permission_level == 'read_only'
 
     def test_override_id_does_not_mutate_member_pointer(self):
         store = self._store()
@@ -1245,6 +1263,7 @@ class TestPersistedVsResolvedSettingsView:
         org_id,
         mcp_server_refs,
         sandbox_grouping_strategy=None,
+        sandbox_permission_level=None,
     ):
         """Profile with the given refs, member pointed at it, member
         mcp_config with three servers, full load() viable."""
@@ -1256,6 +1275,7 @@ class TestPersistedVsResolvedSettingsView:
                 llm_profile_ref='Default',
                 mcp_server_refs=mcp_server_refs,
                 sandbox_grouping_strategy=sandbox_grouping_strategy,
+                sandbox_permission_level=sandbox_permission_level,
             ),
         )
         await _set_agent_profiles(async_session_maker, org_id, ap)
@@ -1470,6 +1490,29 @@ class TestPersistedVsResolvedSettingsView:
             == SandboxGroupingStrategy.GROUP_BY_NEWEST
         )
         assert persisted.active_agent_profile_sandbox_grouping_strategy is None
+
+    @pytest.mark.asyncio
+    async def test_resolved_load_carries_the_profile_permission_level(
+        self, async_session_maker, patch_agent_routes
+    ):
+        """The launch view carries the active profile's sandbox permission
+        level; the persisted view never does."""
+        org_id = patch_agent_routes
+        await self._setup_active_profile(
+            async_session_maker, org_id, [], sandbox_permission_level='read_only'
+        )
+
+        from storage.saas_settings_store import SaasSettingsStore
+
+        with self._store_patches(async_session_maker):
+            store = SaasSettingsStore(str(USER_ID), effective_org_id=org_id)
+            resolved = await store.load(resolve_agent_profile=True)
+            persisted = await store.load()
+
+        assert resolved is not None
+        assert persisted is not None
+        assert resolved.active_agent_profile_sandbox_permission_level == 'read_only'
+        assert persisted.active_agent_profile_sandbox_permission_level is None
 
     @pytest.mark.asyncio
     async def test_default_tools_are_finalized_by_the_runtime(
@@ -1939,7 +1982,7 @@ class TestProfileSecretScope:
 
         result = store._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        _dump, _id, _revision, refs, _sandbox, _grouping = result
+        _dump, _id, _revision, refs, _sandbox, _grouping, _level = result
         assert refs == ['DATADOG_API_KEY']
 
 
@@ -1966,7 +2009,7 @@ class TestPersonalProfileLaunch:
         org, member, pid = self._personal()
         result = self._store()._resolve_active_agent_profile(org, member, {}, None)
         assert result is not None
-        settings, resolved_id, revision, refs, _sandbox, _grouping = result
+        settings, resolved_id, revision, refs, _sandbox, _grouping, _level = result
         assert (resolved_id, revision, refs) == (pid, 0, ['allowed'])
         assert settings['tools'] == []
         assert settings['llm']['model'] == 'gpt-4o'
@@ -2681,20 +2724,26 @@ _SPECS = PresetSandboxSpecService(
 
 
 def _profile_body(
-    image: str | None = None, grouping_strategy: str | None = None
+    image: str | None = None,
+    grouping_strategy: str | None = None,
+    permission_level: str | None = None,
 ) -> dict:
     body: dict = {'llm_profile_ref': 'Default'}
     if image is not None:
         body['sandbox'] = {'spec_id': image}
     if grouping_strategy is not None:
         body['sandbox_grouping_strategy'] = grouping_strategy
+    if permission_level is not None:
+        body['sandbox_permission_level'] = permission_level
     return body
 
 
-async def _save(name, scope='org', image=None, grouping_strategy=None):
+async def _save(
+    name, scope='org', image=None, grouping_strategy=None, permission_level=None
+):
     await save_agent_profile(
         name=name,
-        body=_profile_body(image, grouping_strategy),
+        body=_profile_body(image, grouping_strategy, permission_level),
         scope=scope,
         effective_org_id=ORG_ID,
         user_id=str(USER_ID),
@@ -2785,6 +2834,34 @@ class TestProfileSandboxGroupingStrategy:
     ):
         with pytest.raises(HTTPException) as exc:
             await _save('reviewer', grouping_strategy='SHARE_EVERYTHING')
+
+        assert exc.value.status_code == 422
+        listing = await list_agent_profiles(
+            effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert 'reviewer' not in [p.name for p in listing.profiles]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('scope', ['org', 'personal'])
+    @pytest.mark.parametrize('level', ['read_only', 'agent_runner', 'full_access'])
+    async def test_save_keeps_a_permission_level_without_a_sandbox_spec(
+        self, patch_agent_routes, scope, level
+    ):
+        await _save('reviewer', scope=scope, permission_level=level)
+
+        detail = await get_agent_profile(
+            name='reviewer', effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert detail.profile.sandbox_permission_level == level
+        assert detail.profile.sandbox is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('level', ['root', 'READ_ONLY'])
+    async def test_save_rejects_a_permission_level_the_deployment_does_not_know(
+        self, patch_agent_routes, level
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await _save('reviewer', permission_level=level)
 
         assert exc.value.status_code == 422
         listing = await list_agent_profiles(

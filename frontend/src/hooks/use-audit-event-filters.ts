@@ -12,6 +12,7 @@ const TEXT_PARAMS = [
   "search",
   "target_type",
   "target_id",
+  "secret_history",
 ] as const;
 
 /** Every URL param that holds a filter. `from` and `to` are days (YYYY-MM-DD). */

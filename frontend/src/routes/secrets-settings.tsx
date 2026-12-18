@@ -8,6 +8,8 @@ import {
   useOrgSecrets,
   useSearchSecrets,
 } from "#/hooks/query/use-get-secrets";
+import { useOrgSecretAuditSummaries } from "#/hooks/query/use-audit-events";
+import { useConfig } from "#/hooks/query/use-config";
 import { useDeleteSecret } from "#/hooks/mutation/use-delete-secret";
 import { SecretForm } from "#/components/features/settings/secrets-settings/secret-form";
 import {
@@ -32,28 +34,51 @@ import {
   settingsListTableMinWidthStyle,
 } from "#/utils/settings-list-classes";
 import { usePermission } from "#/hooks/organizations/use-permissions";
+import { useOrgTypeAndAccess } from "#/hooks/use-org-type-and-access";
 import { CustomSecretWithoutValue } from "#/api/secrets-service.types";
 
 export const clientLoader = createPermissionGuard("manage_secrets");
 
 export const handle = { hideTitle: true };
 
-function SecretsTableHead() {
+/** `showAudit` adds the columns that come from the audit log. */
+function SecretsTableHead({ showAudit = false }: { showAudit?: boolean }) {
   const { t } = useTranslation();
 
   return (
     <thead className={settingsListTableHeadClassName}>
       <tr>
-        <th className={cn(settingsListTableHeaderCellClassName, "w-1/4")}>
+        <th
+          className={cn(
+            settingsListTableHeaderCellClassName,
+            showAudit ? "w-1/5" : "w-1/4",
+          )}
+        >
           {t(I18nKey.SETTINGS$NAME)}
-        </th>
-        <th className={cn(settingsListTableHeaderCellClassName, "w-1/2")}>
-          {t(I18nKey.SECRETS$DESCRIPTION)}
         </th>
         <th
           className={cn(
             settingsListTableHeaderCellClassName,
-            "w-1/4 text-right",
+            showAudit ? "w-1/5" : "w-1/2",
+          )}
+        >
+          {t(I18nKey.SECRETS$DESCRIPTION)}
+        </th>
+        {showAudit && (
+          <>
+            <th className={cn(settingsListTableHeaderCellClassName, "w-1/5")}>
+              {t(I18nKey.AUDIT_LOG$CREATED_BY)}
+            </th>
+            <th className={cn(settingsListTableHeaderCellClassName, "w-1/4")}>
+              {t(I18nKey.AUDIT_LOG$LAST_CHANGED)}
+            </th>
+          </>
+        )}
+        <th
+          className={cn(
+            settingsListTableHeaderCellClassName,
+            showAudit ? "w-[15%]" : "w-1/4",
+            "text-right",
           )}
         >
           {t(I18nKey.SETTINGS$ACTIONS)}
@@ -69,6 +94,14 @@ function SecretsSettingsScreen() {
   const { organizationId } = useSelectedOrganizationId();
   const { hasPermission } = usePermission();
   const canManageOrgSecrets = hasPermission("manage_org_secrets");
+  const { data: config } = useConfig();
+  const { isTeamOrg } = useOrgTypeAndAccess();
+  // Who can open the Audit Log page also sees what it says about each
+  // organization secret.
+  const canViewAuditLog =
+    hasPermission("view_audit_log") &&
+    config?.feature_flags?.enable_audit_log === true &&
+    isTeamOrg;
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
   const {
@@ -79,6 +112,9 @@ function SecretsSettingsScreen() {
     onLoadMore,
   } = useSearchSecrets({ pageSize: 30 });
   const { data: orgSecrets } = useOrgSecrets();
+  const { data: auditSummaries } = useOrgSecretAuditSummaries({
+    enabled: canViewAuditLog && orgSecrets.length > 0,
+  });
   const { data: oauthTokenSecrets } = useOAuthTokenSecrets();
   // Org-shared secrets are listed from the org endpoint below. The search
   // results interleave them after the personal pages, so leave them out here.
@@ -267,9 +303,9 @@ function SecretsSettingsScreen() {
             <HorizontalScrollFade testId="org-secrets-table-scroll">
               <table
                 className="w-full table-fixed"
-                style={settingsListTableMinWidthStyle(3)}
+                style={settingsListTableMinWidthStyle(canViewAuditLog ? 6 : 3)}
               >
-                <SecretsTableHead />
+                <SecretsTableHead showAudit={canViewAuditLog} />
                 <tbody>
                   {orgSecrets.map((secret) => (
                     <SecretListItem
@@ -278,6 +314,14 @@ function SecretsSettingsScreen() {
                       description={secret.description}
                       isProxyDelivery={secret.delivery === "proxy"}
                       canEdit={canManageOrgSecrets}
+                      showAudit={canViewAuditLog}
+                      auditSummary={
+                        auditSummaries &&
+                        (auditSummaries.find(
+                          (summary) => summary.name === secret.name,
+                        ) ??
+                          null)
+                      }
                       onEdit={() => openEditForm(secret, true)}
                       onDelete={() => openDeleteConfirmation(secret.name, true)}
                     />

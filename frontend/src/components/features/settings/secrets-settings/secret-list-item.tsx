@@ -1,4 +1,12 @@
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
+import { History } from "lucide-react";
+import type {
+  AuditEvent,
+  OrgSecretAuditSummary,
+} from "#/api/organization-service/audit-events.api";
+import { formatDateTime } from "#/components/features/admin-dashboard/usage-dashboard-utils";
+import { ACTION_LABELS } from "#/components/features/audit-log/audit-event-list";
 import { I18nKey } from "#/i18n/declaration";
 import { cn } from "#/utils/utils";
 import {
@@ -30,6 +38,51 @@ export function SecretListItemSkeleton() {
   );
 }
 
+/**
+ * Who did something to a secret and when, from the audit log. Once the log
+ * has loaded, a secret it has no such event for shows as unknown.
+ */
+function AuditCell({
+  event,
+  isLoaded,
+  detail,
+}: {
+  event?: AuditEvent | null;
+  isLoaded: boolean;
+  detail?: string;
+}) {
+  const { t } = useTranslation();
+
+  if (!event) {
+    return (
+      <td className={cn(settingsListTableCellClassName, "text-muted")}>
+        {isLoaded ? t(I18nKey.COMMON$UNKNOWN) : ""}
+      </td>
+    );
+  }
+
+  const time = formatDateTime(event.occurred_at);
+
+  return (
+    <td className={settingsListTableCellClassName}>
+      <div
+        className="truncate text-content-2"
+        title={event.actor_email ?? undefined}
+      >
+        {event.actor_email ?? "-"}
+      </div>
+      <div className="truncate text-xs text-muted" title={time}>
+        {time}
+      </div>
+      {detail && (
+        <div className="truncate text-xs text-muted" title={detail}>
+          {detail}
+        </div>
+      )}
+    </td>
+  );
+}
+
 interface SecretListItemProps {
   title: string;
   description?: string;
@@ -40,6 +93,12 @@ interface SecretListItemProps {
    * parent component derives this from the secret's scope and the
    * current user's permissions. */
   canEdit?: boolean;
+  /** Adds the "Created by" and "Last changed" cells and the "View history"
+   * link, for a user who may view the audit log. */
+  showAudit?: boolean;
+  /** What the audit log says about the secret: `null` when it says nothing,
+   * `undefined` while it loads. */
+  auditSummary?: OrgSecretAuditSummary | null;
   onEdit: () => void;
   onDelete: () => void;
 }
@@ -49,10 +108,16 @@ export function SecretListItem({
   description,
   isProxyDelivery = false,
   canEdit = true,
+  showAudit = false,
+  auditSummary,
   onEdit,
   onDelete,
 }: SecretListItemProps) {
   const { t } = useTranslation();
+  // `null` says the log has loaded and has nothing on this secret.
+  const isAuditLoaded = auditSummary !== undefined;
+  const lastChanged = auditSummary?.last_changed;
+  const lastAction = lastChanged && ACTION_LABELS[lastChanged.action];
 
   return (
     <tr data-testid="secret-item" className={settingsListTableRowClassName}>
@@ -84,8 +149,30 @@ export function SecretListItem({
         {description || ""}
       </td>
 
+      {showAudit && (
+        <>
+          <AuditCell isLoaded={isAuditLoaded} event={auditSummary?.created} />
+          <AuditCell
+            isLoaded={isAuditLoaded}
+            event={lastChanged}
+            detail={lastAction && t(lastAction)}
+          />
+        </>
+      )}
+
       <td className={settingsListTableCellClassName}>
         <div className="flex items-center justify-end gap-0.5">
+          {showAudit && (
+            <Link
+              data-testid="view-secret-history-link"
+              to={`/settings/audit-log?secret_history=${title}`}
+              aria-label={`${t(I18nKey.AUDIT_LOG$VIEW_HISTORY)}: ${title}`}
+              title={t(I18nKey.AUDIT_LOG$VIEW_HISTORY)}
+              className={settingsListIconActionButtonClassName}
+            >
+              <History className="size-4" aria-hidden />
+            </Link>
+          )}
           {canEdit && (
             <>
               <button

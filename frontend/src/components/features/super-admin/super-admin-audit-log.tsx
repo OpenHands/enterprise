@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Navigate } from "react-router";
 import { useTranslation } from "react-i18next";
+import { AuditEventExportMenu } from "#/components/features/audit-log/audit-event-export-menu";
 import { AuditEventFilterBar } from "#/components/features/audit-log/audit-event-filter-bar";
 import { AuditEventList } from "#/components/features/audit-log/audit-event-list";
 import { SUPER_ADMIN_PATHS } from "#/constants/super-admin-nav";
@@ -153,6 +154,7 @@ export function SuperAdminAuditLog() {
       <SuperAdminPageHeader
         title={t(I18nKey.SETTINGS$NAV_AUDIT_LOG)}
         subtitle={t(I18nKey.SUPER_ADMIN$AUDIT_LOG_SUBLINE)}
+        action={<AuditEventExportMenu orgId={null} />}
       />
       <SuperAdminAuditLogEvents />
     </div>

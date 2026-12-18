@@ -99,6 +99,10 @@ class AgentProfileSandboxSpec(BaseModel):
     ``profile_id`` is the profile itself, None when the launch resolved none.
     ``start_sandbox`` records it on the sandbox, and a later launch that shares
     sandboxes joins only one started with the same profile.
+
+    ``permission_level`` is the access level of the credentials the sandbox
+    holds. ``start_sandbox`` records it on the sandbox for good; None is full
+    access.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -106,3 +110,4 @@ class AgentProfileSandboxSpec(BaseModel):
     spec_id: str | None
     grouping_strategy: SandboxGroupingStrategy | None = None
     profile_id: str | None = None
+    permission_level: str | None = None

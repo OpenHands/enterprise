@@ -431,6 +431,32 @@ describe("Super Admin Audit Log page", () => {
     );
   });
 
+  it("exports the events of the instance that match the organization, the quick view and the filters", async () => {
+    // Arrange
+    signInAsSuperAdmin({ auditLogEnabled: true });
+    serveEvents([auditEvent()]);
+    const user = userEvent.setup();
+    renderPage(
+      `${SUPER_ADMIN_PATHS.auditLog}?org_id=${BETA.id}&actor_role=superadmin&outcome=denied`,
+    );
+
+    // Act
+    await user.click(await screen.findByTestId("audit-log-export"));
+
+    // Assert
+    const download = new URL(
+      screen.getByTestId("audit-log-export-ndjson").getAttribute("href") ?? "",
+      "http://localhost",
+    );
+    expect(download.pathname).toBe(`${EVENTS_URL}/export`);
+    expect(Object.fromEntries(download.searchParams)).toEqual({
+      format: "ndjson",
+      org_id: BETA.id,
+      actor_role: "superadmin",
+      outcome: "denied",
+    });
+  });
+
   it("is not listed and does not open while the audit log is turned off", async () => {
     // Arrange
     signInAsSuperAdmin({ auditLogEnabled: false });
