@@ -4,6 +4,7 @@ import asyncio
 import copy
 import io
 import json
+import logging
 import os
 import sys
 import types
@@ -214,6 +215,10 @@ def _build_test_user_agent_settings(user: SimpleNamespace) -> OpenHandsAgentSett
 
     return Settings(agent_settings=agent_vals).agent_settings
 
+
+_SERVICE_LOGGER = (
+    'openhands.app_server.app_conversation.live_status_app_conversation_service'
+)
 
 _CODEX_AUTH = json.dumps(
     {'auth_mode': 'chatgpt', 'tokens': {'refresh_token': 'r0', 'access_token': 'a0'}}
@@ -489,6 +494,96 @@ class TestLiveStatusAppConversationService:
             ],
         )
 
+    def _use_real_jwt_service(self):
+        from tests.jwt_support import make_jwt_service
+
+        self.service.jwt_service = make_jwt_service()
+
+    def _agent_claims(self, secrets):
+        from openhands.app_server.sandbox.sandbox_jwt import verify_agent_token
+
+        return verify_agent_token(
+            self.service.jwt_service, secrets['OPENHANDS_API_KEY'].get_value()
+        )
+
+    def test_agent_token_secret_is_a_signed_token_for_the_sandbox(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        org_id = uuid4()
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        sandbox.credential_org_id = org_id
+        sandbox.sandbox_permission_level = 'read_only'
+
+        secrets = self.service._agent_token_secret(sandbox)
+
+        assert set(secrets) == {'OPENHANDS_API_KEY'}
+        claims = self._agent_claims(secrets)
+        assert claims.sandbox_id == 'sb-1'
+        assert claims.user_id == 'test_user_123'
+        assert claims.org_id == str(org_id)
+        assert claims.level == 'read_only'
+        assert secrets['OPENHANDS_API_KEY'].scope == 'personal'
+
+    def test_agent_token_secret_defaults_to_full_access(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+
+        secrets = self.service._agent_token_secret(
+            self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        )
+
+        assert self._agent_claims(secrets).level == 'full_access'
+
+    def test_agent_token_secret_is_bound_to_the_current_session_key(self):
+        from openhands.app_server.sandbox.sandbox_jwt import session_fingerprint
+        from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
+
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+
+        before = self.service._agent_token_secret(
+            self._sandbox(SandboxStatus.RUNNING, 'key-before-resume')
+        )
+        after = self.service._agent_token_secret(
+            self._sandbox(SandboxStatus.RUNNING, 'key-after-resume')
+        )
+
+        assert self._agent_claims(before).session_fingerprint == session_fingerprint(
+            hash_session_api_key('key-before-resume')
+        )
+        assert (
+            self._agent_claims(before).session_fingerprint
+            != self._agent_claims(after).session_fingerprint
+        )
+
+    def test_agent_token_secret_is_empty_for_a_sandbox_without_an_owner(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
+        sandbox.created_by_user_id = None
+
+        assert self.service._agent_token_secret(sandbox) == {}
+
+    def test_agent_token_secret_is_empty_for_a_sandbox_without_a_session_key(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+
+        assert (
+            self.service._agent_token_secret(self._sandbox(SandboxStatus.PAUSED, None))
+            == {}
+        )
+
+    def test_agent_token_secret_is_empty_where_the_backend_cannot_check_it(self):
+        self._use_real_jwt_service()
+        self.service.sandbox_service = Mock()
+
+        assert (
+            self.service._agent_token_secret(
+                self._sandbox(SandboxStatus.RUNNING, 'session-key')
+            )
+            == {}
+        )
+
     @pytest.mark.asyncio
     async def test_activate_codex_credential_binding_binds_the_saved_credential(
         self,
@@ -747,6 +842,137 @@ class TestLiveStatusAppConversationService:
         )
         assert 'provider_connection_id' not in pushed[f'{base}/Eval']
         assert 'api_key' not in pushed[f'{base}/Dangling']
+
+    def _profile_owner(self, **profiles: LLM) -> SimpleNamespace:
+        user = SimpleNamespace(
+            id='test_user_123',
+            llm_profiles=LLMProfiles(profiles=profiles),
+            agent_settings=SimpleNamespace(
+                llm=LLM(model='openhands/gpt-5.5', api_key=SecretStr('managed-key'))
+            ),
+        )
+        self.mock_user_context.get_user_info = AsyncMock(return_value=user)
+        self.service._maybe_refresh_managed_llm_key = AsyncMock(
+            return_value=user.agent_settings.llm
+        )
+        return user
+
+    @pytest.mark.asyncio
+    async def test_restore_llm_profiles_after_resume_seeds_with_the_current_key(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """A resumed pod's profile store is empty and its session key rotated:
+        every saved profile is seeded again, through the customer gateway
+        binding, with the key the resumed sandbox now has."""
+        self._profile_owner(
+            **{
+                'synthetic-implement': LLM(
+                    model='litellm_proxy/minimax-m2.7', usage_id='p'
+                ),
+                'synthetic-review': LLM(
+                    model='anthropic/claude-sonnet-4-6', api_key='byor', usage_id='p'
+                ),
+            }
+        )
+        resumed = self._sandbox(SandboxStatus.RUNNING, 'rotated-session-key')
+        ok = Mock(raise_for_status=Mock())
+        listing = Mock(raise_for_status=Mock())
+        listing.json = Mock(return_value={'profiles': []})
+        self.mock_httpx_client.post = AsyncMock(return_value=ok)
+        self.mock_httpx_client.get = AsyncMock(return_value=listing)
+        self.mock_httpx_client.delete = AsyncMock(return_value=ok)
+        bound_to = []
+
+        async def bind(llm, sandbox):
+            bound_to.append(sandbox)
+            return llm
+
+        with (
+            patch(
+                'openhands.app_server.app_conversation.live_status_app_conversation_service.customer_gateway_hooks.bind_profile_llm',
+                new=bind,
+            ),
+            caplog.at_level(logging.INFO, logger=_SERVICE_LOGGER),
+        ):
+            await self.service.restore_llm_profiles_after_resume(resumed)
+
+        base = f'{self.service._get_agent_server_url(resumed)}/api/profiles'
+        posted = {
+            call.args[0]: call.kwargs['headers']
+            for call in self.mock_httpx_client.post.call_args_list
+        }
+        assert set(posted) == {
+            f'{base}/synthetic-implement',
+            f'{base}/synthetic-review',
+        }
+        assert all(
+            headers == {'X-Session-API-Key': 'rotated-session-key'}
+            for headers in posted.values()
+        )
+        assert bound_to == [resumed, resumed]
+        # The store was empty: nothing sandbox-only to prune.
+        self.mock_httpx_client.delete.assert_not_awaited()
+        assert 'llm_profiles:restored_after_resume' in caplog.text
+        assert 'resume_restore_incomplete' not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_restore_llm_profiles_after_resume_reports_a_partial_seed(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """One profile the agent server refuses is reported by name; the rest
+        are still seeded and nothing is raised to the resume task."""
+        self._profile_owner(
+            **{
+                'synthetic-ok': LLM(model='openai/gpt-4o', api_key='k', usage_id='p'),
+                'synthetic-bad': LLM(model='openai/gpt-4o', api_key='k', usage_id='p'),
+            }
+        )
+
+        async def post(url, **kwargs):
+            if url.endswith('/synthetic-bad'):
+                raise httpx.ConnectError('refused')
+            return Mock(raise_for_status=Mock())
+
+        listing = Mock(raise_for_status=Mock())
+        listing.json = Mock(return_value={'profiles': [{'name': 'synthetic-ok'}]})
+        self.mock_httpx_client.post = AsyncMock(side_effect=post)
+        self.mock_httpx_client.get = AsyncMock(return_value=listing)
+
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            await self.service.restore_llm_profiles_after_resume(
+                self._sandbox(SandboxStatus.RUNNING, 'rotated-session-key')
+            )
+
+        assert self.mock_httpx_client.post.await_count == 2
+        incomplete = [
+            r for r in caplog.records if 'resume_restore_incomplete' in r.getMessage()
+        ]
+        assert len(incomplete) == 1
+        assert incomplete[0].failed == ['synthetic-bad']
+        assert incomplete[0].seeded == 1
+        assert incomplete[0].sandbox_id == 'sb-1'
+
+    @pytest.mark.asyncio
+    async def test_restore_llm_profiles_after_resume_sends_nothing_without_profiles(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        """When the owner's profiles cannot be read, nothing is sent to the
+        sandbox (no direct key is pushed in their place) and the gap is
+        reported."""
+        self.mock_user_context.get_user_info = AsyncMock(
+            side_effect=RuntimeError('settings down')
+        )
+        self.mock_httpx_client.post = AsyncMock()
+        self.mock_httpx_client.delete = AsyncMock()
+
+        with caplog.at_level(logging.WARNING, logger=_SERVICE_LOGGER):
+            await self.service.restore_llm_profiles_after_resume(
+                self._sandbox(SandboxStatus.RUNNING, 'rotated-session-key')
+            )
+
+        self.mock_httpx_client.post.assert_not_awaited()
+        self.mock_httpx_client.delete.assert_not_awaited()
+        assert 'llm_profiles:resume_restore_incomplete' in caplog.text
 
     def test_apply_suggested_task_sets_prompt_and_trigger(self):
         """Test suggested task prompts populate initial message and trigger."""
@@ -3813,7 +4039,6 @@ class TestLiveStatusAppConversationService:
         self.mock_user_context.get_secrets = AsyncMock(
             return_value={
                 'PERSONAL_TOKEN': StaticSecret(value=SecretStr('mine')),
-                'OPENHANDS_API_KEY': StaticSecret(value=SecretStr('oh')),
             }
         )
         self.mock_user_context.get_effective_org_id = AsyncMock(
@@ -3842,11 +4067,7 @@ class TestLiveStatusAppConversationService:
         # none of the launching member's own (OHE-3935).
         secrets = await self._launch_org_profile_secrets(None)
 
-        assert set(secrets) == {
-            'SHARED_DATADOG_KEY',
-            'ORG_SONARQUBE_TOKEN',
-            'OPENHANDS_API_KEY',
-        }
+        assert set(secrets) == {'SHARED_DATADOG_KEY', 'ORG_SONARQUBE_TOKEN'}
         assert secrets['SHARED_DATADOG_KEY'].get_value() == 'dd'
         # Org-shared secrets must be advertised as the organization's
         # identity, not the launching member's.
@@ -3863,7 +4084,7 @@ class TestLiveStatusAppConversationService:
     ):
         secrets = await self._launch_org_profile_secrets(['ORG_SONARQUBE_TOKEN'])
 
-        assert set(secrets) == {'ORG_SONARQUBE_TOKEN', 'OPENHANDS_API_KEY'}
+        assert set(secrets) == {'ORG_SONARQUBE_TOKEN'}
         assert secrets['ORG_SONARQUBE_TOKEN'].scope == 'organization'
         assert secrets['ORG_SONARQUBE_TOKEN'].scope == 'organization'
 
@@ -3878,7 +4099,7 @@ class TestLiveStatusAppConversationService:
 
         secrets = await self._launch_org_profile_secrets(None, org_id=personal_org_id)
 
-        assert set(secrets) == {'PERSONAL_TOKEN', 'OPENHANDS_API_KEY'}
+        assert set(secrets) == {'PERSONAL_TOKEN'}
         assert secrets['PERSONAL_TOKEN'].get_value() == 'mine'
 
     @pytest.mark.asyncio
@@ -3893,7 +4114,7 @@ class TestLiveStatusAppConversationService:
             ['SHARED_DATADOG_KEY'], org_id=personal_org_id
         )
 
-        assert set(secrets) == {'PERSONAL_TOKEN', 'OPENHANDS_API_KEY'}
+        assert set(secrets) == {'PERSONAL_TOKEN'}
 
     @pytest.mark.asyncio
     async def test_build_request_without_a_profile_launches_the_default_set(self):
@@ -4459,6 +4680,7 @@ class TestLiveStatusAppConversationService:
         running_sandbox.status = SandboxStatus.RUNNING
         running_sandbox.created_by_user_id = user_id
         running_sandbox.agent_profile_id = None
+        running_sandbox.sandbox_permission_level = None
         running_sandbox.created_at = datetime(2026, 10, 1)
 
         other_user_sandbox = Mock(spec=SandboxInfo)
@@ -4550,12 +4772,14 @@ class TestLiveStatusAppConversationService:
         started_by: SandboxStartedBy | None = None,
         sandbox_image: str | None = None,
         agent_profile_id: str | None = None,
+        sandbox_permission_level: str | None = None,
     ) -> SandboxInfo:
         return SandboxInfo(
             id=sandbox_id,
             created_by_user_id='test_user_123',
             started_by=started_by,
             agent_profile_id=agent_profile_id,
+            sandbox_permission_level=sandbox_permission_level,
             sandbox_spec_id=sandbox_spec_id,
             sandbox_image=sandbox_image,
             status=SandboxStatus.RUNNING,
@@ -4712,6 +4936,41 @@ class TestLiveStatusAppConversationService:
 
         # Assert
         assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'sandbox_level, launch_level, joins',
+        [
+            pytest.param('read_only', 'read_only', True, id='same level'),
+            pytest.param('read_only', None, False, id='launch wants full access'),
+            pytest.param(None, 'read_only', False, id='sandbox has full access'),
+            pytest.param(None, None, True, id='both full access by default'),
+            pytest.param(None, 'full_access', True, id='full access spelled out'),
+        ],
+    )
+    async def test_find_running_sandbox_for_user_joins_only_a_sandbox_of_the_same_level(
+        self, sandbox_level, launch_level, joins
+    ):
+        sandbox = self._running_sandbox(
+            'sbx',
+            'ghcr.io/openhands/agent-server:1.57.0-python',
+            datetime(2026, 10, 1),
+            SandboxStartedBy.APP_CONVERSATION,
+            agent_profile_id='profile-1',
+            sandbox_permission_level=sandbox_level,
+        )
+        self._search_returns(sandbox)
+
+        result = await self.service._find_running_sandbox_for_user(
+            AgentProfileSandboxSpec(
+                spec_id=None,
+                grouping_strategy=SandboxGroupingStrategy.GROUP_BY_NEWEST,
+                profile_id='profile-1',
+                permission_level=launch_level,
+            )
+        )
+
+        assert (result is sandbox) is joins
 
     @pytest.mark.asyncio
     async def test_wait_for_sandbox_start_records_a_new_sandbox_as_conversation_started(
@@ -8310,6 +8569,52 @@ class TestLiveStatusAppConversationService:
             == f'/test/workspace/{conversation_id.hex}'
         )
 
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    async def test_start_gives_the_new_sandbox_the_permission_level_of_the_profile(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """The launch's profile snapshot supplies the access level of the new
+        sandbox's credentials."""
+        conversation_id = uuid4()
+        self._arrange_start_app_conversation(
+            conversation_id, mock_conversation_info_class, mock_remote_workspace_class
+        )
+        self.service._seed_sandbox_profiles = AsyncMock()
+        self.service._process_pending_messages = AsyncMock()
+        user = _TestUserInfo(
+            id='test_user_123',
+            sandbox_grouping_strategy=SandboxGroupingStrategy.NO_GROUPING,
+            active_agent_profile_id='profile-1',
+            active_agent_profile_sandbox_permission_level='read_only',
+        )
+        user.agent_settings = OpenHandsAgentSettings(llm=LLM(model='gpt-4'))
+        self.mock_user_context.get_user_info = AsyncMock(return_value=user)
+        seen: list[AgentProfileSandboxSpec | None] = []
+
+        async def wait_for_sandbox(task, profile_sandbox=None):
+            seen.append(profile_sandbox)
+            task.sandbox_id = self.mock_sandbox.id
+            yield task
+
+        self.service._wait_for_sandbox_start = wait_for_sandbox
+
+        async for _ in self.service._start_app_conversation(
+            AppConversationStartRequest(conversation_id=conversation_id)
+        ):
+            pass
+
+        assert seen == [
+            AgentProfileSandboxSpec(
+                spec_id=None, profile_id='profile-1', permission_level='read_only'
+            )
+        ]
+
     @pytest.mark.asyncio
     async def test_configure_llm_and_mcp_with_custom_remote_servers(self):
         """Test _configure_llm_and_mcp merges custom remote servers."""
@@ -11319,6 +11624,7 @@ def _resume_restore_service(*, providers, azure_token=None, conversations=(), po
         'restore_git_credentials_after_resume',
         '_mask_secrets_in_sandbox_conversations',
         '_sandbox_git_provider_ids',
+        '_agent_token_secret',
     ):
         setattr(
             service,

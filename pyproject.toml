@@ -1,6 +1,6 @@
 [project]
 name = "openhands-ai"
-version = "1.114.0"
+version = "1.115.0"
 description = "OpenHands Enterprise: the OpenHands app server plus the SaaS/enterprise server that runs on top of it"
 requires-python = ">=3.12,<3.14"
 
@@ -24,7 +24,7 @@ dependencies = [
   "certifi>=2026.11.20",                            # eMudhra CA distrust: GHSA-6q48-6c7w-9gw2 (floor, matching other remediation PRs)
   "cloud-sql-python-connector==1.20.1",
   "cryptography==50.0.2",                           # SAML SP key pair generation (storage.auth_provider_details)
-  "ddtrace==4.17.2",                                # pin to avoid yanked version 3.12.4
+  "ddtrace==4.17.3",                                # pin to avoid yanked version 3.12.4
   "defusedxml==0.7.1",                              # Safe SAML IdP metadata XML parsing (server.services.saml_metadata)
   "deprecated==3.0.1",
   "deprecation==2.1.0",
@@ -33,9 +33,9 @@ dependencies = [
   "e2b==2.67.1",
   "fastapi",
   "fastmcp>=4.2.0,<5",
-  "filelock>=4.4.1",
+  "filelock>=4.5.0",
   "gitpython==3.2.1",
-  "google-api-python-client>=2.204.0",              # For Google Sheets API
+  "google-api-python-client>=2.204.1",              # For Google Sheets API
   "google-auth-httplib2==0.4.4",                    # For Google Sheets authentication
   "google-auth-oauthlib==1.5.0",                    # For Google Sheets OAuth
   "google-cloud-aiplatform",
@@ -52,7 +52,7 @@ dependencies = [
   "joserfc>=1.8.0",
   "json-repair",
   "jupyter-kernel-gateway==3.0.1",
-  "k8s-agent-sandbox[async]==1.0.13",
+  "k8s-agent-sandbox[async]==1.0.14",
   "kubernetes>=37.0.3",
   "libtmux>=0.70.0",
   "limits==5.8.0",
@@ -62,9 +62,9 @@ dependencies = [
   "memory-profiler==0.61.0",
   "numpy==2.5.5",
   "openai==2.33.0",                                 # Pin because litellm 1.84.1 requires 2.33.0 and is incompatible with >=1.100.0 (BerriAI/litellm#13711). litellm 1.94.0 allows >=2.20.0, so this pin could be relaxed but is kept for stability.
-  "openhands-agent-server==1.72.0",
-  "openhands-sdk==1.72.0",
-  "openhands-tools==1.72.0",
+  "openhands-agent-server==1.73.0",
+  "openhands-sdk==1.73.0",
+  "openhands-tools==1.73.0",
   "opentelemetry-api==1.39.1",
   "opentelemetry-exporter-otlp-proto-grpc==1.39.1",
   "orjson==3.13.0",                                 # Pinned to fix CVE-2025-67221
@@ -73,8 +73,8 @@ dependencies = [
   "pexpect==4.9.0",
   "pg8000==1.31.8",
   "pillow==13.0.0",
-  "playwright==1.65.3",
-  "posthog==8.15.6",
+  "playwright==1.66.0",
+  "posthog==8.16.0",
   "procrastinate==3.10.0",
   "prometheus-client==0.26.0",
   "prompt-toolkit==3.0.53",
@@ -116,7 +116,7 @@ dependencies = [
   "termcolor==3.4.0",
   "toml==0.10.2",
   "tornado==6.6.2",
-  "tree-sitter-language-pack>=2.1.0",
+  "tree-sitter-language-pack>=2.1.1",
   "types-toml",
   "urllib3==2.8.0",
   "uvicorn",
@@ -132,7 +132,7 @@ dev = [
   "pre-commit==4.7.0",
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",
-  "ruff==0.17.6",
+  "ruff==0.17.7",
   "types-defusedxml",
   "types-requests",
   "types-setuptools",
@@ -140,7 +140,7 @@ dev = [
 test = [
   "freezegun==1.5.5",
   "gevent==26.9.0",
-  "hypothesis==6.170.36",
+  "hypothesis==6.170.41",
   "moto[s3]>=5.2.7,<6.0.0",
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",

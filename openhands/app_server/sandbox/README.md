@@ -363,3 +363,26 @@ on the volume still decrypt.
   The app does not initialize it again until the sandbox is paused and resumed.
 - As on E2B, pods must be able to reach `OH_WEB_URL` (or
   `AGENT_SANDBOX_WEBHOOK_BASE_URL`), because there is no polling fallback.
+
+## Agent token (`OPENHANDS_API_KEY`)
+
+Each conversation launch and resume hands the agent a signed token
+(`sandbox_jwt.py`, `JwtAudience.SANDBOX_AGENT`) as the `OPENHANDS_API_KEY`
+secret. It is a bearer credential on the user API, but unlike a stored API key
+it is tied to one sandbox. The callback key stays a random key that only the
+webhook and sandbox-scoped routes accept, so the two never stand in for each
+other: they have different formats, audiences and routes.
+
+- It names the sandbox, its owner and the org, and acts as the owner in that
+  org. Each use is logged as `sandbox_token_used`.
+- It carries a fingerprint of the sandbox's session key hash. Pause, stop and
+  delete clear that hash and resume replaces it, so the token stops working with
+  the sandbox and a token from before a resume never works again. Every launch
+  and resume mints a new one. The check is one read of the sandbox row on each
+  request, with no cache.
+- It also stops working when its owner is disabled or leaves the org, and it
+  expires after `SANDBOX_AGENT_TOKEN_TTL_SECONDS` (default 14 days).
+- Its permission level is the access level of the sandbox, recorded in
+  `sandbox_permission_level` when the sandbox starts and enforced with the same
+  route list as API-key access levels (`server/auth/access_levels.py`). No level
+  means full access. A launch only joins a shared sandbox of its own level.

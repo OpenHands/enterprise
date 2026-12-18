@@ -10,11 +10,17 @@ through the AUTOMATIONS_SERVICE_KEY environment variable.
 
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Literal, cast, get_args
+from typing import Any, Literal, cast, get_args
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from openhands.app_server.app_conversation.live_status_app_conversation_service import (
     SECRET_LOOKUP_PATH,
@@ -24,6 +30,7 @@ from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.auth import secrets_equal
 from openhands.app_server.utils.env_var_validation import validate_env_var_name
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.services.audit_service import record_service_audit_event
 from server.services.secret_lookup_service import (
     CONSUMER_CLAIM,
     DEFAULT_TTL_SECONDS,
@@ -629,4 +636,79 @@ async def factory_deleted(
             'factory_id': str(factory_id),
             'worklogs_removed': removed,
         },
+    )
+
+
+class ServiceAuditEventChange(BaseModel):
+    """One changed field of the target, by name."""
+
+    field: str
+    # Stored only for a field that may show its values
+    # (``_VALUE_FIELDS`` in ``server/services/audit_service.py``).
+    old: Any = None
+    new: Any = None
+
+
+class ServiceAuditEventRequest(BaseModel):
+    """Request body for ``POST /audit-events``: one change the caller made."""
+
+    # The caller's own ID of the event. Sending it again records nothing more.
+    event_id: UUID
+    # When the change was made, which is earlier than this request.
+    occurred_at: AwareDatetime
+    org_id: UUID
+    action: str = Field(min_length=1, max_length=64)
+    category: str = Field(min_length=1, max_length=32)
+    # The user who made the change. For a change that no user made,
+    # ``actor_type`` says what did.
+    actor_user_id: UUID | None = None
+    actor_type: Literal['system', 'git_sync'] | None = None
+    target_type: str = Field(min_length=1, max_length=64)
+    target_id: str
+    target_name: str | None = None
+    changes: list[ServiceAuditEventChange] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def validate_actor(self) -> 'ServiceAuditEventRequest':
+        if (self.actor_user_id is None) == (self.actor_type is None):
+            raise ValueError('send either actor_user_id or actor_type, not both')
+        return self
+
+
+@service_router.post('/audit-events', status_code=status.HTTP_204_NO_CONTENT)
+async def record_audit_event_for_service(
+    body: ServiceAuditEventRequest,
+    service_id: str = Depends(validate_service_api_key),
+) -> None:
+    """Record a change the calling service made, in the organization's Audit Log.
+
+    The automations service calls this for every change to an automation. The
+    event's ``source`` is the calling service. Its actor is read from
+    ``actor_user_id``: the email address, the role in the organization and
+    whether it is a service account. The event has no IP address.
+
+    The rule of every audit event holds: ``old`` and ``new`` are stored only
+    for a field that may show its values, and any other field by name.
+
+    Idempotent on ``event_id``, so the caller sends an event again until it
+    gets 204.
+
+    Errors:
+        401: the service key is missing or wrong.
+        422: the event is not valid. Sending it again does not help.
+        503: service authentication is not configured.
+    """
+    await record_service_audit_event(
+        source=service_id,
+        event_id=body.event_id,
+        occurred_at=body.occurred_at,
+        org_id=body.org_id,
+        action=body.action,
+        category=body.category,
+        actor_user_id=body.actor_user_id,
+        actor_type=body.actor_type,
+        target_type=body.target_type,
+        target_id=body.target_id,
+        target_name=body.target_name,
+        changes=[change.model_dump() for change in body.changes],
     )
