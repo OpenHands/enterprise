@@ -19,12 +19,17 @@ No secret value is written to an event. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
 recorded by name. An attempt is recorded from the route path alone, never from
 the request body.
+
+An event names an organization secret by the name it had then.
+``org_secret_history`` and ``org_secret_summaries`` follow a secret through its
+renames when its events are read back.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -39,13 +44,14 @@ from server.auth.authorization import get_user_org_role, is_instance_super_admin
 from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import ROLE_MEMBER
 from server.logger import request_id_var, setup_json_logger
-from storage.audit_event_store import AuditEventStore
+from storage.audit_event_store import AuditEventStore, TargetHistory
 from storage.database import a_session_maker
 from storage.org_store import OrgStore
 from storage.role_store import RoleStore
 from storage.user import User
 
 if TYPE_CHECKING:
+    from storage.audit_event import AuditEvent
     from storage.jira_dc_workspace import JiraDcWorkspace
     from storage.jira_workspace import JiraWorkspace
     from storage.org import Org
@@ -846,3 +852,101 @@ async def record_webhook_event(
         target_name=target,
         changes=changes,
     )
+
+
+@dataclass
+class _OrgSecret:
+    """What the log holds of one organization secret that exists now."""
+
+    # None when the log does not have the creation: the secret is older than
+    # audit logging.
+    created: AuditEvent | None
+    # Each name the secret has had with the ID of the event that gave it the
+    # name, oldest first. The ID is None when the log does not have that event.
+    names: list[tuple[str, int | None]]
+
+
+async def _replay_org_secrets(
+    org_id: UUID,
+) -> tuple[dict[str, _OrgSecret], dict[str, int]]:
+    """Follow each secret of ``org_id`` through its creation, renames and
+    deletion.
+
+    An event names a secret by the name it had then, and another secret can
+    take a name that is free again. Returns the secrets that exist now, by
+    their current name. Also returns, for each name a secret gave up, the event
+    ID the name is free from: an event under it from there on belongs to a
+    later secret.
+    """
+    secrets: dict[str, _OrgSecret] = {}
+    free_from: dict[str, int] = {}
+    for event in await AuditEventStore.list_target_events(
+        org_id,
+        TARGET_ORG_SECRET,
+        (ORG_SECRET_CREATED, ORG_SECRET_UPDATED, ORG_SECRET_DELETED),
+    ):
+        name = event.target_id
+        if name is None:
+            continue
+        if event.action == ORG_SECRET_CREATED:
+            secrets[name] = _OrgSecret(event, [(name, event.id)])
+        elif event.action == ORG_SECRET_DELETED:
+            secrets.pop(name, None)
+            free_from[name] = event.id + 1
+        else:
+            old_name = next(
+                (
+                    change.get('old')
+                    for change in event.changes
+                    if change['field'] == 'name'
+                ),
+                None,
+            )
+            if old_name:
+                # The rename is recorded under the new name.
+                secret = secrets.pop(old_name, None) or _OrgSecret(
+                    None, [(old_name, free_from.get(old_name))]
+                )
+                secret.names.append((name, event.id))
+                secrets[name] = secret
+                free_from[old_name] = event.id
+    return secrets, free_from
+
+
+async def org_secret_history(org_id: UUID, name: str) -> TargetHistory:
+    """Where the log has the events of the organization secret that is named
+    ``name`` now: under every name it has had, and only while it had that name.
+
+    A secret that is older than audit logging has every event under its name.
+    """
+    secrets, free_from = await _replay_org_secrets(org_id)
+    secret = secrets.get(name)
+    names = secret.names if secret else [(name, free_from.get(name))]
+    ends = [*(start for _, start in names[1:]), None]
+    return TargetHistory(
+        TARGET_ORG_SECRET,
+        tuple(
+            (held, start, end) for (held, start), end in zip(names, ends, strict=True)
+        ),
+    )
+
+
+async def org_secret_summaries(
+    org_id: UUID,
+) -> list[tuple[str, AuditEvent | None, AuditEvent]]:
+    """Each secret the log shows to exist in ``org_id``: its name, the event
+    that created it and its newest change.
+
+    The creation is ``None`` for a secret that is older than audit logging. A
+    secret with no event at all is not listed.
+    """
+    secrets, free_from = await _replay_org_secrets(org_id)
+    summaries: list[tuple[str, AuditEvent | None, AuditEvent]] = []
+    for event in await AuditEventStore.latest_per_target(org_id, TARGET_ORG_SECRET):
+        name = event.target_id
+        # An older event belongs to a secret that was deleted or renamed.
+        if name is None or event.id < free_from.get(name, 0):
+            continue
+        secret = secrets.get(name)
+        summaries.append((name, secret.created if secret else None, event))
+    return summaries

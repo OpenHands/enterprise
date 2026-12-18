@@ -23,6 +23,18 @@ const secrets = new Map<string, CustomSecret>(
   DEFAULT_SECRETS.map((secret) => [secret.name, secret]),
 );
 
+// With the mock audit log on: the organization secrets its events name, and
+// one they do not.
+const AUDITED_ORG_SECRETS: CustomSecretWithoutValue[] =
+  import.meta.env.VITE_MOCK_AUDIT_LOG === "true"
+    ? [
+        { name: "STRIPE_KEY", description: "Payments" },
+        { name: "API_TOKEN", description: "Internal API" },
+        { name: "OPENAI_API_KEY", description: "LLM provider" },
+        { name: "SENTRY_DSN", description: "Error reporting" },
+      ].map((secret) => ({ ...secret, scope: "organization" }))
+    : [];
+
 export const SECRETS_HANDLERS = [
   http.get("/api/v1/secrets/search", async ({ request }) => {
     const url = new URL(request.url);
@@ -66,7 +78,10 @@ export const SECRETS_HANDLERS = [
   // Org-shared secrets (names + descriptions only). Empty by default so the
   // Organization secrets section stays hidden unless a test provides data.
   http.get("/api/organizations/:orgId/secrets", async () => {
-    const data: CustomSecretPage = { items: [], next_page_id: null };
+    const data: CustomSecretPage = {
+      items: AUDITED_ORG_SECRETS,
+      next_page_id: null,
+    };
     return HttpResponse.json(data);
   }),
 

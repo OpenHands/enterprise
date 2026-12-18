@@ -156,7 +156,10 @@ export function AuditEventFilterBar({
       label: t(label),
     }));
   // A link such as "View history" names one target. It has no control here.
-  const target = params.get("target_id") ?? params.get("target_type");
+  const target =
+    params.get("secret_history") ??
+    params.get("target_id") ??
+    params.get("target_type");
 
   return (
     <div
@@ -199,7 +202,13 @@ export function AuditEventFilterBar({
         <button
           type="button"
           data-testid="audit-log-filter-target"
-          onClick={() => setFilters({ target_type: null, target_id: null })}
+          onClick={() =>
+            setFilters({
+              target_type: null,
+              target_id: null,
+              secret_history: null,
+            })
+          }
           className={cn(formControlFilterTriggerClassName, "max-w-64")}
         >
           <span className="truncate">

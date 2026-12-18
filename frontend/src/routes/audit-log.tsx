@@ -4,6 +4,7 @@ import { Lock } from "lucide-react";
 import { AuditEventExportMenu } from "#/components/features/audit-log/audit-event-export-menu";
 import { AuditEventFilterBar } from "#/components/features/audit-log/audit-event-filter-bar";
 import { AuditEventList } from "#/components/features/audit-log/audit-event-list";
+import { SecretHistorySummary } from "#/components/features/audit-log/secret-history-summary";
 import { useSelectedOrganizationId } from "#/context/use-selected-organization";
 import {
   useAuditEvents,
@@ -75,6 +76,9 @@ function AuditLogEvents() {
         actorEmails={(members?.items ?? []).map((member) => member.email)}
         onActorSearchChange={setActorSearch}
       />
+      {filters.secret_history && (
+        <SecretHistorySummary name={filters.secret_history} />
+      )}
       <AuditEventList
         query={query}
         onClearFilters={hasFilters ? clearFilters : undefined}

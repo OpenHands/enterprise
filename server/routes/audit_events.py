@@ -10,6 +10,11 @@ APIs and the Audit log pages.
 An export is a list as one file, CSV or NDJSON, with the same filters. Each
 export is itself recorded as an event.
 
+An event names an organization secret by the name it had then. An
+organization's list can follow one secret through its renames
+(``secret_history``), and a summary says who created each secret and who
+changed it last.
+
 The retention is how many days events are kept before the retention job
 deletes them (``server/maintenance_task_processor``). It applies whether or
 not the flag is on.
@@ -19,7 +24,7 @@ import csv
 import io
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -39,6 +44,8 @@ from server.services.audit_service import (
     CATEGORY_INSTANCE,
     TARGET_AUDIT_LOG,
     TARGET_INSTANCE_SETTING,
+    org_secret_history,
+    org_secret_summaries,
     record_audit_event,
 )
 from server.services.feature_flag_service import feature_flag_service
@@ -117,6 +124,21 @@ class AuditEventPage(BaseModel):
 
     items: list[AuditEventItem]
     next_page_id: str | None = None
+
+
+class OrgSecretAuditSummary(BaseModel):
+    """Who created an organization secret and who changed it last."""
+
+    name: str
+    # None for a secret that is older than audit logging.
+    created: AuditEventItem | None
+    last_changed: AuditEventItem
+
+
+class OrgSecretAuditSummaryList(BaseModel):
+    """The organization secrets that the audit log shows to exist."""
+
+    items: list[OrgSecretAuditSummary]
 
 
 class InstanceAuditEventItem(AuditEventItem):
@@ -199,10 +221,21 @@ async def list_audit_events(
     limit: Annotated[
         int, Query(title='The max number of results in the page', gt=0, le=100)
     ] = 50,
+    secret_history: Annotated[
+        str | None,
+        Query(
+            title='Only the events of the organization secret that has this name '
+            'now, under every name it has had'
+        ),
+    ] = None,
     filters: AuditEventFilter = Depends(_event_filter),
     user_id: str = Depends(require_permission(Permission.VIEW_AUDIT_LOG)),
 ) -> AuditEventPage:
     """List the organization's audit events, newest first. Admin/Owner only."""
+    if secret_history:
+        filters = replace(
+            filters, target_history=await org_secret_history(org_id, secret_history)
+        )
     # One extra row tells whether another page exists.
     rows = await AuditEventStore.list_for_org(
         org_id, _before_id(page_id), limit + 1, filters
@@ -211,6 +244,31 @@ async def list_audit_events(
     return AuditEventPage(
         items=[AuditEventItem.model_validate(row) for row in page],
         next_page_id=str(page[-1].id) if len(rows) > limit else None,
+    )
+
+
+@audit_events_router.get(
+    '/{org_id}/audit-events/secrets', response_model=OrgSecretAuditSummaryList
+)
+async def list_org_secret_audit_summaries(
+    org_id: UUID,
+    user_id: str = Depends(require_permission(Permission.VIEW_AUDIT_LOG)),
+) -> OrgSecretAuditSummaryList:
+    """List who created each of the organization's secrets and who changed it
+    last, from the audit log. Admin/Owner only.
+
+    A secret that is older than audit logging has no creation, and one with no
+    event at all is not listed.
+    """
+    return OrgSecretAuditSummaryList(
+        items=[
+            OrgSecretAuditSummary(
+                name=name,
+                created=AuditEventItem.model_validate(created) if created else None,
+                last_changed=AuditEventItem.model_validate(last_changed),
+            )
+            for name, created, last_changed in await org_secret_summaries(org_id)
+        ]
     )
 
 
@@ -359,6 +417,13 @@ async def export_audit_events(
     request: Request,
     org_id: UUID,
     file_format: ExportFormat,
+    secret_history: Annotated[
+        str | None,
+        Query(
+            title='Only the events of the organization secret that has this name '
+            'now, under every name it has had'
+        ),
+    ] = None,
     filters: AuditEventFilter = Depends(_event_filter),
     user_id: str = Depends(require_permission(Permission.VIEW_AUDIT_LOG)),
 ) -> StreamingResponse:
@@ -368,12 +433,18 @@ async def export_audit_events(
     The file holds at most ``EXPORT_MAX_EVENTS`` events. The export is
     recorded in the organization's audit log.
     """
+    # The event of the export names the secret, not the spans it was read from.
+    recorded = _filters_set(filters, secret_history=secret_history)
+    if secret_history:
+        filters = replace(
+            filters, target_history=await org_secret_history(org_id, secret_history)
+        )
     return await _export(
         request,
         user_id=user_id,
         org_id=org_id,
         file_format=file_format,
-        filters=_filters_set(filters),
+        filters=recorded,
         item_model=AuditEventItem,
         fetch=lambda before_id, limit: AuditEventStore.list_for_org(
             org_id, before_id, limit, filters

@@ -2,6 +2,7 @@ import { http, HttpResponse } from "msw";
 import type {
   AuditEvent,
   AuditEventPage,
+  OrgSecretAuditSummary,
 } from "#/api/organization-service/audit-events.api";
 
 const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
@@ -317,8 +318,46 @@ const MOCK_INSTANCE_AUDIT_EVENTS: AuditEvent[] = [
   })),
 ];
 
+/**
+ * The names the organization secret that is named `name` now has had. The
+ * real API also leaves out an earlier secret that had one of these names.
+ */
+const secretNames = (name: string) => [
+  name,
+  ...MOCK_AUDIT_EVENTS.filter((event) => event.target_id === name).flatMap(
+    (event) =>
+      event.changes
+        .filter((change) => change.field === "name")
+        .map((change) => change.old),
+  ),
+];
+
+const isSecretChange = (event: AuditEvent) =>
+  event.target_type === "org_secret" && event.outcome === "success";
+
+/** The secrets of the mock events, each with its newest change. */
+const MOCK_SECRET_SUMMARIES: OrgSecretAuditSummary[] = [
+  ...new Set(
+    MOCK_AUDIT_EVENTS.filter(isSecretChange).map((event) => event.target_id),
+  ),
+].flatMap((name) => {
+  const changes = MOCK_AUDIT_EVENTS.filter(
+    (event) => isSecretChange(event) && event.target_id === name,
+  );
+  return !name || changes[0].action === "org.secret.deleted"
+    ? []
+    : {
+        name,
+        created:
+          changes.find((event) => event.action === "org.secret.created") ??
+          null,
+        last_changed: changes[0],
+      };
+});
+
 /** The filters both event lists of the real API take. */
 const matchesFilters = (event: AuditEvent, searchParams: URLSearchParams) => {
+  const secretHistory = searchParams.get("secret_history");
   const from = searchParams.get("occurred_at__gte");
   const before = searchParams.get("occurred_at__lt");
   const actorEmail = searchParams.get("actor_email")?.toLowerCase();
@@ -331,6 +370,9 @@ const matchesFilters = (event: AuditEvent, searchParams: URLSearchParams) => {
       (name) =>
         !searchParams.get(name) || event[name] === searchParams.get(name),
     ) &&
+    (!secretHistory ||
+      (event.target_type === "org_secret" &&
+        secretNames(secretHistory).includes(event.target_id))) &&
     (!from || occurredAt >= Date.parse(from)) &&
     (!before || occurredAt < Date.parse(before)) &&
     (!actorEmail || event.actor_email?.toLowerCase() === actorEmail) &&
@@ -377,6 +419,10 @@ export const AUDIT_LOG_HANDLERS = [
     };
     return HttpResponse.json(page);
   }),
+
+  http.get("/api/organizations/:orgId/audit-events/secrets", () =>
+    HttpResponse.json({ items: MOCK_SECRET_SUMMARIES }),
+  ),
 
   http.get("/api/admin/audit-log-retention", () =>
     HttpResponse.json({ retention_days: 365 }),
