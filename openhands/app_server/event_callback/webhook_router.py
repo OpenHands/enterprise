@@ -810,6 +810,12 @@ def _secret_lookup_unauthorized(
     return HTTPException(status.HTTP_401_UNAUTHORIZED)
 
 
+def _secret_lookup_forbidden(reason: str, **extra: Any) -> HTTPException:
+    """A 403 from the secret lookup route that logs why."""
+    _logger.info('webhooks:secret_lookup_forbidden', extra={'reason': reason, **extra})
+    return HTTPException(status.HTTP_403_FORBIDDEN)
+
+
 async def _resolve_org_user_context(user_id: str, org_id: UUID) -> AuthUserContext:
     """A user context that reads secrets as a member of ``org_id``.
 
@@ -819,16 +825,25 @@ async def _resolve_org_user_context(user_id: str, org_id: UUID) -> AuthUserConte
     gets 403 before any secret is read.
     """
     if not await is_active_org_member(user_id, org_id):
-        raise HTTPException(status.HTTP_403_FORBIDDEN)
+        raise _secret_lookup_forbidden(
+            'not_active_org_member', user_id=user_id, org_id=str(org_id)
+        )
     try:
         user_auth = await get_user_auth_for_user(user_id)
     except UserAuthError as exc:
-        raise HTTPException(status.HTTP_403_FORBIDDEN) from exc
+        raise _secret_lookup_forbidden(
+            'user_auth_unavailable',
+            user_id=user_id,
+            org_id=str(org_id),
+            error_type=type(exc).__name__,
+        ) from exc
     set_override = getattr(user_auth, 'set_effective_org_id_override', None)
     get_effective_org_id = getattr(user_auth, 'get_effective_org_id', None)
     if set_override is None or get_effective_org_id is None:
         # Only the SaaS server signs org-bound references.
-        raise HTTPException(status.HTTP_403_FORBIDDEN)
+        raise _secret_lookup_forbidden(
+            'org_override_unsupported', user_id=user_id, org_id=str(org_id)
+        )
     set_override(org_id)
     await get_effective_org_id()
     return AuthUserContext(user_auth=user_auth)
@@ -1032,7 +1047,12 @@ async def _get_org_secret(
     else:
         allowed = await _gitlab_grant_allowed(payload, user_id, org_id=org_id)
     if not allowed:
-        raise HTTPException(status.HTTP_403_FORBIDDEN)
+        raise _secret_lookup_forbidden(
+            'org_grant_refused',
+            user_id=user_id,
+            org_id=str(org_id),
+            consumer=payload.get(CONSUMER_CLAIM),
+        )
 
     secret: str | SecretStr | None
     if targets == ['secret_name']:
@@ -1137,7 +1157,7 @@ async def get_secret(
                 'claims_need_org_reference', user_id=user_id
             )
         if not await _gitlab_grant_allowed(payload, user_id):
-            raise HTTPException(status.HTTP_403_FORBIDDEN)
+            raise _secret_lookup_forbidden('grant_refused', user_id=user_id)
         user_context = await _resolve_user_context(user_id)
 
         secret: str | SecretStr | None
