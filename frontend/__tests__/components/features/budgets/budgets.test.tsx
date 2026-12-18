@@ -593,7 +593,6 @@ describe("Budgets", () => {
     await user.click(screen.getByRole("button", { name: "User overrides" }));
     await screen.findByText("User One");
 
-    // Budget cell and status pill
     const table = screen.getByRole("table");
     expect(
       within(table).getAllByText("SETTINGS$BUDGETS_UNLIMITED"),
