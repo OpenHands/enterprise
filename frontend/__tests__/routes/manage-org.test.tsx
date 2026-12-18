@@ -466,7 +466,11 @@ describe("Manage Org Route", () => {
     });
 
     describe("All Hands Mode", () => {
-      const enableServiceAccounts = (enabled: boolean) => {
+      // What the Super Admin turned on for the instance. Both on by default.
+      const mockInstanceFlags = ({
+        serviceAccounts = true,
+        allHandsMode = true,
+      }: { serviceAccounts?: boolean; allHandsMode?: boolean } = {}) => {
         vi.spyOn(OptionService, "getConfig").mockResolvedValue(
           createMockWebClientConfig({
             app_mode: "saas",
@@ -479,21 +483,22 @@ describe("Manage Org Route", () => {
               hide_users_page: false,
               hide_billing_page: false,
               hide_integrations_page: false,
-              enable_service_accounts: enabled,
+              enable_service_accounts: serviceAccounts,
+              enable_all_hands_mode: allHandsMode,
             },
           }),
         );
       };
 
-      it("should let an org admin turn off All Hands Mode", async () => {
+      it("should let an org admin turn on All Hands Mode, which starts off", async () => {
         // Arrange
-        enableServiceAccounts(true);
+        mockInstanceFlags();
         setupUserMock(TEST_USERS.ADMIN);
         const updateOrganizationSpy = vi
           .spyOn(organizationService, "updateOrganization")
           .mockResolvedValue({
             ...INITIAL_MOCK_ORGS[3],
-            enable_all_hands_mode: false,
+            enable_all_hands_mode: true,
           });
         renderManageOrg();
         await screen.findByTestId("manage-org-screen");
@@ -505,13 +510,30 @@ describe("Manage Org Route", () => {
         // Assert
         expect(updateOrganizationSpy).toHaveBeenCalledWith({
           orgId: "4",
-          enable_all_hands_mode: false,
+          enable_all_hands_mode: true,
         });
+      });
+
+      it("should not offer All Hands Mode while the Super Admin flag is off", async () => {
+        // Arrange
+        mockInstanceFlags({ allHandsMode: false });
+        setupUserMock(TEST_USERS.ADMIN);
+        renderManageOrg();
+        await screen.findByTestId("manage-org-screen");
+
+        // Act
+        await selectOrganization({ orgIndex: 3 });
+
+        // Assert
+        await screen.findByTestId("discover-shared-conversations-switch");
+        expect(
+          screen.queryByTestId("all-hands-mode-switch"),
+        ).not.toBeInTheDocument();
       });
 
       it("should not offer All Hands Mode while service accounts are off", async () => {
         // Arrange
-        enableServiceAccounts(false);
+        mockInstanceFlags({ serviceAccounts: false });
         setupUserMock(TEST_USERS.ADMIN);
         renderManageOrg();
         await screen.findByTestId("manage-org-screen");
@@ -528,7 +550,7 @@ describe("Manage Org Route", () => {
 
       it("should not offer All Hands Mode in a personal workspace", async () => {
         // Arrange
-        enableServiceAccounts(true);
+        mockInstanceFlags();
         renderManageOrg();
         await screen.findByTestId("manage-org-screen");
 

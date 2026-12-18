@@ -67,6 +67,7 @@ from openhands.app_server.utils.redis_lock import LockError, try_acquire_redis_l
 from openhands.sdk import ConversationExecutionStatus, Event, TextContent
 from openhands.sdk.event import ConversationStateUpdateEvent
 from server.auth.constants import AUTOMATION_SERVICE_URL
+from server.services.feature_flag_service import feature_flag_service
 from server.services.worklog_service import automations_service_key
 from storage.all_hands import (
     AUDIT_MESSAGE_SENT,
@@ -178,11 +179,14 @@ def _http_client() -> httpx.AsyncClient:
 async def get_access(conversation: AllHandsConversation) -> AllHandsAccess:
     """Whether All Hands Mode is on for the conversation, checked live.
 
-    Both switches must be on: the org's, and the automation's, which the
-    automation service holds. Fails closed: an automation service that cannot
-    answer raises ``AllHandsUnavailable``; one that has no such setting yet
-    (404) means off.
+    All three switches must be on: the instance's, which a Super Admin sets
+    (the ENABLE_ALL_HANDS_MODE flag, off by default), the org's, and the
+    automation's, which the automation service holds. Fails closed: an
+    automation service that cannot answer raises ``AllHandsUnavailable``; one
+    that has no such setting yet (404) means off.
     """
+    if not await feature_flag_service.resolve('ENABLE_ALL_HANDS_MODE'):
+        return AllHandsAccess(enabled=False)
     async with a_session_maker() as session:
         org_enabled = (
             await session.execute(

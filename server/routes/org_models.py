@@ -249,7 +249,7 @@ class OrgResponse(BaseModel):
     enable_proactive_conversation_starters: bool = True
     enable_conversation_usage_detail: bool = False
     enable_shared_conversation_discovery: bool = True
-    enable_all_hands_mode: bool = True
+    enable_all_hands_mode: bool = False
     default_sandbox_spec_name: str | None = None
     sandbox_base_container_image: str | None = None
     sandbox_runtime_container_image: str | None = None
@@ -298,7 +298,7 @@ class OrgResponse(BaseModel):
             is True,
             enable_shared_conversation_discovery=org.enable_shared_conversation_discovery
             is not False,
-            enable_all_hands_mode=org.enable_all_hands_mode is not False,
+            enable_all_hands_mode=org.enable_all_hands_mode is True,
             default_sandbox_spec_name=(
                 get_agent_server_image()
                 if org.default_sandbox_spec_name == DEPLOYMENT_AGENT_SERVER_POLICY_KEY

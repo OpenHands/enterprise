@@ -1867,13 +1867,13 @@ async def test_update_org_with_permissions_member_cannot_turn_off_shared_convers
 
 
 @pytest.mark.asyncio
-async def test_update_org_with_permissions_admin_turns_off_all_hands_mode(
+async def test_update_org_with_permissions_admin_turns_on_all_hands_mode(
     async_session_maker, session_maker
 ):
     """
-    GIVEN: An org admin, in an org that has All Hands Mode on
-    WHEN: The admin turns All Hands Mode off
-    THEN: The org keeps the setting off
+    GIVEN: An org admin, in an org that has All Hands Mode off, as every org starts
+    WHEN: The admin turns All Hands Mode on
+    THEN: The org keeps the setting on
     """
     # Arrange
     org_id = uuid.uuid4()
@@ -1882,7 +1882,7 @@ async def test_update_org_with_permissions_admin_turns_off_all_hands_mode(
 
     from server.routes.org_models import OrgUpdate
 
-    update_data = OrgUpdate(enable_all_hands_mode=False)
+    update_data = OrgUpdate(enable_all_hands_mode=True)
 
     with (
         patch('storage.org_store.a_session_maker', async_session_maker),
@@ -1898,17 +1898,17 @@ async def test_update_org_with_permissions_admin_turns_off_all_hands_mode(
 
     # Assert
     with session_maker() as session:
-        assert session.get(Org, org_id).enable_all_hands_mode is False
+        assert session.get(Org, org_id).enable_all_hands_mode is True
 
 
 @pytest.mark.asyncio
-async def test_update_org_with_permissions_member_cannot_turn_off_all_hands_mode(
+async def test_update_org_with_permissions_member_cannot_turn_on_all_hands_mode(
     async_session_maker, session_maker
 ):
     """
     GIVEN: An org member without the admin or owner role
-    WHEN: The member tries to turn All Hands Mode off
-    THEN: PermissionError is raised and All Hands Mode stays on
+    WHEN: The member tries to turn All Hands Mode on
+    THEN: PermissionError is raised and All Hands Mode stays off
     """
     # Arrange
     org_id = uuid.uuid4()
@@ -1917,7 +1917,7 @@ async def test_update_org_with_permissions_member_cannot_turn_off_all_hands_mode
 
     from server.routes.org_models import OrgUpdate
 
-    update_data = OrgUpdate(enable_all_hands_mode=False)
+    update_data = OrgUpdate(enable_all_hands_mode=True)
 
     with (
         patch('storage.org_store.a_session_maker', async_session_maker),
@@ -1934,7 +1934,7 @@ async def test_update_org_with_permissions_member_cannot_turn_off_all_hands_mode
 
     # Assert
     with session_maker() as session:
-        assert session.get(Org, org_id).enable_all_hands_mode is True
+        assert session.get(Org, org_id).enable_all_hands_mode is False
 
 
 @pytest.mark.asyncio
