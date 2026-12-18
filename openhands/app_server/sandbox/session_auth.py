@@ -26,8 +26,19 @@ from typing import TYPE_CHECKING
 import jwt
 from fastapi import HTTPException, status
 
-from openhands.app_server.config import get_global_config, get_sandbox_service
+from openhands.app_server.config import (
+    get_global_config,
+    get_jwt_service,
+    get_sandbox_service,
+)
 from openhands.app_server.config_api.config_models import AppMode
+from openhands.app_server.sandbox.sandbox_jwt import (
+    FULL_ACCESS,
+    SandboxJwtClaims,
+    SandboxJwtError,
+    session_fingerprint,
+    verify_agent_token,
+)
 from openhands.app_server.sandbox.sandbox_models import (
     SandboxInfo,
     SandboxRecord,
@@ -361,3 +372,46 @@ async def validate_sandbox_access_token(
     ):
         raise invalid
     return _require_running_with_owner(sandbox_info)
+
+
+async def validate_agent_jwt(token: str) -> tuple[SandboxJwtClaims, SandboxRecord]:
+    """Authenticate the agent token a sandbox's agent presents as a bearer token.
+
+    The signature and expiry say who minted it. The sandbox row says whether it
+    still counts: the sandbox must exist, belong to the token's user, hold the
+    access level the token carries, and still have the session key the token was
+    minted under. Pause, stop and delete clear that key and resume replaces it.
+
+    Raises:
+        HTTPException(401): for any of those failing.
+    """
+    invalid = HTTPException(
+        status.HTTP_401_UNAUTHORIZED, detail='Invalid sandbox token'
+    )
+    async with get_jwt_service(InjectorState()) as jwt_service:
+        try:
+            claims = verify_agent_token(jwt_service, token)
+        except SandboxJwtError as exc:
+            raise invalid from exc
+
+    state = InjectorState()
+    setattr(state, USER_CONTEXT_ATTR, ADMIN)
+    async with get_sandbox_service(state) as sandbox_service:
+        record = await sandbox_service.get_sandbox_record(claims.sandbox_id)
+
+    if (
+        record is None
+        or record.session_api_key_hash is None
+        or record.created_by_user_id != claims.user_id
+        or (record.sandbox_permission_level or FULL_ACCESS) != claims.level
+        or not secrets.compare_digest(
+            session_fingerprint(record.session_api_key_hash),
+            claims.session_fingerprint,
+        )
+    ):
+        _logger.warning(
+            'Sandbox agent token rejected',
+            extra={'sandbox_id': claims.sandbox_id, 'user_id': claims.user_id},
+        )
+        raise invalid
+    return claims, record

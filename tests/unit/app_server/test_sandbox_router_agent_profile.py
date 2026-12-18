@@ -73,6 +73,7 @@ def _org(
     profiles: dict[str, str | None],
     dangling_llm: Collection[str] = (),
     sharing: Collection[str] = (),
+    limited: Collection[str] = (),
 ) -> tuple[MagicMock, dict[str, str]]:
     org = MagicMock(spec=Org)
     org.id = uuid.uuid4()
@@ -85,6 +86,8 @@ def _org(
             body['sandbox'] = {'spec_id': spec_id}
         if name in sharing:
             body['sandbox_grouping_strategy'] = 'GROUP_BY_NEWEST'
+        if name in limited:
+            body['sandbox_permission_level'] = 'read_only'
         saved = save_profile_preserving_identity(
             store, OpenHandsAgentProfile.model_validate(body)
         )
@@ -153,6 +156,9 @@ class _LaunchUserContext:
             active_agent_profile_sandbox_grouping_strategy=(
                 resolved.sandbox_grouping_strategy if resolved else None
             ),
+            active_agent_profile_sandbox_permission_level=(
+                resolved.sandbox_permission_level if resolved else None
+            ),
         )
 
 
@@ -190,9 +196,11 @@ def org_a():
             'revoked': 'spec-deleted',
             'dangling': SMALL,
             'shared': SMALL,
+            'limited': None,
         },
         dangling_llm={'dangling'},
         sharing={'shared'},
+        limited={'limited'},
     )
 
 
@@ -402,6 +410,30 @@ def test_a_sharing_profile_starts_a_sandbox_later_launches_can_join(org_a):
     assert response.json()['reused'] is False
     assert start.await_args.kwargs['started_by'] is SandboxStartedBy.APP_CONVERSATION
     assert start.await_args.kwargs['profile_sandbox'].profile_id == ids['shared']
+
+
+def test_a_profile_permission_level_is_the_level_of_the_sandbox_it_starts(org_a):
+    # Arrange
+    org, ids = org_a
+
+    # Act
+    response, start, _seen = _start(org, ids['limited'])
+
+    # Assert
+    assert response.status_code == 200
+    assert start.await_args.kwargs['profile_sandbox'].permission_level == 'read_only'
+
+
+def test_a_profile_with_no_permission_level_starts_a_full_access_sandbox(org_a):
+    # Arrange
+    org, ids = org_a
+
+    # Act
+    response, start, _seen = _start(org, ids['plain'])
+
+    # Assert
+    assert response.status_code == 200
+    assert start.await_args.kwargs['profile_sandbox'].permission_level is None
 
 
 @pytest.mark.parametrize(

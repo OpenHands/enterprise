@@ -7,6 +7,9 @@ Recording does not depend on ``ENABLE_AUDIT_LOG``: events are written whether
 or not it is on (``server/services/audit_service.py``). The flag opens these
 APIs and the Audit log pages.
 
+An export is a list as one file, CSV or NDJSON, with the same filters. Each
+export is itself recorded as an event.
+
 An event names an organization secret by the name it had then. An
 organization's list can follow one secret through its renames
 (``secret_history``), and a summary says who created each secret and who
@@ -17,30 +20,50 @@ deletes them (``server/maintenance_task_processor``). It applies whether or
 not the flag is on.
 """
 
-from dataclasses import replace
-from datetime import datetime
-from typing import Annotated, Any
+import csv
+import io
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from openhands.app_server.user_auth import get_user_id
 from server.auth.authorization import Permission, require_permission
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
 from server.services.audit_service import (
+    AUDIT_LOG_EXPORTED,
     AUDIT_LOG_RETENTION_UPDATED,
+    CATEGORY_AUDIT_LOG,
     CATEGORY_INSTANCE,
+    TARGET_AUDIT_LOG,
     TARGET_INSTANCE_SETTING,
     org_secret_history,
     org_secret_summaries,
     record_audit_event,
 )
 from server.services.feature_flag_service import feature_flag_service
+from storage.audit_event import AuditEvent
 from storage.audit_event_store import AuditEventFilter, AuditEventStore
 from storage.instance_settings_store import InstanceSettingsStore
 
 MAX_AUDIT_LOG_RETENTION_DAYS = 3650
+
+# The most events one export holds, and how many it reads at a time.
+EXPORT_MAX_EVENTS = 500_000
+EXPORT_BATCH_SIZE = 1_000
+
+_EXPORT_MEDIA_TYPES = {'csv': 'text/csv', 'ndjson': 'application/x-ndjson'}
+
+ExportFormat = Annotated[
+    Literal['csv', 'ndjson'], Query(alias='format', title='The format of the file')
+]
 
 
 async def validate_audit_log_enabled() -> None:
@@ -288,6 +311,175 @@ async def list_instance_audit_events(
     return InstanceAuditEventPage(
         items=[InstanceAuditEventItem.model_validate(row) for row in page],
         next_page_id=str(page[-1].id) if len(rows) > limit else None,
+    )
+
+
+def _filters_set(filters: AuditEventFilter, **more: Any) -> dict[str, Any]:
+    """The filters that narrow a list, as the event of an export records them."""
+    return {
+        name: value
+        for name, value in jsonable_encoder({**asdict(filters), **more}).items()
+        if value
+    }
+
+
+def _csv_cell(value: Any) -> Any:
+    """``value`` as a spreadsheet shows it: ``changes`` and ``metadata`` as JSON.
+
+    Text that starts like a formula gets a leading quote, so the spreadsheet
+    shows it and does not run it. An event holds text from outside, such as
+    the ``User-Agent`` of a sign-in that was refused.
+    """
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, str) and value.startswith(('=', '+', '-', '@', '\t', '\r')):
+        return f"'{value}"
+    return value
+
+
+def _export_text(
+    rows: Sequence[AuditEvent],
+    item_model: type[AuditEventItem],
+    file_format: str,
+    header: bool,
+) -> str:
+    """``rows`` as the lines of an export. ``header`` starts a CSV file."""
+    items = [item_model.model_validate(row) for row in rows]
+    if file_format == 'ndjson':
+        return ''.join(f'{item.model_dump_json()}\n' for item in items)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    if header:
+        writer.writerow(list(item_model.model_fields))
+    writer.writerows(
+        [_csv_cell(value) for value in item.model_dump(mode='json').values()]
+        for item in items
+    )
+    return output.getvalue()
+
+
+async def _export(
+    request: Request,
+    *,
+    user_id: str,
+    org_id: UUID | None,
+    file_format: str,
+    filters: dict[str, Any],
+    item_model: type[AuditEventItem],
+    fetch: Callable[[int | None, int], Awaitable[Sequence[AuditEvent]]],
+) -> StreamingResponse:
+    """Record an export and return its file: the events ``fetch`` lists, newest
+    first, up to ``EXPORT_MAX_EVENTS``.
+
+    ``fetch`` takes the event id to list below and how many events to list.
+    ``filters`` is what narrows the list, for the event of the export.
+    """
+    # Read before the export is recorded: every later batch is older than this
+    # one, so the file never holds the event of its own export.
+    first = await fetch(None, EXPORT_BATCH_SIZE)
+    # Recorded before anything is sent: a download that is cut off still counts.
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=AUDIT_LOG_EXPORTED,
+        category=CATEGORY_AUDIT_LOG,
+        target_type=TARGET_AUDIT_LOG,
+        target_id=None,
+        target_name='Audit log',
+        metadata={'format': file_format, 'filters': filters},
+    )
+
+    async def file() -> AsyncIterator[str]:
+        batch, sent = first, 0
+        while True:
+            yield _export_text(batch, item_model, file_format, header=sent == 0)
+            sent += len(batch)
+            # A batch that is not full is the last one.
+            if len(batch) < EXPORT_BATCH_SIZE or sent >= EXPORT_MAX_EVENTS:
+                return
+            batch = await fetch(
+                batch[-1].id, min(EXPORT_BATCH_SIZE, EXPORT_MAX_EVENTS - sent)
+            )
+
+    filename = f'audit_log_export_{datetime.now(UTC):%Y%m%d_%H%M%S}.{file_format}'
+    return StreamingResponse(
+        file(),
+        media_type=_EXPORT_MEDIA_TYPES[file_format],
+        headers={'Content-Disposition': f'attachment; filename="{filename}"'},
+    )
+
+
+@audit_events_router.get(
+    '/{org_id}/audit-events/export', response_class=StreamingResponse
+)
+async def export_audit_events(
+    request: Request,
+    org_id: UUID,
+    file_format: ExportFormat,
+    filters: AuditEventFilter = Depends(_event_filter),
+    user_id: str = Depends(require_permission(Permission.VIEW_AUDIT_LOG)),
+) -> StreamingResponse:
+    """Download the organization's audit events that match the filters, newest
+    first, as CSV or NDJSON. Admin/Owner only.
+
+    The file holds at most ``EXPORT_MAX_EVENTS`` events. The export is
+    recorded in the organization's audit log.
+    """
+    return await _export(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        file_format=file_format,
+        filters=_filters_set(filters),
+        item_model=AuditEventItem,
+        fetch=lambda before_id, limit: AuditEventStore.list_for_org(
+            org_id, before_id, limit, filters
+        ),
+    )
+
+
+@admin_audit_events_router.get('/export', response_class=StreamingResponse)
+async def export_instance_audit_events(
+    request: Request,
+    file_format: ExportFormat,
+    org_id: Annotated[
+        UUID | None, Query(title='Only the events of this organization')
+    ] = None,
+    instance_only: Annotated[
+        bool, Query(title='Only the events with no organization')
+    ] = False,
+    actor_role: Annotated[
+        str | None, Query(title='Only the events whose actor had this role')
+    ] = None,
+    filters: AuditEventFilter = Depends(_event_filter),
+    user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> StreamingResponse:
+    """Download the audit events of every organization and of the instance
+    that match the filters, newest first, as CSV or NDJSON. Requires
+    ``MANAGE_SUPER_ADMINS``, like the list.
+
+    The file holds at most ``EXPORT_MAX_EVENTS`` events. The export is
+    recorded as an instance-wide event, whichever organization it is
+    narrowed to.
+    """
+    return await _export(
+        request,
+        user_id=user_id,
+        org_id=None,
+        file_format=file_format,
+        filters=_filters_set(
+            filters, org_id=org_id, instance_only=instance_only, actor_role=actor_role
+        ),
+        item_model=InstanceAuditEventItem,
+        fetch=lambda before_id, limit: AuditEventStore.list_for_instance(
+            before_id,
+            limit,
+            filters,
+            org_id=org_id,
+            instance_only=instance_only,
+            actor_role=actor_role,
+        ),
     )
 
 

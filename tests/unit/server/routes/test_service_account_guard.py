@@ -262,6 +262,8 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
     ('POST', '/integration/jira/events'): _NO_AUTH,
     ('POST', '/integration/jira-dc/connections/{workspace_id}/events'): _NO_AUTH,
     ('POST', '/integration/bitbucket-dc/connections/{connection_id}/events'): _NO_AUTH,
+    ('POST', '/github-proxy/{subdomain}/login/oauth/access_token'): _NO_AUTH,
+    ('POST', '/github-proxy/{subdomain}/{path:path}'): _NO_AUTH,
     (
         'POST',
         '/api/service/users/{user_id}/orgs/{org_id}/api-keys',
@@ -274,6 +276,10 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
         'POST',
         '/api/service/users/{user_id}/orgs/{org_id}/secret-lookups',
     ): 'automations service route, authenticated by the service key',
+    (
+        'POST',
+        '/api/secret-proxy/api/v1/proxy/sync',
+    ): 'secret proxy route, authenticated by the proxy control token',
     ('POST', '/integration/gitlab/reinstall-webhook'): _PROVIDER,
     ('POST', '/integration/jira/workspaces/unlink'): _PROVIDER,
     ('POST', '/integration/jira-dc/workspaces/status'): _PROVIDER,
@@ -313,12 +319,21 @@ MUTATING_ROUTE_ALLOWLIST: dict[tuple[str, str], str] = {
         'POST',
         '/api/idp/signup-links',
     ): 'checks CREATE_SIGNUP_LINK in the handler; service_account lacks it',
+    (
+        'PATCH',
+        '/api/admin/setup-state',
+    ): 'only the first Super Admin passes the handler check; never a service account',
+    (
+        'POST',
+        '/external-mcp/consent',
+    ): 'accepts a browser session only; a service account has only API keys',
     ('PUT', '/api/email/resend'): _NO_IDENTITY,
 }
 
 # Prints one JSON row per mutating route of the real SaaS app, with every
-# integration router enabled. It runs in a subprocess because importing
-# ``saas_server`` sets process-wide environment and mounts the whole app.
+# integration router and every router behind a setting enabled. It runs in a
+# subprocess because importing ``saas_server`` sets process-wide environment
+# and mounts the whole app.
 _SCAN_SCRIPT = textwrap.dedent(
     """
     import json
@@ -352,7 +367,7 @@ _SCAN_SCRIPT = textwrap.dedent(
 )
 
 
-def _scan_saas_routes(tmp_path: Path, **extra_env: str) -> list[dict]:
+def _scan_saas_routes(tmp_path: Path) -> list[dict]:
     frontend_build = tmp_path / 'frontend'
     frontend_build.mkdir()
     (frontend_build / 'index.html').write_text('<html></html>')
@@ -371,7 +386,17 @@ def _scan_saas_routes(tmp_path: Path, **extra_env: str) -> list[dict]:
         ENABLE_JIRA='true',
         ENABLE_JIRA_DC='true',
         BITBUCKET_DATA_CENTER_HOST='bitbucket.example.com',
-        **extra_env,
+        # ``saas_server`` mounts these routers only when their setting is on.
+        # The scan turns each one on, so their routes are checked too.
+        ENABLE_SUPER_ADMIN='true',
+        USER_PROVISIONING_ENABLED='true',
+        SECRET_PROXY_ENABLED='true',
+        SECRET_PROXY_CONTROL_TOKEN='x',
+        GITHUB_PROXY_ENDPOINTS='true',
+        OPENHANDS_EXTERNAL_MCP_CLIENTS=json.dumps(
+            [{'client_id': 'x', 'name': 'x', 'redirect_uris': ['https://example.com']}]
+        ),
+        OPENHANDS_EXTERNAL_MCP_BASE_URL='https://example.com/external-mcp',
     )
     result = subprocess.run(
         [sys.executable, '-c', _SCAN_SCRIPT],

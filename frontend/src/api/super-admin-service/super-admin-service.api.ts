@@ -81,6 +81,11 @@ export interface OperationalSettings {
   allow_public_skills: boolean | null;
 }
 
+type AutomationDeploymentTimeouts = {
+  default_run_duration: number;
+  max_run_duration: number;
+};
+
 export interface InstanceSettings {
   company_name: string | null;
   logo: string | null;
@@ -211,6 +216,13 @@ export const superAdminService = {
   getOperationalSettings: async () => {
     const { data } = await openHands.get<OperationalSettings>(
       "/api/admin/operational-settings",
+    );
+    return data;
+  },
+
+  getAutomationDeploymentTimeouts: async () => {
+    const { data } = await openHands.get<AutomationDeploymentTimeouts | null>(
+      "/api/admin/automation-deployment-timeouts",
     );
     return data;
   },

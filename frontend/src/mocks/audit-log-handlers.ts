@@ -205,6 +205,36 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
     actor_email: "root@acme.org",
     actor_role: null,
   },
+  {
+    action: "integration.workspace.linked",
+    category: "integration",
+    target_type: "jira_workspace",
+    target_name: "acme.atlassian.net",
+    changes: [
+      { field: "status", old: null, new: "active" },
+      { field: "svc_acc_email", old: null, new: "openhands@acme.org" },
+    ],
+  },
+  {
+    action: "integration.webhook.installed",
+    category: "integration",
+    target_type: "integration_webhook",
+    target_name: "gitlab/project/123",
+    changes: [],
+  },
+  // An export names its format and the filters it used.
+  {
+    action: "audit_log.exported",
+    category: "audit_log",
+    target_type: "audit_log",
+    target_id: null,
+    target_name: "Audit log",
+    changes: [],
+    metadata: {
+      format: "csv",
+      filters: { category: "secret", search: "stripe" },
+    },
+  },
 ];
 
 const NEWEST = Date.UTC(2026, 11, 1, 20, 41);

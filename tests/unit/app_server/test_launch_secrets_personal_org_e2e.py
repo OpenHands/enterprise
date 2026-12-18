@@ -185,10 +185,6 @@ async def test_personal_workspace_org_launch_keeps_personal_secret(
     jwt_service,
     monkeypatch,
 ):
-    # System key provisioning is orthogonal to the custom-secret path under test.
-    monkeypatch.setattr(
-        SaasUserAuth, '_get_openhands_api_key', _async_empty, raising=False
-    )
     org, user = await _seed(
         session_maker=session_maker,
         jwt_service=jwt_service,
@@ -219,9 +215,6 @@ async def test_multi_member_org_launch_still_excludes_personal_secret(
     jwt_service,
     monkeypatch,
 ):
-    monkeypatch.setattr(
-        SaasUserAuth, '_get_openhands_api_key', _async_empty, raising=False
-    )
     org, user = await _seed(
         session_maker=session_maker,
         jwt_service=jwt_service,
