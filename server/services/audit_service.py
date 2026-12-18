@@ -12,6 +12,9 @@ routes that handle one record through ``record_member_joined``,
 the sign-in itself through ``record_auth_event`` and ``record_sign_in_refused``.
 A sign-out is recorded through ``record_sign_out``.
 
+The integration routes record through ``record_workspace_saved``,
+``record_workspace_unlinked`` and ``record_webhook_event``.
+
 Another service reports a change it made through
 ``POST /api/service/audit-events``, which records it with
 ``record_service_audit_event``. The ``source`` of that event names the service.
@@ -20,12 +23,17 @@ No secret value is written to an event. ``changes`` carries the old and new
 value only for the fields listed in ``_VALUE_FIELDS``; any other field is
 recorded by name. An attempt is recorded from the route path alone, never from
 the request body.
+
+An event names an organization secret by the name it had then.
+``org_secret_history`` and ``org_secret_summaries`` follow a secret through its
+renames when its events are read back.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -40,13 +48,16 @@ from server.auth.authorization import get_user_org_role, is_instance_super_admin
 from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import ROLE_MEMBER
 from server.logger import request_id_var, setup_json_logger
-from storage.audit_event_store import AuditEventStore
+from storage.audit_event_store import AuditEventStore, TargetHistory
 from storage.database import a_session_maker
 from storage.org_store import OrgStore
 from storage.role_store import RoleStore
 from storage.user import ACCOUNT_TYPE_SERVICE, User
 
 if TYPE_CHECKING:
+    from storage.audit_event import AuditEvent
+    from storage.jira_dc_workspace import JiraDcWorkspace
+    from storage.jira_workspace import JiraWorkspace
     from storage.org import Org
     from storage.org_invitation import OrgInvitation
 
@@ -80,6 +91,16 @@ TARGET_AUTH_PROVIDER_USER_LINK = 'auth_provider_user_link'
 TARGET_LICENSE = 'license'
 CATEGORY_FEATURE_FLAG = 'feature_flag'
 TARGET_FEATURE_FLAG = 'feature_flag'
+CATEGORY_SANDBOX_SPEC = 'sandbox_spec'
+TARGET_SANDBOX_SPEC = 'sandbox_spec'
+CATEGORY_MODEL = 'model'
+TARGET_MODEL = 'model'
+CATEGORY_INTEGRATION = 'integration'
+TARGET_JIRA_WORKSPACE = 'jira_workspace'
+TARGET_JIRA_DC_WORKSPACE = 'jira_dc_workspace'
+TARGET_INTEGRATION_WEBHOOK = 'integration_webhook'
+CATEGORY_AUDIT_LOG = 'audit_log'
+TARGET_AUDIT_LOG = 'audit_log'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -91,6 +112,7 @@ PROXY_ALLOWLIST_UPDATED = 'instance.proxy_allowlist.updated'
 PROXY_ALLOWLIST_DELETED = 'instance.proxy_allowlist.deleted'
 
 AUDIT_LOG_RETENTION_UPDATED = 'instance.audit_log_retention.updated'
+AUDIT_LOG_EXPORTED = 'audit_log.exported'
 
 API_KEY_CREATED = 'api_key.created'
 API_KEY_DELETED = 'api_key.deleted'
@@ -130,6 +152,7 @@ AUTH_LOGOUT = 'auth.logout'
 AUTH_PASSWORD_SET = 'auth.password.set'
 
 USER_CREATED = 'user.created'
+USER_UPDATED = 'user.updated'
 USER_ENABLED = 'user.enabled'
 USER_DISABLED = 'user.disabled'
 USER_DELETED = 'user.deleted'
@@ -155,6 +178,22 @@ FEATURE_FLAG_UPDATED = 'instance.feature_flag.updated'
 FEATURE_FLAG_DELETED = 'instance.feature_flag.deleted'
 FEATURE_FLAG_RULE_ADDED = 'instance.feature_flag.rule.added'
 FEATURE_FLAG_RULE_REMOVED = 'instance.feature_flag.rule.removed'
+
+SANDBOX_SPEC_CREATED = 'instance.sandbox_spec.created'
+SANDBOX_SPEC_UPDATED = 'instance.sandbox_spec.updated'
+SANDBOX_SPEC_DELETED = 'instance.sandbox_spec.deleted'
+SANDBOX_SPEC_ACCESS_UPDATED = 'instance.sandbox_spec.access.updated'
+
+MODEL_CREATED = 'instance.model.created'
+MODEL_UPDATED = 'instance.model.updated'
+MODEL_DELETED = 'instance.model.deleted'
+
+INTEGRATION_WORKSPACE_LINKED = 'integration.workspace.linked'
+INTEGRATION_WORKSPACE_UPDATED = 'integration.workspace.updated'
+INTEGRATION_WORKSPACE_UNLINKED = 'integration.workspace.unlinked'
+INTEGRATION_WEBHOOK_INSTALLED = 'integration.webhook.installed'
+INTEGRATION_WEBHOOK_UPDATED = 'integration.webhook.updated'
+INTEGRATION_WEBHOOK_REMOVED = 'integration.webhook.removed'
 
 # Fields whose old and new values may be stored, per target type. A change to
 # any other field is recorded by name only.
@@ -198,6 +237,7 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'enable_shared_conversation_discovery',
             'max_budget_per_task',
             'conversation_expiration',
+            'daily_sandbox_limit',
         }
     ),
     TARGET_ORG_BUDGET: frozenset(
@@ -254,6 +294,34 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'priority',
         }
     ),
+    TARGET_USER: frozenset({'daily_sandbox_limit'}),
+    # A spec's environment, command and args may hold a token: not listed.
+    TARGET_SANDBOX_SPEC: frozenset(
+        {
+            'image',
+            'working_dir',
+            'resources.requests.cpu',
+            'resources.requests.memory',
+            'resources.requests.ephemeral_storage',
+            'resources.limits.cpu',
+            'resources.limits.memory',
+            'resources.limits.ephemeral_storage',
+            'idle_seconds',
+            'persistent_storage_size',
+            'count',
+            'run_as_user',
+            'run_as_group',
+            'fs_group',
+            'fuse_s3_mount',
+            'image_pull_secrets',
+            'egress_group',
+            'is_private',
+            'org_ids',
+        }
+    ),
+    TARGET_MODEL: frozenset({'is_enabled', 'is_verified', 'is_free', 'is_default'}),
+    TARGET_JIRA_WORKSPACE: frozenset({'status', 'svc_acc_email'}),
+    TARGET_JIRA_DC_WORKSPACE: frozenset({'status', 'svc_acc_email', 'webhook'}),
 }
 
 _AUTH_METHODS = {AuthType.COOKIE: 'session', AuthType.BEARER: 'api_key'}
@@ -726,3 +794,233 @@ async def record_sign_in_refused(
         outcome='failure',
         metadata={'identity_provider': provider, 'reason': reason},
     )
+
+
+async def _record_workspace_event(
+    request: Request,
+    user_id: str,
+    action: str,
+    target_type: str,
+    workspace: JiraWorkspace | JiraDcWorkspace,
+    changes: list[dict[str, Any]],
+    signing_in: User | None = None,
+) -> None:
+    """Record ``action`` on a Jira workspace, in the log of the workspace's org."""
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=workspace.org_id,
+        action=action,
+        category=CATEGORY_INTEGRATION,
+        target_type=target_type,
+        target_id=str(workspace.id),
+        target_name=workspace.name,
+        changes=changes,
+        signing_in=signing_in,
+    )
+
+
+async def record_workspace_saved(
+    request: Request,
+    *,
+    user_id: str,
+    target_type: str,
+    old: JiraWorkspace | JiraDcWorkspace | None,
+    new: JiraWorkspace | JiraDcWorkspace,
+    replaced: Sequence[str] = (),
+    webhook_installed: bool = False,
+    no_session: bool = False,
+) -> None:
+    """Record that ``user_id`` linked the Jira workspace ``new``, or changed it
+    from ``old``.
+
+    ``old`` is ``None`` for a workspace that was just created. ``replaced``
+    names the credentials of an existing workspace that a new value was saved
+    for; the values are not passed. ``webhook_installed`` tells that the save
+    also registered the webhook in Jira. A save that changed none of these
+    records nothing.
+
+    Pass ``no_session`` from an OAuth callback: the browser can arrive there
+    without its session cookie, so the actor is read from the user's row.
+    Never raises, like ``record_audit_event``.
+    """
+    changes: list[dict[str, Any]] = [
+        {'field': field, 'old': getattr(old, field, None), 'new': getattr(new, field)}
+        for field in ('status', 'svc_acc_email')
+        if getattr(old, field, None) != getattr(new, field)
+    ]
+    if old:
+        changes += [{'field': name} for name in replaced]
+    if webhook_installed:
+        changes.append({'field': 'webhook', 'old': None, 'new': 'installed'})
+    if old and not changes:
+        return
+    await _record_workspace_event(
+        request,
+        user_id,
+        INTEGRATION_WORKSPACE_UPDATED if old else INTEGRATION_WORKSPACE_LINKED,
+        target_type,
+        new,
+        changes,
+        await _find_user(user_id) if no_session else None,
+    )
+
+
+async def record_workspace_unlinked(
+    request: Request,
+    *,
+    user_id: str,
+    target_type: str,
+    workspace: JiraWorkspace | JiraDcWorkspace,
+    webhook_removed: bool = False,
+) -> None:
+    """Record that ``user_id`` unlinked a Jira workspace for everyone.
+
+    ``webhook_removed`` tells that the webhook was also deleted in Jira.
+    """
+    await _record_workspace_event(
+        request,
+        user_id,
+        INTEGRATION_WORKSPACE_UNLINKED,
+        target_type,
+        workspace,
+        [{'field': 'webhook', 'old': None, 'new': 'removed'}]
+        if webhook_removed
+        else [],
+    )
+
+
+async def record_webhook_event(
+    request: Request,
+    *,
+    user_id: str,
+    action: str,
+    provider: str,
+    resource: str,
+    changes: list[dict[str, Any]] | None = None,
+) -> None:
+    """Record ``action`` on the webhook of ``resource`` at the Git provider
+    ``provider``.
+
+    A webhook belongs to no organization, so the event goes to the one the
+    user is acting in. Never raises, like ``record_audit_event``.
+    """
+    org_id = None
+    try:
+        user_auth = await get_user_auth(request)
+        if isinstance(user_auth, SaasUserAuth):
+            org_id = await user_auth.get_effective_org_id()
+    except Exception:
+        logger.exception(
+            'audit_event_org_unresolved', extra={'org_id': None, 'user_id': user_id}
+        )
+    target = f'{provider}/{resource}'
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        org_id=org_id,
+        action=action,
+        category=CATEGORY_INTEGRATION,
+        target_type=TARGET_INTEGRATION_WEBHOOK,
+        target_id=target,
+        target_name=target,
+        changes=changes,
+    )
+
+
+@dataclass
+class _OrgSecret:
+    """What the log holds of one organization secret that exists now."""
+
+    # None when the log does not have the creation: the secret is older than
+    # audit logging.
+    created: AuditEvent | None
+    # Each name the secret has had with the ID of the event that gave it the
+    # name, oldest first. The ID is None when the log does not have that event.
+    names: list[tuple[str, int | None]]
+
+
+async def _replay_org_secrets(
+    org_id: UUID,
+) -> tuple[dict[str, _OrgSecret], dict[str, int]]:
+    """Follow each secret of ``org_id`` through its creation, renames and
+    deletion.
+
+    An event names a secret by the name it had then, and another secret can
+    take a name that is free again. Returns the secrets that exist now, by
+    their current name. Also returns, for each name a secret gave up, the event
+    ID the name is free from: an event under it from there on belongs to a
+    later secret.
+    """
+    secrets: dict[str, _OrgSecret] = {}
+    free_from: dict[str, int] = {}
+    for event in await AuditEventStore.list_target_events(
+        org_id,
+        TARGET_ORG_SECRET,
+        (ORG_SECRET_CREATED, ORG_SECRET_UPDATED, ORG_SECRET_DELETED),
+    ):
+        name = event.target_id
+        if name is None:
+            continue
+        if event.action == ORG_SECRET_CREATED:
+            secrets[name] = _OrgSecret(event, [(name, event.id)])
+        elif event.action == ORG_SECRET_DELETED:
+            secrets.pop(name, None)
+            free_from[name] = event.id + 1
+        else:
+            old_name = next(
+                (
+                    change.get('old')
+                    for change in event.changes
+                    if change['field'] == 'name'
+                ),
+                None,
+            )
+            if old_name:
+                # The rename is recorded under the new name.
+                secret = secrets.pop(old_name, None) or _OrgSecret(
+                    None, [(old_name, free_from.get(old_name))]
+                )
+                secret.names.append((name, event.id))
+                secrets[name] = secret
+                free_from[old_name] = event.id
+    return secrets, free_from
+
+
+async def org_secret_history(org_id: UUID, name: str) -> TargetHistory:
+    """Where the log has the events of the organization secret that is named
+    ``name`` now: under every name it has had, and only while it had that name.
+
+    A secret that is older than audit logging has every event under its name.
+    """
+    secrets, free_from = await _replay_org_secrets(org_id)
+    secret = secrets.get(name)
+    names = secret.names if secret else [(name, free_from.get(name))]
+    ends = [*(start for _, start in names[1:]), None]
+    return TargetHistory(
+        TARGET_ORG_SECRET,
+        tuple(
+            (held, start, end) for (held, start), end in zip(names, ends, strict=True)
+        ),
+    )
+
+
+async def org_secret_summaries(
+    org_id: UUID,
+) -> list[tuple[str, AuditEvent | None, AuditEvent]]:
+    """Each secret the log shows to exist in ``org_id``: its name, the event
+    that created it and its newest change.
+
+    The creation is ``None`` for a secret that is older than audit logging. A
+    secret with no event at all is not listed.
+    """
+    secrets, free_from = await _replay_org_secrets(org_id)
+    summaries: list[tuple[str, AuditEvent | None, AuditEvent]] = []
+    for event in await AuditEventStore.latest_per_target(org_id, TARGET_ORG_SECRET):
+        name = event.target_id
+        # An older event belongs to a secret that was deleted or renamed.
+        if name is None or event.id < free_from.get(name, 0):
+            continue
+        secret = secrets.get(name)
+        summaries.append((name, secret.created if secret else None, event))
+    return summaries

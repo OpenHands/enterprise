@@ -93,6 +93,7 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
   "instance.audit_log_retention.updated":
     I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED,
   "user.created": I18nKey.AUDIT_LOG$ACTION_USER_CREATED,
+  "user.updated": I18nKey.AUDIT_LOG$ACTION_USER_UPDATED,
   "user.enabled": I18nKey.AUDIT_LOG$ACTION_USER_ENABLED,
   "user.disabled": I18nKey.AUDIT_LOG$ACTION_USER_DISABLED,
   "user.deleted": I18nKey.AUDIT_LOG$ACTION_USER_DELETED,
@@ -124,6 +125,30 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
     I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_ADDED,
   "instance.feature_flag.rule.removed":
     I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_REMOVED,
+  "instance.sandbox_spec.created":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_CREATED,
+  "instance.sandbox_spec.updated":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_UPDATED,
+  "instance.sandbox_spec.deleted":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_DELETED,
+  "instance.sandbox_spec.access.updated":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_ACCESS_UPDATED,
+  "instance.model.created": I18nKey.AUDIT_LOG$ACTION_MODEL_CREATED,
+  "instance.model.updated": I18nKey.AUDIT_LOG$ACTION_MODEL_UPDATED,
+  "instance.model.deleted": I18nKey.AUDIT_LOG$ACTION_MODEL_DELETED,
+  "integration.workspace.linked":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_LINKED,
+  "integration.workspace.updated":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UPDATED,
+  "integration.workspace.unlinked":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UNLINKED,
+  "integration.webhook.installed":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_INSTALLED,
+  "integration.webhook.updated":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_UPDATED,
+  "integration.webhook.removed":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED,
+  "audit_log.exported": I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED,
   "automation.created": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_CREATED,
   "automation.updated": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_UPDATED,
   "automation.enabled": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_ENABLED,
@@ -166,10 +191,18 @@ function AuditEventRow({
   const action = actionLabel ? t(actionLabel) : event.action;
   const changeSummary = event.changes.map(describeChange).join(" · ");
   // A sign-in changes nothing: its summary is the identity provider and, when
-  // the sign-in was refused, the reason.
+  // the sign-in was refused, the reason. An export changes nothing either: its
+  // summary is the file format and the filters it used.
   const summary =
     changeSummary ||
-    [event.metadata.identity_provider, event.metadata.reason]
+    [
+      event.metadata.identity_provider,
+      event.metadata.reason,
+      event.metadata.format,
+      ...Object.entries(event.metadata.filters ?? {}).map(
+        ([name, value]) => `${name}: ${String(value)}`,
+      ),
+    ]
       .filter((value) => typeof value === "string")
       .join(" · ");
   // A refused sign-in has no actor, and neither has a change that the

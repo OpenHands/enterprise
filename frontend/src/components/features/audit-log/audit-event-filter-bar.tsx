@@ -30,6 +30,10 @@ const CATEGORY_LABELS: Record<string, I18nKey> = {
   user: I18nKey.AUDIT_LOG$CATEGORY_USER,
   auth_provider: I18nKey.AUDIT_LOG$CATEGORY_AUTH_PROVIDER,
   feature_flag: I18nKey.AUDIT_LOG$CATEGORY_FEATURE_FLAG,
+  sandbox_spec: I18nKey.AUDIT_LOG$CATEGORY_SANDBOX_SPEC,
+  model: I18nKey.AUDIT_LOG$CATEGORY_MODEL,
+  integration: I18nKey.AUDIT_LOG$CATEGORY_INTEGRATION,
+  audit_log: I18nKey.AUDIT_LOG$CATEGORY_AUDIT_LOG,
   automation: I18nKey.AUDIT_LOG$CATEGORY_AUTOMATION,
 };
 
@@ -153,7 +157,10 @@ export function AuditEventFilterBar({
       label: t(label),
     }));
   // A link such as "View history" names one target. It has no control here.
-  const target = params.get("target_id") ?? params.get("target_type");
+  const target =
+    params.get("secret_history") ??
+    params.get("target_id") ??
+    params.get("target_type");
 
   return (
     <div
@@ -196,7 +203,13 @@ export function AuditEventFilterBar({
         <button
           type="button"
           data-testid="audit-log-filter-target"
-          onClick={() => setFilters({ target_type: null, target_id: null })}
+          onClick={() =>
+            setFilters({
+              target_type: null,
+              target_id: null,
+              secret_history: null,
+            })
+          }
           className={cn(formControlFilterTriggerClassName, "max-w-64")}
         >
           <span className="truncate">

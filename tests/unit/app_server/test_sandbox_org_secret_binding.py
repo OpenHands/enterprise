@@ -60,10 +60,6 @@ async def org_lookup(
         return SaasSecretsStore(user_id, jwt, effective_org_id=effective_org_id)
 
     monkeypatch.setattr(SaasSecretsStore, 'get_instance', secrets_store)
-    # System key provisioning is separate from the custom-secret lookup under test.
-    monkeypatch.setattr(
-        SaasUserAuth, '_get_openhands_api_key', AsyncMock(return_value='')
-    )
     for org, value in ((org_a, 'fake-a'), (org_b, 'fake-b')):
         await OrgSecretsStore(org.id, jwt).create_shared(
             name='DB_SYNC_CANARY',
