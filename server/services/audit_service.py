@@ -216,6 +216,7 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'concurrent_sandboxes',
             'daily_sandbox_quota',
             'allow_public_skills',
+            'resolver_label',
         }
     ),
     TARGET_API_KEY: frozenset({'token_role', 'expires_at'}),

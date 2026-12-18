@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
+from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 
+from integrations import utils as integration_utils
 from server.auth.saas_user_auth import SaasUserAuth
 from server.routes.integration.jira import (
     JiraLinkCreate,
@@ -25,6 +27,7 @@ from server.routes.integration.jira import (
     get_jira_instance_status,
     jira_callback,
     jira_events,
+    jira_integration_router,
     unlink_workspace,
     validate_workspace_integration,
     verify_jira_signature,
@@ -480,6 +483,42 @@ async def test_jira_events_processing_success(
         assert body['success'] is True
         mock_redis.setex.assert_called_once_with('jira:sig123', 300, '1')
         background_tasks.add_task.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch('server.routes.integration.jira.jira_manager', new_callable=AsyncMock)
+@patch('server.routes.integration.jira.verify_jira_signature', new_callable=AsyncMock)
+@patch('server.routes.integration.jira.redis_client', new_callable=MagicMock)
+async def test_jira_events_use_the_resolver_label_saved_before_them(
+    mock_redis, mock_verify, mock_manager, monkeypatch
+):
+    # Arrange
+    monkeypatch.setattr(integration_utils, '_oh_label', 'openhands')
+    monkeypatch.setattr(integration_utils, '_oh_label_loaded_at', None)
+    mock_redis.exists.return_value = False
+    app = FastAPI()
+    app.include_router(jira_integration_router)
+
+    with (
+        patch('server.routes.integration.jira.JIRA_WEBHOOKS_ENABLED', True),
+        patch(
+            'storage.instance_settings_store.InstanceSettingsStore.get_resolver_label',
+            AsyncMock(return_value='oh-agent'),
+        ),
+    ):
+        # Act
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url='http://test'
+        ) as client:
+            response = await client.post(
+                '/integration/jira/events',
+                json={'webhookEvent': 'comment_created'},
+                headers={'x-hub-signature': 'sha256=sig123'},
+            )
+
+    # Assert
+    assert response.status_code == 200
+    assert integration_utils.get_oh_labels() == ('oh-agent', '@oh-agent')
 
 
 @pytest.mark.asyncio

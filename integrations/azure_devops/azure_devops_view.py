@@ -15,7 +15,7 @@ from integrations.models import Message
 from integrations.resolver_context import ResolverUserContext
 from integrations.resolver_org_router import resolve_org_for_repo
 from integrations.types import ResolverViewInterface, UserData
-from integrations.utils import HOST, get_oh_labels, has_exact_mention
+from integrations.utils import get_oh_labels, has_exact_mention
 from openhands.agent_server.models import SendMessageRequest
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartRequest,
@@ -41,7 +41,6 @@ from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk import TextContent
 from server.services.daily_sandbox_quota_service import DailySandboxLimitReached
 
-OH_LABEL, INLINE_OH_LABEL = get_oh_labels(HOST)
 OPENHANDS_COMMENT_MARKER = '<!-- openhands-azure-devops-resolver -->'
 # Azure strips HTML comments from work item comments but keeps attributes, so
 # work item replies also carry an empty element with this attribute.
@@ -376,7 +375,7 @@ class AzureDevOpsFactory:
         ) or ''
         if _is_openhands_comment(comment):
             return False
-        return has_exact_mention(comment, INLINE_OH_LABEL)
+        return has_exact_mention(comment, get_oh_labels().inline_oh_label)
 
     @staticmethod
     def is_work_item_comment(message: Message) -> bool:
@@ -386,7 +385,7 @@ class AzureDevOpsFactory:
         comment = _extract_work_item_comment(payload)
         if _is_openhands_comment(comment):
             return False
-        return has_exact_mention(comment, INLINE_OH_LABEL)
+        return has_exact_mention(comment, get_oh_labels().inline_oh_label)
 
     @staticmethod
     async def create_azure_devops_view_from_payload(

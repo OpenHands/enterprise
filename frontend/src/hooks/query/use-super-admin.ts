@@ -12,6 +12,7 @@ export const SUPER_ADMIN_QUERY_KEYS = {
   organizations: ["super-admin", "organizations"] as const,
   users: ["super-admin", "users"] as const,
   instanceSettings: ["super-admin", "instance-settings"] as const,
+  resolverLabel: ["super-admin", "resolver-label"] as const,
   setupState: ["super-admin", "setup-state"] as const,
 };
 
@@ -94,6 +95,13 @@ export const useInstanceSettings = () => {
     meta: { disableToast: true },
   });
 };
+
+/** The label that starts OpenHands on issues and pull requests. Super Admins only. */
+export const useResolverLabel = () =>
+  useQuery({
+    queryKey: SUPER_ADMIN_QUERY_KEYS.resolverLabel,
+    queryFn: () => superAdminService.getResolverLabel(),
+  });
 
 /** First-install wizard and setup-guide state for the signed-in user. */
 export const useSetupState = () => {

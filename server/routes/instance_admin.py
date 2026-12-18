@@ -38,7 +38,12 @@ from server.auth.authorization import (
 )
 from server.auth.constants import AUTOMATION_SERVICE_URL
 from server.auth.token_manager import TokenManager
-from server.constants import ROLE_MEMBER, ROLE_OWNER, ROLE_SERVICE_ACCOUNT
+from server.constants import (
+    OH_RESOLVER_LABEL,
+    ROLE_MEMBER,
+    ROLE_OWNER,
+    ROLE_SERVICE_ACCOUNT,
+)
 from server.routes.admin_pagination import (
     DEFAULT_PAGE_SIZE,
     LimitQuery,
@@ -93,6 +98,7 @@ from storage.instance_operational_settings import (
     update_operational_settings,
 )
 from storage.instance_settings import InstanceSettings
+from storage.instance_settings_store import InstanceSettingsStore
 from storage.lite_llm_manager import LiteLlmManager
 from storage.oauth_token import OAuthToken
 from storage.org import Org
@@ -115,6 +121,10 @@ UserAccountStatus = Literal['active', 'inactive']
 
 MAX_LOGO_BYTES = 512 * 1024
 _LOGO_DATA_URL = re.compile(r'data:image/(?:png|jpeg|webp);base64,(?P<payload>.*)')
+
+# What every supported provider accepts as an issue label and as a mention.
+MAX_RESOLVER_LABEL_LENGTH = 50
+RESOLVER_LABEL_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9_-]*$'
 
 # The automation check runs on a page load, so it gives up quickly.
 _AUTOMATION_CHECK_TIMEOUT_SECONDS = 5
@@ -229,6 +239,20 @@ class InstanceSettingsUpdate(BaseModel):
         if len(base64.b64decode(match['payload'], validate=True)) > MAX_LOGO_BYTES:
             raise ValueError(f'logo must be at most {MAX_LOGO_BYTES // 1024} KB')
         return value
+
+
+class ResolverLabelResponse(BaseModel):
+    """The issue label, and with ``@`` the mention, that starts the resolver."""
+
+    resolver_label: str
+    # ``OH_RESOLVER_LABEL``, which boot saves while no label is saved.
+    env_resolver_label: str | None = None
+
+
+class ResolverLabelUpdate(BaseModel):
+    resolver_label: str = Field(
+        max_length=MAX_RESOLVER_LABEL_LENGTH, pattern=RESOLVER_LABEL_PATTERN
+    )
 
 
 class SetupGuideSteps(BaseModel):
@@ -1393,6 +1417,44 @@ async def patch_operational_settings(
         },
     )
     return result
+
+
+def _resolver_label_response(resolver_label: str) -> ResolverLabelResponse:
+    return ResolverLabelResponse(
+        resolver_label=resolver_label, env_resolver_label=OH_RESOLVER_LABEL or None
+    )
+
+
+@instance_admin_router.get('/resolver-label', response_model=ResolverLabelResponse)
+async def get_resolver_label(
+    _: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> ResolverLabelResponse:
+    """Return the resolver label in use. Requires ``MANAGE_SUPER_ADMINS``."""
+    return _resolver_label_response(await InstanceSettingsStore.get_resolver_label())
+
+
+@instance_admin_router.put('/resolver-label', response_model=ResolverLabelResponse)
+async def update_resolver_label(
+    request: Request,
+    body: ResolverLabelUpdate,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> ResolverLabelResponse:
+    """Save the resolver label. Requires ``MANAGE_SUPER_ADMINS``.
+
+    New issue and pull request events use it within seconds, with no restart.
+    It stays through a restart, also when ``OH_RESOLVER_LABEL`` is set.
+    """
+    previous = await InstanceSettingsStore.replace_resolver_label(body.resolver_label)
+    await _record_settings_update(
+        request,
+        caller_user_id,
+        'resolver_label',
+        'Resolver label',
+        {'resolver_label': previous},
+        {'resolver_label': body.resolver_label},
+    )
+    logger.info('admin:resolver_label:update', extra={'caller_user_id': caller_user_id})
+    return _resolver_label_response(body.resolver_label)
 
 
 async def _org_has_automation(org_id: UUID, request: Request) -> bool:

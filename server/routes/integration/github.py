@@ -3,12 +3,20 @@ import hashlib
 import hmac
 import os
 
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+)
 from fastapi.responses import JSONResponse
 
 from integrations.github.data_collector import GitHubDataCollector
 from integrations.github.github_manager import GithubManager
 from integrations.models import Message, SourceType
+from integrations.utils import refresh_oh_labels
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.constants import (
@@ -49,7 +57,9 @@ def verify_github_signature(payload: bytes, signature: str):
         raise HTTPException(status_code=403, detail="Request signatures didn't match!")
 
 
-@github_integration_router.post('/github/events')
+@github_integration_router.post(
+    '/github/events', dependencies=[Depends(refresh_oh_labels)]
+)
 async def github_events(
     request: Request,
     background_tasks: BackgroundTasks,
