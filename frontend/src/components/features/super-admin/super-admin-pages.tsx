@@ -16,6 +16,7 @@ import {
   useResetSuperAdminSandboxAccess,
   useRevokeSuperAdmin,
   useSetAgentProfilesEnabled,
+  useSetAllHandsModeEnabled,
   useSetAuditLogEnabled,
   useSetCanvasAppsEnabled,
   useSetFactoriesEnabled,
@@ -918,6 +919,8 @@ export function SuperAdminInstance() {
     config?.feature_flags?.secret_proxy_transport_configured === true;
   const { mutate: setAuditLogEnabled, isPending: isSettingAuditLog } =
     useSetAuditLogEnabled();
+  const { mutate: setAllHandsModeEnabled, isPending: isSettingAllHandsMode } =
+    useSetAllHandsModeEnabled();
   const {
     mutate: setGithubRepoSearchScoped,
     isPending: isSettingGithubRepoSearchScope,
@@ -1056,6 +1059,19 @@ export function SuperAdminInstance() {
                 ? I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SECRET_PROXY_HINT
                 : I18nKey.SUPER_ADMIN$INSTANCE_SECRET_PROXY_NOT_CONFIGURED,
             )}
+          </p>
+        </div>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-all-hands-mode"
+            isToggled={config?.feature_flags?.enable_all_hands_mode === true}
+            isDisabled={isSettingAllHandsMode}
+            onToggle={(enabled) => setAllHandsModeEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ALL_HANDS_MODE)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ALL_HANDS_MODE_HINT)}
           </p>
         </div>
         <div className="flex flex-col gap-1">

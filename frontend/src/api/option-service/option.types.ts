@@ -148,6 +148,12 @@ export interface WebClientFeatureFlags {
    *  ENABLE_AUDIT_LOG database flag only (no env var); off by default
    *  (OHE-4287). */
   enable_audit_log?: boolean;
+  /** When true, Org Admins get the "All Hands Mode" switch on Settings >
+   *  Organization, and the server lets the members of an org that turned it
+   *  on follow up on its service account automations. Resolved from the
+   *  ENABLE_ALL_HANDS_MODE database flag only (no env var); off by default
+   *  (OHE-4276). */
+  enable_all_hands_mode?: boolean;
 }
 
 /** One entry of a model picker; built from what an ACP session reported. */

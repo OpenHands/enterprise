@@ -603,6 +603,14 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_audit_log",
     },
     {
+      label: "All Hands Mode (beta)",
+      description: "Enable All Hands Mode (beta)",
+      testId: "super-admin-instance-enable-all-hands-mode",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_ALL_HANDS_MODE",
+      flagKey: "ENABLE_ALL_HANDS_MODE",
+      configFlag: "enable_all_hands_mode",
+    },
+    {
       label:
         "Limit GitHub repository search to organizations with the App installed",
       description:
@@ -764,6 +772,7 @@ describe("Super Admin Instance page", () => {
           "super-admin-instance-enable-canvas-apps",
           "super-admin-instance-enable-org-sandbox-specs",
           "super-admin-instance-enable-secret-proxy",
+          "super-admin-instance-enable-all-hands-mode",
           "super-admin-instance-scope-github-repo-search",
         ],
       ],

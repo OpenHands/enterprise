@@ -343,6 +343,14 @@ EXEMPT: dict[tuple[str, str], str] = {
         'POST',
         '/api/organizations/{org_id}/conversations/{conversation_id}/stop',
     ): _CONVERSATION,
+    (
+        'POST',
+        '/api/all-hands/conversations/{conversation_id}/heartbeat',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/all-hands/conversations/{conversation_id}/messages',
+    ): _CONVERSATION,
     ('POST', '/api/v1/sandboxes'): _CONVERSATION,
     ('POST', '/api/v1/sandboxes/start-with-agent-profile'): _CONVERSATION,
     ('DELETE', '/api/v1/sandboxes/{sandbox_id}'): _CONVERSATION,
