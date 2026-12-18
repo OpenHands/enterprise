@@ -596,6 +596,54 @@ class TestGetFeatureFlags:
         assert 'enable_onboarding' not in feature_flags
         assert feature_flags['enable_billing'] is True
 
+    def test_conversation_limits_page_off_by_default(self):
+        """Without ENABLE_CONVERSATION_LIMITS_PAGE the page stays hidden."""
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            result = _get_feature_flags()
+            assert result.enable_conversation_limits_page is False
+
+    @pytest.mark.parametrize('value', ['true', '1', 'TRUE'])
+    def test_conversation_limits_page_true_when_env_var_truthy(self, value):
+        """'true' and '1' both enable it (older Helm charts use '1')."""
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        with patch.dict(os.environ, {'ENABLE_CONVERSATION_LIMITS_PAGE': value}):
+            result = _get_feature_flags()
+            assert result.enable_conversation_limits_page is True
+
+    @pytest.mark.parametrize('value', ['false', '0', 'yes', ''])
+    def test_conversation_limits_page_false_when_env_var_not_truthy(self, value):
+        """Any value other than 'true'/'1' leaves the page hidden."""
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        with patch.dict(os.environ, {'ENABLE_CONVERSATION_LIMITS_PAGE': value}):
+            result = _get_feature_flags()
+            assert result.enable_conversation_limits_page is False
+
+    def test_conversation_limits_page_true_from_structured_env(self):
+        """The Replicated admin console sets the structured web-client form."""
+        from openhands.agent_server.env_parser import from_env
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            DefaultWebClientConfigInjector,
+        )
+
+        with patch.dict(
+            os.environ,
+            {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_CONVERSATION_LIMITS_PAGE': 'true'},
+            clear=True,
+        ):
+            config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
+
+        assert config.feature_flags.enable_conversation_limits_page is True
+
 
 class TestGetJiraDcServiceAccountConfig:
     """Test cases for Jira DC service-account web-client config helpers."""

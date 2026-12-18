@@ -5,6 +5,7 @@ import {
   Briefcase,
   Cpu,
   DollarSign,
+  Gauge,
   LayoutDashboard,
   Route,
   ScrollText,
@@ -155,6 +156,14 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
     subtitle: "SETTINGS$PAGE_VERIFICATION_SUBLINE",
     section: "settings",
   },
+  // enterprise#1876 -- flag-gated (``enable_conversation_limits_page``).
+  {
+    icon: <Gauge className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/org-defaults/conversation-limits",
+    text: "SETTINGS$NAV_CONVERSATION_LIMITS",
+    subtitle: "SETTINGS$PAGE_CONVERSATION_LIMITS_SUBLINE",
+    section: "settings",
+  },
   {
     icon: <CircuitIcon width={ICON_SIZE} height={ICON_SIZE} />,
     to: "/settings",
@@ -176,6 +185,15 @@ export const SAAS_NAV_ITEMS: SettingsNavItem[] = [
     to: "/settings/verification",
     text: "SETTINGS$NAV_VERIFICATION",
     subtitle: "SETTINGS$PAGE_VERIFICATION_SUBLINE",
+    section: "settings",
+  },
+  // The member's own default, below the organization's. Flag-gated
+  // (``enable_conversation_limits_page``).
+  {
+    icon: <Gauge className="size-4" strokeWidth={2} aria-hidden />,
+    to: "/settings/conversation-limits",
+    text: "SETTINGS$NAV_CONVERSATION_LIMITS",
+    subtitle: "SETTINGS$PAGE_CONVERSATION_LIMITS_SUBLINE",
     section: "settings",
   },
   {

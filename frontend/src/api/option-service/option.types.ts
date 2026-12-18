@@ -148,6 +148,12 @@ export interface WebClientFeatureFlags {
    *  ENABLE_AUDIT_LOG database flag only (no env var); off by default
    *  (OHE-4287). */
   enable_audit_log?: boolean;
+  /** When true, the settings shell shows the "Conversation limits" page for a
+   *  member and under Organization Defaults. It renders the conversation
+   *  settings ``general`` section: max iterations and the default budget for
+   *  new conversations. Mirrors the ENABLE_CONVERSATION_LIMITS_PAGE env var;
+   *  off by default (enterprise#1876). */
+  enable_conversation_limits_page?: boolean;
 }
 
 /** One entry of a model picker; built from what an ACP session reported. */

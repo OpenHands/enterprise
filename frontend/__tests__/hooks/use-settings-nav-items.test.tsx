@@ -1034,6 +1034,87 @@ describe("disabledByAcp flags (ACP-incompatible settings surfaces)", () => {
   });
 });
 
+describe("Conversation limits visibility (enterprise#1876)", () => {
+  // The resets live in the ``useSettingsNavItems`` describe above; this suite
+  // needs them too, or the web-client-config query stays cached across cases.
+  beforeEach(() => {
+    queryClient.clear();
+    vi.restoreAllMocks();
+    mockOrgTypeAndAccess.isPersonalOrg = false;
+    mockOrgTypeAndAccess.isTeamOrg = false;
+    mockOrgTypeAndAccess.organizationId = null;
+    mockMe.data = null;
+  });
+
+  const renderNav = async () => {
+    mockOrgTypeAndAccess.isTeamOrg = true;
+    mockOrgTypeAndAccess.organizationId = "org-123";
+    mockMe.data = { role: "owner", permissions: MOCK_ROLE_PERMISSIONS.owner };
+
+    const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+    await waitFor(() =>
+      expect(
+        findItemByPath(result.current, "/settings/api-keys"),
+      ).toBeDefined(),
+    );
+    return result.current;
+  };
+
+  it("hides both Conversation limits pages while the flag is off", async () => {
+    mockConfigWithFeatureFlags("saas", {
+      enable_conversation_limits_page: false,
+    });
+
+    const items = await renderNav();
+
+    expect(
+      findItemByPath(items, "/settings/conversation-limits"),
+    ).toBeUndefined();
+    expect(
+      findItemByPath(items, "/settings/org-defaults/conversation-limits"),
+    ).toBeUndefined();
+  });
+
+  it("shows the personal page and the org default when the flag is on", async () => {
+    mockConfigWithFeatureFlags("saas", {
+      enable_conversation_limits_page: true,
+    });
+
+    const items = await renderNav();
+
+    expect(
+      findItemByPath(items, "/settings/conversation-limits"),
+    ).toBeDefined();
+    expect(
+      findItemByPath(items, "/settings/org-defaults/conversation-limits"),
+    ).toBeDefined();
+  });
+
+  it("shows the personal page without the org default in a personal workspace", async () => {
+    mockConfigWithFeatureFlags("saas", {
+      enable_conversation_limits_page: true,
+    });
+    mockOrgTypeAndAccess.isPersonalOrg = true;
+    mockOrgTypeAndAccess.isTeamOrg = false;
+    mockOrgTypeAndAccess.organizationId = "org-1";
+    mockMe.data = { role: "owner", permissions: MOCK_ROLE_PERMISSIONS.owner };
+
+    const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+
+    await waitFor(() =>
+      expect(
+        findItemByPath(result.current, "/settings/conversation-limits"),
+      ).toBeDefined(),
+    );
+    expect(
+      findItemByPath(
+        result.current,
+        "/settings/org-defaults/conversation-limits",
+      ),
+    ).toBeUndefined();
+  });
+});
+
 describe("account-menu settings items", () => {
   it("keeps User and Application as rail items in SaaS nav", () => {
     expect(

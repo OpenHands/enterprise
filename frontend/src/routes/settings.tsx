@@ -48,6 +48,8 @@ const SAAS_ONLY_PATHS = [
   "/settings/org-defaults/condenser",
   "/settings/org-defaults/verification",
   "/settings/org-defaults/model-router",
+  // enterprise#1876 -- org defaults have no meaning without organizations.
+  "/settings/org-defaults/conversation-limits",
   "/settings/usage-monitoring",
   "/settings/budgets",
   "/settings/service-accounts",
@@ -61,6 +63,7 @@ const ORG_WIDE_BADGE_PATHS = new Set<string>([
   "/settings/org-defaults/condenser",
   "/settings/org-defaults/verification",
   "/settings/org-defaults/model-router",
+  "/settings/org-defaults/conversation-limits",
   "/settings/budgets",
   "/settings/credits",
 ]);

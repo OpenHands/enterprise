@@ -276,6 +276,9 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         enable_org_mcp_servers=_env_flag_enabled('ENABLE_ORG_MCP_SERVERS'),
         enable_model_router=_env_flag_enabled('ENABLE_MODEL_ROUTER'),
         enable_service_accounts=_env_flag_enabled('ENABLE_SERVICE_ACCOUNTS'),
+        enable_conversation_limits_page=_env_flag_enabled(
+            'ENABLE_CONVERSATION_LIMITS_PAGE'
+        ),
         github_scope_repo_search_to_installations=_env_flag_enabled(
             'GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS'
         ),
