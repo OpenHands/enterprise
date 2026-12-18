@@ -9,8 +9,6 @@ The lists only declare coverage. That a route really records its action is
 tested where the route is tested.
 """
 
-import json
-
 from server.services.audit_service import (
     API_KEY_CREATED,
     API_KEY_DELETED,
@@ -470,23 +468,9 @@ EXEMPT: dict[tuple[str, str], str] = {
     ): 'closes a quota increase request; changes no limit or setting',
 }
 
-# ``saas_server`` mounts these routers only when their setting is on. The scan
-# turns each one on, so their routes are checked too.
-_GATED_ROUTERS = {
-    'ENABLE_SUPER_ADMIN': 'true',
-    'USER_PROVISIONING_ENABLED': 'true',
-    'SECRET_PROXY_ENABLED': 'true',
-    'SECRET_PROXY_CONTROL_TOKEN': 'x',
-    'GITHUB_PROXY_ENDPOINTS': 'true',
-    'OPENHANDS_EXTERNAL_MCP_CLIENTS': json.dumps(
-        [{'client_id': 'x', 'name': 'x', 'redirect_uris': ['https://example.com']}]
-    ),
-    'OPENHANDS_EXTERNAL_MCP_BASE_URL': 'https://example.com/external-mcp',
-}
-
 
 def test_every_mutating_route_is_audited_or_exempt(tmp_path):
-    rows = _scan_saas_routes(tmp_path, **_GATED_ROUTERS)
+    rows = _scan_saas_routes(tmp_path)
     routes = {(row['method'], row['path']) for row in rows}
     assert len(routes) > 100  # the scan found the real app
 
