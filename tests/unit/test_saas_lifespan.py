@@ -1,6 +1,7 @@
 """Tests for SaasAppLifespanService."""
 
 import asyncio
+import contextlib
 import logging
 import os
 import sys
@@ -1190,3 +1191,99 @@ async def test_login_idp_reconcile_failure_does_not_block_startup(no_role_rows):
     mock_init.assert_called_once()
     no_role_rows.assert_awaited_once()
     assert mock_logger.exception.call_args.args == ('login_idp_reconcile_failed',)
+
+
+def _replace_keycloak_read(monkeypatch, read, keycloak_url='http://keycloak'):
+    """Make ``read`` the read of Keycloak's failed sign-ins, with no wait between reads."""
+    from server.services import keycloak_sign_in_events
+
+    monkeypatch.setattr(keycloak_sign_in_events, 'KEYCLOAK_SERVER_URL', keycloak_url)
+    monkeypatch.setattr(keycloak_sign_in_events, 'KEYCLOAK_REALM_NAME', 'allhands')
+    monkeypatch.setattr(keycloak_sign_in_events, 'SYNC_INTERVAL_SECONDS', 0)
+    monkeypatch.setattr(keycloak_sign_in_events, 'sync_keycloak_sign_in_failures', read)
+
+
+@contextlib.asynccontextmanager
+async def _running_server():
+    """A server from its startup to a clean shutdown."""
+    from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
+
+    with (
+        patch('server.app_lifespan.saas_app_lifespan_service.init_analytics_service'),
+        patch(
+            'server.app_lifespan.saas_app_lifespan_service.get_analytics_service',
+            return_value=None,
+        ),
+    ):
+        async with SaasAppLifespanService():
+            yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_a_server_with_keycloak_reads_failed_sign_ins_until_it_stops(
+    monkeypatch,
+):
+    """The read of Keycloak's failed sign-ins starts with the server and ends with it."""
+    # Arrange
+    reads = []
+    has_read = asyncio.Event()
+
+    async def read():
+        reads.append(None)
+        has_read.set()
+
+    _replace_keycloak_read(monkeypatch, read)
+
+    # Act
+    async with _running_server():
+        await asyncio.wait_for(has_read.wait(), timeout=5)
+    reads_at_shutdown = len(reads)
+    await asyncio.sleep(0.01)
+
+    # Assert
+    assert 0 < reads_at_shutdown == len(reads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_a_server_without_keycloak_reads_no_failed_sign_ins(monkeypatch):
+    """An install without Keycloak, such as Docker Compose, has nothing to read."""
+    # Arrange
+    reads = []
+
+    async def read():
+        reads.append(None)
+
+    _replace_keycloak_read(monkeypatch, read, keycloak_url='')
+
+    # Act
+    async with _running_server():
+        await asyncio.sleep(0.01)
+
+    # Assert
+    assert reads == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('no_sandbox_spec_prepare')
+async def test_a_failed_read_of_keycloak_is_followed_by_the_next_read(monkeypatch):
+    """Keycloak being unreachable for one read does not end the reading."""
+    # Arrange
+    reads = []
+    read_again = asyncio.Event()
+
+    async def read():
+        reads.append(None)
+        if len(reads) == 1:
+            raise ConnectionError('Keycloak is unreachable')
+        read_again.set()
+
+    _replace_keycloak_read(monkeypatch, read)
+
+    # Act
+    async with _running_server():
+        await asyncio.wait_for(read_again.wait(), timeout=5)
+
+    # Assert
+    assert len(reads) > 1

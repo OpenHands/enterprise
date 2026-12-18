@@ -8,6 +8,7 @@ import {
 } from "#/components/features/settings/agent-profiles/agent-profile-form-state";
 import type { ProfileScopeItem } from "#/components/features/settings/agent-profiles/profile-scope-list";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
+import translations from "#/i18n/translation.json";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -147,6 +148,23 @@ describe("AgentProfileForm MCP servers", () => {
     expect(screen.getByTestId("agent-profile-mcp-none")).toHaveTextContent(
       "SETTINGS$AGENT_PROFILE_ORG_MCP_NONE",
     );
+  });
+
+  it("explains to an org admin why user-managed servers are not offered", () => {
+    const hint = translations.SETTINGS$AGENT_PROFILE_ORG_MCP_HINT.en;
+
+    expect(hint).toContain("User-managed servers");
+    expect(hint).toContain("an organization profile cannot use them");
+  });
+
+  it("names the credential source that makes a server selectable, in every language", () => {
+    const copy = translations as Record<string, Record<string, string>>;
+    const emptyState = copy.SETTINGS$AGENT_PROFILE_ORG_MCP_NONE;
+    const sharedCredential = copy.SETTINGS$MCP_ORG_MANAGED_BY_ORG;
+
+    for (const [language, text] of Object.entries(emptyState)) {
+      expect(text).toContain(sharedCredential[language]);
+    }
   });
 
   it("flags an org profile's reference to a listing that no longer exists", () => {

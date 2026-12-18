@@ -16,7 +16,7 @@ from openhands.app_server.utils.public_extension_policy import (
     apply_public_skill_policy,
     instance_public_skills_enabled,
 )
-from server.routes import service
+from server.routes import instance_admin, service
 from server.routes.instance_admin import instance_admin_router
 from server.services.daily_sandbox_quota_service import (
     DailySandboxLimitReached,
@@ -27,6 +27,7 @@ from storage.instance_settings import InstanceSettings
 
 ADMIN_PATH = '/api/admin/operational-settings'
 SERVICE_PATH = '/api/service/automation/runtime-policy'
+DEPLOYMENT_TIMEOUTS_PATH = '/api/admin/automation-deployment-timeouts'
 
 
 @pytest.fixture
@@ -68,11 +69,37 @@ async def test_admin_and_service_permissions(app):
     async with client(app) as http:
         assert (await http.get(ADMIN_PATH)).status_code == 401
         assert (await http.patch(ADMIN_PATH, json={})).status_code == 401
+        assert (await http.get(DEPLOYMENT_TIMEOUTS_PATH)).status_code == 401
         assert (await http.get(SERVICE_PATH)).status_code == 401
         response = await http.get(
             SERVICE_PATH, headers={'X-Service-API-Key': 'ordinary-user-key'}
         )
         assert response.status_code == 401
+
+
+@pytest.mark.parametrize('automation_status', [200, 404])
+async def test_deployment_timeouts_use_the_configured_service(
+    admin_app, monkeypatch, automation_status
+):
+    monkeypatch.setattr(instance_admin, 'AUTOMATION_SERVICE_URL', 'http://automation/')
+    monkeypatch.setenv('AUTOMATIONS_SERVICE_KEY', 'synthetic-service-key')
+    timeouts = {'default_run_duration': 420, 'max_run_duration': 1500}
+
+    def automation(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == 'http://automation/v1/service/deployment-timeouts'
+        assert request.headers['X-Service-API-Key'] == 'synthetic-service-key'
+        return httpx.Response(automation_status, json=timeouts)
+
+    async with client(admin_app) as http:
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(automation))
+        with monkeypatch.context() as patch:
+            patch.setattr(instance_admin.httpx, 'AsyncClient', lambda **_: upstream)
+            response = await http.get(DEPLOYMENT_TIMEOUTS_PATH)
+        assert response.status_code == 200
+        assert response.json() == (timeouts if automation_status == 200 else None)
+        settings = (await http.get(ADMIN_PATH)).json()
+        assert settings['default_run_duration'] is None
+        assert settings['max_run_duration'] is None
 
 
 async def test_admin_and_service_use_automation_wire_range(admin_app):
