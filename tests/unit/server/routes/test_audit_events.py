@@ -1572,6 +1572,32 @@ async def test_an_export_is_recorded_with_who_made_it_and_the_filters_it_used(au
 
 
 @pytest.mark.asyncio
+async def test_an_export_of_a_secret_history_has_only_the_events_of_that_secret(
+    audit,
+):
+    # Arrange
+    _create_secret(audit, 'STRIPE_KEY')
+    _create_secret(audit, 'OPENAI_KEY')
+    _rename_secret(audit, 'STRIPE_KEY', 'STRIPE_LIVE_KEY')
+    listed = _events(audit, secret_history='STRIPE_LIVE_KEY')
+
+    # Act
+    exported = _exported_events(audit, secret_history='STRIPE_LIVE_KEY')
+
+    # Assert
+    assert [(event['action'], event['target_name']) for event in exported] == [
+        ('org.secret.updated', 'STRIPE_LIVE_KEY'),
+        ('org.secret.created', 'STRIPE_KEY'),
+    ]
+    assert exported == listed
+    (export,) = _events(audit, action='audit_log.exported')
+    assert export['metadata'] == {
+        'format': 'ndjson',
+        'filters': {'secret_history': 'STRIPE_LIVE_KEY'},
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('file_format', ['csv', 'ndjson'])
 async def test_an_export_never_holds_a_secret_value_or_a_description(
     audit, file_format

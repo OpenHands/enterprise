@@ -417,6 +417,13 @@ async def export_audit_events(
     request: Request,
     org_id: UUID,
     file_format: ExportFormat,
+    secret_history: Annotated[
+        str | None,
+        Query(
+            title='Only the events of the organization secret that has this name '
+            'now, under every name it has had'
+        ),
+    ] = None,
     filters: AuditEventFilter = Depends(_event_filter),
     user_id: str = Depends(require_permission(Permission.VIEW_AUDIT_LOG)),
 ) -> StreamingResponse:
@@ -426,12 +433,18 @@ async def export_audit_events(
     The file holds at most ``EXPORT_MAX_EVENTS`` events. The export is
     recorded in the organization's audit log.
     """
+    # The event of the export names the secret, not the spans it was read from.
+    recorded = _filters_set(filters, secret_history=secret_history)
+    if secret_history:
+        filters = replace(
+            filters, target_history=await org_secret_history(org_id, secret_history)
+        )
     return await _export(
         request,
         user_id=user_id,
         org_id=org_id,
         file_format=file_format,
-        filters=_filters_set(filters),
+        filters=recorded,
         item_model=AuditEventItem,
         fetch=lambda before_id, limit: AuditEventStore.list_for_org(
             org_id, before_id, limit, filters
