@@ -32,6 +32,7 @@ const CATEGORY_LABELS: Record<string, I18nKey> = {
   feature_flag: I18nKey.AUDIT_LOG$CATEGORY_FEATURE_FLAG,
   sandbox_spec: I18nKey.AUDIT_LOG$CATEGORY_SANDBOX_SPEC,
   model: I18nKey.AUDIT_LOG$CATEGORY_MODEL,
+  integration: I18nKey.AUDIT_LOG$CATEGORY_INTEGRATION,
 };
 
 const OUTCOME_LABELS: Record<string, I18nKey> = {

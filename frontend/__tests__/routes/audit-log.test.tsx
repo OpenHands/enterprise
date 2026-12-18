@@ -278,6 +278,30 @@ describe("Audit log route", () => {
     ["instance.model.created", "AUDIT_LOG$ACTION_MODEL_CREATED"],
     ["instance.model.updated", "AUDIT_LOG$ACTION_MODEL_UPDATED"],
     ["instance.model.deleted", "AUDIT_LOG$ACTION_MODEL_DELETED"],
+    [
+      "integration.workspace.linked",
+      "AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_LINKED",
+    ],
+    [
+      "integration.workspace.updated",
+      "AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UPDATED",
+    ],
+    [
+      "integration.workspace.unlinked",
+      "AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UNLINKED",
+    ],
+    [
+      "integration.webhook.installed",
+      "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_INSTALLED",
+    ],
+    [
+      "integration.webhook.updated",
+      "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_UPDATED",
+    ],
+    [
+      "integration.webhook.removed",
+      "AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED",
+    ],
   ])("shows a label for the %s action", async (action, label) => {
     // Arrange
     serveEvents([auditEvent({ action })]);

@@ -26,6 +26,12 @@ from server.services.audit_service import (
     FEATURE_FLAG_RULE_REMOVED,
     FEATURE_FLAG_UPDATED,
     INSTANCE_SETTINGS_UPDATED,
+    INTEGRATION_WEBHOOK_INSTALLED,
+    INTEGRATION_WEBHOOK_REMOVED,
+    INTEGRATION_WEBHOOK_UPDATED,
+    INTEGRATION_WORKSPACE_LINKED,
+    INTEGRATION_WORKSPACE_UNLINKED,
+    INTEGRATION_WORKSPACE_UPDATED,
     LICENSE_SAVED,
     LLM_KEY_ROTATED,
     MODEL_CREATED,
@@ -223,12 +229,35 @@ AUDITED: dict[tuple[str, str], str] = {
         'DELETE',
         '/api/admin/verified-models/{provider}/{model_name:path}',
     ): MODEL_DELETED,
+    ('POST', '/integration/jira/workspaces'): INTEGRATION_WORKSPACE_LINKED,
+    ('POST', '/integration/jira/workspaces/unlink'): INTEGRATION_WORKSPACE_UNLINKED,
+    ('POST', '/integration/jira-dc/workspaces'): INTEGRATION_WORKSPACE_LINKED,
+    ('POST', '/integration/jira-dc/workspaces/status'): INTEGRATION_WORKSPACE_UPDATED,
+    ('POST', '/integration/jira-dc/workspaces/unlink'): INTEGRATION_WORKSPACE_UNLINKED,
+    ('POST', '/integration/gitlab/reinstall-webhook'): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/azure-devops/reinstall-webhook',
+    ): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/azure-devops/uninstall-webhook',
+    ): INTEGRATION_WEBHOOK_REMOVED,
+    ('POST', '/integration/bitbucket-dc/enroll-webhook'): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/bitbucket-dc/reinstall-webhook',
+    ): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/bitbucket-dc/uninstall-webhook',
+    ): INTEGRATION_WEBHOOK_REMOVED,
+    ('PATCH', '/integration/bitbucket-dc/webhook-id'): INTEGRATION_WEBHOOK_UPDATED,
 }
 
 # Not recorded yet. The ticket in the reason adds the events, and that change
 # moves its routes from EXEMPT to AUDITED.
 _PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
-_PHASE_7 = 'not recorded yet: integration events (OHE-4410)'
 
 # Never recorded: outside what the audit log covers (OHE-4287, "Not in scope").
 _CONVERSATION = 'conversation, sandbox and agent activity is out of scope'
@@ -281,20 +310,6 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('DELETE', '/api/agent-profiles/{profile_id}/org-default'): _PHASE_5,
     ('POST', '/api/billing/create-checkout-session'): _PHASE_5,
     ('POST', '/api/billing/create-customer-setup-session'): _PHASE_5,
-    ('POST', '/integration/jira/workspaces'): _PHASE_7,
-    ('POST', '/integration/jira/workspaces/link'): _PHASE_7,
-    ('POST', '/integration/jira/workspaces/unlink'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces/link'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces/status'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces/unlink'): _PHASE_7,
-    ('POST', '/integration/gitlab/reinstall-webhook'): _PHASE_7,
-    ('POST', '/integration/azure-devops/reinstall-webhook'): _PHASE_7,
-    ('POST', '/integration/azure-devops/uninstall-webhook'): _PHASE_7,
-    ('POST', '/integration/bitbucket-dc/enroll-webhook'): _PHASE_7,
-    ('POST', '/integration/bitbucket-dc/reinstall-webhook'): _PHASE_7,
-    ('POST', '/integration/bitbucket-dc/uninstall-webhook'): _PHASE_7,
-    ('PATCH', '/integration/bitbucket-dc/webhook-id'): _PHASE_7,
     ('POST', '/api/v1/app-conversations'): _CONVERSATION,
     ('POST', '/api/v1/app-conversations/stream-start'): _CONVERSATION,
     ('PATCH', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
@@ -351,6 +366,8 @@ EXEMPT: dict[tuple[str, str], str] = {
         '/api/organizations/{org_id}/mcp-servers/{name}/connection',
     ): _PERSONAL,
     ('POST', '/external-mcp/consent'): _PERSONAL,
+    ('POST', '/integration/jira/workspaces/link'): _PERSONAL,
+    ('POST', '/integration/jira-dc/workspaces/link'): _PERSONAL,
     ('POST', '/api/agent-profiles/{profile_id}/activate'): _PERSONAL,
     ('POST', '/api/agent-profiles/{profile_id}/deactivate'): _PERSONAL,
     ('POST', '/api/users/app'): _PERSONAL,

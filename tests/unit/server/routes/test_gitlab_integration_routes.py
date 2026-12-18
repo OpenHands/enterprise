@@ -256,7 +256,9 @@ class TestReinstallGitLabWebhook:
         )
 
         # Act
-        result = await reinstall_gitlab_webhook(body=body, user_id=user_id)
+        result = await reinstall_gitlab_webhook(
+            request=MagicMock(), body=body, user_id=user_id
+        )
 
         # Assert
         assert result.success is True
@@ -313,7 +315,9 @@ class TestReinstallGitLabWebhook:
         )
 
         # Act
-        result = await reinstall_gitlab_webhook(body=body, user_id=user_id)
+        result = await reinstall_gitlab_webhook(
+            request=MagicMock(), body=body, user_id=user_id
+        )
 
         # Assert
         assert result.success is True
@@ -345,7 +349,9 @@ class TestReinstallGitLabWebhook:
 
         # Act & Assert
         with pytest.raises(HTTPException) as exc_info:
-            await reinstall_gitlab_webhook(body=body, user_id=user_id)
+            await reinstall_gitlab_webhook(
+                request=MagicMock(), body=body, user_id=user_id
+            )
 
         assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
         assert 'does not have admin access' in exc_info.value.detail
@@ -368,7 +374,9 @@ class TestReinstallGitLabWebhook:
 
         # Act & Assert
         with pytest.raises(HTTPException) as exc_info:
-            await reinstall_gitlab_webhook(body=body, user_id=user_id)
+            await reinstall_gitlab_webhook(
+                request=MagicMock(), body=body, user_id=user_id
+            )
 
         assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
         assert 'Only SaaS GitLab service is supported' in exc_info.value.detail
@@ -411,7 +419,9 @@ class TestReinstallGitLabWebhook:
 
         # Act & Assert
         with pytest.raises(HTTPException) as exc_info:
-            await reinstall_gitlab_webhook(body=body, user_id=user_id)
+            await reinstall_gitlab_webhook(
+                request=MagicMock(), body=body, user_id=user_id
+            )
 
         assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
         assert 'conditions not met' in exc_info.value.detail.lower()
@@ -456,7 +466,9 @@ class TestReinstallGitLabWebhook:
 
         # Act & Assert
         with pytest.raises(HTTPException) as exc_info:
-            await reinstall_gitlab_webhook(body=body, user_id=user_id)
+            await reinstall_gitlab_webhook(
+                request=MagicMock(), body=body, user_id=user_id
+            )
 
         assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
         assert 'Failed to install webhook' in exc_info.value.detail
@@ -499,7 +511,9 @@ class TestReinstallGitLabWebhook:
         )
 
         # Act
-        result = await reinstall_gitlab_webhook(body=body, user_id=user_id)
+        result = await reinstall_gitlab_webhook(
+            request=MagicMock(), body=body, user_id=user_id
+        )
 
         # Assert
         assert result.success is True

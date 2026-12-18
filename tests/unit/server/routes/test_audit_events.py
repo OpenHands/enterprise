@@ -1,8 +1,9 @@
 """The organization audit log through HTTP and real PostgreSQL storage.
 
 Org secrets, API keys, LLM keys, service accounts, members, invitations, the
-organization itself, its settings and its budgets are changed through their own
-routes and the result is read back from
+organization itself, its settings and its budgets, Jira workspaces and Git
+provider webhooks are changed through their own routes and the result is read
+back from
 ``GET /api/organizations/{org_id}/audit-events``, so every test checks what an
 Admin opening the audit log would see. The instance-wide log is read from
 ``GET /api/admin/audit-events``, as a Super Admin reads it. The retention is set
@@ -29,11 +30,17 @@ from sqlalchemy import event, select, text
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 import run_maintenance_tasks
+from integrations.gitlab.gitlab_service import SaaSGitLabService
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.settings.settings_models import Settings
-from openhands.app_server.user_auth import get_user_id, get_user_settings_store
+from openhands.app_server.user_auth import (
+    get_user_id,
+    get_user_settings_store,
+    reject_service_account,
+)
 from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.encryption_key import EncryptionKey
+from server.auth.auth_error import NoCredentialsError
 from server.auth.saas_user_auth import SaasUserAuth
 from server.email_validation import get_admin_user_id
 from server.logger import setup_json_logger
@@ -49,6 +56,13 @@ from server.routes.api_keys import api_router
 from server.routes.feature_flags import feature_flag_router
 from server.routes.gitlab_relay_admin import gitlab_relay_admin_router
 from server.routes.instance_admin import instance_admin_router
+from server.routes.integration import (
+    azure_devops,
+    bitbucket_dc,
+    gitlab,
+    jira,
+    jira_dc,
+)
 from server.routes.oauth_device import oauth_device_router
 from server.routes.oauth_providers_admin import oauth_provider_admin_router
 from server.routes.org_invitations import accept_router, invitation_router
@@ -4118,3 +4132,644 @@ async def test_a_model_change_that_does_not_reach_litellm_is_still_recorded(
     # Assert: the request fails, and the change that was saved is recorded.
     assert response.status_code == 502, response.text
     assert (await _actions_in_order(instance))[-1] == action
+
+
+# Integrations: Jira workspaces and Git provider webhooks.
+
+JIRA_SITE = 'acme.atlassian.net'
+JIRA_DC_HOST = 'jira.acme.org'
+# Each Jira product: its routes, its workspace and the target type of its events.
+JIRA_PRODUCTS = {
+    'jira': ('/integration/jira', JIRA_SITE, 'jira_workspace'),
+    'jira-dc': ('/integration/jira-dc', JIRA_DC_HOST, 'jira_dc_workspace'),
+}
+WEBHOOK_SECRET = 'canary-webhook-secret'
+SERVICE_TOKEN = 'canary-service-token'
+ADMIN_TOKEN = 'canary-admin-token'
+OAUTH_TOKEN = 'canary-oauth-token'
+BITBUCKET_REPO = {'resource': {'project_key': 'PROJ', 'repo_slug': 'api'}}
+BITBUCKET_WEBHOOK = 'bitbucket_data_center/PROJ/api'
+INTEGRATION_STORES = (
+    'jira_integration_store',
+    'jira_dc_integration_store',
+    'gitlab_webhook_store',
+    'bitbucket_dc_webhook_store',
+    'azure_devops_webhook_store',
+)
+
+
+class _JiraSignIn:
+    """Jira's side of the OAuth sign-in: the token, the sites and the user."""
+
+    def __init__(self, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return None
+
+    async def post(self, url, **kwargs):
+        return self._answer({'access_token': OAUTH_TOKEN})
+
+    async def get(self, url, **kwargs):
+        if 'accessible-resources' in url:
+            return self._answer([{'id': 'cloud-1', 'url': f'https://{JIRA_SITE}'}])
+        return self._answer({'account_id': 'jira-user', 'key': 'jira-user'})
+
+    @staticmethod
+    def _answer(payload):
+        return SimpleNamespace(status_code=200, json=lambda: payload, text='')
+
+
+class _OAuthStates(dict):
+    """The Redis keys under which a save waits for the sign-in at Jira."""
+
+    def setex(self, key, ttl, value):
+        self[key] = value
+        return True
+
+
+@pytest.fixture
+async def integrations(team, monkeypatch, async_session_maker, oauth_v2_login_off):
+    """The team's org with the integration routes, the Owner signed in.
+
+    The routes run on the test database. Only what leaves the server is
+    replaced: Jira, the Git providers, Redis and the key that encrypts the
+    stored credentials. Jira workspaces are saved without OAuth unless a test
+    calls ``use_oauth``.
+    """
+    for module in INTEGRATION_STORES:
+        monkeypatch.setattr(f'storage.{module}.a_session_maker', async_session_maker)
+
+    # A browser that returns from the sign-in at Jira does not send its cookie.
+    session_cookie = SimpleNamespace(sent=True)
+    user_auth = MagicMock(spec=SaasUserAuth)
+    user_auth.get_auth_type.return_value = AuthType.COOKIE
+    user_auth.get_user_id = AsyncMock(side_effect=lambda: str(team.session.user.id))
+    user_auth.get_user_email = AsyncMock(side_effect=lambda: team.session.user.email)
+    user_auth.is_service_account.return_value = False
+    user_auth.get_effective_org_id = AsyncMock(return_value=team.org.id)
+    user_auth.get_target_org_id_for_permission_check = AsyncMock(
+        return_value=team.org.id
+    )
+
+    async def get_user_auth(request):
+        if not session_cookie.sent:
+            raise NoCredentialsError('failed to authenticate')
+        return user_auth
+
+    for module in (
+        'server.services.audit_service',
+        'server.auth.org_context',
+        'server.routes.integration.jira',
+        'server.routes.integration.jira_dc',
+    ):
+        monkeypatch.setattr(f'{module}.get_user_auth', get_user_auth)
+
+    encryption = SimpleNamespace(
+        encrypt_text=lambda value: f'encrypted:{value}',
+        decrypt_text=lambda value: value.removeprefix('encrypted:'),
+    )
+    oauth_states = _OAuthStates()
+    jira_sign_in = SimpleNamespace(
+        AsyncClient=_JiraSignIn, RequestError=httpx.RequestError
+    )
+    for module in (jira, jira_dc):
+        monkeypatch.setattr(module, 'token_manager', encryption)
+        monkeypatch.setattr(module, 'redis_client', oauth_states)
+        monkeypatch.setattr(module, 'httpx', jira_sign_in)
+    monkeypatch.setattr(jira, 'JIRA_ENABLE_OAUTH', False)
+    monkeypatch.setattr(jira, '_resolve_jira_cloud_id', AsyncMock(return_value='c1'))
+    monkeypatch.setattr(jira, '_validate_service_account', AsyncMock())
+    monkeypatch.setattr(jira_dc, 'JIRA_DC_ENABLE_OAUTH', False)
+    monkeypatch.setattr(jira_dc, 'JIRA_DC_BASE_URL', f'https://{JIRA_DC_HOST}')
+    monkeypatch.setattr(jira_dc, 'get_jira_dc_managed_service_account', lambda: None)
+    monkeypatch.setattr(
+        jira_dc, 'get_jira_dc_service_account_config_error', lambda: None
+    )
+    # The webhook that a Jira admin's token installs in Jira Data Center.
+    jira_dc_webhooks = jira_dc.jira_dc_manager
+    monkeypatch.setattr(jira_dc_webhooks, 'register_webhook', AsyncMock())
+    monkeypatch.setattr(
+        jira_dc_webhooks, 'delete_webhook', AsyncMock(return_value=True)
+    )
+
+    def use_oauth():
+        monkeypatch.setattr(jira, 'JIRA_ENABLE_OAUTH', True)
+        monkeypatch.setattr(jira_dc, 'JIRA_DC_ENABLE_OAUTH', True)
+
+    gitlab_api = MagicMock(spec=SaaSGitLabService)
+    gitlab_api.resolve_provider_id = AsyncMock(return_value=None)
+    gitlab_api.check_user_has_admin_access_to_resource = AsyncMock(
+        return_value=(True, None)
+    )
+    monkeypatch.setattr(gitlab, 'GitLabServiceImpl', lambda **kwargs: gitlab_api)
+    monkeypatch.setattr(gitlab, 'verify_webhook_conditions', AsyncMock())
+    monkeypatch.setattr(
+        gitlab, 'install_webhook_on_resource', AsyncMock(return_value=('7', None))
+    )
+
+    bitbucket = AsyncMock()
+    bitbucket.user_has_admin_access.return_value = True
+    bitbucket.check_webhook_exists_on_repository.return_value = (False, None)
+    bitbucket.create_repository_webhook.return_value = '77'
+    monkeypatch.setattr(
+        bitbucket_dc, 'SaaSBitbucketDCService', lambda **kwargs: bitbucket
+    )
+
+    azure = AsyncMock()
+    azure.get_accessible_organizations.return_value = ['Acme']
+    azure.list_service_hook_subscriptions.return_value = []
+    azure.create_pr_comment_service_hook.return_value = {'id': 'pr-hook'}
+    azure.create_work_item_comment_service_hook.return_value = {'id': 'work-hook'}
+    monkeypatch.setattr(azure_devops, 'SaaSAzureDevOpsService', lambda **kwargs: azure)
+    monkeypatch.setattr(azure_devops, 'AZURE_DEVOPS_WEBHOOK_SECRET', WEBHOOK_SECRET)
+
+    app = team.client.app
+    for router in (
+        jira.jira_integration_router,
+        jira_dc.jira_dc_integration_router,
+        gitlab.gitlab_integration_router,
+        bitbucket_dc.bitbucket_dc_integration_router,
+        azure_devops.azure_devops_integration_router,
+    ):
+        app.include_router(router)
+    app.dependency_overrides[reject_service_account] = lambda: None
+
+    team.session_cookie = session_cookie
+    team.oauth_states = oauth_states
+    team.use_oauth = use_oauth
+    team.jira_dc_webhooks = jira_dc_webhooks
+    team.azure = azure
+    return team
+
+
+def _save_workspace(integrations, product='jira', **changes):
+    """Save a Jira workspace's settings, as the configure form sends them."""
+    base, workspace, _ = JIRA_PRODUCTS[product]
+    body = {
+        'workspace_name': workspace,
+        'webhook_secret': WEBHOOK_SECRET,
+        'svc_acc_email': 'bot@acme.org',
+        'svc_acc_api_key': SERVICE_TOKEN,
+        'is_active': True,
+    } | changes
+    response = integrations.client.post(f'{base}/workspaces', json=body)
+    assert response.status_code == 200, response.text
+
+
+def _return_from_jira(integrations, product):
+    """Finish the save that waits for the sign-in at Jira, with no session cookie."""
+    integrations.session_cookie.sent = False
+    try:
+        return integrations.client.get(
+            f'{JIRA_PRODUCTS[product][0]}/callback',
+            params={'code': 'code', 'state': list(integrations.oauth_states)[-1]},
+            follow_redirects=False,
+        )
+    finally:
+        integrations.session_cookie.sent = True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('product', ['jira', 'jira-dc'])
+async def test_linking_a_jira_workspace_records_who_did_it_and_from_where(
+    integrations, product
+):
+    # Arrange
+    base, workspace, target_type = JIRA_PRODUCTS[product]
+
+    # Act
+    _save_workspace(integrations, product)
+
+    # Assert
+    link = integrations.client.get(f'{base}/workspaces/link').json()
+    (event,) = _events(integrations)
+    del event['event_id'], event['occurred_at'], event['request_id']
+    assert event == {
+        'action': 'integration.workspace.linked',
+        'category': 'integration',
+        'outcome': 'success',
+        'actor_type': 'user',
+        'actor_user_id': str(integrations.owner.id),
+        'actor_email': 'olivia@acme.org',
+        'actor_role': 'owner',
+        'auth_method': 'session',
+        'target_type': target_type,
+        'target_id': str(link['workspace']['id']),
+        'target_name': workspace,
+        'changes': [
+            {'field': 'status', 'old': None, 'new': 'active'},
+            {'field': 'svc_acc_email', 'old': None, 'new': 'bot@acme.org'},
+        ],
+        'metadata': {},
+        'ip': 'testclient',
+        'user_agent': 'audit-test/1.0',
+        'source': 'app',
+    }
+
+
+@pytest.mark.asyncio
+async def test_changing_a_jira_workspace_records_what_changed(integrations):
+    # Arrange
+    _save_workspace(integrations)
+
+    # Act: another service account with its token, and the integration paused.
+    _save_workspace(
+        integrations,
+        webhook_secret=None,
+        svc_acc_email='bot2@acme.org',
+        svc_acc_api_key='canary-new-token',
+        is_active=False,
+    )
+
+    # Assert: the token is named, not shown.
+    event = _events(integrations)[0]
+    assert event['action'] == 'integration.workspace.updated'
+    assert event['target_name'] == JIRA_SITE
+    assert event['changes'] == [
+        {'field': 'status', 'old': 'active', 'new': 'inactive'},
+        {'field': 'svc_acc_email', 'old': 'bot@acme.org', 'new': 'bot2@acme.org'},
+        {'field': 'svc_acc_api_key'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_saving_a_jira_workspace_unchanged_records_nothing(integrations):
+    # Arrange
+    _save_workspace(integrations)
+
+    # Act: the form leaves the stored credentials blank.
+    _save_workspace(integrations, webhook_secret=None, svc_acc_api_key=None)
+
+    # Assert
+    assert _actions(integrations) == ['integration.workspace.linked']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('product', ['jira', 'jira-dc'])
+async def test_unlinking_a_jira_workspace_is_recorded(integrations, product):
+    # Arrange
+    base, workspace, target_type = JIRA_PRODUCTS[product]
+    _save_workspace(integrations, product)
+
+    # Act
+    response = integrations.client.post(f'{base}/workspaces/unlink')
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(integrations)[0]
+    assert event['action'] == 'integration.workspace.unlinked'
+    assert (event['target_type'], event['target_name']) == (target_type, workspace)
+    assert event['changes'] == []
+
+
+@pytest.mark.asyncio
+async def test_a_member_linking_their_own_jira_account_records_nothing(integrations):
+    # Arrange
+    _save_workspace(integrations)
+    integrations.session.user = integrations.member
+
+    # Act
+    linked = integrations.client.post(
+        '/integration/jira/workspaces/link', json={'workspace_name': JIRA_SITE}
+    )
+    unlinked = integrations.client.post('/integration/jira/workspaces/unlink')
+
+    # Assert
+    integrations.session.user = integrations.owner
+    assert (linked.status_code, unlinked.status_code) == (200, 200)
+    assert _actions(integrations) == ['integration.workspace.linked']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('product', ['jira', 'jira-dc'])
+async def test_a_workspace_saved_after_the_sign_in_at_jira_names_who_started_it(
+    integrations, product
+):
+    # Arrange: the save itself only starts the sign-in at Jira.
+    integrations.use_oauth()
+    _save_workspace(integrations, product)
+
+    # Act: the browser comes back without its session cookie.
+    response = _return_from_jira(integrations, product)
+
+    # Assert
+    assert response.status_code == 302, response.text
+    (event,) = _events(integrations)
+    assert event['action'] == 'integration.workspace.linked'
+    assert event['target_name'] == JIRA_PRODUCTS[product][1]
+    assert (event['actor_email'], event['actor_role']) == ('olivia@acme.org', 'owner')
+    assert event['auth_method'] is None
+
+
+@pytest.mark.asyncio
+async def test_a_webhook_installed_in_jira_data_center_is_named_on_the_event(
+    integrations,
+):
+    # Act: the save installs the webhook with a Jira admin's token.
+    _save_workspace(integrations, 'jira-dc', admin_api_key=ADMIN_TOKEN)
+
+    # Assert
+    (event,) = _events(integrations)
+    assert event['action'] == 'integration.workspace.linked'
+    assert {'field': 'webhook', 'old': None, 'new': 'installed'} in event['changes']
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_whose_jira_webhook_cannot_be_installed_is_recorded_inactive(
+    integrations,
+):
+    # Arrange
+    integrations.jira_dc_webhooks.register_webhook.side_effect = RuntimeError
+
+    # Act
+    _save_workspace(integrations, 'jira-dc', admin_api_key=ADMIN_TOKEN)
+
+    # Assert: the event shows the status that was stored, not the one asked for.
+    (event,) = _events(integrations)
+    assert event['changes'] == [
+        {'field': 'status', 'old': None, 'new': 'inactive'},
+        {'field': 'svc_acc_email', 'old': None, 'new': 'bot@acme.org'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_jira_data_center_workspace_stored_before_its_save_fails_is_recorded(
+    integrations,
+):
+    # Arrange: the Owner's own Jira link is to another workspace.
+    _save_workspace(integrations, 'jira-dc')
+
+    # Act: the second workspace is stored, then the Owner's link to it is refused.
+    response = integrations.client.post(
+        '/integration/jira-dc/workspaces',
+        json={
+            'workspace_name': 'jira2.acme.org',
+            'webhook_secret': WEBHOOK_SECRET,
+            'svc_acc_email': 'bot@acme.org',
+            'svc_acc_api_key': SERVICE_TOKEN,
+            'is_active': True,
+        },
+    )
+
+    # Assert
+    assert response.status_code == 400, response.text
+    assert [(e['action'], e['target_name']) for e in _events(integrations)] == [
+        ('integration.workspace.linked', 'jira2.acme.org'),
+        ('integration.workspace.linked', JIRA_DC_HOST),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pausing_a_jira_data_center_workspace_records_the_old_and_new_status(
+    integrations,
+):
+    # Arrange
+    _save_workspace(integrations, 'jira-dc')
+
+    # Act
+    response = integrations.client.post(
+        '/integration/jira-dc/workspaces/status',
+        json={'workspace_name': JIRA_DC_HOST, 'is_active': False},
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(integrations)[0]
+    assert event['action'] == 'integration.workspace.updated'
+    assert event['changes'] == [{'field': 'status', 'old': 'active', 'new': 'inactive'}]
+
+
+@pytest.mark.asyncio
+async def test_a_webhook_removed_from_jira_data_center_is_named_on_the_event(
+    integrations,
+):
+    # Arrange
+    _save_workspace(integrations, 'jira-dc')
+
+    # Act: the unlink removes the webhook with a Jira admin's token.
+    integrations.client.post(
+        '/integration/jira-dc/workspaces/unlink', json={'admin_api_key': ADMIN_TOKEN}
+    )
+
+    # Assert
+    event = _events(integrations)[0]
+    assert event['action'] == 'integration.workspace.unlinked'
+    assert event['changes'] == [{'field': 'webhook', 'old': None, 'new': 'removed'}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('path', 'call', 'target'),
+    [
+        (
+            '/integration/gitlab/reinstall-webhook',
+            {'json': {'resource': {'type': 'project', 'id': '123'}}},
+            'gitlab/project/123',
+        ),
+        (
+            '/integration/azure-devops/reinstall-webhook',
+            {'params': {'organization': 'acme'}},
+            'azure_devops/Acme',
+        ),
+        (
+            '/integration/bitbucket-dc/enroll-webhook',
+            {'json': BITBUCKET_REPO},
+            BITBUCKET_WEBHOOK,
+        ),
+        (
+            '/integration/bitbucket-dc/reinstall-webhook',
+            {'json': BITBUCKET_REPO},
+            BITBUCKET_WEBHOOK,
+        ),
+    ],
+)
+async def test_installing_a_git_provider_webhook_is_recorded(
+    integrations, path, call, target
+):
+    # Act
+    response = integrations.client.post(path, **call)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(integrations)
+    assert event['action'] == 'integration.webhook.installed'
+    assert (event['target_type'], event['target_id'], event['target_name']) == (
+        'integration_webhook',
+        target,
+        target,
+    )
+    assert (event['actor_email'], event['ip']) == ('olivia@acme.org', 'testclient')
+    assert event['changes'] == []
+
+
+@pytest.mark.asyncio
+async def test_saving_a_bitbucket_data_center_webhook_id_is_recorded(integrations):
+    # Arrange
+    integrations.client.post(
+        '/integration/bitbucket-dc/enroll-webhook', json=BITBUCKET_REPO
+    )
+
+    # Act
+    response = integrations.client.patch(
+        '/integration/bitbucket-dc/webhook-id',
+        json=BITBUCKET_REPO | {'webhook_id': '42'},
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(integrations)[0]
+    assert event['action'] == 'integration.webhook.updated'
+    assert event['target_name'] == BITBUCKET_WEBHOOK
+    assert event['changes'] == [{'field': 'webhook_id'}]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_bitbucket_data_center_webhook_is_recorded(integrations):
+    # Arrange
+    integrations.client.post(
+        '/integration/bitbucket-dc/enroll-webhook', json=BITBUCKET_REPO
+    )
+
+    # Act
+    response = integrations.client.post(
+        '/integration/bitbucket-dc/uninstall-webhook', json=BITBUCKET_REPO
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    event = _events(integrations)[0]
+    assert event['action'] == 'integration.webhook.removed'
+    assert event['target_name'] == BITBUCKET_WEBHOOK
+
+
+@pytest.mark.asyncio
+async def test_removing_an_azure_devops_webhook_is_recorded(integrations):
+    # Arrange: the organization has the hook that OpenHands installs.
+    integrations.azure.list_service_hook_subscriptions.return_value = [
+        {
+            'id': 'pr-hook',
+            'eventType': azure_devops.AZURE_DEVOPS_PR_COMMENT_EVENT,
+            'consumerInputs': {'url': azure_devops.azure_devops_webhook_url()},
+        }
+    ]
+
+    # Act
+    response = integrations.client.post(
+        '/integration/azure-devops/uninstall-webhook', params={'organization': 'acme'}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = _events(integrations)
+    assert event['action'] == 'integration.webhook.removed'
+    assert event['target_name'] == 'azure_devops/Acme'
+
+
+@pytest.mark.asyncio
+async def test_azure_devops_hooks_deleted_before_a_failure_are_recorded(
+    integrations,
+):
+    # Arrange: two hooks, and Azure fails to delete the second.
+    webhook_url = azure_devops.azure_devops_webhook_url()
+    integrations.azure.list_service_hook_subscriptions.return_value = [
+        {
+            'id': 'pr-hook',
+            'eventType': azure_devops.AZURE_DEVOPS_PR_COMMENT_EVENT,
+            'consumerInputs': {'url': webhook_url},
+        },
+        {
+            'id': 'work-hook',
+            'eventType': azure_devops.AZURE_DEVOPS_WORK_ITEM_COMMENT_EVENT,
+            'consumerInputs': {'url': webhook_url},
+        },
+    ]
+    integrations.azure.delete_service_hook_subscription.side_effect = [
+        None,
+        RuntimeError('Azure DevOps is unavailable'),
+    ]
+
+    # Act
+    response = integrations.client.post(
+        '/integration/azure-devops/uninstall-webhook', params={'organization': 'acme'}
+    )
+
+    # Assert
+    assert response.status_code == 500, response.text
+    (event,) = _events(integrations)
+    assert event['action'] == 'integration.webhook.removed'
+    assert event['target_name'] == 'azure_devops/Acme'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('path', 'call'),
+    [
+        ('/integration/bitbucket-dc/uninstall-webhook', {'json': BITBUCKET_REPO}),
+        (
+            '/integration/azure-devops/uninstall-webhook',
+            {'params': {'organization': 'acme'}},
+        ),
+    ],
+)
+async def test_removing_a_webhook_that_is_not_installed_records_nothing(
+    integrations, path, call
+):
+    # Act
+    response = integrations.client.post(path, **call)
+
+    # Assert
+    assert response.status_code == 200, response.text
+    assert _events(integrations) == []
+
+
+@pytest.mark.asyncio
+async def test_integration_credentials_are_never_recorded(integrations, audit_stream):
+    # Arrange
+    audit_stream.set_level(logging.DEBUG)
+    integrations.use_oauth()
+
+    # Act: a workspace linked through the sign-in at Jira with its webhook
+    # installed, new credentials saved for it, and a Bitbucket secret generated.
+    _save_workspace(integrations, 'jira-dc', admin_api_key=ADMIN_TOKEN)
+    _return_from_jira(integrations, 'jira-dc')
+    _save_workspace(
+        integrations,
+        'jira-dc',
+        webhook_secret='canary-new-secret',
+        svc_acc_api_key='canary-new-token',
+    )
+    _return_from_jira(integrations, 'jira-dc')
+    bitbucket_secret = integrations.client.post(
+        '/integration/bitbucket-dc/enroll-webhook', json=BITBUCKET_REPO
+    ).json()['webhook_secret']
+
+    # Assert: the table, the API and the log stream each hold the events, and
+    # none of them holds a secret, a token or a key.
+    async with integrations.session_maker() as session:
+        rows = await session.scalars(
+            text('SELECT row_to_json(event)::text FROM audit_event event')
+        )
+        stored = ''.join(rows)
+    listed = json.dumps(_events(integrations))
+    logged = json.dumps([vars(line) for line in audit_stream.records], default=str)
+    for recorded in (stored, listed, logged):
+        for action in (
+            'integration.workspace.linked',
+            'integration.workspace.updated',
+            'integration.webhook.installed',
+        ):
+            assert action in recorded
+        for credential in (
+            WEBHOOK_SECRET,
+            SERVICE_TOKEN,
+            ADMIN_TOKEN,
+            OAUTH_TOKEN,
+            'canary-new-secret',
+            'canary-new-token',
+            bitbucket_secret,
+        ):
+            assert credential not in recorded
