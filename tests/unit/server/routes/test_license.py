@@ -444,6 +444,87 @@ async def test_only_a_super_admin_can_save_or_read_the_license(license_app):
     assert shown.status_code == 403
 
 
+@pytest.fixture
+def audit_log():
+    """What the license routes record in the audit log."""
+    with patch(
+        'server.routes.license.record_audit_event', new_callable=AsyncMock
+    ) as recorder:
+        yield recorder
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_saving_a_license_key_is_recorded_without_the_key(license_app, audit_log):
+    # Act
+    async with _client(license_app) as client:
+        saved = await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+    # Assert: an instance-wide event that names what was saved, never the key.
+    assert saved.status_code == 200
+    event = audit_log.await_args.kwargs
+    assert (event['action'], event['org_id'], event['user_id']) == (
+        'instance.license.saved',
+        None,
+        'user-1',
+    )
+    assert event['changes'] == [
+        {'field': 'kind', 'old': None, 'new': 'key'},
+        {'field': 'license_key'},
+    ]
+    assert 'ohe_lic_' not in str(audit_log.await_args)
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_replacing_a_key_with_an_offline_license_records_the_old_and_new_kind(
+    license_app, signer, audit_log
+):
+    # Arrange
+    offline_license = json.dumps(signer.sign(offline_payload()))
+    async with _client(license_app) as client:
+        await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+        # Act
+        saved = await client.put(
+            '/api/license', json={'offline_license': offline_license}
+        )
+
+    # Assert
+    assert saved.status_code == 200
+    assert audit_log.await_args.kwargs['changes'] == [
+        {'field': 'kind', 'old': 'key', 'new': 'offline'},
+        {'field': 'offline_license'},
+    ]
+    assert offline_license not in str(audit_log.await_args)
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_a_saved_license_that_cannot_be_read_does_not_block_a_new_one(
+    license_app, audit_log, monkeypatch
+):
+    # Arrange: the saved license cannot be read once, as when its encryption
+    # key has changed.
+    read_license = InstanceSettingsStore.get_license
+    failures = [RuntimeError('cannot decrypt')]
+
+    async def get_license():
+        if failures:
+            raise failures.pop()
+        return await read_license()
+
+    monkeypatch.setattr(InstanceSettingsStore, 'get_license', get_license)
+
+    # Act
+    async with _client(license_app) as client:
+        saved = await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+    # Assert
+    assert saved.status_code == 200
+    assert _identity(saved.json())['kind'] == 'key'
+    audit_log.assert_awaited_once()
+    # No old kind: an empty one would read as an install with no license.
+    assert audit_log.await_args.kwargs['changes'] == [{'field': 'license_key'}]
+
+
 @pytest.mark.usefixtures('super_admin')
 @pytest.mark.parametrize(
     ('enforcement_enabled', 'state_without_a_license', 'state_with_a_license'),

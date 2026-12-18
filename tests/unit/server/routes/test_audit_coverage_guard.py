@@ -9,8 +9,6 @@ The lists only declare coverage. That a route really records its action is
 tested where the route is tested.
 """
 
-import json
-
 from server.services.audit_service import (
     API_KEY_CREATED,
     API_KEY_DELETED,
@@ -18,13 +16,27 @@ from server.services.audit_service import (
     AUTH_LOGIN_SUCCEEDED,
     AUTH_LOGOUT,
     AUTH_PASSWORD_SET,
+    AUTH_PROVIDER_CREATED,
+    AUTH_PROVIDER_DELETED,
+    AUTH_PROVIDER_UPDATED,
+    AUTH_PROVIDER_USER_LINK_UPDATED,
+    FEATURE_FLAG_CREATED,
+    FEATURE_FLAG_DELETED,
+    FEATURE_FLAG_RULE_ADDED,
+    FEATURE_FLAG_RULE_REMOVED,
+    FEATURE_FLAG_UPDATED,
+    INSTANCE_SETTINGS_UPDATED,
     INTEGRATION_WEBHOOK_INSTALLED,
     INTEGRATION_WEBHOOK_REMOVED,
     INTEGRATION_WEBHOOK_UPDATED,
     INTEGRATION_WORKSPACE_LINKED,
     INTEGRATION_WORKSPACE_UNLINKED,
     INTEGRATION_WORKSPACE_UPDATED,
+    LICENSE_SAVED,
     LLM_KEY_ROTATED,
+    MODEL_CREATED,
+    MODEL_DELETED,
+    MODEL_UPDATED,
     ORG_BUDGET_OVERRIDE_REMOVED,
     ORG_BUDGET_OVERRIDE_SET,
     ORG_BUDGET_UPDATED,
@@ -34,6 +46,7 @@ from server.services.audit_service import (
     ORG_GIT_CLAIM_REMOVED,
     ORG_INVITATION_ACCEPTED,
     ORG_INVITATION_REVOKED,
+    ORG_MEMBER_ADDED,
     ORG_MEMBER_INVITED,
     ORG_MEMBER_JOINED,
     ORG_MEMBER_REMOVED,
@@ -42,10 +55,15 @@ from server.services.audit_service import (
     ORG_SECRET_DELETED,
     ORG_SECRET_UPDATED,
     ORG_SECRET_VALUE_REPLACED,
+    ORG_STATUS_CHANGED,
     ORG_UPDATED,
     PROXY_ALLOWLIST_CREATED,
     PROXY_ALLOWLIST_DELETED,
     PROXY_ALLOWLIST_UPDATED,
+    SANDBOX_SPEC_ACCESS_UPDATED,
+    SANDBOX_SPEC_CREATED,
+    SANDBOX_SPEC_DELETED,
+    SANDBOX_SPEC_UPDATED,
     SERVICE_ACCOUNT_CREATED,
     SERVICE_ACCOUNT_DELETED,
     SERVICE_ACCOUNT_DISABLED,
@@ -55,7 +73,15 @@ from server.services.audit_service import (
     SERVICE_ACCOUNT_RENAMED,
     SERVICE_ACCOUNT_SECRET_DELETED,
     SERVICE_ACCOUNT_SECRET_SET,
+    SUPER_ADMIN_GRANTED,
+    SUPER_ADMIN_REVOKED,
+    USER_CREATED,
+    USER_DELETED,
+    USER_DISABLED,
+    USER_ENABLED,
     USER_PROVISIONED,
+    USER_SIGNUP_LINK_CREATED,
+    USER_UPDATED,
 )
 from tests.unit.server.routes.test_service_account_guard import _scan_saas_routes
 
@@ -147,6 +173,62 @@ AUDITED: dict[tuple[str, str], str] = {
     ('POST', '/saml/{provider_id}/acs'): AUTH_LOGIN_SUCCEEDED,
     ('POST', '/api/logout'): AUTH_LOGOUT,
     ('POST', '/api/idp/password'): AUTH_PASSWORD_SET,
+    ('POST', '/oauth/idp/signup'): USER_CREATED,
+    ('POST', '/api/idp/password-users'): USER_CREATED,
+    ('POST', '/api/idp/signup-links'): USER_SIGNUP_LINK_CREATED,
+    ('POST', '/api/admin/super-admins'): SUPER_ADMIN_GRANTED,
+    ('DELETE', '/api/admin/super-admins/{user_id}'): SUPER_ADMIN_REVOKED,
+    ('DELETE', '/api/admin/users/{user_id}'): USER_DELETED,
+    ('POST', '/api/admin/users/{user_id}/disable'): USER_DISABLED,
+    ('POST', '/api/admin/users/{user_id}/enable'): USER_ENABLED,
+    ('PATCH', '/api/admin/directory/users/{user_id}'): USER_DISABLED,
+    ('DELETE', '/api/admin/directory/users/{user_id}'): USER_DELETED,
+    ('POST', '/api/admin/directory/users/{user_id}/groups'): ORG_MEMBER_ADDED,
+    ('PATCH', '/api/admin/organizations/{org_id}'): ORG_STATUS_CHANGED,
+    ('DELETE', '/api/admin/organizations/{org_id}'): ORG_DELETED,
+    ('PATCH', '/api/admin/instance-settings'): INSTANCE_SETTINGS_UPDATED,
+    ('PATCH', '/api/admin/operational-settings'): INSTANCE_SETTINGS_UPDATED,
+    ('POST', '/api/admin/oauth-providers'): AUTH_PROVIDER_CREATED,
+    ('PATCH', '/api/admin/oauth-providers/{provider_id}'): AUTH_PROVIDER_UPDATED,
+    ('DELETE', '/api/admin/oauth-providers/{provider_id}'): AUTH_PROVIDER_DELETED,
+    (
+        'PATCH',
+        '/api/admin/oauth-providers/{provider_id}/users/{link_id}',
+    ): AUTH_PROVIDER_USER_LINK_UPDATED,
+    ('PUT', '/api/license'): LICENSE_SAVED,
+    ('POST', '/api/admin/feature-flags'): FEATURE_FLAG_CREATED,
+    ('PATCH', '/api/admin/feature-flags/{key}'): FEATURE_FLAG_UPDATED,
+    ('DELETE', '/api/admin/feature-flags/{key}'): FEATURE_FLAG_DELETED,
+    ('POST', '/api/admin/feature-flags/{key}/rules'): FEATURE_FLAG_RULE_ADDED,
+    (
+        'DELETE',
+        '/api/admin/feature-flags/{key}/rules/{rule_id}',
+    ): FEATURE_FLAG_RULE_REMOVED,
+    ('DELETE', '/api/admin/organizations/{org_id}/sandbox-access'): ORG_UPDATED,
+    ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): ORG_UPDATED,
+    ('PUT', '/api/admin/quota/users/{user_id}/quota'): USER_UPDATED,
+    ('POST', '/api/admin/quota/requests/{request_id}/approve'): USER_UPDATED,
+    (
+        'PUT',
+        '/api/admin/gitlab-relay/organizations/{org_id}',
+    ): FEATURE_FLAG_RULE_ADDED,
+    (
+        'DELETE',
+        '/api/admin/gitlab-relay/organizations/{org_id}',
+    ): FEATURE_FLAG_RULE_REMOVED,
+    ('POST', '/api/admin/warm-runtimes'): SANDBOX_SPEC_CREATED,
+    ('PUT', '/api/admin/warm-runtimes/{name}'): SANDBOX_SPEC_UPDATED,
+    ('DELETE', '/api/admin/warm-runtimes/{name}'): SANDBOX_SPEC_DELETED,
+    ('PUT', '/api/admin/warm-runtimes/{name}/access'): SANDBOX_SPEC_ACCESS_UPDATED,
+    ('POST', '/api/admin/models'): MODEL_CREATED,
+    ('PUT', '/api/admin/models/{provider}/{model_name:path}'): MODEL_UPDATED,
+    ('DELETE', '/api/admin/models/{provider}/{model_name:path}'): MODEL_DELETED,
+    ('POST', '/api/admin/verified-models'): MODEL_CREATED,
+    ('PUT', '/api/admin/verified-models/{provider}/{model_name:path}'): MODEL_UPDATED,
+    (
+        'DELETE',
+        '/api/admin/verified-models/{provider}/{model_name:path}',
+    ): MODEL_DELETED,
     ('POST', '/integration/jira/workspaces'): INTEGRATION_WORKSPACE_LINKED,
     ('POST', '/integration/jira/workspaces/unlink'): INTEGRATION_WORKSPACE_UNLINKED,
     ('POST', '/integration/jira-dc/workspaces'): INTEGRATION_WORKSPACE_LINKED,
@@ -176,7 +258,6 @@ AUDITED: dict[tuple[str, str], str] = {
 # Not recorded yet. The ticket in the reason adds the events, and that change
 # moves its routes from EXEMPT to AUDITED.
 _PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
-_PHASE_6 = 'not recorded yet: instance admin events (OHE-4409)'
 
 # Never recorded: outside what the audit log covers (OHE-4287, "Not in scope").
 _CONVERSATION = 'conversation, sandbox and agent activity is out of scope'
@@ -229,49 +310,6 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('DELETE', '/api/agent-profiles/{profile_id}/org-default'): _PHASE_5,
     ('POST', '/api/billing/create-checkout-session'): _PHASE_5,
     ('POST', '/api/billing/create-customer-setup-session'): _PHASE_5,
-    ('POST', '/oauth/idp/signup'): _PHASE_6,
-    ('POST', '/api/idp/password-users'): _PHASE_6,
-    ('POST', '/api/idp/signup-links'): _PHASE_6,
-    ('POST', '/api/admin/super-admins'): _PHASE_6,
-    ('DELETE', '/api/admin/super-admins/{user_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/users/{user_id}'): _PHASE_6,
-    ('POST', '/api/admin/users/{user_id}/disable'): _PHASE_6,
-    ('POST', '/api/admin/users/{user_id}/enable'): _PHASE_6,
-    ('PATCH', '/api/admin/directory/users/{user_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/directory/users/{user_id}'): _PHASE_6,
-    ('POST', '/api/admin/directory/users/{user_id}/groups'): _PHASE_6,
-    ('PATCH', '/api/admin/organizations/{org_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/organizations/{org_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/organizations/{org_id}/sandbox-access'): _PHASE_6,
-    ('PATCH', '/api/admin/instance-settings'): _PHASE_6,
-    ('PATCH', '/api/admin/operational-settings'): _PHASE_6,
-    ('PATCH', '/api/admin/setup-state'): _PHASE_6,
-    ('POST', '/api/admin/oauth-providers'): _PHASE_6,
-    ('PATCH', '/api/admin/oauth-providers/{provider_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/oauth-providers/{provider_id}'): _PHASE_6,
-    ('PATCH', '/api/admin/oauth-providers/{provider_id}/users/{link_id}'): _PHASE_6,
-    ('PUT', '/api/license'): _PHASE_6,
-    ('POST', '/api/admin/feature-flags'): _PHASE_6,
-    ('PATCH', '/api/admin/feature-flags/{key}'): _PHASE_6,
-    ('DELETE', '/api/admin/feature-flags/{key}'): _PHASE_6,
-    ('POST', '/api/admin/feature-flags/{key}/rules'): _PHASE_6,
-    ('DELETE', '/api/admin/feature-flags/{key}/rules/{rule_id}'): _PHASE_6,
-    ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): _PHASE_6,
-    ('PUT', '/api/admin/quota/users/{user_id}/quota'): _PHASE_6,
-    ('POST', '/api/admin/quota/requests/{request_id}/approve'): _PHASE_6,
-    ('POST', '/api/admin/quota/requests/{request_id}/reject'): _PHASE_6,
-    ('PUT', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
-    ('POST', '/api/admin/warm-runtimes'): _PHASE_6,
-    ('PUT', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
-    ('DELETE', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
-    ('PUT', '/api/admin/warm-runtimes/{name}/access'): _PHASE_6,
-    ('POST', '/api/admin/models'): _PHASE_6,
-    ('PUT', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
-    ('DELETE', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
-    ('POST', '/api/admin/verified-models'): _PHASE_6,
-    ('PUT', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
-    ('DELETE', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
     ('POST', '/api/v1/app-conversations'): _CONVERSATION,
     ('POST', '/api/v1/app-conversations/stream-start'): _CONVERSATION,
     ('PATCH', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
@@ -435,27 +473,21 @@ EXEMPT: dict[tuple[str, str], str] = {
         'POST',
         '/api/secret-proxy/api/v1/proxy/sync',
     ): 'config sync for the secret proxy, with its own token; changes nothing',
+    (
+        'PATCH',
+        '/api/admin/setup-state',
+    ): 'wizard and setup guide progress of the first Super Admin; not a setting',
     ('POST', '/api/analytics/events'): 'records a frontend analytics event',
     ('POST', '/api/quota/increase-request'): 'answers 410 Gone',
-}
-
-# ``saas_server`` mounts these routers only when their setting is on. The scan
-# turns each one on, so their routes are checked too.
-_GATED_ROUTERS = {
-    'ENABLE_SUPER_ADMIN': 'true',
-    'USER_PROVISIONING_ENABLED': 'true',
-    'SECRET_PROXY_ENABLED': 'true',
-    'SECRET_PROXY_CONTROL_TOKEN': 'x',
-    'GITHUB_PROXY_ENDPOINTS': 'true',
-    'OPENHANDS_EXTERNAL_MCP_CLIENTS': json.dumps(
-        [{'client_id': 'x', 'name': 'x', 'redirect_uris': ['https://example.com']}]
-    ),
-    'OPENHANDS_EXTERNAL_MCP_BASE_URL': 'https://example.com/external-mcp',
+    (
+        'POST',
+        '/api/admin/quota/requests/{request_id}/reject',
+    ): 'closes a quota increase request; changes no limit or setting',
 }
 
 
 def test_every_mutating_route_is_audited_or_exempt(tmp_path):
-    rows = _scan_saas_routes(tmp_path, **_GATED_ROUTERS)
+    rows = _scan_saas_routes(tmp_path)
     routes = {(row['method'], row['path']) for row in rows}
     assert len(routes) > 100  # the scan found the real app
 

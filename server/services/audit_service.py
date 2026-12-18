@@ -24,7 +24,7 @@ the request body.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -73,6 +73,18 @@ TARGET_ORG_BUDGET = 'org_budget'
 TARGET_ORG_BUDGET_OVERRIDE = 'org_budget_override'
 CATEGORY_AUTH = 'auth'
 TARGET_USER = 'user'
+CATEGORY_USER = 'user'
+TARGET_SIGNUP_LINK = 'signup_link'
+CATEGORY_AUTH_PROVIDER = 'auth_provider'
+TARGET_AUTH_PROVIDER = 'auth_provider'
+TARGET_AUTH_PROVIDER_USER_LINK = 'auth_provider_user_link'
+TARGET_LICENSE = 'license'
+CATEGORY_FEATURE_FLAG = 'feature_flag'
+TARGET_FEATURE_FLAG = 'feature_flag'
+CATEGORY_SANDBOX_SPEC = 'sandbox_spec'
+TARGET_SANDBOX_SPEC = 'sandbox_spec'
+CATEGORY_MODEL = 'model'
+TARGET_MODEL = 'model'
 CATEGORY_INTEGRATION = 'integration'
 TARGET_JIRA_WORKSPACE = 'jira_workspace'
 TARGET_JIRA_DC_WORKSPACE = 'jira_dc_workspace'
@@ -126,6 +138,43 @@ AUTH_LOGIN_FAILED = 'auth.login.failed'
 AUTH_LOGOUT = 'auth.logout'
 AUTH_PASSWORD_SET = 'auth.password.set'
 
+USER_CREATED = 'user.created'
+USER_UPDATED = 'user.updated'
+USER_ENABLED = 'user.enabled'
+USER_DISABLED = 'user.disabled'
+USER_DELETED = 'user.deleted'
+USER_SIGNUP_LINK_CREATED = 'user.signup_link.created'
+
+SUPER_ADMIN_GRANTED = 'instance.super_admin.granted'
+SUPER_ADMIN_REVOKED = 'instance.super_admin.revoked'
+
+ORG_STATUS_CHANGED = 'org.status_changed'
+ORG_MEMBER_ADDED = 'org.member.added'
+ORG_MEMBER_STATUS_CHANGED = 'org.member.status_changed'
+
+AUTH_PROVIDER_CREATED = 'instance.auth_provider.created'
+AUTH_PROVIDER_UPDATED = 'instance.auth_provider.updated'
+AUTH_PROVIDER_DELETED = 'instance.auth_provider.deleted'
+AUTH_PROVIDER_USER_LINK_UPDATED = 'instance.auth_provider.user_link.updated'
+
+LICENSE_SAVED = 'instance.license.saved'
+INSTANCE_SETTINGS_UPDATED = 'instance.settings.updated'
+
+FEATURE_FLAG_CREATED = 'instance.feature_flag.created'
+FEATURE_FLAG_UPDATED = 'instance.feature_flag.updated'
+FEATURE_FLAG_DELETED = 'instance.feature_flag.deleted'
+FEATURE_FLAG_RULE_ADDED = 'instance.feature_flag.rule.added'
+FEATURE_FLAG_RULE_REMOVED = 'instance.feature_flag.rule.removed'
+
+SANDBOX_SPEC_CREATED = 'instance.sandbox_spec.created'
+SANDBOX_SPEC_UPDATED = 'instance.sandbox_spec.updated'
+SANDBOX_SPEC_DELETED = 'instance.sandbox_spec.deleted'
+SANDBOX_SPEC_ACCESS_UPDATED = 'instance.sandbox_spec.access.updated'
+
+MODEL_CREATED = 'instance.model.created'
+MODEL_UPDATED = 'instance.model.updated'
+MODEL_DELETED = 'instance.model.deleted'
+
 INTEGRATION_WORKSPACE_LINKED = 'integration.workspace.linked'
 INTEGRATION_WORKSPACE_UPDATED = 'integration.workspace.updated'
 INTEGRATION_WORKSPACE_UNLINKED = 'integration.workspace.unlinked'
@@ -140,12 +189,22 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
     TARGET_PROXY_ALLOWLIST_ENTRY: frozenset(
         {'purpose', 'scheme', 'host_pattern', 'port', 'path_prefix', 'enabled'}
     ),
-    TARGET_INSTANCE_SETTING: frozenset({'audit_log_retention_days'}),
+    TARGET_INSTANCE_SETTING: frozenset(
+        {
+            'audit_log_retention_days',
+            'company_name',
+            'max_run_duration',
+            'default_run_duration',
+            'concurrent_sandboxes',
+            'daily_sandbox_quota',
+            'allow_public_skills',
+        }
+    ),
     TARGET_API_KEY: frozenset({'token_role', 'expires_at'}),
     TARGET_SERVICE_ACCOUNT: frozenset(
         {'name', 'provider', 'host', 'github_app_id', 'github_installation_id'}
     ),
-    TARGET_ORG_MEMBER: frozenset({'role'}),
+    TARGET_ORG_MEMBER: frozenset({'role', 'status'}),
     TARGET_ORG_INVITATION: frozenset({'role'}),
     TARGET_ORG: frozenset(
         {
@@ -153,6 +212,7 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'contact_name',
             'contact_email',
             'owner',
+            'status',
             'agent_settings.llm.model',
             'conversation_settings.confirmation_mode',
             'conversation_settings.security_analyzer',
@@ -164,6 +224,7 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'enable_shared_conversation_discovery',
             'max_budget_per_task',
             'conversation_expiration',
+            'daily_sandbox_limit',
         }
     ),
     TARGET_ORG_BUDGET: frozenset(
@@ -177,6 +238,75 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
         }
     ),
     TARGET_ORG_BUDGET_OVERRIDE: frozenset({'monthly_limit', 'is_disabled'}),
+    TARGET_SIGNUP_LINK: frozenset({'role', 'expires_at'}),
+    # A provider's secrets, certificates, icon and mappings are not listed.
+    TARGET_AUTH_PROVIDER: frozenset(
+        {
+            'title',
+            'kind',
+            'is_idp',
+            'color',
+            'enabled',
+            'allow_registration',
+            'allow_match_by_email',
+            'details.provider_type',
+            'details.client_id',
+            'details.authorization_url',
+            'details.token_url',
+            'details.userinfo_url',
+            'details.scopes',
+            'details.permitted_drift_seconds',
+            'details.legacy_keycloak_git_provider_id',
+            'details.named_secret',
+            'details.permitted_email_patterns',
+            'details.metadata_url',
+            'details.idp_entity_id',
+            'details.sso_url',
+            'details.sso_binding',
+            'details.slo_url',
+            'details.name_id_format',
+        }
+    ),
+    TARGET_AUTH_PROVIDER_USER_LINK: frozenset({'user_id'}),
+    TARGET_LICENSE: frozenset({'kind'}),
+    TARGET_FEATURE_FLAG: frozenset(
+        {
+            'description',
+            'enabled',
+            'effect',
+            'user_id',
+            'org_id',
+            'email_pattern',
+            'percentage',
+            'priority',
+        }
+    ),
+    TARGET_USER: frozenset({'daily_sandbox_limit'}),
+    # A spec's environment, command and args may hold a token: not listed.
+    TARGET_SANDBOX_SPEC: frozenset(
+        {
+            'image',
+            'working_dir',
+            'resources.requests.cpu',
+            'resources.requests.memory',
+            'resources.requests.ephemeral_storage',
+            'resources.limits.cpu',
+            'resources.limits.memory',
+            'resources.limits.ephemeral_storage',
+            'idle_seconds',
+            'persistent_storage_size',
+            'count',
+            'run_as_user',
+            'run_as_group',
+            'fs_group',
+            'fuse_s3_mount',
+            'image_pull_secrets',
+            'egress_group',
+            'is_private',
+            'org_ids',
+        }
+    ),
+    TARGET_MODEL: frozenset({'is_enabled', 'is_verified', 'is_free', 'is_default'}),
     TARGET_JIRA_WORKSPACE: frozenset({'status', 'svc_acc_email'}),
     TARGET_JIRA_DC_WORKSPACE: frozenset({'status', 'svc_acc_email', 'webhook'}),
 }
@@ -199,7 +329,9 @@ def _sanitize_changes(
     value_fields = _VALUE_FIELDS.get(target_type, frozenset())
     return [
         {'field': change['field'], 'old': change.get('old'), 'new': change.get('new')}
-        if change['field'] in value_fields
+        # A change that only names its field, as when the value from before
+        # the change could not be read, stays that way.
+        if change['field'] in value_fields and change.keys() & {'old', 'new'}
         else {'field': change['field']}
         for change in changes
     ]
@@ -226,6 +358,18 @@ def field_changes(
         for field in sorted(old.keys() | new.keys())
         if old.get(field) != new.get(field)
     ]
+
+
+async def audit_snapshot[T](read: Awaitable[T]) -> T | None:
+    """Read a value an audit event needs, such as one from before the change.
+
+    Runs only for the audit log, so it must not fail the request.
+    """
+    try:
+        return await read
+    except Exception:
+        logger.exception('audit_snapshot_failed')
+        return None
 
 
 async def record_audit_event(

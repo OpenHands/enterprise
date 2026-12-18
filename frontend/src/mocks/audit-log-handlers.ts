@@ -165,6 +165,45 @@ const SAMPLES: (Pick<AuditEvent, "action" | "target_name" | "changes"> &
     target_name: "carol@acme.org",
     changes: [{ field: "monthly_limit", old: null, new: 50 }],
   },
+  // What a Super Admin did to the organization. One who is not a member has
+  // no role in it.
+  {
+    action: "org.status_changed",
+    category: "organization",
+    target_type: "org",
+    target_name: "Acme Corp",
+    changes: [{ field: "status", old: "suspended", new: "active" }],
+    actor_email: "root@acme.org",
+    actor_role: null,
+  },
+  {
+    action: "org.member.added",
+    category: "member",
+    target_type: "org_member",
+    target_name: "frank@acme.org",
+    changes: [{ field: "role", old: null, new: "admin" }],
+    actor_email: "root@acme.org",
+    actor_role: null,
+  },
+  {
+    action: "org.member.status_changed",
+    category: "member",
+    target_type: "org_member",
+    target_name: "carol@acme.org",
+    changes: [{ field: "status", old: "active", new: "inactive" }],
+    actor_email: "root@acme.org",
+    actor_role: null,
+  },
+  // A sign-up link is recorded by its email, never by its URL.
+  {
+    action: "user.signup_link.created",
+    category: "user",
+    target_type: "signup_link",
+    target_name: "grace@acme.org",
+    changes: [{ field: "role", old: null, new: "member" }],
+    actor_email: "root@acme.org",
+    actor_role: null,
+  },
   {
     action: "integration.workspace.linked",
     category: "integration",

@@ -7,7 +7,7 @@ import json
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from openhands.app_server.user_auth import get_user_id
@@ -23,6 +23,14 @@ from server.licensing.verification import (
     LicenseVerificationError,
     ValidLicensePayload,
     read_offline_license,
+)
+from server.services.audit_service import (
+    CATEGORY_INSTANCE,
+    LICENSE_SAVED,
+    TARGET_LICENSE,
+    audit_snapshot,
+    field_changes,
+    record_audit_event,
 )
 from storage.database import a_session_maker
 from storage.instance_settings_store import InstanceSettingsStore
@@ -250,8 +258,16 @@ async def refresh_license(
     return await _configured_license(fresh=True)
 
 
+def _license_kind(config: LicenseConfig) -> str | None:
+    """``key`` or ``offline``, or ``None`` without a license."""
+    if not config.configured:
+        return None
+    return 'offline' if config.offline or config.license_key is None else 'key'
+
+
 @license_router.put('', response_model=ConfiguredLicenseResponse)
 async def save_license(
+    request: Request,
     body: LicenseUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
 ) -> ConfiguredLicenseResponse:
@@ -286,12 +302,42 @@ async def save_license(
                 detail='This is not a valid offline license file.',
             ) from e
 
+    # Read for the audit log only: a saved license that can no longer be
+    # read must not block saving a new one. The environment has no license
+    # (refused above), so this is the license saved before.
+    previous = await audit_snapshot(load_license_config())
     await InstanceSettingsStore.save_license(
         license_key=license_key, offline_license=offline_license
     )
     service = get_license_service()
     if await service.reload():
         await service.check_now()
+    await record_audit_event(
+        request,
+        user_id=caller_user_id,
+        # Instance-wide: the license belongs to no organization.
+        org_id=None,
+        action=LICENSE_SAVED,
+        category=CATEGORY_INSTANCE,
+        target_type=TARGET_LICENSE,
+        target_id='license',
+        target_name='License',
+        changes=[
+            # Without the license as it was, the kind is not compared: an
+            # empty old kind would read as an install that had no license.
+            *(
+                field_changes(
+                    TARGET_LICENSE,
+                    {'kind': _license_kind(previous)},
+                    {'kind': 'key' if license_key is not None else 'offline'},
+                )
+                if previous is not None
+                else []
+            ),
+            # The license itself is listed by name only.
+            {'field': 'license_key' if license_key is not None else 'offline_license'},
+        ],
+    )
     logger.info(
         'admin:license:update',
         extra={

@@ -92,6 +92,50 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
     I18nKey.AUDIT_LOG$ACTION_PROXY_ALLOWLIST_DELETED,
   "instance.audit_log_retention.updated":
     I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED,
+  "user.created": I18nKey.AUDIT_LOG$ACTION_USER_CREATED,
+  "user.updated": I18nKey.AUDIT_LOG$ACTION_USER_UPDATED,
+  "user.enabled": I18nKey.AUDIT_LOG$ACTION_USER_ENABLED,
+  "user.disabled": I18nKey.AUDIT_LOG$ACTION_USER_DISABLED,
+  "user.deleted": I18nKey.AUDIT_LOG$ACTION_USER_DELETED,
+  "user.signup_link.created": I18nKey.AUDIT_LOG$ACTION_USER_SIGNUP_LINK_CREATED,
+  "instance.super_admin.granted": I18nKey.AUDIT_LOG$ACTION_SUPER_ADMIN_GRANTED,
+  "instance.super_admin.revoked": I18nKey.AUDIT_LOG$ACTION_SUPER_ADMIN_REVOKED,
+  "org.status_changed": I18nKey.AUDIT_LOG$ACTION_ORG_STATUS_CHANGED,
+  "org.member.added": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_ADDED,
+  "org.member.status_changed":
+    I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_STATUS_CHANGED,
+  "instance.auth_provider.created":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_CREATED,
+  "instance.auth_provider.updated":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_UPDATED,
+  "instance.auth_provider.deleted":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_DELETED,
+  "instance.auth_provider.user_link.updated":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_USER_LINK_UPDATED,
+  "instance.license.saved": I18nKey.AUDIT_LOG$ACTION_LICENSE_SAVED,
+  "instance.settings.updated":
+    I18nKey.AUDIT_LOG$ACTION_INSTANCE_SETTINGS_UPDATED,
+  "instance.feature_flag.created":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_CREATED,
+  "instance.feature_flag.updated":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_UPDATED,
+  "instance.feature_flag.deleted":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_DELETED,
+  "instance.feature_flag.rule.added":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_ADDED,
+  "instance.feature_flag.rule.removed":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_REMOVED,
+  "instance.sandbox_spec.created":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_CREATED,
+  "instance.sandbox_spec.updated":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_UPDATED,
+  "instance.sandbox_spec.deleted":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_DELETED,
+  "instance.sandbox_spec.access.updated":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_ACCESS_UPDATED,
+  "instance.model.created": I18nKey.AUDIT_LOG$ACTION_MODEL_CREATED,
+  "instance.model.updated": I18nKey.AUDIT_LOG$ACTION_MODEL_UPDATED,
+  "instance.model.deleted": I18nKey.AUDIT_LOG$ACTION_MODEL_DELETED,
   "integration.workspace.linked":
     I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_LINKED,
   "integration.workspace.updated":
@@ -129,6 +173,7 @@ function AuditEventRow({
       : t(I18nKey.AUDIT_LOG$FIELD_CHANGED, { field: change.field });
 
   const actionLabel = ACTION_LABELS[event.action];
+  const action = actionLabel ? t(actionLabel) : event.action;
   const changeSummary = event.changes.map(describeChange).join(" · ");
   // A sign-in changes nothing: its summary is the identity provider and, when
   // the sign-in was refused, the reason.
@@ -174,8 +219,8 @@ function AuditEventRow({
         )}
       </td>
       <td className={settingsListTableCellClassName}>
-        <div className="truncate text-content-2">
-          {actionLabel ? t(actionLabel) : event.action}
+        <div className="truncate text-content-2" title={action}>
+          {action}
         </div>
         {event.outcome !== "success" && (
           <span

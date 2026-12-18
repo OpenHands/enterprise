@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 import re
-from collections import defaultdict
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
@@ -271,7 +271,7 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
 
 
 class InMemoryRateLimiter:
-    history: dict[str, list[datetime]]
+    history: OrderedDict[str, list[datetime]]
     requests: int
     seconds: int
     sleep_seconds: int
@@ -280,12 +280,17 @@ class InMemoryRateLimiter:
         self.requests = requests
         self.seconds = seconds
         self.sleep_seconds = sleep_seconds
-        self.history = defaultdict(list)
+        self.history = OrderedDict()
 
     def _clean_old_requests(self, key: str) -> None:
         now = datetime.now()
         cutoff = now - timedelta(seconds=self.seconds)
-        self.history[key] = [ts for ts in self.history[key] if ts > cutoff]
+        # Keys are in order of their latest request, so the idle ones are first.
+        # Remove them, or the dict keeps one entry per address ever seen.
+        while self.history and next(iter(self.history.values()))[-1] <= cutoff:
+            self.history.popitem(last=False)
+        self.history[key] = [ts for ts in self.history.get(key, []) if ts > cutoff]
+        self.history.move_to_end(key)
 
     async def __call__(self, request: Request) -> bool:
         key = request.client.host if request.client else 'unknown'
