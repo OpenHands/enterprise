@@ -34,6 +34,7 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ACP_SERVER_TAG_KEY,
+    RESERVED_TAG_KEYS,
     AppConversationInfo,
     ConversationTrigger,
 )
@@ -138,21 +139,43 @@ def _classify_error_type(error_message: str | None) -> str:
     return 'runtime_error'
 
 
+# Tag keys a lifecycle webhook may still change on a conversation that already
+# has a row: the keys the server manages plus the automation/client provenance
+# the server stamps. Every other key is a user tag owned by the stored row.
+WEBHOOK_MANAGED_TAG_KEYS = RESERVED_TAG_KEYS | frozenset(
+    {'clientsource', 'automationtrigger', 'automationid', 'automationrunid'}
+)
+
+
 def merge_conversation_tags(
     existing_tags: dict[str, str] | None,
     incoming_tags: dict[str, str] | None,
+    *,
+    existing_conversation: bool = False,
 ) -> dict[str, str]:
     """Merge conversation tags with incoming tags overriding existing ones.
+
+    For an existing conversation the stored tags are authoritative: the
+    agent-server payload still carries the tags the conversation was created
+    with, so applying its user tags would revert a user's edit and resurrect a
+    deleted key. Only ``WEBHOOK_MANAGED_TAG_KEYS`` are taken from the payload.
 
     Args:
         existing_tags: Tags from the existing conversation (may be None)
         incoming_tags: Tags from the incoming update (may be None)
+        existing_conversation: True when the conversation already has a row
 
     Returns:
         Merged tags dict (empty dict if both inputs are None/empty)
     """
     existing = existing_tags or {}
     incoming = incoming_tags or {}
+    if existing_conversation:
+        incoming = {
+            key: value
+            for key, value in incoming.items()
+            if key in WEBHOOK_MANAGED_TAG_KEYS
+        }
     return {**existing, **incoming}
 
 
@@ -480,8 +503,12 @@ async def on_conversation_update(
     is_new_conversation = existing.title is None
 
     # Merge tags from incoming conversation info
-    # SDK can set tags via Conversation(tags=...) which includes automation context
-    merged_tags = merge_conversation_tags(existing.tags, conversation_info.tags)
+    # SDK can set tags via Conversation(tags=...) which includes automation context.
+    merged_tags = merge_conversation_tags(
+        existing.tags,
+        conversation_info.tags,
+        existing_conversation=not is_new_conversation,
+    )
 
     # Determine trigger - check if tags indicate automation, then fall back to existing
     trigger = detect_automation_trigger(
