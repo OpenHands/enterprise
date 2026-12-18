@@ -3811,6 +3811,7 @@ runtime = [
     { name = "notebook" },
 ]
 test = [
+    { name = "fakeredis" },
     { name = "freezegun" },
     { name = "gevent" },
     { name = "hypothesis" },
@@ -3962,6 +3963,7 @@ runtime = [
     { name = "notebook", specifier = "==7.6.6" },
 ]
 test = [
+    { name = "fakeredis", specifier = "==2.41.0" },
     { name = "freezegun", specifier = "==1.5.5" },
     { name = "gevent", specifier = "==26.9.0" },
     { name = "hypothesis", specifier = "==6.170.36" },

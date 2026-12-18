@@ -138,6 +138,7 @@ dev = [
   "types-setuptools",
 ]
 test = [
+  "fakeredis==2.41.0",
   "freezegun==1.5.5",
   "gevent==26.9.0",
   "hypothesis==6.170.36",

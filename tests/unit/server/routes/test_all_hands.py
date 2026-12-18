@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, patch
 import fakeredis.aioredis
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
 
@@ -68,9 +68,9 @@ class AutomationService:
 class Sandbox:
     """The conversation's sandbox, and the agent server inside it.
 
-    ``status`` and ``agent`` are what a test sets; ``delivered`` is every
-    message the agent was given, in order; ``acted_as`` and ``resumed_as`` are
-    the identities the server used for it.
+    ``status``, ``agent`` and ``gone_on_resume`` are what a test sets;
+    ``delivered`` is every message the agent was given, in order; ``acted_as``
+    and ``resumed_as`` are the identities the server used for it.
     """
 
     def __init__(self, sandbox_id: str, owner_id: uuid.UUID) -> None:
@@ -78,6 +78,8 @@ class Sandbox:
         self.owner_id = owner_id
         self.status = SandboxStatus.RUNNING
         self.agent = ConversationExecutionStatus.FINISHED
+        # The sandbox is removed after it was looked up and before it resumes.
+        self.gone_on_resume = False
         self.delivered: list[str] = []
         self.acted_as: list[str] = []
         self.resumed_as: list[str] = []
@@ -90,6 +92,8 @@ class Sandbox:
         return await self.get_sandbox(sandbox_id)
 
     async def resume(self, sandbox_id, user_context, sandbox_service, db_session):
+        if self.gone_on_resume:
+            raise HTTPException(404)
         self.resumed_as.append(user_context.user_auth.user_id)
         self.status = SandboxStatus.RUNNING
         return None
@@ -327,6 +331,15 @@ async def test_heartbeat_is_404_for_a_conversation_the_caller_cannot_follow_up_o
     assert response.status_code == 404
 
 
+@pytest.mark.parametrize('action', ['heartbeat', 'messages', 'audit'])
+def test_every_route_rejects_service_accounts(action):
+    route = next(
+        route for route in all_hands_router.routes if route.path.endswith(f'/{action}')
+    )
+
+    assert reject_service_account in [d.call for d in route.dependant.dependencies]
+
+
 # --- Presence and the state a viewer sees ---
 
 
@@ -451,6 +464,46 @@ async def test_message_is_refused_when_the_caller_cannot_send(
     assert state['messages'] == []
 
 
+async def test_message_is_refused_while_the_queue_is_full(
+    client, sandbox, conversation_id
+):
+    sandbox.agent = ConversationExecutionStatus.RUNNING
+    for number in range(all_hands_service.MAX_QUEUED_MESSAGES):
+        await client.post(
+            _url(conversation_id, 'messages'), json={'text': f'follow-up {number}'}
+        )
+
+    response = await client.post(
+        _url(conversation_id, 'messages'), json={'text': 'one too many'}
+    )
+
+    assert response.status_code == 429
+    state = (await client.post(_url(conversation_id, 'heartbeat'))).json()
+    assert len(state['messages']) == all_hands_service.MAX_QUEUED_MESSAGES
+
+
+async def test_message_is_delivered_when_another_dispatch_step_is_just_ending(
+    client, sandbox, conversation_id
+):
+    # Another step still holds the lock, having found nothing to deliver.
+    lock = all_hands_service.get_redis_client_async().lock(
+        f'all-hands:dispatch:{conversation_id.hex}', timeout=60
+    )
+    await lock.acquire()
+
+    async def end_step():
+        await asyncio.sleep(0.2)
+        await lock.release()
+
+    ending = asyncio.create_task(end_step())
+
+    response = await client.post(_url(conversation_id, 'messages'), json={'text': 'Hi'})
+    await ending
+
+    assert response.status_code == 201
+    assert sandbox.delivered == ['Hi']
+
+
 async def test_message_waits_in_the_queue_while_the_agent_is_running(
     client, sandbox, conversation_id
 ):
@@ -521,6 +574,19 @@ async def test_queued_message_fails_when_the_sandbox_is_gone(
 
     state = (await client.post(_url(conversation_id, 'heartbeat'))).json()
 
+    assert sandbox.delivered == []
+    assert [m['status'] for m in state['messages']] == ['failed']
+
+
+async def test_queued_message_fails_when_its_sandbox_is_gone_before_it_resumes(
+    client, sandbox, conversation_id
+):
+    sandbox.status = SandboxStatus.PAUSED
+    sandbox.gone_on_resume = True
+
+    await client.post(_url(conversation_id, 'messages'), json={'text': 'too late'})
+
+    state = (await client.post(_url(conversation_id, 'heartbeat'))).json()
     assert sandbox.delivered == []
     assert [m['status'] for m in state['messages']] == ['failed']
 

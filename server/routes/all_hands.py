@@ -25,7 +25,9 @@ from server.auth.authorization import (
     has_permission,
 )
 from server.services.all_hands_service import (
+    MAX_QUEUED_MESSAGES,
     AllHandsConversation,
+    AllHandsQueueFull,
     AllHandsUnavailable,
     dispatch,
     enqueue_message,
@@ -233,6 +235,7 @@ async def heartbeat(
         403: {'description': 'All Hands Mode is off for this conversation'},
         409: {'description': 'The automation run is still in progress'},
         410: {'description': 'The conversation is archived'},
+        429: {'description': 'Too many follow-ups are already waiting'},
         503: {'description': 'All Hands Mode could not be checked'},
     },
 )
@@ -263,12 +266,21 @@ async def send_message(
         status_code, detail = _BLOCKED[blocked_reason]
         raise HTTPException(status_code, detail)
 
-    message = await enqueue_message(conversation, caller_id, body.text)
-    await dispatch(conversation)
+    try:
+        message = await enqueue_message(conversation, caller_id, body.text)
+    except AllHandsQueueFull as exc:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f'{MAX_QUEUED_MESSAGES} follow-ups are already waiting on this '
+            'conversation. Send this one again once one of them has started.',
+        ) from exc
+    await dispatch(conversation, wait=True)
     return _message_response(message, await user_emails([caller_id]))
 
 
-@all_hands_router.get('/{conversation_id}/audit')
+@all_hands_router.get(
+    '/{conversation_id}/audit', dependencies=[Depends(reject_service_account)]
+)
 async def get_audit_log(
     conversation_id: UUID,
     request: Request,

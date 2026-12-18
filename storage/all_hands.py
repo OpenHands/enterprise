@@ -15,11 +15,13 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    delete,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from storage.base import Base
+from storage.database import a_session_maker
 
 MESSAGE_QUEUED = 'queued'
 MESSAGE_STARTED = 'started'
@@ -67,9 +69,14 @@ class AllHandsMessage(Base):
 class ConversationAuditEvent(Base):
     """Who opened a service account's conversation, and who sent what to it.
 
-    Append-only: nothing updates or deletes a row. ``user_email`` is the
-    user's email when the row was written. ``event_id`` is the conversation
-    event a ``message_started`` row delivered.
+    Append-only: nothing updates a row. ``user_email`` is the user's email
+    when the row was written. ``event_id`` is the conversation event a
+    ``message_started`` row delivered.
+
+    Like the main audit log (``storage.audit_event``), a row keeps the user's
+    id and email after that user is deleted, and the Audit Log retention is
+    what bounds how long: its job deletes the older rows with
+    ``purge_conversation_audit_events_before``.
     """
 
     __tablename__ = 'conversation_audit_event'
@@ -95,3 +102,15 @@ class ConversationAuditEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+async def purge_conversation_audit_events_before(cutoff: datetime) -> int:
+    """Delete the conversation audit events older than ``cutoff``; return how many."""
+    async with a_session_maker() as session:
+        result = await session.execute(
+            delete(ConversationAuditEvent).where(
+                ConversationAuditEvent.created_at < cutoff
+            )
+        )
+        await session.commit()
+        return result.rowcount

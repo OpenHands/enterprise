@@ -20,7 +20,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.agent_server.utils import utc_now
@@ -87,9 +87,23 @@ from storage.user import ACCOUNT_TYPE_SERVICE, User
 # A viewer who stops sending heartbeats is dropped after this long.
 PRESENCE_TTL_SECONDS = 45
 
+# How many follow-ups may wait on one conversation. They run one per agent
+# turn, so this many are already that many turns behind.
+MAX_QUEUED_MESSAGES = 10
+
 _LOOKUP_TIMEOUT_SECONDS = 10
 # Longer than one dispatch step: a lookup, a send (30 s) and a read-back.
 _DISPATCH_LOCK_SECONDS = 120
+# How long a new message waits for a dispatch step that is already running.
+_DISPATCH_WAIT_SECONDS = 1
+# What a resume or a send answers when nothing will ever deliver the queue: the
+# owner can no longer act (403), or the sandbox or the conversation is gone
+# (404, 410). Any other failure can pass, so the message stays queued.
+_TERMINAL_STATUS_CODES = (
+    status.HTTP_403_FORBIDDEN,
+    status.HTTP_404_NOT_FOUND,
+    status.HTTP_410_GONE,
+)
 _CALLBACK_EVENT_KIND = 'ConversationStateUpdateEvent'
 
 # Keep references so the event loop does not drop a running resume wait.
@@ -98,6 +112,10 @@ _background: set[asyncio.Task] = set()
 
 class AllHandsUnavailable(Exception):
     """The automation service could not say whether All Hands Mode is on."""
+
+
+class AllHandsQueueFull(Exception):
+    """The conversation already has ``MAX_QUEUED_MESSAGES`` follow-ups waiting."""
 
 
 @dataclass(frozen=True)
@@ -347,9 +365,20 @@ async def enqueue_message(
     """Queue a member's follow-up and record who sent it.
 
     The caller has checked that the member may send. The message is delivered
-    by ``dispatch``, now or when the agent is free.
+    by ``dispatch``, now or when the agent is free. Raises
+    ``AllHandsQueueFull`` when ``MAX_QUEUED_MESSAGES`` are already waiting.
     """
     async with a_session_maker() as session:
+        queued = await session.scalar(
+            select(func.count())
+            .select_from(AllHandsMessage)
+            .where(
+                AllHandsMessage.conversation_id == str(conversation.conversation_id),
+                AllHandsMessage.status == MESSAGE_QUEUED,
+            )
+        )
+        if (queued or 0) >= MAX_QUEUED_MESSAGES:
+            raise AllHandsQueueFull()
         message = AllHandsMessage(
             conversation_id=str(conversation.conversation_id),
             org_id=conversation.org_id,
@@ -381,26 +410,29 @@ async def enqueue_message(
     return message
 
 
-async def dispatch(conversation: AllHandsConversation) -> None:
+async def dispatch(conversation: AllHandsConversation, *, wait: bool = False) -> None:
     """Deliver the oldest queued follow-up, if the agent is free to take it.
 
     One short step, safe to call at any time and from several places at once:
     after a new message, when an agent turn ends, on a viewer's heartbeat. A
     paused sandbox is resumed as its owner and the step returns; a later call
     delivers once it runs. A message that cannot be delivered yet stays queued.
+
+    A step that finds another one running leaves. With ``wait`` it first waits
+    for it, briefly. A new message asks for that: the running step may have
+    read the queue before the message was in it, and with an idle agent
+    nothing else would deliver the message until the next heartbeat.
     """
-    lock = await try_acquire_redis_lock(
-        f'all-hands:dispatch:{conversation.conversation_id.hex}',
-        _DISPATCH_LOCK_SECONDS,
-    )
-    if lock is None:
-        return
+    key = f'all-hands:dispatch:{conversation.conversation_id.hex}'
+    give_up_at = time.monotonic() + (_DISPATCH_WAIT_SECONDS if wait else 0)
+    while (lock := await try_acquire_redis_lock(key, _DISPATCH_LOCK_SECONDS)) is None:
+        if time.monotonic() >= give_up_at:
+            return
+        await asyncio.sleep(0.05)
     try:
         await _dispatch_locked(conversation)
     except HTTPException as exc:
-        # The owner can no longer act (disabled, removed from the org) or the
-        # sandbox is gone: nothing will ever deliver the queue.
-        if exc.status_code in (status.HTTP_403_FORBIDDEN, status.HTTP_410_GONE):
+        if exc.status_code in _TERMINAL_STATUS_CODES:
             await _fail_queued(conversation)
         logger.warning(
             'all_hands:dispatch_failed',
