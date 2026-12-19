@@ -1444,8 +1444,7 @@ describe("LlmSettingsScreen", () => {
         } as NonNullable<Settings["agent_settings"]>;
 
         const agentSettingsDiff = settings.agent_settings_diff as
-          | Settings["agent_settings"]
-          | undefined;
+          Settings["agent_settings"] | undefined;
         if (agentSettingsDiff) {
           Object.assign(nextAgentSettings, agentSettingsDiff);
         }
@@ -3310,6 +3309,63 @@ describe("LlmSettingsScreen", () => {
         );
       });
     });
+
+    it.each([false, true])(
+      "keeps an org profile's inline gateway when saving Basic (model changed: %s)",
+      async (changeModel) => {
+        const gateway = "https://gateway.example.test";
+        const saveSettings = vi
+          .spyOn(organizationService, "saveOrganizationSettings")
+          .mockResolvedValue(buildSettings({}));
+        vi.mocked(OrgProfilesService.listProfiles).mockResolvedValue({
+          profiles: [
+            {
+              name: "gateway-profile",
+              model: "openai/gpt-4o",
+              base_url: gateway,
+              api_key_set: true,
+            },
+          ],
+          active_profile: "gateway-profile",
+        });
+
+        await renderLlmSettingsScreen({
+          appMode: "saas",
+          scope: "org",
+          organizationId: "3",
+          meData: buildOrganizationMember({ org_id: "3", role: "admin" }),
+          view: "profiles",
+        });
+
+        await userEvent.click(
+          await screen.findByTestId("profile-menu-trigger"),
+        );
+        await userEvent.click(await screen.findByTestId("profile-edit"));
+        expect(await screen.findByTestId("base-url-input")).toHaveValue(
+          gateway,
+        );
+        await userEvent.click(screen.getByTestId("sdk-section-basic-toggle"));
+        if (changeModel) {
+          await selectModel("gpt-4o-mini");
+        }
+        await userEvent.click(screen.getByTestId("save-button"));
+
+        await waitFor(() => {
+          expect(saveSettings).toHaveBeenCalledWith(
+            expect.objectContaining({
+              settings: expect.objectContaining({
+                agent_settings_diff: expect.objectContaining({
+                  llm: expect.objectContaining({
+                    model: changeModel ? "openai/gpt-4o-mini" : "openai/gpt-4o",
+                    base_url: gateway,
+                  }),
+                }),
+              }),
+            }),
+          );
+        });
+      },
+    );
 
     it("still opens the edit form on advanced view with stored values for a profile with custom fields", async () => {
       vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
