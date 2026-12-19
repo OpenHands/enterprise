@@ -28,6 +28,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ConversationTrigger,
 )
 from openhands.app_server.integrations.service_types import ProviderType
+from server.auth.token_manager import TokenManager
 from server.routes.integration.jira_dc import (
     JiraDcLinkCreate,
     create_workspace_link,
@@ -485,6 +486,60 @@ async def test_webhook_does_not_link_with_oauth_v2_login_off(
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_email_match_webhook_uses_the_auth_provider_identity_before_the_email(
+    oauth_v2_login_on, jira_dc_db, create_user, create_jira_dc_provider, link_user
+):
+    user = create_user()
+    await link_user(user.id, await create_jira_dc_provider(), jira_key='jdoe')
+    workspace_id = await _create_workspace()
+    manager = _manager()
+    manager.token_manager.get_user_id_from_user_email = AsyncMock(return_value=None)
+    user_auth = MagicMock()
+
+    with (
+        patch('integrations.jira_dc.jira_dc_manager.JIRA_DC_ENABLE_OAUTH', False),
+        patch(
+            'integrations.jira_dc.jira_dc_manager.get_user_auth_from_keycloak_id',
+            AsyncMock(return_value=user_auth),
+        ),
+    ):
+        jira_dc_user, resolved_auth = await manager.authenticate_user(
+            'jdoe@alias.example.com', 'jdoe', workspace_id
+        )
+
+    assert jira_dc_user is not None
+    assert jira_dc_user.keycloak_user_id == str(user.id)
+    assert resolved_auth is user_auth
+
+
+@pytest.mark.asyncio
+async def test_email_match_webhook_still_matches_by_email_with_oauth_v2_login_on(
+    oauth_v2_login_on, jira_dc_db, create_user, async_session_maker, no_keycloak
+):
+    user = create_user(email='jdoe@example.com')
+    workspace_id = await _create_workspace()
+    manager = _manager()
+    user_auth = MagicMock()
+
+    with (
+        patch('server.auth.token_manager.a_session_maker', async_session_maker),
+        patch('integrations.jira_dc.jira_dc_manager.JIRA_DC_ENABLE_OAUTH', False),
+        patch(
+            'integrations.jira_dc.jira_dc_manager.get_user_auth_from_keycloak_id',
+            AsyncMock(return_value=user_auth),
+        ),
+    ):
+        manager.token_manager = TokenManager()
+        jira_dc_user, resolved_auth = await manager.authenticate_user(
+            'jdoe@example.com', 'jdoe', workspace_id
+        )
+
+    assert jira_dc_user is not None
+    assert jira_dc_user.keycloak_user_id == str(user.id)
+    assert resolved_auth is user_auth
 
 
 # ---------------------------------------------------------------------------

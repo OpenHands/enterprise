@@ -54,6 +54,7 @@ from openhands.app_server.utils.http_session import httpx_verify_option
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.auth_error import AuthError
 from server.auth.constants import (
+    JIRA_DC_EMAIL_DOMAIN_ALIASES,
     JIRA_DC_ENABLE_OAUTH,
     JIRA_DC_HTTP_TIMEOUT,
     is_oauth_v2_login_enabled,
@@ -174,29 +175,34 @@ class JiraDcManager(Manager[JiraDcViewInterface]):
         # strictly by the verified Jira account id and never fall back to email,
         # preserving the verification guarantee.
         if not JIRA_DC_ENABLE_OAUTH or not jira_dc_user_id or jira_dc_user_id == 'none':
-            # Get Keycloak user ID from email
-            keycloak_user_id = await self.token_manager.get_user_id_from_user_email(
-                user_email
+            # A ``jira_dc`` auth provider login identifies the Jira user whatever
+            # email Jira shows for them, so it comes before the email match.
+            jira_dc_user = await self._link_from_auth_provider(
+                jira_dc_user_id, workspace_id
             )
-            if not keycloak_user_id:
-                logger.warning(
-                    f'[Jira DC] No Keycloak user found for email: {user_email}'
-                )
-                return None, None
-
-            # Find active Jira DC user by Keycloak user ID and organization
-            jira_dc_user = await self.integration_store.get_active_user_by_keycloak_id_and_workspace(
-                keycloak_user_id, workspace_id
-            )
-            # Email mode is itself the admin's opt-in: a user whose Jira email
-            # matches an OpenHands account is auto-enrolled, no manual link step.
-            # Never in OAuth mode, which requires a verified per-user token.
-            if not jira_dc_user and not JIRA_DC_ENABLE_OAUTH:
-                jira_dc_user = (
-                    await self.integration_store.get_or_create_active_email_link(
-                        keycloak_user_id, workspace_id
+            if not jira_dc_user:
+                # Get Keycloak user ID from email
+                keycloak_user_id = await self._get_user_id_from_jira_email(user_email)
+                if not keycloak_user_id:
+                    logger.warning(
+                        f'[Jira DC] No Keycloak user found for email: {user_email}'
                     )
+                    return None, None
+
+                # Find active Jira DC user by Keycloak user ID and organization
+                jira_dc_user = await self.integration_store.get_active_user_by_keycloak_id_and_workspace(
+                    keycloak_user_id, workspace_id
                 )
+                # Email mode is itself the admin's opt-in: a user whose Jira
+                # email matches an OpenHands account is auto-enrolled, no manual
+                # link step. Never in OAuth mode, which requires a verified
+                # per-user token.
+                if not jira_dc_user and not JIRA_DC_ENABLE_OAUTH:
+                    jira_dc_user = (
+                        await self.integration_store.get_or_create_active_email_link(
+                            keycloak_user_id, workspace_id
+                        )
+                    )
         else:
             jira_dc_user = await self.integration_store.get_active_user(
                 jira_dc_user_id, workspace_id
@@ -215,6 +221,24 @@ class JiraDcManager(Manager[JiraDcViewInterface]):
         except AuthError:
             return None, None
         return jira_dc_user, saas_user_auth
+
+    async def _get_user_id_from_jira_email(self, email: str) -> str | None:
+        """The OpenHands user for a Jira email address.
+
+        An address that matches no account is looked up once more at the domain
+        its own domain is a configured alias of
+        (``JIRA_DC_EMAIL_DOMAIN_ALIASES``).
+        """
+        user_id = await self.token_manager.get_user_id_from_user_email(email)
+        if user_id:
+            return user_id
+        local_part, _, domain = email.rpartition('@')
+        primary_domain = JIRA_DC_EMAIL_DOMAIN_ALIASES.get(domain.lower())
+        if not primary_domain:
+            return None
+        return await self.token_manager.get_user_id_from_user_email(
+            f'{local_part}@{primary_domain}'
+        )
 
     async def _link_from_auth_provider(
         self, jira_dc_user_id: str, workspace_id: int
@@ -474,9 +498,11 @@ class JiraDcManager(Manager[JiraDcViewInterface]):
             )
             # Distinguish "no OpenHands account" from "account exists but not linked
             # to this workspace" so the reply is actionable (mirrors GitHub/BBDC).
-            keycloak_user_id = await self.token_manager.get_user_id_from_user_email(
-                job_context.user_email
-            )
+            # A ``jira_dc`` auth provider login proves the account exists
+            # whatever email Jira shows, so it is checked before the email.
+            keycloak_user_id = await find_user_id_by_jira_dc_key(
+                job_context.platform_user_id, workspace.name
+            ) or await self._get_user_id_from_jira_email(job_context.user_email)
             if keycloak_user_id:
                 error_msg = get_account_not_linked_message(job_context.display_name)
             elif JIRA_DC_ENABLE_OAUTH:
