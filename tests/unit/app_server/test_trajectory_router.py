@@ -532,29 +532,91 @@ def test_large_rows_are_checked_without_parsing_their_content():
 
     tracemalloc.start()
     try:
-        error = trajectory_router._row_error(wide, 2, CONVERSATION.hex, CAPTURE.hex)
+        milestones = trajectory_router._check_batch(
+            wide, 2, CONVERSATION.hex, CAPTURE.hex
+        )
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
 
-    assert error is None
+    assert milestones == []
     assert peak < 2**20
 
 
 async def test_rows_are_checked_on_the_receiver_pool(
     stub_store, client, capture, monkeypatch
 ):
-    check = trajectory_router._row_error
+    check = trajectory_router._check_batch
     threads = []
 
     def record(*args):
         threads.append(threading.current_thread().name)
         return check(*args)
 
-    monkeypatch.setattr(trajectory_router, '_row_error', record)
+    monkeypatch.setattr(trajectory_router, '_check_batch', record)
 
     assert (await post(client, capture, 1, b'junk\n')).status_code == 422
     assert threads and threads[0].startswith('trajectory-store')
+
+
+def logged_milestones(caplog) -> list[tuple]:
+    return [
+        (
+            record.levelname,
+            record.getMessage(),
+            record.trajectory_seq,
+            getattr(record, 'gap_kind', None),
+        )
+        for record in caplog.records
+        if hasattr(record, 'trajectory_row')
+    ]
+
+
+async def test_capture_start_gaps_and_end_are_logged_once_stored(
+    bucket, client, capture, caplog
+):
+    gap = row(4, kind='capture_gap', data={'kind': 'spool_full', 'error_type': None})
+    body = rows(1, 3) + gap + rows(5, 9)
+
+    with caplog.at_level('INFO'):
+        assert (await post(client, capture, 1, body)).status_code == 200
+        assert (await post(client, capture, 1, body)).status_code == 409
+
+    assert logged_milestones(caplog) == [
+        ('INFO', 'trajectory:capture_start', 1, None),
+        ('WARNING', 'trajectory:capture_gap', 4, 'spool_full'),
+        ('INFO', 'trajectory:capture_end', 9, None),
+    ]
+    start = next(r for r in caplog.records if hasattr(r, 'capture_reason'))
+    assert (start.conversation_id, start.capture_id) == (CONVERSATION.hex, CAPTURE.hex)
+    assert (start.capture_reason, start.sdk_version) == ('new', '0.0.0')
+
+
+async def test_refused_or_unstored_rows_are_not_logged(
+    bucket, client, capture, caplog, monkeypatch
+):
+    def storage_down(*_):
+        raise OSError('down')
+
+    with caplog.at_level('INFO'):
+        assert (await post(client, capture, 2, rows(2, 9))).status_code == 409
+        assert (await post(client, capture, 1, b'junk\n')).status_code == 422
+        monkeypatch.setattr(trajectory_archive.CaptureStore, 'append', storage_down)
+        assert (await post(client, capture, 1, rows(1, 9))).status_code == 503
+
+    assert logged_milestones(caplog) == []
+
+
+def test_gap_fields_are_logged_only_as_short_text(caplog):
+    gap = json.loads(
+        row(4, kind='capture_gap', data={'kind': 'x' * 1000, 'error_type': 7})
+    )
+
+    with caplog.at_level('INFO'):
+        trajectory_router._log_milestones([gap], CONVERSATION, CAPTURE)
+
+    (record,) = caplog.records
+    assert (record.gap_kind, record.gap_error_type) == ('x' * 64, None)
 
 
 @pytest.mark.parametrize('params', [{'first': 0}, {'first': 'x'}, {}])
