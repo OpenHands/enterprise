@@ -58,6 +58,10 @@ from openhands.app_server.sandbox.sandbox_store import (
 )
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from storage.org_observability import (
+    LaminarObservabilityBackend,
+    dump_org_observability,
+)
 
 DOMAIN = 'e2b.example.com'
 TEMPLATE = 'openhands-agent-server'
@@ -1308,3 +1312,22 @@ async def test_start_persists_credential_organization(sdk, db_session):
     stored = await db_session.get(StoredSandbox, sandbox.id)
     assert stored.credential_org_id == org_id
     assert sandbox.credential_org_id == org_id
+
+
+@pytest.mark.asyncio
+async def test_start_sends_the_org_tracing_backend_instead_of_the_deployment_one(
+    sdk, db_session, create_org, monkeypatch
+):
+    monkeypatch.setenv('LMNR_PROJECT_API_KEY', 'deployment-key')
+    config = LaminarObservabilityBackend(project_api_key=SecretStr('acme-key'))
+    org = create_org(observability_config=dump_org_observability(config))
+    context = _user_context(OWNER_ID)
+    context.get_effective_org_id = AsyncMock(return_value=org.id)
+    agent_server = FakeAgentServer()
+
+    await _service(
+        db_session, user_context=context, httpx_client=agent_server
+    ).start_sandbox()
+
+    env = agent_server.init_post_bodies[0]['env']
+    assert env['LMNR_PROJECT_API_KEY'] == 'acme-key'
