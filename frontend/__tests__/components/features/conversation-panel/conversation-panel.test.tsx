@@ -133,7 +133,6 @@ describe("ConversationPanel", () => {
     renderConversationPanel();
 
     let cards = await screen.findAllByTestId("conversation-card");
-    // Delete button should not be visible initially (context menu is closed)
     // The context menu is always in the DOM but hidden by CSS classes on the parent div
     const contextMenuParent = within(cards[0]).queryByTestId(
       "context-menu",
@@ -371,7 +370,6 @@ describe("ConversationPanel", () => {
     const cards = await screen.findAllByTestId("conversation-card");
     expect(cards).toHaveLength(3);
 
-    // Test RUNNING conversation - should show stop button
     const runningEllipsisButton = within(cards[0]).getByTestId(
       "ellipsis-button",
     );
@@ -381,7 +379,6 @@ describe("ConversationPanel", () => {
 
     await user.click(document.body);
 
-    // Wait for context menu to close (check CSS classes on parent div)
     await waitFor(() => {
       const contextMenuParent = within(cards[0]).queryByTestId(
         "context-menu",
@@ -391,7 +388,6 @@ describe("ConversationPanel", () => {
       }
     });
 
-    // Test STARTING conversation - should show stop button
     const startingEllipsisButton = within(cards[1]).getByTestId(
       "ellipsis-button",
     );
@@ -399,10 +395,8 @@ describe("ConversationPanel", () => {
 
     expect(within(cards[1]).getByTestId("stop-button")).toBeInTheDocument();
 
-    // Click outside to close the menu
     await user.click(document.body);
 
-    // Wait for context menu to close (check CSS classes on parent div)
     await waitFor(() => {
       const contextMenuParent = within(cards[1]).queryByTestId(
         "context-menu",
@@ -412,7 +406,6 @@ describe("ConversationPanel", () => {
       }
     });
 
-    // Test STOPPED conversation - should NOT show stop button
     const stoppedEllipsisButton = within(cards[2]).getByTestId(
       "ellipsis-button",
     );
@@ -531,7 +524,6 @@ describe("ConversationPanel", () => {
     const editButton = within(cards[0]).getByTestId("edit-button");
     await user.click(editButton);
 
-    // Edit the title with extra whitespace
     const titleInput = within(cards[0]).getByTestId("conversation-card-title");
     await user.clear(titleInput);
     await user.type(titleInput, "   Trimmed Title   ");
@@ -559,7 +551,6 @@ describe("ConversationPanel", () => {
     const editButton = within(cards[0]).getByTestId("edit-button");
     await user.click(editButton);
 
-    // Clear the title completely
     const titleInput = within(cards[0]).getByTestId("conversation-card-title");
     await user.clear(titleInput);
     await user.tab();
@@ -575,7 +566,6 @@ describe("ConversationPanel", () => {
       "updateConversationTitle",
     );
     updateConversationTitleSpy.mockRejectedValue(new Error("API Error"));
-      // Provide return type for mock
 
     renderConversationPanel();
 
@@ -614,7 +604,6 @@ describe("ConversationPanel", () => {
     const editButton = within(cards[0]).getByTestId("edit-button");
     await user.click(editButton);
 
-    // Wait for context menu to close after edit button click (check CSS classes on parent div)
     await waitFor(() => {
       const contextMenuParent = within(cards[0]).queryByTestId(
         "context-menu",
@@ -672,7 +661,6 @@ describe("ConversationPanel", () => {
     const editButton = within(cards[0]).getByTestId("edit-button");
     await user.click(editButton);
 
-    // Edit the title with special characters
     const titleInput = within(cards[0]).getByTestId("conversation-card-title");
     await user.clear(titleInput);
     await user.type(titleInput, "Special @#$%^&*()_+ Characters");
@@ -696,7 +684,6 @@ describe("ConversationPanel", () => {
       screen.getByRole("button", { name: /confirm/i }),
     ).toBeInTheDocument();
 
-    // Click the backdrop (the dark overlay behind the modal)
     const backdrop = document.querySelector(".bg-black.opacity-60");
     expect(backdrop).toBeInTheDocument();
     await user.click(backdrop!);
