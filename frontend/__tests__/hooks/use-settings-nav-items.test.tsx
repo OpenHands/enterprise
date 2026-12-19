@@ -10,6 +10,7 @@ import {
   getSettingsUserMenuItems,
 } from "#/hooks/use-settings-nav-items";
 import { WebClientFeatureFlags } from "#/api/option-service/option.types";
+import { isSettingsPageHidden } from "#/utils/settings-utils";
 import { organizationService } from "#/api/organization-service/organization-service.api";
 import { I18nKey } from "#/i18n/declaration";
 import { MOCK_ROLE_PERMISSIONS } from "#/mocks/org-handlers";
@@ -209,7 +210,20 @@ describe("useSettingsNavItems", () => {
   });
 
   it("should return OSS_NAV_ITEMS when app_mode is 'oss'", async () => {
-    mockConfig("oss");
+    const featureFlags: WebClientFeatureFlags = {
+      hide_llm_settings: false,
+      enable_billing: true,
+      enable_jira: false,
+      enable_jira_dc: false,
+      enable_linear: false,
+      hide_users_page: false,
+      hide_billing_page: false,
+      hide_integrations_page: false,
+    };
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue({
+      app_mode: "oss",
+      feature_flags: featureFlags,
+    } as Awaited<ReturnType<typeof OptionService.getConfig>>);
     mockMe.data = { role: "admin", permissions: MOCK_ROLE_PERMISSIONS.admin };
     const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
@@ -217,9 +231,9 @@ describe("useSettingsNavItems", () => {
       // OSS mode should return items matching OSS_NAV_ITEMS paths,
       // minus any items hidden behind a feature flag that's off by default.
       const navItems = getNavItems(result.current);
-      const ossPaths = OSS_NAV_ITEMS.map(
-        (item) => item.to,
-      );
+      const ossPaths = OSS_NAV_ITEMS.filter(
+        (item) => !isSettingsPageHidden(item.to, featureFlags),
+      ).map((item) => item.to);
       const resultPaths = navItems.map((item) =>
         item.type === "item" ? item.item.to : null,
       );
@@ -1031,6 +1045,87 @@ describe("disabledByAcp flags (ACP-incompatible settings surfaces)", () => {
     expect(
       items.find((item) => item.to === "/settings/condenser")?.disabledByAcp,
     ).toBe(true);
+  });
+});
+
+describe("Conversation limits visibility (enterprise#1876)", () => {
+  // The resets live in the ``useSettingsNavItems`` describe above; this suite
+  // needs them too, or the web-client-config query stays cached across cases.
+  beforeEach(() => {
+    queryClient.clear();
+    vi.restoreAllMocks();
+    mockOrgTypeAndAccess.isPersonalOrg = false;
+    mockOrgTypeAndAccess.isTeamOrg = false;
+    mockOrgTypeAndAccess.organizationId = null;
+    mockMe.data = null;
+  });
+
+  const renderNav = async () => {
+    mockOrgTypeAndAccess.isTeamOrg = true;
+    mockOrgTypeAndAccess.organizationId = "org-123";
+    mockMe.data = { role: "owner", permissions: MOCK_ROLE_PERMISSIONS.owner };
+
+    const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+    await waitFor(() =>
+      expect(
+        findItemByPath(result.current, "/settings/api-keys"),
+      ).toBeDefined(),
+    );
+    return result.current;
+  };
+
+  it("hides both Conversation limits pages while the flag is off", async () => {
+    mockConfigWithFeatureFlags("saas", {
+      enable_conversation_limits_page: false,
+    });
+
+    const items = await renderNav();
+
+    expect(
+      findItemByPath(items, "/settings/conversation-limits"),
+    ).toBeUndefined();
+    expect(
+      findItemByPath(items, "/settings/org-defaults/conversation-limits"),
+    ).toBeUndefined();
+  });
+
+  it("shows the personal page and the org default when the flag is on", async () => {
+    mockConfigWithFeatureFlags("saas", {
+      enable_conversation_limits_page: true,
+    });
+
+    const items = await renderNav();
+
+    expect(
+      findItemByPath(items, "/settings/conversation-limits"),
+    ).toBeDefined();
+    expect(
+      findItemByPath(items, "/settings/org-defaults/conversation-limits"),
+    ).toBeDefined();
+  });
+
+  it("shows the personal page without the org default in a personal workspace", async () => {
+    mockConfigWithFeatureFlags("saas", {
+      enable_conversation_limits_page: true,
+    });
+    mockOrgTypeAndAccess.isPersonalOrg = true;
+    mockOrgTypeAndAccess.isTeamOrg = false;
+    mockOrgTypeAndAccess.organizationId = "org-1";
+    mockMe.data = { role: "owner", permissions: MOCK_ROLE_PERMISSIONS.owner };
+
+    const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+
+    await waitFor(() =>
+      expect(
+        findItemByPath(result.current, "/settings/conversation-limits"),
+      ).toBeDefined(),
+    );
+    expect(
+      findItemByPath(
+        result.current,
+        "/settings/org-defaults/conversation-limits",
+      ),
+    ).toBeUndefined();
   });
 });
 

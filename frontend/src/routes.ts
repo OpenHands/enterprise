@@ -35,6 +35,7 @@ export default [
       route("agent-context", "routes/agent-context-settings.tsx"),
       route("condenser", "routes/condenser-settings.tsx"),
       route("verification", "routes/verification-settings.tsx"),
+      route("conversation-limits", "routes/conversation-limits-settings.tsx"),
       route("org-defaults", "routes/org-default-llm-settings.tsx"),
       route(
         "org-defaults/condenser",
@@ -47,6 +48,10 @@ export default [
       route(
         "org-defaults/model-router",
         "routes/org-model-router-settings.tsx",
+      ),
+      route(
+        "org-defaults/conversation-limits",
+        "routes/org-default-conversation-limits-settings.tsx",
       ),
       route("mcp", "routes/mcp-settings.tsx"),
       route("skills", "routes/skills-settings.tsx"),

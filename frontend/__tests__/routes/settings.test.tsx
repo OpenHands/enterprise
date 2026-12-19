@@ -1548,6 +1548,68 @@ describe("clientLoader redirect behavior", () => {
     expect(result.headers.get("Location")).toBe("/settings");
   });
 
+  // enterprise#1876 -- the Conversation limits pages are flag-gated, so a URL
+  // typed by hand must not reach them while the flag is off.
+  it.each([
+    "/settings/conversation-limits",
+    "/settings/org-defaults/conversation-limits",
+  ])(
+    "should redirect away from %s when enable_conversation_limits_page is off",
+    async (pathname) => {
+      mockQueryClient.setQueryData(
+        ["web-client-config"],
+        createMockWebClientConfig({
+          app_mode: "saas",
+          feature_flags: {
+            enable_billing: false,
+            hide_llm_settings: false,
+            enable_jira: false,
+            enable_jira_dc: false,
+            enable_linear: false,
+            hide_users_page: false,
+            hide_billing_page: false,
+            hide_integrations_page: false,
+            enable_conversation_limits_page: false,
+          },
+        }),
+      );
+
+      const result = (await clientLoader(
+        createMockRequest(pathname) as any,
+      )) as Response;
+
+      expect(result).toBeDefined();
+      expect(result.status).toBe(302);
+      expect(result.headers.get("Location")).toBe("/settings/user");
+    },
+  );
+
+  it("should not redirect away from the personal page when the flag is on", async () => {
+    mockQueryClient.setQueryData(
+      ["web-client-config"],
+      createMockWebClientConfig({
+        app_mode: "saas",
+        feature_flags: {
+          enable_billing: false,
+          hide_llm_settings: false,
+          enable_jira: false,
+          enable_jira_dc: false,
+          enable_linear: false,
+          hide_users_page: false,
+          hide_billing_page: false,
+          hide_integrations_page: false,
+          enable_conversation_limits_page: true,
+        },
+      }),
+    );
+
+    const result = await clientLoader(
+      createMockRequest("/settings/conversation-limits") as any,
+    );
+
+    expect(result).toEqual({});
+  });
+
   describe("permissions from /me", () => {
     // Seeds a SaaS team org and a /me with the given role and permissions.
     const seedTeamOrgMe = (
@@ -1618,6 +1680,50 @@ describe("clientLoader redirect behavior", () => {
       );
 
       expect(result).toEqual({});
+    });
+
+    // enterprise#1876 -- the org default is an org-admin surface; every
+    // member sets the same field for themselves on the personal page.
+    const seedConversationLimitsFlag = () =>
+      mockQueryClient.setQueryData(
+        ["web-client-config"],
+        createMockWebClientConfig({
+          app_mode: "saas",
+          feature_flags: {
+            enable_billing: false,
+            hide_llm_settings: false,
+            enable_jira: false,
+            enable_jira_dc: false,
+            enable_linear: false,
+            hide_users_page: false,
+            hide_billing_page: false,
+            hide_integrations_page: false,
+            enable_conversation_limits_page: true,
+          },
+        }),
+      );
+
+    it("lets an org admin open the org Conversation limits page", async () => {
+      seedTeamOrgMe("admin", ["edit_org_settings"]);
+      seedConversationLimitsFlag();
+
+      const result = await clientLoader(
+        createMockRequest("/settings/org-defaults/conversation-limits") as any,
+      );
+
+      expect(result).toEqual({});
+    });
+
+    it("sends a member away from the org Conversation limits page", async () => {
+      seedTeamOrgMe("member", ["view_llm_settings"]);
+      seedConversationLimitsFlag();
+
+      const result = (await clientLoader(
+        createMockRequest("/settings/org-defaults/conversation-limits") as any,
+      )) as Response;
+
+      expect(result.status).toBe(302);
+      expect(result.headers.get("Location")).toBe("/settings");
     });
   });
 

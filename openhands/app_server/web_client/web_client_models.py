@@ -171,6 +171,14 @@ class WebClientFeatureFlags(BaseModel):
     # not this is on. Database-only: resolved per request from the
     # ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
     enable_audit_log: bool = False
+    # The Conversation limits page (enterprise#1876): when true, the settings shell
+    # shows "Conversation limits" for a member (the conversation-settings
+    # ``general`` section: max iterations and the default budget per
+    # conversation) and for an org Admin under Organization Defaults. Set from
+    # the ENABLE_CONVERSATION_LIMITS_PAGE env var. Default False so every
+    # existing install keeps today's settings UI. UI-level only -- the settings
+    # API already accepts ``conversation_settings_diff.max_budget_per_run``.
+    enable_conversation_limits_page: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

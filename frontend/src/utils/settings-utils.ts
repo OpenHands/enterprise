@@ -46,6 +46,10 @@ export const extractSettings = (
 export const ADMIN_ONLY_SETTINGS_PATHS = new Map<string, PermissionKey>([
   ["/settings/usage-monitoring", "view_org_conversations"],
   ["/settings/budgets", "edit_org_settings"],
+  // The org's default conversation limits (enterprise#1876). A member sets
+  // the same field for themselves on ``/settings/conversation-limits``, so
+  // the org-default page is org-admin only.
+  ["/settings/org-defaults/conversation-limits", "edit_org_settings"],
   ["/settings/service-accounts", "manage_service_accounts"],
   ["/settings/sandbox-access", "edit_org_settings"],
   ["/settings/audit-log", "view_audit_log"],
@@ -111,6 +115,14 @@ export function isSettingsPageHidden(
   )
     return true;
   if (!featureFlags?.enable_audit_log && path === "/settings/audit-log")
+    return true;
+  // The Conversation limits page (enterprise#1876) stays hidden until its flag
+  // is on: both the personal page and the Organization Defaults one.
+  if (
+    !featureFlags?.enable_conversation_limits_page &&
+    (path === "/settings/conversation-limits" ||
+      path === "/settings/org-defaults/conversation-limits")
+  )
     return true;
   return false;
 }
