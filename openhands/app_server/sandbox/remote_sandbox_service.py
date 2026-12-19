@@ -1201,6 +1201,9 @@ class RemoteSandboxService(SandboxService):
         await customer_gateway_hooks.assert_resume_allowed(
             stored_sandbox.credential_org_id, stored_sandbox.created_at
         )
+        from server.services.free_model_conversation_limit import check_can_resume
+
+        await check_can_resume(sandbox_id, stored_sandbox.created_by_user_id)
 
         runtime_data = await self._get_runtime_for_resume(sandbox_id)
         if runtime_data is None:
