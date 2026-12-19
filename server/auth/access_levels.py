@@ -30,6 +30,9 @@ FULL_ACCESS = 'full_access'
 SANDBOXES_CONNECT = 'sandboxes:connect'
 AUTOMATIONS_WRITE_OWN = 'automation:automations:write:own'
 AUTOMATIONS_WRITE_ORG = 'automation:automations:write:org'
+# The LLM gateway admin API refuses every API key without this scope, including
+# full-access keys; see server.llm_gateway.admin_access.
+LLM_GATEWAY_ADMIN = 'org:llm_gateway:admin'
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,7 @@ ACCESS_LEVELS: dict[str, AccessLevel] = {
             'org:conversations:write',
             'mcp:invoke',
             AUTOMATIONS_WRITE_ORG,
+            LLM_GATEWAY_ADMIN,
         },
         Permission.EDIT_ORG_SETTINGS,
     ),
