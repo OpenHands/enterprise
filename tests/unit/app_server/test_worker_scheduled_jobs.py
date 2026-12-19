@@ -4,9 +4,11 @@ import asyncio
 import contextlib
 import logging
 import time
+from pathlib import Path
 
 import psycopg
 import pytest
+import yaml
 from procrastinate import App, PsycopgConnector
 
 import run_budget_maintenance
@@ -50,6 +52,8 @@ pytestmark = pytest.mark.timeout(60)
 
 
 OFFLINE_LICENSE_FILE = '/etc/openhands/license.json'
+
+COMPOSE_FILE = Path(__file__).resolve().parents[3] / 'docker-compose.yml'
 
 
 @pytest.fixture(autouse=True)
@@ -272,6 +276,36 @@ async def test_a_job_runs_its_existing_code_in_the_worker(conninfo):
     assert status == 'succeeded'
     # Only the row older than a day is gone.
     assert _sql(conninfo, 'SELECT count(*) FROM app_conversation_start_task') == [(1,)]
+
+
+@pytest.mark.usefixtures('app_db_session')
+async def test_a_compose_install_deletes_audit_events_older_than_the_retention(
+    conninfo, monkeypatch
+):
+    # Arrange: the worker's switches from the stock Compose file, and an event
+    # on each side of the default retention of 365 days.
+    worker = yaml.safe_load(COMPOSE_FILE.read_text())['services']['worker']
+    for name, value in worker['environment'].items():
+        if name.startswith('OH_WORKER_'):
+            monkeypatch.setenv(name, value)
+    config = from_env(WorkerConfig, 'OH_WORKER').scheduled_jobs
+    _sql(
+        conninfo,
+        'INSERT INTO audit_event '
+        '(event_id, occurred_at, action, category, outcome, actor_type, target_name, source) '
+        "VALUES (gen_random_uuid(), now() - interval '400 days', 'org.secret.created', "
+        "'secret', 'success', 'user', 'EXPIRED_KEY', 'app'), "
+        "(gen_random_uuid(), now() - interval '300 days', 'org.secret.created', "
+        "'secret', 'success', 'user', 'RECENT_KEY', 'app')",
+    )
+
+    # Act
+    async with _open_worker_app(conninfo, config) as worker_app:
+        status, _ = await _run_job(worker_app, conninfo, 'maintenance_tasks')
+
+    # Assert
+    assert status == 'succeeded'
+    assert _sql(conninfo, 'SELECT target_name FROM audit_event') == [('RECENT_KEY',)]
 
 
 @pytest.mark.usefixtures('app_db_session')
