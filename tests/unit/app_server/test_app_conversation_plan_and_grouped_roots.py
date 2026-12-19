@@ -22,6 +22,7 @@ from openhands.app_server.app_conversation.additional_repositories import (
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    AppConversationInfo,
 )
 from openhands.app_server.app_conversation.app_conversation_router import (
     AGENT_SERVER,
@@ -30,7 +31,6 @@ from openhands.app_server.app_conversation.app_conversation_router import (
     _conversation_working_dir,
     _resolve_file_path,
     _select_root,
-    compute_plan_path,
     conversation_roots,
     get_conversation_plan,
     list_conversation_files,
@@ -39,6 +39,7 @@ from openhands.app_server.app_conversation.app_conversation_router import (
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     get_project_dir,
 )
+from openhands.app_server.app_conversation.plan_artifact import compute_plan_path
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.sandbox.sandbox_models import SandboxStatus
 from tests.unit.app_server.test_app_conversation_router import (
@@ -677,3 +678,56 @@ class TestConversationRootsDoc:
         assert [r.folder for r in roots] == ['enterprise', 'sdk']
         assert roots[0].primary is True
         assert roots[1].primary is False
+
+
+class TestAppConversationInfoPlanPath:
+    """``plan_path`` on the conversation metadata is the planner's PLAN.md path."""
+
+    @staticmethod
+    def _info(**kwargs):
+        return AppConversationInfo(created_by_user_id='u1', sandbox_id='sb1', **kwargs)
+
+    @pytest.mark.parametrize(
+        ('provider', 'selected_repository', 'working_dir', 'expected'),
+        [
+            (
+                ProviderType.GITHUB,
+                'OpenHands/enterprise',
+                '/workspace/project',
+                '/workspace/project/enterprise/.agents_tmp/PLAN.md',
+            ),
+            (
+                ProviderType.GITLAB,
+                'group/sub/app',
+                '/workspace/project/abc123',
+                '/workspace/project/abc123/app/agents-tmp-config/PLAN.md',
+            ),
+            (
+                ProviderType.AZURE_DEVOPS,
+                'org/proj/repo',
+                '/workspace/project/abc123',
+                '/workspace/project/abc123/repo/agents-tmp-config/PLAN.md',
+            ),
+            (
+                None,
+                None,
+                '/workspace/project/abc123',
+                '/workspace/project/abc123/.agents_tmp/PLAN.md',
+            ),
+        ],
+    )
+    def test_plan_path_matches_planner_path(
+        self, provider, selected_repository, working_dir, expected
+    ):
+        info = self._info(
+            git_provider=provider,
+            selected_repository=selected_repository,
+            tags={ARCHIVE_WORKSPACE_PATH_TAG_KEY: working_dir},
+        )
+        assert info.plan_path == expected
+        assert info.model_dump()['plan_path'] == expected
+
+    def test_plan_path_is_none_without_pinned_working_dir(self):
+        info = self._info(git_provider=ProviderType.GITLAB)
+        assert info.plan_path is None
+        assert info.model_dump()['plan_path'] is None

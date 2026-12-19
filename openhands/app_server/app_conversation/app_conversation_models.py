@@ -26,8 +26,10 @@ from openhands.app_server.app_conversation.additional_repositories import (
     AdditionalRepositoryRequest,
     ConversationRepository,
     conversation_repositories,
+    conversation_roots,
     validate_additional_repositories,
 )
+from openhands.app_server.app_conversation.plan_artifact import compute_plan_path
 from openhands.app_server.event_callback.event_callback_models import (
     EventCallbackProcessor,
 )
@@ -274,6 +276,22 @@ class AppConversationInfo(BaseModel):
             self.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY),
             self.git_provider_id,
         )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def plan_path(self) -> str | None:
+        """Absolute path of the PLAN.md the planner writes, else None.
+
+        Resolved from the launch-pinned working directory and the provider, so
+        clients read the file the planner wrote instead of assuming
+        ``/workspace/project/.agents_tmp/PLAN.md``. None for a conversation
+        started before the working directory was pinned.
+        """
+        working_dir = self.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY)
+        if not working_dir:
+            return None
+        primary = conversation_roots(working_dir, self.selected_repository, [])[0]
+        return compute_plan_path(primary.path, self.git_provider)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
