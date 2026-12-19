@@ -14,6 +14,8 @@ import { ExitConversationModal } from "./exit-conversation-modal";
 import { useClickOutsideElement } from "#/hooks/use-click-outside-element";
 import { Provider } from "#/types/settings";
 import { useUpdateConversation } from "#/hooks/mutation/use-update-conversation";
+import { useUpdateConversationPublicFlag } from "#/hooks/mutation/use-update-conversation-public-flag";
+import { useOrgTypeAndAccess } from "#/hooks/use-org-type-and-access";
 import { displaySuccessToast } from "#/utils/custom-toast-handlers";
 import { resolveAgentChip } from "#/utils/agent-display-label";
 import { useConfig } from "#/hooks/query/use-config";
@@ -31,6 +33,10 @@ export function ConversationPanel({ onClose }: ConversationPanelProps) {
   const ref = useClickOutsideElement<HTMLDivElement>(onClose);
   const navigate = useNavigate();
   const { data: config } = useConfig();
+  const { isTeamOrg } = useOrgTypeAndAccess();
+  // Sharing from the list is offered only where a team org exists and the
+  // backend supports public conversations, mirroring the in-conversation toggle.
+  const canShareWithOrg = config?.app_mode === "saas" && isTeamOrg;
 
   const [confirmDeleteModalVisible, setConfirmDeleteModalVisible] =
     React.useState(false);
@@ -70,6 +76,7 @@ export function ConversationPanel({ onClose }: ConversationPanelProps) {
   const { mutate: pauseConversationSandbox } =
     useUnifiedPauseConversationSandbox();
   const { mutate: updateConversation } = useUpdateConversation();
+  const { mutate: updatePublicFlag } = useUpdateConversationPublicFlag();
 
   const scrollContainerRef = useInfiniteScroll({
     hasNextPage: !!hasNextPage,
@@ -105,6 +112,10 @@ export function ConversationPanel({ onClose }: ConversationPanelProps) {
         },
       },
     );
+  };
+
+  const handleTogglePublic = (conversationId: string, isPublic: boolean) => {
+    updatePublicFlag({ conversationId, isPublic });
   };
 
   const handleConfirmDelete = () => {
@@ -199,6 +210,12 @@ export function ConversationPanel({ onClose }: ConversationPanelProps) {
             contextMenuOpen={openContextMenuId === conversation.id}
             onContextMenuToggle={(isOpen) =>
               setOpenContextMenuId(isOpen ? conversation.id : null)
+            }
+            isPublic={!!conversation.public}
+            onTogglePublic={
+              canShareWithOrg
+                ? (isPublic) => handleTogglePublic(conversation.id, isPublic)
+                : undefined
             }
             agentChip={resolveAgentChip(
               conversation.agent_kind,
