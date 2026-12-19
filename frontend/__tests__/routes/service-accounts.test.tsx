@@ -357,6 +357,59 @@ describe("Service accounts route", () => {
     ).toBeInTheDocument();
   });
 
+  it("sends an optional GitHub Enterprise Cloud host with a GitHub App connection", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    server.events.on("request:start", async ({ request }) => {
+      if (request.method === "PUT" && request.url.endsWith("/git-connection")) {
+        bodies.push(await request.clone().json());
+      }
+    });
+    renderPage();
+    const row = await findRow("nightly-report");
+    await userEvent.click(within(row).getByTestId("manage-service-account"));
+
+    await userEvent.click(
+      await screen.findByTestId("service-account-git-connect-button"),
+    );
+    // GitHub is the default provider and its host field starts empty
+    // (github.com).
+    expect(screen.getByTestId("service-account-git-provider")).toHaveValue(
+      "github",
+    );
+    const hostInput = screen.getByTestId("service-account-git-github-host");
+    expect(hostInput).toHaveValue("");
+    await userEvent.type(hostInput, "octo-tenant.ghe.com");
+    await userEvent.type(
+      screen.getByTestId("service-account-git-app-id"),
+      "123",
+    );
+    await userEvent.type(
+      screen.getByTestId("service-account-git-installation-id"),
+      "456",
+    );
+    await userEvent.type(
+      screen.getByTestId("service-account-git-private-key"),
+      "pem",
+    );
+    await userEvent.click(
+      screen.getByTestId("service-account-git-submit-button"),
+    );
+
+    expect(
+      await screen.findByText(/octo-tenant\.ghe\.com/),
+    ).toBeInTheDocument();
+    server.events.removeAllListeners("request:start");
+    expect(bodies).toEqual([
+      {
+        provider: "github",
+        app_id: 123,
+        installation_id: 456,
+        private_key: "pem",
+        host: "octo-tenant.ghe.com",
+      },
+    ]);
+  });
+
   it("clears a secret's description when the field is emptied in edit mode", async () => {
     const bodies: { description?: string }[] = [];
     server.events.on("request:start", async ({ request }) => {

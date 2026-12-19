@@ -361,6 +361,12 @@ async def test_forgejo_host_api_suffix_stripped():
             'https://github.com/acme/project.git',
         ),
         (
+            ProviderType.GITHUB,
+            'octo-tenant.ghe.com',
+            'acme/project',
+            'https://octo-tenant.ghe.com/acme/project.git',
+        ),
+        (
             ProviderType.BITBUCKET_DATA_CENTER,
             'bitbucket.example.com',
             'PROJ/project',
@@ -390,6 +396,28 @@ async def test_managed_provider_token_is_never_embedded_in_git_url(
 
     assert remote_url == expected_url
     assert token not in remote_url
+
+
+def test_managed_ghe_cloud_token_routes_git_and_api_to_its_tenant():
+    """A service account's ghe.com connection: Git (and so the sandbox
+    credential helper's ``credential.https://<host>`` context) goes to the
+    tenant, the REST and GraphQL APIs to ``api.<tenant>``."""
+    tokens = MappingProxyType(
+        {
+            ProviderType.GITHUB: ProviderToken(
+                token=SecretStr('ghs-tenant'), host='octo-tenant.ghe.com', managed=True
+            )
+        }
+    )
+    handler = ProviderHandler(provider_tokens=tokens)
+
+    assert handler.get_git_host(ProviderType.GITHUB) == (
+        'https',
+        'octo-tenant.ghe.com',
+    )
+    service = handler.get_service(ProviderType.GITHUB)
+    assert service.BASE_URL == 'https://api.octo-tenant.ghe.com'
+    assert service.GRAPHQL_URL == 'https://api.octo-tenant.ghe.com/graphql'
 
 
 @pytest.mark.asyncio

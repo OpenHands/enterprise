@@ -591,6 +591,43 @@ async def test_github_service_base_url_configuration():
     assert service.BASE_URL == 'https://api.github.com'
 
 
+@pytest.mark.parametrize(
+    ('base_domain', 'rest', 'graphql'),
+    [
+        (None, 'https://api.github.com', 'https://api.github.com/graphql'),
+        ('github.com', 'https://api.github.com', 'https://api.github.com/graphql'),
+        # GitHub Enterprise Cloud with data residency: api.TENANT.ghe.com.
+        (
+            'octo-tenant.ghe.com',
+            'https://api.octo-tenant.ghe.com',
+            'https://api.octo-tenant.ghe.com/graphql',
+        ),
+        # GitHub Enterprise Server keeps /api/v3 and /api/graphql, including
+        # hosts that merely contain ghe.com and are not a single tenant label.
+        (
+            'github.enterprise.com',
+            'https://github.enterprise.com/api/v3',
+            'https://github.enterprise.com/api/graphql',
+        ),
+        (
+            'ghe.com.example.com',
+            'https://ghe.com.example.com/api/v3',
+            'https://ghe.com.example.com/api/graphql',
+        ),
+        (
+            'git.octo.ghe.com.example.net',
+            'https://git.octo.ghe.com.example.net/api/v3',
+            'https://git.octo.ghe.com.example.net/api/graphql',
+        ),
+    ],
+)
+def test_github_service_api_urls_by_host(base_domain, rest, graphql):
+    service = GitHubService(
+        user_id=None, token=SecretStr('test-token'), base_domain=base_domain
+    )
+    assert (service.BASE_URL, service.GRAPHQL_URL) == (rest, graphql)
+
+
 @pytest.mark.asyncio
 async def test_github_service_graphql_url_enterprise_server():
     """Test that GraphQL URL is correctly constructed for GitHub Enterprise Server."""

@@ -163,7 +163,7 @@ export const SERVICE_ACCOUNT_HANDLERS = [
       body.provider === "github"
         ? {
             provider: body.provider,
-            host: null,
+            host: body.host?.trim().toLowerCase() || null,
             github_app_id: body.app_id,
             github_installation_id: body.installation_id,
           }
