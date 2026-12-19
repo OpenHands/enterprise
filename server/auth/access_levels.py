@@ -192,6 +192,7 @@ _SCOPE_ROUTES: dict[str, tuple[str, ...]] = {
     'conversations:write': (
         'PATCH /api/v1/app-conversations/{conversation_id}',
         'POST /api/v1/app-conversations/{conversation_id}/send-message',
+        'POST /api/v1/app-conversations/{conversation_id}/reactions',
         'POST /api/v1/app-conversations/{conversation_id}/switch_acp_effort',
         'POST /api/v1/app-conversations/{conversation_id}/switch_acp_model',
         'POST /api/v1/app-conversations/{conversation_id}/switch_profile',
