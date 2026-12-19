@@ -178,6 +178,43 @@ def test_merge_conversation_tags_with_both_none():
     assert merged_tags == {}
 
 
+def test_merge_existing_conversation_keeps_stored_user_tags():
+    """Stored user tags win over the payload; only managed keys are applied."""
+    stale_payload = {
+        'tag1': 'original',
+        'tag2': 'deleted',
+        'acpserver': 'claude-code',
+        'clientsource': 'sdk',
+        'automationrunid': 'run-2',
+    }
+
+    merged_tags = merge_conversation_tags(
+        {'tag1': 'edited', 'tag3': 'canvas', 'acpserver': 'codex'},
+        stale_payload,
+        existing_conversation=True,
+    )
+    assert merged_tags == {
+        'tag1': 'edited',
+        'tag3': 'canvas',
+        'acpserver': 'claude-code',
+        'clientsource': 'sdk',
+        'automationrunid': 'run-2',
+    }
+    # An empty stored map is authoritative: no user tag comes back.
+    assert merge_conversation_tags({}, stale_payload, existing_conversation=True) == {
+        'acpserver': 'claude-code',
+        'clientsource': 'sdk',
+        'automationrunid': 'run-2',
+    }
+
+
+def test_merge_missing_conversation_keeps_all_payload_tags():
+    """The webhook that creates the row keeps SDK and automation tags."""
+    incoming_tags = {'origin': 'sdk-script', 'automationid': 'auto-1'}
+
+    assert merge_conversation_tags({}, incoming_tags) == incoming_tags
+
+
 # ---------------------------------------------------------------------------
 # Automation Trigger Detection Tests
 # ---------------------------------------------------------------------------
