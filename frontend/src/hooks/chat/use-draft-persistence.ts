@@ -3,6 +3,8 @@ import {
   useConversationLocalStorageState,
   getConversationState,
   setConversationState,
+  markConversationDraftEdited,
+  recordConversationDraftSubmission,
 } from "#/utils/conversation-local-storage";
 import { getTextContent } from "#/components/features/chat/utils/chat-input.utils";
 
@@ -129,12 +131,21 @@ export const useDraftPersistence = (
         return;
       }
 
+      // Mark the revision with the save, not on the keystroke: until this
+      // runs, storage still holds the submitted text, which its echo must clear.
+      markConversationDraftEdited(capturedConversationId);
+
       const text = getTextContent(element).trim();
       if (text !== (state.draftMessage || "")) {
         setDraftMessage(text || null);
       }
     }, DRAFT_SAVE_DEBOUNCE_MS);
   }, [chatInputRef, state.draftMessage, setDraftMessage, conversationId]);
+
+  // Called when the composer submits, so only that submission's echo clears the draft
+  const markDraftSubmitted = useCallback(() => {
+    recordConversationDraftSubmission(conversationId);
+  }, [conversationId]);
 
   const clearDraft = useCallback(() => {
     if (saveTimeoutRef.current) {
@@ -156,6 +167,7 @@ export const useDraftPersistence = (
   return {
     saveDraft,
     clearDraft,
+    markDraftSubmitted,
     isRestored,
     hasDraft: !!state.draftMessage,
   };
