@@ -574,7 +574,8 @@ class LiteLlmManager:
             async with httpx.AsyncClient(
                 headers={
                     'x-goog-api-key': LITE_LLM_API_KEY,
-                }
+                },
+                timeout=httpx.Timeout(LITELLM_MANAGEMENT_TIMEOUT),
             ) as client:
                 user_json = await LiteLlmManager._get_user(client, keycloak_user_id)
                 if not user_json:
