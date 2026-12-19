@@ -448,10 +448,7 @@ class OrgInvitationService:
         """
         logger.info(
             'Accepting organization invitation',
-            extra={
-                'token_prefix': token[:10] + '...' if len(token) > 10 else token,
-                'user_id': str(user_id),
-            },
+            extra={'user_id': str(user_id)},
         )
 
         # Step 1: Get and validate invitation
