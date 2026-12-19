@@ -16,6 +16,7 @@ import { usePermission } from "./organizations/use-permissions";
 import { useOrgTypeAndAccess } from "./use-org-type-and-access";
 import { useSettings } from "./query/use-settings";
 import { useQuotaStatus } from "./query/use-quota-status";
+import { useExternalAgents } from "./query/use-external-agents";
 import { useIsSuperAdmin } from "./query/use-is-super-admin";
 import { I18nKey } from "#/i18n/declaration";
 
@@ -55,6 +56,7 @@ export function useSettingsNavItems(): SettingsNavRenderedItem[] {
   const { hasPermission } = usePermission();
   const { isPersonalOrg, isTeamOrg, organizationId } = useOrgTypeAndAccess();
   const { data: isSuperAdmin = false } = useIsSuperAdmin();
+  const { data: externalAgents } = useExternalAgents();
 
   // Every role has its own budget; personal workspaces have none.
   const canHaveOwnBudget = isSaasMode && isTeamOrg && !!organizationId;
@@ -143,6 +145,11 @@ export function useSettingsNavItems(): SettingsNavRenderedItem[] {
       (hasPermission(requiredPermission) && !!organizationId && !isPersonalOrg)
     );
   });
+
+  // Members see the setup page only when their org allows external agents.
+  if (!externalAgents?.enabled) {
+    items = items.filter((item) => item.to !== "/settings/connect-agents");
+  }
 
   // Everyone in a team org has their own budget; personal workspaces do not.
   if (canHaveOwnBudget && featureFlags?.enable_litellm !== false) {

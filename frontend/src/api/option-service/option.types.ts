@@ -106,6 +106,10 @@ export interface WebClientFeatureFlags {
    *  and both Agent Profile editors list them. Mirrors the
    *  ENABLE_ORG_MCP_SERVERS env var; off by default (OHE-3091). */
   enable_org_mcp_servers?: boolean;
+  /** When true, the external MCP endpoint (``/external-mcp/mcp``) accepts
+   *  Claude Code, Codex and ChatGPT. Resolved from the ENABLE_EXTERNAL_MCP
+   *  database flag only; off by default (enterprise#1863). */
+  enable_external_mcp?: boolean;
   /** The Super Admin Instance switch for proxy secret delivery (OHE-4274),
    *  resolved from the ENABLE_SECRET_PROXY database flag only; off by
    *  default. On its own it offers nothing: an organization must also be on

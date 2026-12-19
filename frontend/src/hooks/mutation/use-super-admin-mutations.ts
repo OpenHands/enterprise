@@ -339,6 +339,14 @@ export const useSetOrgMcpServersEnabled = () =>
     configFlags: ["enable_org_mcp_servers"],
   });
 
+/** Writes the ``ENABLE_EXTERNAL_MCP`` database flag. */
+export const useSetExternalMcpEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_EXTERNAL_MCP",
+    description: "Allow external agents (Claude Code, Codex, ChatGPT)",
+    configFlags: ["enable_external_mcp"],
+  });
+
 /** Writes the ``ENABLE_FACTORIES`` database flag. */
 export const useSetFactoriesEnabled = () =>
   useSetInstanceFeatureFlag({

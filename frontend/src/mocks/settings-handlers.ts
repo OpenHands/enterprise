@@ -638,6 +638,7 @@ export const SETTINGS_HANDLERS = [
         enable_byor_export: false,
         enable_super_admin: mockSaas,
         enable_service_accounts: mockSaas,
+        enable_external_mcp: mockSaas,
         enable_org_mcp_servers:
           import.meta.env.VITE_MOCK_ORG_MCP_SERVERS === "true",
         enable_org_sandbox_specs:
