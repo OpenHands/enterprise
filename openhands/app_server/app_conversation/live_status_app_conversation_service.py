@@ -55,6 +55,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ConversationTrigger,
     GitLabBrokerRequest,
     PluginSpec,
+    ReasoningEffort,
     SandboxGroupingStrategy,
     SandboxWorkspace,
 )
@@ -1149,6 +1150,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail='max_budget_per_run is not supported for ACP agent launches',
             )
+        if (
+            isinstance(agent_settings, ACPAgentSettings)
+            and request.agent_launch_additions is not None
+            and request.agent_launch_additions.selected_reasoning_effort is not None
+        ):
+            # An ACP agent owns its own model and thinking settings, so the
+            # launch-time LLM this override targets is never built.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    'agent_launch_additions.selected_reasoning_effort is not '
+                    'supported for ACP agent launches'
+                ),
+            )
         if request.llm_profile:
             if not isinstance(agent_settings, OpenHandsAgentSettings):
                 raise HTTPException(
@@ -1485,6 +1500,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     sandbox_sdk_version=runtime.sdk_version,
                     git_provider_id=request.git_provider_id,
                     max_budget_per_run=request.max_budget_per_run,
+                    selected_reasoning_effort=(
+                        request.agent_launch_additions.selected_reasoning_effort
+                        if request.agent_launch_additions
+                        else None
+                    ),
                 )
             )
 
@@ -3540,7 +3560,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         return secrets, enrichment.system_message_suffix
 
-    def _configure_llm(self, user: UserInfo, llm_model: str | None) -> LLM:
+    def _configure_llm(
+        self,
+        user: UserInfo,
+        llm_model: str | None,
+        selected_reasoning_effort: ReasoningEffort | None = None,
+    ) -> LLM:
         """Configure LLM settings.
 
         Starts from the user's saved LLM configuration and overrides only
@@ -3549,9 +3574,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         ``reasoning_effort``, ``extended_thinking_budget``, ``drop_params``)
         are preserved so that they reach the agent-server unchanged.
 
+        ``selected_reasoning_effort`` is a launch-only override from the
+        client: it replaces the resolved profile's effort for this launch
+        without touching the saved profile.
+
         Args:
             user: User information containing LLM preferences
             llm_model: Optional specific model to use, falls back to user default
+            selected_reasoning_effort: Optional launch-only effort override
 
         Returns:
             Configured LLM instance
@@ -3567,16 +3597,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             provider_base_url=self.openhands_provider_base_url,
         )
 
-        return user_llm.model_copy(
-            update={
-                'model': model,
-                'base_url': base_url,
-                'api_key': user_llm.api_key,
-                'usage_id': 'agent',
-                # Force streaming on (the SDK LLM defaults stream=False).
-                'stream': True,
-            }
-        )
+        update: dict[str, Any] = {
+            'model': model,
+            'base_url': base_url,
+            'api_key': user_llm.api_key,
+            'usage_id': 'agent',
+            # Force streaming on (the SDK LLM defaults stream=False).
+            'stream': True,
+        }
+        if selected_reasoning_effort is not None:
+            update['reasoning_effort'] = selected_reasoning_effort
+
+        return user_llm.model_copy(update=update)
 
     async def _maybe_refresh_managed_llm_key(self, user: UserInfo, llm: LLM) -> LLM:
         """Best-effort refresh for stale SaaS managed LiteLLM keys.
@@ -4039,6 +4071,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         llm_model: str | None,
         conversation_id: UUID,
         secrets: Mapping[str, Any] | None = None,
+        selected_reasoning_effort: ReasoningEffort | None = None,
     ) -> tuple[LLM, dict[str, MCPServer]]:
         """Configure LLM and MCP (Model Context Protocol) settings.
 
@@ -4048,6 +4081,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             conversation_id: Conversation ID forwarded to the OpenHands MCP server
             secrets: The conversation's final secrets (see
                 ``_merge_custom_mcp_config``)
+            selected_reasoning_effort: Launch-only reasoning effort that replaces
+                the saved profile's effort for this conversation. None keeps it.
 
         Returns:
             Tuple of (configured LLM instance, MCP config dict in the flat
@@ -4055,7 +4090,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             ``Agent.mcp_config`` field expects)
         """
         # Configure LLM
-        llm = self._configure_llm(user, llm_model)
+        llm = self._configure_llm(user, llm_model, selected_reasoning_effort)
         _logger.debug(
             'managed_llm_key_refresh:configured_llm',
             extra={
@@ -4415,6 +4450,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         sandbox_sdk_version: str | None = None,
         git_provider_id: int | None = None,
         max_budget_per_run: float | None = None,
+        selected_reasoning_effort: ReasoningEffort | None = None,
     ) -> StartConversationRequest:
         """Build a scoped request for runtime finalization."""
         llm_settings = (
@@ -4468,6 +4504,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             if max_budget_per_run is not None:
                 raise ValueError(
                     'max_budget_per_run is not supported for ACP agent launches'
+                )
+            if selected_reasoning_effort is not None:
+                raise ValueError(
+                    'agent_launch_additions.selected_reasoning_effort is not '
+                    'supported for ACP agent launches'
                 )
             acp_request = await self._build_acp_start_conversation_request(
                 user=user,
@@ -4573,7 +4614,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         # --- LLM + MCP -----------------------------------------------------
         llm, mcp_config = await self._configure_llm_and_mcp(
-            user, llm_model, conversation_id, secrets=secrets
+            user,
+            llm_model,
+            conversation_id,
+            secrets=secrets,
+            selected_reasoning_effort=selected_reasoning_effort,
         )
 
         # --- system_message_suffix (planning-agent prefix) ------------------
