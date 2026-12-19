@@ -937,6 +937,53 @@ describe("MCPSettingsScreen organization MCP servers", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("saves a locked prefilled secret name that starts with an underscore", async () => {
+    const { createSecret } = arrangeOrgMcp({
+      role: "member",
+      listings: [
+        {
+          name: "bifrost-internal",
+          managed_by: "user",
+          server: {
+            url: "https://bifrost.example/mcp",
+            transport: "http",
+            auth: { strategy: "bearer", value: REDACTED_MCP_SECRET },
+          },
+          secret_names: ["_BIFROST_TOKEN"],
+        },
+      ],
+    });
+
+    renderMcpSettingsScreen(TEAM_ORG_ID);
+    await userEvent.click(
+      await screen.findByTestId("connect-org-mcp-server-button"),
+    );
+
+    const modal = await screen.findByTestId("connect-org-mcp-server-modal");
+    const nameInput = within(modal).getByTestId("name-input");
+    expect(nameInput).toHaveValue("_BIFROST_TOKEN");
+    expect(nameInput).toHaveAttribute("readonly");
+    // a locked name is set by the org listing, so it carries no rule and is
+    // never marked invalid
+    expect(
+      within(modal).queryByTestId("name-input-rule"),
+    ).not.toBeInTheDocument();
+    expect(nameInput).toHaveAttribute("aria-invalid", "false");
+
+    await userEvent.type(within(modal).getByTestId("value-input"), "my-token");
+    const submitButton = within(modal).getByTestId("submit-button");
+    expect(submitButton).toBeEnabled();
+    await userEvent.click(submitButton);
+
+    await waitFor(() =>
+      expect(createSecret).toHaveBeenCalledWith(
+        "_BIFROST_TOKEN",
+        "my-token",
+        undefined,
+      ),
+    );
+  });
+
   it("lets admins add a user-managed listing", async () => {
     arrangeOrgMcp({ role: "admin", listings: [] });
     const createOrgMcpServer = vi
