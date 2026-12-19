@@ -3450,7 +3450,7 @@ wheels = [
 
 [[package]]
 name = "openhands-ai"
-version = "1.116.2"
+version = "1.116.3"
 source = { virtual = "." }
 dependencies = [
     { name = "aiohttp" },
