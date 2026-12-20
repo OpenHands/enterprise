@@ -48,6 +48,7 @@ export const ADMIN_ONLY_SETTINGS_PATHS = new Map<string, PermissionKey>([
   ["/settings/budgets", "edit_org_settings"],
   ["/settings/service-accounts", "manage_service_accounts"],
   ["/settings/sandbox-access", "edit_org_settings"],
+  ["/settings/external-agents", "edit_org_settings"],
   ["/settings/audit-log", "view_audit_log"],
 ]);
 
@@ -108,6 +109,12 @@ export function isSettingsPageHidden(
   if (
     !featureFlags?.enable_org_sandbox_specs &&
     path === "/settings/sandbox-access"
+  )
+    return true;
+  if (
+    !featureFlags?.enable_external_mcp &&
+    (path === "/settings/external-agents" ||
+      path === "/settings/connect-agents")
   )
     return true;
   if (!featureFlags?.enable_audit_log && path === "/settings/audit-log")

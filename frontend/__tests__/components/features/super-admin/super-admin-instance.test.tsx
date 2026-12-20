@@ -563,6 +563,14 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_org_mcp_servers",
     },
     {
+      label: "Allow external agents (beta)",
+      description: "Allow external agents (Claude Code, Codex, ChatGPT)",
+      testId: "super-admin-instance-enable-external-mcp",
+      labelKey: "SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_ENABLE",
+      flagKey: "ENABLE_EXTERNAL_MCP",
+      configFlag: "enable_external_mcp",
+    },
+    {
       label: "Enable Factories (beta)",
       description: "Enable Factories",
       testId: "super-admin-instance-enable-factories",
@@ -768,6 +776,7 @@ describe("Super Admin Instance page", () => {
         "SUPER_ADMIN$INSTANCE_SECTION_FEATURES_INTEGRATIONS",
         [
           "super-admin-instance-enable-org-mcp-servers",
+          "super-admin-instance-enable-external-mcp",
           "super-admin-instance-enable-factories",
           "super-admin-instance-enable-canvas-apps",
           "super-admin-instance-enable-org-sandbox-specs",

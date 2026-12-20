@@ -20,6 +20,7 @@ import { SANDBOX_SPECS_HANDLERS } from "./sandbox-specs-handlers";
 import { ORG_SANDBOX_ACCESS_HANDLERS } from "./org-sandbox-access-handlers";
 import { SERVICE_ACCOUNT_HANDLERS } from "./service-account-handlers";
 import { AUDIT_LOG_HANDLERS } from "./audit-log-handlers";
+import { EXTERNAL_AGENTS_HANDLERS } from "./external-agents-handlers";
 
 export const handlers = [
   ...SUPER_ADMIN_HANDLERS,
@@ -29,6 +30,7 @@ export const handlers = [
   ...AUDIT_LOG_HANDLERS,
   ...ORG_HANDLERS,
   ...SERVICE_ACCOUNT_HANDLERS,
+  ...EXTERNAL_AGENTS_HANDLERS,
   ...API_KEYS_HANDLERS,
   ...BILLING_HANDLERS,
   ...FILE_SERVICE_HANDLERS,

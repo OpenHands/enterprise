@@ -59,6 +59,7 @@ from server.routes.audit_events import (  # noqa: E402
 from server.routes.auth import api_router, oauth_router  # noqa: E402
 from server.routes.billing import billing_router  # noqa: E402
 from server.routes.email import api_router as email_router  # noqa: E402
+from server.routes.external_agents import external_agents_router  # noqa: E402
 from server.routes.feature_flags import (  # noqa: E402
     feature_flag_router,
 )
@@ -298,6 +299,9 @@ base_app.include_router(
 base_app.include_router(
     warm_runtime_admin_router
 )  # Add routes for runtime-api warm runtime configs CRUD (super-admin-only)
+base_app.include_router(
+    external_agents_router
+)  # Which external agents an org allows, and who connected them
 base_app.include_router(
     org_sandbox_access_router
 )  # Which granted sandbox specs an org allows, and its default (OHE-4441)

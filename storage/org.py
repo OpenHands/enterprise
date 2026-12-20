@@ -104,6 +104,16 @@ class Org(Base):
     allowed_sandbox_spec_names: Mapped[list[str] | None] = mapped_column(
         JSON(none_as_null=True), nullable=True
     )
+    # Whether members may connect external agents (Claude Code, Codex, ChatGPT)
+    # to this org through the external MCP endpoint. Off until an Org Admin
+    # turns it on; the instance switch (ENABLE_EXTERNAL_MCP) must be on too.
+    external_agents_enabled: Mapped[bool] = mapped_column(
+        nullable=False, server_default=false()
+    )
+    # The agents the org allows, by preset id. NULL: every agent offered.
+    external_agents_clients: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     # NULL inherits the deployment-wide daily sandbox limit.
     # Set to -1 to exempt this org from daily sandbox limits entirely
     # (for paying SaaS customers). Any other integer is the org-specific limit.

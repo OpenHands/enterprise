@@ -2,6 +2,7 @@
 
 import secrets
 from urllib.parse import urlencode, urlsplit
+from uuid import UUID
 
 from fastapi import APIRouter, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -22,6 +23,12 @@ from server.routes.external_mcp_consent_page import (
     render_callback_handoff,
     render_consent_page,
 )
+from server.services.audit_service import (
+    CATEGORY_EXTERNAL_AGENT,
+    EXTERNAL_AGENT_GRANT_CREATED,
+    TARGET_EXTERNAL_AGENT_GRANT,
+    record_audit_event,
+)
 
 CONSENT_PATH = '/external-mcp/consent'
 
@@ -29,8 +36,10 @@ CONSENT_PATH = '/external-mcp/consent'
 def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
     router = APIRouter()
 
-    async def principal(request: Request) -> tuple[str, str]:
-        """The signed-in user and org, when the feature is on for them."""
+    async def principal(
+        request: Request, client_id: str | None = None
+    ) -> tuple[str, str]:
+        """The signed-in user and org, when the feature is on for them and this agent."""
         auth = await get_user_auth(request)
         if not isinstance(auth, SaasUserAuth) or auth.auth_type != AuthType.COOKIE:
             raise HTTPException(403, 'OpenHands sign-in is required')
@@ -47,7 +56,7 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
         org_id = await auth.get_effective_org_id()
         if org_id is None:
             raise HTTPException(403, 'Organization access is required')
-        if not await feature_enabled(user_id, str(org_id)):
+        if not await feature_enabled(user_id, str(org_id), client_id):
             raise HTTPException(
                 403, 'Connecting external tools is not enabled for this organization'
             )
@@ -61,7 +70,7 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
         if pending is None:
             raise HTTPException(400, 'Authorization request expired')
         try:
-            user_id, _ = await principal(request)
+            user_id, _ = await principal(request, pending['client_id'])
         except NoCredentialsError:
             return RedirectResponse(
                 '/login?'
@@ -104,7 +113,10 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
         csrf: str = Form(...),
         decision: str = Form(...),
     ) -> HTMLResponse:
-        user_id, org_id = await principal(request)
+        pending = await provider.consent_request(handle)
+        user_id, org_id = await principal(
+            request, pending['client_id'] if pending else None
+        )
         expected = await provider.redis.getdel(
             f'external-mcp-oauth:csrf:{handle}:{user_id}'
         )
@@ -118,6 +130,18 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
             raise HTTPException(400, 'Invalid decision')
         if destination is None:
             raise HTTPException(400, 'Authorization request expired')
+        if decision == 'allow' and pending:
+            await record_audit_event(
+                request,
+                user_id=user_id,
+                org_id=UUID(org_id),
+                action=EXTERNAL_AGENT_GRANT_CREATED,
+                category=CATEGORY_EXTERNAL_AGENT,
+                target_type=TARGET_EXTERNAL_AGENT_GRANT,
+                target_id=None,
+                target_name=pending['client_id'],
+                metadata={'scopes': granted_scopes(pending)},
+            )
         return HTMLResponse(
             render_callback_handoff(destination),
             headers={

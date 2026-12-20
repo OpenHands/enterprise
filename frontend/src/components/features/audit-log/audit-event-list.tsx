@@ -148,6 +148,12 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
     I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_UPDATED,
   "integration.webhook.removed":
     I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED,
+  "external_agent.grant.created":
+    I18nKey.AUDIT_LOG$ACTION_EXTERNAL_AGENT_GRANT_CREATED,
+  "external_agent.grant.revoked":
+    I18nKey.AUDIT_LOG$ACTION_EXTERNAL_AGENT_GRANT_REVOKED,
+  "external_agent.grants.revoked_all":
+    I18nKey.AUDIT_LOG$ACTION_EXTERNAL_AGENT_GRANTS_REVOKED_ALL,
   "audit_log.exported": I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED,
   "automation.created": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_CREATED,
   "automation.updated": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_UPDATED,

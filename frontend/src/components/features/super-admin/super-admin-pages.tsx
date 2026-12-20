@@ -18,6 +18,7 @@ import {
   useSetAgentProfilesEnabled,
   useSetAuditLogEnabled,
   useSetCanvasAppsEnabled,
+  useSetExternalMcpEnabled,
   useSetFactoriesEnabled,
   useSetFactoryDashboardsEnabled,
   useSetGithubRepoSearchScopedToInstallations,
@@ -905,6 +906,8 @@ export function SuperAdminInstance() {
     useSetAgentProfilesEnabled();
   const { mutate: setOrgMcpServersEnabled, isPending: isSettingOrgMcpServers } =
     useSetOrgMcpServersEnabled();
+  const { mutate: setExternalMcpEnabled, isPending: isSettingExternalMcp } =
+    useSetExternalMcpEnabled();
   const { mutate: setFactoriesEnabled, isPending: isSettingFactories } =
     useSetFactoriesEnabled();
   const {
@@ -1017,6 +1020,19 @@ export function SuperAdminInstance() {
         >
           {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS)}
         </SettingsSwitch>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
+            testId="super-admin-instance-enable-external-mcp"
+            isToggled={config?.feature_flags?.enable_external_mcp === true}
+            isDisabled={isSettingExternalMcp}
+            onToggle={(enabled) => setExternalMcpEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_ENABLE)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_HINT)}
+          </p>
+        </div>
         <SettingsSwitch
           testId="super-admin-instance-enable-factories"
           isToggled={config?.feature_flags?.enable_factories === true}

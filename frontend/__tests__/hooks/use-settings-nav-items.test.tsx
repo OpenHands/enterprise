@@ -10,10 +10,12 @@ import {
   getSettingsUserMenuItems,
 } from "#/hooks/use-settings-nav-items";
 import { WebClientFeatureFlags } from "#/api/option-service/option.types";
+import { externalAgentsService } from "#/api/organization-service/external-agents.api";
 import { organizationService } from "#/api/organization-service/organization-service.api";
 import { I18nKey } from "#/i18n/declaration";
 import { MOCK_ROLE_PERMISSIONS } from "#/mocks/org-handlers";
 import { OrganizationUserRole } from "#/types/org";
+import { useSelectedOrganizationStore } from "#/stores/selected-organization-store";
 
 const findItemByPath = (
   items: SettingsNavRenderedItem[],
@@ -121,6 +123,7 @@ describe("useSettingsNavItems", () => {
     mockOrgTypeAndAccess.organizationId = null;
     mockOrgTypeAndAccess.selectedOrg = null;
     mockOrgTypeAndAccess.canViewOrgRoutes = false;
+    useSelectedOrganizationStore.setState({ organizationId: null });
     mockMe.data = null;
     mockIsSuperAdmin.data = false;
     mockQuotaStatus.data = { daily_limit: 100 };
@@ -159,10 +162,16 @@ describe("useSettingsNavItems", () => {
 
     await waitFor(() => {
       // Members should not see billing, credits, org, or org-members routes
-      expect(findItemByPath(result.current, "/settings/billing")).toBeUndefined();
-      expect(findItemByPath(result.current, "/settings/credits")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/billing"),
+      ).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/credits"),
+      ).toBeUndefined();
       expect(findItemByPath(result.current, "/settings/org")).toBeUndefined();
-      expect(findItemByPath(result.current, "/settings/org-members")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/org-members"),
+      ).toBeUndefined();
       // Personal LLM/Condenser/Verification routes are hidden in SaaS;
       // members see the org-defaults equivalents (read-only on the page itself).
       expect(findItemByPath(result.current, "/settings")).toBeUndefined();
@@ -217,9 +226,7 @@ describe("useSettingsNavItems", () => {
       // OSS mode should return items matching OSS_NAV_ITEMS paths,
       // minus any items hidden behind a feature flag that's off by default.
       const navItems = getNavItems(result.current);
-      const ossPaths = OSS_NAV_ITEMS.map(
-        (item) => item.to,
-      );
+      const ossPaths = OSS_NAV_ITEMS.map((item) => item.to);
       const resultPaths = navItems.map((item) =>
         item.type === "item" ? item.item.to : null,
       );
@@ -250,21 +257,15 @@ describe("useSettingsNavItems", () => {
       // Wait for config to load (check that any SAAS item is present)
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // Org routes should be included for team org admin
-      expect(
-        findItemByPath(result.current, "/settings/org"),
-      ).toBeDefined();
+      expect(findItemByPath(result.current, "/settings/org")).toBeDefined();
       expect(
         findItemByPath(result.current, "/settings/org-members"),
       ).toBeDefined();
-      expect(
-        findItemByPath(result.current, "/settings/credits"),
-      ).toBeDefined();
+      expect(findItemByPath(result.current, "/settings/credits")).toBeDefined();
       expect(
         findItemByPath(result.current, "/settings/usage-monitoring"),
       ).toBeDefined();
@@ -303,22 +304,20 @@ describe("useSettingsNavItems", () => {
       // Wait for config to load (check that any SAAS item is present)
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // Org routes should be filtered out for personal orgs
-      expect(
-        findItemByPath(result.current, "/settings/org"),
-      ).toBeUndefined();
+      expect(findItemByPath(result.current, "/settings/org")).toBeUndefined();
       expect(
         findItemByPath(result.current, "/settings/org-members"),
       ).toBeUndefined();
       expect(
         findItemByPath(result.current, "/settings/usage-monitoring"),
       ).toBeUndefined();
-      expect(findItemByPath(result.current, "/settings/budgets")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/budgets"),
+      ).toBeUndefined();
     });
 
     it("hides service accounts while enable_service_accounts is off", async () => {
@@ -402,6 +401,96 @@ describe("useSettingsNavItems", () => {
       });
     });
 
+    it.each([
+      { flag: true, role: "admin", org: "team", expected: true },
+      { flag: false, role: "admin", org: "team", expected: false },
+      { flag: true, role: "member", org: "team", expected: false },
+      { flag: true, role: "admin", org: "personal", expected: false },
+    ])(
+      "shows External Agents (flag $flag, $role, $org org): $expected",
+      async ({ flag, role, org, expected }) => {
+        mockConfigWithFeatureFlags("saas", { enable_external_mcp: flag });
+        mockOrgTypeAndAccess.isTeamOrg = org === "team";
+        mockOrgTypeAndAccess.isPersonalOrg = org === "personal";
+        mockOrgTypeAndAccess.organizationId = "org-123";
+        mockMe.data = {
+          role,
+          permissions:
+            MOCK_ROLE_PERMISSIONS[role as keyof typeof MOCK_ROLE_PERMISSIONS],
+        };
+        vi.spyOn(externalAgentsService, "get").mockResolvedValue({
+          enabled: true,
+          clients: ["codex"],
+          mcp_url: "https://app.example.com/external-mcp/mcp",
+        });
+
+        const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+
+        await waitFor(() => {
+          expect(
+            findItemByPath(result.current, "/settings/external-agents") !==
+              undefined,
+          ).toBe(expected);
+        });
+      },
+    );
+
+    it.each([
+      { enabled: true, shown: true },
+      { enabled: false, shown: false },
+    ])(
+      "shows Connect agents only when the org allows it ($enabled)",
+      async ({ enabled, shown }) => {
+        mockConfigWithFeatureFlags("saas", { enable_external_mcp: true });
+        mockOrgTypeAndAccess.isTeamOrg = true;
+        mockOrgTypeAndAccess.organizationId = "org-123";
+        useSelectedOrganizationStore.setState({ organizationId: "org-123" });
+        mockMe.data = {
+          role: "member",
+          permissions: MOCK_ROLE_PERMISSIONS.member,
+        };
+        vi.spyOn(externalAgentsService, "get").mockResolvedValue({
+          enabled,
+          clients: ["codex"],
+          mcp_url: "https://app.example.com/external-mcp/mcp",
+        });
+
+        const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+
+        await waitFor(() => {
+          expect(
+            findItemByPath(result.current, "/settings/connect-agents") !==
+              undefined,
+          ).toBe(shown);
+        });
+        expect(
+          findItemByPath(result.current, "/settings/external-agents"),
+        ).toBeUndefined();
+      },
+    );
+
+    it("never asks about external agents while the instance switch is off", async () => {
+      mockConfigWithFeatureFlags("saas", { enable_external_mcp: false });
+      mockOrgTypeAndAccess.isTeamOrg = true;
+      mockOrgTypeAndAccess.organizationId = "org-123";
+      useSelectedOrganizationStore.setState({ organizationId: "org-123" });
+      mockMe.data = { role: "admin", permissions: MOCK_ROLE_PERMISSIONS.admin };
+      const get = vi.spyOn(externalAgentsService, "get");
+
+      const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
+
+      await waitFor(() =>
+        expect(
+          findItemByPath(result.current, "/settings/sandbox-access") ??
+            getNavItems(result.current)[0],
+        ).toBeDefined(),
+      );
+      expect(get).not.toHaveBeenCalled();
+      expect(
+        findItemByPath(result.current, "/settings/connect-agents"),
+      ).toBeUndefined();
+    });
+
     it("should still show org-members for a super admin when isPersonalOrg is true and enable_integrated_idp is on", async () => {
       mockConfigWithFeatureFlags("saas", { enable_integrated_idp: true });
       mockOrgTypeAndAccess.isPersonalOrg = true;
@@ -413,9 +502,7 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // A super admin keeps org-members even on a personal workspace...
@@ -423,9 +510,7 @@ describe("useSettingsNavItems", () => {
         findItemByPath(result.current, "/settings/org-members"),
       ).toBeDefined();
       // ...but other org-only routes are still hidden for a personal org.
-      expect(
-        findItemByPath(result.current, "/settings/org"),
-      ).toBeUndefined();
+      expect(findItemByPath(result.current, "/settings/org")).toBeUndefined();
     });
 
     it("should hide org-members for a super admin on a personal org when enable_integrated_idp is off", async () => {
@@ -439,9 +524,7 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // Without the flag, a super admin gets no new nav options -- same as
@@ -455,28 +538,29 @@ describe("useSettingsNavItems", () => {
       mockConfig("saas");
       mockOrgTypeAndAccess.isTeamOrg = true;
       mockOrgTypeAndAccess.organizationId = "org-123";
-      mockMe.data = { role: "member", permissions: MOCK_ROLE_PERMISSIONS.member };
+      mockMe.data = {
+        role: "member",
+        permissions: MOCK_ROLE_PERMISSIONS.member,
+      };
 
       const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // Org routes should be hidden for members
-      expect(
-        findItemByPath(result.current, "/settings/org"),
-      ).toBeUndefined();
+      expect(findItemByPath(result.current, "/settings/org")).toBeUndefined();
       expect(
         findItemByPath(result.current, "/settings/org-members"),
       ).toBeUndefined();
       expect(
         findItemByPath(result.current, "/settings/usage-monitoring"),
       ).toBeUndefined();
-      expect(findItemByPath(result.current, "/settings/budgets")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/budgets"),
+      ).toBeUndefined();
     });
 
     it("uses /me permissions, not role, for org routes", async () => {
@@ -502,7 +586,9 @@ describe("useSettingsNavItems", () => {
       expect(
         findItemByPath(result.current, "/settings/usage-monitoring"),
       ).toBeDefined();
-      expect(findItemByPath(result.current, "/settings/budgets")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/budgets"),
+      ).toBeUndefined();
       expect(findItemByPath(result.current, "/settings/org")).toBeUndefined();
       expect(result.current.some((item) => item.type === "header")).toBe(false);
     });
@@ -525,7 +611,9 @@ describe("useSettingsNavItems", () => {
       expect(
         findItemByPath(result.current, "/settings/usage-monitoring"),
       ).toBeUndefined();
-      expect(findItemByPath(result.current, "/settings/budgets")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/budgets"),
+      ).toBeUndefined();
       expect(result.current.some((item) => item.type === "header")).toBe(false);
     });
 
@@ -540,22 +628,20 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // Org routes should be hidden when no org is selected
-      expect(
-        findItemByPath(result.current, "/settings/org"),
-      ).toBeUndefined();
+      expect(findItemByPath(result.current, "/settings/org")).toBeUndefined();
       expect(
         findItemByPath(result.current, "/settings/org-members"),
       ).toBeUndefined();
       expect(
         findItemByPath(result.current, "/settings/usage-monitoring"),
       ).toBeUndefined();
-      expect(findItemByPath(result.current, "/settings/budgets")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/budgets"),
+      ).toBeUndefined();
     });
 
     it("should hide billing route when isTeamOrg is true", async () => {
@@ -568,9 +654,7 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // Billing should be hidden for team orgs
@@ -578,9 +662,7 @@ describe("useSettingsNavItems", () => {
         findItemByPath(result.current, "/settings/billing"),
       ).toBeUndefined();
       // Credits replaces billing for team orgs
-      expect(
-        findItemByPath(result.current, "/settings/credits"),
-      ).toBeDefined();
+      expect(findItemByPath(result.current, "/settings/credits")).toBeDefined();
     });
 
     it("should show billing route for personal org", async () => {
@@ -594,15 +676,11 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         expect(result.current.length).toBeGreaterThan(0);
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
       });
 
       // Billing should be visible for personal orgs
-      expect(
-        findItemByPath(result.current, "/settings/billing"),
-      ).toBeDefined();
+      expect(findItemByPath(result.current, "/settings/billing")).toBeDefined();
       expect(
         findItemByPath(result.current, "/settings/credits"),
       ).toBeUndefined();
@@ -645,9 +723,7 @@ describe("useSettingsNavItems", () => {
           findItemByPath(result.current, "/settings/billing"),
         ).toBeUndefined();
         // Other pages should still be present
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
         expect(
           findItemByPath(result.current, "/settings/integrations"),
         ).toBeDefined();
@@ -663,9 +739,7 @@ describe("useSettingsNavItems", () => {
           findItemByPath(result.current, "/settings/integrations"),
         ).toBeUndefined();
         // Other pages should still be present
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
         expect(
           findItemByPath(result.current, "/settings/billing"),
         ).toBeDefined();
@@ -692,21 +766,15 @@ describe("useSettingsNavItems", () => {
         ).toBeUndefined();
         // Personal LLM is hidden in SaaS; the org-defaults equivalent
         // shows up instead (an org is selected in this test's setup).
-        expect(
-          findItemByPath(result.current, "/settings"),
-        ).toBeUndefined();
+        expect(findItemByPath(result.current, "/settings")).toBeUndefined();
         expect(
           findItemByPath(result.current, "/settings/org-defaults"),
         ).toBeDefined();
-        expect(
-          findItemByPath(result.current, "/settings/app"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/app")).toBeDefined();
         expect(
           findItemByPath(result.current, "/settings/secrets"),
         ).toBeDefined();
-        expect(
-          findItemByPath(result.current, "/settings/mcp"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/mcp")).toBeDefined();
       });
     });
 
@@ -716,9 +784,7 @@ describe("useSettingsNavItems", () => {
 
       await waitFor(() => {
         // All SAAS pages should be present
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
         expect(
           findItemByPath(result.current, "/settings/billing"),
         ).toBeDefined();
@@ -726,15 +792,11 @@ describe("useSettingsNavItems", () => {
           findItemByPath(result.current, "/settings/integrations"),
         ).toBeDefined();
         // Personal LLM is hidden in SaaS; users see /settings/org-defaults instead.
-        expect(
-          findItemByPath(result.current, "/settings"),
-        ).toBeUndefined();
+        expect(findItemByPath(result.current, "/settings")).toBeUndefined();
         expect(
           findItemByPath(result.current, "/settings/org-defaults"),
         ).toBeDefined();
-        expect(
-          findItemByPath(result.current, "/settings/app"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/app")).toBeDefined();
       });
     });
 
@@ -747,15 +809,9 @@ describe("useSettingsNavItems", () => {
           findItemByPath(result.current, "/settings/integrations"),
         ).toBeUndefined();
         // Other OSS pages should still be present
-        expect(
-          findItemByPath(result.current, "/settings"),
-        ).toBeDefined();
-        expect(
-          findItemByPath(result.current, "/settings/mcp"),
-        ).toBeDefined();
-        expect(
-          findItemByPath(result.current, "/settings/app"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings")).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/mcp")).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/app")).toBeDefined();
       });
     });
 
@@ -815,14 +871,15 @@ describe("useSettingsNavItems", () => {
       mockOrgTypeAndAccess.isTeamOrg = true;
       mockOrgTypeAndAccess.isPersonalOrg = false;
       mockOrgTypeAndAccess.organizationId = "org-123";
-      mockMe.data = { role: "member", permissions: MOCK_ROLE_PERMISSIONS.member };
+      mockMe.data = {
+        role: "member",
+        permissions: MOCK_ROLE_PERMISSIONS.member,
+      };
 
       const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
       await waitFor(() => {
-        expect(
-          findItemByPath(result.current, "/settings/user"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/user")).toBeDefined();
         expect(findItemByPath(result.current, "/settings")).toBeUndefined();
         expect(
           findItemByPath(result.current, "/settings/condenser"),
@@ -861,19 +918,13 @@ describe("useSettingsNavItems", () => {
       const { result } = renderHook(() => useSettingsNavItems(), { wrapper });
 
       await waitFor(() => {
-        expect(
-          findItemByPath(result.current, "/settings"),
-        ).toBeUndefined();
+        expect(findItemByPath(result.current, "/settings")).toBeUndefined();
         expect(
           findItemByPath(result.current, "/settings/integrations"),
         ).toBeUndefined();
         // Other OSS pages should still be present
-        expect(
-          findItemByPath(result.current, "/settings/mcp"),
-        ).toBeDefined();
-        expect(
-          findItemByPath(result.current, "/settings/app"),
-        ).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/mcp")).toBeDefined();
+        expect(findItemByPath(result.current, "/settings/app")).toBeDefined();
         expect(
           findItemByPath(result.current, "/settings/secrets"),
         ).toBeDefined();
@@ -942,7 +993,9 @@ describe("useSettingsNavItems", () => {
       expect(
         findItemByPath(result.current, "/settings/your-budget"),
       ).toBeUndefined();
-      expect(findItemByPath(result.current, "/settings/budgets")).toBeUndefined();
+      expect(
+        findItemByPath(result.current, "/settings/budgets"),
+      ).toBeUndefined();
     });
   });
 
@@ -1045,9 +1098,9 @@ describe("account-menu settings items", () => {
   });
 
   it("marks Application as menu-only in OSS nav", () => {
-    expect(OSS_NAV_ITEMS.find((item) => item.to === "/settings/app")?.menuOnly).toBe(
-      true,
-    );
+    expect(
+      OSS_NAV_ITEMS.find((item) => item.to === "/settings/app")?.menuOnly,
+    ).toBe(true);
   });
 
   it("keeps menu-only items out of the sidebar and in the account menu", () => {

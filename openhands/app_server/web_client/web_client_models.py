@@ -171,6 +171,13 @@ class WebClientFeatureFlags(BaseModel):
     # not this is on. Database-only: resolved per request from the
     # ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
     enable_audit_log: bool = False
+    # External agents (Claude Code, Codex): when true, the settings shell shows
+    # Org Admins the "External Agents" page and, in orgs that allow it, members
+    # the "Connect agents" page. Database-only: the Instance switch a Super
+    # Admin sets (the ENABLE_EXTERNAL_MCP flag). Whether an organization may
+    # use it is per org and per request: GET
+    # /api/organizations/{org_id}/external-agents. Default False.
+    enable_external_mcp: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

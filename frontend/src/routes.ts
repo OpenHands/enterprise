@@ -61,6 +61,8 @@ export default [
       route("audit-log", "routes/audit-log.tsx"),
       route("service-accounts", "routes/service-accounts.tsx"),
       route("sandbox-access", "routes/org-sandbox-access.tsx"),
+      route("external-agents", "routes/external-agents-admin.tsx"),
+      route("connect-agents", "routes/connect-agents.tsx"),
       route("org", "routes/manage-org.tsx"),
       route("usage-monitoring", "routes/usage-monitoring.tsx"),
       route("admin-dashboard", "routes/admin-dashboard.tsx"),
