@@ -1542,6 +1542,87 @@ async def test_update_instance_settings_rejects_invalid_values(
     assert resp.status_code == 422
 
 
+RESOLVER_LABEL_URL = '/api/admin/resolver-label'
+
+
+@pytest.fixture
+def resolver_label_db(async_session_maker):
+    with patch('storage.instance_settings_store.a_session_maker', async_session_maker):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_a_super_admin_changes_the_resolver_label(
+    mock_app, grant_manage_super_admins, resolver_label_db
+):
+    # Act
+    async with _client(mock_app) as client:
+        resp = await client.put(RESOLVER_LABEL_URL, json={'resolver_label': 'oh-agent'})
+        saved = await client.get(RESOLVER_LABEL_URL)
+
+    # Assert
+    assert resp.status_code == 200
+    assert saved.json() == {'resolver_label': 'oh-agent', 'env_resolver_label': None}
+
+
+@pytest.mark.asyncio
+async def test_only_a_super_admin_can_read_or_change_the_resolver_label(
+    mock_app, deny_manage_super_admins
+):
+    # Act
+    async with _client(mock_app) as client:
+        read = await client.get(RESOLVER_LABEL_URL)
+        change = await client.put(
+            RESOLVER_LABEL_URL, json={'resolver_label': 'oh-agent'}
+        )
+
+    # Assert
+    assert (read.status_code, change.status_code) == (403, 403)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'resolver_label',
+    [
+        pytest.param('', id='empty'),
+        pytest.param('   ', id='blank'),
+        pytest.param('oh agent', id='space'),
+        pytest.param('@oh-agent', id='mention-sign'),
+        pytest.param('oh.agent', id='dot'),
+        pytest.param('-oh-agent', id='leading-hyphen'),
+        pytest.param('x' * 51, id='too-long'),
+    ],
+)
+async def test_an_empty_or_invalid_resolver_label_is_rejected(
+    resolver_label, mock_app, grant_manage_super_admins
+):
+    # Act
+    async with _client(mock_app) as client:
+        resp = await client.put(
+            RESOLVER_LABEL_URL, json={'resolver_label': resolver_label}
+        )
+
+    # Assert
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_the_resolver_label_names_the_label_the_deployment_sets(
+    mock_app, grant_manage_super_admins, resolver_label_db
+):
+    # Arrange
+    with patch('server.routes.instance_admin.OH_RESOLVER_LABEL', 'oh-pinned'):
+        # Act
+        async with _client(mock_app) as client:
+            resp = await client.get(RESOLVER_LABEL_URL)
+
+    # Assert
+    assert resp.json() == {
+        'resolver_label': 'openhands',
+        'env_resolver_label': 'oh-pinned',
+    }
+
+
 NO_SETUP_STATE = {
     'wizard_pending': False,
     'guide_org_id': None,

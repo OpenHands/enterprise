@@ -3646,6 +3646,7 @@ INSTANCE_STORES = (
     'auth_provider_user_store',
     'feature_flag_store',
     'instance_operational_settings',
+    'instance_settings_store',
     'oauth_token_store',
     'org_member_store',
     'org_store',
@@ -4353,6 +4354,25 @@ async def test_changing_an_operational_setting_records_the_old_and_new_value(
         'Operational settings',
     )
     assert event.changes == [{'field': 'concurrent_sandboxes', 'old': 5, 'new': 8}]
+
+
+@pytest.mark.asyncio
+async def test_changing_the_resolver_label_records_the_old_and_new_label(instance):
+    # Act
+    response = instance.client.put(
+        '/api/admin/resolver-label', json={'resolver_label': 'oh-agent'}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.target_name) == (
+        'instance.settings.updated',
+        'Resolver label',
+    )
+    assert event.changes == [
+        {'field': 'resolver_label', 'old': 'openhands', 'new': 'oh-agent'}
+    ]
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ from integrations.jira.jira_payload import (
     JiraEventType,
     JiraPayloadError,
     JiraPayloadParser,
+    JiraPayloadParseResult,
     JiraPayloadSkipped,
     JiraPayloadSuccess,
     JiraWebhookPayload,
@@ -31,7 +32,6 @@ from integrations.jira.jira_view import JiraFactory
 from integrations.manager import Manager
 from integrations.models import Message
 from integrations.utils import (
-    HOST,
     HOST_URL,
     OPENHANDS_RESOLVER_TEMPLATES_DIR,
     format_jira_comment_body,
@@ -58,8 +58,6 @@ from storage.jira_workspace import JiraWorkspace
 
 JIRA_CLOUD_API_URL = 'https://api.atlassian.com/ex/jira'
 
-OH_LABEL, INLINE_OH_LABEL = get_oh_labels(HOST)
-
 
 class JiraManager(Manager[JiraViewInterface]):
     """Manager for processing Jira webhook events.
@@ -74,13 +72,18 @@ class JiraManager(Manager[JiraViewInterface]):
         self.jinja_env = Environment(
             loader=FileSystemLoader(OPENHANDS_RESOLVER_TEMPLATES_DIR + 'jira')
         )
-        self.payload_parser = JiraPayloadParser(
-            oh_label=OH_LABEL,
-            inline_oh_label=INLINE_OH_LABEL,
-        )
+        self.payload_parser = JiraPayloadParser(*get_oh_labels())
         # Service-account accountId per workspace.id, resolved lazily from
         # /myself for matching picker mentions.
         self._svc_mention_cache: dict[int, str] = {}
+
+    def _parse_payload(self, payload: dict) -> JiraPayloadParseResult:
+        """Parse a webhook payload against the resolver label in use now."""
+        (
+            self.payload_parser.oh_label,
+            self.payload_parser.inline_oh_label,
+        ) = get_oh_labels()
+        return self.payload_parser.parse(payload)
 
     async def receive_message(self, message: Message):
         """Process incoming Jira webhook message.
@@ -102,7 +105,7 @@ class JiraManager(Manager[JiraViewInterface]):
             extra={'raw_payload': raw_payload},
         )
 
-        parse_result = self.payload_parser.parse(raw_payload)
+        parse_result = self._parse_payload(raw_payload)
 
         if isinstance(parse_result, JiraPayloadSkipped):
             logger.info(
@@ -509,7 +512,7 @@ class JiraManager(Manager[JiraViewInterface]):
 
         This method is used by the route for signature verification.
         """
-        parse_result = self.payload_parser.parse(payload)
+        parse_result = self._parse_payload(payload)
         if isinstance(parse_result, JiraPayloadSuccess):
             return parse_result.payload.workspace_name
         return None

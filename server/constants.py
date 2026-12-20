@@ -25,6 +25,11 @@ IS_FEATURE_ENV = (
 )  # Does not include the staging deployment
 IS_LOCAL_ENV = bool(HOST == 'localhost')
 
+# The resolver label the deployment starts with, or empty when it sets none.
+# Boot saves it only while no label is saved. After that the label is managed
+# on the Instance Settings page.
+OH_RESOLVER_LABEL = os.getenv('OH_RESOLVER_LABEL', '').strip()
+
 # Pattern for byor keys. Making this an environment variable allows different patterns so multiple environments can use
 # the same litellm instance in development
 BYOR_KEY_ALIAS_PATTERN = os.getenv(

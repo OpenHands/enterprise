@@ -20,6 +20,7 @@ import {
   useSetAuditLogEnabled,
   useSetCanvasAppsEnabled,
   useSetFactoriesEnabled,
+  useSetFactoryDashboardsEnabled,
   useSetGithubRepoSearchScopedToInstallations,
   useSetOrgMcpServersEnabled,
   useSetOrgSandboxSpecsEnabled,
@@ -60,6 +61,7 @@ import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
 import { InstanceGitLabRelaySetting } from "./instance-gitlab-relay-setting";
+import { InstanceResolverLabelSetting } from "./instance-resolver-label-setting";
 import { InstanceAuditLogRetentionSetting } from "./instance-audit-log-retention-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
@@ -907,6 +909,10 @@ export function SuperAdminInstance() {
     useSetOrgMcpServersEnabled();
   const { mutate: setFactoriesEnabled, isPending: isSettingFactories } =
     useSetFactoriesEnabled();
+  const {
+    mutate: setFactoryDashboardsEnabled,
+    isPending: isSettingFactoryDashboards,
+  } = useSetFactoryDashboardsEnabled();
   const { mutate: setCanvasAppsEnabled, isPending: isSettingCanvasApps } =
     useSetCanvasAppsEnabled();
   const {
@@ -1024,6 +1030,14 @@ export function SuperAdminInstance() {
           {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES)}
         </SettingsSwitch>
         <SettingsSwitch
+          testId="super-admin-instance-enable-factory-dashboards"
+          isToggled={config?.feature_flags?.enable_factory_dashboards === true}
+          isDisabled={isSettingFactoryDashboards}
+          onToggle={(enabled) => setFactoryDashboardsEnabled(enabled)}
+        >
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORY_DASHBOARDS)}
+        </SettingsSwitch>
+        <SettingsSwitch
           testId="super-admin-instance-enable-canvas-apps"
           isToggled={config?.feature_flags?.enable_canvas_apps === true}
           isDisabled={isSettingCanvasApps}
@@ -1091,6 +1105,7 @@ export function SuperAdminInstance() {
           </p>
         </div>
         <InstanceGitLabRelaySetting />
+        <InstanceResolverLabelSetting />
       </InstanceSettingsSection>
     </div>
   );

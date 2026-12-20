@@ -226,6 +226,19 @@ export const useUpdateInstanceSettings = () => {
   });
 };
 
+/** Saves the label that starts OpenHands. Super Admins only. */
+export const useUpdateResolverLabel = () => {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (resolverLabel: string) =>
+      superAdminService.updateResolverLabel(resolverLabel),
+    onSuccess: (data) => {
+      queryClient.setQueryData(SUPER_ADMIN_QUERY_KEYS.resolverLabel, data);
+    },
+  });
+};
+
 export const useUpdateSetupState = () => {
   const queryClient = useQueryClient();
 
@@ -303,7 +316,7 @@ const useSetInstanceFeatureFlag = ({
 export const useSetServiceAccountsEnabled = () =>
   useSetInstanceFeatureFlag({
     key: SERVICE_ACCOUNTS_FLAG_KEY,
-    description: "Enable Service Accounts (beta)",
+    description: "Enable Service Accounts",
     configFlags: ["enable_service_accounts"],
   });
 
@@ -345,6 +358,14 @@ export const useSetFactoriesEnabled = () =>
     key: "ENABLE_FACTORIES",
     description: "Enable Factories",
     configFlags: ["enable_factories"],
+  });
+
+/** Writes the ``ENABLE_FACTORY_DASHBOARDS`` database flag. */
+export const useSetFactoryDashboardsEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_FACTORY_DASHBOARDS",
+    description: "Enable Factory Dashboards",
+    configFlags: ["enable_factory_dashboards"],
   });
 
 /** Writes the ``ENABLE_CANVAS_APPS`` database flag. */

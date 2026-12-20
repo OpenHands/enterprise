@@ -1738,6 +1738,7 @@ _AGENT_PROFILES_FLAGS = (
 _ORG_MCP_SERVERS_FLAGS = ('enable_org_mcp_servers',)
 _SWITCH_FLAGS = _AGENT_PROFILES_FLAGS + _ORG_MCP_SERVERS_FLAGS
 _FACTORIES_FLAGS = ('enable_factories',)
+_FACTORY_DASHBOARDS_FLAGS = ('enable_factory_dashboards',)
 _CANVAS_APPS_FLAGS = ('enable_canvas_apps',)
 _ORG_SANDBOX_SPECS_FLAGS = ('enable_org_sandbox_specs',)
 _AUDIT_LOG_FLAGS = ('enable_audit_log',)
@@ -1745,6 +1746,7 @@ _ALL_HANDS_MODE_FLAGS = ('enable_all_hands_mode',)
 _ALL_FLAGS = (
     _SWITCH_FLAGS
     + _FACTORIES_FLAGS
+    + _FACTORY_DASHBOARDS_FLAGS
     + _CANVAS_APPS_FLAGS
     + _ORG_SANDBOX_SPECS_FLAGS
     + _AUDIT_LOG_FLAGS
@@ -1763,10 +1765,10 @@ class TestInstanceFeatureSwitches:
     """The Agent Profiles and Organization MCP Servers flags resolve from the
     ENABLE_AGENT_PROFILES and ENABLE_ORG_MCP_SERVERS database flags first, then
     from the value the environment gave each web-client flag. Factories,
-    Agent Canvas Apps, org-managed Sandbox Specs, the Audit Log and All Hands
-    Mode resolve from the ENABLE_FACTORIES, ENABLE_CANVAS_APPS,
-    ENABLE_ORG_SANDBOX_SPECS, ENABLE_AUDIT_LOG and ENABLE_ALL_HANDS_MODE
-    database flags only.
+    Factory dashboards, Agent Canvas Apps, org-managed Sandbox Specs, the Audit
+    Log and All Hands Mode resolve from the ENABLE_FACTORIES,
+    ENABLE_FACTORY_DASHBOARDS, ENABLE_CANVAS_APPS, ENABLE_ORG_SANDBOX_SPECS,
+    ENABLE_AUDIT_LOG and ENABLE_ALL_HANDS_MODE database flags only.
 
     The feature flag service runs for real against the test database; only
     the global config and the unrelated integrated-IDP lookup are stubbed.
@@ -1818,6 +1820,13 @@ class TestInstanceFeatureSwitches:
             ),
             (
                 {
+                    'ENABLE_FACTORY_DASHBOARDS': 'true',
+                    'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_FACTORY_DASHBOARDS': 'true',
+                },
+                (),
+            ),
+            (
+                {
                     'ENABLE_CANVAS_APPS': 'true',
                     'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_CANVAS_APPS': 'true',
                 },
@@ -1851,6 +1860,7 @@ class TestInstanceFeatureSwitches:
             'bare-env-on',
             'one-bare-flag-on',
             'factories-env-ignored',
+            'factory-dashboards-env-ignored',
             'canvas-apps-env-ignored',
             'org-sandbox-specs-env-ignored',
             'audit-log-env-ignored',
@@ -1880,6 +1890,9 @@ class TestInstanceFeatureSwitches:
         )
         await FeatureFlagStore.create_flag(key='ENABLE_FACTORIES', enabled=row_enabled)
         await FeatureFlagStore.create_flag(
+            key='ENABLE_FACTORY_DASHBOARDS', enabled=row_enabled
+        )
+        await FeatureFlagStore.create_flag(
             key='ENABLE_CANVAS_APPS', enabled=row_enabled
         )
         await FeatureFlagStore.create_flag(
@@ -1895,6 +1908,7 @@ class TestInstanceFeatureSwitches:
             {
                 **_structured_switch_env(env_value),
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_FACTORIES': env_value,
+                'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_FACTORY_DASHBOARDS': env_value,
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_CANVAS_APPS': env_value,
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_ORG_SANDBOX_SPECS': env_value,
                 'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_AUDIT_LOG': env_value,
@@ -1912,6 +1926,7 @@ class TestInstanceFeatureSwitches:
             ('ENABLE_AGENT_PROFILES', _AGENT_PROFILES_FLAGS),
             ('ENABLE_ORG_MCP_SERVERS', _ORG_MCP_SERVERS_FLAGS),
             ('ENABLE_FACTORIES', _FACTORIES_FLAGS),
+            ('ENABLE_FACTORY_DASHBOARDS', _FACTORY_DASHBOARDS_FLAGS),
             ('ENABLE_CANVAS_APPS', _CANVAS_APPS_FLAGS),
             ('ENABLE_ORG_SANDBOX_SPECS', _ORG_SANDBOX_SPECS_FLAGS),
             ('ENABLE_AUDIT_LOG', _AUDIT_LOG_FLAGS),
