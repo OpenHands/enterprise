@@ -381,7 +381,7 @@ describe("Super Admin Instance page", () => {
       );
       expect(toggle).toBeChecked();
       expect(translations.SUPER_ADMIN$INSTANCE_ENABLE_SERVICE_ACCOUNTS.en).toBe(
-        "Enable Service Accounts (beta)",
+        "Enable Service Accounts",
       );
     });
 
@@ -501,7 +501,7 @@ describe("Super Admin Instance page", () => {
         expect(postBodies).toEqual([
           {
             key: "ENABLE_SERVICE_ACCOUNTS",
-            description: "Enable Service Accounts (beta)",
+            description: "Enable Service Accounts",
             enabled: true,
           },
         ]),
@@ -547,7 +547,7 @@ describe("Super Admin Instance page", () => {
 
   describe.each([
     {
-      label: "Enable Agent Profiles (beta)",
+      label: "Enable Agent Profiles",
       description: "Enable Agent Profiles",
       testId: "super-admin-instance-enable-agent-profiles",
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_AGENT_PROFILES",
@@ -555,7 +555,7 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_agent_profiles_page",
     },
     {
-      label: "Enable Organization MCP Servers (beta)",
+      label: "Enable Organization MCP Servers",
       description: "Enable Organization MCP Servers",
       testId: "super-admin-instance-enable-org-mcp-servers",
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS",
@@ -569,6 +569,14 @@ describe("Super Admin Instance page", () => {
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES",
       flagKey: "ENABLE_FACTORIES",
       configFlag: "enable_factories",
+    },
+    {
+      label: "Enable Factory Dashboards (beta)",
+      description: "Enable Factory Dashboards",
+      testId: "super-admin-instance-enable-factory-dashboards",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_FACTORY_DASHBOARDS",
+      flagKey: "ENABLE_FACTORY_DASHBOARDS",
+      configFlag: "enable_factory_dashboards",
     },
     {
       label: "Enable Agent Canvas Apps (beta)",

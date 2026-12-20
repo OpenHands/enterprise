@@ -19,6 +19,7 @@ import {
   useSetAuditLogEnabled,
   useSetCanvasAppsEnabled,
   useSetFactoriesEnabled,
+  useSetFactoryDashboardsEnabled,
   useSetGithubRepoSearchScopedToInstallations,
   useSetOrgMcpServersEnabled,
   useSetOrgSandboxSpecsEnabled,
@@ -907,6 +908,10 @@ export function SuperAdminInstance() {
     useSetOrgMcpServersEnabled();
   const { mutate: setFactoriesEnabled, isPending: isSettingFactories } =
     useSetFactoriesEnabled();
+  const {
+    mutate: setFactoryDashboardsEnabled,
+    isPending: isSettingFactoryDashboards,
+  } = useSetFactoryDashboardsEnabled();
   const { mutate: setCanvasAppsEnabled, isPending: isSettingCanvasApps } =
     useSetCanvasAppsEnabled();
   const {
@@ -1020,6 +1025,14 @@ export function SuperAdminInstance() {
           onToggle={(enabled) => setFactoriesEnabled(enabled)}
         >
           {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES)}
+        </SettingsSwitch>
+        <SettingsSwitch
+          testId="super-admin-instance-enable-factory-dashboards"
+          isToggled={config?.feature_flags?.enable_factory_dashboards === true}
+          isDisabled={isSettingFactoryDashboards}
+          onToggle={(enabled) => setFactoryDashboardsEnabled(enabled)}
+        >
+          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_FACTORY_DASHBOARDS)}
         </SettingsSwitch>
         <SettingsSwitch
           testId="super-admin-instance-enable-canvas-apps"

@@ -87,6 +87,7 @@ def _custom_action_event_payload() -> dict:
         'source': 'agent',
         'parent_id': None,
         'thought': [],
+        'chat_replay': None,
         'reasoning_content': None,
         'thinking_blocks': [],
         'responses_reasoning_item': None,
