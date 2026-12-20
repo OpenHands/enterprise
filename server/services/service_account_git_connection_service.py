@@ -289,8 +289,10 @@ class ServiceAccountGitConnectionService:
         if connection is None:
             return None
         provider = ProviderType(connection.provider)
+        installation_id: int | None = None
         if provider == ProviderType.GITHUB:
             credentials = connection.credentials
+            installation_id = int(credentials['installation_id'])
             try:
                 token = await self._github_installation_token(
                     int(credentials['app_id']),
@@ -314,6 +316,7 @@ class ServiceAccountGitConnectionService:
             user_id=None,
             host=connection.host,
             managed=True,
+            github_installation_id=installation_id,
         )
 
     async def _validate_github_credentials(

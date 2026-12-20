@@ -22,6 +22,22 @@ class GitHubMixinBase(BaseGitService, HTTPClient):
 
     BASE_URL: str
     GRAPHQL_URL: str
+    # True when the token is a GitHub App installation token an organization
+    # admin configured for a service account (``ProviderToken.managed``), not
+    # a user's token: the /user endpoints answer 403 for it, so repositories
+    # are listed and searched through /installation/repositories instead.
+    managed_installation: bool = False
+    managed_installation_id: int | None = None
+
+    def use_managed_installation(self, installation_id: int | None) -> None:
+        """Treat the token as a managed GitHub App installation token.
+
+        It is minted and refreshed by the app server, never through a user's
+        linked-account token stores, so a 401 must not swap in a user token.
+        """
+        self.managed_installation = True
+        self.managed_installation_id = installation_id
+        self.refresh = False
 
     @staticmethod
     def _resolve_primary_email(emails: list[dict]) -> str | None:

@@ -16,6 +16,18 @@ from openhands.app_server.utils.logger import openhands_logger as logger
 # to the environment variable of the same name until it has a database row.
 SCOPE_REPO_SEARCH_FLAG = 'GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS'
 
+# The most repositories read from a managed installation for one search. An
+# installation holds the repositories an admin granted one app, so this bounds
+# the work without hiding any in ordinary installations.
+MAX_INSTALLATION_REPOS = 1000
+_INSTALLATION_PER_PAGE = 100
+# Search sort keys and the repository fields they order by.
+_SEARCH_SORT_FIELDS = {
+    'stars': 'stargazers_count',
+    'forks': 'forks_count',
+    'updated': 'updated_at',
+}
+
 
 class GitHubReposMixin(GitHubMixinBase):
     """
@@ -23,6 +35,11 @@ class GitHubReposMixin(GitHubMixinBase):
     """
 
     async def get_installations(self) -> list[str]:
+        if self.managed_installation:
+            # An installation token belongs to exactly one installation.
+            if self.managed_installation_id is None:
+                return []
+            return [str(self.managed_installation_id)]
         url = f'{self.BASE_URL}/user/installations'
         response, _ = await self._make_request(url)
         installations = response.get('installations', [])
@@ -65,6 +82,66 @@ class GitHubReposMixin(GitHubMixinBase):
 
         return repos[:max_repos]  # Trim to max_repos if needed
 
+    def _is_managed_installation(self, installation_id: str | None) -> bool:
+        """Whether ``installation_id`` (if given) names the token's installation.
+
+        Any other installation is not reachable with this token, so asking for
+        it yields no repositories rather than the token's own.
+        """
+        if not installation_id:
+            return True
+        return self.managed_installation_id is not None and str(installation_id) == str(
+            self.managed_installation_id
+        )
+
+    async def _managed_installation_repos(self, max_repos: int) -> list[dict]:
+        """The repositories the managed installation token can access."""
+        return await self._fetch_paginated_repos(
+            f'{self.BASE_URL}/installation/repositories',
+            {'per_page': str(_INSTALLATION_PER_PAGE)},
+            max_repos,
+            extract_key='repositories',
+        )
+
+    async def _search_managed_installation(
+        self, query: str, per_page: int, sort: str, order: str, public: bool
+    ) -> list[Repository]:
+        """Search the installation's own repositories by name.
+
+        GitHub's /search/repositories also returns public repositories outside
+        the installation, and the user-scoped search needs /user, which an
+        installation token cannot read. So the installation's repositories are
+        read and matched here: a result is always a repository the token can
+        reach.
+        """
+        repos = await self._managed_installation_repos(MAX_INSTALLATION_REPOS)
+        needle = query.strip().lower()
+        if public:
+            # A repository URL: https://<host>/<owner>/<repo>[.git][/...]
+            parts = needle.split('/')
+            if len(parts) < 5:
+                return []
+            repo_name = parts[4].removesuffix('.git')
+            wanted = f'{parts[3]}/{repo_name}'
+            matches = [r for r in repos if (r.get('full_name') or '').lower() == wanted]
+        elif '/' in needle:
+            owner, name_part = needle.split('/', 1)
+            matches = [
+                r
+                for r in repos
+                if (r.get('owner') or {}).get('login', '').lower() == owner
+                and name_part in (r.get('name') or '').lower()
+            ]
+        else:
+            matches = [r for r in repos if needle in (r.get('full_name') or '').lower()]
+        field = _SEARCH_SORT_FIELDS.get(sort)
+        if field is not None:
+            matches.sort(
+                key=lambda r: (r.get(field) is not None, r.get(field) or 0),
+                reverse=order != 'asc',
+            )
+        return [self._parse_repository(repo) for repo in matches[:per_page]]
+
     def parse_pushed_at_date(self, repo):
         ts = repo.get('pushed_at')
         return datetime.strptime(ts, '%Y-%m-%dT%H:%M:%SZ') if ts else datetime.min
@@ -105,7 +182,14 @@ class GitHubReposMixin(GitHubMixinBase):
         query: str | None = None,
     ):
         params = {'page': str(page), 'per_page': str(per_page)}
-        if installation_id:
+        if self.managed_installation:
+            if not self._is_managed_installation(installation_id):
+                return []
+            # GET /installation/repositories takes no sort: GitHub's order.
+            url = f'{self.BASE_URL}/installation/repositories'
+            response, headers = await self._make_request(url, params)
+            response = response.get('repositories', [])
+        elif installation_id:
             url = f'{self.BASE_URL}/user/installations/{installation_id}/repositories'
             response, headers = await self._make_request(url, params)
             response = response.get('repositories', [])
@@ -126,7 +210,11 @@ class GitHubReposMixin(GitHubMixinBase):
         PER_PAGE = 100  # Maximum allowed by GitHub API
         all_repos: list[dict] = []
 
-        if app_mode == AppMode.SAAS:
+        if self.managed_installation:
+            all_repos = await self._managed_installation_repos(MAX_REPOS)
+            if sort == 'pushed':
+                all_repos.sort(key=self.parse_pushed_at_date, reverse=True)
+        elif app_mode == AppMode.SAAS:
             # Get all installation IDs and fetch repos for each one
             installation_ids = await self.get_installations()
 
@@ -220,6 +308,10 @@ class GitHubReposMixin(GitHubMixinBase):
         public: bool,
         app_mode: AppMode,
     ) -> list[Repository]:
+        if self.managed_installation:
+            return await self._search_managed_installation(
+                query, per_page, sort, order, public
+            )
         url = f'{self.BASE_URL}/search/repositories'
         params = {
             'per_page': per_page,

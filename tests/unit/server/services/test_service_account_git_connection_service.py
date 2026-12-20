@@ -107,6 +107,7 @@ async def test_bitbucket_connection_is_encrypted_and_resolves_provider_token(
     assert token.token == SecretStr('repository-token')
     assert token.host == 'bitbucket.example.com'
     assert token.managed is True
+    assert token.github_installation_id is None
 
     async with async_session_maker() as session:
         raw = (
@@ -175,6 +176,8 @@ async def test_github_app_connection_mints_current_installation_token(
     assert token.token == SecretStr('ghs-current-installation-token')
     assert token.host is None
     assert token.managed is True
+    # Repository listing goes through this installation, not /user.
+    assert token.github_installation_id == 456
     mint.assert_awaited_once_with(123, 456, private_key.get_secret_value(), host=None)
 
 
@@ -543,6 +546,7 @@ async def test_ghe_cloud_host_is_normalized_validated_stored_and_read_back(
     assert provider == ProviderType.GITHUB
     assert token.host == TENANT
     assert token.managed is True
+    assert token.github_installation_id == 456
     mint.assert_awaited_once_with(123, 456, 'pem', host=TENANT)
 
 
