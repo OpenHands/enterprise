@@ -4,8 +4,8 @@ All Hands Mode lets the members of an org send follow-up messages to the
 conversations of an automation that runs as a service account. The org switch
 is off for every org, the ones that exist too: an Org Admin turns it on.
 
-Revision ID: 253
-Revises: 252
+Revision ID: 254
+Revises: 253
 Create Date: 2026-12-01
 """
 
@@ -14,8 +14,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '253'
-down_revision: str | None = '252'
+revision: str = '254'
+down_revision: str | None = '253'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
