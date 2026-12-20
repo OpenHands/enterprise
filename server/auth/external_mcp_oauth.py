@@ -10,6 +10,7 @@ import json
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 
@@ -22,7 +23,11 @@ from mcp.server.auth.provider import (
     TokenError,
 )
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import (
+    InvalidRedirectUriError,
+    OAuthClientInformationFull,
+    OAuthToken,
+)
 from pydantic import AnyUrl
 from redis.asyncio import Redis
 
@@ -30,6 +35,8 @@ from server.auth.org_access import OrgNotUsableError, assert_org_usable_for_prod
 from server.auth.terms_of_service import has_accepted_current_tos
 from server.constants import REQUIRE_VERIFIED_EMAILS
 from server.services.feature_flag_service import feature_flag_service
+from storage import external_mcp_grant_store
+from storage.database import a_session_maker
 from storage.org_member_store import OrgMemberStore
 from storage.user_store import UserStore
 
@@ -55,11 +62,43 @@ def _key(kind: str, value: str) -> str:
     return f'external-mcp-oauth:{kind}:{_digest(value)}'
 
 
-async def feature_enabled(user_id: str, org_id: str) -> bool:
-    """Whether the external MCP endpoint is switched on for this user and org."""
-    return await feature_flag_service.resolve(
+async def feature_enabled(
+    user_id: str, org_id: str, client_id: str | None = None
+) -> bool:
+    """Whether this user may use the endpoint in this org, with this client.
+
+    Two switches must be on: the instance flag a Super Admin sets, and the
+    org's own setting, which an Org Admin sets and which starts off. With a
+    ``client_id`` the org must also allow that agent. A custom client from
+    ``OPENHANDS_EXTERNAL_MCP_CLIENTS`` is the operator's choice, so the org's
+    agent list does not apply to it. A personal workspace (its id is its
+    owner's id) has no admin to ask: the instance switch and the owner's own
+    consent are its only gates.
+    """
+    if not await feature_flag_service.resolve(
         FEATURE_FLAG, user_id=user_id, org_id=org_id
+    ):
+        return False
+    if org_id == user_id:
+        return True
+    async with a_session_maker() as session:
+        policy = await external_mcp_grant_store.get_policy(session, UUID(org_id))
+    if not policy.enabled:
+        return False
+    return (
+        client_id is None
+        or policy.clients is None
+        or client_id in policy.clients
+        or client_id not in PRESET_CLIENTS
     )
+
+
+async def revoke_grants_in_redis(redis: Redis, grant_ids: list[str]) -> None:
+    """End the tokens of grants an admin revoked; they cannot be listed in Redis."""
+    async with redis.pipeline(transaction=False) as pipe:
+        for grant_id in grant_ids:
+            pipe.set(_key('revoked', grant_id), '1', ex=REFRESH_TTL)
+        await pipe.execute()
 
 
 @dataclass(frozen=True)
@@ -76,6 +115,12 @@ class RegisteredClient:
     client_secret: str | None = None
     # What the administrator lets this client ask users for.
     scopes: tuple[str, ...] = (READ_SCOPE,)
+    # A desktop or CLI tool listens on a free local port, so its redirect URI
+    # cannot be registered exactly. Any port is accepted on a loopback host
+    # for these paths, as RFC 8252 section 7.3 requires of authorization servers.
+    loopback_paths: tuple[str, ...] = ()
+    # A hosted client whose redirect URI carries an id the client chooses.
+    redirect_prefixes: tuple[str, ...] = ()
 
 
 def _valid_redirect_uri(uri: object) -> bool:
@@ -147,6 +192,64 @@ def parse_registered_clients(raw: str) -> dict[str, RegisteredClient]:
     return clients
 
 
+# The agents an Org Admin can allow. Nobody registers them by hand: the clients
+# are public (PKCE, no secret), so the ids here are what a user passes to the
+# agent's own command (see ``frontend`` ``external-agent-clients.ts``).
+PRESET_CLIENTS: dict[str, RegisteredClient] = {
+    'claude-code': RegisteredClient(
+        client_id='claude-code',
+        name='Claude Code',
+        redirect_uris=('http://localhost/callback',),
+        scopes=SCOPES,
+        loopback_paths=('/callback',),
+    ),
+    'codex': RegisteredClient(
+        client_id='codex',
+        name='Codex',
+        redirect_uris=('http://127.0.0.1/callback',),
+        scopes=SCOPES,
+        loopback_paths=('/callback',),
+    ),
+    'chatgpt': RegisteredClient(
+        client_id='chatgpt',
+        name='ChatGPT',
+        redirect_uris=('https://chatgpt.com/connector_platform_oauth_redirect',),
+        scopes=SCOPES,
+        redirect_prefixes=('https://chatgpt.com/connector/oauth/',),
+    ),
+}
+
+
+class _RegisteredClientInfo(OAuthClientInformationFull):
+    """Client information that also accepts a loopback port or a hosted prefix."""
+
+    loopback_paths: tuple[str, ...] = ()
+    redirect_prefixes: tuple[str, ...] = ()
+
+    def _matches_pattern(self, uri: str) -> bool:
+        parts = urlsplit(uri)
+        if parts.fragment or parts.username or parts.password:
+            return False
+        if (
+            parts.scheme == 'http'
+            and parts.hostname in _LOOPBACK_HOSTS
+            and any(
+                parts.path == path or parts.path.startswith(f'{path}/')
+                for path in self.loopback_paths
+            )
+        ):
+            return True
+        return any(uri.startswith(prefix) for prefix in self.redirect_prefixes)
+
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        if self.loopback_paths or self.redirect_prefixes:
+            if redirect_uri is None:
+                raise InvalidRedirectUriError('redirect_uri must be specified')
+            if self._matches_pattern(str(redirect_uri)):
+                return redirect_uri
+        return super().validate_redirect_uri(redirect_uri)
+
+
 def granted_scopes(record: dict) -> list[str]:
     """Scopes of a stored grant; grants from before scopes were stored are read-only."""
     return list(record.get('scopes') or [READ_SCOPE])
@@ -178,7 +281,9 @@ class ExternalMcpOAuth(OAuthProvider):
         client = self.clients.get(client_id)
         if client is None:
             return None
-        return OAuthClientInformationFull(
+        return _RegisteredClientInfo(
+            loopback_paths=client.loopback_paths,
+            redirect_prefixes=client.redirect_prefixes,
             client_id=client.client_id,
             client_name=client.name,
             redirect_uris=[AnyUrl(uri) for uri in client.redirect_uris],
@@ -302,6 +407,16 @@ class ExternalMcpOAuth(OAuthProvider):
     async def _issue_tokens(self, record: dict) -> OAuthToken:
         if not await self._active_principal(record):
             raise TokenError('invalid_grant')
+        async with a_session_maker() as session:
+            await external_mcp_grant_store.record_grant(
+                session,
+                grant_id=record['grant_id'],
+                user_id=UUID(record['user_id']),
+                org_id=UUID(record['org_id']),
+                client_id=record['client_id'],
+                expires_at=datetime.now(UTC) + timedelta(seconds=REFRESH_TTL),
+            )
+            await session.commit()
         access = secrets.token_urlsafe(48)
         refresh = secrets.token_urlsafe(48)
         await self.redis.set(_key('access', access), json.dumps(record), ex=ACCESS_TTL)
@@ -324,7 +439,9 @@ class ExternalMcpOAuth(OAuthProvider):
                 return False
             if await self.redis.exists(_key('revoked', record['grant_id'])):
                 return False
-            if not await feature_enabled(record['user_id'], record['org_id']):
+            if not await feature_enabled(
+                record['user_id'], record['org_id'], record['client_id']
+            ):
                 return False
             user = await UserStore.get_user_auth_state(record['user_id'])
             if (
@@ -407,6 +524,9 @@ class ExternalMcpOAuth(OAuthProvider):
         raw = await self.redis.getdel(_key(kind, token.token))
         if raw:
             record = json.loads(raw)
-            await self.redis.set(
-                _key('revoked', record['grant_id']), '1', ex=REFRESH_TTL
-            )
+            await revoke_grants_in_redis(self.redis, [record['grant_id']])
+            async with a_session_maker() as session:
+                await external_mcp_grant_store.revoke_grants(
+                    session, UUID(record['org_id']), grant_id=record['grant_id']
+                )
+                await session.commit()

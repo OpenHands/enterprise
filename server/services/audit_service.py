@@ -105,6 +105,8 @@ TARGET_JIRA_DC_WORKSPACE = 'jira_dc_workspace'
 TARGET_INTEGRATION_WEBHOOK = 'integration_webhook'
 CATEGORY_AUDIT_LOG = 'audit_log'
 TARGET_AUDIT_LOG = 'audit_log'
+CATEGORY_EXTERNAL_AGENT = 'external_agent'
+TARGET_EXTERNAL_AGENT_GRANT = 'external_agent_grant'
 
 ORG_SECRET_CREATED = 'org.secret.created'
 ORG_SECRET_UPDATED = 'org.secret.updated'
@@ -192,6 +194,10 @@ MODEL_CREATED = 'instance.model.created'
 MODEL_UPDATED = 'instance.model.updated'
 MODEL_DELETED = 'instance.model.deleted'
 
+EXTERNAL_AGENT_GRANT_CREATED = 'external_agent.grant.created'
+EXTERNAL_AGENT_GRANT_REVOKED = 'external_agent.grant.revoked'
+EXTERNAL_AGENT_GRANTS_REVOKED_ALL = 'external_agent.grants.revoked_all'
+
 INTEGRATION_WORKSPACE_LINKED = 'integration.workspace.linked'
 INTEGRATION_WORKSPACE_UPDATED = 'integration.workspace.updated'
 INTEGRATION_WORKSPACE_UNLINKED = 'integration.workspace.unlinked'
@@ -242,6 +248,8 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'max_budget_per_task',
             'conversation_expiration',
             'daily_sandbox_limit',
+            'external_agents_enabled',
+            'external_agents_clients',
         }
     ),
     TARGET_ORG_BUDGET: frozenset(

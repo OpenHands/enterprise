@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from fastmcp import FastMCP
 from pydantic import SecretStr
 from redis.asyncio import Redis
+from sqlalchemy import select, update
 from testcontainers.community.redis import RedisContainer
 
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
@@ -30,15 +31,20 @@ from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.auth.external_mcp import mount_external_mcp
 from server.auth.external_mcp_oauth import (
     CODE_TTL,
+    PRESET_CLIENTS,
     REQUEST_TTL,
     ExternalMcpOAuth,
     RegisteredClient,
     parse_registered_clients,
+    revoke_grants_in_redis,
 )
 from server.auth.external_mcp_tools import register_external_mcp_tools
 from server.routes.external_mcp_consent import create_consent_router
 from server.routes.external_mcp_consent_page import CONSENT_STYLE_HASH
 from server.services.feature_flag_service import feature_flag_service
+from storage.audit_event import AuditEvent
+from storage.external_mcp_grant import ExternalMcpGrant
+from storage.org import Org
 from storage.org_member import OrgMember
 from storage.role import Role
 from storage.stored_conversation_metadata_saas import StoredConversationMetadataSaas
@@ -99,6 +105,17 @@ def callback_destination(response):
     return html.unescape(target.group(1))
 
 
+@pytest.fixture
+def create_org(create_org):
+    """Orgs here have opted in to external agents, as an Org Admin would."""
+
+    def _create(**kwargs):
+        kwargs.setdefault('external_agents_enabled', True)
+        return create_org(**kwargs)
+
+    return _create
+
+
 @pytest.fixture(autouse=True)
 def feature_on(monkeypatch):
     monkeypatch.setenv('ENABLE_EXTERNAL_MCP', 'true')
@@ -140,6 +157,25 @@ def oauth_app(redis):
     return app, provider
 
 
+@pytest.fixture
+def preset_app(redis):
+    """The app with only the built-in agents registered, as a default install."""
+    provider = ExternalMcpOAuth(
+        base_url=BASE_URL, clients=dict(PRESET_CLIENTS), redis=redis
+    )
+    app = FastAPI()
+    app.include_router(create_consent_router(provider))
+    for route in provider.get_well_known_routes('/mcp'):
+        app.router.routes.append(route)
+    mcp = FastMCP('OpenHands', auth=provider)
+    register_external_mcp_tools(mcp, BASE_URL, redis)
+    app.mount(
+        '/external-mcp',
+        mcp.http_app(path='/mcp', stateless_http=True, json_response=True),
+    )
+    return app, provider
+
+
 def _mounted(app: FastAPI) -> bool:
     return any(getattr(route, 'path', None) == '/external-mcp' for route in app.routes)
 
@@ -147,8 +183,6 @@ def _mounted(app: FastAPI) -> bool:
 @pytest.mark.parametrize(
     'clients',
     [
-        None,
-        '[]',
         'not json',
         '{"client_id": "x"}',
         '[{"client_id": "x", "name": "X", "redirect_uris": ["http://evil.example/cb"]}]',
@@ -156,15 +190,27 @@ def _mounted(app: FastAPI) -> bool:
         '[{"client_id": "x", "redirect_uris": ["https://x.example/cb"]}]',
     ],
 )
-def test_mount_needs_valid_registered_clients(clients, monkeypatch):
+def test_mount_refuses_an_invalid_custom_client_list(clients, monkeypatch):
+    monkeypatch.setenv('OPENHANDS_EXTERNAL_MCP_BASE_URL', BASE_URL)
+    monkeypatch.setenv('OPENHANDS_EXTERNAL_MCP_CLIENTS', clients)
+    app = FastAPI()
+    mount_external_mcp(app)
+    assert not _mounted(app)
+
+
+@pytest.mark.parametrize('clients', [None, '[]'])
+async def test_mount_needs_no_client_list(clients, redis, monkeypatch):
     monkeypatch.setenv('OPENHANDS_EXTERNAL_MCP_BASE_URL', BASE_URL)
     if clients is None:
         monkeypatch.delenv('OPENHANDS_EXTERNAL_MCP_CLIENTS', raising=False)
     else:
         monkeypatch.setenv('OPENHANDS_EXTERNAL_MCP_CLIENTS', clients)
+    monkeypatch.setattr(
+        'server.auth.external_mcp.get_redis_client_async', lambda: redis
+    )
     app = FastAPI()
     mount_external_mcp(app)
-    assert not _mounted(app)
+    assert _mounted(app)
 
 
 def test_mount_needs_https_base_url(monkeypatch):
@@ -1803,3 +1849,235 @@ async def test_followup_resume_failures_do_not_send_or_retry_messages(
         wait.assert_not_awaited()
         gate.set()
         await restoration
+
+
+# ---------------------------------------------------------------------------
+# Built-in agents, the org setting and the grants list
+# ---------------------------------------------------------------------------
+
+
+def _set_org(session_maker, org_id, **values):
+    with session_maker() as session:
+        session.execute(update(Org).where(Org.id == org_id).values(**values))
+        session.commit()
+
+
+async def _connect(app, provider, cookies, client_id, redirect_uri):
+    """Run authorize, consent and the token exchange for a built-in agent."""
+    verifier, challenge = _pkce()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url='https://app.example.com',
+        cookies=cookies,
+        follow_redirects=False,
+    ) as client:
+        consent, code = await _approve(
+            client, provider, client_id, redirect_uri, challenge
+        )
+        if code is None:
+            return consent, None, client_id
+        issued = await client.post(
+            '/external-mcp/token',
+            data={
+                'grant_type': 'authorization_code',
+                'client_id': client_id,
+                'code': code,
+                'redirect_uri': redirect_uri,
+                'code_verifier': verifier,
+                'resource': provider.resource,
+            },
+        )
+        assert issued.status_code == 200, issued.text
+        return consent, issued.json(), client_id
+
+
+@pytest.mark.parametrize(
+    'client_id, redirect_uri',
+    [
+        ('claude-code', 'http://localhost:49152/callback'),
+        ('codex', 'http://127.0.0.1:61234/callback'),
+    ],
+)
+async def test_a_built_in_agent_connects_on_a_port_nobody_registered(
+    preset_app, signed_in, session_maker, client_id, redirect_uri
+):
+    app, provider = preset_app
+    user, cookies = signed_in
+
+    consent, tokens, _ = await _connect(app, provider, cookies, client_id, redirect_uri)
+
+    assert consent.status_code == 200
+    assert (await provider.load_access_token(tokens['access_token'])).subject == str(
+        user.id
+    )
+    with session_maker() as session:
+        (grant,) = session.scalars(
+            select(ExternalMcpGrant).where(ExternalMcpGrant.user_id == user.id)
+        )
+        assert (grant.client_id, grant.org_id) == (client_id, user.current_org_id)
+        assert grant.revoked_at is None
+
+
+async def test_a_built_in_agent_cannot_return_to_an_unlisted_path(
+    preset_app, signed_in
+):
+    app, provider = preset_app
+    _, cookies = signed_in
+    _, challenge = _pkce()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url='https://app.example.com',
+        cookies=cookies,
+        follow_redirects=False,
+    ) as client:
+        refused = await client.get(
+            '/external-mcp/authorize',
+            params={
+                'client_id': 'claude-code',
+                'redirect_uri': 'http://localhost:49152/steal',
+                'response_type': 'code',
+                'scope': 'tasks:read',
+                'code_challenge': challenge,
+                'code_challenge_method': 'S256',
+                'resource': provider.resource,
+            },
+        )
+
+    assert 400 <= refused.status_code < 500
+
+
+async def test_an_org_that_has_not_opted_in_cannot_consent(
+    preset_app, signed_in, session_maker
+):
+    app, provider = preset_app
+    user, cookies = signed_in
+    _set_org(session_maker, user.current_org_id, external_agents_enabled=False)
+
+    consent, tokens, _ = await _connect(
+        app, provider, cookies, 'claude-code', 'http://localhost:49152/callback'
+    )
+
+    assert consent.status_code == 403
+    assert tokens is None
+
+
+async def test_an_org_allows_only_the_agents_it_picked(
+    preset_app, signed_in, session_maker
+):
+    app, provider = preset_app
+    user, cookies = signed_in
+    _set_org(session_maker, user.current_org_id, external_agents_clients=['codex'])
+
+    blocked, none, _ = await _connect(
+        app, provider, cookies, 'claude-code', 'http://localhost:49152/callback'
+    )
+    allowed, tokens, _ = await _connect(
+        app, provider, cookies, 'codex', 'http://127.0.0.1:49152/callback'
+    )
+
+    assert blocked.status_code == 403 and none is None
+    assert allowed.status_code == 200 and tokens is not None
+
+
+async def test_turning_the_org_off_stops_tokens_at_once_and_back_on_restores_them(
+    preset_app, signed_in, session_maker
+):
+    app, provider = preset_app
+    user, cookies = signed_in
+    _, tokens, _ = await _connect(
+        app, provider, cookies, 'claude-code', 'http://localhost:49152/callback'
+    )
+
+    _set_org(session_maker, user.current_org_id, external_agents_enabled=False)
+    assert await provider.load_access_token(tokens['access_token']) is None
+
+    _set_org(session_maker, user.current_org_id, external_agents_enabled=True)
+    assert await provider.load_access_token(tokens['access_token']) is not None
+
+
+async def test_revoking_a_listed_grant_ends_its_tokens_and_refresh(
+    preset_app, signed_in, session_maker, redis
+):
+    app, provider = preset_app
+    user, cookies = signed_in
+    _, tokens, _ = await _connect(
+        app, provider, cookies, 'claude-code', 'http://localhost:49152/callback'
+    )
+    with session_maker() as session:
+        grant_id = session.scalar(
+            select(ExternalMcpGrant.grant_id).where(ExternalMcpGrant.user_id == user.id)
+        )
+
+    await revoke_grants_in_redis(redis, [grant_id])
+
+    assert await provider.load_access_token(tokens['access_token']) is None
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='https://app.example.com'
+    ) as client:
+        refreshed = await client.post(
+            '/external-mcp/token',
+            data={
+                'grant_type': 'refresh_token',
+                'client_id': 'claude-code',
+                'refresh_token': tokens['refresh_token'],
+                'resource': provider.resource,
+            },
+        )
+    assert refreshed.status_code in (400, 401)
+
+
+async def test_refreshing_keeps_one_grant_row(preset_app, signed_in, session_maker):
+    app, provider = preset_app
+    user, cookies = signed_in
+    _, tokens, _ = await _connect(
+        app, provider, cookies, 'claude-code', 'http://localhost:49152/callback'
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='https://app.example.com'
+    ) as client:
+        refreshed = await client.post(
+            '/external-mcp/token',
+            data={
+                'grant_type': 'refresh_token',
+                'client_id': 'claude-code',
+                'refresh_token': tokens['refresh_token'],
+                'resource': provider.resource,
+            },
+        )
+    assert refreshed.status_code == 200, refreshed.text
+
+    with session_maker() as session:
+        rows = session.scalars(
+            select(ExternalMcpGrant).where(ExternalMcpGrant.user_id == user.id)
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].last_used_at > rows[0].created_at
+
+
+async def test_approving_a_connection_is_audited(
+    preset_app, signed_in, async_session_maker, monkeypatch
+):
+    monkeypatch.setattr(
+        'storage.audit_event_store.a_session_maker', async_session_maker
+    )
+    monkeypatch.setattr('storage.org_store.a_session_maker', async_session_maker)
+    app, provider = preset_app
+    user, cookies = signed_in
+
+    await _connect(
+        app, provider, cookies, 'claude-code', 'http://localhost:49152/callback'
+    )
+
+    async with async_session_maker() as session:
+        (event,) = (
+            await session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == 'external_agent.grant.created'
+                )
+            )
+        ).all()
+    assert event.category == 'external_agent'
+    assert event.target_name == 'claude-code'
+    assert event.actor_user_id == user.id
+    assert event.org_id == user.current_org_id
+    assert event.event_metadata['scopes'] == ['tasks:read']

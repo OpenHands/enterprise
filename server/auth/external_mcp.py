@@ -10,7 +10,11 @@ from fastmcp import FastMCP
 from openhands.app_server.app import combine_lifespans
 from openhands.app_server.config import get_global_config
 from openhands.app_server.utils.logger import openhands_logger as logger
-from server.auth.external_mcp_oauth import ExternalMcpOAuth, parse_registered_clients
+from server.auth.external_mcp_oauth import (
+    PRESET_CLIENTS,
+    ExternalMcpOAuth,
+    parse_registered_clients,
+)
 from server.auth.external_mcp_tools import register_external_mcp_tools
 from server.routes.external_mcp_consent import create_consent_router
 from storage.redis import get_redis_client_async
@@ -29,13 +33,20 @@ def _base_url() -> str | None:
     return f'{web_url.rstrip("/")}{MOUNT_PATH}' if web_url else None
 
 
+def mcp_url() -> str | None:
+    """The URL an agent connects to, or None when the app has no public URL."""
+    base_url = _base_url()
+    return f'{base_url}/mcp' if base_url else None
+
+
 def mount_external_mcp(app: FastAPI) -> None:
-    """Mount the endpoint when at least one MCP client is registered.
+    """Mount the endpoint, with the built-in agents and any extra clients.
 
     Mounting only makes the endpoint reachable. Whether a user may connect a
     client, and whether an issued grant still works, is decided per request by
-    the ``ENABLE_EXTERNAL_MCP`` feature flag. A bad configuration leaves the
-    endpoint unmounted and the rest of the app running.
+    the ``ENABLE_EXTERNAL_MCP`` instance flag and the org's own setting. The
+    optional ``OPENHANDS_EXTERNAL_MCP_CLIENTS`` list adds custom clients. A bad
+    configuration leaves the endpoint unmounted and the rest of the app running.
     """
 
     # Domain ownership must be verifiable before OAuth/MCP configuration is
@@ -48,10 +59,11 @@ def mount_external_mcp(app: FastAPI) -> None:
         return PlainTextResponse(token, headers={'Cache-Control': 'no-store'})
 
     raw_clients = os.getenv(CLIENTS_ENV)
-    if not raw_clients:
-        return
     try:
-        clients = parse_registered_clients(raw_clients)
+        clients = {
+            **PRESET_CLIENTS,
+            **(parse_registered_clients(raw_clients) if raw_clients else {}),
+        }
         base_url = _base_url()
         base = urlsplit(base_url or '')
         if base.scheme != 'https' or not base.hostname or base.path != MOUNT_PATH:
@@ -59,7 +71,7 @@ def mount_external_mcp(app: FastAPI) -> None:
     except ValueError:
         logger.exception('external_mcp_not_mounted:invalid_configuration')
         return
-    if not clients or base_url is None:
+    if base_url is None:
         return
     provider = ExternalMcpOAuth(
         base_url=base_url, clients=clients, redis=get_redis_client_async()
