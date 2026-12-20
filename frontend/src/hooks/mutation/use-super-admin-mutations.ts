@@ -418,3 +418,15 @@ export const useSetAuditLogEnabled = () =>
     description: "Show Org Owners and Admins the Audit Log",
     configFlags: ["enable_audit_log"],
   });
+
+/**
+ * Writes the ``ENABLE_ALL_HANDS_MODE`` database flag, which shows Org Admins
+ * the All Hands Mode switch on Settings > Organization. While it is off the
+ * server refuses every follow-up, whatever an organization saved.
+ */
+export const useSetAllHandsModeEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_ALL_HANDS_MODE",
+    description: "Enable All Hands Mode (beta)",
+    configFlags: ["enable_all_hands_mode"],
+  });

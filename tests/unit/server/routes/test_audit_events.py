@@ -100,6 +100,7 @@ from server.verified_models.verified_model_service import (
     VerifiedModelService,
     verified_model_store_dependency,
 )
+from storage.all_hands import ConversationAuditEvent
 from storage.audit_event import AuditEvent
 from storage.audit_event_store import AuditEventStore
 from storage.auth_provider_user_store import AuthProviderUserStore
@@ -131,6 +132,7 @@ async def audit(monkeypatch, async_session_maker, create_org):
     for module in (
         'org_secrets_store',
         'audit_event_store',
+        'all_hands',
         'org_store',
         'instance_settings_store',
     ):
@@ -1804,6 +1806,35 @@ async def test_the_maintenance_run_removes_only_events_older_than_the_retention(
 
     # Assert
     assert _target_names(audit) == ['RECENT_KEY']
+
+
+@pytest.mark.asyncio
+async def test_the_maintenance_run_removes_conversation_audit_events_older_than_the_retention(
+    audit, maintenance_run, async_session_maker
+):
+    # Arrange: who opened a service account's conversation, once past the
+    # default retention and once within it.
+    async with async_session_maker() as session:
+        session.add_all(
+            ConversationAuditEvent(
+                conversation_id='conversation-1',
+                org_id=audit.org_id,
+                event_type='opened',
+                user_id=uuid4(),
+                user_email=email,
+                created_at=datetime.now(UTC) - timedelta(days=days),
+            )
+            for email, days in (('left@acme.org', 400), ('dev@acme.org', 20))
+        )
+        await session.commit()
+
+    # Act
+    await maintenance_run()
+
+    # Assert
+    async with async_session_maker() as session:
+        kept = (await session.scalars(select(ConversationAuditEvent.user_email))).all()
+    assert kept == ['dev@acme.org']
 
 
 @pytest.mark.asyncio
