@@ -80,7 +80,10 @@ class _GitHub:
 
 def _service(handler: ProviderHandler, github: _GitHub):
     service = handler.get_service(ProviderType.GITHUB)
-    service._make_request = AsyncMock(side_effect=github)  # type: ignore[method-assign]
+    # The bound async method, not the instance: AsyncMock awaits a side_effect
+    # only when it is a coroutine function, and an instance with an async
+    # __call__ is not one, so its coroutine would be returned unawaited.
+    service._make_request = AsyncMock(side_effect=github.__call__)  # type: ignore[method-assign]
     return service
 
 
