@@ -38,6 +38,7 @@ from integrations.jira_dc.jira_dc_user_token import (
     get_user_jira_dc_token,
 )
 from integrations.models import Message, SourceType
+from integrations.utils import refresh_oh_labels
 from openhands.analytics import get_analytics_service, resolve_analytics_context
 from openhands.app_server.config import depends_jwt_service
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
@@ -554,7 +555,10 @@ async def _process_jira_dc_event(
         )
 
 
-@jira_dc_integration_router.post('/connections/{workspace_id}/events')
+@jira_dc_integration_router.post(
+    '/connections/{workspace_id}/events',
+    dependencies=[Depends(refresh_oh_labels)],
+)
 async def jira_dc_connection_events(
     workspace_id: int,
     request: Request,

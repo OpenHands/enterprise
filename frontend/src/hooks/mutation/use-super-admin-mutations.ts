@@ -226,6 +226,19 @@ export const useUpdateInstanceSettings = () => {
   });
 };
 
+/** Saves the label that starts OpenHands. Super Admins only. */
+export const useUpdateResolverLabel = () => {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (resolverLabel: string) =>
+      superAdminService.updateResolverLabel(resolverLabel),
+    onSuccess: (data) => {
+      queryClient.setQueryData(SUPER_ADMIN_QUERY_KEYS.resolverLabel, data);
+    },
+  });
+};
+
 export const useUpdateSetupState = () => {
   const queryClient = useQueryClient();
 

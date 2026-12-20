@@ -60,6 +60,7 @@ import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
 import { InstanceGitLabRelaySetting } from "./instance-gitlab-relay-setting";
+import { InstanceResolverLabelSetting } from "./instance-resolver-label-setting";
 import { InstanceAuditLogRetentionSetting } from "./instance-audit-log-retention-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
@@ -1088,6 +1089,7 @@ export function SuperAdminInstance() {
           </p>
         </div>
         <InstanceGitLabRelaySetting />
+        <InstanceResolverLabelSetting />
       </InstanceSettingsSection>
     </div>
   );

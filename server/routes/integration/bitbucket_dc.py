@@ -22,7 +22,7 @@ from integrations.bitbucket_data_center.bitbucket_dc_service import (
     SaaSBitbucketDCService,
 )
 from integrations.models import Message, SourceType
-from integrations.utils import HOST_URL, IS_LOCAL_DEPLOYMENT
+from integrations.utils import HOST_URL, IS_LOCAL_DEPLOYMENT, refresh_oh_labels
 from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -763,7 +763,8 @@ async def _handle_bitbucket_dc_event(
 
 
 @bitbucket_dc_integration_router.post(
-    '/bitbucket-dc/connections/{connection_id}/events'
+    '/bitbucket-dc/connections/{connection_id}/events',
+    dependencies=[Depends(refresh_oh_labels)],
 )
 async def bitbucket_dc_connection_events(
     connection_id: int,
