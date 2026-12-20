@@ -20,7 +20,7 @@ const manyMembers = (): ExternalAgentGrant[] =>
     user_email: `member${String(index + 1).padStart(3, "0")}@acme.org`,
     client_id: MOCK_CLIENTS[index % MOCK_CLIENTS.length],
     created_at: "2026-12-17T12:00:00Z",
-    last_used_at: index % 4 === 0 ? null : "2026-12-18T12:00:00Z",
+    last_used_at: "2026-12-18T12:00:00Z",
   }));
 
 const createState = (): MockExternalAgentsState => ({
@@ -49,7 +49,7 @@ const createState = (): MockExternalAgentsState => ({
       user_email: "sam@acme.org",
       client_id: "chatgpt",
       created_at: "2026-12-19T08:00:00Z",
-      last_used_at: null,
+      last_used_at: "2026-12-19T08:00:00Z",
     },
   ],
 });
@@ -85,6 +85,18 @@ export const EXTERNAL_AGENTS_HANDLERS = [
     return HttpResponse.json(orgState(orgId, request));
   }),
 
+  http.get(`${BASE}/grants/mine`, ({ params, request }) => {
+    const { grants } = getState(String(params.orgId));
+    const query = new URL(request.url).searchParams;
+    const page = Number(query.get("page") ?? 1);
+    const limit = Number(query.get("limit") ?? 20);
+    const mine = grants.filter((grant) => grant.user_email === MOCK_USER_EMAIL);
+    return HttpResponse.json({
+      items: mine.slice((page - 1) * limit, page * limit),
+      total: mine.length,
+    });
+  }),
+
   http.get(`${BASE}/grants`, ({ params, request }) => {
     const { grants } = getState(String(params.orgId));
     const query = new URL(request.url).searchParams;
@@ -94,8 +106,6 @@ export const EXTERNAL_AGENTS_HANDLERS = [
     const limit = Number(query.get("limit") ?? 25);
     const matching = grants.filter(
       (grant) =>
-        (query.get("scope") !== "mine" ||
-          grant.user_email === MOCK_USER_EMAIL) &&
         grant.user_email.toLowerCase().includes(email) &&
         (!client || grant.client_id === client),
     );

@@ -10,7 +10,8 @@ export interface ExternalAgentsPolicy {
 
 /** The policy as any member sees it, plus what is specific to the caller. */
 export interface ExternalAgentsOrgState extends ExternalAgentsPolicy {
-  mcp_url: string;
+  /** Null when the app has no public URL to connect to. */
+  mcp_url: string | null;
 }
 
 export interface ExternalAgentGrant {
@@ -18,7 +19,7 @@ export interface ExternalAgentGrant {
   user_email: string;
   client_id: ExternalAgentClientId;
   created_at: string;
-  last_used_at: string | null;
+  last_used_at: string;
 }
 
 export type ExternalAgentGrantScope = "mine" | "org";
@@ -27,8 +28,9 @@ export interface ExternalAgentGrantQuery {
   scope: ExternalAgentGrantScope;
   page?: number;
   limit?: number;
-  /** Matches the member's email, case-insensitively. */
+  /** Matches the member's email, case-insensitively. Org scope only. */
   email?: string;
+  /** Org scope only. */
   client?: ExternalAgentClientId;
 }
 
@@ -69,9 +71,10 @@ export const externalAgentsService = {
     orgId: string,
     query: ExternalAgentGrantQuery,
   ): Promise<ExternalAgentGrantPage> => {
+    const { scope, ...params } = query;
     const { data } = await openHands.get<ExternalAgentGrantPage>(
-      `${basePath(orgId)}/grants`,
-      { params: query },
+      `${basePath(orgId)}/grants${scope === "mine" ? "/mine" : ""}`,
+      { params },
     );
     return data;
   },

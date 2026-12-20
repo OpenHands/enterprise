@@ -35,6 +35,7 @@ const CATEGORY_LABELS: Record<string, I18nKey> = {
   integration: I18nKey.AUDIT_LOG$CATEGORY_INTEGRATION,
   audit_log: I18nKey.AUDIT_LOG$CATEGORY_AUDIT_LOG,
   automation: I18nKey.AUDIT_LOG$CATEGORY_AUTOMATION,
+  external_agent: I18nKey.AUDIT_LOG$CATEGORY_EXTERNAL_AGENT,
 };
 
 const OUTCOME_LABELS: Record<string, I18nKey> = {

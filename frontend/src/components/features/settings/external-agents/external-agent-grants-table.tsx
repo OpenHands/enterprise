@@ -87,9 +87,7 @@ export function ExternalAgentGrantsTable({
                   {externalAgentClientName(grant.client_id)}
                 </td>
                 <td className={settingsListTableCellClassName}>
-                  {grant.last_used_at
-                    ? formatDate(grant.last_used_at)
-                    : t(I18nKey.EXTERNAL_AGENTS$NEVER_USED)}
+                  {formatDate(grant.last_used_at)}
                 </td>
                 <td
                   className={cn(settingsListTableCellClassName, "text-right")}

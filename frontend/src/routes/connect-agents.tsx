@@ -66,7 +66,8 @@ export default function ConnectAgentsScreen() {
   const grants = grantPage?.items ?? [];
   const revokeGrant = useRevokeExternalAgentGrant();
 
-  if (!policy) return null;
+  const mcpUrl = policy?.mcp_url;
+  if (!policy || !mcpUrl) return null;
   const clients = EXTERNAL_AGENT_CLIENTS.filter((client) =>
     policy.clients.includes(client.id),
   );
@@ -80,10 +81,10 @@ export default function ConnectAgentsScreen() {
         <CopyableValue
           testId="connect-agents-url"
           label={t(I18nKey.EXTERNAL_AGENTS$CONNECTION_URL)}
-          value={policy.mcp_url}
+          value={mcpUrl}
         />
         {clients.map((client) => {
-          const command = externalAgentSetupCommand(client.id, policy.mcp_url);
+          const command = externalAgentSetupCommand(client.id, mcpUrl);
           return (
             <div
               key={client.id}
