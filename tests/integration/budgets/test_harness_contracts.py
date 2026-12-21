@@ -6,11 +6,17 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from tests.integration.budgets import run_readiness
-from tests.integration.budgets.adapter import BudgetTestAdapter
-from tests.integration.budgets.services import ProviderState, create_provider_app
+from tests.integration.budgets.adapter import BudgetTestAdapter, send_budget_request
+from tests.integration.budgets.services import (
+    LocalAppServer,
+    ProviderState,
+    create_provider_app,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +32,47 @@ def test_provider_reset_does_not_reuse_completion_ids() -> None:
         assert first['id'] != second['id']
         assert first['usage'] == second['usage']
         assert client.get('/test/requests').json()['calls'] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('message', 'forwarded', 'expected_status', 'expected_attempts'),
+    [
+        ('OpenAIException - Connection error.', False, 200, 2),
+        ('OpenAIException - Connection error.', True, 500, 1),
+        ('OpenAIException - Other error.', False, 500, 1),
+    ],
+)
+async def test_budget_request_retries_only_unforwarded_connection_failures(
+    message: str, forwarded: bool, expected_status: int, expected_attempts: int
+) -> None:
+    app = FastAPI()
+    attempts = 0
+    provider_calls = 0
+
+    @app.get('/health')
+    async def health() -> dict[str, str]:
+        return {'status': 'ok'}
+
+    @app.get('/test/requests')
+    async def requests() -> dict[str, int]:
+        return {'calls': provider_calls}
+
+    @app.post('/v1/chat/completions')
+    async def completion() -> JSONResponse:
+        nonlocal attempts, provider_calls
+        attempts += 1
+        if attempts == 1:
+            provider_calls += int(forwarded)
+            return JSONResponse({'error': {'message': message}}, status_code=500)
+        provider_calls += 1
+        return JSONResponse({'ok': True})
+
+    with LocalAppServer(app) as server:
+        response = await send_budget_request(server.base_url, server.base_url, 'key')
+    assert response.status_code == expected_status
+    assert attempts == expected_attempts
+    assert provider_calls == int(forwarded) + (expected_attempts - 1)
 
 
 @pytest.mark.parametrize(

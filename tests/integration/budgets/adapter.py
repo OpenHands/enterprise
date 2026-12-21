@@ -25,6 +25,36 @@ from storage.user import User
 FIXED_REQUEST_COST = 1.0
 
 
+async def send_budget_request(
+    direct_url: str, provider_url: str, key: str
+) -> httpx.Response:
+    async with httpx.AsyncClient() as client:
+        provider = f'{provider_url}/test/requests'
+        before = (await client.get(provider, timeout=5)).json()['calls']
+        for attempt in range(3):
+            response = await client.post(
+                f'{direct_url}/v1/chat/completions',
+                headers={'Authorization': f'Bearer {key}'},
+                json={
+                    'model': 'budget-test-model',
+                    'messages': [{'role': 'user', 'content': 'charge one unit'}],
+                },
+                timeout=30,
+            )
+            if (
+                response.status_code != 500
+                or 'OpenAIException - Connection error.' not in response.text
+            ):
+                return response
+            # Only retry when LiteLLM never reached the provider; a delivered
+            # completion could already have incurred spend.
+            after = (await client.get(provider, timeout=5)).json()['calls']
+            if after != before or attempt == 2:
+                return response
+            await asyncio.sleep(0.2)
+    raise AssertionError('budget request did not complete')
+
+
 @dataclass
 class BudgetTestAdapter:
     session: AsyncSession
@@ -133,16 +163,9 @@ class BudgetTestAdapter:
         response.raise_for_status()
 
     async def send_request(self, user_id: UUID) -> httpx.Response:
-        async with httpx.AsyncClient() as client:
-            return await client.post(
-                f'{self.direct_url}/v1/chat/completions',
-                headers={'Authorization': f'Bearer {self.keys[user_id]}'},
-                json={
-                    'model': 'budget-test-model',
-                    'messages': [{'role': 'user', 'content': 'charge one unit'}],
-                },
-                timeout=30,
-            )
+        return await send_budget_request(
+            self.direct_url, self.provider_url, self.keys[user_id]
+        )
 
     async def send_concurrent_requests(
         self, user_ids: list[UUID]
