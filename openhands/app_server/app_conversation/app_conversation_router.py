@@ -1190,16 +1190,37 @@ def _serialize_custom_conversation_secret(
     )
 
 
+async def _org_launch_mcp_servers(user_context: UserContext) -> dict[str, MCPServer]:
+    """The caller's org's MCP listings as their conversations launch with them."""
+    get_effective_org_id = getattr(user_context, 'get_effective_org_id', None)
+    org_id = await get_effective_org_id() if get_effective_org_id else None
+    user_id = await user_context.get_user_id() if org_id else None
+    if org_id is None or user_id is None:
+        return {}
+    # Lazy: the org store binds the database engine, which OSS mode never has.
+    from storage.org_mcp_servers_store import (
+        OrgMcpServersOrgMissingError,
+        OrgMcpServersStore,
+    )
+
+    try:
+        return await OrgMcpServersStore(org_id).member_launch_servers(UUID(user_id))
+    except OrgMcpServersOrgMissingError:
+        return {}
+
+
 def _select_mcp_servers(
     user_settings: Settings | None,
     names: list[str],
+    org_servers: dict[str, MCPServer],
 ) -> dict[str, MCPServer]:
     if user_settings is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail='Settings not found',
         )
-    available = user_settings.agent_settings.mcp_config or {}
+    # The member's own server keeps the name on a collision, as at launch.
+    available = {**org_servers, **(user_settings.agent_settings.mcp_config or {})}
     missing = [name for name in names if name not in available]
     if missing:
         raise HTTPException(
@@ -1335,6 +1356,7 @@ async def add_conversation_mcp_servers(
     conversation_id: UUID,
     request: AddConversationMcpServersRequest,
     user_settings: Settings | None = Depends(get_user_settings),
+    user_context: UserContext = user_context_dependency,
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
@@ -1344,9 +1366,9 @@ async def add_conversation_mcp_servers(
 ) -> Success:
     """Attach saved or one-off MCP servers to a running conversation only.
 
-    Existing MCP server names are resolved from effective user settings, which
-    include personal and organization-accessible entries. Inline definitions are
-    forwarded to the agent server without being persisted in Enterprise settings.
+    Existing MCP server names are resolved from the member's own servers and
+    the organization's listings. Inline definitions are forwarded to the agent
+    server without being persisted in Enterprise settings.
     """
     ctx = await _get_running_agent_server_context(
         conversation_id,
@@ -1355,7 +1377,11 @@ async def add_conversation_mcp_servers(
         sandbox_service=sandbox_service,
         sandbox_spec_service=sandbox_spec_service,
     )
-    selected_servers = _select_mcp_servers(user_settings, request.mcp_server_names)
+    selected_servers = _select_mcp_servers(
+        user_settings,
+        request.mcp_server_names,
+        await _org_launch_mcp_servers(user_context) if request.mcp_server_names else {},
+    )
     selected_servers.update(request.mcp_servers)
     await _ensure_agent_server_capability(
         httpx_client,
