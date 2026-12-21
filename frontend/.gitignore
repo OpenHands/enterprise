@@ -14,3 +14,7 @@ ralph/
 # is served from the cloud image as a separate service). Generated, never committed.
 /public/canvas/
 /.cache/
+
+# Local mutation reports, incremental results and sandboxes
+/reports/
+/.stryker-tmp/

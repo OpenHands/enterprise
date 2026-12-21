@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 
@@ -8,6 +8,14 @@ function repository() {
   const root = mkdtempSync(join(tmpdir(), "mutation-diff-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, "frontend");
+  // Do not inherit the outer repository's Git index, global hooks or excludes.
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+    ),
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
   const write = (path: string, contents = path) => {
     const file = join(cwd, path);
     mkdirSync(dirname(file), { recursive: true });
@@ -18,22 +26,28 @@ function repository() {
     "node_modules/@stryker-mutator/core/bin/stryker.js",
     "console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 7;",
   );
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, env });
   git("init", "-q", "-b", "main");
   git("config", "user.email", "test@example.com");
   git("config", "user.name", "Test");
   const commit = () => {
-    git("add", "-A");
+    git("add", "-A", "--", ".", ":!frontend/node_modules");
     git("commit", "--no-gpg-sign", "-qm", "fixture");
   };
   write("src/old.ts");
   commit();
   git("switch", "-qc", "feature");
   const run = (...args: string[]) =>
-    spawnSync(process.execPath, [resolve("scripts/stryker-diff.mjs"), ...args], {
-      cwd,
-      encoding: "utf8",
-    });
+    spawnSync(
+      process.execPath,
+      [resolve("scripts/stryker-diff.mjs"), ...args],
+      {
+        cwd,
+        env,
+        encoding: "utf8",
+      },
+    );
   return { write, git, commit, run };
 }
 

@@ -168,6 +168,34 @@ To run tests with coverage:
 npm run test:coverage
 ```
 
+### Mutation testing
+
+From `frontend/`, run Stryker with Vitest to see which changes the tests
+detect. This is an on-demand report, not a CI gate.
+
+```sh
+# Production changes committed on your branch (defaults to local main)
+npm run test:mutation:diff -- origin/main
+
+# Test-only PR: select the exact production file and its tests
+npm run test:mutation -- --mutate src/utils/org/super-admin-access.ts --testFiles __tests__/utils/super-admin-access.test.ts
+
+# Entire frontend app (expensive), or reuse prior incremental results
+npm run test:mutation
+npm run test:mutation:incremental
+```
+
+The full and diff commands target production TypeScript and TSX under `src/`,
+excluding tests, mocks, fixtures, declarations, generated code, snapshots,
+vendored files, migrations and build output. The separate `openhands-ui/`
+package is out of scope. The diff command compares `<base>...HEAD`, forces a
+fresh run for the selected files and exits successfully if none match.
+
+Review survivors and uncovered mutants in the terminal or
+`reports/mutation/mutation.html`. Add behavior assertions for real gaps,
+then rerun the focused command. Incremental results are local to
+`reports/stryker-incremental.json`.
+
 ### Testing Best Practices
 
 1. **Component Testing**
