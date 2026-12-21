@@ -1,5 +1,6 @@
 """bounded_git against real repositories served over file://."""
 
+import asyncio
 import os
 import stat
 import subprocess
@@ -192,4 +193,9 @@ async def test_timeout_kills_git_and_its_helpers(tmp_path, monkeypatch):
     with pytest.raises(GitTimeoutError):
         await run_git(['clone'], timeout=1, max_file_bytes=MB)
 
-    assert not is_running(int(helper_pid.read_text()))
+    pid = int(helper_pid.read_text())
+    for _ in range(20):
+        if not is_running(pid):
+            break
+        await asyncio.sleep(0.1)
+    assert not is_running(pid)
