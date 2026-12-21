@@ -63,6 +63,8 @@ class GitHubService(
         if token:
             self.token = token
 
+        # The browser and Git host repository URLs are on.
+        self.web_host = (base_domain or 'github.com').lower()
         if base_domain and is_ghe_cloud_host(base_domain):
             # GitHub Enterprise Cloud with data residency: api.TENANT.ghe.com.
             self.BASE_URL, self.GRAPHQL_URL = ghe_cloud_api_urls(base_domain)

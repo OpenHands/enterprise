@@ -3,6 +3,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -59,12 +60,22 @@ class _InstallationToken:
     expires_at: datetime
 
 
-# Keyed by GitHub host, app, installation and a hash of the private key, so a
-# rotated key never reuses a token minted with the old one, and a token minted
-# by one GitHub (github.com or a ghe.com tenant) is never handed out for an
-# app or installation with the same IDs on another: IDs are only unique per
-# host.
-_InstallationKey = tuple[str, int, int, str]
+class _InstallationKey(NamedTuple):
+    """What an installation token is cached under.
+
+    The GitHub host, app, installation and a hash of the private key, so a
+    rotated key never reuses a token minted with the old one, and a token
+    minted by one GitHub (github.com or a ghe.com tenant) is never handed out
+    for an app or installation with the same IDs on another: IDs are only
+    unique per host. It hashes and compares like the plain tuple.
+    """
+
+    host: str
+    app_id: int
+    installation_id: int
+    key_fingerprint: str
+
+
 _installation_tokens: dict[_InstallationKey, _InstallationToken] = {}
 _installation_locks: dict[_InstallationKey, asyncio.Lock] = {}
 
@@ -83,11 +94,11 @@ def _github_api_url(host: str | None) -> str:
 def _installation_key(
     host: str | None, app_id: int, installation_id: int, private_key: str
 ) -> _InstallationKey:
-    return (
-        host or _GITHUB_COM_HOST,
-        app_id,
-        installation_id,
-        _private_key_fingerprint(private_key),
+    return _InstallationKey(
+        host=host or _GITHUB_COM_HOST,
+        app_id=app_id,
+        installation_id=installation_id,
+        key_fingerprint=_private_key_fingerprint(private_key),
     )
 
 
@@ -165,9 +176,8 @@ async def _revoke_installation_token(key: _InstallationKey) -> None:
     cached = _installation_tokens.pop(key, None)
     if cached is None:
         return
-    host = key[0]
     # The token goes back only to the GitHub that minted it.
-    api_url = _github_api_url(None if host == _GITHUB_COM_HOST else host)
+    api_url = _github_api_url(None if key.host == _GITHUB_COM_HOST else key.host)
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.delete(
@@ -180,12 +190,20 @@ async def _revoke_installation_token(key: _InstallationKey) -> None:
         if response.status_code not in (204, 401):
             logger.warning(
                 'service_account_github_app_token_revoke_failed',
-                extra={'app_id': key[1], 'status_code': response.status_code},
+                extra={
+                    'app_id': key.app_id,
+                    'github_host': key.host,
+                    'status_code': response.status_code,
+                },
             )
     except httpx.HTTPError as exc:
         logger.warning(
             'service_account_github_app_token_revoke_failed',
-            extra={'app_id': key[1], 'error_type': type(exc).__name__},
+            extra={
+                'app_id': key.app_id,
+                'github_host': key.host,
+                'error_type': type(exc).__name__,
+            },
         )
 
 

@@ -1,4 +1,5 @@
 from datetime import datetime
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -95,13 +96,73 @@ class GitHubReposMixin(GitHubMixinBase):
         )
 
     async def _managed_installation_repos(self, max_repos: int) -> list[dict]:
-        """The repositories the managed installation token can access."""
-        return await self._fetch_paginated_repos(
-            f'{self.BASE_URL}/installation/repositories',
-            {'per_page': str(_INSTALLATION_PER_PAGE)},
-            max_repos,
-            extract_key='repositories',
-        )
+        """The repositories the managed installation token can access.
+
+        At most ``max_repos``. When the installation has more, the rest are
+        not read, and a warning says so (without any repository name).
+        """
+        url = f'{self.BASE_URL}/installation/repositories'
+        repos: list[dict] = []
+        total_count: int | None = None
+        page = 1
+        while len(repos) < max_repos:
+            response, headers = await self._make_request(
+                url, {'per_page': str(_INSTALLATION_PER_PAGE), 'page': str(page)}
+            )
+            if total_count is None:
+                total_count = response.get('total_count')
+            page_repos = response.get('repositories', [])
+            if not page_repos:
+                break
+            repos.extend(page_repos)
+            page += 1
+            if 'rel="next"' not in headers.get('Link', ''):
+                break
+        if isinstance(total_count, int) and total_count > max_repos:
+            logger.warning(
+                'github_managed_installation_repositories_truncated',
+                extra={
+                    'github_host': self.web_host,
+                    'installation_id': self.managed_installation_id,
+                    'total_count': total_count,
+                    'max_repos': max_repos,
+                    'remedy': (
+                        f'Only the first {max_repos} repositories of this GitHub '
+                        'App installation are searched or listed in full. Limit '
+                        'the installation to the repositories the service '
+                        'account needs.'
+                    ),
+                },
+            )
+        return repos[:max_repos]
+
+    def _managed_repository_url_name(self, url: str) -> str | None:
+        """``owner/repo`` (lowercase) from a pasted repository URL, or ``None``.
+
+        Only an HTTPS URL on this connection's own web host counts: the same
+        owner and name on another GitHub (github.com versus a ghe.com tenant)
+        is a different repository. The query and fragment are ignored.
+        """
+        parsed = urlsplit(url.strip())
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        if (
+            parsed.scheme.lower() != 'https'
+            or (parsed.hostname or '').lower() != self.web_host
+            or port not in (None, 443)
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        segments = [segment for segment in parsed.path.split('/') if segment]
+        if len(segments) < 2:
+            return None
+        owner, name = segments[0], segments[1].removesuffix('.git')
+        if not name:
+            return None
+        return f'{owner}/{name}'.lower()
 
     async def _search_managed_installation(
         self, query: str, per_page: int, sort: str, order: str, public: bool
@@ -114,15 +175,15 @@ class GitHubReposMixin(GitHubMixinBase):
         read and matched here: a result is always a repository the token can
         reach.
         """
-        repos = await self._managed_installation_repos(MAX_INSTALLATION_REPOS)
         needle = query.strip().lower()
-        if public:
-            # A repository URL: https://<host>/<owner>/<repo>[.git][/...]
-            parts = needle.split('/')
-            if len(parts) < 5:
-                return []
-            repo_name = parts[4].removesuffix('.git')
-            wanted = f'{parts[3]}/{repo_name}'
+        is_url = public or '://' in needle
+        # A repository URL: https://<web host>/<owner>/<repo>[.git][/...]. A
+        # URL on another host is refused before anything is read.
+        wanted = self._managed_repository_url_name(query) if is_url else None
+        if is_url and wanted is None:
+            return []
+        repos = await self._managed_installation_repos(MAX_INSTALLATION_REPOS)
+        if wanted is not None:
             matches = [r for r in repos if (r.get('full_name') or '').lower() == wanted]
         elif '/' in needle:
             owner, name_part = needle.split('/', 1)

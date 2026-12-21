@@ -54,9 +54,15 @@ def _handler(host: str | None = None, managed: bool = True, installation_id=456)
 class _GitHub:
     """Records requests; serves the installation's repositories in pages."""
 
-    def __init__(self, repos: list[dict] = INSTALLED, page_size: int | None = None):
+    def __init__(
+        self,
+        repos: list[dict] = INSTALLED,
+        page_size: int | None = None,
+        total_count: int | None = None,
+    ):
         self.repos = repos
         self.page_size = page_size
+        self.total_count = len(repos) if total_count is None else total_count
         self.calls: list[tuple[str, dict]] = []
 
     async def __call__(self, url, params=None, method=None):
@@ -68,7 +74,7 @@ class _GitHub:
             chunk = self.repos[(page - 1) * per_page : page * per_page]
             more = page * per_page < len(self.repos)
             headers = {'Link': '<next>; rel="next"'} if more else {}
-            return {'total_count': len(self.repos), 'repositories': chunk}, headers
+            return {'total_count': self.total_count, 'repositories': chunk}, headers
         if url.endswith('/user/repos'):
             return [_repo('someone/personal')], {}
         raise AssertionError(f'unexpected request {url}')
@@ -264,3 +270,120 @@ async def test_linked_user_search_keeps_github_search():
 
     assert [r.full_name for r in repos] == ['someone/widgets']
     assert calls == ['https://api.github.com/search/repositories']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('host', 'query', 'expected'),
+    [
+        # The query and fragment, and any path after the name, are ignored.
+        (
+            TENANT,
+            f'https://{TENANT}/acme/smoke-test?tab=readme-ov-file#readme',
+            ['acme/smoke-test'],
+        ),
+        (
+            TENANT,
+            f'https://{TENANT.upper()}/acme/smoke-test/tree/main',
+            ['acme/smoke-test'],
+        ),
+        (None, 'https://github.com/acme/smoke-test.git#readme', ['acme/smoke-test']),
+        # Not in the installation: nothing, and no global search.
+        (None, 'https://github.com/acme/excluded-private', []),
+    ],
+)
+async def test_pasted_url_on_the_connections_web_host_finds_the_repository(
+    host, query, expected
+):
+    github = _GitHub()
+    handler = _handler(host)
+    service = _service(handler, github)
+
+    with patch.object(handler, 'get_service', return_value=service):
+        repos = await handler.search_repositories(
+            selected_provider=ProviderType.GITHUB,
+            query=query,
+            per_page=100,
+            sort='stars',
+            order='desc',
+            app_mode=AppMode.SAAS,
+        )
+
+    assert [r.full_name for r in repos] == expected
+    assert all(url.endswith('/installation/repositories') for url in github.urls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('host', 'query'),
+    [
+        # Same owner and name on another GitHub is another repository.
+        (TENANT, 'https://github.com/acme/smoke-test'),
+        (None, f'https://{TENANT}/acme/smoke-test'),
+        (TENANT, f'http://{TENANT}/acme/smoke-test'),
+        (TENANT, f'https://{TENANT}.attacker.example/acme/smoke-test'),
+        (TENANT, f'https://{TENANT}@attacker.example/acme/smoke-test'),
+        (None, 'https://github.com:8443/acme/smoke-test'),
+        (TENANT, f'https://{TENANT}/acme'),
+    ],
+)
+async def test_pasted_url_on_another_host_is_refused_before_any_lookup(host, query):
+    github = _GitHub()
+    handler = _handler(host)
+    service = _service(handler, github)
+
+    with patch.object(handler, 'get_service', return_value=service):
+        repos = await handler.search_repositories(
+            selected_provider=ProviderType.GITHUB,
+            query=query,
+            per_page=100,
+            sort='stars',
+            order='desc',
+            app_mode=AppMode.SAAS,
+        )
+
+    assert repos == []
+    assert github.calls == []
+
+
+@pytest.mark.asyncio
+async def test_search_warns_when_the_installation_exceeds_the_search_cap():
+    github = _GitHub(total_count=1500)
+    service = _service(_handler(TENANT), github)
+
+    with patch(
+        'openhands.app_server.integrations.github.service.repos.logger'
+    ) as logger:
+        repos = await service.search_repositories(
+            'smoke', 100, 'stars', 'desc', False, AppMode.SAAS
+        )
+
+    assert [r.full_name for r in repos] == ['acme/smoke-test']
+    logger.warning.assert_called_once()
+    (event,) = logger.warning.call_args.args
+    extra = logger.warning.call_args.kwargs['extra']
+    assert event == 'github_managed_installation_repositories_truncated'
+    assert extra['github_host'] == TENANT
+    assert extra['installation_id'] == 456
+    assert extra['total_count'] == 1500
+    assert extra['max_repos'] == 1000
+    assert 'Limit the installation to the repositories' in extra['remedy']
+    # Neither the token nor any repository name is logged.
+    logged = repr(logger.warning.call_args)
+    assert 'ghs-installation' not in logged
+    assert 'smoke-test' not in logged
+
+
+@pytest.mark.asyncio
+async def test_search_within_the_cap_does_not_warn():
+    github = _GitHub()
+    service = _service(_handler(TENANT), github)
+
+    with patch(
+        'openhands.app_server.integrations.github.service.repos.logger'
+    ) as logger:
+        await service.search_repositories(
+            'smoke', 100, 'stars', 'desc', False, AppMode.SAAS
+        )
+
+    logger.warning.assert_not_called()

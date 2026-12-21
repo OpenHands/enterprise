@@ -801,3 +801,54 @@ async def test_a_stored_non_tenant_github_host_never_gets_a_token(
             await connection_service.get_provider_token(org_id, service_account_id)
 
     mint.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_installation_key_is_named_and_equal_to_the_plain_tuple():
+    key = module._installation_key(TENANT, 123, 456, 'pem')
+
+    assert (key.host, key.app_id, key.installation_id) == (TENANT, 123, 456)
+    assert key == (TENANT, 123, 456, module._private_key_fingerprint('pem'))
+    assert module._installation_key(None, 123, 456, 'pem').host == 'github.com'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('host', 'api'),
+    [('github.com', 'https://api.github.com'), (TENANT, f'https://api.{TENANT}')],
+)
+async def test_failed_revocation_logs_the_github_host_but_never_the_token(host, api):
+    key = module._installation_key(
+        None if host == 'github.com' else host, 123, 456, 'pem'
+    )
+    module._installation_tokens[key] = _minted('ghs-secret-token')
+    requests: list[str] = []
+
+    def github(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(500)
+
+    real_client = httpx.AsyncClient
+    with (
+        patch.object(
+            module.httpx,
+            'AsyncClient',
+            lambda **kwargs: real_client(
+                transport=httpx.MockTransport(github), **kwargs
+            ),
+        ),
+        patch.object(module, 'logger') as logger,
+    ):
+        await module._revoke_installation_token(key)
+
+    assert requests == [f'{api}/installation/token']
+    logger.warning.assert_called_once()
+    assert logger.warning.call_args.args == (
+        'service_account_github_app_token_revoke_failed',
+    )
+    assert logger.warning.call_args.kwargs['extra'] == {
+        'app_id': 123,
+        'github_host': host,
+        'status_code': 500,
+    }
+    assert 'ghs-secret-token' not in repr(logger.warning.call_args)

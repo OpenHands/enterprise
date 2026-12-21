@@ -26,6 +26,9 @@ class GitHubMixinBase(BaseGitService, HTTPClient):
     # admin configured for a service account (``ProviderToken.managed``), not
     # a user's token: the /user endpoints answer 403 for it, so repositories
     # are listed and searched through /installation/repositories instead.
+    # The browser and Git host of this GitHub (``TENANT.ghe.com`` for a
+    # GitHub Enterprise Cloud tenant): where its repository URLs point.
+    web_host: str = 'github.com'
     managed_installation: bool = False
     managed_installation_id: int | None = None
 
