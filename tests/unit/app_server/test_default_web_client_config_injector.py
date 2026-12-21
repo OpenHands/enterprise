@@ -2278,3 +2278,26 @@ class TestGetProviderDefaultHosts:
             result = _get_provider_default_hosts()
 
         assert 'bitbucket_data_center' not in result
+
+
+class TestExternalMcpConfigured:
+    """``external_mcp_configured`` tells the Instance switch whether this
+    deployment serves the external MCP endpoint, which needs HTTPS."""
+
+    @pytest.mark.parametrize(
+        ('base_url', 'expected'),
+        [
+            ('https://app.example.com/external-mcp', True),
+            ('http://localhost:9343/external-mcp', False),
+            ('https://app.example.com/other', False),
+        ],
+    )
+    def test_reports_whether_the_endpoint_can_be_served(
+        self, monkeypatch, base_url, expected
+    ):
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        monkeypatch.setenv('OPENHANDS_EXTERNAL_MCP_BASE_URL', base_url)
+        assert mod._external_mcp_configured() is expected

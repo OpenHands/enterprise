@@ -1030,7 +1030,11 @@ export function SuperAdminInstance() {
             {t(I18nKey.SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_ENABLE)}
           </SettingsSwitch>
           <p className="text-xs text-[var(--oh-muted)]">
-            {t(I18nKey.SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_HINT)}
+            {t(
+              config?.feature_flags?.external_mcp_configured === true
+                ? I18nKey.SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_HINT
+                : I18nKey.SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_NOT_CONFIGURED,
+            )}
           </p>
         </div>
         <SettingsSwitch

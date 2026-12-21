@@ -147,6 +147,27 @@ describe("External Agents admin page", () => {
     ).not.toBeChecked();
   });
 
+  it("warns the admin when the endpoint is not served", async () => {
+    serve({ mcp_url: null });
+
+    renderAdmin();
+
+    expect(
+      await screen.findByTestId("external-agents-not-configured"),
+    ).toBeVisible();
+  });
+
+  it("does not warn when the endpoint is served", async () => {
+    serve({});
+
+    renderAdmin();
+
+    expect(await screen.findByTestId("external-agents-admin")).toBeVisible();
+    expect(
+      screen.queryByTestId("external-agents-not-configured"),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps Save disabled until something changes", async () => {
     serve();
     renderAdmin();
@@ -297,10 +318,14 @@ describe("Connect agents page", () => {
     expect(url).toHaveTextContent(MCP_URL);
     expect(
       screen.getByTestId("connect-agents-claude-code-command"),
-    ).toHaveTextContent(`claude mcp add --transport http openhands ${MCP_URL}`);
+    ).toHaveTextContent(
+      `claude mcp add --transport http --client-id claude-code openhands ${MCP_URL}`,
+    );
     expect(
       screen.getByTestId("connect-agents-codex-command"),
-    ).toHaveTextContent(`codex mcp add openhands --url ${MCP_URL}`);
+    ).toHaveTextContent(
+      `codex mcp add openhands --url ${MCP_URL} --oauth-client-id codex`,
+    );
     expect(
       screen.queryByTestId("connect-agents-chatgpt"),
     ).not.toBeInTheDocument();
@@ -317,14 +342,15 @@ describe("Connect agents page", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders nothing when the app has no public URL", async () => {
+  it("explains, instead of giving commands, when the endpoint is not served", async () => {
     serve({ mcp_url: null });
 
     renderMember();
 
-    await waitFor(() =>
-      expect(screen.queryByTestId("connect-agents")).not.toBeInTheDocument(),
-    );
+    expect(
+      await screen.findByTestId("connect-agents-not-configured"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("connect-agents")).not.toBeInTheDocument();
   });
 
   it("lists only the caller's own connections, from the personal endpoint", async () => {

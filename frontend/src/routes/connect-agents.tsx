@@ -66,8 +66,18 @@ export default function ConnectAgentsScreen() {
   const grants = grantPage?.items ?? [];
   const revokeGrant = useRevokeExternalAgentGrant();
 
-  const mcpUrl = policy?.mcp_url;
-  if (!policy || !mcpUrl) return null;
+  if (!policy) return null;
+  const mcpUrl = policy.mcp_url;
+  if (!mcpUrl) {
+    return (
+      <p
+        data-testid="connect-agents-not-configured"
+        className="text-sm text-muted"
+      >
+        {t(I18nKey.EXTERNAL_AGENTS$NOT_CONFIGURED)}
+      </p>
+    );
+  }
   const clients = EXTERNAL_AGENT_CLIENTS.filter((client) =>
     policy.clients.includes(client.id),
   );

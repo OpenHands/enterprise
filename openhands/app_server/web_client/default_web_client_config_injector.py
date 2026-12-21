@@ -343,6 +343,15 @@ async def _resolve_flag_or_env(key: str, env_value: bool) -> bool:
     return await feature_flag_service.resolve(key, default=env_value)
 
 
+def _external_mcp_configured() -> bool:
+    """Whether this deployment serves the external MCP endpoint (it needs HTTPS)."""
+    try:
+        from server.auth.external_mcp import mcp_url
+    except Exception:
+        return False
+    return mcp_url() is not None
+
+
 async def _is_flag_switched_on(key: str) -> bool:
     """Whether a database-only flag's global switch is on, ignoring its rules.
 
@@ -500,6 +509,7 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_external_mcp': await _is_flag_switched_on(
                     'ENABLE_EXTERNAL_MCP'
                 ),
+                'external_mcp_configured': _external_mcp_configured(),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
                 # The Super Admin Instance switch only. Whether the current
                 # organization may use the beta is per org and per request:

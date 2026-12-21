@@ -228,6 +228,19 @@ async def test_state_reports_the_connection_url(client, org, monkeypatch):
     assert resp.json()['mcp_url'] == f'{BASE_URL}/mcp'
 
 
+async def test_state_has_no_connection_url_on_plain_http(client, org, monkeypatch):
+    # The endpoint only mounts on HTTPS, so pages must not offer an HTTP URL.
+    monkeypatch.setenv(
+        'OPENHANDS_EXTERNAL_MCP_BASE_URL', 'http://localhost:9343/external-mcp'
+    )
+
+    with acting_as('member'):
+        resp = await client.get(path(org.id))
+
+    assert resp.status_code == 200
+    assert resp.json()['mcp_url'] is None
+
+
 async def test_an_admin_turns_the_org_on_and_picks_agents(client, org, session_maker):
     with acting_as('admin'):
         resp = await client.put(

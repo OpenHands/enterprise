@@ -110,6 +110,9 @@ export interface WebClientFeatureFlags {
    *  Claude Code, Codex and ChatGPT. Resolved from the ENABLE_EXTERNAL_MCP
    *  database flag only; off by default (enterprise#1863). */
   enable_external_mcp?: boolean;
+  /** Whether this deployment serves the external MCP endpoint at all. It
+   *  needs an HTTPS public URL, so a plain HTTP install reports false. */
+  external_mcp_configured?: boolean;
   /** The Super Admin Instance switch for proxy secret delivery (OHE-4274),
    *  resolved from the ENABLE_SECRET_PROXY database flag only; off by
    *  default. On its own it offers nothing: an organization must also be on

@@ -1594,11 +1594,47 @@ async def test_deny_uses_same_origin_handoff_and_preserves_client_state(
         assert query['state'] == ['client-state-with-ampersand&quote"']
         assert 'code' not in query
         assert 'http-equiv="refresh"' in denied.text
+        # Deny reads as an end, not as a trip back to a connected app.
+        assert '<h1>Access denied</h1>' in denied.text
+        assert 'You can close this window.' in denied.text
+        assert 'Returning to your app' not in denied.text
         replay = await client.post(
             '/external-mcp/consent',
             data={'handle': handle, 'csrf': csrf, 'decision': 'deny'},
         )
         assert replay.status_code == 403
+
+
+def test_consent_page_names_the_org_or_personal_workspace():
+    from server.routes.external_mcp_consent_page import render_consent_page
+
+    def page(**kwargs):
+        return render_consent_page(
+            'Claude Code',
+            '127.0.0.1:53682',
+            'handle',
+            'csrf',
+            can_write=False,
+            consent_path='/external-mcp/consent',
+            **kwargs,
+        )
+
+    named = page(org_name='Acme <Robotics>')
+    assert 'the <strong>Acme &lt;Robotics&gt;</strong> organization' in named
+    assert 'current organization' not in named
+    assert 'your personal workspace' in page(is_personal_workspace=True)
+    # Without a name (lookup failed) it falls back to the old wording.
+    assert 'your current organization' in page()
+
+
+def test_denied_handoff_escapes_destination_and_client_name():
+    from server.routes.external_mcp_consent_page import render_denied_handoff
+
+    destination = 'http://127.0.0.1:1/callback?error=access_denied&state="><script>'
+    page = render_denied_handoff(destination, 'Evil <Tool>')
+    assert '<script>' not in page
+    assert 'Evil &lt;Tool&gt;' in page
+    assert page.count(html.escape(destination, quote=True)) == 2
 
 
 def test_callback_handoff_escapes_destination_without_scripts():

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from openhands.app_server.user_auth.user_auth import AuthType, get_user_auth
+from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.auth_error import NoCredentialsError
 from server.auth.external_mcp_oauth import (
     CODE_TTL,
@@ -22,6 +23,7 @@ from server.routes.external_mcp_consent_page import (
     CONSENT_STYLE_HASH,
     render_callback_handoff,
     render_consent_page,
+    render_denied_handoff,
 )
 from server.services.audit_service import (
     CATEGORY_EXTERNAL_AGENT,
@@ -31,6 +33,18 @@ from server.services.audit_service import (
 )
 
 CONSENT_PATH = '/external-mcp/consent'
+
+
+async def _org_name(org_id: str) -> str | None:
+    """The org's display name for the consent page, or None if it cannot be read."""
+    from storage.org_store import OrgStore
+
+    try:
+        org = await OrgStore.get_org_by_id(UUID(org_id))
+    except Exception:
+        logger.warning('external_mcp_consent:org_name_lookup_failed', exc_info=True)
+        return None
+    return org.name if org else None
 
 
 def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
@@ -70,7 +84,7 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
         if pending is None:
             raise HTTPException(400, 'Authorization request expired')
         try:
-            user_id, _ = await principal(request, pending['client_id'])
+            user_id, org_id = await principal(request, pending['client_id'])
         except NoCredentialsError:
             return RedirectResponse(
                 '/login?'
@@ -83,6 +97,8 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
             f'external-mcp-oauth:csrf:{handle}:{user_id}', csrf, ex=CODE_TTL
         )
         redirect = urlsplit(pending['redirect_uri'])
+        # A personal workspace shares its owner's id (see routes/external_agents).
+        is_personal = org_id == user_id
         form = render_consent_page(
             provider.clients[pending['client_id']].name,
             redirect.netloc,
@@ -90,6 +106,8 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
             csrf,
             can_write=WRITE_SCOPE in granted_scopes(pending),
             consent_path=CONSENT_PATH,
+            org_name=None if is_personal else await _org_name(org_id),
+            is_personal_workspace=is_personal,
         )
         return HTMLResponse(
             form,
@@ -142,8 +160,15 @@ def create_consent_router(provider: ExternalMcpOAuth) -> APIRouter:
                 target_name=pending['client_id'],
                 metadata={'scopes': granted_scopes(pending)},
             )
+        page = (
+            render_denied_handoff(
+                destination, provider.clients[pending['client_id']].name
+            )
+            if decision == 'deny' and pending
+            else render_callback_handoff(destination)
+        )
         return HTMLResponse(
-            render_callback_handoff(destination),
+            page,
             headers={
                 'Cache-Control': 'no-store',
                 'Referrer-Policy': 'no-referrer',

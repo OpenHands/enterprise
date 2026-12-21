@@ -33,9 +33,22 @@ def _base_url() -> str | None:
     return f'{web_url.rstrip("/")}{MOUNT_PATH}' if web_url else None
 
 
-def mcp_url() -> str | None:
-    """The URL an agent connects to, or None when the app has no public URL."""
+def _servable_base_url() -> str | None:
+    """The base URL when the endpoint can be mounted on it, else None.
+
+    Agents only connect over HTTPS, so an app served over plain HTTP (such as
+    a default docker compose install) has no endpoint.
+    """
     base_url = _base_url()
+    base = urlsplit(base_url or '')
+    if base.scheme != 'https' or not base.hostname or base.path != MOUNT_PATH:
+        return None
+    return base_url
+
+
+def mcp_url() -> str | None:
+    """The URL an agent connects to, or None when this deployment has no endpoint."""
+    base_url = _servable_base_url()
     return f'{base_url}/mcp' if base_url else None
 
 
@@ -64,14 +77,11 @@ def mount_external_mcp(app: FastAPI) -> None:
             **PRESET_CLIENTS,
             **(parse_registered_clients(raw_clients) if raw_clients else {}),
         }
-        base_url = _base_url()
-        base = urlsplit(base_url or '')
-        if base.scheme != 'https' or not base.hostname or base.path != MOUNT_PATH:
+        base_url = _servable_base_url()
+        if base_url is None:
             raise ValueError(f'The endpoint needs an HTTPS URL ending in {MOUNT_PATH}')
     except ValueError:
         logger.exception('external_mcp_not_mounted:invalid_configuration')
-        return
-    if base_url is None:
         return
     provider = ExternalMcpOAuth(
         base_url=base_url, clients=clients, redis=get_redis_client_async()

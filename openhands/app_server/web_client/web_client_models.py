@@ -178,6 +178,10 @@ class WebClientFeatureFlags(BaseModel):
     # use it is per org and per request: GET
     # /api/organizations/{org_id}/external-agents. Default False.
     enable_external_mcp: bool = False
+    # Whether this deployment serves the external MCP endpoint at all. It needs
+    # an HTTPS public URL, so a plain HTTP install (such as default docker
+    # compose) reports False and the Instance switch says why. Default False.
+    external_mcp_configured: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

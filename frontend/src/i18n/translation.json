@@ -33931,6 +33931,23 @@
     "uk": "Lets organizations connect outside AI agents such as Claude Code, Codex and ChatGPT. Each organization admin then chooses whether to turn it on.",
     "ca": "Lets organizations connect outside AI agents such as Claude Code, Codex and ChatGPT. Each organization admin then chooses whether to turn it on."
   },
+  "SUPER_ADMIN$INSTANCE_EXTERNAL_MCP_NOT_CONFIGURED": {
+    "en": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "ja": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "zh-CN": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "zh-TW": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "ko-KR": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "no": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "it": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "pt": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "es": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "ar": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "fr": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "tr": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "de": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "uk": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet.",
+    "ca": "External agents need OpenHands to be served over HTTPS. This deployment is not, so no agent can connect yet."
+  },
   "SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES": {
     "en": "Enable Factories (beta)",
     "ja": "Enable Factories (beta)",
@@ -50522,6 +50539,23 @@
     "de": "Connect an outside agent to start OpenHands tasks, check on them and send follow-up messages from your own tools.",
     "uk": "Connect an outside agent to start OpenHands tasks, check on them and send follow-up messages from your own tools.",
     "ca": "Connect an outside agent to start OpenHands tasks, check on them and send follow-up messages from your own tools."
+  },
+  "EXTERNAL_AGENTS$NOT_CONFIGURED": {
+    "en": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "ja": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "zh-CN": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "zh-TW": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "ko-KR": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "no": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "it": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "pt": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "es": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "ar": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "fr": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "tr": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "de": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "uk": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up.",
+    "ca": "Outside agents cannot connect to this deployment yet, because it is not served over HTTPS. Ask your administrator to set it up."
   },
   "EXTERNAL_AGENTS$COUNT": {
     "en": "{{count}} connected",

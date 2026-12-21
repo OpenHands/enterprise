@@ -49,11 +49,24 @@ def render_consent_page(
     *,
     can_write: bool,
     consent_path: str,
+    org_name: str | None = None,
+    is_personal_workspace: bool = False,
 ) -> str:
+    """The consent form. It names the workspace the grant is for, since a user
+    in several organizations cannot tell which one is "current"."""
     client_name, return_host, handle, csrf, consent_path = (
         html.escape(value, quote=True)
         for value in (client_name, return_host, handle, csrf, consent_path)
     )
+    if is_personal_workspace:
+        workspace = 'your personal workspace'
+    elif org_name:
+        workspace = (
+            f'the <strong>{html.escape(org_name, quote=True)}</strong> organization'
+        )
+    else:
+        workspace = 'your current organization'
+
     warning = (
         '<section class="warning" aria-labelledby="access-title">'
         '<h2 id="access-title">Only connect a tool you trust</h2>'
@@ -72,8 +85,8 @@ def render_consent_page(
         f'<h1>Connect {client_name} to OpenHands?</h1>'
         '<section class="permissions" aria-labelledby="permissions-title">'
         '<h2 id="permissions-title">Task access</h2>'
-        f'<p>Allow {client_name} to read your OpenHands tasks in your current '
-        'organization. You can disconnect it later.</p></section>'
+        f'<p>Allow {client_name} to read your OpenHands tasks in {workspace}. '
+        'You can disconnect it later.</p></section>'
         f'{warning}'
         f'<p class="return">After you choose, you will be sent back to {return_host}.</p>'
         f'<form method="post" action="{consent_path}">'
@@ -82,6 +95,26 @@ def render_consent_page(
         '<button class="deny" name="decision" value="deny" type="submit">Deny</button>'
         '<button class="allow" name="decision" value="allow" type="submit">Allow</button>'
         '</form></main></body></html>'
+    )
+
+
+def render_denied_handoff(destination: str, client_name: str) -> str:
+    """After Deny: say plainly that nothing was connected, and still send the
+    ``access_denied`` error to the client so it stops waiting for a code."""
+    destination = html.escape(destination, quote=True)
+    client_name = html.escape(client_name, quote=True)
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<meta http-equiv="refresh" content="0;url={destination}">'
+        '<title>Access denied</title>'
+        f'<style>{CONSENT_STYLES}</style></head><body><main>'
+        '<p class="brand">OpenHands</p>'
+        '<h1>Access denied</h1>'
+        f'<p>{client_name} was not connected to OpenHands. We have told it so. '
+        'You can close this window.</p>'
+        f'<a class="continue" id="continue" href="{destination}">Return to {client_name}</a>'
+        '</main></body></html>'
     )
 
 

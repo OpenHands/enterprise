@@ -28,7 +28,7 @@ export default function ExternalAgentsAdminScreen() {
   const [draft, setDraft] = React.useState<ExternalAgentsPolicy | null>(null);
 
   if (!saved) return null;
-  const { mcp_url: _mcpUrl, ...savedPolicy } = saved;
+  const { mcp_url: mcpUrl, ...savedPolicy } = saved;
   const current = draft ?? savedPolicy;
   const isDirty = draft !== null && !samePolicy(draft, savedPolicy);
   const edit = (change: Partial<ExternalAgentsPolicy>) =>
@@ -42,6 +42,14 @@ export default function ExternalAgentsAdminScreen() {
 
   return (
     <div data-testid="external-agents-admin" className="flex flex-col gap-8">
+      {!mcpUrl && (
+        <p
+          data-testid="external-agents-not-configured"
+          className="text-sm text-muted"
+        >
+          {t(I18nKey.EXTERNAL_AGENTS$NOT_CONFIGURED)}
+        </p>
+      )}
       <section className="flex flex-col gap-5">
         <div className="flex flex-col gap-1">
           <SettingsSwitch
