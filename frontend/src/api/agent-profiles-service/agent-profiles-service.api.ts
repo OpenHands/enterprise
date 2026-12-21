@@ -37,10 +37,17 @@ interface AgentProfileBase {
   id: string;
   name: string;
   revision: number;
-  /** ``null`` = every configured MCP server, ``[]`` = none. */
+  /** ``null`` = every MCP server in ``mcp_server_scope``, ``[]`` = none. */
   mcp_server_refs?: string[] | null;
-  /** ``null`` = no restriction on the member's saved secrets. */
+  /** ``null`` = every saved secret in ``secret_scope``. */
   secret_refs?: string[] | null;
+  /**
+   * What a ``null`` list stands for on a personal profile (OHE-3842): the
+   * member's own entries while unset, the organization's as well when
+   * ``"personal_and_organization"``. An org profile leaves both unset.
+   */
+  mcp_server_scope?: string | null;
+  secret_scope?: string | null;
   /** Image for new sandboxes; ``null``/absent = the deployment default. */
   sandbox?: AgentProfileSandbox | null;
   /** How new conversations share running sandboxes; ``null``/absent = the deployment default. */

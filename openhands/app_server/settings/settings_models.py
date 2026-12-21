@@ -825,6 +825,7 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_revision',
         'active_agent_profile_scope',
         'active_agent_profile_secret_refs',
+        'active_agent_profile_personal_secrets_only',
         'active_agent_profile_sandbox_spec_id',
         'active_agent_profile_sandbox_grouping_strategy',
         'active_agent_profile_sandbox_permission_level',
@@ -907,6 +908,11 @@ class Settings(BaseModel):
     # only (OHE-3088). Same non-persisted contract as the two fields above.
     active_agent_profile_scope: Literal['personal', 'org'] | None = None
     active_agent_profile_secret_refs: list[str] | None = None
+    # True when the launched profile is a personal one that takes the member's
+    # own secrets only: it lists none and has not asked for the organization's
+    # shared ones as well (OHE-3842). Conversation-start's secrets setup then
+    # leaves the org-shared secrets out. Same non-persisted contract.
+    active_agent_profile_personal_secrets_only: bool = False
     # The launched profile's sandbox spec (``AgentProfile.sandbox.spec_id``),
     # taken from the same snapshot as the id/revision above so the new
     # sandbox's spec matches the recorded provenance. Same non-persisted

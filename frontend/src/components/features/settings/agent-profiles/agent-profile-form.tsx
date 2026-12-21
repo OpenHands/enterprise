@@ -12,6 +12,7 @@ import { SchemaField } from "#/components/features/settings/sdk-settings/schema-
 import { SettingsDropdownInput } from "#/components/features/settings/settings-dropdown-input";
 import { SettingsInput } from "#/components/features/settings/settings-input";
 import { SettingsSwitch } from "#/components/features/settings/settings-switch";
+import { getAcpProviderSecrets } from "#/constants/acp-provider-secrets";
 import type { AcpCredentialForm } from "#/hooks/use-acp-credential-form";
 import { I18nKey } from "#/i18n/declaration";
 import type { SettingsFieldSchema, SettingsSchema } from "#/types/settings";
@@ -30,6 +31,7 @@ import {
   isSystemPromptMissing,
   isToolSelectionMissing,
   type AgentProfileFormState,
+  type ProfileResourceScope,
   type ProfileScopeMode,
   type SandboxOption,
   type SystemPromptMode,
@@ -109,6 +111,19 @@ function toggleName(list: string[], name: string, checked: boolean): string[] {
   return checked ? [...without, name] : without;
 }
 
+/** The entries a personal profile's "standard" picker covers. */
+function namesInScope(
+  items: ProfileScopeItem[],
+  scope: ProfileResourceScope,
+): string[] {
+  return items
+    .filter(
+      (item) =>
+        scope === "personal_and_organization" || item.scope !== "organization",
+    )
+    .map(({ name }) => name);
+}
+
 /**
  * The fields of one Agent Profile. Controlled: the owning view holds the
  * state and persists it. Mirrors the Agent Canvas profile editor for the
@@ -176,6 +191,8 @@ export function AgentProfileForm({
     mcpHintKey = I18nKey.SETTINGS$AGENT_PROFILE_ORG_MCP_HINT;
   } else if (state.mcpMode === "custom") {
     mcpHintKey = I18nKey.SETTINGS$AGENT_PROFILE_MCP_CHOOSE_HINT;
+  } else if (state.mcpScope === "personal") {
+    mcpHintKey = I18nKey.SETTINGS$AGENT_PROFILE_MCP_PERSONAL_ONLY_HINT;
   }
   const knownSecrets = new Set(secrets.map(({ name }) => name));
   const hasSecretList = state.secretsMode === "custom";
@@ -196,7 +213,37 @@ export function AgentProfileForm({
     secretsHintKey = isOrg
       ? I18nKey.SETTINGS$AGENT_PROFILE_ORG_SECRETS_HINT
       : I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE_HINT;
+  } else if (!isOrg && state.secretsScope === "personal") {
+    secretsHintKey = I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY_HINT;
   }
+  // The toggles a locked list shows on: every org-shared secret for an org
+  // profile, the entries in its scope for a personal one.
+  const standardSecretNames = isOrg
+    ? secretCatalog.map(({ name }) => name)
+    : namesInScope(secretCatalog, state.secretsScope);
+  // The key the secrets dropdown shows: an org profile takes every shared
+  // secret or a list; a personal one a list, or one of the two scopes.
+  let secretsModeKey: string = state.secretsScope;
+  if (hasSecretList) {
+    secretsModeKey = "custom";
+  } else if (isOrg) {
+    secretsModeKey = "standard";
+  }
+  // An external agent needs its provider credentials to sign in, so a profile
+  // that picks its secrets gets them selected along with its provider.
+  const providerSecretsPatch = (
+    commandText: string,
+  ): Partial<AgentProfileFormState> => {
+    if (state.secretsMode !== "custom") return {};
+    const preset = detectPreset(commandText, acpProviders);
+    const provider = acpProviders.find(({ key }) => key === preset);
+    const names = getAcpProviderSecrets(provider?.key, provider).map(
+      ({ name }) => name,
+    );
+    return {
+      secretsSelected: [...new Set([...state.secretsSelected, ...names])],
+    };
+  };
 
   // A saved level the editor's role cannot pick stays listed, so editing the
   // profile does not silently replace it.
@@ -263,6 +310,14 @@ export function AgentProfileForm({
                   );
                   patch.acpModel = "";
                 }
+              }
+              if (agentKind === "acp") {
+                Object.assign(
+                  patch,
+                  providerSecretsPatch(
+                    patch.acpCommandText ?? state.acpCommandText,
+                  ),
+                );
               }
               onChange(patch);
             }}
@@ -649,9 +704,11 @@ export function AgentProfileForm({
               const preset = String(key);
               const provider = acpProviders.find(({ key: k }) => k === preset);
               if (provider) {
+                const acpCommandText = formatCommand(provider.default_command);
                 onChange({
-                  acpCommandText: formatCommand(provider.default_command),
+                  acpCommandText,
                   acpModel: "",
+                  ...providerSecretsPatch(acpCommandText),
                 });
               } else if (preset === CUSTOM_PRESET) {
                 onChange({ acpCommandText: "", acpModel: "" });
@@ -682,6 +739,7 @@ export function AgentProfileForm({
                 const nextPreset = detectPreset(next, acpProviders);
                 if (nextPreset !== selectedPreset) {
                   patch.acpModel = "";
+                  Object.assign(patch, providerSecretsPatch(next));
                 }
                 onChange(patch);
               }}
@@ -719,11 +777,11 @@ export function AgentProfileForm({
         </>
       )}
 
-      {/* MCP servers: a personal profile uses all configured servers (the
-          member's own and the organization's listings) or an explicit subset;
-          an org profile names the organization-managed listings it uses, and
-          only once org MCP listings are on (OHE-3091) -- before that it
-          launches with none. */}
+      {/* MCP servers: a personal profile picks an explicit subset (its
+          default, starting empty), the member's own servers, or the
+          organization's listings as well (OHE-3842); an org profile names the
+          organization-managed listings it uses, and only once org MCP
+          listings are on (OHE-3091) -- before that it launches with none. */}
       {(!isOrg || orgMcpServersEnabled) && (
         <div className="flex flex-col gap-2.5">
           <Typography.Text className="text-sm">
@@ -735,24 +793,32 @@ export function AgentProfileForm({
               name="agent-profile-mcp-mode"
               items={[
                 {
-                  key: "standard",
-                  label: t(I18nKey.SETTINGS$AGENT_PROFILE_MCP_ALL),
-                },
-                {
                   key: "custom",
                   label: t(I18nKey.SETTINGS$AGENT_PROFILE_MCP_CHOOSE),
                 },
+                {
+                  key: "personal",
+                  label: t(I18nKey.SETTINGS$AGENT_PROFILE_MCP_PERSONAL_ONLY),
+                },
+                {
+                  key: "personal_and_organization",
+                  label: t(
+                    I18nKey.SETTINGS$AGENT_PROFILE_MCP_PERSONAL_AND_ORGANIZATION,
+                  ),
+                },
               ]}
-              selectedKey={state.mcpMode}
+              selectedKey={
+                state.mcpMode === "custom" ? "custom" : state.mcpScope
+              }
               isDisabled={isDisabled}
               onSelectionChange={(key) => {
                 if (!key) return;
-                const mcpMode = key as ProfileScopeMode;
-                const patch: Partial<AgentProfileFormState> = { mcpMode };
-                // Seed a first switch to "choose" with every configured server,
-                // so narrowing starts from what the agent had.
-                if (mcpMode === "custom" && state.mcpSelected.length === 0) {
-                  patch.mcpSelected = mcpServers.map(({ name }) => name);
+                const patch: Partial<AgentProfileFormState> = {
+                  mcpMode: key === "custom" ? "custom" : "standard",
+                };
+                // The other two keys name what "standard" covers.
+                if (key === "personal" || key === "personal_and_organization") {
+                  patch.mcpScope = key;
                 }
                 onChange(patch);
               }}
@@ -765,7 +831,7 @@ export function AgentProfileForm({
               selected={
                 isOrg || state.mcpMode === "custom"
                   ? state.mcpSelected
-                  : mcpCatalog.map(({ name }) => name)
+                  : namesInScope(mcpCatalog, state.mcpScope)
               }
               isDisabled={
                 isDisabled || (!isOrg && state.mcpMode === "standard")
@@ -850,8 +916,10 @@ export function AgentProfileForm({
           );
         })}
 
-      {/* Secrets (both kinds): no restriction, or an explicit subset. An org
-          profile picks among the org-shared secrets only. */}
+      {/* Secrets (both kinds). A personal profile picks an explicit subset
+          (its default, starting empty), the member's own secrets, or the
+          organization's shared ones as well (OHE-3842). An org profile takes
+          every org-shared secret or picks among them. */}
       <div className="flex flex-col gap-2.5">
         <Typography.Text className="text-sm">
           {t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS)}
@@ -859,22 +927,48 @@ export function AgentProfileForm({
         <SettingsDropdownInput
           testId="agent-profile-secrets-mode"
           name="agent-profile-secrets-mode"
-          items={[
-            {
-              key: "standard",
-              label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_ALL),
-            },
-            {
-              key: "custom",
-              label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE),
-            },
-          ]}
-          selectedKey={state.secretsMode}
+          items={
+            isOrg
+              ? [
+                  {
+                    key: "standard",
+                    label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_ALL),
+                  },
+                  {
+                    key: "custom",
+                    label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE),
+                  },
+                ]
+              : [
+                  {
+                    key: "custom",
+                    label: t(I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE),
+                  },
+                  {
+                    key: "personal",
+                    label: t(
+                      I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY,
+                    ),
+                  },
+                  {
+                    key: "personal_and_organization",
+                    label: t(
+                      I18nKey.SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_AND_ORGANIZATION,
+                    ),
+                  },
+                ]
+          }
+          selectedKey={secretsModeKey}
           isDisabled={isDisabled}
           onSelectionChange={(key) => {
             if (!key) return;
-            const secretsMode = key as ProfileScopeMode;
+            const secretsMode: ProfileScopeMode =
+              key === "custom" ? "custom" : "standard";
             const patch: Partial<AgentProfileFormState> = { secretsMode };
+            // A personal profile's other two keys name what "standard" covers.
+            if (key === "personal" || key === "personal_and_organization") {
+              patch.secretsScope = key;
+            }
             // An external agent needs its provider credentials to sign in:
             // pre-select them when narrowing the scope for an ACP profile.
             if (secretsMode === "custom" && isAcp) {
@@ -893,9 +987,7 @@ export function AgentProfileForm({
             testId="agent-profile-secret"
             items={secretCatalog}
             selected={
-              hasSecretList
-                ? state.secretsSelected
-                : secretCatalog.map(({ name }) => name)
+              hasSecretList ? state.secretsSelected : standardSecretNames
             }
             isDisabled={isDisabled || !hasSecretList}
             onToggle={(name, checked) =>

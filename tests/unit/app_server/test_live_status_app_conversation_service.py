@@ -4016,6 +4016,20 @@ class TestLiveStatusAppConversationService:
         assert asked['org_only'] is True
 
     @pytest.mark.asyncio
+    async def test_personal_only_launch_asks_for_no_shared_proxy_secrets(
+        self, monkeypatch
+    ):
+        # Arrange
+        self.mock_user.active_agent_profile_personal_secrets_only = True
+
+        # Act
+        _, asked = await self._launch_with_secret_proxy(monkeypatch)
+
+        # Assert
+        assert asked['personal_only'] is True
+        assert asked['org_only'] is False
+
+    @pytest.mark.asyncio
     async def test_launch_reports_names_that_outrank_a_proxy_delivered_secret(
         self, monkeypatch
     ):
@@ -4115,6 +4129,37 @@ class TestLiveStatusAppConversationService:
         )
 
         assert set(secrets) == {'PERSONAL_TOKEN'}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'personal_only, expected',
+        [
+            (True, {'PERSONAL_TOKEN'}),
+            (False, {'PERSONAL_TOKEN', 'SHARED_DATADOG_KEY'}),
+        ],
+    )
+    async def test_personal_profile_gets_shared_secrets_only_when_it_asks_for_them(
+        self, personal_only, expected
+    ):
+        # Arrange: the member's own secret next to one the organization shares.
+        self.mock_user.active_agent_profile_scope = 'personal'
+        self.mock_user.active_agent_profile_personal_secrets_only = personal_only
+        self.mock_user_context.get_secrets = AsyncMock(
+            return_value={
+                'PERSONAL_TOKEN': StaticSecret(
+                    value=SecretStr('mine'), scope='personal'
+                ),
+                'SHARED_DATADOG_KEY': StaticSecret(
+                    value=SecretStr('dd'), scope='organization'
+                ),
+            }
+        )
+
+        # Act
+        secrets = await self.service._launch_custom_secrets(self.mock_user)
+
+        # Assert
+        assert set(secrets) == expected
 
     @pytest.mark.asyncio
     async def test_build_request_without_a_profile_launches_the_default_set(self):
