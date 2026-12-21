@@ -143,8 +143,8 @@ class GitHubReposMixin(GitHubMixinBase):
         owner and name on another GitHub (github.com versus a ghe.com tenant)
         is a different repository. The query and fragment are ignored.
         """
-        parsed = urlsplit(url.strip())
         try:
+            parsed = urlsplit(url.strip())
             port = parsed.port
         except ValueError:
             return None

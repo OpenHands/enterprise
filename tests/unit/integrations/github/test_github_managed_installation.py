@@ -325,6 +325,8 @@ async def test_pasted_url_on_the_connections_web_host_finds_the_repository(
         (TENANT, f'https://{TENANT}@attacker.example/acme/smoke-test'),
         (None, 'https://github.com:8443/acme/smoke-test'),
         (TENANT, f'https://{TENANT}/acme'),
+        # A malformed authority makes urlsplit itself raise.
+        (TENANT, f'https://[{TENANT}/acme/smoke-test'),
     ],
 )
 async def test_pasted_url_on_another_host_is_refused_before_any_lookup(host, query):
