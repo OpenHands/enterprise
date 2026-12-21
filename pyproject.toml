@@ -32,7 +32,7 @@ dependencies = [
   "e2b==2.67.1",
   "fastapi",
   "fastmcp>=4.2.0,<5",
-  "filelock>=4.5.2",
+  "filelock>=4.5.3",
   "gitpython==3.2.1",
   "google-api-python-client>=2.204.1",              # For Google Sheets API
   "google-auth-httplib2==0.4.4",                    # For Google Sheets authentication
@@ -66,7 +66,7 @@ dependencies = [
   "pexpect==4.9.0",
   "pg8000==1.31.8",
   "pillow==13.0.0",
-  "posthog==8.16.1",
+  "posthog==8.17.0",
   "procrastinate==3.10.0",
   "prometheus-client==0.26.0",
   "prompt-toolkit==3.0.53",
@@ -86,7 +86,7 @@ dependencies = [
   "python-keycloak==7.1.1",
   "python-multipart==0.0.34",
   "python-pptx==1.0.2",
-  "python-socketio==5.19.0",
+  "python-socketio==5.19.1",
   "python3-saml==1.16.0",                           # SAML SP login (server.routes.saml): AuthnRequest/Response handling
   "pythonnet==3.2.1; sys_platform=='win32'",
   "pyyaml==6.0.4",
@@ -98,7 +98,7 @@ dependencies = [
   "shellingham==1.5.4",
   "slack-sdk==3.51.0",
   "sqlalchemy[asyncio]==2.1.10",
-  "sse-starlette==3.7.2",
+  "sse-starlette==3.8.0",
   "starlette==1.10.0",
   "stripe==17.1.0",
   "tenacity==9.1.4",
