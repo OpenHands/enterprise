@@ -81,9 +81,21 @@ export interface OperationalSettings {
   allow_public_skills: boolean | null;
 }
 
+type AutomationDeploymentTimeouts = {
+  default_run_duration: number;
+  max_run_duration: number;
+};
+
 export interface InstanceSettings {
   company_name: string | null;
   logo: string | null;
+}
+
+/** The issue label, and with "@" the mention, that starts OpenHands. */
+export interface ResolverLabel {
+  resolver_label: string;
+  /** The label the deployment configuration starts a new install with, if any. */
+  env_resolver_label: string | null;
 }
 
 /** Setup-guide steps done in the guide's organization, read from real data. */
@@ -215,6 +227,13 @@ export const superAdminService = {
     return data;
   },
 
+  getAutomationDeploymentTimeouts: async () => {
+    const { data } = await openHands.get<AutomationDeploymentTimeouts | null>(
+      "/api/admin/automation-deployment-timeouts",
+    );
+    return data;
+  },
+
   updateOperationalSettings: async (settings: Partial<OperationalSettings>) => {
     const { data } = await openHands.patch<OperationalSettings>(
       "/api/admin/operational-settings",
@@ -234,6 +253,21 @@ export const superAdminService = {
     const { data } = await openHands.patch<InstanceSettings>(
       "/api/admin/instance-settings",
       settings,
+    );
+    return data;
+  },
+
+  getResolverLabel: async () => {
+    const { data } = await openHands.get<ResolverLabel>(
+      "/api/admin/resolver-label",
+    );
+    return data;
+  },
+
+  updateResolverLabel: async (resolverLabel: string) => {
+    const { data } = await openHands.put<ResolverLabel>(
+      "/api/admin/resolver-label",
+      { resolver_label: resolverLabel },
     );
     return data;
   },

@@ -19,7 +19,11 @@ from integrations.gitlab.webhook_installation import (
 )
 from integrations.models import Message, SourceType
 from integrations.types import GitLabResourceType
-from integrations.utils import GITLAB_WEBHOOK_URL, IS_LOCAL_DEPLOYMENT
+from integrations.utils import (
+    GITLAB_WEBHOOK_URL,
+    IS_LOCAL_DEPLOYMENT,
+    refresh_oh_labels,
+)
 from openhands.app_server.integrations.gitlab.gitlab_service import GitLabServiceImpl
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.user_auth import get_user_id
@@ -27,6 +31,10 @@ from openhands.app_server.utils.auth import secrets_equal
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.constants import is_oauth_v2_login_enabled
 from server.auth.token_manager import TokenManager
+from server.services.audit_service import (
+    INTEGRATION_WEBHOOK_INSTALLED,
+    record_webhook_event,
+)
 from storage.auth_provider_store import AuthProviderStore
 from storage.gitlab_webhook import GitlabWebhook
 from storage.gitlab_webhook_store import GitlabWebhookStore
@@ -100,7 +108,9 @@ async def verify_gitlab_signature(
         raise HTTPException(status_code=403, detail="Request signatures didn't match!")
 
 
-@gitlab_integration_router.post('/gitlab/events')
+@gitlab_integration_router.post(
+    '/gitlab/events', dependencies=[Depends(refresh_oh_labels)]
+)
 async def gitlab_events(
     request: Request,
     x_gitlab_token: str = Header(None),
@@ -301,6 +311,7 @@ async def get_gitlab_resources(
 
 @gitlab_integration_router.post('/gitlab/reinstall-webhook')
 async def reinstall_gitlab_webhook(
+    request: Request,
     body: ReinstallWebhookRequest,
     user_id: str = Depends(get_user_id),
 ) -> ResourceInstallationResult:
@@ -405,6 +416,13 @@ async def reinstall_gitlab_webhook(
                         'resource_type': resource_type.value,
                         'resource_id': resource_id,
                     },
+                )
+                await record_webhook_event(
+                    request,
+                    user_id=user_id,
+                    action=INTEGRATION_WEBHOOK_INSTALLED,
+                    provider=ProviderType.GITLAB.value,
+                    resource=f'{resource_type.value}/{resource_id}',
                 )
                 return ResourceInstallationResult(
                     resource_id=resource_id,

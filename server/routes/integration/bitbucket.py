@@ -4,12 +4,12 @@ import hashlib
 import hmac
 import json
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from integrations.bitbucket.bitbucket_manager import BitbucketManager
 from integrations.models import Message, SourceType
-from integrations.utils import IS_LOCAL_DEPLOYMENT
+from integrations.utils import IS_LOCAL_DEPLOYMENT, refresh_oh_labels
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.token_manager import TokenManager
 from storage.bitbucket_webhook_store import BitbucketWebhookStore
@@ -67,7 +67,9 @@ async def verify_bitbucket_signature(
         raise HTTPException(status_code=403, detail="Request signatures didn't match!")
 
 
-@bitbucket_integration_router.post('/bitbucket/events')
+@bitbucket_integration_router.post(
+    '/bitbucket/events', dependencies=[Depends(refresh_oh_labels)]
+)
 async def bitbucket_events(
     request: Request,
     x_hub_signature: str | None = Header(None),

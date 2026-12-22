@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -37,7 +38,12 @@ from server.auth.authorization import (
 )
 from server.auth.constants import AUTOMATION_SERVICE_URL
 from server.auth.token_manager import TokenManager
-from server.constants import ROLE_MEMBER, ROLE_OWNER, ROLE_SERVICE_ACCOUNT
+from server.constants import (
+    OH_RESOLVER_LABEL,
+    ROLE_MEMBER,
+    ROLE_OWNER,
+    ROLE_SERVICE_ACCOUNT,
+)
 from server.routes.admin_pagination import (
     DEFAULT_PAGE_SIZE,
     LimitQuery,
@@ -54,6 +60,7 @@ from server.routes.org_models import (
     OrgNotFoundError,
     OrphanedUserError,
 )
+from server.routes.org_sandbox_access import _policy_values
 from server.services.audit_service import (
     CATEGORY_INSTANCE,
     CATEGORY_MEMBER,
@@ -65,6 +72,7 @@ from server.services.audit_service import (
     ORG_MEMBER_ROLE_CHANGED,
     ORG_MEMBER_STATUS_CHANGED,
     ORG_STATUS_CHANGED,
+    ORG_UPDATED,
     TARGET_INSTANCE_SETTING,
     TARGET_ORG,
     TARGET_ORG_MEMBER,
@@ -90,6 +98,7 @@ from storage.instance_operational_settings import (
     update_operational_settings,
 )
 from storage.instance_settings import InstanceSettings
+from storage.instance_settings_store import InstanceSettingsStore
 from storage.lite_llm_manager import LiteLlmManager
 from storage.oauth_token import OAuthToken
 from storage.org import Org
@@ -112,6 +121,10 @@ UserAccountStatus = Literal['active', 'inactive']
 
 MAX_LOGO_BYTES = 512 * 1024
 _LOGO_DATA_URL = re.compile(r'data:image/(?:png|jpeg|webp);base64,(?P<payload>.*)')
+
+# What every supported provider accepts as an issue label and as a mention.
+MAX_RESOLVER_LABEL_LENGTH = 50
+RESOLVER_LABEL_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9_-]*$'
 
 # The automation check runs on a page load, so it gives up quickly.
 _AUTOMATION_CHECK_TIMEOUT_SECONDS = 5
@@ -226,6 +239,20 @@ class InstanceSettingsUpdate(BaseModel):
         if len(base64.b64decode(match['payload'], validate=True)) > MAX_LOGO_BYTES:
             raise ValueError(f'logo must be at most {MAX_LOGO_BYTES // 1024} KB')
         return value
+
+
+class ResolverLabelResponse(BaseModel):
+    """The issue label, and with ``@`` the mention, that starts the resolver."""
+
+    resolver_label: str
+    # ``OH_RESOLVER_LABEL``, which boot saves while no label is saved.
+    env_resolver_label: str | None = None
+
+
+class ResolverLabelUpdate(BaseModel):
+    resolver_label: str = Field(
+        max_length=MAX_RESOLVER_LABEL_LENGTH, pattern=RESOLVER_LABEL_PATTERN
+    )
 
 
 class SetupGuideSteps(BaseModel):
@@ -470,6 +497,7 @@ async def update_admin_organization_status(
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def reset_admin_organization_sandbox_access(
+    request: Request,
     org_id: UUID,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> Response:
@@ -479,9 +507,27 @@ async def reset_admin_organization_sandbox_access(
             status.HTTP_403_FORBIDDEN, 'Cannot reset a personal workspace.'
         )
     async with a_session_maker() as session:
+        # Locked first, so the policy read here is the one the reset removes.
+        await sandbox_spec_access_store.lock_spec_policy_changes(session)
+        previous = await sandbox_spec_access_store.get_org_spec_policy(session, org_id)
         if not await sandbox_spec_access_store.reset_org_spec_policy(session, org_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, 'Organization not found.')
+        org_name = await session.scalar(select(Org.name).where(Org.id == org_id))
         await session.commit()
+    # Both settings are columns of the org, so this is an update of the org.
+    changes = field_changes(TARGET_ORG, _policy_values(previous), None)
+    if changes:
+        await record_audit_event(
+            request,
+            user_id=caller_user_id,
+            org_id=org_id,
+            action=ORG_UPDATED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_ORG,
+            target_id=str(org_id),
+            target_name=org_name,
+            changes=changes,
+        )
     logger.info(
         'org_sandbox_access:reset',
         extra={'caller_user_id': caller_user_id, 'org_id': str(org_id)},
@@ -1298,6 +1344,37 @@ async def update_instance_settings(
     return _instance_settings_response(settings)
 
 
+class AutomationDeploymentTimeouts(BaseModel):
+    default_run_duration: int = Field(strict=True, gt=0)
+    max_run_duration: int = Field(strict=True, gt=0)
+
+
+@instance_admin_router.get('/automation-deployment-timeouts')
+async def get_automation_deployment_timeouts(
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> AutomationDeploymentTimeouts | None:
+    service_key = os.getenv('AUTOMATIONS_SERVICE_KEY', '').strip()
+    if not AUTOMATION_SERVICE_URL or not service_key:
+        return None
+
+    try:
+        async with httpx.AsyncClient(
+            verify=httpx_verify_option(), timeout=_AUTOMATION_CHECK_TIMEOUT_SECONDS
+        ) as client:
+            response = await client.get(
+                f'{AUTOMATION_SERVICE_URL.rstrip("/")}/v1/service/deployment-timeouts',
+                headers={'X-Service-API-Key': service_key},
+            )
+            response.raise_for_status()
+            return AutomationDeploymentTimeouts.model_validate(response.json())
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.info(
+            'admin:automation_deployment_timeouts:unavailable',
+            extra={'error_type': type(exc).__name__},
+        )
+        return None
+
+
 @instance_admin_router.get(
     '/operational-settings', response_model=InstanceOperationalSettings
 )
@@ -1340,6 +1417,44 @@ async def patch_operational_settings(
         },
     )
     return result
+
+
+def _resolver_label_response(resolver_label: str) -> ResolverLabelResponse:
+    return ResolverLabelResponse(
+        resolver_label=resolver_label, env_resolver_label=OH_RESOLVER_LABEL or None
+    )
+
+
+@instance_admin_router.get('/resolver-label', response_model=ResolverLabelResponse)
+async def get_resolver_label(
+    _: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> ResolverLabelResponse:
+    """Return the resolver label in use. Requires ``MANAGE_SUPER_ADMINS``."""
+    return _resolver_label_response(await InstanceSettingsStore.get_resolver_label())
+
+
+@instance_admin_router.put('/resolver-label', response_model=ResolverLabelResponse)
+async def update_resolver_label(
+    request: Request,
+    body: ResolverLabelUpdate,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_SUPER_ADMINS)),
+) -> ResolverLabelResponse:
+    """Save the resolver label. Requires ``MANAGE_SUPER_ADMINS``.
+
+    New issue and pull request events use it within seconds, with no restart.
+    It stays through a restart, also when ``OH_RESOLVER_LABEL`` is set.
+    """
+    previous = await InstanceSettingsStore.replace_resolver_label(body.resolver_label)
+    await _record_settings_update(
+        request,
+        caller_user_id,
+        'resolver_label',
+        'Resolver label',
+        {'resolver_label': previous},
+        {'resolver_label': body.resolver_label},
+    )
+    logger.info('admin:resolver_label:update', extra={'caller_user_id': caller_user_id})
+    return _resolver_label_response(body.resolver_label)
 
 
 async def _org_has_automation(org_id: UUID, request: Request) -> bool:

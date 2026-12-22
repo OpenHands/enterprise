@@ -110,6 +110,13 @@ class WebClientFeatureFlags(BaseModel):
     # Default False so every existing install keeps today's UI. UI-level
     # only -- the automation service's factories API is not gated.
     enable_factories: bool = False
+    # Factory dashboards (a factory's Overview page): when true, Agent Canvas
+    # shows the Overview of each factory on this instance. Database-only:
+    # resolved per request from the ENABLE_FACTORY_DASHBOARDS flag a Super
+    # Admin sets, never from the environment. Default False so every existing
+    # install keeps today's UI. UI-level only -- it has no effect unless
+    # enable_factories is on and the license grants factory_dashboards.
+    enable_factory_dashboards: bool = False
     # Agent Canvas Apps (OHE-3773): when true, Agent Canvas shows the Apps
     # page, where a Super Admin approves apps for an organization and members
     # switch them on, and the server serves
@@ -164,6 +171,14 @@ class WebClientFeatureFlags(BaseModel):
     # not this is on. Database-only: resolved per request from the
     # ENABLE_AUDIT_LOG flag a Super Admin sets. Default False.
     enable_audit_log: bool = False
+    # All Hands Mode (OHE-4276), a Super Admin beta: when true, Org Admins get
+    # the "All Hands Mode" switch on Settings > Organization, and the members
+    # of an org that turned it on can follow up on the conversations of its
+    # service account automations that have the mode on. When false the server
+    # refuses every follow-up, whatever the org and the automation say.
+    # Database-only: resolved per request from the ENABLE_ALL_HANDS_MODE flag
+    # a Super Admin sets. Default False.
+    enable_all_hands_mode: bool = False
 
     # This can be removed / replaced when a DeploymentMode (or similar) env var is created.
     @model_validator(mode='after')

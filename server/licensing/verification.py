@@ -60,6 +60,7 @@ class LicenseVerificationError(Exception):
 class LicenseFeatures(BaseModel):
     sso: bool = False
     worklogs: bool = False
+    factory_dashboards: bool = False
 
 
 class LicenseLimits(BaseModel):

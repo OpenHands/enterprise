@@ -68,7 +68,23 @@ export interface AuditEventFilters {
   search?: string;
   target_type?: string;
   target_id?: string;
+  /**
+   * The name an organization secret has now: only its events, under every
+   * name it has had. For an organization's log only.
+   */
+  secret_history?: string;
 }
+
+/** Who created an organization secret and who changed it last. */
+export interface OrgSecretAuditSummary {
+  name: string;
+  /** Null for a secret that is older than audit logging. */
+  created: AuditEvent | null;
+  last_changed: AuditEvent;
+}
+
+/** The file an export downloads: CSV for a spreadsheet, NDJSON for a SIEM. */
+export type AuditExportFormat = "csv" | "ndjson";
 
 /** How many days audit events are kept before they are deleted. */
 export interface AuditLogRetention {
@@ -91,12 +107,13 @@ export const auditEventsService = {
     orgId: string,
     filters: AuditEventFilters,
     pageId: string | null,
+    limit = PAGE_SIZE,
   ) => {
     const { data } = await openHands.get<AuditEventPage>(
       `/api/organizations/${orgId}/audit-events`,
       {
         params: {
-          limit: PAGE_SIZE,
+          limit,
           ...filters,
           ...(pageId ? { page_id: pageId } : {}),
         },
@@ -118,6 +135,37 @@ export const auditEventsService = {
       },
     );
     return data;
+  },
+
+  /**
+   * The address the browser downloads the events that match `filters` from,
+   * as one file. `orgId` is null for the instance-wide log. The server records
+   * each download as an event.
+   */
+  exportUrl: (
+    orgId: string | null,
+    filters: AuditEventFilters,
+    format: AuditExportFormat,
+  ) => {
+    const params = new URLSearchParams({ format });
+    Object.entries(filters).forEach(([name, value]) =>
+      params.set(name, String(value)),
+    );
+    const path = orgId
+      ? `/api/organizations/${orgId}/audit-events`
+      : "/api/admin/audit-events";
+    return `${path}/export?${params.toString()}`;
+  },
+
+  /**
+   * Who created each secret of an organization and who changed it last, from
+   * the audit log. A secret with no event is not listed.
+   */
+  listSecretSummaries: async (orgId: string) => {
+    const { data } = await openHands.get<{ items: OrgSecretAuditSummary[] }>(
+      `/api/organizations/${orgId}/audit-events/secrets`,
+    );
+    return data.items;
   },
 
   getRetention: async () => {

@@ -119,6 +119,11 @@ export interface WebClientFeatureFlags {
    *  Resolved from the ENABLE_FACTORIES database flag only (no env var);
    *  off by default. */
   enable_factories?: boolean;
+  /** When true, Agent Canvas shows each factory's Overview page. Resolved
+   *  from the ENABLE_FACTORY_DASHBOARDS database flag only (no env var); off
+   *  by default. It also needs Factories on and a license that grants
+   *  factory_dashboards. */
+  enable_factory_dashboards?: boolean;
   /** When true, Agent Canvas shows the Apps page and the server serves the
    *  organization's approved apps. Resolved from the ENABLE_CANVAS_APPS
    *  database flag only (no env var); off by default (OHE-3773). */
@@ -148,6 +153,12 @@ export interface WebClientFeatureFlags {
    *  ENABLE_AUDIT_LOG database flag only (no env var); off by default
    *  (OHE-4287). */
   enable_audit_log?: boolean;
+  /** When true, Org Admins get the "All Hands Mode" switch on Settings >
+   *  Organization, and the server lets the members of an org that turned it
+   *  on follow up on its service account automations. Resolved from the
+   *  ENABLE_ALL_HANDS_MODE database flag only (no env var); off by default
+   *  (OHE-4276). */
+  enable_all_hands_mode?: boolean;
 }
 
 /** One entry of a model picker; built from what an ACP session reported. */

@@ -10,11 +10,7 @@ from integrations.models import Message
 from integrations.resolver_context import ResolverUserContext
 from integrations.resolver_org_router import resolve_org_for_repo
 from integrations.types import ResolverViewInterface, UserData
-from integrations.utils import (
-    HOST,
-    get_oh_labels,
-    has_exact_mention,
-)
+from integrations.utils import get_oh_labels, has_exact_mention
 from openhands.agent_server.models import SendMessageRequest
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartRequest,
@@ -36,8 +32,6 @@ from openhands.app_server.user_auth.user_auth import UserAuth
 from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.sdk import TextContent
 from server.services.daily_sandbox_quota_service import DailySandboxLimitReached
-
-OH_LABEL, INLINE_OH_LABEL = get_oh_labels(HOST)
 
 PR_COMMENT_EVENT = 'pullrequest:comment_created'
 
@@ -260,7 +254,7 @@ class BitbucketFactory:
             return False
         comment = payload.get('comment') or {}
         body = (comment.get('content') or {}).get('raw') or ''
-        if not has_exact_mention(body, INLINE_OH_LABEL):
+        if not has_exact_mention(body, get_oh_labels().inline_oh_label):
             return False
         is_inline = bool(comment.get('inline'))
         return is_inline if inline else not is_inline

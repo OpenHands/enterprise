@@ -51,7 +51,7 @@ class TestHttpxClientInjector:
 
             async for client in injector.depends(mock_request):
                 # Verify a new client was created
-                mock_async_client.assert_called_once_with(timeout=15)
+                mock_async_client.assert_called_once_with(timeout=60)
                 assert client is mock_client_instance
                 # Verify the client was stored in request state
                 assert mock_request.state.httpx_client is mock_client_instance
@@ -144,14 +144,14 @@ class TestHttpxClientInjector:
 
     @pytest.mark.asyncio
     async def test_default_timeout_applied_to_client(self, injector, mock_request):
-        """Test that default timeout (15) is applied when no custom timeout is specified."""
+        """Test that default timeout (60) is applied when no custom timeout is specified."""
         with patch('httpx.AsyncClient') as mock_async_client:
             mock_client_instance = MagicMock()
             mock_async_client.return_value = mock_client_instance
 
             async for client in injector.depends(mock_request):
                 # Verify client was created with default timeout
-                mock_async_client.assert_called_once_with(timeout=15)
+                mock_async_client.assert_called_once_with(timeout=60)
                 assert client is mock_client_instance
                 break
 
@@ -205,7 +205,7 @@ class TestHttpxClientInjector:
         """Test that HttpxClientInjector validates configuration properly."""
         # Test default configuration
         injector = HttpxClientInjector()
-        assert injector.timeout == 15
+        assert injector.timeout == 60
 
         # Test custom configuration
         injector_custom = HttpxClientInjector(timeout=60)
@@ -288,7 +288,7 @@ class TestHttpxClientInjector:
         # Test field configuration
         assert 'timeout' in injector.model_fields
         timeout_field = injector.model_fields['timeout']
-        assert timeout_field.default == 15
+        assert timeout_field.default == 60
         assert timeout_field.description == 'Default timeout on all http requests'
 
         # Test model validation

@@ -9,8 +9,6 @@ The lists only declare coverage. That a route really records its action is
 tested where the route is tested.
 """
 
-import json
-
 from server.services.audit_service import (
     API_KEY_CREATED,
     API_KEY_DELETED,
@@ -28,8 +26,17 @@ from server.services.audit_service import (
     FEATURE_FLAG_RULE_REMOVED,
     FEATURE_FLAG_UPDATED,
     INSTANCE_SETTINGS_UPDATED,
+    INTEGRATION_WEBHOOK_INSTALLED,
+    INTEGRATION_WEBHOOK_REMOVED,
+    INTEGRATION_WEBHOOK_UPDATED,
+    INTEGRATION_WORKSPACE_LINKED,
+    INTEGRATION_WORKSPACE_UNLINKED,
+    INTEGRATION_WORKSPACE_UPDATED,
     LICENSE_SAVED,
     LLM_KEY_ROTATED,
+    MODEL_CREATED,
+    MODEL_DELETED,
+    MODEL_UPDATED,
     ORG_BUDGET_OVERRIDE_REMOVED,
     ORG_BUDGET_OVERRIDE_SET,
     ORG_BUDGET_UPDATED,
@@ -53,6 +60,10 @@ from server.services.audit_service import (
     PROXY_ALLOWLIST_CREATED,
     PROXY_ALLOWLIST_DELETED,
     PROXY_ALLOWLIST_UPDATED,
+    SANDBOX_SPEC_ACCESS_UPDATED,
+    SANDBOX_SPEC_CREATED,
+    SANDBOX_SPEC_DELETED,
+    SANDBOX_SPEC_UPDATED,
     SERVICE_ACCOUNT_CREATED,
     SERVICE_ACCOUNT_DELETED,
     SERVICE_ACCOUNT_DISABLED,
@@ -70,6 +81,7 @@ from server.services.audit_service import (
     USER_ENABLED,
     USER_PROVISIONED,
     USER_SIGNUP_LINK_CREATED,
+    USER_UPDATED,
 )
 from tests.unit.server.routes.test_service_account_guard import _scan_saas_routes
 
@@ -176,6 +188,7 @@ AUDITED: dict[tuple[str, str], str] = {
     ('DELETE', '/api/admin/organizations/{org_id}'): ORG_DELETED,
     ('PATCH', '/api/admin/instance-settings'): INSTANCE_SETTINGS_UPDATED,
     ('PATCH', '/api/admin/operational-settings'): INSTANCE_SETTINGS_UPDATED,
+    ('PUT', '/api/admin/resolver-label'): INSTANCE_SETTINGS_UPDATED,
     ('POST', '/api/admin/oauth-providers'): AUTH_PROVIDER_CREATED,
     ('PATCH', '/api/admin/oauth-providers/{provider_id}'): AUTH_PROVIDER_UPDATED,
     ('DELETE', '/api/admin/oauth-providers/{provider_id}'): AUTH_PROVIDER_DELETED,
@@ -192,19 +205,69 @@ AUDITED: dict[tuple[str, str], str] = {
         'DELETE',
         '/api/admin/feature-flags/{key}/rules/{rule_id}',
     ): FEATURE_FLAG_RULE_REMOVED,
+    ('DELETE', '/api/admin/organizations/{org_id}/sandbox-access'): ORG_UPDATED,
+    ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): ORG_UPDATED,
+    ('PUT', '/api/admin/quota/users/{user_id}/quota'): USER_UPDATED,
+    ('POST', '/api/admin/quota/requests/{request_id}/approve'): USER_UPDATED,
+    (
+        'PUT',
+        '/api/admin/gitlab-relay/organizations/{org_id}',
+    ): FEATURE_FLAG_RULE_ADDED,
+    (
+        'DELETE',
+        '/api/admin/gitlab-relay/organizations/{org_id}',
+    ): FEATURE_FLAG_RULE_REMOVED,
+    ('POST', '/api/admin/warm-runtimes'): SANDBOX_SPEC_CREATED,
+    ('PUT', '/api/admin/warm-runtimes/{name}'): SANDBOX_SPEC_UPDATED,
+    ('DELETE', '/api/admin/warm-runtimes/{name}'): SANDBOX_SPEC_DELETED,
+    ('PUT', '/api/admin/warm-runtimes/{name}/access'): SANDBOX_SPEC_ACCESS_UPDATED,
+    ('POST', '/api/admin/models'): MODEL_CREATED,
+    ('PUT', '/api/admin/models/{provider}/{model_name:path}'): MODEL_UPDATED,
+    ('DELETE', '/api/admin/models/{provider}/{model_name:path}'): MODEL_DELETED,
+    ('POST', '/api/admin/verified-models'): MODEL_CREATED,
+    ('PUT', '/api/admin/verified-models/{provider}/{model_name:path}'): MODEL_UPDATED,
+    (
+        'DELETE',
+        '/api/admin/verified-models/{provider}/{model_name:path}',
+    ): MODEL_DELETED,
+    ('POST', '/integration/jira/workspaces'): INTEGRATION_WORKSPACE_LINKED,
+    ('POST', '/integration/jira/workspaces/unlink'): INTEGRATION_WORKSPACE_UNLINKED,
+    ('POST', '/integration/jira-dc/workspaces'): INTEGRATION_WORKSPACE_LINKED,
+    ('POST', '/integration/jira-dc/workspaces/status'): INTEGRATION_WORKSPACE_UPDATED,
+    ('POST', '/integration/jira-dc/workspaces/unlink'): INTEGRATION_WORKSPACE_UNLINKED,
+    ('POST', '/integration/gitlab/reinstall-webhook'): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/azure-devops/reinstall-webhook',
+    ): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/azure-devops/uninstall-webhook',
+    ): INTEGRATION_WEBHOOK_REMOVED,
+    ('POST', '/integration/bitbucket-dc/enroll-webhook'): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/bitbucket-dc/reinstall-webhook',
+    ): INTEGRATION_WEBHOOK_INSTALLED,
+    (
+        'POST',
+        '/integration/bitbucket-dc/uninstall-webhook',
+    ): INTEGRATION_WEBHOOK_REMOVED,
+    ('PATCH', '/integration/bitbucket-dc/webhook-id'): INTEGRATION_WEBHOOK_UPDATED,
 }
 
 # Not recorded yet. The ticket in the reason adds the events, and that change
 # moves its routes from EXEMPT to AUDITED.
 _PHASE_5 = 'not recorded yet: org configuration events (OHE-4407)'
-_PHASE_6 = 'not recorded yet: instance admin events (OHE-4409)'
-_PHASE_7 = 'not recorded yet: integration events (OHE-4410)'
 
 # Never recorded: outside what the audit log covers (OHE-4287, "Not in scope").
 _CONVERSATION = 'conversation, sandbox and agent activity is out of scope'
 _PERSONAL = 'changes only the settings, secrets or connections of the caller'
 _CALLBACK = 'callback from a sandbox or an outside service; no signed-in user'
 _SERVICE = 'called by the automations service or one of its runs; no signed-in user'
+_SERVICE_EVENT = (
+    'records the event the calling service reports; that service names the action'
+)
 _WORKLOG = 'worklog content, not a setting'
 _APP_STORAGE = 'data a Canvas App stores, not a setting'
 _CHECK = 'changes nothing: a read, check, probe or dry run sent as POST'
@@ -251,37 +314,6 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('DELETE', '/api/agent-profiles/{profile_id}/org-default'): _PHASE_5,
     ('POST', '/api/billing/create-checkout-session'): _PHASE_5,
     ('POST', '/api/billing/create-customer-setup-session'): _PHASE_5,
-    ('DELETE', '/api/admin/organizations/{org_id}/sandbox-access'): _PHASE_6,
-    ('PUT', '/api/admin/quota/orgs/{org_id}/quota'): _PHASE_6,
-    ('PUT', '/api/admin/quota/users/{user_id}/quota'): _PHASE_6,
-    ('POST', '/api/admin/quota/requests/{request_id}/approve'): _PHASE_6,
-    ('POST', '/api/admin/quota/requests/{request_id}/reject'): _PHASE_6,
-    ('PUT', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
-    ('DELETE', '/api/admin/gitlab-relay/organizations/{org_id}'): _PHASE_6,
-    ('POST', '/api/admin/warm-runtimes'): _PHASE_6,
-    ('PUT', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
-    ('DELETE', '/api/admin/warm-runtimes/{name}'): _PHASE_6,
-    ('PUT', '/api/admin/warm-runtimes/{name}/access'): _PHASE_6,
-    ('POST', '/api/admin/models'): _PHASE_6,
-    ('PUT', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
-    ('DELETE', '/api/admin/models/{provider}/{model_name:path}'): _PHASE_6,
-    ('POST', '/api/admin/verified-models'): _PHASE_6,
-    ('PUT', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
-    ('DELETE', '/api/admin/verified-models/{provider}/{model_name:path}'): _PHASE_6,
-    ('POST', '/integration/jira/workspaces'): _PHASE_7,
-    ('POST', '/integration/jira/workspaces/link'): _PHASE_7,
-    ('POST', '/integration/jira/workspaces/unlink'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces/link'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces/status'): _PHASE_7,
-    ('POST', '/integration/jira-dc/workspaces/unlink'): _PHASE_7,
-    ('POST', '/integration/gitlab/reinstall-webhook'): _PHASE_7,
-    ('POST', '/integration/azure-devops/reinstall-webhook'): _PHASE_7,
-    ('POST', '/integration/azure-devops/uninstall-webhook'): _PHASE_7,
-    ('POST', '/integration/bitbucket-dc/enroll-webhook'): _PHASE_7,
-    ('POST', '/integration/bitbucket-dc/reinstall-webhook'): _PHASE_7,
-    ('POST', '/integration/bitbucket-dc/uninstall-webhook'): _PHASE_7,
-    ('PATCH', '/integration/bitbucket-dc/webhook-id'): _PHASE_7,
     ('POST', '/api/v1/app-conversations'): _CONVERSATION,
     ('POST', '/api/v1/app-conversations/stream-start'): _CONVERSATION,
     ('PATCH', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
@@ -312,6 +344,14 @@ EXEMPT: dict[tuple[str, str], str] = {
         'POST',
         '/api/organizations/{org_id}/conversations/{conversation_id}/stop',
     ): _CONVERSATION,
+    (
+        'POST',
+        '/api/all-hands/conversations/{conversation_id}/heartbeat',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/all-hands/conversations/{conversation_id}/messages',
+    ): _CONVERSATION,
     ('POST', '/api/v1/sandboxes'): _CONVERSATION,
     ('POST', '/api/v1/sandboxes/start-with-agent-profile'): _CONVERSATION,
     ('DELETE', '/api/v1/sandboxes/{sandbox_id}'): _CONVERSATION,
@@ -338,6 +378,8 @@ EXEMPT: dict[tuple[str, str], str] = {
         '/api/organizations/{org_id}/mcp-servers/{name}/connection',
     ): _PERSONAL,
     ('POST', '/external-mcp/consent'): _PERSONAL,
+    ('POST', '/integration/jira/workspaces/link'): _PERSONAL,
+    ('POST', '/integration/jira-dc/workspaces/link'): _PERSONAL,
     ('POST', '/api/agent-profiles/{profile_id}/activate'): _PERSONAL,
     ('POST', '/api/agent-profiles/{profile_id}/deactivate'): _PERSONAL,
     ('POST', '/api/users/app'): _PERSONAL,
@@ -382,6 +424,7 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('POST', '/api/service/orgs/{org_id}/factories/{factory_id}/deleted'): _SERVICE,
     ('POST', '/api/service/worklog/entries'): _SERVICE,
     ('POST', '/api/service/worklog/{worklog}/entries'): _SERVICE,
+    ('POST', '/api/service/audit-events'): _SERVICE_EVENT,
     ('POST', '/api/organizations/{org_id}/factories/{factory_id}/entries'): _WORKLOG,
     ('POST', '/api/organizations/{org_id}/factories/{factory_id}/worklogs'): _WORKLOG,
     (
@@ -449,25 +492,15 @@ EXEMPT: dict[tuple[str, str], str] = {
     ): 'wizard and setup guide progress of the first Super Admin; not a setting',
     ('POST', '/api/analytics/events'): 'records a frontend analytics event',
     ('POST', '/api/quota/increase-request'): 'answers 410 Gone',
-}
-
-# ``saas_server`` mounts these routers only when their setting is on. The scan
-# turns each one on, so their routes are checked too.
-_GATED_ROUTERS = {
-    'ENABLE_SUPER_ADMIN': 'true',
-    'USER_PROVISIONING_ENABLED': 'true',
-    'SECRET_PROXY_ENABLED': 'true',
-    'SECRET_PROXY_CONTROL_TOKEN': 'x',
-    'GITHUB_PROXY_ENDPOINTS': 'true',
-    'OPENHANDS_EXTERNAL_MCP_CLIENTS': json.dumps(
-        [{'client_id': 'x', 'name': 'x', 'redirect_uris': ['https://example.com']}]
-    ),
-    'OPENHANDS_EXTERNAL_MCP_BASE_URL': 'https://example.com/external-mcp',
+    (
+        'POST',
+        '/api/admin/quota/requests/{request_id}/reject',
+    ): 'closes a quota increase request; changes no limit or setting',
 }
 
 
 def test_every_mutating_route_is_audited_or_exempt(tmp_path):
-    rows = _scan_saas_routes(tmp_path, **_GATED_ROUTERS)
+    rows = _scan_saas_routes(tmp_path)
     routes = {(row['method'], row['path']) for row in rows}
     assert len(routes) > 100  # the scan found the real app
 

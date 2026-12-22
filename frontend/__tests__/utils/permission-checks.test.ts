@@ -3,6 +3,7 @@ import { PermissionKey } from "#/utils/org/permissions";
 import { OrganizationMember, OrganizationsQueryData } from "#/types/org";
 import {
   getAvailableApiKeyAccessLevels,
+  getAvailableSandboxPermissionLevels,
   getAvailableRolesAUserCanAssign,
   getActiveOrganizationUser,
 } from "#/utils/org/permission-checks";
@@ -111,12 +112,55 @@ describe("getAvailableApiKeyAccessLevels", () => {
         "full_access",
       ],
     ],
-  ])("offers %s only the levels their role can use", (_, permissions, expected) => {
+  ])(
+    "offers %s only the levels their role can use",
+    (_, permissions, expected) => {
+      // Act
+      const result = getAvailableApiKeyAccessLevels(permissions);
+
+      // Assert
+      expect(result).toEqual(expected);
+    },
+  );
+});
+
+describe("getAvailableSandboxPermissionLevels", () => {
+  it.each<[string, PermissionKey[], string[]]>([
+    [
+      "a member",
+      ["manage_api_keys"],
+      ["read_only", "agent_runner", "automation_builder"],
+    ],
+    [
+      "an org admin",
+      ["manage_api_keys", "view_org_conversations", "edit_org_settings"],
+      [
+        "read_only",
+        "agent_runner",
+        "automation_builder",
+        "org_auditor",
+        "org_admin",
+      ],
+    ],
+  ])(
+    "offers %s only the levels their role holds, without full access",
+    (_, permissions, expected) => {
+      // Act
+      const result = getAvailableSandboxPermissionLevels(permissions);
+
+      // Assert
+      expect(result).toEqual(expected);
+    },
+  );
+
+  it("never offers an admin level to a member", () => {
     // Act
-    const result = getAvailableApiKeyAccessLevels(permissions);
+    const result = getAvailableSandboxPermissionLevels(["manage_api_keys"]);
 
     // Assert
-    expect(result).toEqual(expected);
+    expect(result).not.toContain("org_auditor");
+    expect(result).not.toContain("org_admin");
+    expect(result).not.toContain("provisioner");
   });
 });
 
