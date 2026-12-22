@@ -613,10 +613,8 @@ class TestLiteLlmManager:
         response.is_success = True
         response.status_code = 200
         response.json.return_value = {
-            'user_info': {
-                'max_budget': 50.0,
-                'spend': 10.0,
-            }
+            'max_budget': 50.0,
+            'spend': 10.0,
         }
         response.raise_for_status = MagicMock()
         return response
@@ -716,9 +714,7 @@ class TestLiteLlmManager:
         # Mock user exists check response
         mock_user_exists_response = MagicMock()
         mock_user_exists_response.is_success = True
-        mock_user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        mock_user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_token_manager = MagicMock()
         mock_token_manager.return_value.get_user_info_from_user_id = AsyncMock(
@@ -772,9 +768,7 @@ class TestLiteLlmManager:
 
         mock_user_exists_response = MagicMock()
         mock_user_exists_response.is_success = True
-        mock_user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        mock_user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_token_manager = MagicMock()
         mock_token_manager.return_value.get_user_info_from_user_id = AsyncMock(
@@ -893,9 +887,7 @@ class TestLiteLlmManager:
         # Mock user exists check response
         mock_user_exists_response = MagicMock()
         mock_user_exists_response.is_success = True
-        mock_user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        mock_user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_token_manager = MagicMock()
         mock_token_manager.return_value.get_user_info_from_user_id = AsyncMock(
@@ -960,9 +952,7 @@ class TestLiteLlmManager:
         # Mock user exists check response
         mock_user_exists_response = MagicMock()
         mock_user_exists_response.is_success = True
-        mock_user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        mock_user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_client = AsyncMock()
         # First GET is for _get_team (404), second GET is for _user_exists (success)
@@ -1020,9 +1010,7 @@ class TestLiteLlmManager:
         # Mock user exists check response
         mock_user_exists_response = MagicMock()
         mock_user_exists_response.is_success = True
-        mock_user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        mock_user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_token_manager = MagicMock()
         mock_token_manager.return_value.get_user_info_from_user_id = AsyncMock(
@@ -1093,9 +1081,7 @@ class TestLiteLlmManager:
 
         mock_user_exists_response = MagicMock()
         mock_user_exists_response.is_success = True
-        mock_user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        mock_user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_token_manager = MagicMock()
         mock_token_manager.return_value.get_user_info_from_user_id = AsyncMock(
@@ -1352,7 +1338,7 @@ class TestLiteLlmManager:
         # _user_exists: orphan present on the pre-check and after recreate.
         mock_user_exists = MagicMock()
         mock_user_exists.is_success = True
-        mock_user_exists.json.return_value = {'user_info': {'user_id': 'test-user-id'}}
+        mock_user_exists.json.return_value = {'user_id': 'test-user-id'}
 
         mock_token_manager = MagicMock()
         mock_token_manager.return_value.get_user_info_from_user_id = AsyncMock(
@@ -1502,10 +1488,8 @@ class TestLiteLlmManager:
     ):
         """Test migrate_entries when user is already migrated (no max_budget)."""
         mock_user_response.json.return_value = {
-            'user_info': {
-                'max_budget': None,  # Already migrated
-                'spend': 10.0,
-            }
+            'max_budget': None,  # Already migrated
+            'spend': 10.0,
         }
 
         with patch.dict(os.environ, {'LOCAL_DEPLOYMENT': ''}):
@@ -1850,7 +1834,8 @@ class TestLiteLlmManager:
         user_response = MagicMock()
         user_response.is_success = True
         user_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id', 'email': 'test@example.com'}
+            'user_id': 'test-user-id',
+            'email': 'test@example.com',
         }
         mock_http_client.get.return_value = user_response
 
@@ -1859,7 +1844,9 @@ class TestLiteLlmManager:
 
         # Assert
         assert result is True
-        mock_http_client.get.assert_called_once()
+        mock_http_client.get.assert_called_once_with(
+            'http://test.com/v2/user/info', params={'user_id': 'test-user-id'}
+        )
 
     @pytest.mark.asyncio
     @patch('storage.lite_llm_manager.LITE_LLM_API_URL', 'http://test.com')
@@ -1887,9 +1874,7 @@ class TestLiteLlmManager:
         # Arrange
         user_response = MagicMock()
         user_response.is_success = True
-        user_response.json.return_value = {
-            'user_info': {'user_id': 'different-user-id'}
-        }
+        user_response.json.return_value = {'user_id': 'different-user-id'}
         mock_http_client.get.return_value = user_response
 
         # Act
@@ -1919,9 +1904,7 @@ class TestLiteLlmManager:
 
         user_exists_response = MagicMock()
         user_exists_response.is_success = True
-        user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_http_client.post.side_effect = [first_response, second_response]
         mock_http_client.get.return_value = user_exists_response
@@ -2038,9 +2021,7 @@ class TestLiteLlmManager:
 
         user_exists_response = MagicMock()
         user_exists_response.is_success = True
-        user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_http_client.post.side_effect = [first_response, second_response]
         mock_http_client.get.return_value = user_exists_response
@@ -2078,9 +2059,7 @@ class TestLiteLlmManager:
 
         user_exists_response = MagicMock()
         user_exists_response.is_success = True
-        user_exists_response.json.return_value = {
-            'user_info': {'user_id': 'test-user-id'}
-        }
+        user_exists_response.json.return_value = {'user_id': 'test-user-id'}
 
         mock_http_client.post.side_effect = [first_response, second_response]
         mock_http_client.get.return_value = user_exists_response
@@ -3177,18 +3156,21 @@ class TestGetAllKeysForUser:
         mock_response.json.return_value = {
             'keys': [
                 {
+                    'user_id': 'test-user-id',
                     'key_name': 'sk-test1234',
                     'key_alias': 'test-alias',
                     'team_id': 'test-org',
                     'metadata': {'type': 'openhands'},
                 },
                 {
+                    'user_id': 'test-user-id',
                     'key_name': 'sk-test5678',
                     'key_alias': 'another-alias',
                     'team_id': 'test-org',
                     'metadata': None,
                 },
-            ]
+            ],
+            'total_pages': 1,
         }
         mock_response.raise_for_status = MagicMock()
 
@@ -3217,7 +3199,7 @@ class TestGetAllKeysForUser:
         """Test _get_all_keys_for_user returns empty list when user has no keys."""
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.json.return_value = {'keys': []}
+        mock_response.json.return_value = {'keys': [], 'total_pages': 0}
         mock_response.raise_for_status = MagicMock()
 
         mock_client = AsyncMock(spec=httpx.AsyncClient)
@@ -3242,6 +3224,52 @@ class TestGetAllKeysForUser:
                     mock_client, 'test-user-id'
                 )
                 assert result is None
+
+    @pytest.mark.asyncio
+    async def test_get_all_keys_reads_every_page_for_exact_user(self):
+        """Every page is read, and keys of similarly named users are dropped."""
+
+        def page(*keys):
+            response = MagicMock(status_code=200, is_success=True)
+            response.json.return_value = {
+                'keys': [{'user_id': u, 'key_name': k} for u, k in keys],
+                'total_pages': 2,
+            }
+            return response
+
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get.side_effect = [
+            page(('test-user-id', 'sk-...0001'), ('test-user-id-2', 'sk-...0002')),
+            page(('test-user-id', 'sk-...0003')),
+        ]
+
+        with patch('storage.lite_llm_manager.LITE_LLM_API_KEY', 'test-api-key'):
+            with patch('storage.lite_llm_manager.LITE_LLM_API_URL', 'http://test.com'):
+                result = await LiteLlmManager._get_all_keys_for_user(
+                    mock_client, 'test-user-id'
+                )
+
+        assert [k['key_name'] for k in result] == ['sk-...0001', 'sk-...0003']
+        calls = mock_client.get.call_args_list
+        assert [c.kwargs['params']['page'] for c in calls] == [1, 2]
+        assert all(c.args == ('http://test.com/key/list',) for c in calls)
+
+    @pytest.mark.asyncio
+    async def test_get_all_keys_partial_failure_returns_none(self):
+        """A failed later page must not look like a complete key list."""
+        first = MagicMock(status_code=200, is_success=True)
+        first.json.return_value = {'keys': [], 'total_pages': 2}
+        failed = MagicMock(status_code=500, is_success=False, text='error')
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get.side_effect = [first, failed]
+
+        with patch('storage.lite_llm_manager.LITE_LLM_API_KEY', 'test-api-key'):
+            with patch('storage.lite_llm_manager.LITE_LLM_API_URL', 'http://test.com'):
+                result = await LiteLlmManager._get_all_keys_for_user(
+                    mock_client, 'test-user-id'
+                )
+
+        assert result is None
 
 
 class TestVerifyExistingKey:
@@ -3462,7 +3490,7 @@ class TestVerifyExistingKey:
 
     @pytest.mark.asyncio
     async def test_strict_verify_finds_key_for_user_missing_from_user_info(self):
-        """A key LiteLLM holds is owned even when /user/info lists no keys."""
+        """A key LiteLLM holds is owned even when the user listing has no keys."""
         client = self._key_info_client(
             200,
             {
