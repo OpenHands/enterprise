@@ -7,11 +7,7 @@ from integrations.models import Message
 from integrations.resolver_context import ResolverUserContext
 from integrations.resolver_org_router import resolve_org_for_repo
 from integrations.types import ResolverViewInterface, UserData
-from integrations.utils import (
-    HOST,
-    get_oh_labels,
-    has_exact_mention,
-)
+from integrations.utils import get_oh_labels, has_exact_mention
 from openhands.agent_server.models import SendMessageRequest
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationStartRequest,
@@ -31,7 +27,6 @@ from server.auth.token_manager import TokenManager
 from server.services.daily_sandbox_quota_service import DailySandboxLimitReached
 from storage.saas_secrets_store import SaasSecretsStore
 
-OH_LABEL, INLINE_OH_LABEL = get_oh_labels(HOST)
 CONFIDENTIAL_NOTE = 'confidential_note'
 NOTE_TYPES = ['note', CONFIDENTIAL_NOTE]
 
@@ -328,7 +323,8 @@ class GitlabFactory:
             previous_labels = [obj['title'] for obj in previous]
             current_labels = [obj['title'] for obj in current]
 
-            if OH_LABEL not in previous_labels and OH_LABEL in current_labels:
+            oh_label = get_oh_labels().oh_label
+            if oh_label not in previous_labels and oh_label in current_labels:
                 return True
 
         return False
@@ -342,7 +338,7 @@ class GitlabFactory:
 
         if object_kind == 'note' and event_type in NOTE_TYPES and issue:
             comment_body = payload.get('object_attributes', {}).get('note', '')
-            return has_exact_mention(comment_body, INLINE_OH_LABEL)
+            return has_exact_mention(comment_body, get_oh_labels().inline_oh_label)
 
         return False
 
@@ -372,7 +368,7 @@ class GitlabFactory:
 
         # Check body
         comment_body = object_attributes.get('note', '')
-        return has_exact_mention(comment_body, INLINE_OH_LABEL)
+        return has_exact_mention(comment_body, get_oh_labels().inline_oh_label)
 
     @staticmethod
     def determine_if_confidential(event_type: str):

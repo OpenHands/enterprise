@@ -1,8 +1,10 @@
-from unittest.mock import MagicMock, patch
+from datetime import timedelta
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from freezegun import freeze_time
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 
@@ -199,3 +201,37 @@ async def test_in_memory_rate_limiter_client_none():
     rate_limiter = InMemoryRateLimiter()
     result = await rate_limiter(request)
     assert result is True
+
+
+async def test_in_memory_rate_limiter_removes_idle_addresses():
+    """Test that InMemoryRateLimiter keeps no entry for an address idle longer than the window."""
+    # Arrange
+    rate_limiter = InMemoryRateLimiter(requests=10, seconds=1)
+    with freeze_time('2026-01-01') as clock:
+        for i in range(5):
+            request = Request({'type': 'http', 'client': (f'203.0.113.{i}', 50000)})
+            await rate_limiter(request)
+        clock.tick(timedelta(seconds=2))
+
+        # Act
+        await rate_limiter(Request({'type': 'http', 'client': ('198.51.100.1', 50000)}))
+
+    # Assert
+    assert list(rate_limiter.history) == ['198.51.100.1']
+
+
+async def test_in_memory_rate_limiter_slows_then_rejects_a_caller_over_the_limit():
+    """Test that InMemoryRateLimiter delays requests over the limit and rejects them past twice the limit."""
+    # Arrange
+    rate_limiter = InMemoryRateLimiter(requests=2, seconds=60, sleep_seconds=1)
+    request = Request({'type': 'http', 'client': ('203.0.113.1', 50000)})
+
+    # Act
+    with patch(
+        'openhands.app_server.middleware.asyncio.sleep', new_callable=AsyncMock
+    ) as mock_sleep:
+        results = [await rate_limiter(request) for _ in range(5)]
+
+    # Assert
+    assert results == [True, True, True, True, False]
+    assert mock_sleep.await_count == 2

@@ -92,6 +92,77 @@ export const ACTION_LABELS: Record<string, I18nKey> = {
     I18nKey.AUDIT_LOG$ACTION_PROXY_ALLOWLIST_DELETED,
   "instance.audit_log_retention.updated":
     I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_RETENTION_UPDATED,
+  "user.created": I18nKey.AUDIT_LOG$ACTION_USER_CREATED,
+  "user.updated": I18nKey.AUDIT_LOG$ACTION_USER_UPDATED,
+  "user.enabled": I18nKey.AUDIT_LOG$ACTION_USER_ENABLED,
+  "user.disabled": I18nKey.AUDIT_LOG$ACTION_USER_DISABLED,
+  "user.deleted": I18nKey.AUDIT_LOG$ACTION_USER_DELETED,
+  "user.signup_link.created": I18nKey.AUDIT_LOG$ACTION_USER_SIGNUP_LINK_CREATED,
+  "instance.super_admin.granted": I18nKey.AUDIT_LOG$ACTION_SUPER_ADMIN_GRANTED,
+  "instance.super_admin.revoked": I18nKey.AUDIT_LOG$ACTION_SUPER_ADMIN_REVOKED,
+  "org.status_changed": I18nKey.AUDIT_LOG$ACTION_ORG_STATUS_CHANGED,
+  "org.member.added": I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_ADDED,
+  "org.member.status_changed":
+    I18nKey.AUDIT_LOG$ACTION_ORG_MEMBER_STATUS_CHANGED,
+  "instance.auth_provider.created":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_CREATED,
+  "instance.auth_provider.updated":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_UPDATED,
+  "instance.auth_provider.deleted":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_DELETED,
+  "instance.auth_provider.user_link.updated":
+    I18nKey.AUDIT_LOG$ACTION_AUTH_PROVIDER_USER_LINK_UPDATED,
+  "instance.license.saved": I18nKey.AUDIT_LOG$ACTION_LICENSE_SAVED,
+  "instance.settings.updated":
+    I18nKey.AUDIT_LOG$ACTION_INSTANCE_SETTINGS_UPDATED,
+  "instance.feature_flag.created":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_CREATED,
+  "instance.feature_flag.updated":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_UPDATED,
+  "instance.feature_flag.deleted":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_DELETED,
+  "instance.feature_flag.rule.added":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_ADDED,
+  "instance.feature_flag.rule.removed":
+    I18nKey.AUDIT_LOG$ACTION_FEATURE_FLAG_RULE_REMOVED,
+  "instance.sandbox_spec.created":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_CREATED,
+  "instance.sandbox_spec.updated":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_UPDATED,
+  "instance.sandbox_spec.deleted":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_DELETED,
+  "instance.sandbox_spec.access.updated":
+    I18nKey.AUDIT_LOG$ACTION_SANDBOX_SPEC_ACCESS_UPDATED,
+  "instance.model.created": I18nKey.AUDIT_LOG$ACTION_MODEL_CREATED,
+  "instance.model.updated": I18nKey.AUDIT_LOG$ACTION_MODEL_UPDATED,
+  "instance.model.deleted": I18nKey.AUDIT_LOG$ACTION_MODEL_DELETED,
+  "integration.workspace.linked":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_LINKED,
+  "integration.workspace.updated":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UPDATED,
+  "integration.workspace.unlinked":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WORKSPACE_UNLINKED,
+  "integration.webhook.installed":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_INSTALLED,
+  "integration.webhook.updated":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_UPDATED,
+  "integration.webhook.removed":
+    I18nKey.AUDIT_LOG$ACTION_INTEGRATION_WEBHOOK_REMOVED,
+  "audit_log.exported": I18nKey.AUDIT_LOG$ACTION_AUDIT_LOG_EXPORTED,
+  "automation.created": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_CREATED,
+  "automation.updated": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_UPDATED,
+  "automation.enabled": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_ENABLED,
+  "automation.disabled": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_DISABLED,
+  "automation.deleted": I18nKey.AUDIT_LOG$ACTION_AUTOMATION_DELETED,
+  "automation.run_as_changed":
+    I18nKey.AUDIT_LOG$ACTION_AUTOMATION_RUN_AS_CHANGED,
+};
+
+/** Labels of the actors that are not a person or a service account. */
+const ACTOR_TYPE_LABELS: Record<string, I18nKey> = {
+  anonymous: I18nKey.AUDIT_LOG$ACTOR_NOT_SIGNED_IN,
+  system: I18nKey.AUDIT_LOG$ACTOR_SYSTEM,
+  git_sync: I18nKey.AUDIT_LOG$ACTOR_GIT_SYNC,
 };
 
 const cellClassName = cn(
@@ -117,19 +188,27 @@ function AuditEventRow({
       : t(I18nKey.AUDIT_LOG$FIELD_CHANGED, { field: change.field });
 
   const actionLabel = ACTION_LABELS[event.action];
+  const action = actionLabel ? t(actionLabel) : event.action;
   const changeSummary = event.changes.map(describeChange).join(" · ");
   // A sign-in changes nothing: its summary is the identity provider and, when
-  // the sign-in was refused, the reason.
+  // the sign-in was refused, the reason. An export changes nothing either: its
+  // summary is the file format and the filters it used.
   const summary =
     changeSummary ||
-    [event.metadata.identity_provider, event.metadata.reason]
+    [
+      event.metadata.identity_provider,
+      event.metadata.reason,
+      event.metadata.format,
+      ...Object.entries(event.metadata.filters ?? {}).map(
+        ([name, value]) => `${name}: ${String(value)}`,
+      ),
+    ]
       .filter((value) => typeof value === "string")
       .join(" · ");
-  // A refused sign-in has no actor.
-  const actor =
-    event.actor_type === "anonymous"
-      ? t(I18nKey.AUDIT_LOG$ACTOR_NOT_SIGNED_IN)
-      : (event.actor_email ?? "-");
+  // A refused sign-in has no actor, and neither has a change that the
+  // automation service or Git Sync made by itself.
+  const actorTypeLabel = ACTOR_TYPE_LABELS[event.actor_type];
+  const actor = actorTypeLabel ? t(actorTypeLabel) : (event.actor_email ?? "-");
   // A deleted organization keeps the name it had; one with no name shows its id.
   const organization = event.org_name ?? event.org_id;
 
@@ -162,8 +241,8 @@ function AuditEventRow({
         )}
       </td>
       <td className={settingsListTableCellClassName}>
-        <div className="truncate text-content-2">
-          {actionLabel ? t(actionLabel) : event.action}
+        <div className="truncate text-content-2" title={action}>
+          {action}
         </div>
         {event.outcome !== "success" && (
           <span

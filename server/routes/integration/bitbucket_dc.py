@@ -22,13 +22,19 @@ from integrations.bitbucket_data_center.bitbucket_dc_service import (
     SaaSBitbucketDCService,
 )
 from integrations.models import Message, SourceType
-from integrations.utils import HOST_URL, IS_LOCAL_DEPLOYMENT
+from integrations.utils import HOST_URL, IS_LOCAL_DEPLOYMENT, refresh_oh_labels
 from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
 from server.auth.constants import AUTOMATION_EVENT_FORWARDING_ENABLED
 from server.auth.token_manager import TokenManager
+from server.services.audit_service import (
+    INTEGRATION_WEBHOOK_INSTALLED,
+    INTEGRATION_WEBHOOK_REMOVED,
+    INTEGRATION_WEBHOOK_UPDATED,
+    record_webhook_event,
+)
 from server.services.automation_event_service import AutomationEventService
 from storage.bitbucket_dc_webhook_store import BitbucketDCWebhookStore
 from storage.redis import get_redis_client_async
@@ -356,6 +362,7 @@ async def get_bitbucket_dc_resources(
 
 @bitbucket_dc_integration_router.post('/bitbucket-dc/enroll-webhook')
 async def enroll_bitbucket_dc_webhook(
+    request: Request,
     body: EnrollBitbucketDCWebhookRequest,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
 ) -> BitbucketDCWebhookEnrollmentResult:
@@ -378,6 +385,13 @@ async def enroll_bitbucket_dc_webhook(
             webhook_secret=webhook_secret,
         )
         webhook_url = bitbucket_dc_webhook_url(webhook.id)
+        await record_webhook_event(
+            request,
+            user_id=user_id,
+            action=INTEGRATION_WEBHOOK_INSTALLED,
+            provider=ProviderType.BITBUCKET_DATA_CENTER.value,
+            resource=f'{project_key}/{repo_slug}',
+        )
 
         return BitbucketDCWebhookEnrollmentResult(
             project_key=project_key,
@@ -401,6 +415,7 @@ async def enroll_bitbucket_dc_webhook(
 
 @bitbucket_dc_integration_router.patch('/bitbucket-dc/webhook-id')
 async def update_bitbucket_dc_webhook_id(
+    request: Request,
     body: UpdateBitbucketDCWebhookIdRequest,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
 ) -> BitbucketDCWebhookIdUpdateResult:
@@ -435,6 +450,14 @@ async def update_bitbucket_dc_webhook_id(
                 'webhook_id': webhook_id,
             },
         )
+        await record_webhook_event(
+            request,
+            user_id=user_id,
+            action=INTEGRATION_WEBHOOK_UPDATED,
+            provider=ProviderType.BITBUCKET_DATA_CENTER.value,
+            resource=f'{project_key}/{repo_slug}',
+            changes=[{'field': 'webhook_id'}],
+        )
         return BitbucketDCWebhookIdUpdateResult(
             project_key=project_key,
             repo_slug=repo_slug,
@@ -454,6 +477,7 @@ async def update_bitbucket_dc_webhook_id(
 
 @bitbucket_dc_integration_router.post('/bitbucket-dc/reinstall-webhook')
 async def reinstall_bitbucket_dc_webhook(
+    request: Request,
     body: BitbucketDCWebhookRequest,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
 ) -> BitbucketDCWebhookInstallationResult:
@@ -512,6 +536,13 @@ async def reinstall_bitbucket_dc_webhook(
                 'webhook_id': webhook_id,
             },
         )
+        await record_webhook_event(
+            request,
+            user_id=user_id,
+            action=INTEGRATION_WEBHOOK_INSTALLED,
+            provider=ProviderType.BITBUCKET_DATA_CENTER.value,
+            resource=f'{project_key}/{repo_slug}',
+        )
 
         return BitbucketDCWebhookInstallationResult(
             project_key=project_key,
@@ -535,6 +566,7 @@ async def reinstall_bitbucket_dc_webhook(
 
 @bitbucket_dc_integration_router.post('/bitbucket-dc/uninstall-webhook')
 async def uninstall_bitbucket_dc_webhook(
+    request: Request,
     body: BitbucketDCWebhookRequest,
     user_id: str = Depends(require_permission(Permission.MANAGE_INTEGRATIONS)),
 ) -> BitbucketDCWebhookInstallationResult:
@@ -589,6 +621,14 @@ async def uninstall_bitbucket_dc_webhook(
                 'webhook_id': webhook_id,
             },
         )
+        if webhook or provider_id:
+            await record_webhook_event(
+                request,
+                user_id=user_id,
+                action=INTEGRATION_WEBHOOK_REMOVED,
+                provider=ProviderType.BITBUCKET_DATA_CENTER.value,
+                resource=f'{project_key}/{repo_slug}',
+            )
 
         return BitbucketDCWebhookInstallationResult(
             project_key=project_key,
@@ -723,7 +763,8 @@ async def _handle_bitbucket_dc_event(
 
 
 @bitbucket_dc_integration_router.post(
-    '/bitbucket-dc/connections/{connection_id}/events'
+    '/bitbucket-dc/connections/{connection_id}/events',
+    dependencies=[Depends(refresh_oh_labels)],
 )
 async def bitbucket_dc_connection_events(
     connection_id: int,

@@ -6,6 +6,7 @@ import {
 } from "#/api/license-service/license-service.api";
 import {
   InstanceSettings,
+  ResolverLabel,
   SetupGuideSteps,
   SetupState,
   SetupStateUpdate,
@@ -13,6 +14,13 @@ import {
 import { requestWantsFreshSa } from "./mock-fresh-sa";
 
 let operationalSettings: Record<string, unknown> = {};
+
+const MOCK_RESOLVER_LABEL: ResolverLabel = {
+  resolver_label: "openhands",
+  env_resolver_label: null,
+};
+
+let resolverLabel = { ...MOCK_RESOLVER_LABEL };
 
 const MOCK_SUPER_ADMINS = [
   { user_id: "99", email: "me@acme.org" },
@@ -115,6 +123,8 @@ const MOCK_INSTANCE_SETTINGS: InstanceSettings = {
 };
 
 let instanceSettings = { ...MOCK_INSTANCE_SETTINGS };
+
+let featureFlags: Record<string, boolean> = {};
 
 const MOCK_NO_LICENSE: ConfiguredLicense = {
   source: null,
@@ -335,11 +345,16 @@ export const resetSuperAdminMockState = () => {
   adminUsers = [...MOCK_ADMIN_USERS];
   freshSaAdminApplied = false;
   instanceSettings = { ...MOCK_INSTANCE_SETTINGS };
+  resolverLabel = { ...MOCK_RESOLVER_LABEL };
+  featureFlags = {};
   configuredLicense = { ...MOCK_NO_LICENSE };
   setupState = { ...MOCK_SETUP_STATE };
 };
 
 export const SUPER_ADMIN_HANDLERS = [
+  http.get("/api/admin/automation-deployment-timeouts", () =>
+    HttpResponse.json({ default_run_duration: 600, max_run_duration: 1800 }),
+  ),
   http.get("/api/admin/operational-settings", () =>
     HttpResponse.json(operationalSettings),
   ),
@@ -347,6 +362,15 @@ export const SUPER_ADMIN_HANDLERS = [
     const updates = (await request.json()) as Record<string, unknown>;
     operationalSettings = { ...operationalSettings, ...updates };
     return HttpResponse.json(operationalSettings);
+  }),
+  http.get("/api/admin/resolver-label", () => HttpResponse.json(resolverLabel)),
+  http.put("/api/admin/resolver-label", async ({ request }) => {
+    const update = (await request.json()) as Pick<
+      ResolverLabel,
+      "resolver_label"
+    >;
+    resolverLabel = { ...resolverLabel, ...update };
+    return HttpResponse.json(resolverLabel);
   }),
   http.get("/api/admin/super-admins", ({ request }) =>
     HttpResponse.json(paginate(superAdmins, request)),
@@ -784,6 +808,30 @@ export const SUPER_ADMIN_HANDLERS = [
     const body = (await request.json()) as Partial<InstanceSettings>;
     instanceSettings = { ...instanceSettings, ...body };
     return HttpResponse.json(instanceSettings);
+  }),
+
+  http.post("/api/admin/feature-flags", async ({ request }) => {
+    const flag = (await request.json()) as {
+      key: string;
+      description?: string;
+      enabled: boolean;
+    };
+    featureFlags[flag.key] = flag.enabled;
+    return HttpResponse.json({
+      key: flag.key,
+      description: flag.description ?? null,
+      enabled: flag.enabled,
+    });
+  }),
+
+  http.patch("/api/admin/feature-flags/:key", async ({ params, request }) => {
+    const key = String(params.key);
+    if (!(key in featureFlags)) {
+      return HttpResponse.json({ detail: "Flag not found" }, { status: 404 });
+    }
+    const { enabled } = (await request.json()) as { enabled: boolean };
+    featureFlags[key] = enabled;
+    return HttpResponse.json({ key, description: null, enabled });
   }),
 
   http.get("/api/admin/setup-state", () =>

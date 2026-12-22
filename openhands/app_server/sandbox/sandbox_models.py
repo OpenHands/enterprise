@@ -58,6 +58,10 @@ class SandboxRecord(BaseModel):
     owner and credential organization). Use this when you need to authenticate a session key or verify
     ownership without paying for a runtime API round-trip.
 
+    ``session_api_key_hash`` is None while the sandbox is paused, stopped or
+    deleted, and changes on every resume. A credential that carries a
+    fingerprint of it therefore stops working with the sandbox.
+
     Use ``SandboxInfo`` when you additionally need live status, exposed URLs,
     or the plain-text session key returned by the runtime.
     """
@@ -66,6 +70,8 @@ class SandboxRecord(BaseModel):
     created_by_user_id: str | None
     credential_org_id: UUID | None = None
     has_callback_key: bool = False
+    sandbox_permission_level: str | None = None
+    session_api_key_hash: str | None = None
 
 
 class SandboxTermination(BaseModel):
@@ -94,6 +100,13 @@ class SandboxInfo(BaseModel):
             'The Agent Profile the sandbox was started with. None when the '
             'start resolved no profile, or for a sandbox that predates this '
             'record.'
+        ),
+    )
+    sandbox_permission_level: str | None = Field(
+        default=None,
+        description=(
+            'The access level of the credentials the sandbox holds, fixed when '
+            'it was started. None means full access.'
         ),
     )
     sandbox_spec_id: str

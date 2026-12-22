@@ -381,7 +381,7 @@ describe("Super Admin Instance page", () => {
       );
       expect(toggle).toBeChecked();
       expect(translations.SUPER_ADMIN$INSTANCE_ENABLE_SERVICE_ACCOUNTS.en).toBe(
-        "Enable Service Accounts (beta)",
+        "Enable Service Accounts",
       );
     });
 
@@ -501,7 +501,7 @@ describe("Super Admin Instance page", () => {
         expect(postBodies).toEqual([
           {
             key: "ENABLE_SERVICE_ACCOUNTS",
-            description: "Enable Service Accounts (beta)",
+            description: "Enable Service Accounts",
             enabled: true,
           },
         ]),
@@ -547,7 +547,7 @@ describe("Super Admin Instance page", () => {
 
   describe.each([
     {
-      label: "Enable Agent Profiles (beta)",
+      label: "Enable Agent Profiles",
       description: "Enable Agent Profiles",
       testId: "super-admin-instance-enable-agent-profiles",
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_AGENT_PROFILES",
@@ -555,7 +555,7 @@ describe("Super Admin Instance page", () => {
       configFlag: "enable_agent_profiles_page",
     },
     {
-      label: "Enable Organization MCP Servers (beta)",
+      label: "Enable Organization MCP Servers",
       description: "Enable Organization MCP Servers",
       testId: "super-admin-instance-enable-org-mcp-servers",
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS",
@@ -569,6 +569,14 @@ describe("Super Admin Instance page", () => {
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_FACTORIES",
       flagKey: "ENABLE_FACTORIES",
       configFlag: "enable_factories",
+    },
+    {
+      label: "Enable Factory Dashboards (beta)",
+      description: "Enable Factory Dashboards",
+      testId: "super-admin-instance-enable-factory-dashboards",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_FACTORY_DASHBOARDS",
+      flagKey: "ENABLE_FACTORY_DASHBOARDS",
+      configFlag: "enable_factory_dashboards",
     },
     {
       label: "Enable Agent Canvas Apps (beta)",
@@ -601,6 +609,14 @@ describe("Super Admin Instance page", () => {
       labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_AUDIT_LOG",
       flagKey: "ENABLE_AUDIT_LOG",
       configFlag: "enable_audit_log",
+    },
+    {
+      label: "All Hands Mode (beta)",
+      description: "Enable All Hands Mode (beta)",
+      testId: "super-admin-instance-enable-all-hands-mode",
+      labelKey: "SUPER_ADMIN$INSTANCE_ENABLE_ALL_HANDS_MODE",
+      flagKey: "ENABLE_ALL_HANDS_MODE",
+      configFlag: "enable_all_hands_mode",
     },
     {
       label:
@@ -764,6 +780,7 @@ describe("Super Admin Instance page", () => {
           "super-admin-instance-enable-canvas-apps",
           "super-admin-instance-enable-org-sandbox-specs",
           "super-admin-instance-enable-secret-proxy",
+          "super-admin-instance-enable-all-hands-mode",
           "super-admin-instance-scope-github-repo-search",
         ],
       ],
@@ -940,6 +957,140 @@ describe("Super Admin Instance page", () => {
       expect(
         screen.getByTestId("instance-audit-log-retention-submit"),
       ).toBeDisabled();
+    });
+  });
+
+  describe("the label that starts OpenHands", () => {
+    const RESOLVER_LABEL_URL = "/api/admin/resolver-label";
+
+    function mockSavedLabel(
+      resolverLabel: string,
+      envResolverLabel: string | null = null,
+    ) {
+      mockSuperAdminConfig();
+      server.use(
+        http.get(RESOLVER_LABEL_URL, () =>
+          HttpResponse.json({
+            resolver_label: resolverLabel,
+            env_resolver_label: envResolverLabel,
+          }),
+        ),
+      );
+    }
+
+    it("shows the label in use under Features & Integrations", async () => {
+      // Arrange
+      mockSavedLabel("oh-agent");
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      const section = screen.getByTestId(
+        "super-admin-instance-section-features-integrations",
+      );
+      expect(
+        await within(section).findByTestId("instance-resolver-label-input"),
+      ).toHaveValue("oh-agent");
+      expect(
+        screen.queryByTestId("instance-resolver-label-env-notice"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("saves a new label", async () => {
+      // Arrange
+      mockSavedLabel("openhands");
+      const putBodies: unknown[] = [];
+      server.use(
+        http.put(RESOLVER_LABEL_URL, async ({ request }) => {
+          putBodies.push(await request.json());
+          return HttpResponse.json({
+            resolver_label: "oh-agent",
+            env_resolver_label: null,
+          });
+        }),
+      );
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId("instance-resolver-label-input");
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "oh-agent");
+      await user.click(screen.getByTestId("instance-resolver-label-submit"));
+
+      // Assert
+      await waitFor(() =>
+        expect(putBodies).toEqual([{ resolver_label: "oh-agent" }]),
+      );
+    });
+
+    it("does not save an empty label", async () => {
+      // Arrange
+      mockSavedLabel("openhands");
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId("instance-resolver-label-input");
+
+      // Act
+      await user.clear(field);
+
+      // Assert
+      expect(
+        screen.getByText("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_INVALID"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("instance-resolver-label-submit"),
+      ).toBeDisabled();
+    });
+
+    it("does not save a label with characters a provider rejects", async () => {
+      // Arrange
+      mockSavedLabel("openhands");
+      const user = userEvent.setup();
+      await renderInstancePage();
+      const field = await screen.findByTestId("instance-resolver-label-input");
+
+      // Act
+      await user.clear(field);
+      await user.type(field, "oh agent");
+
+      // Assert
+      expect(
+        screen.getByText("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_INVALID"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("instance-resolver-label-submit"),
+      ).toBeDisabled();
+    });
+
+    it("says when the label comes from the deployment configuration", async () => {
+      // Arrange
+      mockSavedLabel("oh-pinned", "oh-pinned");
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        await screen.findByTestId("instance-resolver-label-env-notice"),
+      ).toHaveTextContent("SUPER_ADMIN$INSTANCE_RESOLVER_LABEL_FROM_ENV");
+    });
+
+    it("says nothing about the deployment once another label is saved", async () => {
+      // Arrange
+      mockSavedLabel("oh-agent", "oh-pinned");
+
+      // Act
+      await renderInstancePage();
+
+      // Assert
+      expect(
+        await screen.findByTestId("instance-resolver-label-input"),
+      ).toHaveValue("oh-agent");
+      expect(
+        screen.queryByTestId("instance-resolver-label-env-notice"),
+      ).not.toBeInTheDocument();
     });
   });
 });

@@ -16,7 +16,6 @@ from integrations.resolver_org_router import resolve_org_for_repo
 from integrations.types import ResolverViewInterface, UserData
 from integrations.utils import (
     ENABLE_PROACTIVE_CONVERSATION_STARTERS,
-    HOST,
     HOST_URL,
     get_oh_labels,
     has_exact_mention,
@@ -43,8 +42,6 @@ from server.services.daily_sandbox_quota_service import DailySandboxLimitReached
 from storage.org_store import OrgStore
 from storage.proactive_conversation_store import ProactiveConversationStore
 from storage.saas_secrets_store import SaasSecretsStore
-
-OH_LABEL, INLINE_OH_LABEL = get_oh_labels(HOST)
 
 
 async def get_user_proactive_conversation_setting(user_id: str | None) -> bool:
@@ -541,7 +538,7 @@ class GithubFactory:
 
         if action == 'labeled' and 'label' in payload and 'issue' in payload:
             label_name = payload['label'].get('name', '')
-            if label_name == OH_LABEL:
+            if label_name == get_oh_labels().oh_label:
                 return True
 
         return False
@@ -558,7 +555,7 @@ class GithubFactory:
             and 'pull_request' not in payload['issue']
         ):
             comment_body = payload['comment']['body']
-            if has_exact_mention(comment_body, INLINE_OH_LABEL):
+            if has_exact_mention(comment_body, get_oh_labels().inline_oh_label):
                 return True
 
         return False
@@ -575,7 +572,7 @@ class GithubFactory:
             and 'pull_request' in payload['issue']
         ):
             comment_body = payload['comment'].get('body', '')
-            if has_exact_mention(comment_body, INLINE_OH_LABEL):
+            if has_exact_mention(comment_body, get_oh_labels().inline_oh_label):
                 return True
 
         return False
@@ -587,7 +584,7 @@ class GithubFactory:
 
         if action == 'created' and 'comment' in payload and 'pull_request' in payload:
             comment_body = payload['comment'].get('body', '')
-            if has_exact_mention(comment_body, INLINE_OH_LABEL):
+            if has_exact_mention(comment_body, get_oh_labels().inline_oh_label):
                 return True
 
         return False
