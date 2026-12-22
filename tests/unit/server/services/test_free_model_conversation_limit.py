@@ -19,10 +19,12 @@ from server.services.free_model_conversation_limit import (
     DailyFreeModelConversationLimitReached,
     check_can_resume,
     check_can_start,
+    check_can_switch,
     configured_limit,
     count_today,
     record_conversation,
     schedule_record_conversation,
+    schedule_record_switched_model,
 )
 from server.verified_models.verified_model_service import StoredVerifiedModel
 from storage.saas_settings_store import LITE_LLM_API_URL
@@ -81,6 +83,8 @@ def add_conversation(async_session_maker: async_sessionmaker):
         counted_at: datetime | None = None,
         created_at: datetime | None = None,
         sandbox_id: str = 'sandbox-1',
+        parent_id: str | None = None,
+        llm_model: str | None = None,
     ) -> str:
         conversation_id = str(uuid.uuid4())
         async with async_session_maker() as session:
@@ -89,6 +93,8 @@ def add_conversation(async_session_maker: async_sessionmaker):
                     conversation_id=conversation_id,
                     sandbox_id=sandbox_id,
                     created_at=created_at or datetime.now(UTC),
+                    parent_conversation_id=parent_id,
+                    llm_model=llm_model,
                 )
             )
             session.add(
@@ -121,7 +127,13 @@ def _sandbox(
 
 @pytest.mark.parametrize(
     ('env', 'expected'),
-    [({}, None), ({LIMIT_ENV_VAR: ' '}, None), ({LIMIT_ENV_VAR: '100'}, 100)],
+    [
+        ({}, None),
+        ({LIMIT_ENV_VAR: ' '}, None),
+        ({LIMIT_ENV_VAR: 'abc'}, None),
+        ({LIMIT_ENV_VAR: '0'}, 0),
+        ({LIMIT_ENV_VAR: '100'}, 100),
+    ],
 )
 def test_configured_limit(env, expected):
     with patch.dict('os.environ', env, clear=True):
@@ -551,3 +563,146 @@ async def test_resume_is_allowed_for_exempt_users_and_orgs(
         await add_conversation(user, counted_at=at, sandbox_id='sandbox-over')
 
     await check_can_resume('sandbox-over', str(user.id))
+
+
+@pytest.mark.asyncio
+async def test_first_child_shares_the_slot_of_its_parent(
+    seeded, create_user, add_conversation, async_session_maker, sandbox_service
+):
+    user = create_user()
+    context = _user_context(user.current_org_id)
+    parent = await add_conversation(user, counted_at=_counted(1)[0])
+    for at in _counted(2):
+        await add_conversation(user, counted_at=at)
+    parent_id = uuid.UUID(parent)
+
+    with pytest.raises(DailyFreeModelConversationLimitReached):
+        await check_can_start(str(user.id), context, FREE)
+    await check_can_start(str(user.id), context, FREE, parent_id)
+
+    first = await add_conversation(user, parent_id=parent)
+    await record_conversation(uuid.UUID(first), _sandbox(user), FREE)
+    assert await _counted_at(async_session_maker, first) is None
+    sandbox_service.pause_sandbox.assert_not_called()
+
+    with pytest.raises(DailyFreeModelConversationLimitReached):
+        await check_can_start(str(user.id), context, FREE, parent_id)
+    with pytest.raises(DailyFreeModelConversationLimitReached):
+        await check_can_start(str(user.id), context, FREE, uuid.UUID(first))
+    second = await add_conversation(user, parent_id=parent)
+    await record_conversation(uuid.UUID(second), _sandbox(user), FREE)
+    assert await _counted_at(async_session_maker, second) is not None
+
+
+@pytest.mark.asyncio
+async def test_child_of_another_users_or_uncounted_parent_is_limited(
+    seeded, create_user, add_conversation
+):
+    user = create_user()
+    for at in _counted(3):
+        await add_conversation(user, counted_at=at)
+    foreign = await add_conversation(create_user(), counted_at=_counted(1)[0])
+    paid = await add_conversation(user)
+
+    for parent in (foreign, paid):
+        with pytest.raises(DailyFreeModelConversationLimitReached):
+            await check_can_start(
+                str(user.id),
+                _user_context(user.current_org_id),
+                FREE,
+                uuid.UUID(parent),
+            )
+
+
+@pytest.mark.asyncio
+async def test_switch_to_a_free_model_needs_a_slot(
+    seeded, create_user, add_conversation
+):
+    user = create_user()
+    context = SimpleNamespace(
+        resolver_org_id=user.current_org_id,
+        get_user_id=AsyncMock(return_value=str(user.id)),
+    )
+    counted = [await add_conversation(user, counted_at=at) for at in _counted(3)]
+    paid = uuid.UUID(await add_conversation(user))
+
+    with pytest.raises(DailyFreeModelConversationLimitReached):
+        await check_can_switch(paid, context, FREE)
+    await check_can_switch(paid, context, PAID)
+    await check_can_switch(paid, context, BYOK_CONNECTION)
+    await check_can_switch(uuid.UUID(counted[0]), context, FREE)
+
+
+@pytest.mark.parametrize('previously_counted', [False, True])
+@pytest.mark.asyncio
+async def test_switch_counts_a_conversation_from_an_earlier_day(
+    seeded,
+    create_user,
+    add_conversation,
+    async_session_maker,
+    sandbox_service,
+    previously_counted,
+):
+    user = create_user()
+    yesterday = limit_module._today_start() - timedelta(hours=1)
+    conversation_id = await add_conversation(
+        user,
+        created_at=yesterday,
+        counted_at=yesterday if previously_counted else None,
+    )
+
+    await record_conversation(uuid.UUID(conversation_id), _sandbox(user), FREE)
+    async with async_session_maker() as session:
+        assert await count_today(session, str(user.id)) == 0
+
+    await record_conversation(
+        uuid.UUID(conversation_id), _sandbox(user), FREE, switched=True
+    )
+    async with async_session_maker() as session:
+        assert await count_today(session, str(user.id)) == 1
+
+
+@pytest.mark.parametrize(
+    ('model', 'recorded'),
+    [
+        ('openhands/deepseek-v4.1-flash', True),
+        ('litellm_proxy/deepseek-v4.1-flash', True),
+        ('deepseek/deepseek-v4.1-flash', False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_switch_is_recorded_for_managed_models(
+    seeded, create_user, model, recorded
+):
+    with patch.object(limit_module, 'record_conversation', AsyncMock()) as record:
+        schedule_record_switched_model(uuid.uuid4(), _sandbox(create_user()), model)
+        for task in list(limit_module._background):
+            await task
+
+    assert record.await_count == int(recorded)
+    if recorded:
+        assert record.await_args.args[3] is True
+
+
+@pytest.mark.parametrize(
+    ('other_model', 'allowed'),
+    [
+        ('openhands/claude-sonnet-4-6', True),
+        ('openhands/deepseek-v4.1-flash', False),
+        (None, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_resume_of_a_shared_sandbox_depends_on_its_other_work(
+    seeded, create_user, add_conversation, other_model, allowed
+):
+    user = create_user()
+    for at in _counted(4):
+        await add_conversation(user, counted_at=at, sandbox_id='shared')
+    await add_conversation(user, sandbox_id='shared', llm_model=other_model)
+
+    if allowed:
+        await check_can_resume('shared', str(user.id))
+    else:
+        with pytest.raises(DailyFreeModelConversationLimitReached):
+            await check_can_resume('shared', str(user.id))

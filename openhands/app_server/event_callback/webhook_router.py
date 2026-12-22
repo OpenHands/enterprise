@@ -654,6 +654,7 @@ async def on_event(
     conversation_id: UUID,
     events: list[Any] = Body(...),
     app_conversation_info: AppConversationInfo = Depends(valid_conversation),
+    sandbox_record: SandboxRecord = Depends(valid_sandbox),
     app_conversation_info_service: AppConversationInfoService = app_conversation_info_service_dependency,
     event_service: EventService = event_service_dependency,
 ) -> Success:
@@ -702,6 +703,14 @@ async def on_event(
                 and event.observation.active_model
             ):
                 switched_model = event.observation.active_model
+        if switched_model:
+            from server.services.free_model_conversation_limit import (
+                schedule_record_switched_model,
+            )
+
+            schedule_record_switched_model(
+                conversation_id, sandbox_record, switched_model
+            )
         if switched_model and app_conversation_info.llm_model != switched_model:
             info = await app_conversation_info_service.get_app_conversation_info(
                 conversation_id

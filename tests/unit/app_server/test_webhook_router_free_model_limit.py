@@ -13,11 +13,16 @@ from openhands.app_server.app_conversation.app_conversation_models import (
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
     SQLAppConversationInfoService,
 )
-from openhands.app_server.event_callback.webhook_router import on_conversation_update
+from openhands.app_server.event_callback.webhook_router import (
+    on_conversation_update,
+    on_event,
+)
 from openhands.app_server.user.specifiy_user_context import SpecifyUserContext
 from openhands.sdk import Agent
 from openhands.sdk.agent.acp_agent import ACPAgent
+from openhands.sdk.event import ObservationEvent
 from openhands.sdk.llm import LLM
+from openhands.sdk.tool.builtins import SwitchLLMObservation
 
 SCHEDULE = 'server.services.free_model_conversation_limit.schedule_record_conversation'
 
@@ -111,3 +116,39 @@ async def test_webhook_does_not_record_acp_conversations(service, sandbox_record
         await _post(info, sandbox_record, service, None)
 
     schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_webhook_records_a_switch_made_by_the_agent(service, sandbox_record):
+    info = AppConversationInfo(
+        id=uuid4(),
+        sandbox_id=sandbox_record.id,
+        created_by_user_id=sandbox_record.created_by_user_id,
+        llm_model='openhands/deepseek-v4.1-flash',
+    )
+    event = ObservationEvent(
+        source='environment',
+        tool_name='switch_llm',
+        tool_call_id='call-1',
+        action_id='action-1',
+        observation=SwitchLLMObservation(
+            profile_name='free', active_model='openhands/deepseek-v4.1-flash'
+        ),
+    )
+
+    with patch(
+        'server.services.free_model_conversation_limit.schedule_record_switched_model'
+    ) as schedule:
+        await on_event(
+            background_tasks=MagicMock(),
+            conversation_id=info.id,
+            events=[event.model_dump(mode='json')],
+            app_conversation_info=info,
+            sandbox_record=sandbox_record,
+            app_conversation_info_service=service,
+            event_service=AsyncMock(),
+        )
+
+    schedule.assert_called_once_with(
+        info.id, sandbox_record, 'openhands/deepseek-v4.1-flash'
+    )
