@@ -1,13 +1,15 @@
-"""The gateway admin service on PostgreSQL: what it refuses before writing, and that
-every write records who made it."""
+"""The gateway admin service on PostgreSQL: what it refuses before writing, the
+store's refusals as its own, and that every write records who made it."""
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_service import GatewayAdminError
 from storage.customer_gateway import CustomerGatewayMemberCredential
+from storage.customer_gateway_store import fingerprint
 from storage.gateway_config import StoredGatewayConfig
+from storage.user import ACCOUNT_TYPE_SERVICE, User
 from tests.unit.server.llm_gateway.conftest import GATEWAY_CONFIG
 
 ACTOR = 'user:someone via session'
@@ -79,7 +81,7 @@ async def test_sets_a_key_with_stripped_aliases_and_its_actor(
 @pytest.mark.parametrize(
     'models, key, problem',
     [
-        ([], KEY, 'empty entry'),
+        ([], KEY, 'give at least one catalog alias'),
         (['alias-a', ' '], KEY, 'empty entry'),
         (['alias-a'], '  ', 'the key is empty'),
         (['alias-a', 'alias-typo'], KEY, r"\['alias-typo'\]; known aliases"),
@@ -92,6 +94,50 @@ async def test_refuses_a_key_without_saving(
     with pytest.raises(GatewayAdminError, match=problem):
         await admin_service.set_member_key(
             configured.id, configured.member, key, models, actor=ACTOR
+        )
+    assert _credential_row(session_maker, configured.id, configured.member) is None
+
+
+async def test_saves_the_key_without_surrounding_whitespace(configured, session_maker):
+    await admin_service.set_member_key(
+        configured.id, configured.member, f' {KEY}\n', ['alias-a'], actor=ACTOR
+    )
+    row = _credential_row(session_maker, configured.id, configured.member)
+    assert row.fingerprint == fingerprint(KEY)
+
+
+def _set_user(session_maker, user_id, **values) -> None:
+    with session_maker() as s:
+        s.execute(update(User).where(User.id == user_id).values(**values))
+        s.commit()
+
+
+@pytest.mark.parametrize(
+    'user, change, problem',
+    [
+        ('outsider', {}, 'is not a member of org'),
+        ('member', {'account_type': ACCOUNT_TYPE_SERVICE}, 'is a service account'),
+        ('member', {'is_disabled': True}, 'is disabled or pending deletion'),
+    ],
+    ids=['not-a-member', 'service-account', 'disabled-user'],
+)
+async def test_refuses_a_key_the_store_refuses_without_saving(
+    configured, session_maker, create_user, user, change, problem
+):
+    user_id = create_user().id if user == 'outsider' else getattr(configured, user)
+    if change:
+        _set_user(session_maker, user_id, **change)
+    with pytest.raises(GatewayAdminError, match=f'^user {user_id} {problem}'):
+        await admin_service.set_member_key(
+            configured.id, user_id, KEY, ['alias-a'], actor=ACTOR
+        )
+    assert _credential_row(session_maker, configured.id, user_id) is None
+
+
+async def test_refuses_to_disable_a_member_without_a_key(configured, session_maker):
+    with pytest.raises(GatewayAdminError, match='has no key in org .*; set one first'):
+        await admin_service.set_member_enabled(
+            configured.id, configured.member, False, actor=ACTOR
         )
     assert _credential_row(session_maker, configured.id, configured.member) is None
 
