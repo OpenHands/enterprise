@@ -55,7 +55,7 @@ export const ORG_SANDBOX_ACCESS_HANDLERS = [
         `Sandbox specs not available to this organization: ${unknown.join(", ")}`,
       );
     }
-    if (names !== null && names.length === 0) {
+    if (names?.length === 0) {
       return refuse("Allow at least one sandbox spec.");
     }
     if (
