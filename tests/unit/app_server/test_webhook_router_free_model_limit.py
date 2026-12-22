@@ -20,8 +20,8 @@ from openhands.app_server.event_callback.webhook_router import (
 from openhands.app_server.user.specifiy_user_context import SpecifyUserContext
 from openhands.sdk import Agent
 from openhands.sdk.agent.acp_agent import ACPAgent
-from openhands.sdk.event import ObservationEvent
-from openhands.sdk.llm import LLM
+from openhands.sdk.event import ConversationStateUpdateEvent, ObservationEvent
+from openhands.sdk.llm import LLM, RouterLLM
 from openhands.sdk.tool.builtins import SwitchLLMObservation
 
 SCHEDULE = 'server.services.free_model_conversation_limit.schedule_record_conversation'
@@ -152,3 +152,82 @@ async def test_webhook_records_a_switch_made_by_the_agent(service, sandbox_recor
     schedule.assert_called_once_with(
         info.id, sandbox_record, 'openhands/deepseek-v4.1-flash'
     )
+
+
+@pytest.mark.parametrize(
+    ('key', 'value', 'enforced'),
+    [
+        ('execution_status', 'running', True),
+        ('execution_status', 'finished', False),
+        ('stats', {}, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_webhook_checks_the_limit_when_a_conversation_runs(
+    service, sandbox_record, key, value, enforced
+):
+    info = AppConversationInfo(
+        id=uuid4(),
+        sandbox_id=sandbox_record.id,
+        created_by_user_id=sandbox_record.created_by_user_id,
+        llm_model='openhands/deepseek-v4.1-flash',
+    )
+    event = ConversationStateUpdateEvent(key=key, value=value)
+
+    with (
+        patch(
+            'server.services.free_model_conversation_limit.schedule_enforce_on_run'
+        ) as schedule,
+        patch(
+            'openhands.app_server.event_callback.webhook_router._sync_live_conversation_stats',
+            AsyncMock(),
+        ),
+        patch(
+            'openhands.app_server.event_callback.webhook_router._track_conversation_terminal',
+            AsyncMock(),
+        ),
+    ):
+        await on_event(
+            background_tasks=MagicMock(),
+            conversation_id=info.id,
+            events=[event.model_dump(mode='json')],
+            app_conversation_info=info,
+            sandbox_record=sandbox_record,
+            app_conversation_info_service=service,
+            event_service=AsyncMock(),
+        )
+
+    if enforced:
+        schedule.assert_called_once_with(info.id, sandbox_record, info.llm_model)
+    else:
+        schedule.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ('active_route', 'models'),
+    [
+        ('free', ['openhands/deepseek-v4.1-flash']),
+        ('paid', ['openhands/claude-sonnet-4-6']),
+        (None, ['openhands/claude-sonnet-4-6', 'openhands/deepseek-v4.1-flash']),
+    ],
+)
+@pytest.mark.asyncio
+async def test_webhook_looks_through_a_model_router(
+    service, sandbox_record, active_route, models
+):
+    llm = RouterLLM(
+        usage_id='default',
+        llms_for_routing={
+            'paid': LLM(model='openhands/claude-sonnet-4-6', usage_id='paid'),
+            'free': LLM(model='openhands/deepseek-v4.1-flash', usage_id='free'),
+        },
+        last_selected_route_name=active_route,
+    )
+    info = _conversation_info(Agent(llm=llm))
+
+    with patch(SCHEDULE) as schedule:
+        await _post(info, sandbox_record, service, None)
+
+    assert [call.args[2].model for call in schedule.call_args_list] == models
+    saved = await service.get_app_conversation_info(info.id)
+    assert saved.llm_model == models[0]
