@@ -594,6 +594,8 @@ class FakeRuntimeApi:
         self.resumed = []
         self.fail_list = False
         self.fail_pause = set()
+        self.starting = set()
+        self.batches = []
 
     def __call__(self, method, url, **kwargs):
         request = httpx.Request(method, url)
@@ -605,6 +607,22 @@ class FakeRuntimeApi:
                 {'session_id': s, 'runtime_id': f'rt-{s}'} for s in self.running
             ]
             return httpx.Response(200, json={'runtimes': runtimes}, request=request)
+        if path == '/sessions/batch':
+            ids = [value for _, value in kwargs['params']]
+            self.batches.append(len(ids))
+            body = [
+                {
+                    'session_id': i,
+                    'runtime_id': f'rt-{i}',
+                    'status': 'running',
+                    'session_api_key': f'key-{i}',
+                    'url': 'https://runtime.example.test',
+                    'pod_status': 'ready' if i not in self.starting else 'pending',
+                }
+                for i in ids
+                if i in self.running | self.starting
+            ]
+            return httpx.Response(200, json=body, request=request)
         if method == 'GET' and path.startswith('/sessions/'):
             session_id = path.removeprefix('/sessions/')
             status = 'running' if session_id in self.running else 'paused'
@@ -681,21 +699,54 @@ async def test_disable_pauses_only_the_users_running_sandboxes(
 
 
 @pytest.mark.asyncio
-async def test_disable_keeps_pausing_when_one_sandbox_fails(
+async def test_disable_asks_for_a_retry_when_one_sandbox_is_not_paused(
     create_user, service, async_session_maker, runtime_api
 ):
-    """GIVEN a sandbox whose pause fails WHEN its owner is disabled THEN the user is disabled and the other sandboxes are still paused."""
+    """GIVEN a sandbox whose pause fails WHEN its owner is disabled THEN the user is disabled, the others are paused, and the call asks for a retry that finishes the job."""
     user = create_user()
     await _add_sandbox(async_session_maker, 'u-1', user.id)
     await _add_sandbox(async_session_maker, 'u-2', user.id)
     runtime_api.running = {'u-1', 'u-2'}
     runtime_api.fail_pause = {'rt-u-1'}
 
-    assert await service.disable_user(str(user.id)) is not None
+    with pytest.raises(LifecycleCleanupError):
+        await service.disable_user(str(user.id))
 
     assert runtime_api.paused == ['rt-u-2']
     async with async_session_maker() as session:
         assert (await session.get(User, user.id)).is_disabled
+
+    runtime_api.running = {'u-1'}
+    runtime_api.fail_pause = set()
+    assert await service.disable_user(str(user.id)) is not None
+    assert runtime_api.paused == ['rt-u-2', 'rt-u-1']
+
+
+@pytest.mark.asyncio
+async def test_disable_asks_for_a_retry_while_a_sandbox_is_starting(
+    create_user, service, async_session_maker, runtime_api
+):
+    user = create_user()
+    await _add_sandbox(async_session_maker, 'u-1', user.id)
+    runtime_api.starting = {'u-1'}
+
+    with pytest.raises(LifecycleCleanupError):
+        await service.disable_user(str(user.id))
+
+
+@pytest.mark.asyncio
+async def test_disable_checks_many_sandboxes_in_batches(
+    create_user, service, async_session_maker, runtime_api
+):
+    user = create_user()
+    for i in range(120):
+        await _add_sandbox(async_session_maker, f'u-{i}', user.id)
+    runtime_api.running = {'u-7', 'u-119'}
+
+    assert await service.disable_user(str(user.id)) is not None
+
+    assert runtime_api.batches == [50, 50, 20]
+    assert sorted(runtime_api.paused) == ['rt-u-119', 'rt-u-7']
 
 
 @pytest.mark.asyncio
