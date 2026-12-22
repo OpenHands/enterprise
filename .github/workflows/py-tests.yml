@@ -169,7 +169,7 @@ jobs:
 
       - name: Coverage comment
         id: coverage_comment
-        uses: py-cov-action/python-coverage-comment-action@3d0fd682c53493947c2c3672a271b29e067a5088 # v3
+        uses: py-cov-action/python-coverage-comment-action@512167f288528701d8c5f7182819414ccdfc75dc # v3
         with:
           GITHUB_TOKEN: ${{ github.token }}
           MERGE_COVERAGE_FILES: true
