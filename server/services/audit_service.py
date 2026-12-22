@@ -50,7 +50,6 @@ from openhands.app_server.user_auth.user_auth import AuthType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.access_levels import FULL_ACCESS
 from server.auth.authorization import get_user_org_role, is_instance_super_admin
-from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import ROLE_MEMBER
 from server.logger import request_id_var, setup_json_logger
 from storage.audit_event_store import AuditEventStore, TargetHistory
@@ -216,6 +215,7 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
             'concurrent_sandboxes',
             'daily_sandbox_quota',
             'allow_public_skills',
+            'resolver_label',
         }
     ),
     TARGET_API_KEY: frozenset({'token_role', 'expires_at'}),
@@ -432,6 +432,9 @@ async def record_audit_event(
     The actor's role is the one they have in ``org_id``. A Super Admin with no
     role there, or acting in no organization, is recorded as ``superadmin``.
     """
+    # Importing saas_user_auth loads the app config, which imports this module.
+    from server.auth.saas_user_auth import SaasUserAuth
+
     try:
         actor_type = 'user'
         actor_email: str | None = None
@@ -913,6 +916,8 @@ async def record_webhook_event(
     A webhook belongs to no organization, so the event goes to the one the
     user is acting in. Never raises, like ``record_audit_event``.
     """
+    from server.auth.saas_user_auth import SaasUserAuth
+
     org_id = None
     try:
         user_auth = await get_user_auth(request)
