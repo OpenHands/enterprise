@@ -100,6 +100,7 @@ from server.verified_models.verified_model_service import (
     VerifiedModelService,
     verified_model_store_dependency,
 )
+from storage.all_hands import ConversationAuditEvent
 from storage.audit_event import AuditEvent
 from storage.audit_event_store import AuditEventStore
 from storage.auth_provider_user_store import AuthProviderUserStore
@@ -131,6 +132,7 @@ async def audit(monkeypatch, async_session_maker, create_org):
     for module in (
         'org_secrets_store',
         'audit_event_store',
+        'all_hands',
         'org_store',
         'instance_settings_store',
     ):
@@ -1804,6 +1806,35 @@ async def test_the_maintenance_run_removes_only_events_older_than_the_retention(
 
     # Assert
     assert _target_names(audit) == ['RECENT_KEY']
+
+
+@pytest.mark.asyncio
+async def test_the_maintenance_run_removes_conversation_audit_events_older_than_the_retention(
+    audit, maintenance_run, async_session_maker
+):
+    # Arrange: who opened a service account's conversation, once past the
+    # default retention and once within it.
+    async with async_session_maker() as session:
+        session.add_all(
+            ConversationAuditEvent(
+                conversation_id='conversation-1',
+                org_id=audit.org_id,
+                event_type='opened',
+                user_id=uuid4(),
+                user_email=email,
+                created_at=datetime.now(UTC) - timedelta(days=days),
+            )
+            for email, days in (('left@acme.org', 400), ('dev@acme.org', 20))
+        )
+        await session.commit()
+
+    # Act
+    await maintenance_run()
+
+    # Assert
+    async with async_session_maker() as session:
+        kept = (await session.scalars(select(ConversationAuditEvent.user_email))).all()
+    assert kept == ['dev@acme.org']
 
 
 @pytest.mark.asyncio
@@ -3615,6 +3646,7 @@ INSTANCE_STORES = (
     'auth_provider_user_store',
     'feature_flag_store',
     'instance_operational_settings',
+    'instance_settings_store',
     'oauth_token_store',
     'org_member_store',
     'org_store',
@@ -4322,6 +4354,25 @@ async def test_changing_an_operational_setting_records_the_old_and_new_value(
         'Operational settings',
     )
     assert event.changes == [{'field': 'concurrent_sandboxes', 'old': 5, 'new': 8}]
+
+
+@pytest.mark.asyncio
+async def test_changing_the_resolver_label_records_the_old_and_new_label(instance):
+    # Act
+    response = instance.client.put(
+        '/api/admin/resolver-label', json={'resolver_label': 'oh-agent'}
+    )
+
+    # Assert
+    assert response.status_code == 200, response.text
+    (event,) = await _stored_events(instance)
+    assert (event.action, event.target_name) == (
+        'instance.settings.updated',
+        'Resolver label',
+    )
+    assert event.changes == [
+        {'field': 'resolver_label', 'old': 'openhands', 'new': 'oh-agent'}
+    ]
 
 
 @pytest.mark.asyncio

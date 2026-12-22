@@ -1274,6 +1274,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 user_id,
                 self.user_context,
                 self._configure_llm(user, request.llm_model),
+                request.parent_conversation_id,
             )
         if request.sandbox_id:
             await check_can_resume(request.sandbox_id, user_id)

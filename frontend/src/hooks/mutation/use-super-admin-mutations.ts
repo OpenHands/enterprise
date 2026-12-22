@@ -226,6 +226,19 @@ export const useUpdateInstanceSettings = () => {
   });
 };
 
+/** Saves the label that starts OpenHands. Super Admins only. */
+export const useUpdateResolverLabel = () => {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (resolverLabel: string) =>
+      superAdminService.updateResolverLabel(resolverLabel),
+    onSuccess: (data) => {
+      queryClient.setQueryData(SUPER_ADMIN_QUERY_KEYS.resolverLabel, data);
+    },
+  });
+};
+
 export const useUpdateSetupState = () => {
   const queryClient = useQueryClient();
 
@@ -303,7 +316,7 @@ const useSetInstanceFeatureFlag = ({
 export const useSetServiceAccountsEnabled = () =>
   useSetInstanceFeatureFlag({
     key: SERVICE_ACCOUNTS_FLAG_KEY,
-    description: "Enable Service Accounts (beta)",
+    description: "Enable Service Accounts",
     configFlags: ["enable_service_accounts"],
   });
 
@@ -404,4 +417,16 @@ export const useSetAuditLogEnabled = () =>
     key: "ENABLE_AUDIT_LOG",
     description: "Show Org Owners and Admins the Audit Log",
     configFlags: ["enable_audit_log"],
+  });
+
+/**
+ * Writes the ``ENABLE_ALL_HANDS_MODE`` database flag, which shows Org Admins
+ * the All Hands Mode switch on Settings > Organization. While it is off the
+ * server refuses every follow-up, whatever an organization saved.
+ */
+export const useSetAllHandsModeEnabled = () =>
+  useSetInstanceFeatureFlag({
+    key: "ENABLE_ALL_HANDS_MODE",
+    description: "Enable All Hands Mode (beta)",
+    configFlags: ["enable_all_hands_mode"],
   });

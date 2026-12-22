@@ -188,6 +188,7 @@ AUDITED: dict[tuple[str, str], str] = {
     ('DELETE', '/api/admin/organizations/{org_id}'): ORG_DELETED,
     ('PATCH', '/api/admin/instance-settings'): INSTANCE_SETTINGS_UPDATED,
     ('PATCH', '/api/admin/operational-settings'): INSTANCE_SETTINGS_UPDATED,
+    ('PUT', '/api/admin/resolver-label'): INSTANCE_SETTINGS_UPDATED,
     ('POST', '/api/admin/oauth-providers'): AUTH_PROVIDER_CREATED,
     ('PATCH', '/api/admin/oauth-providers/{provider_id}'): AUTH_PROVIDER_UPDATED,
     ('DELETE', '/api/admin/oauth-providers/{provider_id}'): AUTH_PROVIDER_DELETED,
@@ -342,6 +343,14 @@ EXEMPT: dict[tuple[str, str], str] = {
     (
         'POST',
         '/api/organizations/{org_id}/conversations/{conversation_id}/stop',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/all-hands/conversations/{conversation_id}/heartbeat',
+    ): _CONVERSATION,
+    (
+        'POST',
+        '/api/all-hands/conversations/{conversation_id}/messages',
     ): _CONVERSATION,
     ('POST', '/api/v1/sandboxes'): _CONVERSATION,
     ('POST', '/api/v1/sandboxes/start-with-agent-profile'): _CONVERSATION,

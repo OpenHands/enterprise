@@ -1,7 +1,7 @@
 """Add conversation_metadata_saas.free_model_counted_at for the daily free-model limit.
 
-Revision ID: 253
-Revises: 252
+Revision ID: 255
+Revises: 254
 Create Date: 2026-12-17
 """
 
@@ -10,8 +10,8 @@ from typing import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '253'
-down_revision: str | None = '252'
+revision: str = '255'
+down_revision: str | None = '254'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

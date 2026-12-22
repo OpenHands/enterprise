@@ -497,6 +497,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                 'enable_audit_log': await _resolve_flag_or_env(
                     'ENABLE_AUDIT_LOG', False
                 ),
+                'enable_all_hands_mode': await _resolve_flag_or_env(
+                    'ENABLE_ALL_HANDS_MODE', False
+                ),
                 'enable_integrated_idp': await _resolve_enable_integrated_idp(),
                 # The Super Admin Instance switch only. Whether the current
                 # organization may use the beta is per org and per request:

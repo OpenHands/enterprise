@@ -28,7 +28,6 @@ from integrations.mentioned_repositories import (
 )
 from integrations.models import JobContext, Message
 from integrations.utils import (
-    HOST,
     HOST_URL,
     OPENHANDS_RESOLVER_TEMPLATES_DIR,
     get_account_not_linked_message,
@@ -64,10 +63,6 @@ from server.services.daily_sandbox_quota_service import DailySandboxLimitReached
 from storage.jira_dc_integration_store import JiraDcIntegrationStore
 from storage.jira_dc_user import JiraDcUser
 from storage.jira_dc_workspace import JiraDcWorkspace
-
-# Trigger macro (label + @mention), configurable per deployment via
-# OH_RESOLVER_LABEL / host inference -- matches the other integrations.
-OH_LABEL, INLINE_OH_LABEL = get_oh_labels(HOST)
 
 # Unicode codepoint of the emoji reaction posted to acknowledge an @openhands
 # mention via Jira's internal reactions API. 1f44d = 👍 (thumbs up). Note:
@@ -142,7 +137,7 @@ def _comment_addresses_openhands(comment: str, bot_ids: set[str] | None) -> bool
         return False
     # Boundary-aware + case-insensitive: matches @OpenHands but not an email like
     # someone@openhands.dev (incl. the service account's own address).
-    if has_exact_mention(comment, INLINE_OH_LABEL):
+    if has_exact_mention(comment, get_oh_labels().inline_oh_label):
         return True
     if bot_ids:
         return any(
@@ -368,7 +363,7 @@ class JiraDcManager(Manager[JiraDcViewInterface]):
                 if item.get('field') == 'labels' and 'toString' in item
             ]
 
-            if OH_LABEL not in labels:
+            if get_oh_labels().oh_label not in labels:
                 return None
 
             issue_data = payload.get('issue', {})
@@ -689,7 +684,10 @@ class JiraDcManager(Manager[JiraDcViewInterface]):
         comment re-attempts resolution (this event is dropped, not retried).
         """
         comment = (payload.get('comment') or {}).get('body', '') or ''
-        if has_exact_mention(comment, INLINE_OH_LABEL) or '[~' not in comment:
+        if (
+            has_exact_mention(comment, get_oh_labels().inline_oh_label)
+            or '[~' not in comment
+        ):
             return None
         try:
             base_api_url = (

@@ -16,6 +16,7 @@ import {
   useResetSuperAdminSandboxAccess,
   useRevokeSuperAdmin,
   useSetAgentProfilesEnabled,
+  useSetAllHandsModeEnabled,
   useSetAuditLogEnabled,
   useSetCanvasAppsEnabled,
   useSetFactoriesEnabled,
@@ -60,6 +61,7 @@ import { InstanceLogoSetting } from "./instance-logo-setting";
 import { InstanceCompanyNameSetting } from "./instance-company-name-setting";
 import { InstanceOfflineLicense } from "./instance-offline-license";
 import { InstanceGitLabRelaySetting } from "./instance-gitlab-relay-setting";
+import { InstanceResolverLabelSetting } from "./instance-resolver-label-setting";
 import { InstanceAuditLogRetentionSetting } from "./instance-audit-log-retention-setting";
 import { SuperAdminUserGroupsModal } from "./super-admin-user-groups-modal";
 import { SuperAdminSetupGuide } from "./super-admin-setup-guide";
@@ -923,6 +925,8 @@ export function SuperAdminInstance() {
     config?.feature_flags?.secret_proxy_transport_configured === true;
   const { mutate: setAuditLogEnabled, isPending: isSettingAuditLog } =
     useSetAuditLogEnabled();
+  const { mutate: setAllHandsModeEnabled, isPending: isSettingAllHandsMode } =
+    useSetAllHandsModeEnabled();
   const {
     mutate: setGithubRepoSearchScoped,
     isPending: isSettingGithubRepoSearchScope,
@@ -1073,6 +1077,19 @@ export function SuperAdminInstance() {
         </div>
         <div className="flex flex-col gap-1">
           <SettingsSwitch
+            testId="super-admin-instance-enable-all-hands-mode"
+            isToggled={config?.feature_flags?.enable_all_hands_mode === true}
+            isDisabled={isSettingAllHandsMode}
+            onToggle={(enabled) => setAllHandsModeEnabled(enabled)}
+          >
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ALL_HANDS_MODE)}
+          </SettingsSwitch>
+          <p className="text-xs text-[var(--oh-muted)]">
+            {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ALL_HANDS_MODE_HINT)}
+          </p>
+        </div>
+        <div className="flex flex-col gap-1">
+          <SettingsSwitch
             testId="super-admin-instance-scope-github-repo-search"
             isToggled={
               config?.feature_flags
@@ -1088,6 +1105,7 @@ export function SuperAdminInstance() {
           </p>
         </div>
         <InstanceGitLabRelaySetting />
+        <InstanceResolverLabelSetting />
       </InstanceSettingsSection>
     </div>
   );

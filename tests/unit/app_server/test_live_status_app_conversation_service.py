@@ -3802,7 +3802,8 @@ class TestLiveStatusAppConversationService:
                 pass
 
         assert exc_info.value.status_code == 429
-        user_id, user_context, llm = check.await_args.args
+        user_id, user_context, llm, parent_id = check.await_args.args
+        assert parent_id is None
         assert user_id == 'test_user_123'
         assert user_context is self.mock_user_context
         assert llm.model == 'openhands/deepseek-v4.1-flash'
