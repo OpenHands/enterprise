@@ -22,7 +22,9 @@ from server.services.free_model_conversation_limit import (
     check_can_switch,
     configured_limit,
     count_today,
+    enforce_on_run,
     record_conversation,
+    schedule_enforce_on_run,
     schedule_record_conversation,
     schedule_record_switched_model,
 )
@@ -706,3 +708,73 @@ async def test_resume_of_a_shared_sandbox_depends_on_its_other_work(
     else:
         with pytest.raises(DailyFreeModelConversationLimitReached):
             await check_can_resume('shared', str(user.id))
+
+
+@pytest.mark.asyncio
+async def test_a_run_past_the_limit_pauses_the_sandbox_again(
+    seeded, create_user, add_conversation, async_session_maker, sandbox_service
+):
+    user = create_user()
+    counted = [
+        await add_conversation(user, counted_at=at, sandbox_id='shared')
+        for at in _counted(4)
+    ]
+    uncounted = await add_conversation(user, sandbox_id='shared')
+    sandbox = _sandbox(user, sandbox_id='shared')
+
+    for conversation_id in [*counted[:3], uncounted]:
+        await enforce_on_run(uuid.UUID(conversation_id), sandbox, FREE)
+    await enforce_on_run(uuid.UUID(counted[3]), sandbox, PAID)
+    sandbox_service.pause_sandbox.assert_not_called()
+    assert await _counted_at(async_session_maker, uncounted) is None
+
+    await enforce_on_run(uuid.UUID(counted[3]), sandbox, FREE)
+    sandbox_service.pause_sandbox.assert_awaited_once_with('shared')
+
+
+@pytest.mark.parametrize(('parent', 'paused'), [(2, False), (3, True)])
+@pytest.mark.asyncio
+async def test_a_run_of_an_uncounted_child_follows_its_parent(
+    seeded, create_user, add_conversation, sandbox_service, parent, paused
+):
+    user = create_user()
+    counted = [await add_conversation(user, counted_at=at) for at in _counted(4)]
+    child = await add_conversation(user, parent_id=counted[parent])
+
+    await enforce_on_run(uuid.UUID(child), _sandbox(user), FREE)
+
+    assert sandbox_service.pause_sandbox.called is paused
+
+
+@pytest.mark.parametrize('exempt', ['user', 'org'])
+@pytest.mark.asyncio
+async def test_a_run_of_an_exempt_user_or_org_is_not_paused(
+    seeded, create_user, create_org, add_conversation, sandbox_service, exempt
+):
+    org = create_org(daily_sandbox_limit=-1 if exempt == 'org' else None)
+    user = create_user(
+        current_org_id=org.id, daily_sandbox_limit=-1 if exempt == 'user' else None
+    )
+    counted = [await add_conversation(user, counted_at=at) for at in _counted(4)]
+
+    await enforce_on_run(uuid.UUID(counted[3]), _sandbox(user), FREE)
+
+    sandbox_service.pause_sandbox.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ('model', 'enforced'),
+    [
+        ('openhands/deepseek-v4.1-flash', True),
+        ('litellm_proxy/deepseek-v4.1-flash', True),
+        ('deepseek/deepseek-v4.1-flash', False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_run_is_checked_for_managed_models(
+    seeded, create_user, model, enforced
+):
+    with patch.object(limit_module, 'enforce_on_run', AsyncMock()) as enforce:
+        schedule_enforce_on_run(uuid.uuid4(), _sandbox(create_user()), model)
+
+    assert enforce.called is enforced

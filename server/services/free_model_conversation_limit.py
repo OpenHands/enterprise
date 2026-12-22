@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import ScalarSelect, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, ScalarSelect, and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
@@ -152,7 +153,7 @@ async def count_today(session: AsyncSession, user_id: str) -> int:
 
 
 async def _count_today_until(
-    session: AsyncSession, user_id: str, counted_at: ScalarSelect
+    session: AsyncSession, user_id: str, counted_at: ScalarSelect | ColumnElement
 ) -> int:
     """Count the user's conversations counted today up to ``counted_at``."""
     count = await session.scalar(
@@ -358,12 +359,57 @@ async def record_conversation(
                 .values(free_model_counted_at=datetime.now(UTC))
             )
             await session.commit()
-        counted_at = (
-            select(StoredConversationMetadataSaas.free_model_counted_at)
-            .where(*conversation)
-            .scalar_subquery()
+    await _pause_past_limit(conversation_id, sandbox, limit, user_id)
+
+
+async def enforce_on_run(
+    conversation_id: UUID, sandbox: SandboxRecord, llm: LLM
+) -> None:
+    """Pause the sandbox when a conversation past the limit runs; never count it."""
+    limit = configured_limit()
+    user_id = sandbox.created_by_user_id
+    if limit is None or not user_id or not _uses_managed_key(llm):
+        return
+    async with a_session_maker() as session:
+        if not await _runs_free_model(session, llm.model):
+            return
+    await _pause_past_limit(conversation_id, sandbox, limit, user_id)
+
+
+async def _pause_past_limit(
+    conversation_id: UUID,
+    sandbox: SandboxRecord | SandboxInfo,
+    limit: int,
+    user_id: str,
+) -> None:
+    own_slot = (
+        select(StoredConversationMetadataSaas.free_model_counted_at)
+        .where(
+            StoredConversationMetadataSaas.conversation_id == str(conversation_id),
+            StoredConversationMetadataSaas.user_id == UUID(user_id),
         )
-        if await _count_today_until(session, user_id, counted_at) <= limit:
+        .scalar_subquery()
+    )
+    parent_slot = (
+        select(StoredConversationMetadataSaas.free_model_counted_at)
+        .join(
+            StoredConversationMetadata,
+            StoredConversationMetadata.parent_conversation_id
+            == StoredConversationMetadataSaas.conversation_id,
+        )
+        .where(
+            StoredConversationMetadata.conversation_id == str(conversation_id),
+            StoredConversationMetadataSaas.user_id == UUID(user_id),
+        )
+        .scalar_subquery()
+    )
+    async with a_session_maker() as session:
+        if (
+            await _count_today_until(
+                session, user_id, func.coalesce(own_slot, parent_slot)
+            )
+            <= limit
+        ):
             return
         if await _is_exempt(session, user_id, sandbox.credential_org_id):
             return
@@ -400,6 +446,21 @@ async def _pause_if_running(sandbox_id: str, user_id: str) -> bool | None:
         _pausing.discard(sandbox_id)
 
 
+def _schedule(work: Coroutine[None, None, None], sandbox_id: str) -> None:
+    async def run() -> None:
+        try:
+            await work
+        except Exception:
+            logger.exception(
+                'free_model_conversation_limit:record_failed',
+                extra={'sandbox_id': sandbox_id},
+            )
+
+    task = asyncio.create_task(run())
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
 def schedule_record_conversation(
     conversation_id: UUID,
     sandbox: SandboxRecord | SandboxInfo,
@@ -409,25 +470,28 @@ def schedule_record_conversation(
     """Run ``record_conversation`` without delaying the caller."""
     if configured_limit() is None or not _uses_managed_key(llm):
         return
+    _schedule(record_conversation(conversation_id, sandbox, llm, switched), sandbox.id)
 
-    async def run() -> None:
-        try:
-            await record_conversation(conversation_id, sandbox, llm, switched)
-        except Exception:
-            logger.exception(
-                'free_model_conversation_limit:record_failed',
-                extra={'sandbox_id': sandbox.id},
-            )
 
-    task = asyncio.create_task(run())
-    _background.add(task)
-    task.add_done_callback(_background.discard)
+def _llm_from_name(model: str) -> LLM:
+    base_url = LITE_LLM_API_URL if model.startswith('litellm_proxy/') else None
+    return cast('LLM', SimpleNamespace(model=model, base_url=base_url))
 
 
 def schedule_record_switched_model(
     conversation_id: UUID, sandbox: SandboxRecord, model: str
 ) -> None:
     """Count a switch the agent made itself, of which only the model name is known."""
-    base_url = LITE_LLM_API_URL if model.startswith('litellm_proxy/') else None
-    llm = cast('LLM', SimpleNamespace(model=model, base_url=base_url))
-    schedule_record_conversation(conversation_id, sandbox, llm, switched=True)
+    schedule_record_conversation(
+        conversation_id, sandbox, _llm_from_name(model), switched=True
+    )
+
+
+def schedule_enforce_on_run(
+    conversation_id: UUID, sandbox: SandboxRecord, model: str
+) -> None:
+    """Run ``enforce_on_run`` without delaying the caller."""
+    llm = _llm_from_name(model)
+    if configured_limit() is None or not _uses_managed_key(llm):
+        return
+    _schedule(enforce_on_run(conversation_id, sandbox, llm), sandbox.id)
