@@ -576,10 +576,9 @@ class LiteLlmManager:
                     'x-goog-api-key': LITE_LLM_API_KEY,
                 }
             ) as client:
-                user_json = await LiteLlmManager._get_user(client, keycloak_user_id)
-                if not user_json:
+                user_info = await LiteLlmManager._get_user(client, keycloak_user_id)
+                if not user_info:
                     return None
-                user_info = user_json['user_info']
 
                 # Log original user values before any modifications for debugging
                 original_max_budget = user_info.get('max_budget')
@@ -1189,12 +1188,11 @@ class LiteLlmManager:
             return False
         try:
             response = await client.get(
-                f'{LITE_LLM_API_URL}/user/info?user_id={user_id}',
+                f'{LITE_LLM_API_URL}/v2/user/info',
+                params={'user_id': user_id},
             )
             if response.is_success:
-                user_data = response.json()
-                user_info = user_data.get('user_info', {})
-                return user_info.get('user_id') == user_id
+                return response.json().get('user_id') == user_id
             return False
         except Exception as e:
             logger.warning(
@@ -1312,7 +1310,8 @@ class LiteLlmManager:
             return None
         """Get a user from litellm with the id matching that given."""
         response = await client.get(
-            f'{LITE_LLM_API_URL}/user/info?user_id={user_id}',
+            f'{LITE_LLM_API_URL}/v2/user/info',
+            params={'user_id': user_id},
         )
         response.raise_for_status()
         return response.json()
@@ -2097,53 +2096,67 @@ class LiteLlmManager:
             logger.warning('LiteLLM API configuration not found')
             return None
 
-        try:
-            response = await client.get(
-                f'{LITE_LLM_API_URL}/user/info?user_id={keycloak_user_id}',
-                headers={'x-goog-api-key': LITE_LLM_API_KEY},
-            )
-        except Exception as e:
-            logger.warning(
-                'LiteLlmManager:_get_all_keys_for_user:request_error',
-                extra={
-                    'user_id': keycloak_user_id,
-                    'error': str(e),
-                },
-            )
-            return None
+        keys: list[dict] = []
+        page = 1
+        while True:
+            try:
+                response = await client.get(
+                    f'{LITE_LLM_API_URL}/key/list',
+                    params={
+                        'user_id': keycloak_user_id,
+                        'return_full_object': 'true',
+                        'page': page,
+                        'size': 100,
+                    },
+                    headers={'x-goog-api-key': LITE_LLM_API_KEY},
+                )
+            except Exception as e:
+                logger.warning(
+                    'LiteLlmManager:_get_all_keys_for_user:request_error',
+                    extra={
+                        'user_id': keycloak_user_id,
+                        'error': str(e),
+                    },
+                )
+                return None
 
-        if response.status_code == 404:
-            logger.info(
-                'LiteLlmManager:_get_all_keys_for_user:not_found',
-                extra={'user_id': keycloak_user_id},
-            )
-            return []
+            if response.status_code == 404:
+                logger.info(
+                    'LiteLlmManager:_get_all_keys_for_user:not_found',
+                    extra={'user_id': keycloak_user_id},
+                )
+                return keys
 
-        if not response.is_success:
-            logger.warning(
-                'LiteLlmManager:_get_all_keys_for_user:request_failed',
-                extra={
-                    'user_id': keycloak_user_id,
-                    'status_code': response.status_code,
-                    'text': response.text,
-                },
-            )
-            return None
+            if not response.is_success:
+                logger.warning(
+                    'LiteLlmManager:_get_all_keys_for_user:request_failed',
+                    extra={
+                        'user_id': keycloak_user_id,
+                        'status_code': response.status_code,
+                        'text': response.text,
+                    },
+                )
+                return None
 
-        try:
-            user_json = response.json()
-        except Exception as e:
-            logger.warning(
-                'LiteLlmManager:_get_all_keys_for_user:parse_failed',
-                extra={
-                    'user_id': keycloak_user_id,
-                    'error': str(e),
-                },
-            )
-            return None
+            try:
+                data = response.json()
+                page_keys = data['keys']
+                total_pages = data['total_pages']
+            except Exception as e:
+                logger.warning(
+                    'LiteLlmManager:_get_all_keys_for_user:parse_failed',
+                    extra={
+                        'user_id': keycloak_user_id,
+                        'error': str(e),
+                    },
+                )
+                return None
 
-        # The user/info endpoint returns keys in the 'keys' field
-        return user_json.get('keys', [])
+            # Some LiteLLM versions match user_id as a substring for admin callers.
+            keys.extend(k for k in page_keys if k.get('user_id') == keycloak_user_id)
+            if page >= total_pages:
+                return keys
+            page += 1
 
     @staticmethod
     async def _verify_existing_key(
@@ -2245,7 +2258,6 @@ class LiteLlmManager:
             openhands_type,
         ):
             return True
-        # /user/info lists no keys for a user LiteLLM has no record of, even if the key exists.
         key_info = await LiteLlmManager._get_key_info_by_value(client, key_value)
         if not key_info or key_info.get('user_id') != keycloak_user_id:
             return False
