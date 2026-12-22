@@ -582,6 +582,17 @@ The selected repository was cloned as a shallow clone. Git history may be incomp
 </GIT_WORKSPACE_CONTEXT>"""
 
 
+def remote_sandbox_persistence_context(working_dir: str) -> str:
+    return (
+        '<SANDBOX_PERSISTENCE>\n'
+        'This sandbox is paused when idle and resumed later. `/tmp` is cleaned '
+        'when the sandbox resumes, so anything stored there is lost. Keep all '
+        f'working files (code, notes, patches, scripts, outputs) under `{working_dir}`, '
+        'which is preserved across pause and resume.\n'
+        '</SANDBOX_PERSISTENCE>'
+    )
+
+
 def _exception_detail(exc: Exception) -> str:
     """HTTPException.__str__ prepends '<status>: '; prefer its clean .detail.
 
@@ -919,6 +930,15 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 additional_repositories=additional,
             ),
         )
+
+    def _maybe_append_remote_sandbox_context(
+        self, system_message_suffix: str | None, working_dir: str
+    ) -> str | None:
+        if isinstance(self.sandbox_service, RemoteSandboxService):
+            return append_system_context(
+                system_message_suffix, remote_sandbox_persistence_context(working_dir)
+            )
+        return system_message_suffix
 
     async def _append_git_context(
         self,
@@ -4570,6 +4590,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             working_dir,
             additional_repositories,
         )
+        system_message_suffix = self._maybe_append_remote_sandbox_context(
+            system_message_suffix, working_dir
+        )
 
         # --- LLM + MCP -----------------------------------------------------
         llm, mcp_config = await self._configure_llm_and_mcp(
@@ -4993,6 +5016,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             system_message_suffix,
             working_dir,
             additional_repositories,
+        )
+        system_message_suffix = self._maybe_append_remote_sandbox_context(
+            system_message_suffix, working_dir
         )
 
         # --- build the ACP agent ------------------------------------------
