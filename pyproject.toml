@@ -32,11 +32,11 @@ dependencies = [
   "e2b==2.68.0",
   "fastapi",
   "fastmcp>=4.2.0,<5",
-  "filelock>=4.6.0",
+  "filelock>=4.6.1",
   "gitpython==3.2.1",
   "google-api-python-client>=2.204.1",              # For Google Sheets API
   "google-auth-httplib2==0.4.4",                    # For Google Sheets authentication
-  "google-auth-oauthlib==1.5.0",                    # For Google Sheets OAuth
+  "google-auth-oauthlib==1.6.0",                    # For Google Sheets OAuth
   "google-cloud-recaptcha-enterprise==1.31.0",
   "google-cloud-storage==3.18.1",
   "google-genai",                                   # To use litellm with Gemini Pro API
@@ -66,9 +66,9 @@ dependencies = [
   "pexpect==4.9.0",
   "pg8000==1.31.8",
   "pillow==13.0.0",
-  "posthog==8.17.3",
+  "posthog==8.17.6",
   "procrastinate==3.10.0",
-  "prometheus-client==0.26.0",
+  "prometheus-client==0.27.0",
   "prompt-toolkit==3.0.53",
   "protobuf==5.29.6",                               # Updated to fix CVE-2026-0994
   "psutil==7.2.2",
@@ -89,7 +89,7 @@ dependencies = [
   "python-socketio==5.20.0",
   "python3-saml==1.16.0",                           # SAML SP login (server.routes.saml): AuthnRequest/Response handling
   "pythonnet==3.2.1; sys_platform=='win32'",
-  "pyyaml==6.0.4",
+  "pyyaml==6.0.5",
   "rapidfuzz>=3.14.7",
   "redis==8.2.1",
   "requests==2.34.2",
@@ -106,7 +106,7 @@ dependencies = [
   "toml==0.10.2",
   "tree-sitter-language-pack>=2.2.0",
   "types-toml",
-  "urllib3==2.8.0",
+  "urllib3==2.8.1",
   "uvicorn",
   "whatthepatch==1.0.7",
   "xmlsec==1.3.18",                                 # Native XML-DSig signing/verification backing python3-saml
@@ -129,7 +129,7 @@ test = [
   "fakeredis==2.41.0",
   "freezegun==1.5.5",
   "gevent==26.9.0",
-  "hypothesis==6.173.3",
+  "hypothesis==6.175.0",
   "moto[s3]>=5.2.7,<6.0.0",
   "pytest==9.2.0",
   "pytest-asyncio==1.5.0",
