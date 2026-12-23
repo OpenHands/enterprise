@@ -284,7 +284,10 @@ async def _sandbox_auth(org):
 
 
 async def test_auth_derived_from_an_admins_sandbox_is_refused(org, session_maker):
-    response = await _put(org, preset_auth=await _sandbox_auth(org))
+    auth = await _sandbox_auth(org)
+    # Refused by name, like the agent token, not only for carrying no key.
+    assert auth.sandbox_id == 'sandbox-1'
+    response = await _put(org, preset_auth=auth)
     assert response.status_code == 403
     assert 'sandbox credentials are refused' in response.json()['detail']
     assert _saved_by(session_maker, org.id) is None
@@ -309,6 +312,16 @@ async def test_what_a_sandbox_holds_cannot_mint_an_org_admin_key(
         response = await _mint(org, 'org_admin', header)
     assert response.status_code == 403, response.text
     assert 'signed-in session' in response.json()['detail']
+    assert _minted(session_maker, org.admin) == []
+
+
+@pytest.mark.parametrize('level', [None, 'org_admin'], ids=['full-access', 'org_admin'])
+async def test_an_agent_token_cannot_mint_an_org_admin_key(org, session_maker, level):
+    """At full access the mint needs a signed-in session; at org_admin the level
+    does not reach POST /api/keys. Either way, nothing is minted."""
+    with _running_sandbox(org, level) as token:
+        response = await _mint(org, 'org_admin', {'Authorization': f'Bearer {token}'})
+    assert response.status_code == 403, response.text
     assert _minted(session_maker, org.admin) == []
 
 

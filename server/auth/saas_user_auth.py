@@ -183,7 +183,7 @@ class SaasUserAuth(UserAuth):
     api_key_org_id: UUID | None = None  # Org bound to the API key used for auth
     api_key_id: int | None = None
     api_key_name: str | None = None
-    # Set when authenticated with the agent token of a sandbox.
+    # Set when the auth comes from a sandbox: its agent token, or get_for_sandbox.
     sandbox_id: str | None = None
     # Access level of the API key; None means full access.
     api_key_token_role: str | None = None
@@ -1505,6 +1505,7 @@ class SaasUserAuth(UserAuth):
             refresh_token=SecretStr(''),
             auth_type=AuthType.BEARER,
             account_type=user.account_type,
+            sandbox_id=sandbox.id,
         )
         instance.set_effective_org_id_override(sandbox.credential_org_id)
         # Validate now, before any credential (including provider tokens) is read.
