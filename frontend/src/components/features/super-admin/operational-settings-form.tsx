@@ -4,6 +4,7 @@ import type { OperationalSettings } from "#/api/super-admin-service/super-admin-
 import { BrandButton } from "#/components/features/settings/brand-button";
 import { SettingsInput } from "#/components/features/settings/settings-input";
 import {
+  useAutomationDeploymentTimeouts,
   useOperationalSettings,
   useUpdateOperationalSettings,
 } from "#/hooks/query/use-operational-settings";
@@ -46,6 +47,7 @@ const fields = {
 >;
 
 const categoryHints = {
+  automations: I18nKey.SUPER_ADMIN$POLICY_AUTOMATIONS_HINT,
   sandboxes: I18nKey.SUPER_ADMIN$POLICY_SANDBOXES_HINT,
   skills: I18nKey.SUPER_ADMIN$POLICY_SKILLS_HINT,
 };
@@ -53,6 +55,9 @@ const categoryHints = {
 export function OperationalSettingsForm({ category }: { category: Category }) {
   const { t } = useTranslation();
   const query = useOperationalSettings();
+  const { data: deploymentTimeouts } = useAutomationDeploymentTimeouts(
+    category === "automations",
+  );
   const save = useUpdateOperationalSettings();
   const [draft, setDraft] = useState<
     Partial<Record<keyof OperationalSettings, string>>
@@ -66,6 +71,22 @@ export function OperationalSettingsForm({ category }: { category: Category }) {
 
   const fieldValue = (key: keyof OperationalSettings) =>
     draft[key] ?? String(settings[key] ?? "");
+
+  const fieldPlaceholder = (key: NumericField) => {
+    if (
+      !deploymentTimeouts ||
+      (key !== "default_run_duration" && key !== "max_run_duration")
+    ) {
+      return t(I18nKey.SUPER_ADMIN$POLICY_INHERIT);
+    }
+
+    const maximum = Number(fieldValue("max_run_duration"));
+    const seconds =
+      key === "default_run_duration" && Number.isInteger(maximum) && maximum > 0
+        ? Math.min(deploymentTimeouts.default_run_duration, maximum)
+        : deploymentTimeouts[key];
+    return t(I18nKey.SUPER_ADMIN$POLICY_INHERITED_TIMEOUT, { seconds });
+  };
 
   const setField = (key: keyof OperationalSettings, value: string) => {
     save.reset();
@@ -109,11 +130,9 @@ export function OperationalSettingsForm({ category }: { category: Category }) {
         }[category],
       )}
     >
-      {category !== "automations" && (
-        <p className="text-xs text-[var(--oh-muted)]">
-          {t(categoryHints[category])}
-        </p>
-      )}
+      <p className="text-xs text-[var(--oh-muted)]">
+        {t(categoryHints[category])}
+      </p>
       {category === "skills" ? (
         <label className="flex flex-col gap-2 self-start text-sm">
           {t(I18nKey.SUPER_ADMIN$POLICY_ALLOW_PUBLIC_SKILLS)}
@@ -149,7 +168,7 @@ export function OperationalSettingsForm({ category }: { category: Category }) {
                 type="number"
                 label={t(label)}
                 value={fieldValue(key)}
-                placeholder={t(I18nKey.SUPER_ADMIN$POLICY_INHERIT)}
+                placeholder={fieldPlaceholder(key)}
                 min={min}
                 max={2147483647}
                 step={1}

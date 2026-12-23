@@ -5,6 +5,7 @@ import importlib
 import logging
 import os
 import pkgutil
+import time
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -21,6 +22,7 @@ from fastapi import (
 )
 from fastapi.security import APIKeyHeader
 from jwt import InvalidTokenError
+from jwt import decode as jwt_decode
 from pydantic import BaseModel, Field, SecretStr
 
 from openhands import tools  # type: ignore[attr-defined]
@@ -765,6 +767,55 @@ def _is_scoped_org_reference(payload: dict[str, Any]) -> bool:
     )
 
 
+def _unverified_token_facts(token: str) -> dict[str, Any]:
+    """What an access token says about itself, read without trusting it.
+
+    Only its audience, its age and whether it has expired. Never the token,
+    its user or its org.
+    """
+    try:
+        claims = jwt_decode(
+            token,
+            options={
+                'verify_signature': False,
+                'verify_aud': False,
+                'verify_exp': False,
+            },
+        )
+    except InvalidTokenError:
+        return {}
+    now = time.time()
+    audience = claims.get('aud')
+    if not isinstance(audience, str):
+        audience = None if audience is None else 'other'
+    elif audience not in {known.value for known in JwtAudience}:
+        audience = 'other'
+    exp, iat = claims.get('exp'), claims.get('iat')
+    return {
+        'token_audience': audience,
+        'token_expired': exp < now if isinstance(exp, int | float) else None,
+        'token_age_seconds': int(now - iat) if isinstance(iat, int | float) else None,
+    }
+
+
+def _secret_lookup_unauthorized(
+    reason: str, *, token: str | None = None, **extra: Any
+) -> HTTPException:
+    """A 401 from the secret lookup route that logs why."""
+    facts = _unverified_token_facts(token) if token else {}
+    _logger.info(
+        'webhooks:secret_lookup_unauthorized',
+        extra={'reason': reason, **facts, **extra},
+    )
+    return HTTPException(status.HTTP_401_UNAUTHORIZED)
+
+
+def _secret_lookup_forbidden(reason: str, **extra: Any) -> HTTPException:
+    """A 403 from the secret lookup route that logs why."""
+    _logger.info('webhooks:secret_lookup_forbidden', extra={'reason': reason, **extra})
+    return HTTPException(status.HTTP_403_FORBIDDEN)
+
+
 async def _resolve_org_user_context(user_id: str, org_id: UUID) -> AuthUserContext:
     """A user context that reads secrets as a member of ``org_id``.
 
@@ -774,16 +825,25 @@ async def _resolve_org_user_context(user_id: str, org_id: UUID) -> AuthUserConte
     gets 403 before any secret is read.
     """
     if not await is_active_org_member(user_id, org_id):
-        raise HTTPException(status.HTTP_403_FORBIDDEN)
+        raise _secret_lookup_forbidden(
+            'not_active_org_member', user_id=user_id, org_id=str(org_id)
+        )
     try:
         user_auth = await get_user_auth_for_user(user_id)
     except UserAuthError as exc:
-        raise HTTPException(status.HTTP_403_FORBIDDEN) from exc
+        raise _secret_lookup_forbidden(
+            'user_auth_unavailable',
+            user_id=user_id,
+            org_id=str(org_id),
+            error_type=type(exc).__name__,
+        ) from exc
     set_override = getattr(user_auth, 'set_effective_org_id_override', None)
     get_effective_org_id = getattr(user_auth, 'get_effective_org_id', None)
     if set_override is None or get_effective_org_id is None:
         # Only the SaaS server signs org-bound references.
-        raise HTTPException(status.HTTP_403_FORBIDDEN)
+        raise _secret_lookup_forbidden(
+            'org_override_unsupported', user_id=user_id, org_id=str(org_id)
+        )
     set_override(org_id)
     await get_effective_org_id()
     return AuthUserContext(user_auth=user_auth)
@@ -963,11 +1023,15 @@ async def _get_org_secret(
     """
     targets = [key for key in _SECRET_LOOKUP_TARGETS if key in payload]
     if len(targets) != 1:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED)
+        raise _secret_lookup_unauthorized(
+            'org_reference_targets', user_id=user_id, targets=len(targets)
+        )
     try:
         org_id = UUID(str(payload['org_id']))
     except ValueError as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
+        raise _secret_lookup_unauthorized(
+            'org_reference_invalid_org_id', user_id=user_id
+        ) from exc
     user_context = await _resolve_org_user_context(user_id, org_id)
     if CONSUMER_CLAIM in payload:
         # Bound to its redeemer (OHE-4328): judged by the redeemer's proof,
@@ -983,7 +1047,12 @@ async def _get_org_secret(
     else:
         allowed = await _gitlab_grant_allowed(payload, user_id, org_id=org_id)
     if not allowed:
-        raise HTTPException(status.HTTP_403_FORBIDDEN)
+        raise _secret_lookup_forbidden(
+            'org_grant_refused',
+            user_id=user_id,
+            org_id=str(org_id),
+            consumer=payload.get(CONSUMER_CLAIM),
+        )
 
     secret: str | SecretStr | None
     if targets == ['secret_name']:
@@ -1053,7 +1122,7 @@ async def get_secret(
     ``X-Service-API-Key``, a sandbox with its own ``X-Callback-Key`` (a sandbox
     without a callback key, with its ``X-Session-API-Key``)."""
     if not access_token:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED)
+        raise _secret_lookup_unauthorized('missing_access_token')
     try:
         try:
             payload = jwt_service.verify_jws_token(
@@ -1062,11 +1131,19 @@ async def get_secret(
             )
         except ValueError as exc:
             # Malformed token, or signed by a key that has since been rotated out.
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
+            raise _secret_lookup_unauthorized(
+                'malformed_or_unknown_key', token=access_token, error=str(exc)
+            ) from exc
+        except InvalidTokenError as exc:
+            raise _secret_lookup_unauthorized(
+                'verification_failed', token=access_token
+            ) from exc
         user_id = payload['user_id']
         if 'org_id' in payload:
             if not _is_scoped_org_reference(payload):
-                raise HTTPException(status.HTTP_401_UNAUTHORIZED)
+                raise _secret_lookup_unauthorized(
+                    'org_reference_not_scoped', token=access_token, user_id=user_id
+                )
             return await _get_org_secret(
                 payload,
                 user_id,
@@ -1076,9 +1153,11 @@ async def get_secret(
             )
         if 'secret_name' in payload or CONSUMER_CLAIM in payload:
             # Only org-bound references name a custom secret or a consumer.
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED)
+            raise _secret_lookup_unauthorized(
+                'claims_need_org_reference', user_id=user_id
+            )
         if not await _gitlab_grant_allowed(payload, user_id):
-            raise HTTPException(status.HTTP_403_FORBIDDEN)
+            raise _secret_lookup_forbidden('grant_refused', user_id=user_id)
         user_context = await _resolve_user_context(user_id)
 
         secret: str | SecretStr | None
@@ -1102,7 +1181,13 @@ async def get_secret(
     except TokenRefreshError as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     except (InvalidTokenError, SessionExpiredError) as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED) from exc
+        # The token verified above, so these come from resolving the user's secret.
+        raise _secret_lookup_unauthorized(
+            'session_expired'
+            if isinstance(exc, SessionExpiredError)
+            else 'user_token_invalid',
+            user_id=payload['user_id'],
+        ) from exc
 
 
 class MCPOAuthStateUpdate(BaseModel):

@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from integrations.jira.jira_manager import JIRA_CLOUD_API_URL, JiraManager
 from integrations.models import Message, SourceType
-from integrations.utils import HOST_URL
+from integrations.utils import HOST_URL, refresh_oh_labels
 from openhands.analytics import get_analytics_service, resolve_analytics_context
 from openhands.app_server.user_auth import reject_service_account
 from openhands.app_server.user_auth.user_auth import get_user_auth
@@ -36,6 +36,11 @@ from server.auth.constants import (
 )
 from server.auth.saas_user_auth import SaasUserAuth
 from server.auth.token_manager import TokenManager
+from server.services.audit_service import (
+    TARGET_JIRA_WORKSPACE,
+    record_workspace_saved,
+    record_workspace_unlinked,
+)
 from storage.jira_workspace import JiraWorkspace
 from storage.redis import get_redis_client
 
@@ -365,7 +370,7 @@ async def _resolve_workspace_secrets(
     )
 
 
-@jira_integration_router.post('/events')
+@jira_integration_router.post('/events', dependencies=[Depends(refresh_oh_labels)])
 async def jira_events(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -510,6 +515,13 @@ async def create_jira_workspace(
         webhook_secret, svc_acc_api_key = await _resolve_workspace_secrets(
             user_id, workspace_data
         )
+        # Named, without their values, on the audit event of an existing
+        # workspace.
+        replaced_credentials = [
+            name
+            for name in ('webhook_secret', 'svc_acc_api_key')
+            if getattr(workspace_data, name)
+        ]
 
         if JIRA_ENABLE_OAUTH:
             state = str(uuid.uuid4())
@@ -523,6 +535,7 @@ async def create_jira_workspace(
                 'webhook_secret': webhook_secret,
                 'svc_acc_email': workspace_data.svc_acc_email,
                 'svc_acc_api_key': svc_acc_api_key,
+                'replaced_credentials': replaced_credentials,
                 'is_active': workspace_data.is_active,
                 'state': state,
             }
@@ -603,6 +616,14 @@ async def create_jira_workspace(
                     encrypted_svc_acc_api_key=encrypted_svc_acc_api_key,
                     status='active' if workspace_data.is_active else 'inactive',
                 )
+            await record_workspace_saved(
+                request,
+                user_id=user_id,
+                target_type=TARGET_JIRA_WORKSPACE,
+                old=existing_workspace,
+                new=workspace,
+                replaced=replaced_credentials,
+            )
 
             # Create a workspace link for the user (admin automatically gets linked)
             await _handle_workspace_link_creation(
@@ -806,7 +827,7 @@ async def jira_callback(request: Request, code: str, state: str):
                 integration_session['svc_acc_api_key']
             )
 
-            await jira_manager.integration_store.create_workspace(
+            created = await jira_manager.integration_store.create_workspace(
                 name=target_workspace,
                 jira_cloud_id=jira_cloud_id,
                 admin_user_id=integration_session['keycloak_user_id'],
@@ -815,6 +836,14 @@ async def jira_callback(request: Request, code: str, state: str):
                 svc_acc_email=integration_session['svc_acc_email'],
                 encrypted_svc_acc_api_key=encrypted_svc_acc_api_key,
                 status='active' if integration_session['is_active'] else 'inactive',
+            )
+            await record_workspace_saved(
+                request,
+                user_id=user_id,
+                target_type=TARGET_JIRA_WORKSPACE,
+                old=None,
+                new=created,
+                no_session=True,
             )
 
             # Create a workspace link for the user (admin automatically gets linked)
@@ -833,7 +862,7 @@ async def jira_callback(request: Request, code: str, state: str):
             )
 
             # Update workspace details
-            await jira_manager.integration_store.update_workspace(
+            updated = await jira_manager.integration_store.update_workspace(
                 id=workspace.id,
                 org_id=org_id,
                 jira_cloud_id=jira_cloud_id,
@@ -841,6 +870,15 @@ async def jira_callback(request: Request, code: str, state: str):
                 svc_acc_email=integration_session['svc_acc_email'],
                 encrypted_svc_acc_api_key=encrypted_svc_acc_api_key,
                 status='active' if integration_session['is_active'] else 'inactive',
+            )
+            await record_workspace_saved(
+                request,
+                user_id=user_id,
+                target_type=TARGET_JIRA_WORKSPACE,
+                old=workspace,
+                new=updated,
+                replaced=integration_session.get('replaced_credentials', ()),
+                no_session=True,
             )
 
             await _handle_workspace_link_creation(
@@ -978,6 +1016,12 @@ async def unlink_workspace(request: Request):
         if workspace.admin_user_id == user_id:
             await jira_manager.integration_store.deactivate_workspace(
                 workspace_id=workspace.id,
+            )
+            await record_workspace_unlinked(
+                request,
+                user_id=user_id,
+                target_type=TARGET_JIRA_WORKSPACE,
+                workspace=workspace,
             )
         else:
             await jira_manager.integration_store.update_user_integration_status(

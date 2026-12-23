@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_access import require_llm_gateway_admin
 from server.llm_gateway.admin_service import GatewayAdminError
-from server.llm_gateway.contract import CustomerGatewayDenied, ProbeResult
+from server.llm_gateway.contract import ProbeResult
 from server.routes.org_secret_validation import OrgSecretValidationRoute
 
 
@@ -59,14 +59,9 @@ class MemberKeyStatus(BaseModel):
     last_validated_at: datetime | None
 
 
-def _refused(exc: GatewayAdminError | CustomerGatewayDenied) -> HTTPException:
-    detail = (
-        f'the member cannot hold a gateway key: {exc.reason}'
-        if isinstance(exc, CustomerGatewayDenied)
-        else str(exc)
-    )
+def _refused(exc: GatewayAdminError) -> HTTPException:
     return HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
     )
 
 
@@ -150,7 +145,7 @@ def build_router() -> APIRouter:
                 actor=actor,
                 check_with_gateway=True,
             )
-        except (GatewayAdminError, CustomerGatewayDenied) as exc:
+        except GatewayAdminError as exc:
             raise _refused(exc) from None
         [row] = [
             row

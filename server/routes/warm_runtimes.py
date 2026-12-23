@@ -24,11 +24,12 @@ grouped sandbox is always started on a fresh pod.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from openhands.app_server.sandbox.sandbox_spec_models import (
@@ -37,6 +38,16 @@ from openhands.app_server.sandbox.sandbox_spec_models import (
 )
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
+from server.services.audit_service import (
+    CATEGORY_SANDBOX_SPEC,
+    SANDBOX_SPEC_ACCESS_UPDATED,
+    SANDBOX_SPEC_CREATED,
+    SANDBOX_SPEC_DELETED,
+    SANDBOX_SPEC_UPDATED,
+    TARGET_SANDBOX_SPEC,
+    field_changes,
+    record_audit_event,
+)
 from server.services.warm_runtime_admin_service import (
     TEST_ID_PATTERN,
     WarmRuntimeAdminError,
@@ -241,6 +252,57 @@ def _payload(fields: WarmRuntimeFields) -> dict[str, Any]:
     return fields.model_dump(exclude={'name'}, exclude_none=True)
 
 
+def _spec_values(config: dict[str, Any] | None) -> dict[str, Any]:
+    """A sandbox spec's settings by field name, for its audit event.
+
+    Each amount of ``resources`` is a setting of its own, such as
+    ``resources.limits.cpu``. A setting that is empty is left out, like one
+    that is not set.
+    """
+    if config is None:
+        return {}
+    values = {
+        field: config.get(field)
+        for field in WarmRuntimeFields.model_fields
+        if field != 'resources'
+    }
+    for kind, amounts in (config.get('resources') or {}).items():
+        for resource, amount in (amounts or {}).items():
+            values[f'resources.{kind}.{resource}'] = amount
+    return {
+        field: value for field, value in values.items() if value not in (None, [], {})
+    }
+
+
+def _access_values(is_private: bool, org_ids: Iterable[UUID]) -> dict[str, Any]:
+    """Who may use a sandbox spec, for its audit event. A public spec has no orgs."""
+    return {
+        'is_private': is_private,
+        'org_ids': sorted(str(org_id) for org_id in org_ids) if is_private else [],
+    }
+
+
+async def _audit(
+    request: Request,
+    user_id: str,
+    action: str,
+    name: str,
+    changes: list[dict[str, Any]],
+) -> None:
+    await record_audit_event(
+        request,
+        user_id=user_id,
+        # Instance-wide: a sandbox spec belongs to no organization.
+        org_id=None,
+        action=action,
+        category=CATEGORY_SANDBOX_SPEC,
+        target_type=TARGET_SANDBOX_SPEC,
+        target_id=name,
+        target_name=name,
+        changes=changes,
+    )
+
+
 async def _check_egress_group(fields: WarmRuntimeFields) -> None:
     """Refuse a grouped config runtime-api would not honor (PRD-224).
 
@@ -278,8 +340,14 @@ async def _check_egress_group(fields: WarmRuntimeFields) -> None:
 
 
 async def _save(
-    name: str, fields: WarmRuntimeFields, caller_user_id: str, operation: str
+    request: Request,
+    name: str,
+    fields: WarmRuntimeFields,
+    caller_user_id: str,
+    operation: str,
+    previous: dict[str, Any] | None = None,
 ) -> WarmRuntimeResponse:
+    """Save a spec. ``previous`` is the spec as it was, or None for a new one."""
     await _check_egress_group(fields)
     if fields.egress_group and fields.count is None:
         # runtime-api keeps a default warm pool for a config without a count.
@@ -288,6 +356,19 @@ async def _save(
         saved = await warm_runtime_admin_service.save_config(name, _payload(fields))
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
+    # runtime-api has saved the spec: recorded here, so that it is recorded
+    # even when the check below refuses what was saved.
+    changes = field_changes(
+        TARGET_SANDBOX_SPEC, _spec_values(previous), _spec_values(saved)
+    )
+    if changes:
+        await _audit(
+            request,
+            caller_user_id,
+            SANDBOX_SPEC_CREATED if previous is None else SANDBOX_SPEC_UPDATED,
+            name,
+            changes,
+        )
     if (saved.get('egress_group') or None) != fields.egress_group:
         # Never report a spec as grouped when runtime-api did not keep the group.
         logger.error(
@@ -352,6 +433,7 @@ async def list_warm_runtimes(
 
 @warm_runtime_admin_router.post('', status_code=status.HTTP_201_CREATED)
 async def create_warm_runtime(
+    request: Request,
     body: CreateWarmRuntimeRequest,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeResponse:
@@ -361,24 +443,27 @@ async def create_warm_runtime(
             raise HTTPException(
                 status.HTTP_409_CONFLICT, f'Warm runtime "{body.name}" already exists'
             )
-        return await _save(body.name, body, caller_user_id, 'create')
+        return await _save(request, body.name, body, caller_user_id, 'create')
 
 
 @warm_runtime_admin_router.put('/{name}')
 async def update_warm_runtime(
+    request: Request,
     name: RuntimeName,
     body: WarmRuntimeFields,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeResponse:
-    if name not in await _existing():
+    existing = await _existing()
+    if name not in existing:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
         )
-    return await _save(name, body, caller_user_id, 'update')
+    return await _save(request, name, body, caller_user_id, 'update', existing[name])
 
 
 @warm_runtime_admin_router.delete('/{name}', status_code=status.HTTP_204_NO_CONTENT)
 async def delete_warm_runtime(
+    request: Request,
     name: RuntimeName,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> Response:
@@ -399,6 +484,9 @@ async def delete_warm_runtime(
             await warm_runtime_admin_service.delete_config(name)
         except WarmRuntimeAdminError as exc:
             raise _to_http_error(exc) from exc
+        # runtime-api has deleted the spec: recorded here, so that it is
+        # recorded even when forgetting its access rule below fails.
+        await _audit(request, caller_user_id, SANDBOX_SPEC_DELETED, name, [])
         # Deleting a saved override can bring back the ConfigMap runtime of the same
         # name, which must keep its access rule.
         if name not in await _existing():
@@ -443,6 +531,7 @@ async def get_warm_runtime_access(
 
 @warm_runtime_admin_router.put('/{name}/access')
 async def update_warm_runtime_access(
+    request: Request,
     name: RuntimeName,
     body: WarmRuntimeAccessUpdate,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
@@ -461,10 +550,30 @@ async def update_warm_runtime_access(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 'Unknown organizations: ' + ', '.join(sorted(map(str, unknown))),
             )
+        previous = next(
+            (
+                rule
+                for rule in await sandbox_spec_access_store.list_rules(session)
+                if rule.sandbox_name == name
+            ),
+            None,
+        )
         await sandbox_spec_access_store.set_rule(
             session, name, body.is_private, org_ids
         )
         await session.commit()
+    changes = field_changes(
+        TARGET_SANDBOX_SPEC,
+        # A spec with no rule is public.
+        _access_values(previous.is_private, previous.org_ids)
+        if previous
+        else _access_values(False, ()),
+        _access_values(body.is_private, org_ids),
+    )
+    if changes:
+        await _audit(
+            request, caller_user_id, SANDBOX_SPEC_ACCESS_UPDATED, name, changes
+        )
     logger.info(
         'warm_runtimes:access_updated',
         extra={

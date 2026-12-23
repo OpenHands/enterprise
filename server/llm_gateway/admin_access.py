@@ -6,10 +6,11 @@ On SaaS every user is the admin of a personal org, so the feature must stay off 
 When on, an org owner or admin, signed in, or using an API key whose access level grants
 ``org:llm_gateway:admin``. Every other credential is refused, even an admin's:
 
-* a full-access API key, because each sandbox holds its owner's
-  (``OPENHANDS_API_KEY``, ``MCP_API_KEY``);
-* a key with any other access level;
-* a sandbox session key, or auth derived from a sandbox.
+* any sandbox credential: the agent token in ``OPENHANDS_API_KEY``, at whatever access
+  level its sandbox was started with (``org_admin`` included), and auth derived from
+  a sandbox. Refused by name, before the key check;
+* a full-access API key, because a sandbox can hold its owner's (``MCP_API_KEY``);
+* a key with any other access level.
 
 ``POST /api/keys`` mints a key that grants ``org:llm_gateway:admin`` only for a
 signed-in session, so a full-access key cannot obtain one either. So an agent can
@@ -30,6 +31,9 @@ def _credential(user_auth: UserAuth) -> str | None:
     """How the caller signed in, for the audit trail, or None if it may not administer."""
     if user_auth.get_auth_type() == AuthType.COOKIE:
         return 'session'
+    # An agent token can carry the org_admin level; refuse it whatever it carries.
+    if getattr(user_auth, 'sandbox_id', None) is not None:
+        return None
     key_id = getattr(user_auth, 'api_key_id', None)
     level = getattr(user_auth, 'api_key_token_role', None)
     # has_scope treats a key with no level as full access, so check the level first.
@@ -57,7 +61,7 @@ async def require_llm_gateway_admin(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
                 'The LLM gateway admin API needs a signed-in session or an API key '
-                'with the org_admin access level'
+                'with the org_admin access level; sandbox credentials are refused'
             ),
         )
     return f'user:{user_id} via {credential}'

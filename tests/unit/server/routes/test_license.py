@@ -118,7 +118,11 @@ async def test_status_is_disabled_while_enforcement_is_off(monkeypatch, signer, 
     assert body['reason'] is None
     assert body['type'] is None
     assert body['license_ends_at'] is None
-    assert body['features'] == {'sso': True, 'worklogs': True}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': True,
+        'factory_dashboards': True,
+    }
 
 
 async def test_status_for_a_license_that_never_expires(monkeypatch, signer):
@@ -247,7 +251,26 @@ async def test_status_reports_the_worklogs_feature(monkeypatch, signer):
 
     body = await _get_status(monkeypatch, service)
 
-    assert body['features'] == {'sso': False, 'worklogs': True}
+    assert body['features'] == {
+        'sso': False,
+        'worklogs': True,
+        'factory_dashboards': False,
+    }
+
+
+async def test_status_reports_the_factory_dashboards_feature(monkeypatch, signer):
+    service = _service(
+        signer, valid_payload(features={'sso': False, 'factory_dashboards': True})
+    )
+    await service.check_now()
+
+    body = await _get_status(monkeypatch, service)
+
+    assert body['features'] == {
+        'sso': False,
+        'worklogs': False,
+        'factory_dashboards': True,
+    }
 
 
 async def test_status_reports_the_sso_feature(monkeypatch, signer):
@@ -256,7 +279,11 @@ async def test_status_reports_the_sso_feature(monkeypatch, signer):
 
     body = await _get_status(monkeypatch, service)
 
-    assert body['features'] == {'sso': False, 'worklogs': False}
+    assert body['features'] == {
+        'sso': False,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
 
 
 async def test_status_allows_every_feature_while_enforcement_is_off(
@@ -266,7 +293,11 @@ async def test_status_allows_every_feature_while_enforcement_is_off(
         monkeypatch, _service(signer, None, enforcement_enabled=False)
     )
 
-    assert body['features'] == {'sso': True, 'worklogs': True}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': True,
+        'factory_dashboards': True,
+    }
 
 
 @pytest.fixture
@@ -444,6 +475,87 @@ async def test_only_a_super_admin_can_save_or_read_the_license(license_app):
     assert shown.status_code == 403
 
 
+@pytest.fixture
+def audit_log():
+    """What the license routes record in the audit log."""
+    with patch(
+        'server.routes.license.record_audit_event', new_callable=AsyncMock
+    ) as recorder:
+        yield recorder
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_saving_a_license_key_is_recorded_without_the_key(license_app, audit_log):
+    # Act
+    async with _client(license_app) as client:
+        saved = await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+    # Assert: an instance-wide event that names what was saved, never the key.
+    assert saved.status_code == 200
+    event = audit_log.await_args.kwargs
+    assert (event['action'], event['org_id'], event['user_id']) == (
+        'instance.license.saved',
+        None,
+        'user-1',
+    )
+    assert event['changes'] == [
+        {'field': 'kind', 'old': None, 'new': 'key'},
+        {'field': 'license_key'},
+    ]
+    assert 'ohe_lic_' not in str(audit_log.await_args)
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_replacing_a_key_with_an_offline_license_records_the_old_and_new_kind(
+    license_app, signer, audit_log
+):
+    # Arrange
+    offline_license = json.dumps(signer.sign(offline_payload()))
+    async with _client(license_app) as client:
+        await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+        # Act
+        saved = await client.put(
+            '/api/license', json={'offline_license': offline_license}
+        )
+
+    # Assert
+    assert saved.status_code == 200
+    assert audit_log.await_args.kwargs['changes'] == [
+        {'field': 'kind', 'old': 'key', 'new': 'offline'},
+        {'field': 'offline_license'},
+    ]
+    assert offline_license not in str(audit_log.await_args)
+
+
+@pytest.mark.usefixtures('super_admin')
+async def test_a_saved_license_that_cannot_be_read_does_not_block_a_new_one(
+    license_app, audit_log, monkeypatch
+):
+    # Arrange: the saved license cannot be read once, as when its encryption
+    # key has changed.
+    read_license = InstanceSettingsStore.get_license
+    failures = [RuntimeError('cannot decrypt')]
+
+    async def get_license():
+        if failures:
+            raise failures.pop()
+        return await read_license()
+
+    monkeypatch.setattr(InstanceSettingsStore, 'get_license', get_license)
+
+    # Act
+    async with _client(license_app) as client:
+        saved = await client.put('/api/license', json={'license_key': SAVED_KEY})
+
+    # Assert
+    assert saved.status_code == 200
+    assert _identity(saved.json())['kind'] == 'key'
+    audit_log.assert_awaited_once()
+    # No old kind: an empty one would read as an install with no license.
+    assert audit_log.await_args.kwargs['changes'] == [{'field': 'license_key'}]
+
+
 @pytest.mark.usefixtures('super_admin')
 @pytest.mark.parametrize(
     ('enforcement_enabled', 'state_without_a_license', 'state_with_a_license'),
@@ -552,7 +664,11 @@ async def test_the_license_lists_its_last_check_and_what_it_grants(
     assert body['last_check_succeeded'] is True
     assert body['type'] == 'trial'
     assert body['license_ends_at'].startswith('2026-11-11T12:00:00')
-    assert body['features'] == {'sso': True, 'worklogs': False}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
     assert body['limits'] == {
         'users': 10,
         'orgs': None,
@@ -606,7 +722,11 @@ async def test_a_failed_refresh_reports_the_failure_and_keeps_the_last_answer(
     assert response.status_code == 200
     assert body['last_check_succeeded'] is False
     assert body['last_checked_at'] is not None
-    assert body['features'] == {'sso': True, 'worklogs': False}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
 
 
 @pytest.mark.usefixtures('super_admin')
@@ -805,7 +925,11 @@ async def test_refresh_reports_a_check_the_database_could_not_save(
     assert body['last_checked_at'].startswith('2026-11-01T12:00:00')
     assert body['last_check_succeeded'] is True
     assert body['last_check_recorded'] is False
-    assert body['features'] == {'sso': True, 'worklogs': False}
+    assert body['features'] == {
+        'sso': True,
+        'worklogs': False,
+        'factory_dashboards': False,
+    }
 
 
 @pytest.mark.usefixtures('super_admin')

@@ -14,10 +14,20 @@ import SettingsService from "#/api/settings-service/settings-service.api";
 import OptionService from "#/api/option-service/option-service.api";
 import { MOCK_DEFAULT_USER_SETTINGS } from "#/mocks/handlers";
 import { server } from "#/mocks/node";
-import { OrganizationMember } from "#/types/org";
+import { Organization, OrganizationMember } from "#/types/org";
 import * as orgStore from "#/stores/selected-organization-store";
 import { organizationService } from "#/api/organization-service/organization-service.api";
-import { MOCK_ROLE_PERMISSIONS } from "#/mocks/org-handlers";
+import {
+  AuditEvent,
+  auditEventsService,
+  OrgSecretAuditSummary,
+} from "#/api/organization-service/audit-events.api";
+import {
+  MOCK_PERSONAL_ORG,
+  MOCK_ROLE_PERMISSIONS,
+  MOCK_TEAM_ORG_ACME,
+} from "#/mocks/org-handlers";
+import { createMockWebClientConfig } from "#/mocks/settings-handlers";
 
 const MOCK_SECRETS: CustomSecretWithoutValue[] = [
   {
@@ -1194,6 +1204,184 @@ describe("Organization-scoped secrets", () => {
     expect(
       screen.queryByTestId("oauth-tokens-section"),
     ).not.toBeInTheDocument();
+  });
+
+  describe("Audit log details", () => {
+    const auditEvent = (overrides: Partial<AuditEvent> = {}): AuditEvent => ({
+      event_id: "event-1",
+      occurred_at: "2026-12-01T20:41:00+00:00",
+      action: "org.secret.created",
+      category: "secret",
+      outcome: "success",
+      actor_type: "user",
+      actor_user_id: "1",
+      actor_email: "alice@acme.org",
+      actor_role: "admin",
+      auth_method: "session",
+      target_type: "org_secret",
+      target_id: ORG_SECRET.name,
+      target_name: ORG_SECRET.name,
+      changes: [],
+      metadata: {},
+      ip: "203.0.113.9",
+      user_agent: "Mozilla/5.0",
+      request_id: null,
+      source: "app",
+      ...overrides,
+    });
+
+    /** Signs the user in to `org` with `role`, the audit log on or off. */
+    const signIn = (
+      role: OrganizationMember["role"],
+      {
+        auditLog = true,
+        org = MOCK_TEAM_ORG_ACME,
+      }: { auditLog?: boolean; org?: Organization } = {},
+    ) => {
+      const config = createMockWebClientConfig({ app_mode: "saas" });
+      config.feature_flags.enable_audit_log = auditLog;
+      vi.spyOn(OptionService, "getConfig").mockResolvedValue(config);
+      orgStore.useSelectedOrganizationStore.setState({
+        organizationId: org.id,
+      });
+      vi.spyOn(organizationService, "getOrganizations").mockResolvedValue({
+        items: [org],
+        currentOrgId: org.id,
+      });
+      vi.spyOn(organizationService, "getMe").mockResolvedValue(
+        createMockUser({ role, org_id: org.id }),
+      );
+    };
+
+    const serveAuditSummaries = (summaries: OrgSecretAuditSummary[]) =>
+      vi
+        .spyOn(auditEventsService, "listSecretSummaries")
+        .mockResolvedValue(summaries);
+
+    it("should show who created an org secret and who changed it last", async () => {
+      // Arrange
+      signIn("admin");
+      mockPersonalAndOrgSecrets();
+      serveAuditSummaries([
+        {
+          name: ORG_SECRET.name,
+          created: auditEvent(),
+          last_changed: auditEvent({
+            action: "org.secret.value_replaced",
+            actor_email: "bob@acme.org",
+          }),
+        },
+      ]);
+
+      // Act
+      renderSecretsSettings();
+
+      // Assert
+      const orgSection = await screen.findByTestId("org-secrets-section");
+      expect(
+        await within(orgSection).findByText("alice@acme.org"),
+      ).toBeInTheDocument();
+      expect(within(orgSection).getByText("bob@acme.org")).toBeInTheDocument();
+      expect(orgSection).toHaveTextContent(
+        "AUDIT_LOG$ACTION_ORG_SECRET_VALUE_REPLACED",
+      );
+    });
+
+    it("should say the creator is unknown when the audit log no longer has the creation", async () => {
+      // Arrange
+      signIn("admin");
+      mockPersonalAndOrgSecrets();
+      serveAuditSummaries([
+        {
+          name: ORG_SECRET.name,
+          created: null,
+          last_changed: auditEvent({
+            action: "org.secret.updated",
+            actor_email: "bob@acme.org",
+          }),
+        },
+      ]);
+
+      // Act
+      renderSecretsSettings();
+
+      // Assert
+      const orgSection = await screen.findByTestId("org-secrets-section");
+      expect(
+        await within(orgSection).findByText("bob@acme.org"),
+      ).toBeInTheDocument();
+      expect(within(orgSection).getAllByText("COMMON$UNKNOWN")).toHaveLength(1);
+    });
+
+    it("should say both are unknown for an org secret the audit log has nothing on", async () => {
+      // Arrange
+      signIn("admin");
+      mockPersonalAndOrgSecrets();
+      serveAuditSummaries([]);
+
+      // Act
+      renderSecretsSettings();
+
+      // Assert
+      const orgSection = await screen.findByTestId("org-secrets-section");
+      expect(
+        await within(orgSection).findAllByText("COMMON$UNKNOWN"),
+      ).toHaveLength(2);
+    });
+
+    it("should link an org secret to its history in the audit log", async () => {
+      // Arrange
+      signIn("admin");
+      mockPersonalAndOrgSecrets();
+      serveAuditSummaries([]);
+
+      // Act
+      renderSecretsSettings();
+
+      // Assert
+      const orgSection = await screen.findByTestId("org-secrets-section");
+      expect(
+        await within(orgSection).findByTestId("view-secret-history-link"),
+      ).toHaveAttribute(
+        "href",
+        "/settings/audit-log?secret_history=Org_Shared_Secret",
+      );
+    });
+
+    it.each([
+      ["a member", "member", {}],
+      ["an admin while the audit log is off", "admin", { auditLog: false }],
+      [
+        "the owner of a personal workspace",
+        "owner",
+        { org: MOCK_PERSONAL_ORG },
+      ],
+    ] as const)(
+      "should not show audit log details to %s",
+      async (_, role, options) => {
+        // Arrange
+        signIn(role, options);
+        mockPersonalAndOrgSecrets();
+        const listSummariesSpy = serveAuditSummaries([]);
+
+        // Act
+        renderSecretsSettings();
+
+        // Assert
+        const [orgItem] = await getOrgSecretItems();
+        await waitFor(() => {
+          expect(organizationService.getMe).toHaveBeenCalled();
+          expect(organizationService.getOrganizations).toHaveBeenCalled();
+        });
+        expect(
+          within(orgItem).queryByTestId("view-secret-history-link"),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.queryByText("AUDIT_LOG$CREATED_BY"),
+        ).not.toBeInTheDocument();
+        expect(listSummariesSpy).not.toHaveBeenCalled();
+      },
+    );
   });
 });
 

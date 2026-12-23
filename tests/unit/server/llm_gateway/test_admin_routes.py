@@ -286,7 +286,7 @@ async def test_a_key_for_a_non_member_is_refused_before_it_reaches_the_gateway(
     )
     assert response.status_code == 422
     assert response.json()['detail'] == (
-        'the member cannot hold a gateway key: not_a_member'
+        f'user {outsider.id} is not a member of org {configured.id}'
     )
     assert gateway_keys_seen == []
     assert _credentials(session_maker, configured.id) == []

@@ -1,15 +1,19 @@
 """LLM gateway administration, shared by the admin API and the operator CLI.
 
 Every write takes the actor who made it. The store records it as ``updated_by`` and
-in the audit log. The admin API checks every configuration and key against the
-gateway before saving it; the CLI does not call the gateway.
+in the audit log. Every refusal, the store's included, is a ``GatewayAdminError``.
+The admin API checks every configuration and key against the gateway before saving
+it; the CLI does not call the gateway.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from uuid import UUID, uuid4
 
 from server.customer_gateway.config import env_flag
 from server.llm_gateway.contract import (
+    CustomerGatewayDenied,
     GatewayClient,
     GatewayConfigError,
     ProbeResult,
@@ -34,6 +38,26 @@ class GatewayCheckFailed(GatewayAdminError):
 
 def _allow_http() -> bool:
     return env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
+
+
+# The store's refusals on the admin writes, as messages for the admin.
+_DENIALS = {
+    'not_a_member': 'user {user_id} is not a member of org {org_id}',
+    'service_account': 'user {user_id} is a service account; only people get keys',
+    'user_inactive': 'user {user_id} is disabled or pending deletion',
+    'no_credential': 'user {user_id} has no key in org {org_id}; set one first',
+}
+
+
+@contextmanager
+def _store_refusals(org_id: UUID, user_id: UUID) -> Iterator[None]:
+    try:
+        yield
+    except CustomerGatewayDenied as exc:
+        if exc.reason not in _DENIALS:
+            raise
+        message = _DENIALS[exc.reason].format(user_id=user_id, org_id=org_id)
+        raise GatewayAdminError(message) from exc
 
 
 def _parse(raw: Any) -> OpenAICompatibleConfig:
@@ -118,15 +142,20 @@ async def set_member_key(
     its ``last_validated_at`` is set.
     """
     aliases = [m.strip() for m in models]
-    if not aliases or any(not m for m in aliases):
+    if not aliases:
+        raise GatewayAdminError('models is empty; give at least one catalog alias')
+    if any(not m for m in aliases):
         raise GatewayAdminError(
             f'models {models!r} has an empty entry; '
             'give a list of non-empty catalog aliases'
         )
-    if not key.strip():
+    # A key pasted with a trailing newline would otherwise be sent to the gateway as is.
+    key = key.strip()
+    if not key:
         raise GatewayAdminError('the key is empty')
     # Before the gateway call, so a key for someone who may not hold one never leaves.
-    await CustomerGatewayStore.require_key_holder(org_id, user_id)
+    with _store_refusals(org_id, user_id):
+        await CustomerGatewayStore.require_key_holder(org_id, user_id)
     # The catalogue check and the credential write are separate transactions, so a
     # concurrent catalogue edit can leave a granted alias that no longer exists. That
     # is harmless: the relay checks the alias against the catalogue on every call.
@@ -149,18 +178,20 @@ async def set_member_key(
         result = await gateway.check_credential(key)
         if not result.ok:
             raise GatewayCheckFailed(result)
-    return await CustomerGatewayStore.set_member_credential(
-        org_id, user_id, key, aliases, actor, validated=check_with_gateway
-    )
+    with _store_refusals(org_id, user_id):
+        return await CustomerGatewayStore.set_member_credential(
+            org_id, user_id, key, aliases, actor, validated=check_with_gateway
+        )
 
 
 async def set_member_enabled(
     org_id: UUID, user_id: UUID, enabled: bool, *, actor: str
 ) -> int:
     """Disabling revokes the member's outstanding inference tokens. Returns the policy version."""
-    return await CustomerGatewayStore.set_member_enabled(
-        org_id, user_id, enabled, actor
-    )
+    with _store_refusals(org_id, user_id):
+        return await CustomerGatewayStore.set_member_enabled(
+            org_id, user_id, enabled, actor
+        )
 
 
 async def member_status(org_id: UUID) -> list[dict[str, Any]]:

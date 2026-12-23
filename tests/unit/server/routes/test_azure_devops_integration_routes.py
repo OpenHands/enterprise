@@ -1,5 +1,6 @@
 import base64
 from datetime import datetime, timezone
+from functools import partial
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
@@ -311,7 +312,7 @@ async def test_reinstall_azure_devops_webhook_replaces_existing_hooks(monkeypatc
     )
 
     response = await azure_devops.reinstall_azure_devops_webhook(
-        user_id='user-id', organization='alonaking'
+        request=MagicMock(), user_id='user-id', organization='alonaking'
     )
 
     assert response.success is True
@@ -353,7 +354,7 @@ async def test_reinstall_azure_devops_webhook_requires_configured_secret(monkeyp
 
     with pytest.raises(HTTPException) as exc_info:
         await azure_devops.reinstall_azure_devops_webhook(
-            user_id='user-id', organization='alonaking'
+            request=MagicMock(), user_id='user-id', organization='alonaking'
         )
 
     assert exc_info.value.status_code == 503
@@ -686,7 +687,7 @@ async def test_reinstall_creates_new_hooks_before_deleting_old_ones(monkeypatch)
     _use_service(monkeypatch, service)
 
     response = await azure_devops.reinstall_azure_devops_webhook(
-        user_id='user-id', organization='alonaking'
+        request=MagicMock(), user_id='user-id', organization='alonaking'
     )
 
     assert response.success is True
@@ -706,7 +707,7 @@ async def test_reinstall_keeps_existing_hooks_when_azure_rejects_create(monkeypa
 
     with pytest.raises(HTTPException) as exc_info:
         await azure_devops.reinstall_azure_devops_webhook(
-            user_id='user-id', organization='alonaking'
+            request=MagicMock(), user_id='user-id', organization='alonaking'
         )
 
     assert exc_info.value.status_code == 502
@@ -725,7 +726,7 @@ async def test_reinstall_rolls_back_new_hook_when_second_create_fails(monkeypatc
 
     with pytest.raises(HTTPException) as exc_info:
         await azure_devops.reinstall_azure_devops_webhook(
-            user_id='user-id', organization='alonaking'
+            request=MagicMock(), user_id='user-id', organization='alonaking'
         )
 
     assert exc_info.value.status_code == 502
@@ -739,7 +740,7 @@ async def test_reinstall_succeeds_when_old_hook_cleanup_fails(monkeypatch):
     _use_service(monkeypatch, service)
 
     response = await azure_devops.reinstall_azure_devops_webhook(
-        user_id='user-id', organization='alonaking'
+        request=MagicMock(), user_id='user-id', organization='alonaking'
     )
 
     assert response.success is True
@@ -754,7 +755,7 @@ async def test_reinstall_adds_automation_hooks_when_events_are_forwarded(monkeyp
     _use_service(monkeypatch, service)
 
     response = await azure_devops.reinstall_azure_devops_webhook(
-        user_id='user-id', organization='alonaking'
+        request=MagicMock(), user_id='user-id', organization='alonaking'
     )
 
     assert response.success is True
@@ -776,7 +777,7 @@ async def test_reinstall_replaces_automation_hooks_after_creating_new_ones(
     _use_service(monkeypatch, service)
 
     await azure_devops.reinstall_azure_devops_webhook(
-        user_id='user-id', organization='alonaking'
+        request=MagicMock(), user_id='user-id', organization='alonaking'
     )
 
     assert set(service.hooks) == {'new-pr', 'new-wi', *_automation_hooks('new')}
@@ -797,7 +798,7 @@ async def test_reinstall_rolls_back_every_new_hook_when_an_automation_hook_fails
 
     with pytest.raises(HTTPException) as exc_info:
         await azure_devops.reinstall_azure_devops_webhook(
-            user_id='user-id', organization='alonaking'
+            request=MagicMock(), user_id='user-id', organization='alonaking'
         )
 
     assert exc_info.value.status_code == 502
@@ -814,7 +815,7 @@ async def test_reinstall_removes_automation_hooks_when_events_are_not_forwarded(
     _use_service(monkeypatch, service)
 
     response = await azure_devops.reinstall_azure_devops_webhook(
-        user_id='user-id', organization='alonaking'
+        request=MagicMock(), user_id='user-id', organization='alonaking'
     )
 
     assert set(service.hooks) == {'new-pr', 'new-wi'}
@@ -861,7 +862,7 @@ async def test_uninstall_deletes_automation_hooks(monkeypatch):
     _use_service(monkeypatch, service)
 
     response = await azure_devops.uninstall_azure_devops_webhook(
-        user_id='user-id', organization='alonaking'
+        request=MagicMock(), user_id='user-id', organization='alonaking'
     )
 
     assert service.hooks == {}
@@ -902,7 +903,7 @@ async def test_uninstall_reports_azure_error_message(monkeypatch):
 
     with pytest.raises(HTTPException) as exc_info:
         await azure_devops.uninstall_azure_devops_webhook(
-            user_id='user-id', organization='alonaking'
+            request=MagicMock(), user_id='user-id', organization='alonaking'
         )
 
     assert exc_info.value.status_code == 502
@@ -939,8 +940,8 @@ async def test_organizations_list_uses_membership_not_configured_default(
     'operation',
     [
         azure_devops.get_azure_devops_resources,
-        azure_devops.reinstall_azure_devops_webhook,
-        azure_devops.uninstall_azure_devops_webhook,
+        partial(azure_devops.reinstall_azure_devops_webhook, MagicMock()),
+        partial(azure_devops.uninstall_azure_devops_webhook, MagicMock()),
     ],
 )
 @pytest.mark.parametrize('requested,expected', [(' alpha ', 'Alpha'), ('BETA', 'Beta')])
@@ -958,8 +959,8 @@ async def test_operations_use_explicit_canonical_organization(
     'operation',
     [
         azure_devops.get_azure_devops_resources,
-        azure_devops.reinstall_azure_devops_webhook,
-        azure_devops.uninstall_azure_devops_webhook,
+        partial(azure_devops.reinstall_azure_devops_webhook, MagicMock()),
+        partial(azure_devops.uninstall_azure_devops_webhook, MagicMock()),
     ],
 )
 @pytest.mark.parametrize(
@@ -987,8 +988,8 @@ async def test_inaccessible_organization_never_reads_or_changes_hooks(
     'operation',
     [
         azure_devops.get_azure_devops_resources,
-        azure_devops.reinstall_azure_devops_webhook,
-        azure_devops.uninstall_azure_devops_webhook,
+        partial(azure_devops.reinstall_azure_devops_webhook, MagicMock()),
+        partial(azure_devops.uninstall_azure_devops_webhook, MagicMock()),
     ],
 )
 async def test_membership_failure_blocks_hook_operations(
@@ -1200,7 +1201,7 @@ async def test_reinstall_records_who_installed_the_hooks_and_when(
     _use_service(monkeypatch, _InMemoryAzureOrg())
 
     await azure_devops.reinstall_azure_devops_webhook(
-        user_id='owner-id', organization='alonaking'
+        request=MagicMock(), user_id='owner-id', organization='alonaking'
     )
 
     record = webhook_store.rows['alonaking']
@@ -1224,7 +1225,7 @@ async def test_uninstall_deletes_the_install_record(monkeypatch, webhook_store):
     )
 
     await azure_devops.uninstall_azure_devops_webhook(
-        user_id='owner-id', organization='alonaking'
+        request=MagicMock(), user_id='owner-id', organization='alonaking'
     )
 
     assert webhook_store.rows == {}

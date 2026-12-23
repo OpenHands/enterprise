@@ -827,6 +827,7 @@ _SETTINGS_UPDATE_IGNORED_FIELDS = frozenset(
         'active_agent_profile_secret_refs',
         'active_agent_profile_sandbox_spec_id',
         'active_agent_profile_sandbox_grouping_strategy',
+        'active_agent_profile_sandbox_permission_level',
         'org_user_managed_mcp_server_names',
         'org_verification_requirement',
     ]
@@ -920,6 +921,11 @@ class Settings(BaseModel):
     active_agent_profile_sandbox_grouping_strategy: SandboxGroupingStrategy | None = (
         None
     )
+    # The launched profile's sandbox permission level
+    # (``AgentProfile.sandbox_permission_level``), from the same snapshot: the
+    # access level of the credentials the new sandbox holds. None means the
+    # profile has not chosen, which is full access. Same non-persisted contract.
+    active_agent_profile_sandbox_permission_level: str | None = None
     # Organization MCP server listings (OHE-3091) merged into the launch view's
     # ``mcp_config`` that each member connects to with a personal secret
     # (``managed_by='user'``). Conversation-start drops the ones whose

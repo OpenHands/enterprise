@@ -75,6 +75,11 @@ class InstanceSettings(Base):
     # them, as a Super Admin saved it. NULL is the default. See
     # ``storage.instance_settings_store``.
     audit_log_retention_days: Mapped[int | None] = mapped_column(nullable=True)
+    # The issue label, and with ``@`` the mention, that starts the resolver.
+    # A Super Admin saves it. ``OH_RESOLVER_LABEL`` sets it at boot only while
+    # none is saved. NULL is the default. See
+    # ``storage.instance_settings_store``.
+    resolver_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

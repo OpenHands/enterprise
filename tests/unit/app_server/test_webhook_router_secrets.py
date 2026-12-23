@@ -5,9 +5,12 @@ The user context is a stub: resolving a real one needs the SaaS auth stack,
 and what is under test here is which lookup a token's payload routes to.
 """
 
+import logging
+from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import jwt
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
@@ -183,3 +186,126 @@ def test_lookup_token_without_an_audience_is_rejected():
     )
 
     assert _get_with_token(token).status_code == 401
+
+
+UNAUTHORIZED_LOG = 'webhooks:secret_lookup_unauthorized'
+
+
+def _unauthorized_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage() == UNAUTHORIZED_LOG]
+
+
+def _logged_reason(caplog: pytest.LogCaptureFixture) -> logging.LogRecord:
+    (record,) = _unauthorized_logs(caplog)
+    return record
+
+
+@pytest.fixture
+def capture_logs(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.INFO)
+    return caplog
+
+
+def test_missing_access_token_logs_its_reason(capture_logs):
+    _get(None)
+
+    assert _logged_reason(capture_logs).reason == 'missing_access_token'
+
+
+def test_malformed_access_token_logs_its_reason(capture_logs):
+    _get_with_token('not-a-jwt')
+
+    record = _logged_reason(capture_logs)
+    assert record.reason == 'malformed_or_unknown_key'
+    assert record.error == 'Invalid JWT token format'
+    assert 'not-a-jwt' not in capture_logs.text
+
+
+def test_token_signed_by_a_rotated_out_key_logs_its_reason(capture_logs):
+    retired = JwtService([EncryptionKey(key=SecretStr('b' * 32))])
+    token = retired.create_jws_token(
+        payload={'user_id': 'user-1', 'provider_type': 'github'},
+        audience=JwtAudience.SECRET_LOOKUP,
+    )
+
+    _get_with_token(token)
+
+    record = _logged_reason(capture_logs)
+    assert record.reason == 'malformed_or_unknown_key'
+    assert record.error == 'JWT token has an unknown key ID'
+    assert token not in capture_logs.text
+
+
+def test_an_expired_token_logs_that_it_expired(capture_logs):
+    token = JWT_SERVICE.create_jws_token(
+        payload={'user_id': 'user-1', 'provider_type': 'github'},
+        audience=JwtAudience.SECRET_LOOKUP,
+        expires_in=timedelta(seconds=-60),
+    )
+
+    _get_with_token(token)
+
+    record = _logged_reason(capture_logs)
+    assert record.reason == 'verification_failed'
+    assert record.token_expired is True
+    assert record.token_audience == JwtAudience.SECRET_LOOKUP.value
+    assert token not in capture_logs.text
+
+
+def test_a_token_without_an_audience_logs_that_it_has_none(capture_logs):
+    key_id = JWT_SERVICE.default_key_id
+    secret = JWT_SERVICE.get_key(key_id).key.get_secret_value()
+    token = jwt.encode(
+        {'user_id': 'user-1', 'provider_type': 'github', 'iat': 1},
+        secret,
+        algorithm='HS256',
+        headers={'kid': key_id},
+    )
+
+    _get_with_token(token)
+
+    record = _logged_reason(capture_logs)
+    assert record.reason == 'verification_failed'
+    assert record.token_audience is None
+    assert record.token_expired is None
+    assert record.token_age_seconds > 0
+    assert token not in capture_logs.text
+
+
+def test_a_token_for_another_audience_logs_which_one(capture_logs):
+    cookie = JWT_SERVICE.create_jws_token(
+        {'user_id': 'user-1', 'provider_type': 'github'},
+        audience=JwtAudience.SESSION,
+    )
+
+    _get_with_token(cookie)
+
+    record = _logged_reason(capture_logs)
+    assert record.reason == 'verification_failed'
+    assert record.token_audience == JwtAudience.SESSION.value
+    assert 'user-1' not in capture_logs.text
+
+
+def test_an_expired_user_session_logs_its_reason(capture_logs):
+    _get(
+        {'user_id': 'user-1', 'provider_type': 'github'},
+        _ExpiredSessionUserContext(),
+    )
+
+    record = _logged_reason(capture_logs)
+    assert record.reason == 'session_expired'
+    assert record.user_id == 'user-1'
+
+
+def test_a_custom_secret_reference_without_an_org_logs_its_reason(capture_logs):
+    _get({'user_id': 'user-1', 'secret_name': 'MY_SECRET'})
+
+    record = _logged_reason(capture_logs)
+    assert record.reason == 'claims_need_org_reference'
+    assert record.user_id == 'user-1'
+
+
+def test_a_successful_lookup_logs_no_unauthorized_reason(capture_logs):
+    assert _get({'user_id': 'user-1', 'provider_type': 'github'}).status_code == 200
+
+    assert _unauthorized_logs(capture_logs) == []

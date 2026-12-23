@@ -1,5 +1,6 @@
-"""The operator CLI is a client of the admin service: same commands and output, a
-notice pointing to the API on stderr, and the service's refusals as its exit message."""
+"""The operator CLI is a client of the admin service: same commands and output,
+nothing on stderr, and the service's refusals, the store's included, as its exit
+message."""
 
 import io
 import json
@@ -134,6 +135,27 @@ async def test_refused_key_exits_with_the_reason_and_saves_nothing(
             ]
         )
     assert _credential(session_maker, gateway_org.id, gateway_org.member) is None
+
+
+@pytest.mark.parametrize(
+    'command, problem',
+    [
+        (['set-key', '--models', 'alias-a'], 'is not a member of org'),
+        (['disable'], 'has no key in org'),
+    ],
+    ids=['set-key-for-an-outsider', 'disable-without-a-key'],
+)
+async def test_a_refusal_by_the_store_exits_with_the_reason(
+    run, gateway_org, config_file, create_user, monkeypatch, command, problem
+):
+    org = str(gateway_org.id)
+    await run(
+        'set-org', '--org', org, '--gateway-id', 'gw-1', '--profile-file', config_file
+    )
+    user = str(create_user().id if command[0] == 'set-key' else gateway_org.member)
+    monkeypatch.setattr(cli.sys, 'stdin', io.StringIO('sk-member-0123456789\n'))
+    with pytest.raises(SystemExit, match=f'^user {user} {problem}'):
+        await cli.main([command[0], '--org', org, '--user', user, *command[1:]])
 
 
 async def test_invalid_config_exits_with_the_reason_and_saves_nothing(

@@ -2,21 +2,32 @@
 
 Nobody while CUSTOMER_GATEWAY_ENABLED is off: every caller gets 404. When it is on,
 org owners and admins, signed in or with an ``org_admin`` API key. Refused even for
-an admin: a full-access key (every sandbox holds its owner's), a key with another
-access level, a sandbox session key and auth derived from a sandbox. Neither of the
-last can mint an ``org_admin`` key through ``POST /api/keys`` instead. API keys go
-through the real bearer path: ``SaasUserAuth``, ``ApiKeyStore`` and access levels.
+an admin: a sandbox's agent token at any level (``org_admin`` included), auth
+derived from a sandbox, a full-access key (a sandbox can hold its owner's) and a key
+with another access level. What a sandbox holds cannot mint an ``org_admin`` key
+through ``POST /api/keys`` instead. Keys and agent tokens go through the real bearer
+path: ``SaasUserAuth``, ``ApiKeyStore``, the agent token checks and access levels.
 """
 
+import contextlib
+from unittest.mock import patch
 from uuid import UUID
 
 import httpx
 import pytest
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import SecretStr
 from sqlalchemy import select
 
-from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
+from openhands.app_server.sandbox.sandbox_jwt import mint_agent_token
+from openhands.app_server.sandbox.sandbox_models import (
+    SandboxInfo,
+    SandboxRecord,
+    SandboxStatus,
+)
+from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
+from openhands.app_server.user_auth.user_auth import AuthType
 from server.auth.auth_error import AuthError
 from server.auth.saas_user_auth import SaasUserAuth
 from server.llm_gateway import admin_service
@@ -27,6 +38,7 @@ from storage.api_key import ApiKey
 from storage.gateway_config import StoredGatewayConfig
 from storage.org_member import OrgMember
 from storage.role import Role
+from tests.jwt_support import make_jwt_service
 from tests.unit.server.llm_gateway.conftest import (
     GATEWAY_CONFIG,
     api_key,
@@ -34,6 +46,8 @@ from tests.unit.server.llm_gateway.conftest import (
 )
 
 ROUTE = '/api/organizations/{org_id}/llm-gateway'
+AGENT_SANDBOX_ID = 'sbx-agent'
+AGENT_SESSION_KEY = 'session-key-1'
 
 
 def _app(preset_auth: SaasUserAuth | None = None) -> FastAPI:
@@ -155,9 +169,73 @@ async def test_an_admins_key_with_another_level_is_refused(org, session_maker, l
     assert _saved_by(session_maker, org.id) is None
 
 
-async def test_a_sandbox_session_key_is_refused(org, session_maker):
-    response = await _put(org, {'X-Session-API-Key': 'sandbox-session-key-0123'})
-    assert response.status_code == 401
+@contextlib.contextmanager
+def _running_sandbox(org, level):
+    """The row of an admin's running sandbox, for the real agent token checks."""
+    record = SandboxRecord(
+        id=AGENT_SANDBOX_ID,
+        created_by_user_id=str(org.admin),
+        credential_org_id=org.id,
+        sandbox_permission_level=level,
+        session_api_key_hash=hash_session_api_key(AGENT_SESSION_KEY),
+    )
+
+    class _Sandboxes:
+        async def get_sandbox_record(self, sandbox_id):
+            return record if sandbox_id == record.id else None
+
+    @contextlib.asynccontextmanager
+    async def sandboxes(state, request=None):
+        yield _Sandboxes()
+
+    @contextlib.asynccontextmanager
+    async def jwt(state, request=None):
+        yield make_jwt_service()
+
+    with (
+        patch(
+            'openhands.app_server.sandbox.session_auth.get_sandbox_service', sandboxes
+        ),
+        patch('openhands.app_server.sandbox.session_auth.get_jwt_service', jwt),
+    ):
+        yield mint_agent_token(
+            make_jwt_service(),
+            sandbox_id=AGENT_SANDBOX_ID,
+            user_id=str(org.admin),
+            org_id=str(org.id),
+            level=level,
+            session_api_key=AGENT_SESSION_KEY,
+        )
+
+
+@pytest.mark.parametrize('header', ['Authorization', 'X-Session-API-Key'])
+@pytest.mark.parametrize('level', [None, 'org_admin'], ids=['full-access', 'org_admin'])
+async def test_an_admins_agent_token_is_refused_at_any_level(
+    org, session_maker, level, header
+):
+    """The OPENHANDS_API_KEY of a sandbox: an agent token at its sandbox's level."""
+    with _running_sandbox(org, level) as token:
+        value = f'Bearer {token}' if header == 'Authorization' else token
+        response = await _put(org, {header: value})
+    assert response.status_code == 403, response.text
+    assert 'sandbox credentials are refused' in response.json()['detail']
+    assert _saved_by(session_maker, org.id) is None
+
+
+async def test_an_agent_token_is_refused_even_with_a_key_id(org, session_maker):
+    """Refused for being a sandbox's, not for lacking the key id an org_admin key has."""
+    agent_token = SaasUserAuth(
+        user_id=str(org.admin),
+        refresh_token=SecretStr(''),
+        auth_type=AuthType.BEARER,
+        api_key_org_id=org.id,
+        api_key_id=1,
+        sandbox_id=AGENT_SANDBOX_ID,
+        api_key_token_role='org_admin',
+        _active_user_validated=True,
+    )
+    response = await _put(org, preset_auth=agent_token)
+    assert response.status_code == 403, response.text
     assert _saved_by(session_maker, org.id) is None
 
 
@@ -175,8 +253,12 @@ async def _sandbox_auth(org):
 
 
 async def test_auth_derived_from_an_admins_sandbox_is_refused(org, session_maker):
-    response = await _put(org, preset_auth=await _sandbox_auth(org))
+    auth = await _sandbox_auth(org)
+    # Refused by name, like the agent token, not only for carrying no key.
+    assert auth.sandbox_id == 'sandbox-1'
+    response = await _put(org, preset_auth=auth)
     assert response.status_code == 403
+    assert 'sandbox credentials are refused' in response.json()['detail']
     assert _saved_by(session_maker, org.id) is None
 
 
@@ -199,6 +281,16 @@ async def test_what_a_sandbox_holds_cannot_mint_an_org_admin_key(
         response = await _mint(org, 'org_admin', header)
     assert response.status_code == 403, response.text
     assert 'signed-in session' in response.json()['detail']
+    assert _minted(session_maker, org.admin) == []
+
+
+@pytest.mark.parametrize('level', [None, 'org_admin'], ids=['full-access', 'org_admin'])
+async def test_an_agent_token_cannot_mint_an_org_admin_key(org, session_maker, level):
+    """At full access the mint needs a signed-in session; at org_admin the level
+    does not reach POST /api/keys. Either way, nothing is minted."""
+    with _running_sandbox(org, level) as token:
+        response = await _mint(org, 'org_admin', {'Authorization': f'Bearer {token}'})
+    assert response.status_code == 403, response.text
     assert _minted(session_maker, org.admin) == []
 
 
