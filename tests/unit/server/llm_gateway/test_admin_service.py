@@ -135,7 +135,12 @@ async def test_refuses_a_key_without_saving(
 
 async def test_saves_the_key_without_surrounding_whitespace(configured, session_maker):
     await admin_service.set_member_key(
-        configured.id, configured.member, f' {KEY}\n', ['alias-a'], actor=ACTOR
+        configured.id,
+        configured.member,
+        f' {KEY}\n',
+        ['alias-a'],
+        actor=ACTOR,
+        check_with_gateway=False,
     )
     row = _credential_row(session_maker, configured.id, configured.member)
     assert row.fingerprint == fingerprint(KEY)
@@ -164,7 +169,12 @@ async def test_refuses_a_key_the_store_refuses_without_saving(
         _set_user(session_maker, user_id, **change)
     with pytest.raises(GatewayAdminError, match=f'^user {user_id} {problem}'):
         await admin_service.set_member_key(
-            configured.id, user_id, KEY, ['alias-a'], actor=ACTOR
+            configured.id,
+            user_id,
+            KEY,
+            ['alias-a'],
+            actor=ACTOR,
+            check_with_gateway=False,
         )
     assert _credential_row(session_maker, configured.id, user_id) is None
 

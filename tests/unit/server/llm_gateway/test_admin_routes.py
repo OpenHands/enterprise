@@ -264,7 +264,7 @@ async def test_a_key_needs_a_gateway_first(org, admin, session_maker):
     [
         ('  ', ['alias-a'], 'the key is empty'),
         (GATEWAY_KEY, ['alias-z'], 'models has aliases not in the org catalog'),
-        (GATEWAY_KEY, [], 'has an empty entry'),
+        (GATEWAY_KEY, [], 'models is empty'),
     ],
     ids=['empty-key', 'unknown-alias', 'no-models'],
 )

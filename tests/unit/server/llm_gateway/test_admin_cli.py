@@ -149,9 +149,7 @@ async def test_a_refusal_by_the_store_exits_with_the_reason(
     run, gateway_org, config_file, create_user, monkeypatch, command, problem
 ):
     org = str(gateway_org.id)
-    await run(
-        'set-org', '--org', org, '--gateway-id', 'gw-1', '--profile-file', config_file
-    )
+    await run('set-org', '--org', org, '--profile-file', config_file)
     user = str(create_user().id if command[0] == 'set-key' else gateway_org.member)
     monkeypatch.setattr(cli.sys, 'stdin', io.StringIO('sk-member-0123456789\n'))
     with pytest.raises(SystemExit, match=f'^user {user} {problem}'):
