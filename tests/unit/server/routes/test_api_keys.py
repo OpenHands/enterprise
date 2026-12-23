@@ -40,6 +40,11 @@ from storage.saas_settings_store import (
 )
 from storage.user import User
 
+# The create route refuses some access levels to API-key callers.
+SIGNED_IN = SaasUserAuth(
+    user_id='signed-in', refresh_token=SecretStr(''), auth_type=AuthType.COOKIE
+)
+
 
 class TestVerifyByorKeyInLitellm:
     """Test the verify_byor_key_in_litellm function."""
@@ -1727,6 +1732,7 @@ class TestCreateApiKeyRoute:
                 key_data=ApiKeyCreate(name='AllOrgs', org_id=None),
                 user_id=str(uuid.uuid4()),
                 effective_org_id=uuid.uuid4(),
+                user_auth=SIGNED_IN,
             )
 
         assert captured['org_id'] is None
@@ -1786,6 +1792,7 @@ class TestCreateApiKeyRoute:
                 key_data=ApiKeyCreate(name='Bound'),  # no org_id
                 user_id=str(uuid.uuid4()),
                 effective_org_id=effective_org,
+                user_auth=SIGNED_IN,
             )
 
         # Route forwards the effective org to the store, and disables the
@@ -1829,6 +1836,7 @@ class TestCreateApiKeyRoute:
                 ),
                 user_id=str(uuid.uuid4()),
                 effective_org_id=uuid.uuid4(),
+                user_auth=SIGNED_IN,
             )
 
         # Assert
@@ -1857,6 +1865,7 @@ class TestCreateApiKeyRoute:
                 key_data=ApiKeyCreate(name='Legacy', org_id=None, token_role=requested),
                 user_id=str(uuid.uuid4()),
                 effective_org_id=uuid.uuid4(),
+                user_auth=SIGNED_IN,
             )
 
         # Assert
@@ -1891,6 +1900,7 @@ class TestCreateApiKeyRoute:
                     ),
                     user_id=str(uuid.uuid4()),
                     effective_org_id=uuid.uuid4(),
+                    user_auth=SIGNED_IN,
                 )
 
         # Assert

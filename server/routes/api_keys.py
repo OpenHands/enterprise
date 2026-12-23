@@ -16,13 +16,18 @@ from openhands.app_server.user_auth import (
     get_user_id,
     reject_service_account,
 )
-from openhands.app_server.user_auth.user_auth import AuthType
+from openhands.app_server.user_auth.user_auth import AuthType, UserAuth
 from openhands.app_server.user_auth.user_auth import (
     get_for_sandbox as get_user_auth_for_sandbox,
 )
 from openhands.app_server.utils import customer_gateway_hooks
 from openhands.app_server.utils.logger import openhands_logger as logger
-from server.auth.access_levels import ACCESS_LEVELS, FULL_ACCESS
+from server.auth.access_levels import (
+    ACCESS_LEVELS,
+    FULL_ACCESS,
+    LLM_GATEWAY_ADMIN,
+    has_scope,
+)
 from server.auth.authorization import (
     get_user_org_role,
     get_user_super_role,
@@ -362,6 +367,7 @@ async def create_api_key(
     key_data: ApiKeyCreate,
     user_id: str = Depends(get_user_id),
     effective_org_id: UUID = EFFECTIVE_ORG_ID,
+    user_auth: UserAuth = Depends(get_user_auth),
 ) -> ApiKeyCreateResponse:
     """Create a new API key for the authenticated user.
 
@@ -413,6 +419,22 @@ async def create_api_key(
     if token_role is not None:
         await _require_role_for_access_level(
             user_id, token_role, target_org_id or effective_org_id
+        )
+    # The gateway admin API refuses full-access keys because every sandbox holds
+    # one; minting an admin-scoped key with such a key would get around that.
+    # Not tied to CUSTOMER_GATEWAY_ENABLED: a key minted while the flag is off
+    # would still work after it is turned on.
+    if (
+        token_role is not None
+        and has_scope(token_role, LLM_GATEWAY_ADMIN)
+        and user_auth.get_auth_type() != AuthType.COOKIE
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f'A key with the {token_role} access level can only be created '
+                'from a signed-in session, not with an API key'
+            ),
         )
 
     try:
