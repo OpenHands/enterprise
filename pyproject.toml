@@ -98,7 +98,7 @@ dependencies = [
   "shellingham==1.5.4",
   "slack-sdk==3.51.0",
   "sqlalchemy[asyncio]==2.1.10",
-  "sse-starlette==3.8.0",
+  "sse-starlette==4.0.1",
   "starlette==1.10.0",
   "stripe==17.1.0",
   "tenacity==9.1.4",
