@@ -41,6 +41,7 @@ class _Bucket:
     def __init__(self) -> None:
         self.objects: dict[str, _Object] = {}
         self.writes: list[str] = []
+        self.rewrites = 0
         self.fail_after: tuple[str, str] | None = None
         self.deny_writes = False
         self.replace_before_delete: tuple[str, _Object] | None = None
@@ -109,6 +110,7 @@ class _Blob:
         self._write(data, options['if_generation_match'])
 
     def rewrite(self, source: '_Blob', **options: Any) -> tuple[None, int, int]:
+        self.bucket.rewrites += 1
         obj = self.bucket.objects[source.name]
         assert (
             options['if_source_generation_match'] == obj.generation == source.generation
@@ -119,8 +121,9 @@ class _Blob:
 
     def download_as_bytes(self, **options: Any) -> bytes:
         obj = self.bucket.objects[self.name]
-        assert options['if_generation_match'] == obj.generation == self.generation
+        assert options['if_generation_match'] == obj.generation
         assert options['if_metageneration_match'] == obj.metageneration
+        self.generation = self.metageneration = None
         return obj.data
 
     def delete(self, **options: Any) -> None:
@@ -201,6 +204,7 @@ def test_publish_resumes_after_uncertain_write(
     record = retried.publish(capture)
     assert record == retried.publish(capture)
     assert retried.staged(capture)
+    assert bucket.rewrites == 1
 
     digest = str(stats['archive_sha256'])
     archive_name = f'{PREFIX}/archives/sha256/{digest[:2]}/{digest}.tar.gz'
@@ -279,8 +283,9 @@ def test_publish_rejects_archive_conflict(
     with pytest.raises(ValueError, match='failed verification'):
         store.publish(capture)
     assert len(bucket.writes) == 1
-    store.erase(capture)
-    assert bucket.objects == ({name: competitor} if different_owner else {})
+    with pytest.raises(ValueError, match='archive failed verification'):
+        store.erase(capture)
+    assert bucket.objects == {bucket.writes[0]: staging, name: competitor}
 
 
 def test_publish_rejects_nonidentical_pointer(
@@ -296,6 +301,9 @@ def test_publish_rejects_nonidentical_pointer(
     pointer.data = b'x' * len(pointer.data)
     with pytest.raises(ValueError, match='document failed verification'):
         store.publish(capture)
+    with pytest.raises(ValueError, match='document failed verification'):
+        store.erase(capture)
+    assert set(bucket.objects) == set(bucket.writes)
     assert not any('/workspace/' in name for name in bucket.objects)
 
 
@@ -315,7 +323,7 @@ def test_erase_resumes_after_archive_delete(
     bucket.fail_after = ('delete', '/archives/')
     with pytest.raises(TimeoutError):
         store.erase(capture)
-    assert len(bucket.objects) == 1
+    assert len(bucket.objects) == 2
     store.erase(capture)
     store.erase(capture)
     assert not bucket.objects
@@ -343,26 +351,157 @@ def test_erase_preconditions_protect_replacement(
     bucket.replace_before_delete = (archive_name, replacement)
     with pytest.raises(PreconditionFailed):
         store.erase(capture)
-    store.erase(capture)
-    assert bucket.objects == {archive_name: replacement}
+    with pytest.raises(ValueError, match='archive failed verification'):
+        store.erase(capture)
+    assert bucket.objects[archive_name] == replacement
+    assert bucket.writes[0] in bucket.objects
 
 
+@pytest.mark.parametrize('late_stage', [False, True])
 def test_published_record_pins_archive_generation(
-    capture: Capture, packed: PackedArchive
+    capture: Capture, packed: PackedArchive, late_stage: bool
 ) -> None:
     bucket = _Bucket()
     store = _store(bucket)
     store.stage(capture, *packed, CAPTURED_AT)
+    staging_name = bucket.writes[0]
+    staging = bucket.objects[staging_name]
     record = store.publish(capture)
     archive_name = record['workspace']['archive_uri'].removeprefix(f'gs://{BUCKET}/')
     archive = bucket.objects[archive_name]
     replacement = replace(archive, generation=archive.generation + 1)
     bucket.objects[archive_name] = replacement
+    if late_stage:
+        bucket.objects[staging_name] = replace(staging, generation=100)
 
     with pytest.raises(ValueError, match='archive failed verification'):
         store.publish(capture)
     store.erase(capture)
     assert bucket.objects == {archive_name: replacement}
+
+
+def test_erase_keeps_markers_when_pinned_archive_metadata_changes(
+    capture: Capture, packed: PackedArchive
+) -> None:
+    bucket = _Bucket()
+    store = _store(bucket)
+    store.stage(capture, *packed, CAPTURED_AT)
+    store.publish(capture)
+    archive = bucket.objects[bucket.writes[1]]
+    archive.metadata['snapshot_key'] = 'f' * 64
+    archive.metageneration += 1
+
+    with pytest.raises(ValueError, match='archive failed verification'):
+        store.erase(capture)
+    assert set(bucket.objects) == set(bucket.writes[1:])
+
+
+@pytest.mark.parametrize('pointer_changed', [False, True])
+def test_erase_respects_generation_from_partial_publication(
+    capture: Capture, packed: PackedArchive, pointer_changed: bool
+) -> None:
+    bucket = _Bucket()
+    store = _store(bucket)
+    store.stage(capture, *packed, CAPTURED_AT)
+    bucket.fail_after = ('write', '/by-conversation/')
+    with pytest.raises(TimeoutError):
+        store.publish(capture)
+    _, archive_name, pointer_name = bucket.writes
+    replacement = replace(bucket.objects[archive_name], generation=100)
+    bucket.objects[archive_name] = replacement
+
+    if pointer_changed:
+        pointer = bucket.objects[pointer_name]
+        pointer.metadata['archive_generation'] = '100'
+        pointer.metageneration += 1
+        with pytest.raises(ValueError, match='pointer metadata changed'):
+            store.erase(capture)
+        assert set(bucket.objects) == set(bucket.writes)
+    else:
+        store.erase(capture)
+        assert bucket.objects == {archive_name: replacement}
+
+
+@pytest.mark.parametrize(
+    ('index', 'field', 'value', 'error'),
+    [
+        (0, 'archive_sha256', 'f' * 64, 'staging metadata changed'),
+        (0, 'snapshot_key', 'f' * 64, 'different provenance'),
+        (2, 'archive_generation', '999', 'document failed verification'),
+        (3, 'archive_generation', '999', 'document failed verification'),
+        (3, 'snapshot_key', 'f' * 64, 'different provenance'),
+    ],
+)
+def test_erase_keeps_artifacts_when_locator_metadata_changes(
+    capture: Capture,
+    packed: PackedArchive,
+    index: int,
+    field: str,
+    value: str,
+    error: str,
+) -> None:
+    bucket = _Bucket()
+    store = _store(bucket)
+    store.stage(capture, *packed, CAPTURED_AT)
+    bucket.fail_after = ('write', '/workspace/')
+    with pytest.raises(TimeoutError):
+        store.publish(capture)
+    changed = bucket.objects[bucket.writes[index]]
+    changed.metadata[field] = value
+    changed.metageneration += 1
+
+    with pytest.raises(ValueError, match=error):
+        store.erase(capture)
+    assert set(bucket.objects) == set(bucket.writes)
+
+
+def test_erase_removes_separate_partial_publication_after_completion(
+    capture: Capture, packed: PackedArchive
+) -> None:
+    bucket = _Bucket()
+    store = _store(bucket)
+    path, stats = packed
+    store.stage(capture, path, stats, CAPTURED_AT)
+    store.publish(capture)
+
+    late_bucket = _Bucket()
+    late_store = _store(late_bucket)
+    data = path.read_bytes() + b'\x00'
+    path.write_bytes(data)
+    late_store.stage(
+        capture,
+        path,
+        {
+            **stats,
+            'archive_sha256': hashlib.sha256(data).hexdigest(),
+            'archive_bytes': len(data),
+        },
+        CAPTURED_AT + timedelta(seconds=1),
+    )
+    late_bucket.fail_after = ('write', '/by-conversation/')
+    with pytest.raises(TimeoutError):
+        late_store.publish(capture)
+    bucket.objects.update(late_bucket.objects)
+
+    store.erase(capture)
+    assert not bucket.objects
+
+
+def test_erase_catches_staging_completed_after_first_erase(
+    capture: Capture, packed: PackedArchive
+) -> None:
+    bucket = _Bucket()
+    store = _store(bucket)
+    store.stage(capture, *packed, CAPTURED_AT)
+    staging_name = bucket.writes[0]
+    staging = bucket.objects[staging_name]
+    store.publish(capture)
+    store.erase(capture)
+    assert not bucket.objects
+
+    bucket.objects[staging_name] = replace(staging, generation=100)
+    store.erase(capture)
+    assert not bucket.objects
 
 
 def test_stage_rejects_wrong_digest_or_permission_denial(

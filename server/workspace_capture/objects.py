@@ -106,6 +106,13 @@ def _check_archive(blob: Blob | None, metadata: Mapping[str, str]) -> Blob:
     return blob
 
 
+def _archive_generation(metadata: Mapping[str, str]) -> int:
+    generation = int(metadata['archive_generation'])
+    if generation <= 0:
+        raise ValueError('Invalid capture archive generation')
+    return generation
+
+
 def _encode(value: dict[str, Any]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
 
@@ -207,6 +214,9 @@ class RawStore:
         return blob.metadata or {}
 
     def _copy(self, staging: Blob, name: str, metadata: dict[str, str]) -> Blob:
+        existing = self._get(name)
+        if existing is not None:
+            return _check_archive(existing, metadata)
         archive = self._bucket.blob(name)
         archive.metadata = metadata
         archive.content_type = 'application/gzip'
@@ -257,7 +267,8 @@ class RawStore:
             blob is None
             or not _matches(blob, metadata)
             or blob.size != len(data)
-            or blob.download_as_bytes(
+            # Downloads overwrite cached generations with response headers.
+            or self._bucket.blob(blob.name).download_as_bytes(
                 raw_download=True,
                 if_generation_match=_generation(blob),
                 if_metageneration_match=blob.metageneration,
@@ -272,31 +283,53 @@ class RawStore:
         self, capture: Capture, marker: Blob, *, completed: bool
     ) -> dict[str, Any]:
         metadata = self._owned(marker, capture)
-        stats = _stats(metadata)
-        archive_name = _archive_name(stats['archive_sha256'])
-        captured_at = metadata['captured_at']
-        stamp = _stamp(captured_at)
-        pointer_name = _pointer_name(capture, stamp)
+        archive_name = _archive_name(metadata['archive_sha256'])
+        pointer_name, pointer = self._pointer(capture, metadata, archive_name)
         archive_metadata = {
             key: value for key, value in metadata.items() if key != 'archive_generation'
         }
         if completed:
             archive = _check_archive(
-                self._get(archive_name, int(metadata['archive_generation'])),
+                self._get(archive_name, _archive_generation(metadata)),
                 archive_metadata,
             )
         else:
             archive = self._copy(
                 _check_archive(marker, archive_metadata), archive_name, archive_metadata
             )
-        archive_uri = f'gs://{self._bucket.name}/{archive_name}'
         generation = str(_generation(archive))
+        record = self._record(capture, metadata, pointer['archive_uri'], generation)
+        document_metadata = {**archive_metadata, 'archive_generation': generation}
+        if completed:
+            self._check_document(marker, _encode(record), document_metadata)
+            self._check_document(
+                self._get(pointer_name), _encode(pointer), document_metadata
+            )
+        else:
+            self._document(pointer_name, pointer, document_metadata)
+            self._document(_record_name(capture), record, document_metadata)
+        return record
+
+    def _pointer(
+        self, capture: Capture, metadata: Mapping[str, str], archive_name: str
+    ) -> tuple[str, dict[str, str]]:
+        stamp = _stamp(metadata['captured_at'])
         pointer = {
             'snapshot_key': capture.key,
             'captured_at': stamp,
-            'archive_uri': archive_uri,
+            'archive_uri': f'gs://{self._bucket.name}/{archive_name}',
             'result_uri': '',
         }
+        return _pointer_name(capture, stamp), pointer
+
+    def _record(
+        self,
+        capture: Capture,
+        metadata: Mapping[str, str],
+        archive_uri: str,
+        generation: str,
+    ) -> dict[str, Any]:
+        captured_at = metadata['captured_at']
         source: dict[str, str] = {
             'storage_source': metadata['storage_source'],
             'captured_at': captured_at,
@@ -314,30 +347,20 @@ class RawStore:
                 if key in metadata
             }
         )
-        record = {
+        return {
             'schema_version': 1,
             'snapshot_key': capture.key,
             'runtime_id': capture.runtime_id,
             'conversation_ids': [capture.conversation_id.hex],
             'source': source,
             'workspace': {
-                **stats,
+                **_stats(metadata),
                 'status': 'archived',
                 'archive_uri': archive_uri,
                 'archive_generation': generation,
             },
             'result_uri': '',
         }
-        document_metadata = {**archive_metadata, 'archive_generation': generation}
-        if completed:
-            self._check_document(marker, _encode(record), document_metadata)
-            self._check_document(
-                self._get(pointer_name), _encode(pointer), document_metadata
-            )
-        else:
-            self._document(pointer_name, pointer, document_metadata)
-            self._document(_record_name(capture), record, document_metadata)
-        return record
 
     def publish(self, capture: Capture) -> dict[str, Any]:
         completion = self._get(_record_name(capture))
@@ -353,30 +376,56 @@ class RawStore:
         return record
 
     def erase(self, capture: Capture) -> None:
-        identity = _identity(capture)
         completion = self._get(_record_name(capture))
-        if not _matches(completion, identity):
-            completion = None
         staging = self._get(_staging_name(capture))
-        if not _matches(staging, identity):
-            staging = None
-        marker = completion if completion is not None else staging
-        if marker is None:
-            return
-        metadata = marker.metadata or {}
-        digest = metadata['archive_sha256']
-        captured_at = metadata['captured_at']
-        expected = {**identity, 'archive_sha256': digest, 'captured_at': captured_at}
-        pointer = self._get(_pointer_name(capture, _stamp(captured_at)))
-        if pointer is not None and _matches(pointer, expected):
-            self._delete(pointer)
-        generation = (
-            int(metadata['archive_generation']) if completion is not None else None
-        )
-        archive = self._get(_archive_name(digest), generation)
-        if archive is not None and _matches(archive, expected):
-            self._delete(archive)
-        if staging is not None:
-            self._delete(staging)
-        if completion is not None:
-            self._delete(completion)
+        visited: set[str] = set()
+        objects: list[Blob] = []
+        for marker in (completion, staging):
+            if marker is None:
+                continue
+            metadata = self._owned(marker, capture)
+            archive_name = _archive_name(metadata['archive_sha256'])
+            pointer_name, pointer = self._pointer(capture, metadata, archive_name)
+            generation = None
+            if marker is completion:
+                generation = _archive_generation(metadata)
+                record = self._record(
+                    capture, metadata, pointer['archive_uri'], str(generation)
+                )
+                self._check_document(marker, _encode(record), metadata)
+            else:
+                # The staging object's original metadata is its only locator.
+                if marker.metageneration != 1:
+                    raise ValueError('Capture staging metadata changed')
+                _check_archive(marker, metadata)
+
+            archive_metadata = metadata.copy()
+            archive_metadata.pop('archive_generation', None)
+            pointer_blob = None
+            if pointer_name not in visited:
+                pointer_blob = self._get(pointer_name)
+                if pointer_blob is not None:
+                    if generation is None:
+                        if pointer_blob.metageneration != 1:
+                            raise ValueError('Capture pointer metadata changed')
+                        generation = _archive_generation(
+                            self._owned(pointer_blob, capture)
+                        )
+                    self._check_document(
+                        pointer_blob,
+                        _encode(pointer),
+                        {**archive_metadata, 'archive_generation': str(generation)},
+                    )
+            if archive_name not in visited:
+                archive = self._get(archive_name, generation)
+                if archive is not None:
+                    if generation is not None and _generation(archive) != generation:
+                        raise ValueError('Capture archive generation changed')
+                    objects.append(_check_archive(archive, archive_metadata))
+            if pointer_blob is not None:
+                objects.append(pointer_blob)
+            visited.update((pointer_name, archive_name))
+
+        for blob in (*objects, staging, completion):
+            if blob is not None:
+                self._delete(blob)

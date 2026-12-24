@@ -22,7 +22,11 @@ def destination() -> Destination:
     match = re.fullmatch(
         r'gs://(staging-[a-z0-9-]{1,55})/([a-z0-9-]+(?:/[a-z0-9-]+)*)', uri
     )
-    if not match or not re.fullmatch(r'staging-[a-z0-9-]{1,22}', project):
+    if (
+        len(uri) > 512
+        or not match
+        or not re.fullmatch(r'staging-[a-z0-9-]{1,22}', project)
+    ):
         raise ValueError('Missing or invalid staging workspace archive destination')
     return Destination(project, match[1], match[2])
 

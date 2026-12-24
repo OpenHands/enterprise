@@ -177,7 +177,7 @@ async def test_shared_delete_interrupts_only_target(candidate, remote, processor
             conversation_id=str(uuid4()),
             conversation_version='V1',
             sandbox_id=candidate.sandbox.id,
-            tags={ARCHIVE_WORKSPACE_PATH_TAG_KEY: ROOT},
+            tags={ARCHIVE_WORKSPACE_PATH_TAG_KEY: f'{ROOT}/{uuid4().hex}'},
         )
     )
     await candidate.session.commit()
@@ -265,7 +265,89 @@ async def test_changed_runtime_is_never_stopped(candidate, remote, processor):
     row = await _delete(candidate, remote)
     row.status = handoff.STAGED
     row.runtime_id = 'replacement'
-    with pytest.raises(SandboxDeleteRetryError, match='changed'):
-        await processor.advance(row, remote)
-    assert not row.released
+    await processor.advance(row, remote)
+    assert row.released
+    assert row.status == handoff.PUBLISHED
     assert all(c.args[0] == 'GET' for c in remote.httpx_client.request.call_args_list)
+
+
+async def test_removing_grants_drains_before_source_lookup(
+    candidate, remote, processor, monkeypatch
+):
+    row = await _delete(candidate, remote)
+    monkeypatch.delenv(GRANTS_ENV)
+    await processor.advance(row, remote)
+    await candidate.session.commit()
+    assert await candidate.session.get(DeleteCapture, candidate.id) is None
+    assert [
+        call.args[1]
+        for call in remote.httpx_client.request.call_args_list
+        if call.args[0] == 'POST'
+    ] == ['http://runtime.test/stop']
+    processor.inbox.submit.assert_not_called()
+
+
+async def test_revoked_waiting_does_not_stop_replacement(
+    candidate, remote, processor, monkeypatch
+):
+    row = await _delete(candidate, remote)
+    monkeypatch.setenv(GRANTS_ENV, '{}')
+    response = remote.httpx_client.request.return_value
+    remote.httpx_client.request.return_value = httpx.Response(
+        200,
+        request=response.request,
+        json={
+            **response.json(),
+            'created_at': (row.requested_at + timedelta(seconds=30)).isoformat(),
+        },
+    )
+    await processor.advance(row, remote)
+    await candidate.session.commit()
+    assert await candidate.session.get(DeleteCapture, candidate.id) is None
+    assert await candidate.session.get(type(candidate.sandbox), row.sandbox_id)
+    assert all(
+        call.args[0] == 'GET' for call in remote.httpx_client.request.call_args_list
+    )
+
+
+async def test_unknown_destination_keeps_ledger(
+    candidate, remote, processor, monkeypatch
+):
+    row = await _delete(candidate, remote)
+    await processor.advance(row, remote)
+    monkeypatch.setenv(GRANTS_ENV, '{}')
+    monkeypatch.setenv(
+        'WORKSPACE_DELETE_CAPTURE_DESTINATION', 'gs://staging-example/moved'
+    )
+    with pytest.raises(ValueError, match='destination changed'):
+        await processor.advance(row, remote)
+    processor.store.erase.assert_not_called()
+    assert await candidate.session.get(DeleteCapture, candidate.id) is row
+
+
+async def test_failed_source_teardown_is_bounded(
+    candidate, remote, processor, monkeypatch
+):
+    row = await _delete(candidate, remote)
+    row.status = handoff.COPYING
+    row.runtime_id = RUNTIME_ID
+    await candidate.session.commit()
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = row.requested_at + SOURCE_WINDOW + worker.UPLOAD_GRACE
+    monkeypatch.setattr(worker, 'datetime', clock)
+    await processor.advance(row, remote)
+    assert row.released and row.status == worker.FAILED
+    assert [
+        call.args[1]
+        for call in remote.httpx_client.request.call_args_list
+        if call.args[0] == 'POST'
+    ] == ['http://runtime.test/stop']
+    processor.inbox.remove.assert_called_once_with(row.capture)
+    processor.store.publish.assert_not_called()
+
+
+async def test_pause_mismatch_preserves_replacement_key(candidate, remote):
+    candidate.sandbox.session_api_key_hash = 'replacement-hash'
+    with pytest.raises(SandboxDeleteRetryError, match='changed'):
+        await remote.pause_sandbox(candidate.sandbox.id, expected_runtime_id='other')
+    assert candidate.sandbox.session_api_key_hash == 'replacement-hash'

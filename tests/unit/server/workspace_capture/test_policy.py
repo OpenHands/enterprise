@@ -23,7 +23,7 @@ from .conftest import GRANTS_ENV, ROOT, Candidate, _set_grant
 
 def test_grant_has_no_default_and_expires(staging, monkeypatch: pytest.MonkeyPatch):
     conversation_id, owner_id = uuid4(), uuid4()
-    assert not policy.enabled()
+    assert policy.enabled()
     assert policy.grant_for(conversation_id) is None
     assert not policy.selected(conversation_id)
 
@@ -40,6 +40,8 @@ def test_grant_has_no_default_and_expires(staging, monkeypatch: pytest.MonkeyPat
     assert grant == policy.Grant(owner_id, 'proof-sandbox', expires_at)
     assert grant.expires_at.tzinfo is UTC
     assert policy.selected(conversation_id)
+    assert policy.selected_sandbox('proof-sandbox')
+    assert not policy.selected_sandbox('other')
     assert not policy.selected(None)
     assert not policy.selected(uuid4())
 
@@ -156,7 +158,7 @@ async def test_nested_capture_allows_only_disjoint_pinned_siblings(
     )
     candidate.session.add(neighbor)
     await candidate.session.flush()
-    assert await candidate.eligible() == path
+    assert await candidate.eligible() is None
 
     # A conversation may have started from an existing, disjoint workspace.
     neighbor.tags = {ARCHIVE_WORKSPACE_PATH_TAG_KEY: f'{ROOT}/{uuid4().hex}'}

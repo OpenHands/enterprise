@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import tarfile
 from pathlib import Path
@@ -15,7 +16,9 @@ OTHER = UUID('038dd26e-9ecd-455b-9433-7837c3feaacc')
 KEY = 'a' * 64
 PROJECT = '/workspace/project'
 STATE = {
-    'meta.json': b'{"title":"test"}',
+    'meta.json': json.dumps(
+        {'id': CONVERSATION.hex, 'workspace': {'working_dir': PROJECT}}
+    ).encode(),
     'base_state.json': b'{"state":"started"}',
     'events/event-00000-10000000.json': b'{"source":"user"}',
 }
@@ -40,6 +43,10 @@ def _volume(
     )
     for name, data in STATE.items():
         _write(state / name, data)
+    if isolated:
+        meta = json.loads(STATE['meta.json'])
+        meta['workspace']['working_dir'] += f'/{CONVERSATION.hex}'
+        _write(state / 'meta.json', json.dumps(meta).encode())
     return project, state
 
 
@@ -64,8 +71,8 @@ def test_pack_has_canonical_reader_paths(tmp_path: Path, legacy: bool, isolated:
     if legacy:
         _write(source / 'workspace' / 'user-owned', b'unrelated')
         _write(source / 'state' / 'user-owned', b'unrelated')
-    _write(state.parent / OTHER.hex / 'meta.json', b'unrelated state')
     if isolated:
+        _write(state.parent / OTHER.hex / 'meta.json', b'unrelated state')
         _write(project.parent / OTHER.hex / 'README.md', b'unrelated workspace')
         _write(project.parent / 'shared.txt', b'unrelated shared file')
 
@@ -83,8 +90,10 @@ def test_pack_has_canonical_reader_paths(tmp_path: Path, legacy: bool, isolated:
     assert files == {
         f'workspace{workspace_path}/README.md': b'project',
         **{
-            f'workspace/state/conversations/{CONVERSATION.hex}/{name}': value
-            for name, value in STATE.items()
+            f'workspace/state/conversations/{CONVERSATION.hex}/{name}': (
+                state / name
+            ).read_bytes()
+            for name in STATE
         },
     }
     raw = output.read_bytes()
@@ -153,6 +162,135 @@ def test_pack_omits_links_special_files_and_git_credentials(tmp_path: Path):
             ),
         }
         assert all('/logs' not in name for name in archive.getnames())
+
+
+def test_pack_projects_sdk_state_only(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, state = _volume(source)
+    raw = b'{"agent":{"llm":{"api_key":"plaintext","aws_session_token":"token"}},"registry":["gAAAAAencrypted"]}'
+    _write(state / 'base_state.json', raw)
+    _write(
+        state / 'events' / 'history.JSONL',
+        b' {"message":"preserve formatting"} \n\n'
+        + '{"message":"line\u2028separator","llm_api_key":"nested"}\n'.encode()
+        + b'"gAAAAAencrypted"',
+    )
+    _write(state / 'acp' / 'codex' / 'auth.json', b'{"auth":"private"}')
+    _write(state / '.base_state.json.save.tmp', b'{"api_key":"unfinished')
+    _write(state / 'events' / 'owner_lease.tmp', b'{')
+    _write(state / 'events' / 'acp' / 'stats.json', b'{"num_tokens":1}')
+    _write(state / 'events' / 'report.txt', b'unchanged')
+    _write(project / 'acp' / 'auth.json', raw)
+    _write(project / 'draft.tmp', b'workspace content')
+
+    output = tmp_path / 'archive'
+    stats = pack_workspace(source, output, CONVERSATION, PROJECT, capture_key=KEY)
+
+    with tarfile.open(output, 'r:gz') as archive:
+        files = _files(archive)
+        state_root = f'workspace/state/conversations/{CONVERSATION.hex}'
+        assert f'{state_root}/acp' not in archive.getnames()
+        assert all(not name.startswith(f'{state_root}/acp/') for name in files)
+        assert all(
+            not name.endswith('.tmp') for name in files if name.startswith(state_root)
+        )
+    assert json.loads(files[f'{state_root}/base_state.json']) == {
+        'agent': {'llm': {'api_key': '**********', 'aws_session_token': '**********'}},
+        'registry': ['**********'],
+    }
+    first, blank, second, scalar = files[f'{state_root}/events/history.JSONL'].split(
+        b'\n'
+    )
+    assert first == b' {"message":"preserve formatting"} '
+    assert blank == b''
+    assert json.loads(second) == {
+        'message': 'line\u2028separator',
+        'llm_api_key': '**********',
+    }
+    assert json.loads(scalar) == '**********'
+    assert files[f'{state_root}/events/acp/stats.json'] == b'{"num_tokens":1}'
+    assert files[f'{state_root}/events/report.txt'] == b'unchanged'
+    assert files[f'workspace{PROJECT}/acp/auth.json'] == raw
+    assert files[f'workspace{PROJECT}/draft.tmp'] == b'workspace content'
+    assert stats['file_count'] == len(files)
+    assert stats['uncompressed_bytes'] == sum(map(len, files.values()))
+
+
+@pytest.mark.parametrize(
+    ('name', 'data'),
+    [
+        ('base_state.json', b'{"api_key":"partial'),
+        ('base_state.json', b'{"message":"\xff"}'),
+        ('base_state.json', b'{"api_key":"hidden","api_key":""}'),
+        ('base_state.json', b'{"number":NaN}'),
+        ('base_state.json', b'{"api_key":"hidden","number":1e999}'),
+        ('base_state.json', b'[' * 1200 + b'0' + b']' * 1200),
+        ('events/history.jsonl', b'{"api_key":"hidden"}\n{"api_key":"partial'),
+    ],
+)
+def test_pack_rejects_malformed_sdk_json(tmp_path: Path, name: str, data: bytes):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    _write(state / name, data)
+
+    with pytest.raises(ValueError, match='SDK state contains invalid JSON'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_pack_bounds_sdk_json_input(tmp_path: Path):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    with (state / 'base_state.json').open('wb') as stream:
+        stream.truncate(8 * 1024**2 + 1)
+
+    with pytest.raises(ValueError, match='Capture SDK state JSON byte limit exceeded'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize('name', ['base_state.json', 'events/history.jsonl'])
+def test_pack_bounds_sdk_json_after_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    raw = b'{"api_key":"x","padding":"' + b' ' * 34 + b'"}'
+    _write(state / name, raw)
+    monkeypatch.setattr(pack, '_MAX_STATE_JSON_BYTES', 64)
+    assert len(raw) < 64
+
+    with pytest.raises(ValueError, match='Capture SDK state JSON byte limit exceeded'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_pack_bounds_total_archived_bytes_after_redaction(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, state = _volume(source)
+    raw = b'{"api_key":"x"}'
+    _write(state / 'base_state.json', raw)
+    source_bytes = (
+        len(raw)
+        + (project / 'README.md').stat().st_size
+        + sum(len(data) for name, data in STATE.items() if name != 'base_state.json')
+    )
+    with pytest.raises(ValueError, match='Capture byte limit exceeded'):
+        pack_workspace(
+            source,
+            tmp_path / 'archive',
+            CONVERSATION,
+            PROJECT,
+            capture_key=KEY,
+            max_bytes=source_bytes,
+        )
+    assert list(tmp_path.iterdir()) == [source]
 
 
 @pytest.mark.parametrize(
@@ -317,6 +455,34 @@ def test_pack_rejects_same_size_changes_during_or_after_copy(
     assert list(tmp_path.iterdir()) == [source]
 
 
+def test_pack_checks_original_state_bytes_when_redacted_contents_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    base = state / 'base_state.json'
+    _write(base, b'{"api_key":"first"}')
+    addfile = tarfile.TarFile.addfile
+    signature = pack._signature
+    monkeypatch.setattr(pack, '_signature', lambda metadata: signature(metadata)[:-2])
+
+    def mutate(
+        archive: tarfile.TarFile,
+        member: tarfile.TarInfo,
+        fileobj: BinaryIO | None = None,
+    ) -> None:
+        addfile(archive, member, fileobj)
+        if member.name.endswith('/base_state.json'):
+            _write(base, b'{"api_key":"other"}')
+
+    monkeypatch.setattr(tarfile.TarFile, 'addfile', mutate)
+    with pytest.raises(RuntimeError, match='Capture source changed'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
 @pytest.mark.parametrize(
     'replacement', ['symlink', 'file', 'fifo', 'directory-symlink']
 )
@@ -400,3 +566,31 @@ def test_pack_does_not_write_to_source(tmp_path: Path):
             source, project / 'archive', CONVERSATION, PROJECT, capture_key=KEY
         )
     assert list(project.iterdir()) == [project / 'README.md']
+
+
+def test_pack_rejects_unregistered_sibling_for_root(tmp_path: Path):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    _write(state.parent / OTHER.hex / 'meta.json', b'{}')
+    with pytest.raises(ValueError, match='ambiguous SDK state'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize('wrong_id', [False, True])
+def test_pack_checks_persisted_workspace_binding(tmp_path: Path, wrong_id: bool):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    data = json.loads(STATE['meta.json'])
+    if wrong_id:
+        data['id'] = OTHER.hex
+    else:
+        data['workspace']['working_dir'] += f'/{OTHER.hex}'
+    _write(state / 'meta.json', json.dumps(data).encode())
+    with pytest.raises(ValueError, match='does not match'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]

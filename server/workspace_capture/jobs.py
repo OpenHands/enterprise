@@ -266,6 +266,8 @@ class SourceJobs:
                     'TMPDIR': '/scratch',
                     'GCP_PROJECT': target.project,
                     DESTINATION_ENV: f'gs://{target.bucket}/{target.prefix}',
+                    'LITELLM_LOCAL_MODEL_COST_MAP': 'True',
+                    'OPENHANDS_SUPPRESS_BANNER': '1',
                 }.items()
             ],
             resources=k8s.V1ResourceRequirements(

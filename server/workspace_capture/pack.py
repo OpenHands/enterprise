@@ -1,5 +1,7 @@
 import gzip
 import hashlib
+import json
+import math
 import os
 import re
 import stat
@@ -7,9 +9,13 @@ import tarfile
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from io import BytesIO
 from pathlib import Path
-from typing import IO, BinaryIO, cast
+from typing import IO, BinaryIO, Never, cast
 from uuid import UUID
+
+from openhands.agent_server._secret_redaction import redacted_json_bytes, should_redact
+from openhands.sdk.utils.files import is_temp_file
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -17,6 +23,7 @@ _O_PATH = getattr(os, 'O_PATH', 0)
 _MAX_DEPTH = 64
 _MAX_PATH_BYTES = 4096
 _READ_BYTES = 1024 * 1024
+_MAX_STATE_JSON_BYTES = 8 * _READ_BYTES
 _GIT_PRIVATE_ENTRIES = {
     'config',
     'config.worktree',
@@ -105,10 +112,73 @@ class _FingerprintReader:
         return data
 
 
+def _unique_json_fields(fields: list[tuple[str, object]]) -> dict[str, object]:
+    values = {}
+    for key, value in fields:
+        if key in values:
+            raise ValueError('Duplicate SDK state JSON field')
+        values[key] = value
+    return values
+
+
+def _reject_json_constant(_: str) -> Never:
+    raise ValueError('Nonfinite SDK state JSON number')
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        _reject_json_constant(value)
+    return number
+
+
+def _redact_json_record(data: bytes, path: Path) -> bytes:
+    try:
+        # The SDK helper also returns None for malformed input.
+        scalar = isinstance(
+            json.loads(
+                data.decode('utf-8'),
+                object_pairs_hook=_unique_json_fields,
+                parse_constant=_reject_json_constant,
+                parse_float=_finite_json_float,
+            ),
+            str,
+        )
+        if scalar:
+            redacted = redacted_json_bytes(b'[' + data + b']', path)
+            return data if redacted is None else redacted[1:-1]
+        redacted = redacted_json_bytes(data, path)
+        return data if redacted is None else redacted
+    except (ValueError, RecursionError):
+        raise ValueError('SDK state contains invalid JSON') from None
+
+
+def _project_state_json(reader: _FingerprintReader, size: int, path: Path) -> bytes:
+    if size > _MAX_STATE_JSON_BYTES:
+        raise ValueError('Capture SDK state JSON byte limit exceeded')
+    data = reader.read(size)
+    if len(data) != size:
+        raise RuntimeError('Capture source changed during packing')
+    if path.suffix.lower() != '.jsonl':
+        return _redact_json_record(data, path)
+    json_path = path.with_suffix('.json')
+    projected = BytesIO()
+    for line in BytesIO(data):
+        if line.strip():
+            projected.write(_redact_json_record(line.removesuffix(b'\n'), json_path))
+            if line.endswith(b'\n'):
+                projected.write(b'\n')
+        else:
+            projected.write(line)
+        if projected.tell() > _MAX_STATE_JSON_BYTES:
+            raise ValueError('Capture SDK state JSON byte limit exceeded')
+    return projected.getvalue()
+
+
 def _add_member(
     archive: tarfile.TarFile,
     member: tarfile.TarInfo,
-    content: _FingerprintReader | None = None,
+    content: _FingerprintReader | BytesIO | None = None,
 ) -> None:
     archive.addfile(member, content)
     # TarFile retains written headers even in stream mode.
@@ -129,9 +199,12 @@ class _ArchivePass:
         self.archive = archive
         self.fingerprint = hashlib.sha256()
         self.file_count = 0
+        self.source_bytes = 0
         self.uncompressed_bytes = 0
 
     def run(self, source: int, conversation: str, workspace_path: str) -> None:
+        self.conversation = conversation
+        self.workspace_path = workspace_path
         modern = _exists(source, '.openhands-layout') or not (
             _exists(source, 'project') and _exists(source, 'conversations')
         )
@@ -145,7 +218,7 @@ class _ArchivePass:
             source,
             ('state', *state) if modern else state,
             f'workspace/state/conversations/{conversation}',
-            required=_REQUIRED_STATE,
+            sdk_state=True,
         )
         self._add_directory('workspace/workspace')
         if len(project) > 1:
@@ -162,7 +235,7 @@ class _ArchivePass:
         components: tuple[str, ...],
         arcname: str,
         *,
-        required: dict[str, int] | None = None,
+        sdk_state: bool = False,
     ) -> None:
         with ExitStack() as stack:
             for name in components:
@@ -172,7 +245,14 @@ class _ArchivePass:
                 metadata = os.fstat(source)
                 self._check_device(metadata)
                 self._record(name, _identity(metadata))
-            self._directory(source, arcname, os.fstat(source), required=required)
+                if (
+                    sdk_state
+                    and name == 'conversations'
+                    and self.workspace_path == '/workspace/project'
+                ):
+                    if self._list_entries(source) != [self.conversation]:
+                        raise ValueError('Root workspace has ambiguous SDK state')
+            self._directory(source, arcname, os.fstat(source), sdk_state=sdk_state)
 
     def _directory(
         self,
@@ -182,13 +262,14 @@ class _ArchivePass:
         *,
         depth: int = 0,
         inside_git: bool = False,
-        required: dict[str, int] | None = None,
+        sdk_state: bool,
     ) -> None:
         if depth > _MAX_DEPTH:
             raise ValueError('Capture directory depth limit exceeded')
         self._record(arcname, _signature(metadata))
         self._add_directory(arcname, metadata.st_mode & 0o777)
         names = self._list_entries(fd)
+        required = _REQUIRED_STATE if sdk_state and depth == 0 else None
         if required and any(name not in names for name in required):
             raise ValueError('Required SDK state is missing')
 
@@ -196,6 +277,11 @@ class _ArchivePass:
             lower = name.casefold()
             if lower == '.git-credentials' or (
                 inside_git and lower in _GIT_PRIVATE_ENTRIES
+            ):
+                continue
+            state_path = Path(name) if sdk_state else None
+            if state_path is not None and (
+                (depth == 0 and name == 'acp') or is_temp_file(state_path)
             ):
                 continue
             child = _entry_stat(fd, name)
@@ -214,9 +300,13 @@ class _ArchivePass:
                         child,
                         depth=depth + 1,
                         inside_git=inside_git or lower == '.git',
+                        sdk_state=sdk_state,
                     )
             elif regular:
-                self._file(fd, name, f'{arcname}/{name}', child)
+                redact = (
+                    state_path if state_path and should_redact(state_path) else None
+                )
+                self._file(fd, name, f'{arcname}/{name}', child, redact)
 
         _require_unchanged(metadata, os.fstat(fd))
 
@@ -232,27 +322,56 @@ class _ArchivePass:
         return names
 
     def _file(
-        self, parent: int, name: str, arcname: str, metadata: os.stat_result
+        self,
+        parent: int,
+        name: str,
+        arcname: str,
+        metadata: os.stat_result,
+        redact: Path | None,
     ) -> None:
-        self.uncompressed_bytes += metadata.st_size
-        if self.uncompressed_bytes > self.max_bytes:
+        self.source_bytes += metadata.st_size
+        if self.source_bytes > self.max_bytes:
             raise ValueError('Capture byte limit exceeded')
         self.file_count += 1
         self._record(arcname, _signature(metadata))
         with _file_content(parent, name, metadata) as stream:
             reader = _FingerprintReader(stream, self.fingerprint.update)
-            if self.archive is not None:
-                member = tarfile.TarInfo(arcname)
-                member.size = metadata.st_size
-                member.mode = metadata.st_mode & 0o777
-                _add_member(self.archive, member, reader)
-            else:
+            if self.archive is None:
                 remaining = metadata.st_size
                 while remaining:
                     chunk = reader.read(min(remaining, _READ_BYTES))
                     if not chunk:
                         raise RuntimeError('Capture source changed during packing')
                     remaining -= len(chunk)
+                return
+
+            content: _FingerprintReader | BytesIO = reader
+            size = metadata.st_size
+            if redact is not None:
+                payload = _project_state_json(reader, size, redact)
+                if (
+                    arcname
+                    == f'workspace/state/conversations/{self.conversation}/meta.json'
+                ):
+                    meta = json.loads(payload)
+                    if (
+                        not isinstance(meta, dict)
+                        or meta.get('id') != self.conversation
+                        or not isinstance(meta.get('workspace'), dict)
+                        or meta['workspace'].get('working_dir') != self.workspace_path
+                    ):
+                        raise ValueError('SDK workspace does not match the capture')
+                size = len(payload)
+                if size > _MAX_STATE_JSON_BYTES:
+                    raise ValueError('Capture SDK state JSON byte limit exceeded')
+                content = BytesIO(payload)
+            self.uncompressed_bytes += size
+            if self.uncompressed_bytes > self.max_bytes:
+                raise ValueError('Capture byte limit exceeded')
+            member = tarfile.TarInfo(arcname)
+            member.size = size
+            member.mode = metadata.st_mode & 0o777
+            _add_member(self.archive, member, content)
 
     def _add_directory(self, arcname: str, mode: int = 0o755) -> None:
         if self.archive is not None:

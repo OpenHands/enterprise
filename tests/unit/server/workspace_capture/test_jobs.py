@@ -206,6 +206,8 @@ def test_capture_claim(jobs, capture, claim, shared):
         'TMPDIR': '/scratch',
         'GCP_PROJECT': 'staging-sample',
         'WORKSPACE_DELETE_CAPTURE_DESTINATION': 'gs://staging-example/raw/workspace-v1',
+        'LITELLM_LOCAL_MODEL_COST_MAP': 'True',
+        'OPENHANDS_SUPPRESS_BANNER': '1',
     }
     assert worker['volumeMounts'] == [
         {'name': 'source', 'mountPath': '/source', 'readOnly': True},

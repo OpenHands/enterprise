@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from datetime import UTC, datetime, timedelta
 
 from google.cloud.storage.client import Client as StorageClient
@@ -10,6 +11,7 @@ from openhands.app_server.config import get_sandbox_service
 from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
 from openhands.app_server.sandbox.sandbox_store import (
     REMOTE_BACKEND,
+    StoredSandbox,
     get_stored_sandbox,
 )
 from openhands.app_server.services.db_session import get_db_session
@@ -19,7 +21,12 @@ from openhands.app_server.user.specifiy_user_context import (
     SpecifyUserContext,
 )
 from server.workspace_capture import policy
-from server.workspace_capture.contract import SOURCE_WINDOW, Capture, destination
+from server.workspace_capture.contract import (
+    DESTINATION_ENV,
+    SOURCE_WINDOW,
+    Capture,
+    destination,
+)
 from server.workspace_capture.handoff import (
     ACQUIRING,
     COPYING,
@@ -29,11 +36,13 @@ from server.workspace_capture.handoff import (
     STAGED,
     WAITING,
     DeleteCapture,
+    active_start,
     needs_source,
 )
 from server.workspace_capture.inbox import Inbox
 from server.workspace_capture.objects import RawStore
 from storage.stored_conversation_metadata import StoredConversationMetadata
+from storage.user import User
 
 _logger = logging.getLogger(__name__)
 FAILED = 'failed'
@@ -76,6 +85,7 @@ async def _prepare(row: DeleteCapture, service: RemoteSandboxService) -> None:
     runtime = await service._get_runtime(row.sandbox_id)
     if (
         runtime['session_id'] != row.sandbox_id
+        or (row.runtime_id is not None and runtime['runtime_id'] != row.runtime_id)
         or datetime.fromisoformat(runtime['created_at']) > row.requested_at
         or runtime['status'] not in ('running', 'paused')
         or runtime.get('use_fuse_mount')
@@ -100,6 +110,23 @@ async def _prepare(row: DeleteCapture, service: RemoteSandboxService) -> None:
     await session.commit()
 
 
+async def _cleanup_user(row: DeleteCapture, session: AsyncSession) -> str:
+    if row.owner_id:
+        return str(row.owner_id)
+    stored = await session.get(StoredSandbox, row.sandbox_id)
+    if (
+        stored
+        and stored.backend == REMOTE_BACKEND
+        and stored.created_at <= row.requested_at
+        and stored.credential_org_id
+        and stored.created_by_user_id == str(stored.credential_org_id)
+        and await session.get(User, stored.credential_org_id) is None
+    ):
+        return stored.created_by_user_id
+    row.released = True
+    return ''
+
+
 async def _release(row: DeleteCapture, service: RemoteSandboxService) -> None:
     session = service.db_session
     stored = await get_stored_sandbox(
@@ -108,9 +135,14 @@ async def _release(row: DeleteCapture, service: RemoteSandboxService) -> None:
     if (
         stored
         and not await _shared(session, row.sandbox_id)
+        and not await active_start(session, row.sandbox_id)
         and not await needs_source(session, row.sandbox_id)
     ):
-        await service.delete_sandbox(row.sandbox_id, expected_runtime_id=row.runtime_id)
+        await service.delete_sandbox(
+            row.sandbox_id,
+            expected_runtime_id=row.runtime_id,
+            capture_requested_at=row.requested_at,
+        )
     row.released = True
     await session.commit()
 
@@ -147,6 +179,8 @@ class Worker:
 
     async def advance(self, row: DeleteCapture, service: RemoteSandboxService) -> None:
         session = service.db_session
+        if row.raw_destination != os.environ.get(DESTINATION_ENV):
+            raise ValueError('Capture destination changed')
         if row.status not in (ERASING, SWEEP) and not await _allowed(session, row):
             row.status = ERASING
         deadline = row.requested_at + SOURCE_WINDOW
@@ -174,6 +208,13 @@ class Worker:
             if not row.runtime_id or not await asyncio.to_thread(
                 self.store.staged, row.capture
             ):
+                if (
+                    row.status == FAILED
+                    and not row.released
+                    and datetime.now(UTC) >= deadline + UPLOAD_GRACE
+                ):
+                    async with asyncio.timeout(60):
+                        await _release(row, service)
                 _schedule(row, 10 if row.status == COPYING else 300)
                 return
             row.status = STAGED
@@ -191,11 +232,8 @@ class Worker:
                 await session.commit()
         finally:
             if not row.released:
-                if row.owner_id is None:
-                    row.released = True
-                else:
-                    async with asyncio.timeout(60):
-                        await _release(row, service)
+                async with asyncio.timeout(60):
+                    await _release(row, service)
 
         if row.status == ERASING and row.runtime_id:
             row.status = SWEEP
@@ -214,8 +252,9 @@ class Worker:
             cid = row.conversation_id
             key = Capture.key_for(cid, row.sandbox_id)
             before = row.status
-            setattr(state, USER_CONTEXT_ATTR, SpecifyUserContext(str(row.owner_id)))
             try:
+                user = await _cleanup_user(row, session)
+                setattr(state, USER_CONTEXT_ATTR, SpecifyUserContext(user))
                 async with get_sandbox_service(state) as service:
                     if not isinstance(service, RemoteSandboxService):
                         raise RuntimeError('Expected remote backend')

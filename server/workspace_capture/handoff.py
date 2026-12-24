@@ -1,14 +1,26 @@
+import os
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, exists, select
+from sqlalchemy import DateTime, ForeignKey, Index, String, and_, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
+    AppConversationStartTask,
+    AppConversationStartTaskStatus,
 )
+from openhands.app_server.app_conversation.app_conversation_start_task_service import (
+    AppConversationStartTaskService,
+)
+from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+    SQLAppConversationStartTaskService,
+    StoredAppConversationStartTask,
+)
+from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.sandbox_service import SandboxService
 from openhands.app_server.sandbox.sandbox_store import (
     REMOTE_BACKEND,
@@ -16,9 +28,12 @@ from openhands.app_server.sandbox.sandbox_store import (
 )
 from openhands.app_server.user.specifiy_user_context import SpecifyUserContext
 from server.workspace_capture import policy
-from server.workspace_capture.contract import SOURCE_WINDOW, Capture
+from server.workspace_capture.contract import DESTINATION_ENV, SOURCE_WINDOW, Capture
 from storage.base import Base
 from storage.stored_conversation_metadata import StoredConversationMetadata
+
+if TYPE_CHECKING:
+    from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
 
 WAITING = 'waiting'
 PREPARED = 'prepared'
@@ -41,6 +56,7 @@ class DeleteCapture(Base):
         ForeignKey('user.id', ondelete='SET NULL')
     )
     workspace_path: Mapped[str] = mapped_column(String(128))
+    raw_destination: Mapped[str] = mapped_column(String(512))
     runtime_id: Mapped[str | None] = mapped_column(String(40))
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -68,7 +84,7 @@ async def enqueue(
     session: AsyncSession, sandbox: SandboxService, info: AppConversationInfo
 ) -> bool:
     grant = policy.grant_for(info.id)
-    if not grant or not info.sandbox_id:
+    if not grant or info.sandbox_id != grant.sandbox_id:
         return False
 
     from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
@@ -95,6 +111,9 @@ async def enqueue(
     if not current:
         return bool(await session.get(DeleteCapture, info.id))
 
+    if await active_start(session, info.sandbox_id):
+        return False
+
     path = await policy.eligible(session, info.id, info.sandbox_id, grant)
     if not path:
         return False
@@ -107,6 +126,7 @@ async def enqueue(
             owner_id=grant.owner_id,
             sandbox_id=info.sandbox_id,
             workspace_path=path,
+            raw_destination=os.environ[DESTINATION_ENV],
             requested_at=now,
             expires_at=grant.expires_at,
             status=WAITING,
@@ -117,6 +137,79 @@ async def enqueue(
         .on_conflict_do_nothing(index_elements=[DeleteCapture.conversation_id])
     )
     return True
+
+
+async def active_start(session: AsyncSession, sandbox_id: str) -> bool:
+    task = StoredAppConversationStartTask
+    cutoff = datetime.now(UTC) - SOURCE_WINDOW
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    task.sandbox_id == sandbox_id,
+                    task.deleted_at.is_(None),
+                    or_(
+                        task.status.is_(None),
+                        task.status.not_in(
+                            (
+                                AppConversationStartTaskStatus.READY,
+                                AppConversationStartTaskStatus.ERROR,
+                            )
+                        ),
+                    ),
+                    or_(
+                        task.updated_at >= cutoff,
+                        and_(task.updated_at.is_(None), task.created_at >= cutoff),
+                    ),
+                )
+            )
+        )
+    )
+
+
+async def pending_release(
+    session: AsyncSession,
+    sandbox_id: str,
+    *,
+    sandbox_created_at: datetime | None = None,
+) -> bool:
+    pending = exists().where(
+        DeleteCapture.sandbox_id == sandbox_id,
+        DeleteCapture.released.is_(False),
+    )
+    if sandbox_created_at is not None:
+        pending = pending.where(DeleteCapture.requested_at >= sandbox_created_at)
+    return bool(await session.scalar(select(pending)))
+
+
+async def reserve_attachment(
+    sandbox: 'RemoteSandboxService',
+    tasks: AppConversationStartTaskService,
+    task: AppConversationStartTask,
+) -> None:
+    sandbox_id = task.sandbox_id
+    if not sandbox_id or not policy.enabled():
+        return
+    if not policy.selected_sandbox(sandbox_id) and not await pending_release(
+        sandbox.db_session, sandbox_id
+    ):
+        return
+    if not isinstance(tasks, SQLAppConversationStartTaskService):
+        raise SandboxError(
+            'Sandbox attachment requires SQL start tasks', status_code=503
+        )
+    session = tasks.session
+    async with session.begin_nested():
+        stored = await get_stored_sandbox(
+            session, sandbox.user_context, REMOTE_BACKEND, sandbox_id, for_update=True
+        )
+        if not stored:
+            raise SandboxError(f'Sandbox not found: {sandbox_id}')
+        if await pending_release(
+            session, sandbox_id, sandbox_created_at=stored.created_at
+        ):
+            raise SandboxError('Sandbox workspace capture pending', status_code=409)
+    await tasks.save_app_conversation_start_task(task)
 
 
 async def needs_source(session: AsyncSession, sandbox_id: str) -> bool:

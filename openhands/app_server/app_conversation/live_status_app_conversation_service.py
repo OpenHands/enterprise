@@ -2389,6 +2389,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Get or create the sandbox. Declared once: a reused sandbox may be
         # absent until a new one is started; every branch ends with one.
         sandbox: SandboxInfo | None
+        attaching = False
         if gitlab_brokered:
             requested_spec_id = task.request.sandbox_spec_id
             if requested_spec_id is not None:
@@ -2447,6 +2448,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     profile_sandbox=profile_sandbox,
                 )
                 task.sandbox_from_warm_pool = sandbox.from_warm_pool
+            else:
+                attaching = True
             task.sandbox_id = sandbox.id
         else:
             sandbox_info = await self.sandbox_service.get_sandbox(
@@ -2474,10 +2477,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 task.request, sandbox_info, profile_sandbox
             )
             sandbox = sandbox_info
+            attaching = True
 
         # Update the listener with sandbox info
         task.status = AppConversationStartTaskStatus.WAITING_FOR_SANDBOX
         task.sandbox_id = sandbox.id
+
+        if attaching and isinstance(self.sandbox_service, RemoteSandboxService):
+            from server.workspace_capture.handoff import reserve_attachment
+
+            await reserve_attachment(
+                self.sandbox_service, self.app_conversation_start_task_service, task
+            )
 
         # Log sandbox assignment for observability
         conversation_id_str = (

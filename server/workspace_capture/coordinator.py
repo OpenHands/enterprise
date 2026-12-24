@@ -193,9 +193,13 @@ def main() -> int:
                 coordinator = Coordinator(
                     Inbox(bucket), RawStore(bucket), SourceJobs(client, image), stop
                 )
+                ready = False
                 while not stop.is_set():
                     try:
                         coordinator.poll()
+                        if not ready:
+                            _logger.info('workspace_capture.coordinator_ready')
+                            ready = True
                     except Exception as exc:
                         _logger.warning(
                             'Workspace capture poll failed (%s)', type(exc).__name__

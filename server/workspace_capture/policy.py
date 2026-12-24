@@ -48,8 +48,7 @@ class Grant:
 
 def enabled() -> bool:
     if (
-        _GRANTS_ENV not in os.environ
-        or constants.DEPLOYMENT_MODE != 'cloud'
+        constants.DEPLOYMENT_MODE != 'cloud'
         or constants.HOST != 'staging.all-hands.dev'
     ):
         return False
@@ -125,6 +124,11 @@ def _configured_grants() -> tuple[frozenset[UUID], dict[UUID, Grant]]:
 def selected(conversation_id: UUID | None) -> bool:
     selected_ids, _ = _configured_grants()
     return conversation_id is not None and conversation_id in selected_ids
+
+
+def selected_sandbox(sandbox_id: str) -> bool:
+    _, grants = _configured_grants()
+    return any(grant.sandbox_id == sandbox_id for grant in grants.values())
 
 
 def grant_for(conversation_id: UUID) -> Grant | None:
@@ -233,10 +237,7 @@ async def eligible(
                 sibling.conversation_version != 'V1',
                 sibling_path.is_(None),
                 sibling_path == path,
-                and_(
-                    sibling_path != _WORKSPACE_ROOT,
-                    ~sibling_path.regexp_match(_NESTED_PATH),
-                ),
+                ~sibling_path.regexp_match(_NESTED_PATH),
             ),
         )
         .exists()

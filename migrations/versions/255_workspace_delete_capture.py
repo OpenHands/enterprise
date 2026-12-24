@@ -18,6 +18,7 @@ def upgrade() -> None:
         sa.Column('sandbox_id', sa.String(63), nullable=False),
         sa.Column('owner_id', sa.UUID(), sa.ForeignKey('user.id', ondelete='SET NULL')),
         sa.Column('workspace_path', sa.String(128), nullable=False),
+        sa.Column('raw_destination', sa.String(512), nullable=False),
         sa.Column('runtime_id', sa.String(40)),
         sa.Column('requested_at', sa.DateTime(timezone=True), nullable=False),
         sa.Column('expires_at', sa.DateTime(timezone=True), nullable=False),
