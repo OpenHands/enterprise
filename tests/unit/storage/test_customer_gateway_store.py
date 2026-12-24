@@ -140,6 +140,14 @@ async def test_masked_status_has_no_key_material(store):
     assert len(out) == 1 and KEY_1 not in repr(out) and 'ciphertext' not in out[0]
 
 
+async def test_masked_status_for_one_member(store):
+    await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
+    await store.set_member_credential(ORG_ID, DAVID, KEY_D, ['deepseek'], 'op')
+    [susan] = await store.masked_status(ORG_ID, SUSAN)
+    assert susan['user_id'] == SUSAN
+    assert await store.masked_status(ORG_ID, uuid4()) == []
+
+
 async def test_disable_revokes_outstanding_tokens(store):
     await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
     pv = await store.current_policy_version(ORG_ID, SUSAN)

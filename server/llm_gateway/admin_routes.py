@@ -150,11 +150,13 @@ def build_router() -> APIRouter:
             )
         except GatewayAdminError as exc:
             raise _refused(exc) from None
-        [row] = [
-            row
-            for row in await admin_service.member_status(org_id)
-            if row['user_id'] == user_id
-        ]
+        row = await admin_service.member_key_status(org_id, user_id)
+        if row is None:
+            # Removed by a concurrent request between the save and this read.
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f'user {user_id} holds no key in this organization',
+            )
         return MemberKeyStatus(**row)
 
     return router

@@ -84,6 +84,11 @@ async def org_gateway(org_id: UUID) -> dict[str, Any] | None:
 
     A stored config that no longer validates (for example after a deployment setting
     changed) comes back as ``config: None`` with the reason, so the admin can fix it.
+
+    The config has no secret fields today, so nothing is masked yet. ``PUT`` replaces
+    the whole config, so whoever adds a ``SecretStr`` field must make ``set_org_gateway``
+    keep the stored value when the submitted one is the mask. Otherwise a read, edit
+    and save writes ``**********`` as the secret.
     """
     status = await CustomerGatewayStore.org_gateway_status(org_id)
     if status is None:
@@ -199,3 +204,9 @@ async def set_member_enabled(
 async def member_status(org_id: UUID) -> list[dict[str, Any]]:
     """Masked status per member. Never includes a key."""
     return await CustomerGatewayStore.masked_status(org_id)
+
+
+async def member_key_status(org_id: UUID, user_id: UUID) -> dict[str, Any] | None:
+    """One member's masked status, or None if they hold no key. Never includes a key."""
+    rows = await CustomerGatewayStore.masked_status(org_id, user_id)
+    return rows[0] if rows else None

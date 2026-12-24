@@ -39,6 +39,11 @@ _FORBIDDEN_HEADERS = frozenset(
     {'host', 'content-length', 'content-type', 'transfer-encoding', 'cookie'}
 )
 PROBE_TIMEOUT_S = 10.0
+# The host answered but has no /models under base_url: usually a missing or extra /v1.
+_WRONG_PATH = ProbeResult(
+    ok=False,
+    detail='base_url answered HTTP 404 for /models; check its path (for example /v1)',
+)
 
 
 class OpenAICompatibleConfig(GatewayConfig):
@@ -220,11 +225,14 @@ class OpenAICompatibleGatewayClient:
             return ProbeResult(ok=False, detail='unreachable')
 
     async def probe(self) -> ProbeResult:
-        """Any HTTP answer from ``GET /models`` proves the gateway is reachable. There is
-        no deployment-wide credential: member keys are checked when they are set."""
+        """Any HTTP answer from ``GET /models`` but 404 proves the gateway is reachable.
+        A 404 means the host answers but ``base_url`` has the wrong path. There is no
+        deployment-wide credential: member keys are checked when they are set."""
         status = await self._models_status({})
         if isinstance(status, ProbeResult):
             return status
+        if status == 404:
+            return _WRONG_PATH
         return ProbeResult(ok=True, detail=f'HTTP {status}')
 
     async def check_credential(self, key: str) -> ProbeResult:
@@ -239,6 +247,8 @@ class OpenAICompatibleGatewayClient:
             return status
         if 200 <= status < 300:
             return ProbeResult(ok=True, detail=f'HTTP {status}')
+        if status == 404:
+            return _WRONG_PATH
         if status in (401, 403):
             return ProbeResult(
                 ok=False, detail=f'the gateway refused the key (HTTP {status})'

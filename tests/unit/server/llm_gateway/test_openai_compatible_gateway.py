@@ -96,6 +96,13 @@ class _Broken(_Recorder):
         self.end_headers()
 
 
+class _NotFound(_Recorder):
+    def do_GET(self) -> None:
+        self.send_response(404)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
 class _HugeBody(_Recorder):
     """Promises a body far larger than memory and stalls after the first byte."""
 
@@ -267,7 +274,7 @@ def test_config_accepts_exactly_what_the_legacy_profile_accepted(raw, legacy_acc
     assert config.default_alias == raw.get('default_alias')
 
 
-async def test_probe_reports_reachable_on_any_http_answer_and_sends_no_key(
+async def test_probe_reports_reachable_on_a_non_404_answer_and_sends_no_key(
     gateway_server,
 ):
     driver = _driver({**RAW, 'base_url': gateway_server}, allow_http=True)
@@ -276,6 +283,18 @@ async def test_probe_reports_reachable_on_any_http_answer_and_sends_no_key(
     [(path, headers)] = _Recorder.seen
     assert path == '/v1/models'
     assert 'authorization' not in headers
+
+
+WRONG_PATH = ProbeResult(
+    ok=False,
+    detail='base_url answered HTTP 404 for /models; check its path (for example /v1)',
+)
+
+
+async def test_probe_refuses_a_404_as_a_wrong_base_url_path():
+    with _serving(_NotFound) as url:
+        result = await _driver({**RAW, 'base_url': url}, allow_http=True).probe()
+    assert result == WRONG_PATH
 
 
 async def test_probe_reports_unreachable_without_raising():
@@ -367,6 +386,7 @@ async def test_check_credential_refuses_a_key_the_gateway_refuses():
     [
         (_Forbidden, 'the gateway refused the key (HTTP 403)'),
         (_Broken, 'the gateway could not check the key (HTTP 500)'),
+        (_NotFound, WRONG_PATH.detail),
     ],
 )
 async def test_check_credential_refuses_any_answer_but_success(handler, detail):

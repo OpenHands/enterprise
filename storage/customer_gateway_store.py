@@ -287,24 +287,30 @@ class CustomerGatewayStore:
         return version
 
     @staticmethod
-    async def masked_status(org_id: UUID) -> list[dict[str, Any]]:
+    async def masked_status(
+        org_id: UUID, user_id: UUID | None = None
+    ) -> list[dict[str, Any]]:
+        """Masked status per member, or only ``user_id``'s when given."""
         table = CustomerGatewayMemberCredential
-        async with a_session_maker() as session:
-            rows = await session.execute(
-                select(
-                    table.user_id,
-                    User.email,
-                    table.fingerprint,
-                    table.credential_version,
-                    table.policy_version,
-                    table.allowed_models,
-                    table.enabled,
-                    table.last_validated_at,
-                )
-                .outerjoin(User, User.id == table.user_id)
-                .where(table.org_id == org_id)
-                .order_by(User.email, table.user_id)
+        query = (
+            select(
+                table.user_id,
+                User.email,
+                table.fingerprint,
+                table.credential_version,
+                table.policy_version,
+                table.allowed_models,
+                table.enabled,
+                table.last_validated_at,
             )
+            .outerjoin(User, User.id == table.user_id)
+            .where(table.org_id == org_id)
+            .order_by(User.email, table.user_id)
+        )
+        if user_id is not None:
+            query = query.where(table.user_id == user_id)
+        async with a_session_maker() as session:
+            rows = await session.execute(query)
             return [dict(r._mapping) for r in rows]
 
     @staticmethod
