@@ -3092,14 +3092,11 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.llm_model = parent_info.llm_model
 
     def _apply_default_trigger(self, request: AppConversationStartRequest) -> None:
-        """Default the trigger when the caller did not supply one.
-
-        Mirrors the V0 endpoint: bearer (API key) auth is ``REMOTE_API_KEY``,
-        everything else is ``GUI``.
-        """
+        user_auth = getattr(self.user_context, 'user_auth', None)
+        if getattr(user_auth, 'uses_automation_key', False) is True:
+            request.tags = {'automationtrigger': 'automation', **(request.tags or {})}
         if request.trigger is not None:
             return
-        user_auth = getattr(self.user_context, 'user_auth', None)
         auth_type = user_auth.get_auth_type() if user_auth is not None else None
         if auth_type == AuthType.BEARER:
             request.trigger = ConversationTrigger.REMOTE_API_KEY

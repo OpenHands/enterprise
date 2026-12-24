@@ -211,6 +211,13 @@ class SaasUserAuth(UserAuth):
         default_factory=dict, repr=False
     )
 
+    @property
+    def uses_automation_key(self) -> bool:
+        return (
+            self.auth_type == AuthType.BEARER
+            and self.api_key_name == ApiKeyStore.make_system_key_name('automation')
+        )
+
     def is_service_account(self) -> bool:
         return self.account_type == ACCOUNT_TYPE_SERVICE
 
