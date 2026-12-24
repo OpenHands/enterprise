@@ -86,7 +86,8 @@ class FakeAgentServer:
 def _user_context(user_id: str | None = OWNER_ID) -> AsyncMock:
     context = AsyncMock(spec=UserContext)
     context.get_user_id.return_value = user_id
-    context.get_default_sandbox_spec_id.return_value = None
+    # An ordinary launch: no Agent Profile assigns a sandbox spec.
+    context.get_agent_profile_sandbox_spec_id.return_value = None
     return context
 
 
