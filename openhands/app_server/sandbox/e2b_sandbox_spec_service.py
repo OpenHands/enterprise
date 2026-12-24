@@ -38,8 +38,8 @@ class E2BSandboxSpecInfo(SandboxSpecInfo):
         default=None,
         description=(
             'The OH_SECRET_KEY the template boots with, sent as the '
-            'X-Init-API-Key header on POST /api/init. None when the template '
-            'boots without a secret key, in which case /api/init is open.'
+            'X-Init-API-Key header on POST /api/init. None for a template that '
+            "boots with the app's public key."
         ),
     )
     agent_server_port: int = Field(

@@ -9,11 +9,12 @@ snapshot of an already-started server rather than installing anything.
     export E2B_API_KEY=...
     export E2B_DOMAIN=...          # e.g. e2b.app, or your self hosted domain
     export E2B_API_URL=...         # self hosted clusters only
-    uv run scripts/e2b/build_template.py
+    uv run scripts/e2b/build_template.py --init-env init.env
 
-The init key it prints is the `X-Init-API-Key` the app server must present on
-`POST /api/init`; set it as `E2B_INIT_API_KEY` wherever the app server runs.
-Pass `--init-api-key` to rebuild an existing template without rotating it.
+`init.env` holds the app server's public key, which lets only that app server
+claim a sandbox. Get it by running this where the app server runs:
+
+    python -m openhands.app_server.sandbox.agent_server_init > init.env
 
 Template builds on a self hosted cluster are worth treating as retryable: an
 `internal error occurred` failure part way through generally succeeds on an
@@ -22,11 +23,10 @@ identical re-run.
 
 import argparse
 import asyncio
-import base64
-import os
-import secrets
+import shlex
 import sys
 from importlib.metadata import version
+from pathlib import Path
 
 from e2b import AsyncTemplate, wait_for_port
 from e2b.template.main import TemplateFinal
@@ -41,10 +41,16 @@ def default_image() -> str:
     return f'{DEFAULT_IMAGE_REPOSITORY}:{version("openhands-agent-server")}-python'
 
 
-def build_template(image: str, init_api_key: str) -> TemplateFinal:
+def read_init_env(path: Path) -> dict[str, str]:
+    """The settings in the app server's output, one NAME=value per line."""
+    lines = filter(None, path.read_text().splitlines())
+    return dict(line.split('=', 1) for line in lines)
+
+
+def build_template(image: str, init_env: dict[str, str]) -> TemplateFinal:
+    env = {'OH_DEFERRED_INIT': '1', **init_env}
     start_cmd = (
-        'OH_DEFERRED_INIT=1 '
-        f'OH_SECRET_KEY={init_api_key} '
+        ' '.join(f'{name}={shlex.quote(value)}' for name, value in env.items()) + ' '
         # The agent server binds loopback unless a session API key is
         # configured at boot, and under deferred init there is none, so the
         # bind host has to be spelled out or nothing outside the sandbox can
@@ -60,7 +66,7 @@ def build_template(image: str, init_api_key: str) -> TemplateFinal:
         # `wait_for_port` shells out to `ss`, which the published image does
         # not ship.
         .run_cmd('apt-get update -qq && apt-get install -y -qq iproute2')
-        .set_envs({'OH_DEFERRED_INIT': '1', 'OH_SECRET_KEY': init_api_key})
+        .set_envs(env)
         .set_start_cmd(start_cmd, wait_for_port(AGENT_SERVER_PORT))
     )
 
@@ -75,9 +81,10 @@ async def main() -> int:
         'installed openhands-agent-server version.',
     )
     parser.add_argument(
-        '--init-api-key',
-        default=os.getenv('E2B_INIT_API_KEY'),
-        help='OH_SECRET_KEY baked into the template. Generated when omitted.',
+        '--init-env',
+        type=Path,
+        required=True,
+        help="File with the app server's public key settings. See above.",
     )
     parser.add_argument('--cpu-count', type=int, default=2)
     # 2048 is the size this template has been exercised at end to end. Raising
@@ -88,13 +95,11 @@ async def main() -> int:
     args = parser.parse_args()
 
     image = args.image or default_image()
-    init_api_key = args.init_api_key or base64.urlsafe_b64encode(
-        secrets.token_bytes(32)
-    ).decode().rstrip('=')
+    init_env = read_init_env(args.init_env)
 
     print(f'Building template {args.name!r} from {image}')
     info = await AsyncTemplate.build(
-        build_template(image, init_api_key),
+        build_template(image, init_env),
         name=args.name,
         cpu_count=args.cpu_count,
         memory_mb=args.memory_mb,
@@ -104,7 +109,6 @@ async def main() -> int:
     print('\nConfigure the app server with:')
     print('  RUNTIME=e2b')
     print(f'  E2B_TEMPLATE={args.name}')
-    print(f'  E2B_INIT_API_KEY={init_api_key}')
     return 0
 
 

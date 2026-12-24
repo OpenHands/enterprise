@@ -28,6 +28,10 @@ from kubernetes_asyncio.config import ConfigException
 from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
+from openhands.app_server.sandbox.agent_server_init import (
+    post_init,
+    rejected_init_message,
+)
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.k8s_agent_sandbox_spec_service import (
     K8sAgentSandboxSpecInfo,
@@ -73,6 +77,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     search_stored_sandboxes,
 )
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
@@ -98,12 +103,6 @@ FAILED_REASONS = TERMINAL_CLAIM_READY_REASONS | {
     'PodSucceeded',
 }
 
-MISSING_INIT_API_KEY = (
-    "has no init API key. The pool's SandboxTemplate boots the agent server "
-    'with a static OH_SECRET_KEY, and the app server must be configured with '
-    'the same value: set AGENT_SANDBOX_INIT_API_KEY (or '
-    'OH_SANDBOX_SPEC_SPECS_0_INIT_API_KEY).'
-)
 MISSING_ROUTER_URL = (
     'AGENT_SANDBOX_ROUTER_URL is not set. It is the public URL of the '
     "agent-sandbox router's path-routing prefix, for example "
@@ -316,6 +315,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
     claim_timeout_seconds: int
     init_timeout_seconds: int
     poll_interval: float
+    jwt_service: JwtService
     web_url: str | None = None
     webhook_base_url: str | None = None
     permitted_cors_origins: list[str] = field(default_factory=list)
@@ -540,12 +540,6 @@ class K8sAgentSandboxService(ManagedSandboxService):
                 profile_spec_fallback=self.egress_group_support is False,
             )
         )
-        # Checked before the claim: without the key the handshake cannot
-        # succeed, so a warm pod would be spent on a 401.
-        if _init_api_key(sandbox_spec) is None:
-            raise SandboxError(
-                f'Sandbox spec {sandbox_spec.id!r} {MISSING_INIT_API_KEY}'
-            )
 
         claim_name, sandbox_name = await self.k8s.claim(
             sandbox_spec.id,
@@ -617,15 +611,15 @@ class K8sAgentSandboxService(ManagedSandboxService):
         if not await self._wait_for_dormant(agent_server_url, allow_initialized):
             return
 
-        init_api_key = _init_api_key(sandbox_spec)
-        headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
         try:
             body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
             await apply_public_skill_policy(body['env'], self.db_session)
-            response = await self.httpx_client.post(
-                f'{agent_server_url}/api/init',
-                json=body,
-                headers=headers,
+            response = await post_init(
+                self.httpx_client,
+                agent_server_url,
+                body,
+                self.jwt_service,
+                _init_api_key(sandbox_spec),
             )
         except httpx.HTTPError as exc:
             raise SandboxError(
@@ -638,9 +632,10 @@ class K8sAgentSandboxService(ManagedSandboxService):
             )
             if response.status_code == 401:
                 raise SandboxError(
-                    f'The agent server in sandbox {sandbox_name} rejected the init '
-                    'API key. It must match the OH_SECRET_KEY in the SandboxTemplate '
-                    f'behind warm pool {sandbox_spec.id!r}.'
+                    rejected_init_message(
+                        f'The SandboxTemplate behind warm pool {sandbox_spec.id!r}',
+                        'AGENT_SANDBOX_INIT_API_KEY',
+                    )
                 )
             raise SandboxError(f'Failed to initialize sandbox {sandbox_name}')
 
@@ -700,7 +695,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
         body: dict[str, Any] = {
             'session_api_keys': [session_api_key],
             # What the agent server uses when it has no secret key of its own.
-            # Sent because the template boots it holding the shared init key.
+            # Sent because a template may boot it holding a shared init key.
             # It lives as long as the session key, so secrets persisted on the
             # volume still decrypt after a resume.
             'secret_key': session_api_key,
@@ -877,6 +872,7 @@ class K8sAgentSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
+            get_jwt_service,
             get_sandbox_spec_service,
             get_user_context,
         )
@@ -891,6 +887,7 @@ class K8sAgentSandboxServiceInjector(ManagedSandboxServiceInjector):
                 get_httpx_client(state, request) as httpx_client,
                 get_sandbox_spec_service(state, request) as sandbox_spec_service,
                 get_db_session(state, request) as db_session,
+                get_jwt_service(state, request) as jwt_service,
             ):
                 yield K8sAgentSandboxService(
                     sandbox_spec_service=sandbox_spec_service,
@@ -903,6 +900,7 @@ class K8sAgentSandboxServiceInjector(ManagedSandboxServiceInjector):
                     claim_timeout_seconds=self.claim_timeout_seconds,
                     init_timeout_seconds=self.init_timeout_seconds,
                     poll_interval=self.poll_interval,
+                    jwt_service=jwt_service,
                     web_url=config.web_url,
                     webhook_base_url=self.webhook_base_url,
                     permitted_cors_origins=config.permitted_cors_origins,

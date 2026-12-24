@@ -38,7 +38,8 @@ class K8sAgentSandboxSpecInfo(SandboxSpecInfo):
         default=None,
         description=(
             "The OH_SECRET_KEY the pool's SandboxTemplate boots the agent server "
-            'with, sent as the X-Init-API-Key header on POST /api/init.'
+            'with, sent as the X-Init-API-Key header on POST /api/init. None for '
+            "a template that boots with the app's public key."
         ),
     )
     agent_server_port: int = Field(

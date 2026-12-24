@@ -1,9 +1,8 @@
 # The agent server pod every sandbox runs. Warm pods boot before any user
 # exists, so nothing per user can be in here. The agent server starts dormant
 # (OH_DEFERRED_INIT), and the app hands it its session key, webhook and
-# settings through POST /api/init after claiming it. OH_SECRET_KEY is the key
-# the app must present to do that: the agent-server-init Secret, which the app
-# gets as AGENT_SANDBOX_INIT_API_KEY.
+# settings through POST /api/init after claiming it. The agent-server-init
+# ConfigMap holds the app's public key, so only the app can do that.
 #
 # Use the image tag that matches the openhands-agent-server version in the
 # app's uv.lock.
@@ -28,16 +27,14 @@ spec:
         fsGroup: 10001
       containers:
         - name: agent-server
-          image: ghcr.io/openhands/agent-server:1.62.0-python
+          image: ghcr.io/openhands/agent-server:1.73.1-python
           args: ["--host", "0.0.0.0", "--port", "8000"]
+          envFrom:
+            - configMapRef:
+                name: agent-server-init
           env:
             - name: OH_DEFERRED_INIT
               value: "1"
-            - name: OH_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: agent-server-init
-                  key: init-api-key
             - name: OH_ENABLE_VNC
               value: "0"
             # VSCode's path on the router. The router strips it before

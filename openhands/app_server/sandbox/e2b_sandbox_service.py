@@ -21,6 +21,10 @@ from fastapi import Request
 from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
+from openhands.app_server.sandbox.agent_server_init import (
+    post_init,
+    rejected_init_message,
+)
 from openhands.app_server.sandbox.e2b_sandbox_spec_service import (
     E2BSandboxSpecInfo,
 )
@@ -66,6 +70,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     search_stored_sandboxes,
 )
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
@@ -126,14 +131,6 @@ def _auth_error(exc: AuthenticationException) -> SandboxError:
 # it is reported rather than retried.
 PLACEMENT_FAILURE_MARKER = 'failed to place sandbox'
 
-MISSING_INIT_API_KEY = (
-    'has no init API key. The E2B template boots its agent server with a '
-    'static OH_SECRET_KEY, and the app server must be configured with the '
-    'same value: set E2B_INIT_API_KEY (or '
-    'OH_SANDBOX_SPEC_SPECS_0_INIT_API_KEY) to the key the template was built '
-    'with - scripts/e2b/build_template.py prints it.'
-)
-
 
 @dataclass
 class E2BSandboxService(ManagedSandboxService):
@@ -162,6 +159,7 @@ class E2BSandboxService(ManagedSandboxService):
     init_poll_interval: float
     resume_retries: int
     resume_retry_interval: float
+    jwt_service: JwtService
     api_url: str | None = None
     web_url: str | None = None
     permitted_cors_origins: list[str] = field(default_factory=list)
@@ -450,14 +448,6 @@ class E2BSandboxService(ManagedSandboxService):
             )
         )
 
-        # Checked before create: without the key the init handshake cannot
-        # succeed, so the sandbox would be built only to be killed a moment
-        # later with a 401 that says nothing about the actual cause.
-        if _init_api_key(sandbox_spec) is None:
-            raise SandboxError(
-                f'Sandbox spec {sandbox_spec.id!r} {MISSING_INIT_API_KEY}'
-            )
-
         metadata = {
             MANAGED_METADATA_KEY: 'true',
             SANDBOX_SPEC_ID_METADATA_KEY: sandbox_spec.id,
@@ -554,15 +544,15 @@ class E2BSandboxService(ManagedSandboxService):
         )
         await self._wait_for_dormant(agent_server_url)
 
-        init_api_key = _init_api_key(sandbox_spec)
-        headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
         try:
             body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
             await apply_public_skill_policy(body['env'], self.db_session)
-            response = await self.httpx_client.post(
-                f'{agent_server_url}/api/init',
-                json=body,
-                headers=headers,
+            response = await post_init(
+                self.httpx_client,
+                agent_server_url,
+                body,
+                self.jwt_service,
+                _init_api_key(sandbox_spec),
             )
         except httpx.HTTPError as exc:
             raise SandboxError(
@@ -575,9 +565,9 @@ class E2BSandboxService(ManagedSandboxService):
             )
             if response.status_code == 401:
                 raise SandboxError(
-                    f'The agent server in sandbox {e2b_sandbox_id} rejected the '
-                    'init API key. It must match the OH_SECRET_KEY baked into '
-                    f'template {sandbox_spec.id!r}.'
+                    rejected_init_message(
+                        f'E2B template {sandbox_spec.id!r}', 'E2B_INIT_API_KEY'
+                    )
                 )
             raise SandboxError(f'Failed to initialize sandbox {e2b_sandbox_id}')
 
@@ -836,6 +826,7 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
+            get_jwt_service,
             get_sandbox_spec_service,
             get_user_context,
         )
@@ -846,6 +837,7 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_httpx_client(state, request) as httpx_client,
             get_sandbox_spec_service(state, request) as sandbox_spec_service,
             get_db_session(state, request) as db_session,
+            get_jwt_service(state, request) as jwt_service,
         ):
             yield E2BSandboxService(
                 sandbox_spec_service=sandbox_spec_service,
@@ -861,6 +853,7 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
                 init_poll_interval=self.init_poll_interval,
                 resume_retries=self.resume_retries,
                 resume_retry_interval=self.resume_retry_interval,
+                jwt_service=jwt_service,
                 web_url=config.web_url,
                 permitted_cors_origins=config.permitted_cors_origins,
                 lifecycle=self.lifecycle,
