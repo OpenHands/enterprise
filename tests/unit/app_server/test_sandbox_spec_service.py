@@ -374,3 +374,19 @@ async def test_unresolvable_profile_does_not_block_a_direct_sandbox_start():
     context.get_user_info = AsyncMock(side_effect=HTTPException(404))
 
     assert await effective_agent_profile_sandbox_spec_id(context) is None
+
+
+def test_default_remote_spec_keeps_the_workspace_in_the_runtime_users_home():
+    from openhands.app_server.sandbox.remote_sandbox_spec_service import (
+        get_default_sandbox_specs,
+    )
+
+    [spec] = get_default_sandbox_specs()
+
+    assert spec.working_dir == '/home/openhands/project'
+    assert spec.initial_env['OH_CONVERSATIONS_PATH'] == (
+        '/home/openhands/.openhands/conversations'
+    )
+    assert spec.initial_env['OH_BASH_EVENTS_DIR'] == (
+        '/home/openhands/.openhands/bash_events'
+    )

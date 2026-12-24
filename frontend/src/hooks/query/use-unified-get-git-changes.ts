@@ -24,14 +24,21 @@ export const useUnifiedGetGitChanges = () => {
   const conversationUrl = conversation?.conversation_url;
   const sessionApiKey = conversation?.session_api_key;
   const selectedRepository = conversation?.selected_repository;
+  const workspaceDir = conversation?.tags?.archiveworkspacepath;
 
   const useSandboxGrouping =
     settings?.sandbox_grouping_strategy !== "NO_GROUPING" &&
     settings?.sandbox_grouping_strategy !== undefined;
 
   const gitPath = React.useMemo(
-    () => getGitPath(conversationId, selectedRepository, useSandboxGrouping),
-    [conversationId, selectedRepository, useSandboxGrouping],
+    () =>
+      getGitPath(
+        conversationId,
+        selectedRepository,
+        useSandboxGrouping,
+        workspaceDir,
+      ),
+    [conversationId, selectedRepository, useSandboxGrouping, workspaceDir],
   );
 
   const result = useQuery({

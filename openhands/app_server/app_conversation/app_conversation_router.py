@@ -345,6 +345,11 @@ RepositoryQuery = Annotated[
 ]
 
 
+# Sandboxes started before the workspace moved into the home directory still
+# report the frontend's old ``/workspace/project`` convention.
+LEGACY_WORKING_DIR_ROOT = '/workspace'
+
+
 def _conversation_working_dir(ctx: AgentServerContext) -> str:
     """The conversation's authoritative working directory.
 
@@ -2359,7 +2364,7 @@ async def get_conversation_git_changes(
         str | None,
         Query(
             description=(
-                'Absolute path to the git repository root (e.g. /workspace/project). '
+                'Absolute path to the git repository root (e.g. /home/openhands/project). '
                 "Defaults to the selected repository's folder."
             ),
         ),
@@ -2559,10 +2564,11 @@ def _resolve_file_path(
     # parent (``/workspace/project``), and the bare ``working_dir`` (which is
     # a parent of the clone) is only a last resort.
     stale_roots: list[str] = []
-    if repo_name:
-        stale_roots.append(f'{working_dir}/project/{repo_name}')
-        stale_roots.append(f'{working_dir}/{repo_name}')
-    stale_roots.append(f'{working_dir}/project')
+    for base in (working_dir, LEGACY_WORKING_DIR_ROOT):
+        if repo_name:
+            stale_roots.append(f'{base}/project/{repo_name}')
+            stale_roots.append(f'{base}/{repo_name}')
+        stale_roots.append(f'{base}/project')
     stale_roots.append(working_dir)
     for root in sorted({r.rstrip('/') for r in stale_roots}, key=len, reverse=True):
         if normalized == root or normalized.startswith(root + '/'):

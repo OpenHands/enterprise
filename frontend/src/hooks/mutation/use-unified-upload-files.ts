@@ -40,6 +40,7 @@ export const useUnifiedUploadFiles = () => {
         conversationUrl: conversation.conversation_url,
         sessionApiKey: conversation.session_api_key,
         files,
+        workspaceDir: conversation.tags?.archiveworkspacepath,
       });
     },
     meta: {
