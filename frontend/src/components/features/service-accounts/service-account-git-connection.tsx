@@ -31,6 +31,9 @@ export function ServiceAccountGitConnection({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [provider, setProvider] = useState<Provider>("github");
   const [host, setHost] = useState("");
+  // Kept apart from the Bitbucket host so switching providers never carries a
+  // Bitbucket server over as a GitHub tenant. Empty means github.com.
+  const [githubHost, setGithubHost] = useState("");
   const [token, setToken] = useState("");
   const [appId, setAppId] = useState("");
   const [installationId, setInstallationId] = useState("");
@@ -40,7 +43,13 @@ export function ServiceAccountGitConnection({
   useEffect(() => {
     if (!connection || editing) return;
     setProvider(connection.provider);
-    setHost(connection.host ?? "");
+    if (connection.provider === "github") {
+      setGithubHost(connection.host ?? "");
+      setHost("");
+    } else {
+      setHost(connection.host ?? "");
+      setGithubHost("");
+    }
     setAppId(connection.github_app_id?.toString() ?? "");
     setInstallationId(connection.github_installation_id?.toString() ?? "");
   }, [connection, editing]);
@@ -64,6 +73,7 @@ export function ServiceAccountGitConnection({
             app_id: Number(appId),
             installation_id: Number(installationId),
             private_key: privateKey,
+            ...(githubHost.trim() ? { host: githubHost.trim() } : {}),
           }
         : { provider, host, token };
     putConnection.mutate(body, { onSuccess: closeEditor });
@@ -115,7 +125,7 @@ export function ServiceAccountGitConnection({
             </div>
             <div className="mt-1 text-xs text-[#A3A3A3]">
               {connection.provider === "github"
-                ? `${t(I18nKey.SERVICE_ACCOUNTS$GIT_APP_ID)} ${connection.github_app_id} · ${t(I18nKey.SERVICE_ACCOUNTS$GIT_INSTALLATION_ID)} ${connection.github_installation_id}`
+                ? `${connection.host ?? "github.com"} · ${t(I18nKey.SERVICE_ACCOUNTS$GIT_APP_ID)} ${connection.github_app_id} · ${t(I18nKey.SERVICE_ACCOUNTS$GIT_INSTALLATION_ID)} ${connection.github_installation_id}`
                 : connection.host}
             </div>
           </div>
@@ -164,12 +174,32 @@ export function ServiceAccountGitConnection({
             <>
               <label className="block text-sm text-white">
                 <span className="mb-1 block">
+                  {t(I18nKey.SERVICE_ACCOUNTS$GIT_GITHUB_HOST)}
+                </span>
+                <input
+                  data-testid="service-account-git-github-host"
+                  value={githubHost}
+                  onChange={(event) => setGithubHost(event.target.value)}
+                  placeholder="github.com"
+                  className={inputClassName}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                />
+                <span className="mt-1 block text-xs text-[#A3A3A3]">
+                  {t(I18nKey.SERVICE_ACCOUNTS$GIT_GITHUB_HOST_HELP)}
+                </span>
+              </label>
+              <label className="block text-sm text-white">
+                <span className="mb-1 block">
                   {t(I18nKey.SERVICE_ACCOUNTS$GIT_APP_ID)}
                 </span>
                 <input
                   type="number"
                   min="1"
                   required
+                  data-testid="service-account-git-app-id"
                   value={appId}
                   onChange={(event) => setAppId(event.target.value)}
                   className={inputClassName}
@@ -183,6 +213,7 @@ export function ServiceAccountGitConnection({
                   type="number"
                   min="1"
                   required
+                  data-testid="service-account-git-installation-id"
                   value={installationId}
                   onChange={(event) => setInstallationId(event.target.value)}
                   className={inputClassName}
@@ -195,6 +226,7 @@ export function ServiceAccountGitConnection({
                 <textarea
                   required
                   rows={5}
+                  data-testid="service-account-git-private-key"
                   value={privateKey}
                   onChange={(event) => setPrivateKey(event.target.value)}
                   className={inputClassName}

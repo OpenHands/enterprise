@@ -2,6 +2,10 @@ import os
 
 from pydantic import SecretStr
 
+from openhands.app_server.integrations.github.ghe_cloud import (
+    ghe_cloud_api_urls,
+    is_ghe_cloud_host,
+)
 from openhands.app_server.integrations.github.service import (
     GitHubBranchesMixin,
     GitHubFeaturesMixin,
@@ -59,7 +63,14 @@ class GitHubService(
         if token:
             self.token = token
 
-        if base_domain and base_domain != 'github.com':
+        # The browser and Git host repository URLs are on. Lowercase, so a tenant
+        # host is recognized however the admin typed it.
+        self.web_host = (base_domain or 'github.com').lower()
+        if is_ghe_cloud_host(self.web_host):
+            # GitHub Enterprise Cloud with data residency: api.TENANT.ghe.com.
+            self.BASE_URL, self.GRAPHQL_URL = ghe_cloud_api_urls(self.web_host)
+        elif base_domain and base_domain != 'github.com':
+            # GitHub Enterprise Server: the API sits under the host's /api/v3.
             self.BASE_URL = f'https://{base_domain}/api/v3'
             self.GRAPHQL_URL = f'https://{base_domain}/api/graphql'
 
