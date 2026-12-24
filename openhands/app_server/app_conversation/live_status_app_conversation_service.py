@@ -1615,6 +1615,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 conversation_tags['git_provider'] = git_provider.value
             if request.selected_branch:
                 conversation_tags['selected_branch'] = request.selected_branch
+            if request.trigger == ConversationTrigger.GUI:
+                conversation_tags.setdefault('clientsource', 'agentcanvas')
 
             app_conversation_info = AppConversationInfo(
                 id=info.id,

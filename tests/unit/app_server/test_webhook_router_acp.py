@@ -400,10 +400,10 @@ async def test_conversation_without_trigger_or_automation_tags_defaults_to_api_k
 
 
 @pytest.mark.asyncio
-async def test_gui_trigger_stamps_clientsource_tag(
+async def test_webhook_keeps_the_clientsource_tag_of_the_start(
     async_session, service, sandbox_record
 ):
-    """Conversations with trigger=GUI get a clientsource=agentcanvas tag."""
+    """The start sets the tag; a payload without it must not remove it."""
     conversation_info = _make_llm_conversation_info()
     existing = AppConversationInfo(
         id=conversation_info.id,
@@ -411,6 +411,7 @@ async def test_gui_trigger_stamps_clientsource_tag(
         sandbox_id=sandbox_record.id,
         created_by_user_id=sandbox_record.created_by_user_id,
         trigger=ConversationTrigger.GUI,
+        tags={'clientsource': 'agentcanvas'},
     )
 
     with patch(

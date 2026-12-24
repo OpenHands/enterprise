@@ -7733,6 +7733,7 @@ class TestLiveStatusAppConversationService:
         mock_agent.llm.model = 'gpt-4'
         mock_start_request = Mock(spec=StartConversationRequest)
         mock_start_request.agent = mock_agent
+        mock_start_request.tags = {}
         mock_start_request.model_dump.return_value = {'test': 'data'}
         self.service._build_start_conversation_request_for_user = AsyncMock(
             return_value=mock_start_request
@@ -7755,6 +7756,38 @@ class TestLiveStatusAppConversationService:
         return self.mock_app_conversation_info_service.save_app_conversation_info.call_args[
             0
         ][0]
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.parametrize(
+        ('trigger', 'tags', 'expected'),
+        [
+            (ConversationTrigger.GUI, None, 'agentcanvas'),
+            (ConversationTrigger.GUI, {'clientsource': 'other'}, 'other'),
+            (ConversationTrigger.REMOTE_API_KEY, None, None),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_saves_the_client_source_of_gui_conversations(
+        self,
+        mock_conversation_info_class,
+        mock_remote_workspace_class,
+        trigger,
+        tags,
+        expected,
+    ):
+        """The saved row has the tag, whether a webhook arrives before or after it."""
+        saved_info = await self._start_and_get_saved_info(
+            AppConversationStartRequest(trigger=trigger, tags=tags),
+            mock_conversation_info_class,
+            mock_remote_workspace_class,
+        )
+
+        assert saved_info.tags.get('clientsource') == expected
 
     @patch(
         'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
