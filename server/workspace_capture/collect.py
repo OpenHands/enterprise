@@ -45,6 +45,8 @@ def collect(
         )
         return False
 
+    if store.staged(capture):
+        return True
     try:
         stats = pack_workspace(
             _SOURCE,

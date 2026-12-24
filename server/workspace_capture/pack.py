@@ -24,6 +24,9 @@ _MAX_DEPTH = 64
 _MAX_PATH_BYTES = 4096
 _READ_BYTES = 1024 * 1024
 _MAX_STATE_JSON_BYTES = 8 * _READ_BYTES
+_WORKSPACE_ROOT = '/workspace/project'
+_CONVERSATION_NAME = re.compile(r'[0-9a-f]{32}')
+_NESTED_WORKSPACE = re.compile(rf'{_WORKSPACE_ROOT}/[0-9a-f]{{32}}')
 _GIT_PRIVATE_ENTRIES = {
     'config',
     'config.worktree',
@@ -132,18 +135,29 @@ def _finite_json_float(value: str) -> float:
     return number
 
 
+def _load_state_json(data: bytes) -> object:
+    return json.loads(
+        data.decode('utf-8'),
+        object_pairs_hook=_unique_json_fields,
+        parse_constant=_reject_json_constant,
+        parse_float=_finite_json_float,
+    )
+
+
+def _workspace_binding(meta: object, conversation: str) -> str | None:
+    if not isinstance(meta, dict) or meta.get('id') != conversation:
+        return None
+    workspace = meta.get('workspace')
+    if not isinstance(workspace, dict):
+        return None
+    working_dir = workspace.get('working_dir')
+    return working_dir if isinstance(working_dir, str) else None
+
+
 def _redact_json_record(data: bytes, path: Path) -> bytes:
     try:
         # The SDK helper also returns None for malformed input.
-        scalar = isinstance(
-            json.loads(
-                data.decode('utf-8'),
-                object_pairs_hook=_unique_json_fields,
-                parse_constant=_reject_json_constant,
-                parse_float=_finite_json_float,
-            ),
-            str,
-        )
+        scalar = isinstance(_load_state_json(data), str)
         if scalar:
             redacted = redacted_json_bytes(b'[' + data + b']', path)
             return data if redacted is None else redacted[1:-1]
@@ -198,6 +212,7 @@ class _ArchivePass:
         self.remaining_entries = max_files
         self.archive = archive
         self.fingerprint = hashlib.sha256()
+        self.scope_fingerprint = hashlib.sha256()
         self.file_count = 0
         self.source_bytes = 0
         self.uncompressed_bytes = 0
@@ -208,26 +223,114 @@ class _ArchivePass:
         modern = _exists(source, '.openhands-layout') or not (
             _exists(source, 'project') and _exists(source, 'conversations')
         )
-        state = ('conversations', conversation)
-        project = tuple(workspace_path.removeprefix('/workspace/').split('/'))
+        catalog = ('state', 'conversations') if modern else ('conversations',)
+        project = ('workspace', 'project') if modern else ('project',)
+        nested = workspace_path != _WORKSPACE_ROOT
 
+        if self.archive is not None:
+            self._check_scopes(source, catalog, project)
         self._add_directory('workspace')
         self._add_directory('workspace/state')
         self._add_directory('workspace/state/conversations')
         self._tree(
             source,
-            ('state', *state) if modern else state,
+            (*catalog, conversation),
             f'workspace/state/conversations/{conversation}',
             sdk_state=True,
         )
         self._add_directory('workspace/workspace')
-        if len(project) > 1:
+        if nested:
             self._add_directory('workspace/workspace/project')
         self._tree(
             source,
-            ('workspace', *project) if modern else project,
+            (*project, conversation) if nested else project,
             f'workspace{workspace_path}',
         )
+        if self.archive is None:
+            self._check_scopes(source, catalog, project)
+
+    def _check_scopes(
+        self, source: int, catalog: tuple[str, ...], project: tuple[str, ...]
+    ) -> None:
+        with ExitStack() as stack:
+            projects = source
+            for name in catalog:
+                source = stack.enter_context(
+                    _descriptor(name, _DIRECTORY_FLAGS, source)
+                )
+                metadata = os.fstat(source)
+                self._check_device(metadata)
+                self.scope_fingerprint.update(repr(_identity(metadata)).encode('ascii'))
+            metadata = os.fstat(source)
+            names = self._list_entries(source)
+            if self.workspace_path == _WORKSPACE_ROOT:
+                if names != [self.conversation]:
+                    raise ValueError('Root workspace has ambiguous SDK state')
+            else:
+                if self.conversation not in names:
+                    raise ValueError('Required SDK state is missing')
+                for part in project:
+                    projects = stack.enter_context(
+                        _descriptor(part, _DIRECTORY_FLAGS, projects)
+                    )
+                    self._check_device(os.fstat(projects))
+                for name in names:
+                    if name != self.conversation:
+                        self._check_sibling_scope(source, name, projects)
+            _require_unchanged(metadata, os.fstat(source))
+            self.scope_fingerprint.update(repr(_signature(metadata)).encode('ascii'))
+
+    def _check_sibling_scope(
+        self, parent: int, conversation: str, projects: int
+    ) -> None:
+        if not _CONVERSATION_NAME.fullmatch(conversation):
+            raise ValueError('Nested workspace has ambiguous SDK state')
+        self._count_entry()
+        try:
+            with _descriptor(conversation, _DIRECTORY_FLAGS, parent) as directory:
+                sibling = os.fstat(directory)
+                self._check_device(sibling)
+                metadata = _entry_stat(directory, 'meta.json')
+                self._check_device(metadata)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    raise ValueError('Sibling SDK workspace metadata is unsafe')
+                if metadata.st_size > _MAX_STATE_JSON_BYTES:
+                    raise ValueError('Capture SDK state JSON byte limit exceeded')
+                self._count_source_bytes(metadata.st_size)
+                with _file_content(directory, 'meta.json', metadata) as stream:
+                    data = stream.read(metadata.st_size)
+                    if len(data) != metadata.st_size:
+                        raise RuntimeError('Capture source changed during packing')
+                    try:
+                        working_dir = _workspace_binding(
+                            _load_state_json(data), conversation
+                        )
+                    except (ValueError, RecursionError):
+                        raise ValueError(
+                            'Sibling SDK state contains invalid JSON'
+                        ) from None
+                _require_unchanged(metadata, _entry_stat(directory, 'meta.json'))
+            if _identity(sibling) != _identity(_entry_stat(parent, conversation)):
+                raise RuntimeError('Capture source changed during packing')
+        except FileNotFoundError:
+            raise ValueError('Sibling SDK workspace metadata is missing') from None
+
+        if (
+            working_dir is None
+            or not _NESTED_WORKSPACE.fullmatch(working_dir)
+            or working_dir == self.workspace_path
+        ):
+            raise ValueError('Sibling SDK workspace is ambiguous or overlaps capture')
+        try:
+            directory_stat = _entry_stat(projects, working_dir.rsplit('/', 1)[1])
+        except FileNotFoundError:
+            pass
+        else:
+            self._check_device(directory_stat)
+            if not stat.S_ISDIR(directory_stat.st_mode):
+                raise ValueError('Sibling workspace must be a directory')
+        binding = (conversation, _identity(sibling), _signature(metadata), working_dir)
+        self.scope_fingerprint.update(repr(binding).encode('ascii'))
 
     def _tree(
         self,
@@ -245,13 +348,6 @@ class _ArchivePass:
                 metadata = os.fstat(source)
                 self._check_device(metadata)
                 self._record(name, _identity(metadata))
-                if (
-                    sdk_state
-                    and name == 'conversations'
-                    and self.workspace_path == '/workspace/project'
-                ):
-                    if self._list_entries(source) != [self.conversation]:
-                        raise ValueError('Root workspace has ambiguous SDK state')
             self._directory(source, arcname, os.fstat(source), sdk_state=sdk_state)
 
     def _directory(
@@ -314,12 +410,20 @@ class _ArchivePass:
         names: list[str] = []
         with os.scandir(fd) as entries:
             for entry in entries:
-                self.remaining_entries -= 1
-                if self.remaining_entries < 0:
-                    raise ValueError('Capture entry limit exceeded')
+                self._count_entry()
                 names.append(entry.name)
         names.sort()
         return names
+
+    def _count_entry(self) -> None:
+        self.remaining_entries -= 1
+        if self.remaining_entries < 0:
+            raise ValueError('Capture entry limit exceeded')
+
+    def _count_source_bytes(self, size: int) -> None:
+        self.source_bytes += size
+        if self.source_bytes > self.max_bytes:
+            raise ValueError('Capture byte limit exceeded')
 
     def _file(
         self,
@@ -329,9 +433,7 @@ class _ArchivePass:
         metadata: os.stat_result,
         redact: Path | None,
     ) -> None:
-        self.source_bytes += metadata.st_size
-        if self.source_bytes > self.max_bytes:
-            raise ValueError('Capture byte limit exceeded')
+        self._count_source_bytes(metadata.st_size)
         self.file_count += 1
         self._record(arcname, _signature(metadata))
         with _file_content(parent, name, metadata) as stream:
@@ -353,12 +455,9 @@ class _ArchivePass:
                     arcname
                     == f'workspace/state/conversations/{self.conversation}/meta.json'
                 ):
-                    meta = json.loads(payload)
                     if (
-                        not isinstance(meta, dict)
-                        or meta.get('id') != self.conversation
-                        or not isinstance(meta.get('workspace'), dict)
-                        or meta['workspace'].get('working_dir') != self.workspace_path
+                        _workspace_binding(json.loads(payload), self.conversation)
+                        != self.workspace_path
                     ):
                         raise ValueError('SDK workspace does not match the capture')
                 size = len(payload)
@@ -403,8 +502,8 @@ def pack_workspace(
 ) -> dict[str, int | str]:
     conversation = conversation_id.hex
     if workspace_path not in (
-        '/workspace/project',
-        f'/workspace/project/{conversation}',
+        _WORKSPACE_ROOT,
+        f'{_WORKSPACE_ROOT}/{conversation}',
     ):
         raise ValueError('Invalid capture workspace path')
     if not re.fullmatch(r'[0-9a-f]{64}', capture_key):
@@ -443,6 +542,7 @@ def pack_workspace(
         verified.run(root, conversation, workspace_path)
         if (
             written.fingerprint.digest() != verified.fingerprint.digest()
+            or written.scope_fingerprint.digest() != verified.scope_fingerprint.digest()
             or root_identity != _identity(os.stat(source, follow_symlinks=False))
         ):
             raise RuntimeError('Capture source changed during packing')

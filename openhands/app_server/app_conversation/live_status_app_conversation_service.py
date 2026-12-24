@@ -2219,6 +2219,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 if not isinstance(getattr(sandbox, 'egress_group', None), str)
                 or not sandbox.egress_group
             ]
+            if isinstance(self.sandbox_service, RemoteSandboxService):
+                from server.workspace_capture.handoff import available_for_grouping
+
+                running_sandboxes = await available_for_grouping(
+                    self.sandbox_service.db_session, running_sandboxes
+                )
             if not running_sandboxes:
                 return None
             if await self._selected_egress_group(profile_sandbox):
@@ -5433,6 +5439,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
             return False
 
+        from server.workspace_capture import handoff, policy
+
         try:
             # First, fetch the conversation to get the full object needed for agent server deletion
             app_conversation = await self.get_app_conversation(conversation_id)
@@ -5446,26 +5454,40 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # Delete all sub-conversations first (to maintain referential integrity)
             await self._delete_sub_conversations(conversation_id)
 
-            from server.workspace_capture import handoff, policy
+            if policy.selected(conversation_id):
+                info = self.app_conversation_info_service
+                async with info.db_session.begin_nested():
+                    if await handoff.enqueue(
+                        info.db_session, self.sandbox_service, app_conversation
+                    ):
+                        await handoff.delete_start_tasks(
+                            info.db_session,
+                            self.app_conversation_start_task_service,
+                            conversation_id,
+                        )
+                        return await info.delete_app_conversation_info(
+                            conversation_id, commit=False
+                        )
 
-            queued = policy.selected(conversation_id) and await handoff.enqueue(
-                self.app_conversation_info_service.db_session,
-                self.sandbox_service,
-                app_conversation,
-            )
-            if not queued and not skip_agent_server_delete:
+            if not skip_agent_server_delete:
                 await self._delete_from_agent_server(app_conversation)
 
             # Delete from database using the conversation info from app_conversation
             # AppConversation extends AppConversationInfo, so we can use it directly
             return await self._delete_from_database(app_conversation)
 
-        except Exception:
+        except handoff.CaptureConflict:
+            raise
+        except Exception as exc:
             _logger.exception(
                 f'Error deleting V1 conversation {conversation_id}',
                 extra={'conversation_id': str(conversation_id)},
                 stack_info=True,
             )
+            if policy.selected(conversation_id):
+                raise SandboxError(
+                    'Deletion failed. Retry later.', status_code=503
+                ) from exc
             return False
 
     async def _delete_sub_conversations(self, parent_conversation_id: UUID) -> None:

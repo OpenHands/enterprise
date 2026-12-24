@@ -125,7 +125,8 @@ def test_capture_claim(jobs, capture, claim, shared):
     else:
         claim.metadata.labels = {'runtime_id': RUNTIME_ID, 'session-id': SANDBOX}
 
-    assert jobs.start(capture)
+    job = jobs.prepare(capture)
+    assert job is not None
     jobs._snapshots.get_namespaced_custom_object.assert_not_called()
     read = jobs._core.read_namespaced_persistent_volume_claim.call_args
     assert read.args == (CLAIM, CREDENTIAL_NAMESPACE)
@@ -134,9 +135,7 @@ def test_capture_claim(jobs, capture, claim, shared):
     assert pods.kwargs['label_selector'] == f'runtime_id={RUNTIME_ID}'
     assert pods.kwargs['limit'] == 32
 
-    namespace, job = jobs._jobs.create_namespaced_job.call_args.args
     body = k8s.ApiClient().sanitize_for_serialization(job)
-    assert namespace == CREDENTIAL_NAMESPACE
     assert body['metadata'] == {
         'name': f'workspace-delete-capture-{capture.key[:38]}',
         'namespace': CREDENTIAL_NAMESPACE,
@@ -229,6 +228,7 @@ def test_capture_claim(jobs, capture, claim, shared):
             'labels',
             {'runtime_id': RUNTIME_ID, 'session-id': 'other-sandbox'},
         ),
+        ('metadata', 'deletion_timestamp', datetime(2026, 12, 24, 9, tzinfo=UTC)),
         ('status', 'phase', 'Pending'),
         ('spec', 'volume_mode', 'Block'),
     ],
@@ -237,7 +237,7 @@ def test_reject_invalid_claim_without_snapshot_fallback(
     jobs, capture, claim, section, field, value
 ):
     setattr(getattr(claim, section), field, value)
-    assert not jobs.start(capture)
+    assert jobs.prepare(capture) is None
     jobs._core.list_namespaced_pod.assert_not_called()
     jobs._snapshots.get_namespaced_custom_object.assert_not_called()
     jobs._jobs.create_namespaced_job.assert_not_called()
@@ -248,12 +248,44 @@ def test_retry_when_live_claim_placement_is_ambiguous(jobs, capture, claim, node
     jobs._core.list_namespaced_pod.return_value.items = [
         _runtime_pod(node) for node in nodes
     ]
-    assert not jobs.start(capture)
+    assert jobs.prepare(capture) is None
     jobs._jobs.create_namespaced_job.assert_not_called()
 
 
+def test_waits_until_terminating_runtime_pod_releases_claim(jobs, capture, claim):
+    pod = _runtime_pod('sysbox-one')
+    pod.metadata.deletion_timestamp = capture.requested_at
+    pod_list = jobs._core.list_namespaced_pod.return_value
+    pod_list.items = [pod]
+    assert jobs.prepare(capture) is None
+
+    pod_list.items = []
+    job = jobs.prepare(capture)
+    assert job is not None
+    assert job.spec.template.spec.affinity is None
+
+
+@pytest.mark.parametrize('node', [None, 'sysbox-one', 'other-node'])
+def test_terminating_pod_is_not_an_affinity_target(jobs, capture, claim, node):
+    live = _runtime_pod('sysbox-one')
+    live.spec.tolerations = []
+    terminating = _runtime_pod(node)
+    terminating.metadata.deletion_timestamp = capture.requested_at
+    jobs._core.list_namespaced_pod.return_value.items = [live, terminating]
+
+    job = jobs.prepare(capture)
+
+    if node == 'other-node':
+        assert job is None
+    else:
+        assert job is not None
+        assert job.spec.template.spec.affinity is not None
+        assert job.spec.template.spec.tolerations is None
+
+
 def test_capture_snapshot(jobs, capture, snapshot):
-    assert jobs.start(capture)
+    job = jobs.prepare(capture)
+    assert job is not None
     call = jobs._snapshots.get_namespaced_custom_object.call_args
     assert call.args == (
         'snapshot.storage.k8s.io',
@@ -263,7 +295,6 @@ def test_capture_snapshot(jobs, capture, snapshot):
         CLAIM,
     )
     jobs._core.list_namespaced_pod.assert_not_called()
-    _, job = jobs._jobs.create_namespaced_job.call_args.args
     pod = k8s.ApiClient().sanitize_for_serialization(job)['spec']['template']['spec']
     assert 'affinity' not in pod
     assert 'tolerations' not in pod
@@ -305,28 +336,68 @@ def test_capture_snapshot(jobs, capture, snapshot):
 )
 def test_reject_unusable_snapshot(jobs, capture, snapshot, section, field, value):
     snapshot[section][field] = value
-    assert not jobs.start(capture)
+    assert jobs.prepare(capture) is None
     jobs._jobs.create_namespaced_job.assert_not_called()
 
 
 def test_existing_job_is_idempotent(jobs, capture, claim):
-    assert jobs.start(capture)
-    first = jobs._jobs.create_namespaced_job.call_args.args[1]
+    job = jobs.prepare(capture)
+    assert job is not None
+    assert jobs.start(job)
+    assert jobs._jobs.create_namespaced_job.call_args.args == (
+        CREDENTIAL_NAMESPACE,
+        job,
+    )
     jobs._jobs.create_namespaced_job.side_effect = ApiException(409)
-    assert not jobs.start(capture)
-    assert jobs._jobs.create_namespaced_job.call_args.args[1] == first
+    assert not jobs.start(job)
+    assert jobs._jobs.create_namespaced_job.call_args.args == (
+        CREDENTIAL_NAMESPACE,
+        job,
+    )
+
+
+def test_other_create_errors_propagate(jobs, capture, claim):
+    job = jobs.prepare(capture)
+    assert job is not None
+    jobs._jobs.create_namespaced_job.side_effect = ApiException(403)
+
+    with pytest.raises(ApiException) as error:
+        jobs.start(job)
+
+    assert error.value.status == 403
 
 
 def test_error_is_distinct_from_absent_source(jobs, capture):
     jobs._core.read_namespaced_persistent_volume_claim.side_effect = ApiException(403)
     with pytest.raises(ApiException) as error:
-        jobs.start(capture)
+        jobs.prepare(capture)
     assert error.value.status == 403
     jobs._snapshots.get_namespaced_custom_object.assert_not_called()
     jobs._core.read_namespaced_persistent_volume_claim.side_effect = ApiException(404)
     jobs._snapshots.get_namespaced_custom_object.side_effect = ApiException(404)
-    assert not jobs.start(capture)
+    assert jobs.prepare(capture) is None
     jobs._jobs.create_namespaced_job.assert_not_called()
+
+
+def test_waits_until_claim_is_gone_and_snapshot_is_ready(
+    jobs, capture, claim, snapshot
+):
+    claim.metadata.deletion_timestamp = capture.requested_at
+    jobs._core.read_namespaced_persistent_volume_claim.side_effect = [
+        claim,
+        ApiException(404),
+        ApiException(404),
+    ]
+    snapshot['status']['readyToUse'] = False
+
+    assert jobs.prepare(capture) is None
+    jobs._snapshots.get_namespaced_custom_object.assert_not_called()
+    assert jobs.prepare(capture) is None
+
+    snapshot['status']['readyToUse'] = True
+    job = jobs.prepare(capture)
+    assert job is not None
+    assert job.spec.template.spec.volumes[0].ephemeral is not None
 
 
 def _listed_job(key, *conditions, terminating=None):

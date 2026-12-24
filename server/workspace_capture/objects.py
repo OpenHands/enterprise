@@ -113,6 +113,14 @@ def _archive_generation(metadata: Mapping[str, str]) -> int:
     return generation
 
 
+def archive_receipt(record: dict[str, Any]) -> dict[str, str]:
+    return {
+        'archive_sha256': record['workspace']['archive_sha256'],
+        'archive_generation': record['workspace']['archive_generation'],
+        'captured_at': record['source']['captured_at'],
+    }
+
+
 def _encode(value: dict[str, Any]) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
 
@@ -375,10 +383,32 @@ class RawStore:
             self._delete(staging)
         return record
 
-    def erase(self, capture: Capture) -> None:
+    def _erase_pinned(self, capture: Capture, receipt: dict[str, str]) -> set[str]:
+        generation = _archive_generation(receipt)
+        name = _archive_name(receipt['archive_sha256'])
+        archive = self._get(name, generation)
+        if archive is not None:
+            metadata = self._owned(archive, capture)
+            if (
+                _generation(archive) != generation
+                or metadata['archive_sha256'] != receipt['archive_sha256']
+                or metadata['captured_at'] != receipt['captured_at']
+            ):
+                raise ValueError('Capture archive receipt changed')
+            self._delete(_check_archive(archive, metadata))
+        pointer_name, value = self._pointer(capture, receipt, name)
+        pointer = self._get(pointer_name)
+        if pointer is not None:
+            self._check_document(
+                pointer, _encode(value), {**_identity(capture), **receipt}
+            )
+            self._delete(pointer)
+        return {name, pointer_name}
+
+    def erase(self, capture: Capture, receipt: dict[str, str] | None = None) -> None:
+        visited = self._erase_pinned(capture, receipt) if receipt is not None else set()
         completion = self._get(_record_name(capture))
         staging = self._get(_staging_name(capture))
-        visited: set[str] = set()
         objects: list[Blob] = []
         for marker in (completion, staging):
             if marker is None:

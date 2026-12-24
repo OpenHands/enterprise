@@ -7,13 +7,25 @@ from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, Select, and_, distinct, func, or_, select
+from sqlalchemy import (
+    ColumnElement,
+    DateTime,
+    Select,
+    SQLColumnExpression,
+    and_,
+    distinct,
+    func,
+    literal,
+    or_,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import InstrumentedAttribute, aliased
+from sqlalchemy.orm import aliased
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
 )
+from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.sandbox_store import REMOTE_BACKEND, StoredSandbox
 from server import constants
 from server.auth.terms_of_service import PRIVACY_POLICY, TERMS_OF_SERVICE
@@ -168,6 +180,7 @@ def _owned_conversation(
         .where(
             conversation.conversation_id == str(conversation_id),
             conversation.conversation_version == 'V1',
+            conversation.sandbox_id == grant.sandbox_id,
             conversation.parent_conversation_id.is_(None),
             conversation.created_at <= now,
             func.isfinite(conversation.created_at),
@@ -183,7 +196,7 @@ def _owned_conversation(
 
 def _has_consent(
     owner_id: UUID,
-    before: InstrumentedAttribute[datetime] | InstrumentedAttribute[datetime | None],
+    before: SQLColumnExpression[datetime | None],
 ) -> ColumnElement[bool]:
     acceptance = LegalDocumentAcceptance
     return (
@@ -227,18 +240,29 @@ async def eligible(
         )
         .exists()
     )
-    has_overlap = (
+    sibling_conflicts = [
+        path == _WORKSPACE_ROOT,
+        sibling.conversation_version != 'V1',
+        sibling_path.is_(None),
+        sibling_path == path,
+        ~sibling_path.regexp_match(_NESTED_PATH),
+    ]
+    if workspace_archive.archive_enabled():
+        _, grants = _configured_grants()
+        sibling_conflicts.append(
+            sibling.conversation_id.not_in(
+                str(sibling_id)
+                for sibling_id, sibling_grant in grants.items()
+                if sibling_grant.sandbox_id == sandbox_id
+                and sibling_grant.owner_id == grant.owner_id
+            )
+        )
+    has_conflict = (
         select(sibling.conversation_id)
         .where(
             sibling.sandbox_id == sandbox_id,
             sibling.conversation_id != str(conversation_id),
-            or_(
-                path == _WORKSPACE_ROOT,
-                sibling.conversation_version != 'V1',
-                sibling_path.is_(None),
-                sibling_path == path,
-                ~sibling_path.regexp_match(_NESTED_PATH),
-            ),
+            or_(*sibling_conflicts),
         )
         .exists()
     )
@@ -249,7 +273,6 @@ async def eligible(
             conversation, StoredSandbox, StoredSandbox.id == conversation.sandbox_id
         )
         .where(
-            conversation.sandbox_id == sandbox_id,
             StoredSandbox.backend == REMOTE_BACKEND,
             StoredSandbox.created_by_user_id == str(grant.owner_id),
             StoredSandbox.credential_org_id == grant.owner_id,
@@ -258,19 +281,27 @@ async def eligible(
             _has_consent(grant.owner_id, StoredSandbox.created_at),
             path.in_((_WORKSPACE_ROOT, f'{_WORKSPACE_ROOT}/{conversation_id.hex}')),
             ~has_child,
-            ~has_overlap,
+            ~has_conflict,
         )
     )
 
 
-async def retained(session: AsyncSession, conversation_id: UUID, grant: Grant) -> bool:
+async def retained(
+    session: AsyncSession,
+    conversation_id: UUID,
+    grant: Grant,
+    *,
+    sandbox_created_at: datetime,
+) -> bool:
     current = grant_for(conversation_id)
     if current is None or current != grant:
         return False
+    cutoff = literal(sandbox_created_at, DateTime(timezone=True))
     return bool(
         await session.scalar(
             _owned_conversation(conversation_id, grant, deleted=True).where(
-                _has_consent(grant.owner_id, StoredConversationMetadata.created_at)
+                StoredConversationMetadata.created_at >= cutoff,
+                _has_consent(grant.owner_id, cutoff),
             )
         )
     )

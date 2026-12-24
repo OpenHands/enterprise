@@ -335,9 +335,15 @@ class RemoteSandboxService(SandboxService):
 
         return SandboxStatus.MISSING
 
-    async def _get_stored_sandbox(self, sandbox_id: str) -> StoredSandbox | None:
+    async def _get_stored_sandbox(
+        self, sandbox_id: str, *, for_update: bool = False
+    ) -> StoredSandbox | None:
         return await get_stored_sandbox(
-            self.db_session, self.user_context, REMOTE_BACKEND, sandbox_id
+            self.db_session,
+            self.user_context,
+            REMOTE_BACKEND,
+            sandbox_id,
+            for_update=for_update,
         )
 
     async def _get_runtime(self, sandbox_id: str) -> dict[str, Any]:
@@ -1196,9 +1202,19 @@ class RemoteSandboxService(SandboxService):
         session_api_key and returns it. This invalidates any previously leaked
         keys and ensures that only the new key can be used to access secrets.
         """
-        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        from server.workspace_capture import handoff, policy
+
+        capture_enabled = policy.enabled()
+        if capture_enabled:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id, for_update=True)
+        else:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
             return SandboxResumeOutcome.NOT_FOUND
+        if capture_enabled and await handoff.pending_release(
+            self.db_session, sandbox_id, sandbox_created_at=stored_sandbox.created_at
+        ):
+            raise SandboxError('Sandbox workspace capture pending', status_code=409)
         await customer_gateway_hooks.assert_resume_allowed(
             stored_sandbox.credential_org_id, stored_sandbox.created_at
         )
@@ -1338,28 +1354,28 @@ class RemoteSandboxService(SandboxService):
         *,
         expected_runtime_id: str | None = None,
         capture_requested_at: datetime | None = None,
+        only_if_unreferenced: bool = False,
     ) -> bool:
         """Stop the matching runtime and remove its sandbox record."""
         from server.workspace_capture import handoff, policy
 
-        selected = capture_requested_at is not None or policy.selected_sandbox(
-            sandbox_id
+        defer_commit = (
+            only_if_unreferenced
+            or capture_requested_at is not None
+            or policy.selected_sandbox(sandbox_id)
         )
-        if policy.enabled():
-            stored_sandbox = await get_stored_sandbox(
-                self.db_session,
-                self.user_context,
-                REMOTE_BACKEND,
-                sandbox_id,
-                for_update=True,
-            )
-            if stored_sandbox and (
-                await handoff.needs_source(self.db_session, sandbox_id)
-                or (
-                    selected and await handoff.active_start(self.db_session, sandbox_id)
-                )
-            ):
-                raise SandboxDeleteRetryError('Workspace capture or start pending')
+        if policy.enabled() or only_if_unreferenced:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id, for_update=True)
+            if stored_sandbox:
+                if await handoff.needs_source(self.db_session, sandbox_id) or (
+                    defer_commit
+                    and await handoff.active_start(self.db_session, sandbox_id)
+                ):
+                    raise SandboxDeleteRetryError('Workspace capture or start pending')
+                if only_if_unreferenced and await handoff.has_live_references(
+                    self.db_session, sandbox_id
+                ):
+                    return False
         else:
             stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
@@ -1421,8 +1437,7 @@ class RemoteSandboxService(SandboxService):
                 )
             if stored_sandbox.session_api_key_hash is not None:
                 stored_sandbox.session_api_key_hash = None
-                # A selected sandbox must stay locked until stop or a new attach can race it.
-                if not selected:
+                if not defer_commit:
                     await self.db_session.commit()
             response = await self._send_runtime_api_request(
                 'POST',
@@ -1440,7 +1455,7 @@ class RemoteSandboxService(SandboxService):
             # restore the hash and leave a just-revoked key valid.
             _logger.exception(f'Error deleting sandbox {sandbox_id}', stack_info=True)
             if verified and (
-                selected or stored_sandbox.session_api_key_hash is not None
+                defer_commit or stored_sandbox.session_api_key_hash is not None
             ):
                 stored_sandbox.session_api_key_hash = None
                 await self.db_session.commit()

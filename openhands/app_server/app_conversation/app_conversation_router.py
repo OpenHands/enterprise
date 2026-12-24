@@ -1757,6 +1757,9 @@ async def _finalize_sandbox_delete(
     workspace_path: str | None = None,
 ) -> None:
     """Run the legacy archive and release an unreferenced sandbox."""
+    from openhands.app_server.sandbox.remote_sandbox_service import (
+        RemoteSandboxService,
+    )
     from server.workspace_capture import policy
 
     try:
@@ -1775,14 +1778,12 @@ async def _finalize_sandbox_delete(
                 'sandbox + runtime for the idle reap',
                 sandbox_id,
             )
-        else:
-            conversation_count = (
-                await app_conversation_info_service.count_conversations_by_sandbox_id(
-                    sandbox_id
-                )
-            )
-            if conversation_count == 0:
-                await sandbox_service.delete_sandbox(sandbox_id)
+        elif policy.enabled() and isinstance(sandbox_service, RemoteSandboxService):
+            await sandbox_service.delete_sandbox(sandbox_id, only_if_unreferenced=True)
+        elif not await app_conversation_info_service.count_conversations_by_sandbox_id(
+            sandbox_id
+        ):
+            await sandbox_service.delete_sandbox(sandbox_id)
         await db_session.commit()
     except Exception:
         # Any failure in the finalizer (a transient stop/lookup error, the count
@@ -1872,9 +1873,9 @@ async def delete_app_conversation(
     # Commit the deletion
     await db_session.commit()
 
-    from server.workspace_capture.handoff import needs_source
+    from server.workspace_capture.handoff import has_handoff
 
-    if sandbox_id and not await needs_source(db_session, sandbox_id):
+    if sandbox_id and not await has_handoff(db_session, conversation_uuid, sandbox_id):
         set_db_session_keep_open(request.state, True)
         set_httpx_client_keep_open(request.state, True)
         # Path pinned at creation; the finalizer archives exactly this directory.

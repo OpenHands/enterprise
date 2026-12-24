@@ -15,6 +15,8 @@ CONVERSATION = UUID('3ebbc64a-6c2c-4c0a-a53b-e87d1c847790')
 OTHER = UUID('038dd26e-9ecd-455b-9433-7837c3feaacc')
 KEY = 'a' * 64
 PROJECT = '/workspace/project'
+NESTED_PROJECT = f'{PROJECT}/{CONVERSATION.hex}'
+OTHER_PROJECT = f'{PROJECT}/{OTHER.hex}'
 STATE = {
     'meta.json': json.dumps(
         {'id': CONVERSATION.hex, 'workspace': {'working_dir': PROJECT}}
@@ -22,6 +24,12 @@ STATE = {
     'base_state.json': b'{"state":"started"}',
     'events/event-00000-10000000.json': b'{"source":"user"}',
 }
+
+
+def _sibling_metadata(working_dir: str = OTHER_PROJECT) -> bytes:
+    return json.dumps(
+        {'id': OTHER.hex, 'workspace': {'working_dir': working_dir}}
+    ).encode()
 
 
 def _write(path: Path, data: bytes = b'project') -> None:
@@ -72,7 +80,8 @@ def test_pack_has_canonical_reader_paths(tmp_path: Path, legacy: bool, isolated:
         _write(source / 'workspace' / 'user-owned', b'unrelated')
         _write(source / 'state' / 'user-owned', b'unrelated')
     if isolated:
-        _write(state.parent / OTHER.hex / 'meta.json', b'unrelated state')
+        _write(state.parent / OTHER.hex / 'meta.json', _sibling_metadata())
+        _write(state.parent / OTHER.hex / 'base_state.json', b'unrelated state')
         _write(project.parent / OTHER.hex / 'README.md', b'unrelated workspace')
         _write(project.parent / 'shared.txt', b'unrelated shared file')
 
@@ -525,6 +534,9 @@ def test_pack_tolerates_changes_to_excluded_siblings(
 ):
     source = tmp_path / 'source'
     project, state = _volume(source, isolated=True)
+    sibling = state.parent / OTHER.hex
+    sibling_project = 'b' * 32
+    _write(sibling / 'meta.json', _sibling_metadata(f'{PROJECT}/{sibling_project}'))
     addfile = tarfile.TarFile.addfile
 
     def mutate(
@@ -534,8 +546,10 @@ def test_pack_tolerates_changes_to_excluded_siblings(
     ) -> None:
         addfile(archive, member, fileobj)
         if member.name.endswith('/README.md'):
-            _write(state.parent / OTHER.hex / 'meta.json', b'unrelated state')
-            _write(project.parent / OTHER.hex / 'README.md', b'unrelated workspace')
+            _write(sibling / 'base_state.json', b'unrelated state')
+            _write(
+                project.parent / sibling_project / 'README.md', b'unrelated workspace'
+            )
 
     monkeypatch.setattr(tarfile.TarFile, 'addfile', mutate)
     output = tmp_path / 'archive'
@@ -543,7 +557,10 @@ def test_pack_tolerates_changes_to_excluded_siblings(
         source, output, CONVERSATION, f'{PROJECT}/{CONVERSATION.hex}', capture_key=KEY
     )
     with tarfile.open(output, 'r:gz') as archive:
-        assert all(OTHER.hex not in name for name in archive.getnames())
+        assert all(
+            OTHER.hex not in name and sibling_project not in name
+            for name in archive.getnames()
+        )
 
 
 def test_pack_does_not_replace_an_existing_output(tmp_path: Path):
@@ -568,6 +585,18 @@ def test_pack_does_not_write_to_source(tmp_path: Path):
     assert list(project.iterdir()) == [project / 'README.md']
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_pack_rejects_sibling_alias_to_target(tmp_path: Path, legacy: bool):
+    source = tmp_path / 'source'
+    project, state = _volume(source, legacy=legacy, isolated=True)
+    _write(state.parent / OTHER.hex / 'meta.json', _sibling_metadata())
+    (project.parent / OTHER.hex).symlink_to(project, target_is_directory=True)
+    output = tmp_path / 'out.tar.gz'
+    with pytest.raises(ValueError, match='Sibling workspace must be a directory'):
+        pack_workspace(source, output, CONVERSATION, NESTED_PROJECT, capture_key=KEY)
+    assert not output.exists()
+
+
 def test_pack_rejects_unregistered_sibling_for_root(tmp_path: Path):
     source = tmp_path / 'source'
     _, state = _volume(source)
@@ -575,6 +604,140 @@ def test_pack_rejects_unregistered_sibling_for_root(tmp_path: Path):
     with pytest.raises(ValueError, match='ambiguous SDK state'):
         pack_workspace(
             source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize(
+    'working_dir',
+    [
+        PROJECT,
+        NESTED_PROJECT,
+        f'{NESTED_PROJECT}/subproject',
+        f'{OTHER_PROJECT}/../{CONVERSATION.hex}',
+        f'{OTHER_PROJECT}\n',
+        '/outside',
+    ],
+)
+def test_pack_rejects_unscoped_sibling_workspace(tmp_path: Path, working_dir: str):
+    source = tmp_path / 'source'
+    _, state = _volume(source, isolated=True)
+    _write(state.parent / OTHER.hex / 'meta.json', _sibling_metadata(working_dir))
+
+    with pytest.raises(
+        ValueError, match='Sibling SDK workspace is ambiguous or overlaps'
+    ):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, NESTED_PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize(
+    'data',
+    [
+        b'{"workspace":',
+        b'{}',
+        STATE['meta.json'],
+        b'{"id":"038dd26e9ecd455b94337837c3feaacc","workspace":{"working_dir":"/other","working_dir":"/workspace/project"}}',
+    ],
+)
+def test_pack_rejects_ambiguous_sibling_metadata(tmp_path: Path, data: bytes):
+    source = tmp_path / 'source'
+    _, state = _volume(source, isolated=True)
+    _write(state.parent / OTHER.hex / 'meta.json', data)
+
+    with pytest.raises(ValueError, match='Sibling SDK'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, NESTED_PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize('kind', ['missing', 'symlink', 'hardlink', 'fifo'])
+def test_pack_requires_safe_sibling_metadata(tmp_path: Path, kind: str):
+    source = tmp_path / 'source'
+    _, state = _volume(source, isolated=True)
+    sibling = state.parent / OTHER.hex / 'meta.json'
+    sibling.parent.mkdir()
+    if kind == 'symlink':
+        sibling.symlink_to(state / 'meta.json')
+    elif kind == 'hardlink':
+        os.link(state / 'meta.json', sibling)
+    elif kind == 'fifo':
+        os.mkfifo(sibling)
+
+    with pytest.raises(ValueError, match='Sibling SDK workspace metadata is'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, NESTED_PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize('during_verification', [False, True])
+def test_pack_rejects_changing_sibling_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_verification: bool
+):
+    source = tmp_path / 'source'
+    _, state = _volume(source, isolated=True)
+    sibling = state.parent / OTHER.hex / 'meta.json'
+    _write(sibling, _sibling_metadata())
+    signature = pack._signature
+    copy = pack._ArchivePass._file
+    monkeypatch.setattr(pack, '_signature', lambda metadata: signature(metadata)[:-2])
+
+    def mutate(archive_pass, parent, name, arcname, metadata, redact):
+        copy(archive_pass, parent, name, arcname, metadata, redact)
+        if (
+            name == 'README.md'
+            and (archive_pass.archive is None) == during_verification
+        ):
+            _write(sibling, _sibling_metadata(f'{PROJECT}/{"a" * 32}'))
+
+    monkeypatch.setattr(pack._ArchivePass, '_file', mutate)
+    with pytest.raises(RuntimeError, match='Capture source changed'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, NESTED_PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_pack_counts_sibling_metadata_against_limits(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, state = _volume(source, isolated=True)
+    sibling = state.parent / OTHER.hex / 'meta.json'
+    _write(sibling, _sibling_metadata())
+    output = tmp_path / 'archive'
+    target_bytes = (project / 'README.md').stat().st_size + sum(
+        (state / name).stat().st_size for name in STATE
+    )
+    with pytest.raises(ValueError, match='Capture byte limit exceeded'):
+        pack_workspace(
+            source,
+            output,
+            CONVERSATION,
+            NESTED_PROJECT,
+            capture_key=KEY,
+            max_bytes=target_bytes + sibling.stat().st_size - 1,
+        )
+    with pytest.raises(ValueError, match='Capture entry limit exceeded'):
+        pack_workspace(
+            source, output, CONVERSATION, NESTED_PROJECT, capture_key=KEY, max_files=7
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_pack_bounds_sibling_json_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / 'source'
+    _, state = _volume(source, isolated=True)
+    _write(state.parent / OTHER.hex / 'meta.json', _sibling_metadata() + b' ' * 256)
+    monkeypatch.setattr(pack, '_MAX_STATE_JSON_BYTES', 256)
+
+    with pytest.raises(ValueError, match='Capture SDK state JSON byte limit exceeded'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, NESTED_PROJECT, capture_key=KEY
         )
     assert list(tmp_path.iterdir()) == [source]
 

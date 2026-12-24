@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 from sqlalchemy import select
 
 from openhands.app_server.app_conversation.app_conversation_models import (
@@ -81,6 +81,10 @@ def remote(candidate: Candidate):
 def processor():
     store = Mock(spec=RawStore)
     store.staged.return_value = False
+    store.publish.return_value = {
+        'workspace': {'archive_sha256': 'a' * 64, 'archive_generation': '57'},
+        'source': {'captured_at': '2026-12-24T10:42:15+00:00'},
+    }
     return worker.Worker(Mock(spec=Inbox), store)
 
 
@@ -128,6 +132,29 @@ async def _delete(candidate, remote):
     return row
 
 
+async def test_task_write_failure_rolls_back_delete_and_handoff(
+    candidate, remote, monkeypatch, async_session_maker
+):
+    cid = candidate.id
+    update = AsyncMock(side_effect=RuntimeError('Cannot update start tasks'))
+    monkeypatch.setattr(
+        SQLAppConversationStartTaskService,
+        'delete_app_conversation_start_tasks',
+        update,
+    )
+    with pytest.raises(HTTPException) as error:
+        await _delete(candidate, remote)
+    assert error.value.status_code == 503
+    update.assert_awaited_once_with(cid)
+    await candidate.session.commit()
+    async with async_session_maker() as other:
+        assert await other.get(DeleteCapture, cid) is None
+        assert (
+            await other.get(StoredConversationMetadata, str(cid))
+        ).deleted_at is None
+    remote.httpx_client.request.assert_not_awaited()
+
+
 async def test_transactional_route_and_retry_after_disconnect(
     candidate, remote, processor, async_session_maker
 ):
@@ -167,6 +194,25 @@ async def test_transactional_route_and_retry_after_disconnect(
         'http://runtime.test/pause',
         'http://runtime.test/stop',
     ]
+
+
+async def test_erasure_remembers_pinned_generation_after_restart(
+    candidate, remote, processor, async_session_maker, monkeypatch
+):
+    row = await _delete(candidate, remote)
+    await processor.advance(row, remote)
+    processor.store.staged.return_value = True
+    await processor.advance(row, remote)
+    await candidate.session.commit()
+    monkeypatch.setenv(GRANTS_ENV, '{}')
+    async with async_session_maker() as other:
+        saved = await other.get(DeleteCapture, row.conversation_id)
+        remote.db_session = other
+        assert saved.archive_receipt['archive_generation'] == '57'
+        await processor.advance(saved, remote)
+        processor.store.erase.assert_called_once_with(
+            row.capture, saved.archive_receipt
+        )
 
 
 async def test_shared_delete_interrupts_only_target(candidate, remote, processor):
@@ -233,7 +279,7 @@ async def test_revoke_cancels_and_cleans_inflight_upload(
     assert row.status == worker.SWEEP
     assert row.next_attempt_at > datetime.now(UTC) + timedelta(minutes=10)
     processor.inbox.remove.assert_called_once_with(capture)
-    processor.store.erase.assert_called_once_with(capture)
+    processor.store.erase.assert_called_once_with(capture, None)
     await processor.advance(row, remote)
     await candidate.session.commit()
     assert await candidate.session.get(DeleteCapture, candidate.id) is None
@@ -344,6 +390,46 @@ async def test_failed_source_teardown_is_bounded(
     ] == ['http://runtime.test/stop']
     processor.inbox.remove.assert_called_once_with(row.capture)
     processor.store.publish.assert_not_called()
+
+
+@pytest.mark.parametrize('operation', ['inbox', 'stage', 'destination'])
+async def test_lost_storage_cannot_hold_expired_sandbox(
+    candidate, remote, processor, monkeypatch, operation
+):
+    row = await _delete(candidate, remote)
+    row.status = handoff.COPYING
+    row.runtime_id = RUNTIME_ID
+    row.requested_at -= SOURCE_WINDOW + worker.UPLOAD_GRACE
+    await candidate.session.commit()
+    if operation == 'destination':
+        monkeypatch.setenv(
+            'WORKSPACE_DELETE_CAPTURE_DESTINATION', 'gs://staging-example/moved'
+        )
+    elif operation == 'inbox':
+        processor.inbox.remove.side_effect = TimeoutError
+    else:
+        processor.store.staged.side_effect = TimeoutError
+    with pytest.raises(ValueError if operation == 'destination' else TimeoutError):
+        await processor.advance(row, remote)
+    assert row.released
+    assert await candidate.session.get(type(candidate.sandbox), row.sandbox_id) is None
+    assert await candidate.session.get(DeleteCapture, row.conversation_id) is row
+
+
+async def test_inbox_conflict_does_not_skip_erasure(
+    candidate, remote, processor, monkeypatch
+):
+    row = await _delete(candidate, remote)
+    await processor.advance(row, remote)
+    monkeypatch.setenv(GRANTS_ENV, '{}')
+    processor.inbox.remove.side_effect = ValueError('Conflict')
+    with pytest.raises(ValueError, match='Conflict'):
+        await processor.advance(row, remote)
+    processor.store.erase.assert_called_once_with(row.capture, None)
+    assert row.status == handoff.ERASING and row.released
+    processor.inbox.remove.side_effect = None
+    await processor.advance(row, remote)
+    assert row.status == worker.SWEEP
 
 
 async def test_pause_mismatch_preserves_replacement_key(candidate, remote):

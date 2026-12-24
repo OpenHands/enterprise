@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import MagicMock, Mock, call, sentinel
 from uuid import UUID
 
 import certifi
@@ -41,6 +41,7 @@ def dispatcher(monkeypatch):
     inbox.list_page.return_value = ([capture.key], None)
     inbox.get.return_value = (capture, 7)
     jobs.active.return_value = set()
+    jobs.prepare.return_value = sentinel.job
     jobs.start.return_value = True
     store.staged.return_value = False
     grant = Mock(
@@ -82,7 +83,7 @@ def test_checks_for_active_jobs_again_before_starting(dispatcher):
     dispatcher.jobs.start.assert_not_called()
     dispatcher.controller.poll()
 
-    dispatcher.jobs.start.assert_called_once_with(dispatcher.capture)
+    dispatcher.jobs.start.assert_called_once_with(sentinel.job)
     dispatcher.inbox.list_page.assert_called_once_with(None)
 
 
@@ -128,7 +129,7 @@ def test_uses_next_page_after_malformed_entries(dispatcher):
     dispatcher.controller.poll()
 
     assert dispatcher.inbox.list_page.call_args_list == [call(None), call('cursor')]
-    dispatcher.jobs.start.assert_called_once_with(dispatcher.capture)
+    dispatcher.jobs.start.assert_called_once_with(sentinel.job)
 
 
 def test_starts_one_job_per_poll_and_continues_the_page(dispatcher):
@@ -138,33 +139,73 @@ def test_starts_one_job_per_poll_and_continues_the_page(dispatcher):
         None,
     )
     dispatcher.inbox.get.side_effect = [(dispatcher.capture, 7), (second, 8)]
+    dispatcher.jobs.prepare.side_effect = [sentinel.job, sentinel.second_job]
 
     dispatcher.controller.poll()
-    dispatcher.jobs.start.assert_called_once_with(dispatcher.capture)
+    dispatcher.jobs.start.assert_called_once_with(sentinel.job)
     dispatcher.controller.poll()
 
-    assert dispatcher.jobs.start.call_args_list == [
+    assert dispatcher.jobs.prepare.call_args_list == [
         call(dispatcher.capture),
         call(second),
+    ]
+    assert dispatcher.jobs.start.call_args_list == [
+        call(sentinel.job),
+        call(sentinel.second_job),
     ]
     dispatcher.inbox.list_page.assert_called_once_with(None)
 
 
-def test_backs_off_and_stops_retrying_unavailable_sources(dispatcher):
-    dispatcher.jobs.start.return_value = False
-    dispatcher.controller.poll()
-    dispatcher.controller.poll()
-    dispatcher.jobs.start.assert_called_once_with(dispatcher.capture)
+@pytest.mark.parametrize('waiting_for', ['source', 'source_lookup', 'job_cleanup'])
+def test_rechecks_deferred_requests_until_source_window(dispatcher, waiting_for):
+    if waiting_for == 'source':
+        dispatcher.jobs.prepare.return_value = None
+    elif waiting_for == 'source_lookup':
+        dispatcher.jobs.prepare.side_effect = TimeoutError
+    else:
+        dispatcher.jobs.start.return_value = False
 
-    for _ in range(5):
-        dispatcher.now.return_value += timedelta(minutes=5)
+    probes = []
+    for seconds in range(0, 29 * 60, 5):
+        dispatcher.now.return_value = NOW + timedelta(seconds=seconds)
+        calls = dispatcher.jobs.prepare.call_count
+        dispatcher.controller.poll()
+        if dispatcher.jobs.prepare.call_count > calls:
+            probes.append(seconds)
+
+    assert probes == [0, 15, 45, *range(105, 29 * 60, 60)]
+    if waiting_for == 'job_cleanup':
+        assert dispatcher.jobs.start.call_count == len(probes)
+    else:
+        dispatcher.jobs.start.assert_not_called()
+
+    dispatcher.jobs.prepare.return_value = sentinel.job
+    dispatcher.jobs.prepare.side_effect = None
+    dispatcher.jobs.start.return_value = True
+    dispatcher.jobs.start.reset_mock()
+    dispatcher.now.return_value = NOW + timedelta(minutes=29, seconds=45)
+    dispatcher.controller.poll()
+
+    dispatcher.jobs.start.assert_called_once_with(sentinel.job)
+
+
+def test_stops_source_lookups_at_the_end_of_the_source_window(dispatcher):
+    dispatcher.jobs.prepare.return_value = None
+    dispatcher.controller.poll()
+    dispatcher.now.return_value = dispatcher.capture.requested_at + SOURCE_WINDOW
+    dispatcher.controller.poll()
+
+    dispatcher.jobs.prepare.assert_called_once_with(dispatcher.capture)
+    dispatcher.jobs.start.assert_not_called()
+
+
+def test_limits_actual_create_failures(dispatcher):
+    dispatcher.jobs.start.side_effect = TimeoutError
+    for seconds in (0, 30, 60, 120, 240, 480, 960, 1200):
+        dispatcher.now.return_value = NOW + timedelta(seconds=seconds)
         dispatcher.controller.poll()
 
-    dispatcher.now.return_value = (
-        dispatcher.capture.requested_at + SOURCE_WINDOW - timedelta(seconds=1)
-    )
-    dispatcher.controller.poll()
-    assert dispatcher.jobs.start.call_count == 6
+    assert dispatcher.jobs.start.call_args_list == [call(sentinel.job)] * 6
 
 
 def test_uncertain_job_create_delays_next_dispatch_and_sanitizes_errors(
@@ -175,7 +216,7 @@ def test_uncertain_job_create_delays_next_dispatch_and_sanitizes_errors(
 
     dispatcher.now.return_value += timedelta(seconds=5)
     dispatcher.controller.poll()
-    dispatcher.jobs.start.assert_called_once_with(dispatcher.capture)
+    dispatcher.jobs.start.assert_called_once_with(sentinel.job)
     assert dispatcher.jobs.active.call_count == 2
     assert 'TimeoutError' in caplog.text
     assert 'sensitive response text' not in caplog.text
@@ -183,7 +224,7 @@ def test_uncertain_job_create_delays_next_dispatch_and_sanitizes_errors(
     dispatcher.now.return_value += timedelta(seconds=30)
     dispatcher.jobs.active.return_value = {dispatcher.capture.key}
     dispatcher.controller.poll()
-    dispatcher.jobs.start.assert_called_once_with(dispatcher.capture)
+    dispatcher.jobs.start.assert_called_once_with(sentinel.job)
 
 
 def test_checks_stop_and_authorization_before_creating(dispatcher):
@@ -194,6 +235,18 @@ def test_checks_stop_and_authorization_before_creating(dispatcher):
     dispatcher.grant.side_effect = None
     dispatcher.store.staged.side_effect = lambda _: dispatcher.stop.set() or False
     dispatcher.controller.poll()
+    dispatcher.jobs.start.assert_not_called()
+
+
+def test_rechecks_source_window_after_preparing_job(dispatcher):
+    def prepare(_):
+        dispatcher.now.return_value = dispatcher.capture.requested_at + SOURCE_WINDOW
+        return sentinel.job
+
+    dispatcher.jobs.prepare.side_effect = prepare
+    dispatcher.controller.poll()
+
+    dispatcher.jobs.prepare.assert_called_once_with(dispatcher.capture)
     dispatcher.jobs.start.assert_not_called()
 
 

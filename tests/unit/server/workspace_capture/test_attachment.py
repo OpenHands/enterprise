@@ -101,6 +101,24 @@ def _info(candidate: Candidate) -> AppConversationInfo:
     )
 
 
+async def test_grouping_skips_pending_and_selected_sandboxes(
+    candidate, make_launch, monkeypatch
+):
+    session = candidate.session
+    service, _ = make_launch(session)
+    sandbox = service.sandbox_service.get_sandbox.return_value
+    other = sandbox.model_copy(update={'id': 'other-sandbox'})
+    candidates = [sandbox, other]
+    assert await handoff.available_for_grouping(session, candidates) == [other]
+    assert await handoff.enqueue(session, service.sandbox_service, _info(candidate))
+    monkeypatch.setenv(GRANTS_ENV, '{}')
+    assert await handoff.available_for_grouping(session, candidates) == [other]
+    row = await session.get(handoff.DeleteCapture, candidate.id)
+    row.released = True
+    await session.flush()
+    assert await handoff.available_for_grouping(session, candidates) == candidates
+
+
 @pytest.mark.parametrize('explicit', [True, False], ids=['explicit', 'grouped'])
 async def test_attach_holds_sandbox_lock_until_reservation_is_committed(
     candidate, make_launch, async_session_maker, monkeypatch, explicit
@@ -142,9 +160,15 @@ async def test_attach_holds_sandbox_lock_until_reservation_is_committed(
                 reservation.status == AppConversationStartTaskStatus.WAITING_FOR_SANDBOX
             )
             assert await handoff.active_start(candidate.session, info.sandbox_id)
-            assert not await asyncio.wait_for(
-                handoff.enqueue(candidate.session, service.sandbox_service, info),
-                timeout=5,
+            with pytest.raises(handoff.CaptureConflict) as conflict:
+                await asyncio.wait_for(
+                    handoff.enqueue(candidate.session, service.sandbox_service, info),
+                    timeout=5,
+                )
+            assert conflict.value.status_code == 409
+            assert conflict.value.headers == {'Retry-After': '5'}
+            assert not await handoff.has_handoff(
+                candidate.session, info.id, info.sandbox_id
             )
             assert await candidate.session.get(handoff.DeleteCapture, info.id) is None
             service.sandbox_service.wait_for_sandbox_running.assert_not_awaited()

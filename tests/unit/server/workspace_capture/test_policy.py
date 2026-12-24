@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from uuid import UUID, uuid4
@@ -146,8 +147,9 @@ async def test_root_denies_other_conversation_even_after_soft_delete(
 
 
 async def test_nested_capture_allows_only_disjoint_pinned_siblings(
-    candidate: Candidate,
+    candidate: Candidate, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', '0')
     path = f'{ROOT}/{candidate.id.hex}'
     candidate.conversation.tags = {ARCHIVE_WORKSPACE_PATH_TAG_KEY: path}
     neighbor = StoredConversationMetadata(
@@ -178,6 +180,47 @@ async def test_nested_capture_allows_only_disjoint_pinned_siblings(
         neighbor.tags = tags
         await candidate.session.flush()
         assert await candidate.eligible() is None
+
+
+async def test_legacy_archive_requires_explicit_same_scope_sibling_selection(
+    candidate: Candidate, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv('RUNTIME_FILE_ARCHIVE_ENABLED', 'true')
+    path = f'{ROOT}/{candidate.id.hex}'
+    sibling_id = uuid4()
+    candidate.conversation.tags = {ARCHIVE_WORKSPACE_PATH_TAG_KEY: path}
+    sibling = StoredConversationMetadata(
+        conversation_id=str(sibling_id),
+        conversation_version='V1',
+        sandbox_id=candidate.sandbox.id,
+        tags={ARCHIVE_WORKSPACE_PATH_TAG_KEY: f'{ROOT}/{sibling_id.hex}'},
+    )
+    candidate.session.add(sibling)
+    await candidate.session.flush()
+    assert await candidate.eligible() is None
+
+    sibling.deleted_at = datetime.now(UTC)
+    await candidate.session.flush()
+    assert await candidate.eligible() is None
+
+    grants = json.loads(os.environ[GRANTS_ENV])
+    sibling_grant = {
+        **grants[candidate.id.hex],
+        'expires_at': (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+    }
+    for conflict in ({'sandbox_id': 'other-sandbox'}, {'owner_id': str(uuid4())}):
+        grants[sibling_id.hex] = {**sibling_grant, **conflict}
+        monkeypatch.setenv(GRANTS_ENV, json.dumps(grants))
+        assert await candidate.eligible() is None
+
+    grants[sibling_id.hex] = sibling_grant
+    monkeypatch.setenv(GRANTS_ENV, json.dumps(grants))
+    assert policy.grant_for(sibling_id) is None
+    assert await candidate.eligible() == path
+
+    sibling.tags = {ARCHIVE_WORKSPACE_PATH_TAG_KEY: path}
+    await candidate.session.flush()
+    assert await candidate.eligible() is None
 
 
 async def test_nested_capture_requires_own_pinned_path_and_no_children(
@@ -280,8 +323,15 @@ async def test_retention_rechecks_deletion_owner_consent_and_grant_without_sandb
     candidate: Candidate, monkeypatch: pytest.MonkeyPatch
 ):
     session, conversation_id, grant = candidate.session, candidate.id, candidate.grant
+    sandbox_created_at = candidate.sandbox.created_at
+
+    async def retained() -> bool:
+        return await policy.retained(
+            session, conversation_id, grant, sandbox_created_at=sandbox_created_at
+        )
+
     assert await candidate.eligible(deleted=True) is None
-    assert not await policy.retained(session, conversation_id, grant)
+    assert not await retained()
 
     candidate.conversation.deleted_at = datetime.now(UTC)
     await session.flush()
@@ -291,22 +341,40 @@ async def test_retention_rechecks_deletion_owner_consent_and_grant_without_sandb
     await session.delete(candidate.sandbox)
     await session.flush()
     assert await candidate.eligible(deleted=True) is None
-    assert await policy.retained(session, conversation_id, grant)
+    assert await retained()
 
     monkeypatch.setenv(GRANTS_ENV, '{}')
-    assert not await policy.retained(session, conversation_id, grant)
+    assert not await retained()
     _set_grant(monkeypatch, conversation_id, grant.owner_id, grant.expires_at)
-    assert await policy.retained(session, conversation_id, grant)
+    assert await retained()
 
     user = await session.get(User, grant.owner_id)
     assert user is not None
     user.deletion_pending = True
     await session.flush()
-    assert not await policy.retained(session, conversation_id, grant)
+    assert not await retained()
     user.deletion_pending = False
     await session.flush()
-    assert await policy.retained(session, conversation_id, grant)
+    assert await retained()
+
+    candidate.conversation.sandbox_id = 'other-sandbox'
+    await session.flush()
+    assert not await retained()
+    candidate.conversation.sandbox_id = grant.sandbox_id
+
+    late_acceptance = sandbox_created_at + timedelta(minutes=30)
+    assert late_acceptance < candidate.conversation.created_at
+    session.add(
+        LegalDocumentAcceptance(
+            user_id=grant.owner_id,
+            document=PRIVACY_POLICY,
+            version='2026-12-10',
+            accepted_at=late_acceptance.replace(tzinfo=None),
+        )
+    )
+    await session.flush()
+    assert await retained()
 
     await session.delete(candidate.privacy)
     await session.flush()
-    assert not await policy.retained(session, conversation_id, grant)
+    assert not await retained()

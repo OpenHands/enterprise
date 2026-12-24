@@ -14,7 +14,7 @@ from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed
 from google.cloud.storage.bucket import Bucket
 
 from server.workspace_capture.contract import Capture
-from server.workspace_capture.objects import RawStore
+from server.workspace_capture.objects import RawStore, archive_receipt
 
 from .conftest import BUCKET, PREFIX
 
@@ -305,6 +305,36 @@ def test_publish_rejects_nonidentical_pointer(
         store.erase(capture)
     assert set(bucket.objects) == set(bucket.writes)
     assert not any('/workspace/' in name for name in bucket.objects)
+
+
+@pytest.mark.parametrize(
+    'conflict', ['missing', 'completion', 'pointer', 'replacement']
+)
+def test_erase_uses_persisted_receipt_when_indexes_change(
+    capture: Capture, packed: PackedArchive, conflict: str
+) -> None:
+    bucket = _Bucket()
+    store = _store(bucket)
+    store.stage(capture, *packed, CAPTURED_AT)
+    receipt = archive_receipt(store.publish(capture))
+    _, archive, pointer, completion = bucket.writes
+    if conflict == 'replacement':
+        replacement = replace(bucket.objects[archive], generation=100)
+        bucket.objects[archive] = replacement
+        store.erase(capture, receipt)
+        assert bucket.objects == {archive: replacement}
+    elif conflict == 'missing':
+        del bucket.objects[completion]
+        store.erase(capture, receipt)
+        assert not bucket.objects
+    else:
+        damaged = pointer if conflict == 'pointer' else completion
+        bucket.objects[damaged].metadata['snapshot_key'] = 'f' * 64
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                store.erase(capture, receipt)
+            assert archive not in bucket.objects
+            assert damaged in bucket.objects
 
 
 @pytest.mark.parametrize('complete', [True, False])

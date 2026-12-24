@@ -86,7 +86,7 @@ class SourceJobs:
                 return keys
         raise RuntimeError('Workspace capture Job list exceeded its page limit')
 
-    def start(self, capture: Capture) -> bool:
+    def prepare(self, capture: Capture) -> k8s.V1Job | None:
         claim_name = f'runtime-{capture.runtime_id}'
         try:
             claim = self._core.read_namespaced_persistent_volume_claim(
@@ -98,12 +98,12 @@ class SourceJobs:
             source = self._snapshot_source(capture, claim_name)
         else:
             source = self._claim_source(capture, claim_name, claim)
-        if source is None:
-            return False
+        return self._job(capture, source) if source is not None else None
 
+    def start(self, job: k8s.V1Job) -> bool:
         try:
             self._jobs.create_namespaced_job(
-                NAMESPACE, self._job(capture, source), _request_timeout=REQUEST_TIMEOUT
+                NAMESPACE, job, _request_timeout=REQUEST_TIMEOUT
             )
         except ApiException as exc:
             if exc.status != 409:
@@ -163,9 +163,14 @@ class SourceJobs:
             return None, None
 
         nodes = set()
+        terminating_nodes = set()
         sysbox = False
         for pod in pods.items:
             meta, spec = pod.metadata, pod.spec
+            if meta and meta.deletion_timestamp:
+                if spec and spec.node_name:
+                    terminating_nodes.add(spec.node_name)
+                continue
             if (
                 not meta
                 or not _matches_runtime(meta.labels or {}, capture)
@@ -180,7 +185,8 @@ class SourceJobs:
                 return None
             nodes.add(spec.node_name)
             sysbox |= SYSBOX_TOLERATION in (spec.tolerations or [])
-        if len(nodes) != 1:
+        # The affinity selector can also match a terminating pod on another node.
+        if len(nodes) != 1 or terminating_nodes - nodes:
             return None
         term = k8s.V1PodAffinityTerm(
             label_selector=k8s.V1LabelSelector(

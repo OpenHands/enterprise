@@ -36,6 +36,7 @@ def capture():
 def collector(monkeypatch, tmp_path, capture):
     inbox, store = Mock(spec=Inbox), Mock(spec=RawStore)
     inbox.get.return_value = (capture, 9)
+    store.staged.return_value = False
     clock = Mock(return_value=NOW)
     pack = Mock(return_value={'archive_bytes': 3})
     archive = tmp_path / 'workspace.tar.gz'
@@ -81,6 +82,22 @@ def test_collect_packs_only_the_authorized_workspace(collector, capture, kind):
         source_uid=SOURCE_UID,
     )
     assert not collector.archive.exists()
+
+
+def test_collect_skips_reading_source_when_upload_already_succeeded(collector, capture):
+    collector.store.staged.return_value = True
+    assert collect.collect(
+        collector.inbox,
+        collector.store,
+        capture.key,
+        capture.runtime_id,
+        'volume_snapshot',
+        SOURCE_UID,
+    )
+    collector.inbox.get.assert_called_once_with(capture.key)
+    collector.store.staged.assert_called_once_with(capture)
+    collector.pack.assert_not_called()
+    collector.store.stage.assert_not_called()
 
 
 @pytest.mark.parametrize('reason', ['missing', 'wrong-runtime', 'expired', 'future'])

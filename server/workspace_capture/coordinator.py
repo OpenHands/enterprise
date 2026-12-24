@@ -27,7 +27,10 @@ _logger = logging.getLogger(__name__)
 _SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
 _TIMEOUT = (3, 10)
 _POLL_SECONDS = 5
-_MAX_ATTEMPTS = 6
+_MAX_CREATE_ATTEMPTS = 6
+_INITIAL_RETRY_DELAY = timedelta(seconds=15)
+_MAX_DEFER_DELAY = timedelta(minutes=1)
+_JOB_RETRY_DELAY = timedelta(minutes=5)
 _UNCERTAIN_CREATE_DELAY = timedelta(seconds=30)
 
 
@@ -90,6 +93,7 @@ class _Retry:
     attempts: int
     retry_at: datetime
     expires_at: datetime
+    defer_delay: timedelta = timedelta()
 
 
 class Coordinator:
@@ -119,7 +123,9 @@ class Coordinator:
         while self._keys and not self._stop.is_set():
             key = self._keys.popleft()
             retry = self._retries.get(key)
-            if retry and (retry.attempts >= _MAX_ATTEMPTS or retry.retry_at > now):
+            if retry and (
+                retry.attempts >= _MAX_CREATE_ATTEMPTS or retry.retry_at > now
+            ):
                 continue
             try:
                 request = self._inbox.get(key)
@@ -138,39 +144,68 @@ class Coordinator:
                 )
                 continue
 
-            if self._jobs.active():
-                self._keys.appendleft(key)
-                return
-            now = datetime.now(UTC)
-            if _authorized(capture, now) and not self._stop.is_set():
-                self._dispatch(capture, now, retry.attempts + 1 if retry else 1)
-                return
+            if not self._stop.is_set():
+                self._dispatch(
+                    capture,
+                    retry
+                    or _Retry(
+                        0,
+                        now,
+                        min(capture.expires_at, capture.requested_at + SOURCE_WINDOW),
+                    ),
+                )
+            return
 
-    def _dispatch(self, capture: Capture, now: datetime, attempts: int) -> None:
-        expires_at = min(capture.expires_at, capture.requested_at + SOURCE_WINDOW)
-        retry_at = now + timedelta(seconds=15 * 2 ** (attempts - 1))
-        self._retries[capture.key] = _Retry(attempts, retry_at, expires_at)
+    def _defer(self, key: str, retry: _Retry) -> None:
+        delay = min(max(_INITIAL_RETRY_DELAY, retry.defer_delay * 2), _MAX_DEFER_DELAY)
+        self._retries[key] = _Retry(
+            retry.attempts, datetime.now(UTC) + delay, retry.expires_at, delay
+        )
+
+    def _dispatch(self, capture: Capture, retry: _Retry) -> None:
         try:
-            if self._jobs.start(capture):
-                self._retries[capture.key] = _Retry(
-                    attempts, now + timedelta(minutes=5), expires_at
-                )
-                _logger.info('Workspace capture Job started for %s', capture.key)
-            else:
-                _logger.warning(
-                    'Could not start workspace capture Job for %s (attempt %s of %s)',
-                    capture.key,
-                    attempts,
-                    _MAX_ATTEMPTS,
-                )
+            job = self._jobs.prepare(capture)
+        except Exception as exc:
+            _logger.warning(
+                'Workspace capture source lookup failed for %s (%s, status=%s)',
+                capture.key,
+                type(exc).__name__,
+                getattr(exc, 'status', None),
+            )
+            job = None
+        if job is None:
+            self._defer(capture.key, retry)
+            return
+
+        if self._stop.is_set():
+            return
+        if self._jobs.active():
+            self._keys.appendleft(capture.key)
+            return
+        if not _authorized(capture, datetime.now(UTC)) or self._stop.is_set():
+            return
+
+        attempts = retry.attempts + 1
+        try:
+            started = self._jobs.start(job)
         except Exception as exc:
             self._dispatch_after = datetime.now(UTC) + _UNCERTAIN_CREATE_DELAY
+            delay = _INITIAL_RETRY_DELAY * 2 ** (attempts - 1)
             _logger.warning(
                 'Workspace capture Job dispatch failed for %s (%s, status=%s)',
                 capture.key,
                 type(exc).__name__,
                 getattr(exc, 'status', None),
             )
+        else:
+            if not started:
+                self._defer(capture.key, retry)
+                return
+            delay = _JOB_RETRY_DELAY
+            _logger.info('Workspace capture Job started for %s', capture.key)
+        self._retries[capture.key] = _Retry(
+            attempts, datetime.now(UTC) + delay, retry.expires_at
+        )
 
 
 def main() -> int:
