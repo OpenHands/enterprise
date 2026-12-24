@@ -8,16 +8,16 @@ snapshot, and the app server sends its config on ``POST /api/init``.
 Usage:
     export OPENSANDBOX_DOMAIN=...      # lifecycle server, e.g. localhost:18080
     export OPENSANDBOX_API_KEY=...
+    export OPENSANDBOX_INIT_API_KEY="$(openssl rand -base64 32)"
     python scripts/opensandbox/build_template.py --publish oci://registry/repository
 
-It prints the template id and the init API key. Configure the app server with
-OPENSANDBOX_TEMPLATE_ID and OPENSANDBOX_INIT_API_KEY.
+OPENSANDBOX_INIT_API_KEY becomes the template's OH_SECRET_KEY. Give the app
+server the same value, plus the OPENSANDBOX_TEMPLATE_ID this script prints.
 """
 
 import argparse
 import asyncio
 import os
-import secrets
 import sys
 import time
 from importlib.metadata import version
@@ -87,16 +87,14 @@ async def main() -> int:
     # The builder's scratch space is sized from the disk. 10Gi is too small to
     # pack the agent-server image as overlaybd, and an overlaybd disk is sparse.
     parser.add_argument('--disk', default='16Gi')
-    parser.add_argument(
-        '--init-api-key',
-        default=os.getenv('OPENSANDBOX_INIT_API_KEY'),
-        help='OH_SECRET_KEY baked into the template. Generated when omitted.',
-    )
     parser.add_argument('--timeout', type=int, default=1800)
     args = parser.parse_args()
     args.image = args.image or default_image()
 
-    init_api_key = args.init_api_key or secrets.token_urlsafe(32)
+    init_api_key = os.getenv('OPENSANDBOX_INIT_API_KEY')
+    if not init_api_key:
+        print('Set OPENSANDBOX_INIT_API_KEY first (see --help).', file=sys.stderr)
+        return 1
     config = ConnectionConfig(
         domain=os.environ['OPENSANDBOX_DOMAIN'],
         protocol=os.getenv('OPENSANDBOX_PROTOCOL', 'http'),
@@ -119,7 +117,6 @@ async def main() -> int:
             await asyncio.sleep(5)
 
     print(f'OPENSANDBOX_TEMPLATE_ID={template.template_id}')
-    print(f'OPENSANDBOX_INIT_API_KEY={init_api_key}')
     return 0
 
 
