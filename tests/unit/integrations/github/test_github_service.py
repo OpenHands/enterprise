@@ -602,12 +602,23 @@ async def test_github_service_base_url_configuration():
             'https://api.octo-tenant.ghe.com',
             'https://api.octo-tenant.ghe.com/graphql',
         ),
+        # A linked account's host is as the admin typed it, in any case.
+        (
+            'Octo-Tenant.GHE.com',
+            'https://api.octo-tenant.ghe.com',
+            'https://api.octo-tenant.ghe.com/graphql',
+        ),
         # GitHub Enterprise Server keeps /api/v3 and /api/graphql, including
         # hosts that merely contain ghe.com and are not a single tenant label.
         (
             'github.enterprise.com',
             'https://github.enterprise.com/api/v3',
             'https://github.enterprise.com/api/graphql',
+        ),
+        (
+            'GitHub.Enterprise.com',
+            'https://GitHub.Enterprise.com/api/v3',
+            'https://GitHub.Enterprise.com/api/graphql',
         ),
         (
             'ghe.com.example.com',

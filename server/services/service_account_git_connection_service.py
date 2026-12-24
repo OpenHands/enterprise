@@ -63,13 +63,19 @@ class _InstallationToken:
 class _InstallationKey(NamedTuple):
     """What an installation token is cached under.
 
-    The GitHub host, app, installation and a hash of the private key, so a
-    rotated key never reuses a token minted with the old one, and a token
+    The OpenHands organization and service account come first: accounts that
+    use the same app installation and private key each get their own token, so
+    replacing or deleting one connection never revokes a token another uses.
+
+    Then the GitHub host, app, installation and a hash of the private key, so
+    a rotated key never reuses a token minted with the old one, and a token
     minted by one GitHub (github.com or a ghe.com tenant) is never handed out
     for an app or installation with the same IDs on another: IDs are only
-    unique per host. It hashes and compares like the plain tuple.
+    unique per host.
     """
 
+    org_id: UUID
+    service_account_id: UUID
     host: str
     app_id: int
     installation_id: int
@@ -92,9 +98,16 @@ def _github_api_url(host: str | None) -> str:
 
 
 def _installation_key(
-    host: str | None, app_id: int, installation_id: int, private_key: str
+    org_id: UUID,
+    service_account_id: UUID,
+    host: str | None,
+    app_id: int,
+    installation_id: int,
+    private_key: str,
 ) -> _InstallationKey:
     return _InstallationKey(
+        org_id=org_id,
+        service_account_id=service_account_id,
         host=host or _GITHUB_COM_HOST,
         app_id=app_id,
         installation_id=installation_id,
@@ -129,6 +142,8 @@ def _github_connection_key(
         return None
     credentials = connection.credentials
     return _installation_key(
+        connection.org_id,
+        connection.service_account_id,
         host,
         int(credentials['app_id']),
         int(credentials['installation_id']),
@@ -256,7 +271,12 @@ class ServiceAccountGitConnectionService:
             private_key = body.private_key.get_secret_value()
             self._validate_github_private_key(private_key)
             await self._validate_github_credentials(
-                body.app_id, body.installation_id, private_key, host=host
+                org_id,
+                service_account_id,
+                body.app_id,
+                body.installation_id,
+                private_key,
+                host=host,
             )
             credentials = {
                 'app_id': body.app_id,
@@ -313,8 +333,10 @@ class ServiceAccountGitConnectionService:
             installation_id = int(credentials['installation_id'])
             try:
                 token = await self._github_installation_token(
+                    org_id,
+                    service_account_id,
                     int(credentials['app_id']),
-                    int(credentials['installation_id']),
+                    installation_id,
                     str(credentials['private_key']),
                     host=_stored_github_host(connection),
                 )
@@ -339,6 +361,8 @@ class ServiceAccountGitConnectionService:
 
     async def _validate_github_credentials(
         self,
+        org_id: UUID,
+        service_account_id: UUID,
         app_id: int,
         installation_id: int,
         private_key: str,
@@ -347,7 +371,13 @@ class ServiceAccountGitConnectionService:
     ) -> None:
         try:
             await self._github_installation_token(
-                app_id, installation_id, private_key, host=host, fresh=True
+                org_id,
+                service_account_id,
+                app_id,
+                installation_id,
+                private_key,
+                host=host,
+                fresh=True,
             )
         except ServiceAccountGitConnectionError as exc:
             raise ValueError(
@@ -419,6 +449,8 @@ class ServiceAccountGitConnectionService:
 
     async def _github_installation_token(
         self,
+        org_id: UUID,
+        service_account_id: UUID,
         app_id: int,
         installation_id: int,
         private_key: str,
@@ -426,13 +458,16 @@ class ServiceAccountGitConnectionService:
         host: str | None = None,
         fresh: bool = False,
     ) -> str:
-        """An installation token, reused across requests until it nears expiry.
+        """The service account's own installation token, reused across requests
+        until it nears expiry.
 
         ``host`` is the connection's ghe.com tenant, ``None`` for github.com.
         ``fresh`` always asks GitHub, so saving a connection proves the
         credentials work now rather than when a cached token was minted.
         """
-        key = _installation_key(host, app_id, installation_id, private_key)
+        key = _installation_key(
+            org_id, service_account_id, host, app_id, installation_id, private_key
+        )
         if not fresh and (token := _reusable_installation_token(key)):
             return token
         lock = _installation_locks.setdefault(key, asyncio.Lock())

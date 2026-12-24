@@ -331,7 +331,7 @@ async def test_github_app_mint_failure_tells_the_admin_what_to_fix(
             await connection_service.get_provider_token(org_id, service_account_id)
         with pytest.raises(ValueError) as at_save:
             await ServiceAccountGitConnectionService()._validate_github_credentials(
-                123, 456, 'pem'
+                org_id, service_account_id, 123, 456, 'pem'
             )
 
     assert str(at_runtime.value) == (
@@ -378,7 +378,7 @@ async def test_installation_token_is_reused_until_half_its_life_is_left(
         assert [t.token.get_secret_value() for t in tokens] == ['ghs-first'] * 3
 
         module._installation_tokens[
-            ('github.com', 123, 456, module._private_key_fingerprint('pem'))
+            module._installation_key(*service_account, None, 123, 456, 'pem')
         ] = _minted('ghs-first', timedelta(minutes=29))
         _, refreshed = await connection_service.get_provider_token(*service_account)
 
@@ -410,8 +410,8 @@ async def test_saving_credentials_always_asks_github(service_account):
     with patch.object(
         ServiceAccountGitConnectionService, '_mint_github_app_token', mint
     ):
-        await service._github_installation_token(123, 456, 'pem')
-        await service._validate_github_credentials(123, 456, 'pem')
+        await service._github_installation_token(*service_account, 123, 456, 'pem')
+        await service._validate_github_credentials(*service_account, 123, 456, 'pem')
 
     assert mint.await_count == 2
 
@@ -526,7 +526,7 @@ async def test_ghe_cloud_host_is_normalized_validated_stored_and_read_back(
     )
 
     connection_service._validate_github_credentials.assert_awaited_once_with(
-        123, 456, 'pem', host=TENANT
+        org_id, service_account_id, 123, 456, 'pem', host=TENANT
     )
     assert response.model_dump(mode='json') == {
         'provider': 'github',
@@ -566,7 +566,7 @@ async def test_github_com_stays_the_default_host(
 
     assert response.host is None
     connection_service._validate_github_credentials.assert_awaited_once_with(
-        123, 456, 'pem', host=None
+        org_id, service_account_id, 123, 456, 'pem', host=None
     )
 
 
@@ -803,13 +803,101 @@ async def test_a_stored_non_tenant_github_host_never_gets_a_token(
     mint.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_installation_key_is_named_and_equal_to_the_plain_tuple():
-    key = module._installation_key(TENANT, 123, 456, 'pem')
+def test_installation_key_is_scoped_to_the_organization_and_service_account():
+    org_id, service_account_id = uuid.uuid4(), uuid.uuid4()
+    app = (TENANT, 123, 456, 'pem')
+    key = module._installation_key(org_id, service_account_id, *app)
 
-    assert (key.host, key.app_id, key.installation_id) == (TENANT, 123, 456)
-    assert key == (TENANT, 123, 456, module._private_key_fingerprint('pem'))
-    assert module._installation_key(None, 123, 456, 'pem').host == 'github.com'
+    assert key == module._InstallationKey(
+        org_id=org_id,
+        service_account_id=service_account_id,
+        host=TENANT,
+        app_id=123,
+        installation_id=456,
+        key_fingerprint=module._private_key_fingerprint('pem'),
+    )
+    assert key != module._installation_key(uuid.uuid4(), service_account_id, *app)
+    assert key != module._installation_key(org_id, uuid.uuid4(), *app)
+    github_com = module._installation_key(
+        org_id, service_account_id, None, 123, 456, 'pem'
+    )
+    assert github_com.host == 'github.com'
+
+
+@pytest.fixture(params=['same organization', 'another organization'])
+async def two_accounts_on_one_installation(
+    request, connection_service, service_account, create_org, create_org_member
+):
+    """Two service accounts storing the same GitHub App installation and key."""
+    org_id, _ = service_account
+    if request.param == 'another organization':
+        org_id = create_org().id
+    other_account = (org_id, create_org_member(org_id).user_id)
+    await _store_github_app(connection_service, service_account)
+    await _store_github_app(connection_service, other_account)
+    return service_account, other_account
+
+
+@pytest.mark.asyncio
+async def test_accounts_sharing_an_installation_each_get_their_own_token(
+    connection_service, two_accounts_on_one_installation
+):
+    first, second = two_accounts_on_one_installation
+    mint = AsyncMock(side_effect=[_minted('ghs-first'), _minted('ghs-second')])
+    with patch.object(
+        ServiceAccountGitConnectionService, '_mint_github_app_token', mint
+    ):
+        tokens = [
+            (await connection_service.get_provider_token(*account))[1]
+            for account in (first, second, first, second)
+        ]
+
+    assert [t.token.get_secret_value() for t in tokens] == [
+        'ghs-first',
+        'ghs-second',
+        'ghs-first',
+        'ghs-second',
+    ]
+    assert mint.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['replace', 'delete'])
+async def test_changing_one_account_never_revokes_a_token_another_account_uses(
+    connection_service, two_accounts_on_one_installation, action
+):
+    first, second = two_accounts_on_one_installation
+    # Real credential validation, so saving mints and caches as it does live.
+    service = ServiceAccountGitConnectionService()
+    service._validate_github_private_key = lambda value: None
+    mint = AsyncMock(
+        side_effect=[
+            _minted('ghs-first'),
+            _minted('ghs-second'),
+            _minted('ghs-first-replaced'),
+        ]
+    )
+    revoked, client = _revocations()
+    with (
+        patch.object(
+            ServiceAccountGitConnectionService, '_mint_github_app_token', mint
+        ),
+        client,
+    ):
+        await service.get_provider_token(*first)
+        await service.get_provider_token(*second)
+        if action == 'replace':
+            await service.upsert(*first, _github_body(private_key='new-pem'))
+            _, replaced = await service.get_provider_token(*first)
+            assert replaced.token.get_secret_value() == 'ghs-first-replaced'
+        else:
+            assert await service.delete(*first) is True
+        _, untouched = await service.get_provider_token(*second)
+
+    assert [r.headers['Authorization'] for r in revoked] == ['Bearer ghs-first']
+    assert untouched.token.get_secret_value() == 'ghs-second'
+    # The other account's token came from the cache, not a new mint.
+    assert mint.await_count == (3 if action == 'replace' else 2)
 
 
 @pytest.mark.asyncio
@@ -819,7 +907,12 @@ async def test_installation_key_is_named_and_equal_to_the_plain_tuple():
 )
 async def test_failed_revocation_logs_the_github_host_but_never_the_token(host, api):
     key = module._installation_key(
-        None if host == 'github.com' else host, 123, 456, 'pem'
+        uuid.uuid4(),
+        uuid.uuid4(),
+        None if host == 'github.com' else host,
+        123,
+        456,
+        'pem',
     )
     module._installation_tokens[key] = _minted('ghs-secret-token')
     requests: list[str] = []
