@@ -1,0 +1,378 @@
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+from uuid import UUID
+
+import pytest
+from kubernetes import client as k8s
+from kubernetes.client import ApiException
+
+from server.workspace_capture.contract import Capture
+from server.workspace_capture.jobs import SourceJobs
+
+IMAGE = f'ghcr.io/openhands/enterprise-server@sha256:{"a" * 64}'
+CREDENTIAL_NAMESPACE = 'runtime-pods'
+RUNTIME_ID = '1234567890abcdef'
+CLAIM = f'runtime-{RUNTIME_ID}'
+UID = '12345678-4321-1234-4321-123456789abc'
+SANDBOX = 'sandbox123'
+
+
+@pytest.fixture
+def capture():
+    conversation = UUID('ba487e9c-4389-495f-932c-c7e8f4d0b170')
+    requested_at = datetime(2026, 12, 24, 9, 0, tzinfo=UTC)
+    return Capture(
+        Capture.key_for(conversation, SANDBOX),
+        conversation,
+        SANDBOX,
+        RUNTIME_ID,
+        f'/workspace/project/{conversation.hex}',
+        requested_at,
+        requested_at + timedelta(minutes=25),
+    )
+
+
+@pytest.fixture
+def jobs(monkeypatch):
+    with k8s.ApiClient() as client:
+        jobs = SourceJobs(client, IMAGE)
+        monkeypatch.setattr(jobs, '_core', Mock(spec=k8s.CoreV1Api))
+        monkeypatch.setattr(jobs, '_snapshots', Mock(spec=k8s.CustomObjectsApi))
+        monkeypatch.setattr(jobs, '_jobs', Mock(spec=k8s.BatchV1Api))
+        yield jobs
+
+
+@pytest.fixture
+def claim(jobs):
+    claim = k8s.V1PersistentVolumeClaim(
+        metadata=k8s.V1ObjectMeta(
+            name=CLAIM,
+            namespace=CREDENTIAL_NAMESPACE,
+            uid=UID,
+            labels={'runtime_id': RUNTIME_ID, 'session_id': SANDBOX},
+        ),
+        spec=k8s.V1PersistentVolumeClaimSpec(
+            access_modes=['ReadWriteOnce'],
+            volume_mode='Filesystem',
+            volume_name='validated-pd',
+        ),
+        status=k8s.V1PersistentVolumeClaimStatus(phase='Bound'),
+    )
+    jobs._core.read_namespaced_persistent_volume_claim.return_value = claim
+    jobs._core.list_namespaced_pod.return_value = k8s.V1PodList(
+        items=[], metadata=k8s.V1ListMeta()
+    )
+    return claim
+
+
+@pytest.fixture
+def snapshot(jobs):
+    snapshot = {
+        'metadata': {
+            'name': CLAIM,
+            'namespace': CREDENTIAL_NAMESPACE,
+            'uid': UID,
+            'labels': {'runtime_id': RUNTIME_ID},
+        },
+        'spec': {
+            'volumeSnapshotClassName': 'pd-snapshot-class',
+            'source': {'persistentVolumeClaimName': CLAIM},
+        },
+        'status': {
+            'readyToUse': True,
+            'restoreSize': '25Gi',
+            'boundVolumeSnapshotContentName': f'snapcontent-{UID}',
+        },
+    }
+    jobs._core.read_namespaced_persistent_volume_claim.side_effect = ApiException(404)
+    jobs._snapshots.get_namespaced_custom_object.return_value = snapshot
+    return snapshot
+
+
+def _runtime_pod(node_name):
+    return k8s.V1Pod(
+        metadata=k8s.V1ObjectMeta(
+            labels={'runtime_id': RUNTIME_ID, 'session_id': SANDBOX}
+        ),
+        spec=k8s.V1PodSpec(
+            node_name=node_name,
+            containers=[k8s.V1Container(name='runtime')],
+            volumes=[
+                k8s.V1Volume(
+                    name='workspace',
+                    persistent_volume_claim=k8s.V1PersistentVolumeClaimVolumeSource(
+                        claim_name=CLAIM
+                    ),
+                )
+            ],
+            tolerations=[
+                k8s.V1Toleration(
+                    key='sysbox-runtime',
+                    value='not-running',
+                    operator='Equal',
+                    effect='NoSchedule',
+                ),
+                k8s.V1Toleration(key='irrelevant', operator='Exists'),
+            ],
+        ),
+    )
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_capture_claim(jobs, capture, claim, shared):
+    if shared:
+        jobs._core.list_namespaced_pod.return_value.items = [_runtime_pod('sysbox-one')]
+    else:
+        claim.metadata.labels = {'runtime_id': RUNTIME_ID, 'session-id': SANDBOX}
+
+    assert jobs.start(capture)
+    jobs._snapshots.get_namespaced_custom_object.assert_not_called()
+    read = jobs._core.read_namespaced_persistent_volume_claim.call_args
+    assert read.args == (CLAIM, CREDENTIAL_NAMESPACE)
+    pods = jobs._core.list_namespaced_pod.call_args
+    assert pods.args == (CREDENTIAL_NAMESPACE,)
+    assert pods.kwargs['label_selector'] == f'runtime_id={RUNTIME_ID}'
+    assert pods.kwargs['limit'] == 32
+
+    namespace, job = jobs._jobs.create_namespaced_job.call_args.args
+    body = k8s.ApiClient().sanitize_for_serialization(job)
+    assert namespace == CREDENTIAL_NAMESPACE
+    assert body['metadata'] == {
+        'name': f'workspace-delete-capture-{capture.key[:38]}',
+        'namespace': CREDENTIAL_NAMESPACE,
+        'labels': {'app.kubernetes.io/name': 'workspace-delete-capture'},
+        'annotations': {'openhands.dev/capture-key': capture.key},
+    }
+    assert {k: v for k, v in body['spec'].items() if k != 'template'} == {
+        'activeDeadlineSeconds': 600,
+        'backoffLimit': 1,
+        'completionMode': 'NonIndexed',
+        'completions': 1,
+        'parallelism': 1,
+        'podReplacementPolicy': 'Failed',
+        'ttlSecondsAfterFinished': 300,
+    }
+    pod = body['spec']['template']['spec']
+    assert pod['serviceAccountName'] == 'workspace-recovery'
+    assert pod['automountServiceAccountToken'] is False
+    assert pod['enableServiceLinks'] is False
+    assert pod['restartPolicy'] == 'Never'
+    assert pod['securityContext'] == {
+        'fsGroup': 10001,
+        'fsGroupChangePolicy': 'OnRootMismatch',
+        'runAsGroup': 10001,
+        'runAsNonRoot': True,
+        'runAsUser': 10001,
+        'seccompProfile': {'type': 'RuntimeDefault'},
+        'supplementalGroups': [42420],
+    }
+    assert pod['volumes'] == [
+        {
+            'name': 'source',
+            'persistentVolumeClaim': {'claimName': CLAIM, 'readOnly': True},
+        },
+        {'name': 'scratch', 'emptyDir': {'sizeLimit': '10Gi'}},
+    ]
+    assert 'nodeName' not in pod
+    if shared:
+        assert pod['affinity']['podAffinity'][
+            'requiredDuringSchedulingIgnoredDuringExecution'
+        ] == [
+            {
+                'labelSelector': {'matchLabels': {'runtime_id': RUNTIME_ID}},
+                'topologyKey': 'kubernetes.io/hostname',
+            }
+        ]
+        assert pod['tolerations'] == [
+            {
+                'effect': 'NoSchedule',
+                'key': 'sysbox-runtime',
+                'operator': 'Equal',
+                'value': 'not-running',
+            }
+        ]
+    else:
+        assert 'affinity' not in pod
+        assert 'tolerations' not in pod
+    (worker,) = pod['containers']
+    assert worker['image'] == IMAGE
+    assert worker['command'] == ['python', '-m', 'server.workspace_capture.collect']
+    assert 'args' not in worker
+    assert {entry['name']: entry['value'] for entry in worker['env']} == {
+        'CAPTURE_KEY': capture.key,
+        'CAPTURE_RUNTIME_ID': RUNTIME_ID,
+        'CAPTURE_SOURCE_KIND': 'persistent_volume_claim',
+        'CAPTURE_SOURCE_UID': UID,
+        'TMPDIR': '/scratch',
+        'GCP_PROJECT': 'staging-sample',
+        'WORKSPACE_DELETE_CAPTURE_DESTINATION': 'gs://staging-example/raw/workspace-v1',
+    }
+    assert worker['volumeMounts'] == [
+        {'name': 'source', 'mountPath': '/source', 'readOnly': True},
+        {'name': 'scratch', 'mountPath': '/scratch'},
+    ]
+
+
+@pytest.mark.parametrize(
+    ('section', 'field', 'value'),
+    [
+        ('metadata', 'labels', {'runtime_id': 'other-runtime'}),
+        (
+            'metadata',
+            'labels',
+            {'runtime_id': RUNTIME_ID, 'session_id': 'other-sandbox'},
+        ),
+        (
+            'metadata',
+            'labels',
+            {'runtime_id': RUNTIME_ID, 'session-id': 'other-sandbox'},
+        ),
+        ('status', 'phase', 'Pending'),
+        ('spec', 'volume_mode', 'Block'),
+    ],
+)
+def test_reject_invalid_claim_without_snapshot_fallback(
+    jobs, capture, claim, section, field, value
+):
+    setattr(getattr(claim, section), field, value)
+    assert not jobs.start(capture)
+    jobs._core.list_namespaced_pod.assert_not_called()
+    jobs._snapshots.get_namespaced_custom_object.assert_not_called()
+    jobs._jobs.create_namespaced_job.assert_not_called()
+
+
+@pytest.mark.parametrize('nodes', [(None,), ('node-one', 'node-two')])
+def test_retry_when_live_claim_placement_is_ambiguous(jobs, capture, claim, nodes):
+    jobs._core.list_namespaced_pod.return_value.items = [
+        _runtime_pod(node) for node in nodes
+    ]
+    assert not jobs.start(capture)
+    jobs._jobs.create_namespaced_job.assert_not_called()
+
+
+def test_capture_snapshot(jobs, capture, snapshot):
+    assert jobs.start(capture)
+    call = jobs._snapshots.get_namespaced_custom_object.call_args
+    assert call.args == (
+        'snapshot.storage.k8s.io',
+        'v1',
+        CREDENTIAL_NAMESPACE,
+        'volumesnapshots',
+        CLAIM,
+    )
+    jobs._core.list_namespaced_pod.assert_not_called()
+    _, job = jobs._jobs.create_namespaced_job.call_args.args
+    pod = k8s.ApiClient().sanitize_for_serialization(job)['spec']['template']['spec']
+    assert 'affinity' not in pod
+    assert 'tolerations' not in pod
+    assert pod['volumes'][0] == {
+        'name': 'source',
+        'ephemeral': {
+            'volumeClaimTemplate': {
+                'spec': {
+                    'accessModes': ['ReadWriteOnce'],
+                    'storageClassName': 'standard-rwo',
+                    'resources': {'requests': {'storage': '25Gi'}},
+                    'dataSource': {
+                        'apiGroup': 'snapshot.storage.k8s.io',
+                        'kind': 'VolumeSnapshot',
+                        'name': CLAIM,
+                    },
+                },
+            },
+        },
+    }
+    env = {entry['name']: entry['value'] for entry in pod['containers'][0]['env']}
+    assert env['CAPTURE_SOURCE_KIND'] == 'volume_snapshot'
+    assert env['CAPTURE_SOURCE_UID'] == UID
+
+
+@pytest.mark.parametrize(
+    ('section', 'field', 'value'),
+    [
+        ('metadata', 'labels', {'runtime_id': 'other-runtime'}),
+        ('metadata', 'uid', ''),
+        ('metadata', 'deletionTimestamp', '2026-12-24T09:00:00Z'),
+        ('spec', 'volumeSnapshotClassName', 'other-class'),
+        ('spec', 'source', {'persistentVolumeClaimName': 'other-claim'}),
+        ('status', 'readyToUse', False),
+        ('status', 'error', {'message': 'failed'}),
+        ('status', 'boundVolumeSnapshotContentName', 'snapcontent-other-uid'),
+        ('status', 'restoreSize', '101Gi'),
+    ],
+)
+def test_reject_unusable_snapshot(jobs, capture, snapshot, section, field, value):
+    snapshot[section][field] = value
+    assert not jobs.start(capture)
+    jobs._jobs.create_namespaced_job.assert_not_called()
+
+
+def test_existing_job_is_idempotent(jobs, capture, claim):
+    assert jobs.start(capture)
+    first = jobs._jobs.create_namespaced_job.call_args.args[1]
+    jobs._jobs.create_namespaced_job.side_effect = ApiException(409)
+    assert not jobs.start(capture)
+    assert jobs._jobs.create_namespaced_job.call_args.args[1] == first
+
+
+def test_error_is_distinct_from_absent_source(jobs, capture):
+    jobs._core.read_namespaced_persistent_volume_claim.side_effect = ApiException(403)
+    with pytest.raises(ApiException) as error:
+        jobs.start(capture)
+    assert error.value.status == 403
+    jobs._snapshots.get_namespaced_custom_object.assert_not_called()
+    jobs._core.read_namespaced_persistent_volume_claim.side_effect = ApiException(404)
+    jobs._snapshots.get_namespaced_custom_object.side_effect = ApiException(404)
+    assert not jobs.start(capture)
+    jobs._jobs.create_namespaced_job.assert_not_called()
+
+
+def _listed_job(key, *conditions, terminating=None):
+    return k8s.V1Job(
+        metadata=k8s.V1ObjectMeta(annotations={'openhands.dev/capture-key': key}),
+        status=k8s.V1JobStatus(
+            conditions=[
+                k8s.V1JobCondition(type=condition, status=status)
+                for condition, status in conditions
+            ],
+            terminating=terminating,
+        ),
+    )
+
+
+def test_active_jobs_count_pending_and_terminating(jobs):
+    batch = jobs._jobs
+    batch.list_namespaced_job.side_effect = [
+        k8s.V1JobList(
+            items=[
+                _listed_job('a' * 64),
+                _listed_job('b' * 64, ('FailureTarget', 'True'), terminating=1),
+                _listed_job('c' * 64, ('Failed', 'True')),
+                _listed_job('d' * 64, ('Complete', 'True')),
+            ],
+            metadata=k8s.V1ListMeta(_continue='cursor'),
+        ),
+        k8s.V1JobList(
+            items=[
+                _listed_job('e' * 64, ('Failed', 'False')),
+                _listed_job('f' * 64, ('Failed', 'True'), terminating=1),
+            ],
+            metadata=k8s.V1ListMeta(),
+        ),
+    ]
+    assert jobs.active() == {'a' * 64, 'b' * 64, 'e' * 64, 'f' * 64}
+    assert [
+        call.kwargs['_continue'] for call in batch.list_namespaced_job.call_args_list
+    ] == [None, 'cursor']
+    assert all(
+        call.args == (CREDENTIAL_NAMESPACE,)
+        and call.kwargs['limit'] == 100
+        and call.kwargs['label_selector']
+        == 'app.kubernetes.io/name=workspace-delete-capture'
+        for call in batch.list_namespaced_job.call_args_list
+    )
+
+
+def test_reject_mutable_image():
+    with k8s.ApiClient() as client, pytest.raises(ValueError, match='pinned'):
+        SourceJobs(client, 'ghcr.io/openhands/enterprise-server:latest')

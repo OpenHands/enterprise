@@ -1,0 +1,271 @@
+import logging
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import Request
+from sqlalchemy import select
+
+from openhands.app_server.app_conversation.app_conversation_models import (
+    ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    AppConversation,
+)
+from openhands.app_server.app_conversation.app_conversation_router import (
+    delete_app_conversation,
+)
+from openhands.app_server.app_conversation.live_status_app_conversation_service import (
+    LiveStatusAppConversationService,
+)
+from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+    SQLAppConversationStartTaskService,
+)
+from openhands.app_server.errors import SandboxDeleteRetryError
+from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
+from openhands.app_server.sandbox.sandbox_models import SandboxStatus
+from openhands.app_server.user.auth_user_context import AuthUserContext
+from openhands.app_server.user.specifiy_user_context import ADMIN
+from server.utils.saas_app_conversation_info_injector import (
+    SaasSQLAppConversationInfoService,
+)
+from server.workspace_capture import handoff, worker
+from server.workspace_capture.contract import SOURCE_WINDOW
+from server.workspace_capture.handoff import DeleteCapture
+from server.workspace_capture.inbox import Inbox
+from server.workspace_capture.objects import RawStore
+from storage.stored_conversation_metadata import StoredConversationMetadata
+
+from .conftest import GRANTS_ENV, ROOT, Candidate
+
+RUNTIME_ID = '1234567890abcdef'
+
+
+@pytest.fixture
+def remote(candidate: Candidate):
+    auth = AsyncMock()
+    auth.get_user_id.return_value = str(candidate.grant.owner_id)
+    auth.get_effective_org_id.return_value = candidate.grant.owner_id
+    client = AsyncMock(spec=httpx.AsyncClient)
+    client.request.return_value = httpx.Response(
+        200,
+        request=httpx.Request('GET', 'http://runtime.test'),
+        json={
+            'session_id': candidate.sandbox.id,
+            'runtime_id': RUNTIME_ID,
+            'status': 'running',
+            'url': 'https://agent.test',
+            'session_api_key': 'test',
+            'created_at': candidate.sandbox.created_at.isoformat(),
+        },
+    )
+    client.post.return_value = httpx.Response(
+        200, request=httpx.Request('POST', 'https://agent.test')
+    )
+    return RemoteSandboxService(
+        sandbox_spec_service=Mock(),
+        api_url='http://runtime.test',
+        api_key='test',
+        web_url=None,
+        resource_factor=1,
+        runtime_class=None,
+        start_sandbox_timeout=30,
+        max_num_sandboxes=1,
+        user_context=AuthUserContext(auth),
+        httpx_client=client,
+        db_session=candidate.session,
+    )
+
+
+@pytest.fixture
+def processor():
+    store = Mock(spec=RawStore)
+    store.staged.return_value = False
+    return worker.Worker(Mock(spec=Inbox), store)
+
+
+async def _delete(candidate, remote):
+    session = candidate.session
+    info = SaasSQLAppConversationInfoService(session, remote.user_context)
+    app = LiveStatusAppConversationService(
+        user_context=remote.user_context,
+        app_conversation_info_service=info,
+        app_conversation_start_task_service=SQLAppConversationStartTaskService(session),
+        event_callback_service=Mock(),
+        event_service=Mock(),
+        sandbox_service=remote,
+        sandbox_spec_service=Mock(),
+        jwt_service=Mock(),
+        pending_message_service=Mock(),
+        sandbox_startup_timeout=30,
+        sandbox_startup_poll_frequency=1,
+        max_num_conversations_per_sandbox=5,
+        httpx_client=remote.httpx_client,
+        web_url=None,
+        openhands_provider_base_url=None,
+        access_token_hard_timeout=None,
+        init_git_in_empty_workspace=False,
+    )
+    conversation = await info.get_app_conversation_info(candidate.id)
+    app.get_app_conversation = AsyncMock(
+        return_value=AppConversation(
+            **conversation.model_dump(),
+            sandbox_status=SandboxStatus.RUNNING,
+            session_api_key='test',
+        )
+    )
+    app._delete_from_agent_server = AsyncMock()
+    request = Request({'type': 'http'})
+    await delete_app_conversation(
+        request, str(candidate.id), app, info, remote, session, remote.httpx_client
+    )
+    app._delete_from_agent_server.assert_not_awaited()
+    remote.httpx_client.request.assert_not_awaited()
+    assert not getattr(request.state, 'db_session_keep_open', False)
+    assert await info.get_app_conversation_info(candidate.id) is None
+    row = await session.get(DeleteCapture, candidate.id)
+    assert row.status == handoff.WAITING
+    return row
+
+
+async def test_transactional_route_and_retry_after_disconnect(
+    candidate, remote, processor, async_session_maker
+):
+    row = await _delete(candidate, remote)
+    async with async_session_maker() as other:
+        claimed = await worker.claim(other)
+        assert claimed.conversation_id == row.conversation_id
+        assert await worker.claim(candidate.session) is None
+        claimed.next_attempt_at = datetime.now(UTC)
+        await other.commit()
+    assert await worker.claim(candidate.session) is row
+    with pytest.raises(SandboxDeleteRetryError, match='pending'):
+        await remote.delete_sandbox(row.sandbox_id)
+    await processor.advance(row, remote)
+    assert row.status == handoff.COPYING
+    processor.inbox.submit.assert_called_once_with(row.capture)
+    assert await handoff.needs_source(candidate.session, row.sandbox_id)
+    calls = remote.httpx_client.request.call_args_list
+    assert [c.args[1] for c in calls if c.args[0] == 'POST'] == [
+        'http://runtime.test/pause'
+    ]
+
+    processor.store.staged.return_value = True
+    processor.store.publish.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        await processor.advance(row, remote)
+    async with async_session_maker() as other:
+        saved = await other.get(DeleteCapture, candidate.id)
+        assert saved.status == handoff.STAGED and saved.released
+        assert await other.get(type(candidate.sandbox), row.sandbox_id) is None
+        assert not await handoff.needs_source(other, row.sandbox_id)
+    processor.store.publish.side_effect = None
+    await processor.advance(row, remote)
+    assert row.status == handoff.PUBLISHED
+    assert processor.store.publish.call_count == 2
+    assert [c.args[1] for c in calls if c.args[0] == 'POST'] == [
+        'http://runtime.test/pause',
+        'http://runtime.test/stop',
+    ]
+
+
+async def test_shared_delete_interrupts_only_target(candidate, remote, processor):
+    path = f'{ROOT}/{candidate.id.hex}'
+    candidate.conversation.tags = {ARCHIVE_WORKSPACE_PATH_TAG_KEY: path}
+    candidate.session.add(
+        StoredConversationMetadata(
+            conversation_id=str(uuid4()),
+            conversation_version='V1',
+            sandbox_id=candidate.sandbox.id,
+            tags={ARCHIVE_WORKSPACE_PATH_TAG_KEY: ROOT},
+        )
+    )
+    await candidate.session.commit()
+    row = await _delete(candidate, remote)
+    await processor.advance(row, remote)
+    assert row.capture.workspace_path == path
+    assert (
+        remote.httpx_client.post.call_args.args[0]
+        == f'https://agent.test/api/conversations/{candidate.id}/interrupt'
+    )
+    processor.store.staged.return_value = True
+    await processor.advance(row, remote)
+    assert row.released and row.status == handoff.PUBLISHED
+    assert await candidate.session.get(type(candidate.sandbox), row.sandbox_id)
+    remote.httpx_client.request.assert_awaited_once()
+    assert remote.httpx_client.request.call_args.args[0] == 'GET'
+
+
+async def test_rollback_and_unapproved_actor(candidate, remote, async_session_maker):
+    session = candidate.session
+    info = await SaasSQLAppConversationInfoService(
+        session, remote.user_context
+    ).get_app_conversation_info(candidate.id)
+    actor = remote.user_context
+    remote.user_context = ADMIN
+    assert not await handoff.enqueue(session, remote, info)
+    remote.user_context = actor
+    assert await handoff.enqueue(session, remote, info)
+    assert await handoff.enqueue(session, remote, info)
+    assert len((await session.scalars(select(DeleteCapture))).all()) == 1
+    async with async_session_maker() as other:
+        assert await worker.claim(other) is None
+    await session.rollback()
+    assert await session.get(DeleteCapture, info.id) is None
+    assert not await handoff.needs_source(session, info.sandbox_id)
+
+
+@pytest.mark.parametrize('revoked', ['consent', 'grant', 'owner'])
+async def test_revoke_cancels_and_cleans_inflight_upload(
+    candidate, remote, processor, monkeypatch, revoked
+):
+    row = await _delete(candidate, remote)
+    await processor.advance(row, remote)
+    capture = row.capture
+    if revoked == 'grant':
+        monkeypatch.setenv(GRANTS_ENV, '{}')
+    elif revoked == 'consent':
+        await candidate.session.delete(candidate.privacy)
+    else:
+        row.owner_id = None
+    await candidate.session.commit()
+    await processor.advance(row, remote)
+    assert row.status == worker.SWEEP
+    assert row.next_attempt_at > datetime.now(UTC) + timedelta(minutes=10)
+    processor.inbox.remove.assert_called_once_with(capture)
+    processor.store.erase.assert_called_once_with(capture)
+    await processor.advance(row, remote)
+    await candidate.session.commit()
+    assert await candidate.session.get(DeleteCapture, candidate.id) is None
+    assert processor.store.erase.call_count == 2
+    processor.store.publish.assert_not_called()
+
+
+async def test_expired_source_releases_with_observable_failure_and_recovers_late_upload(
+    candidate, remote, processor, caplog
+):
+    row = await _delete(candidate, remote)
+    row.requested_at -= SOURCE_WINDOW + timedelta(seconds=1)
+    row.status = handoff.COPYING
+    row.runtime_id = RUNTIME_ID
+    await candidate.session.commit()
+    with caplog.at_level(logging.ERROR):
+        await processor.advance(row, remote)
+    assert 'workspace_capture.source_expired' in caplog.text
+    assert row.status == worker.FAILED and not row.released
+    remote.httpx_client.request.assert_not_awaited()
+    processor.inbox.submit.assert_not_called()
+    processor.store.publish.assert_not_called()
+    processor.store.staged.return_value = True
+    await processor.advance(row, remote)
+    assert row.status == handoff.PUBLISHED
+
+
+async def test_changed_runtime_is_never_stopped(candidate, remote, processor):
+    row = await _delete(candidate, remote)
+    row.status = handoff.STAGED
+    row.runtime_id = 'replacement'
+    with pytest.raises(SandboxDeleteRetryError, match='changed'):
+        await processor.advance(row, remote)
+    assert not row.released
+    assert all(c.args[0] == 'GET' for c in remote.httpx_client.request.call_args_list)

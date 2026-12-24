@@ -5435,9 +5435,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # Delete all sub-conversations first (to maintain referential integrity)
             await self._delete_sub_conversations(conversation_id)
 
-            # Now delete the parent conversation
-            # Delete from agent server if sandbox is running (skip if sandbox is shared)
-            if not skip_agent_server_delete:
+            from server.workspace_capture import handoff, policy
+
+            queued = policy.selected(conversation_id) and await handoff.enqueue(
+                self.app_conversation_info_service.db_session,
+                self.sandbox_service,
+                app_conversation,
+            )
+            if not queued and not skip_agent_server_delete:
                 await self._delete_from_agent_server(app_conversation)
 
             # Delete from database using the conversation info from app_conversation

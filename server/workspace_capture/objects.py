@@ -1,0 +1,382 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from time import monotonic
+from typing import Any, TypedDict
+
+from google.api_core.exceptions import NotFound, PreconditionFailed
+from google.cloud.storage.blob import Blob
+from google.cloud.storage.bucket import Bucket
+from google.cloud.storage.retry import DEFAULT_RETRY
+
+from server.workspace_capture.contract import Capture, destination
+
+_TIMEOUT = (3, 10)
+_RETRY = DEFAULT_RETRY.with_timeout(10).with_delay(initial=0.25, maximum=2)
+_SHA256 = re.compile(r'[0-9a-f]{64}')
+
+
+class _ArchiveStats(TypedDict):
+    archive_sha256: str
+    archive_bytes: int
+    uncompressed_bytes: int
+    file_count: int
+
+
+def _stats(values: Mapping[str, int | str]) -> _ArchiveStats:
+    stats = _ArchiveStats(
+        archive_sha256=str(values['archive_sha256']),
+        archive_bytes=int(values['archive_bytes']),
+        uncompressed_bytes=int(values['uncompressed_bytes']),
+        file_count=int(values['file_count']),
+    )
+    if (
+        not _SHA256.fullmatch(stats['archive_sha256'])
+        or stats['archive_bytes'] <= 0
+        or stats['uncompressed_bytes'] < 0
+        or stats['file_count'] < 0
+    ):
+        raise ValueError('Invalid capture archive measurements')
+    return stats
+
+
+def _identity(capture: Capture) -> dict[str, str]:
+    identity = capture.to_dict()
+    identity['snapshot_key'] = identity.pop('key')
+    identity['storage_source'] = 'conversation_delete'
+    return identity
+
+
+def _matches(blob: Blob | None, expected: Mapping[str, str]) -> bool:
+    if blob is None:
+        return False
+    metadata = blob.metadata or {}
+    return all(metadata.get(key) == value for key, value in expected.items())
+
+
+def _staging_name(capture: Capture) -> str:
+    return f'{destination().prefix}/staging/conversation-delete/{capture.key}/workspace.tar.gz'
+
+
+def _record_name(capture: Capture) -> str:
+    return f'{destination().prefix}/workspace/{capture.key}.json'
+
+
+def _archive_name(digest: str) -> str:
+    if not _SHA256.fullmatch(digest):
+        raise ValueError('Invalid capture archive digest')
+    return f'{destination().prefix}/archives/sha256/{digest[:2]}/{digest}.tar.gz'
+
+
+def _pointer_name(capture: Capture, stamp: str) -> str:
+    return f'{destination().prefix}/by-conversation/{capture.conversation_id.hex}/{stamp}-{capture.key}.json'
+
+
+def _utc(value: datetime) -> datetime:
+    if value.utcoffset() is None:
+        raise ValueError('Capture time must include a time zone')
+    return value.astimezone(UTC)
+
+
+def _stamp(captured_at: str) -> str:
+    return _utc(datetime.fromisoformat(captured_at)).strftime('%Y%m%dT%H%M%SZ')
+
+
+def _generation(blob: Blob) -> int:
+    if not blob.generation or not blob.metageneration:
+        raise ValueError('Missing capture object generation')
+    return int(blob.generation)
+
+
+def _check_archive(blob: Blob | None, metadata: Mapping[str, str]) -> Blob:
+    if (
+        blob is None
+        or not _matches(blob, metadata)
+        or blob.size != _stats(metadata)['archive_bytes']
+        or blob.md5_hash != metadata['archive_md5']
+    ):
+        raise ValueError('Capture archive failed verification')
+    _generation(blob)
+    return blob
+
+
+def _encode(value: dict[str, Any]) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+
+
+class RawStore:
+    def __init__(self, bucket: Bucket) -> None:
+        if bucket.name != destination().bucket:
+            raise ValueError('Capture requires the staging workspace archive bucket')
+        self._bucket = bucket
+
+    def _get(self, name: str, generation: int | None = None) -> Blob | None:
+        return self._bucket.get_blob(
+            name, generation=generation, timeout=_TIMEOUT, retry=_RETRY
+        )
+
+    def _delete(self, blob: Blob) -> None:
+        try:
+            blob.delete(
+                if_generation_match=_generation(blob),
+                if_metageneration_match=blob.metageneration,
+                timeout=_TIMEOUT,
+                retry=_RETRY,
+            )
+        except NotFound:
+            return
+
+    def staged(self, capture: Capture) -> bool:
+        completion = self._get(_record_name(capture))
+        if completion is not None:
+            self._publication(capture, completion, completed=True)
+            return True
+        staging = self._get(_staging_name(capture))
+        if staging is None:
+            return False
+        metadata = self._owned(staging, capture)
+        _check_archive(staging, metadata)
+        _stamp(metadata['captured_at'])
+        return True
+
+    def stage(
+        self,
+        capture: Capture,
+        path: Path,
+        stats: dict[str, int | str],
+        captured_at: datetime,
+        *,
+        source_kind: str = '',
+        source_uid: str = '',
+    ) -> None:
+        if self.staged(capture):
+            return
+        measured = _stats(stats)
+        staging = self._bucket.blob(_staging_name(capture))
+        sha256 = hashlib.sha256()
+        md5 = hashlib.md5(usedforsecurity=False)
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                sha256.update(block)
+                md5.update(block)
+            if (
+                stream.tell() != measured['archive_bytes']
+                or sha256.hexdigest() != measured['archive_sha256']
+            ):
+                raise ValueError('Capture archive differs from its measurements')
+            checksum = base64.b64encode(md5.digest()).decode('ascii')
+            metadata = {
+                **_identity(capture),
+                **{key: str(value) for key, value in measured.items()},
+                'captured_at': _utc(captured_at).isoformat(),
+                'archive_md5': checksum,
+            }
+            if source_kind:
+                metadata['input_kind'] = source_kind
+            if source_uid:
+                metadata['input_uid'] = source_uid
+            staging.metadata = metadata
+            staging.md5_hash = checksum
+            try:
+                # The server validates md5Hash without the SDK's unpinned delete.
+                staging.upload_from_file(
+                    stream,
+                    rewind=True,
+                    size=measured['archive_bytes'],
+                    content_type='application/gzip',
+                    if_generation_match=0,
+                    timeout=_TIMEOUT,
+                    checksum=None,
+                    retry=None,
+                )
+            except PreconditionFailed:
+                if self.staged(capture):
+                    return
+                raise
+        _check_archive(staging, metadata)
+
+    def _owned(self, blob: Blob, capture: Capture) -> dict[str, str]:
+        if not _matches(blob, _identity(capture)):
+            raise ValueError('Capture object has different provenance')
+        return blob.metadata or {}
+
+    def _copy(self, staging: Blob, name: str, metadata: dict[str, str]) -> Blob:
+        archive = self._bucket.blob(name)
+        archive.metadata = metadata
+        archive.content_type = 'application/gzip'
+        token = None
+        deadline = monotonic() + 20
+        try:
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Capture archive copy timed out')
+                token, _, _ = archive.rewrite(
+                    staging,
+                    token=token,
+                    if_generation_match=0,
+                    if_source_generation_match=_generation(staging),
+                    if_source_metageneration_match=staging.metageneration,
+                    timeout=(3, min(10, remaining)),
+                    retry=None,
+                )
+                if token is None:
+                    break
+        except PreconditionFailed:
+            return _check_archive(self._get(name), metadata)
+        return _check_archive(archive, metadata)
+
+    def _document(
+        self, name: str, value: dict[str, Any], metadata: dict[str, str]
+    ) -> None:
+        data = _encode(value)
+        blob = self._bucket.blob(name)
+        blob.metadata = metadata
+        try:
+            blob.upload_from_string(
+                data,
+                content_type='application/json',
+                if_generation_match=0,
+                timeout=_TIMEOUT,
+                checksum='auto',
+                retry=_RETRY,
+            )
+        except PreconditionFailed:
+            self._check_document(self._get(name), data, metadata)
+
+    def _check_document(
+        self, blob: Blob | None, data: bytes, metadata: Mapping[str, str]
+    ) -> None:
+        if (
+            blob is None
+            or not _matches(blob, metadata)
+            or blob.size != len(data)
+            or blob.download_as_bytes(
+                raw_download=True,
+                if_generation_match=_generation(blob),
+                if_metageneration_match=blob.metageneration,
+                timeout=_TIMEOUT,
+                retry=_RETRY,
+            )
+            != data
+        ):
+            raise ValueError('Capture document failed verification')
+
+    def _publication(
+        self, capture: Capture, marker: Blob, *, completed: bool
+    ) -> dict[str, Any]:
+        metadata = self._owned(marker, capture)
+        stats = _stats(metadata)
+        archive_name = _archive_name(stats['archive_sha256'])
+        captured_at = metadata['captured_at']
+        stamp = _stamp(captured_at)
+        pointer_name = _pointer_name(capture, stamp)
+        archive_metadata = {
+            key: value for key, value in metadata.items() if key != 'archive_generation'
+        }
+        if completed:
+            archive = _check_archive(
+                self._get(archive_name, int(metadata['archive_generation'])),
+                archive_metadata,
+            )
+        else:
+            archive = self._copy(
+                _check_archive(marker, archive_metadata), archive_name, archive_metadata
+            )
+        archive_uri = f'gs://{self._bucket.name}/{archive_name}'
+        generation = str(_generation(archive))
+        pointer = {
+            'snapshot_key': capture.key,
+            'captured_at': stamp,
+            'archive_uri': archive_uri,
+            'result_uri': '',
+        }
+        source: dict[str, str] = {
+            'storage_source': metadata['storage_source'],
+            'captured_at': captured_at,
+            'created_at': captured_at,
+            'requested_at': metadata['requested_at'],
+            'expires_at': metadata['expires_at'],
+            'sandbox_id': capture.sandbox_id,
+            'runtime_id': capture.runtime_id,
+            'workspace_path': capture.workspace_path,
+        }
+        source.update(
+            {
+                key: metadata[key]
+                for key in ('input_kind', 'input_uid')
+                if key in metadata
+            }
+        )
+        record = {
+            'schema_version': 1,
+            'snapshot_key': capture.key,
+            'runtime_id': capture.runtime_id,
+            'conversation_ids': [capture.conversation_id.hex],
+            'source': source,
+            'workspace': {
+                **stats,
+                'status': 'archived',
+                'archive_uri': archive_uri,
+                'archive_generation': generation,
+            },
+            'result_uri': '',
+        }
+        document_metadata = {**archive_metadata, 'archive_generation': generation}
+        if completed:
+            self._check_document(marker, _encode(record), document_metadata)
+            self._check_document(
+                self._get(pointer_name), _encode(pointer), document_metadata
+            )
+        else:
+            self._document(pointer_name, pointer, document_metadata)
+            self._document(_record_name(capture), record, document_metadata)
+        return record
+
+    def publish(self, capture: Capture) -> dict[str, Any]:
+        completion = self._get(_record_name(capture))
+        staging = self._get(_staging_name(capture))
+        if staging is not None:
+            self._owned(staging, capture)
+        marker = completion if completion is not None else staging
+        if marker is None:
+            raise ValueError('Capture has not been staged')
+        record = self._publication(capture, marker, completed=completion is not None)
+        if staging is not None:
+            self._delete(staging)
+        return record
+
+    def erase(self, capture: Capture) -> None:
+        identity = _identity(capture)
+        completion = self._get(_record_name(capture))
+        if not _matches(completion, identity):
+            completion = None
+        staging = self._get(_staging_name(capture))
+        if not _matches(staging, identity):
+            staging = None
+        marker = completion if completion is not None else staging
+        if marker is None:
+            return
+        metadata = marker.metadata or {}
+        digest = metadata['archive_sha256']
+        captured_at = metadata['captured_at']
+        expected = {**identity, 'archive_sha256': digest, 'captured_at': captured_at}
+        pointer = self._get(_pointer_name(capture, _stamp(captured_at)))
+        if pointer is not None and _matches(pointer, expected):
+            self._delete(pointer)
+        generation = (
+            int(metadata['archive_generation']) if completion is not None else None
+        )
+        archive = self._get(_archive_name(digest), generation)
+        if archive is not None and _matches(archive, expected):
+            self._delete(archive)
+        if staging is not None:
+            self._delete(staging)
+        if completion is not None:
+            self._delete(completion)

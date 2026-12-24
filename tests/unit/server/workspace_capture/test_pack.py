@@ -1,0 +1,402 @@
+import hashlib
+import os
+import tarfile
+from pathlib import Path
+from typing import BinaryIO
+from uuid import UUID
+
+import pytest
+
+from server.workspace_capture import pack
+from server.workspace_capture.pack import pack_workspace
+
+CONVERSATION = UUID('3ebbc64a-6c2c-4c0a-a53b-e87d1c847790')
+OTHER = UUID('038dd26e-9ecd-455b-9433-7837c3feaacc')
+KEY = 'a' * 64
+PROJECT = '/workspace/project'
+STATE = {
+    'meta.json': b'{"title":"test"}',
+    'base_state.json': b'{"state":"started"}',
+    'events/event-00000-10000000.json': b'{"source":"user"}',
+}
+
+
+def _write(path: Path, data: bytes = b'project') -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _volume(
+    root: Path, *, legacy: bool = False, isolated: bool = False
+) -> tuple[Path, Path]:
+    if not legacy:
+        _write(root / '.openhands-layout', b'2\n')
+    project = root / ('project' if legacy else 'workspace/project')
+    if isolated:
+        project /= CONVERSATION.hex
+    _write(project / 'README.md')
+    state = (
+        root / ('conversations' if legacy else 'state/conversations') / CONVERSATION.hex
+    )
+    for name, data in STATE.items():
+        _write(state / name, data)
+    return project, state
+
+
+def _files(archive: tarfile.TarFile) -> dict[str, bytes]:
+    files = {}
+    for member in archive:
+        if member.isfile():
+            stream = archive.extractfile(member)
+            assert stream is not None
+            files[member.name] = stream.read()
+        else:
+            assert member.isdir()
+    return files
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('isolated', [False, True])
+def test_pack_has_canonical_reader_paths(tmp_path: Path, legacy: bool, isolated: bool):
+    source = tmp_path / 'source'
+    project, state = _volume(source, legacy=legacy, isolated=isolated)
+    _write(source / 'root-credentials', b'unrelated')
+    if legacy:
+        _write(source / 'workspace' / 'user-owned', b'unrelated')
+        _write(source / 'state' / 'user-owned', b'unrelated')
+    _write(state.parent / OTHER.hex / 'meta.json', b'unrelated state')
+    if isolated:
+        _write(project.parent / OTHER.hex / 'README.md', b'unrelated workspace')
+        _write(project.parent / 'shared.txt', b'unrelated shared file')
+
+    workspace_path = f'{PROJECT}/{CONVERSATION.hex}' if isolated else PROJECT
+    output = tmp_path / 'archive.tar.gz'
+    stats = pack_workspace(
+        source, output, CONVERSATION, workspace_path, capture_key=KEY
+    )
+
+    with tarfile.open(output, 'r:gz') as archive:
+        assert archive.pax_headers == {'OPENHANDS.capture': KEY}
+        files = _files(archive)
+        assert archive.getmember('workspace').isdir()
+        assert archive.getmember(f'workspace{workspace_path}').isdir()
+    assert files == {
+        f'workspace{workspace_path}/README.md': b'project',
+        **{
+            f'workspace/state/conversations/{CONVERSATION.hex}/{name}': value
+            for name, value in STATE.items()
+        },
+    }
+    raw = output.read_bytes()
+    assert stats == {
+        'archive_sha256': hashlib.sha256(raw).hexdigest(),
+        'archive_bytes': len(raw),
+        'file_count': len(files),
+        'uncompressed_bytes': sum(map(len, files.values())),
+    }
+    assert output.stat().st_mode & 0o777 == 0o600
+
+
+def test_pack_retries_are_deterministic_per_capture(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, _ = _volume(source)
+    _write(project / 'é' / ('a' * 110))
+    first, retry, another = (tmp_path / name for name in ('first', 'retry', 'another'))
+    stats = pack_workspace(source, first, CONVERSATION, PROJECT, capture_key=KEY)
+
+    os.utime(project / 'README.md', (0, 0))
+    assert (
+        pack_workspace(source, retry, CONVERSATION, PROJECT, capture_key=KEY) == stats
+    )
+    assert first.read_bytes() == retry.read_bytes()
+    assert (
+        pack_workspace(source, another, CONVERSATION, PROJECT, capture_key='b' * 64)[
+            'archive_sha256'
+        ]
+        != stats['archive_sha256']
+    )
+    with tarfile.open(another, 'r:gz') as archive:
+        assert archive.pax_headers == {'OPENHANDS.capture': 'b' * 64}
+        assert archive.getmember(f'workspace{PROJECT}/é/{"a" * 110}').isfile()
+
+
+def test_pack_omits_links_special_files_and_git_credentials(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, state = _volume(source)
+    outside = tmp_path / 'outside'
+    _write(outside / 'secret', b'private value')
+    (project / 'link-dir').symlink_to(outside, target_is_directory=True)
+    (state / 'link-file').symlink_to(outside / 'secret')
+    os.link(outside / 'secret', project / 'hardlink')
+    os.mkfifo(project / 'fifo')
+    _write(project / '.git-credentials', b'private value')
+    _write(project / '.git' / 'config', b'private value')
+    _write(project / '.git' / 'FETCH_HEAD', b'private value')
+    _write(project / '.git' / 'logs' / 'HEAD', b'private value')
+    _write(project / '.git' / 'modules' / 'sub' / 'config.worktree', b'private value')
+    _write(project / 'worktree' / '.git', b'gitdir: /outside')
+    _write(project / '.git' / 'HEAD', b'ref: refs/heads/main')
+    _write(project / '.git' / 'modules' / 'sub' / 'objects' / 'object', b'git object')
+
+    output = tmp_path / 'archive'
+    pack_workspace(source, output, CONVERSATION, PROJECT, capture_key=KEY)
+
+    with tarfile.open(output, 'r:gz') as archive:
+        files = _files(archive)
+        assert set(files) == {
+            f'workspace{PROJECT}/README.md',
+            f'workspace{PROJECT}/.git/HEAD',
+            f'workspace{PROJECT}/.git/modules/sub/objects/object',
+            *(
+                f'workspace/state/conversations/{CONVERSATION.hex}/{path}'
+                for path in STATE
+            ),
+        }
+        assert all('/logs' not in name for name in archive.getnames())
+
+
+@pytest.mark.parametrize(
+    'path',
+    [
+        f'{PROJECT}/{OTHER.hex}',
+        f'{PROJECT}/{CONVERSATION.hex}/..',
+        f'{PROJECT}/{CONVERSATION.hex.upper()}',
+        '/workspace//project',
+        '/workspace/project/',
+        '/workspace/project-sibling',
+        'workspace/project',
+    ],
+)
+def test_pack_requires_exact_scope(tmp_path: Path, path: str):
+    with pytest.raises(ValueError, match='Invalid capture workspace path'):
+        pack_workspace(
+            tmp_path / 'source',
+            tmp_path / 'archive',
+            CONVERSATION,
+            path,
+            capture_key=KEY,
+        )
+
+
+@pytest.mark.parametrize('key', ['a' * 63, 'F' * 64, 'a' * 64 + '\n'])
+def test_pack_rejects_malformed_capture_key(tmp_path: Path, key: str):
+    with pytest.raises(ValueError, match='Invalid capture key'):
+        pack_workspace(
+            tmp_path / 'source',
+            tmp_path / 'archive',
+            CONVERSATION,
+            PROJECT,
+            capture_key=key,
+        )
+
+
+@pytest.mark.parametrize('name', ['meta.json', 'base_state.json', 'events'])
+def test_pack_requires_sdk_state(tmp_path: Path, name: str):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    if name == 'events':
+        next((state / name).iterdir()).unlink()
+        (state / name).rmdir()
+    else:
+        (state / name).unlink()
+
+    with pytest.raises(ValueError, match='Required SDK state is missing'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize('replacement', ['symlink', 'hardlink'])
+def test_pack_requires_safe_sdk_state(tmp_path: Path, replacement: str):
+    source = tmp_path / 'source'
+    _, state = _volume(source)
+    meta = state / 'meta.json'
+    outside = tmp_path / 'outside'
+    meta.rename(outside)
+    if replacement == 'symlink':
+        meta.symlink_to(outside)
+    else:
+        os.link(outside, meta)
+
+    with pytest.raises(ValueError, match='Required SDK state is unsafe'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert set(tmp_path.iterdir()) == {source, outside}
+
+
+def test_pack_refuses_symlinked_workspace_without_falling_back(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, _ = _volume(source)
+    _volume(source, legacy=True)
+    outside = tmp_path / 'outside'
+    project.rename(outside)
+    project.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert set(tmp_path.iterdir()) == {source, outside}
+
+
+@pytest.mark.parametrize('entries', ['directories', 'symlinks'])
+def test_pack_bounds_listed_entries(tmp_path: Path, entries: str):
+    source = tmp_path / 'source'
+    project, _ = _volume(source)
+    for index in range(10):
+        child = project / str(index)
+        if entries == 'directories':
+            child.mkdir()
+        else:
+            child.symlink_to(project / 'README.md')
+
+    with pytest.raises(ValueError, match='Capture entry limit exceeded'):
+        pack_workspace(
+            source,
+            tmp_path / 'archive',
+            CONVERSATION,
+            PROJECT,
+            capture_key=KEY,
+            max_files=10,
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_pack_bounds_data_and_directory_depth(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, _ = _volume(source)
+    output = tmp_path / 'archive'
+    with pytest.raises(ValueError, match='Capture byte limit exceeded'):
+        pack_workspace(
+            source, output, CONVERSATION, PROJECT, capture_key=KEY, max_bytes=1
+        )
+
+    (project / Path(*(['d'] * 66))).mkdir(parents=True)
+    with pytest.raises(ValueError, match='Capture directory depth limit exceeded'):
+        pack_workspace(source, output, CONVERSATION, PROJECT, capture_key=KEY)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize('mutate_on', ['README.md', 'z.txt'])
+@pytest.mark.parametrize('coarse_timestamps', [False, True])
+def test_pack_rejects_same_size_changes_during_or_after_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutate_on: str,
+    coarse_timestamps: bool,
+):
+    source = tmp_path / 'source'
+    project, _ = _volume(source)
+    _write(project / 'z.txt')
+    readme = project / 'README.md'
+    before = readme.stat()
+    addfile = tarfile.TarFile.addfile
+    signature = pack._signature
+    if coarse_timestamps:
+        monkeypatch.setattr(
+            pack, '_signature', lambda metadata: signature(metadata)[:-2]
+        )
+
+    def mutate(
+        archive: tarfile.TarFile,
+        member: tarfile.TarInfo,
+        fileobj: BinaryIO | None = None,
+    ) -> None:
+        addfile(archive, member, fileobj)
+        if member.name.endswith(f'/{mutate_on}'):
+            readme.write_bytes(b'changed')
+            os.utime(readme, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    monkeypatch.setattr(tarfile.TarFile, 'addfile', mutate)
+    with pytest.raises(RuntimeError, match='Capture source changed'):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize(
+    'replacement', ['symlink', 'file', 'fifo', 'directory-symlink']
+)
+def test_pack_rejects_entry_replaced_before_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+):
+    source = tmp_path / 'source'
+    project, _ = _volume(source)
+    entry = project / 'README.md'
+    if replacement == 'directory-symlink':
+        entry = project / 'subdir'
+        _write(entry / 'original')
+    outside = tmp_path / 'outside'
+    outside.write_bytes(b'foreign')
+    real_open = os.open
+
+    def swap(path, flags, mode=0o777, *, dir_fd=None):
+        if path == entry.name:
+            entry.rename(project / 'old-entry')
+            if replacement == 'symlink':
+                entry.symlink_to(outside)
+            elif replacement == 'directory-symlink':
+                entry.symlink_to(outside.parent, target_is_directory=True)
+            elif replacement == 'fifo':
+                os.mkfifo(entry)
+            else:
+                outside.rename(entry)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, 'open', swap)
+    with pytest.raises((OSError, RuntimeError)):
+        pack_workspace(
+            source, tmp_path / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert set(tmp_path.iterdir()) <= {source, outside}
+
+
+def test_pack_tolerates_changes_to_excluded_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    source = tmp_path / 'source'
+    project, state = _volume(source, isolated=True)
+    addfile = tarfile.TarFile.addfile
+
+    def mutate(
+        archive: tarfile.TarFile,
+        member: tarfile.TarInfo,
+        fileobj: BinaryIO | None = None,
+    ) -> None:
+        addfile(archive, member, fileobj)
+        if member.name.endswith('/README.md'):
+            _write(state.parent / OTHER.hex / 'meta.json', b'unrelated state')
+            _write(project.parent / OTHER.hex / 'README.md', b'unrelated workspace')
+
+    monkeypatch.setattr(tarfile.TarFile, 'addfile', mutate)
+    output = tmp_path / 'archive'
+    pack_workspace(
+        source, output, CONVERSATION, f'{PROJECT}/{CONVERSATION.hex}', capture_key=KEY
+    )
+    with tarfile.open(output, 'r:gz') as archive:
+        assert all(OTHER.hex not in name for name in archive.getnames())
+
+
+def test_pack_does_not_replace_an_existing_output(tmp_path: Path):
+    source = tmp_path / 'source'
+    _volume(source)
+    output = tmp_path / 'archive'
+    output.write_bytes(b'existing archive')
+
+    with pytest.raises(FileExistsError):
+        pack_workspace(source, output, CONVERSATION, PROJECT, capture_key=KEY)
+    assert output.read_bytes() == b'existing archive'
+    assert set(tmp_path.iterdir()) == {source, output}
+
+
+def test_pack_does_not_write_to_source(tmp_path: Path):
+    source = tmp_path / 'source'
+    project, _ = _volume(source)
+    with pytest.raises(ValueError, match='Capture output must be outside the source'):
+        pack_workspace(
+            source, project / 'archive', CONVERSATION, PROJECT, capture_key=KEY
+        )
+    assert list(project.iterdir()) == [project / 'README.md']

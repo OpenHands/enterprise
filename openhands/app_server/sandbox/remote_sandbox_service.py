@@ -1280,7 +1280,9 @@ class RemoteSandboxService(SandboxService):
             )
         return SandboxResumeOutcome.RESUMED
 
-    async def pause_sandbox(self, sandbox_id: str) -> bool:
+    async def pause_sandbox(
+        self, sandbox_id: str, *, expected_runtime_id: str | None = None
+    ) -> bool:
         """Pause a running sandbox.
 
         Security: Clears the session_api_key_hash to invalidate any existing
@@ -1293,6 +1295,13 @@ class RemoteSandboxService(SandboxService):
 
             try:
                 runtime_data = await self._get_runtime(sandbox_id)
+                if (
+                    expected_runtime_id is not None
+                    and runtime_data.get('runtime_id') != expected_runtime_id
+                ):
+                    raise SandboxDeleteRetryError(
+                        'Runtime changed during workspace capture'
+                    )
                 if (
                     self._get_sandbox_status_from_runtime(runtime_data)
                     == SandboxStatus.RUNNING
@@ -1319,7 +1328,9 @@ class RemoteSandboxService(SandboxService):
             _logger.exception(f'Error pausing sandbox {sandbox_id}', stack_info=True)
             return False
 
-    async def delete_sandbox(self, sandbox_id: str) -> bool:
+    async def delete_sandbox(
+        self, sandbox_id: str, *, expected_runtime_id: str | None = None
+    ) -> bool:
         """Delete a sandbox by stopping its runtime.
 
         Purely sandbox-scoped: stop the runtime and delete the record. Workspace
@@ -1343,12 +1354,34 @@ class RemoteSandboxService(SandboxService):
         commit revocation before raising so the caller's rollback cannot restore
         a revoked key; keep the sandbox row for retry.
         """
-        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        from server.workspace_capture import handoff, policy
+
+        if policy.enabled():
+            stored_sandbox = await get_stored_sandbox(
+                self.db_session,
+                self.user_context,
+                REMOTE_BACKEND,
+                sandbox_id,
+                for_update=True,
+            )
+            if stored_sandbox and await handoff.needs_source(
+                self.db_session, sandbox_id
+            ):
+                raise SandboxDeleteRetryError('Workspace capture pending')
+        else:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
             return False
         try:
             try:
                 runtime_data = await self._get_runtime(sandbox_id)
+                if (
+                    expected_runtime_id is not None
+                    and runtime_data.get('runtime_id') != expected_runtime_id
+                ):
+                    raise SandboxDeleteRetryError(
+                        'Runtime changed during workspace capture'
+                    )
             except httpx.HTTPStatusError as e:
                 if e.response.status_code != 404:
                     raise
