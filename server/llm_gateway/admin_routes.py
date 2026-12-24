@@ -95,7 +95,10 @@ def build_router() -> APIRouter:
         body: GatewayConfigUpdate,
         actor: str = Depends(require_llm_gateway_admin),
     ) -> OrgGatewayResponse:
-        """Probe the gateway, then save. Turning the gateway on sets ``enabled_since``."""
+        """Probe the gateway, then save. Turning the gateway on sets ``enabled_since``.
+
+        A save with ``enabled: false`` is not probed, so a gateway that is down can
+        still be switched off. It is probed when it is turned back on."""
         try:
             await admin_service.set_org_gateway(
                 org_id,

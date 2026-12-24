@@ -146,6 +146,22 @@ async def test_put_refuses_an_unreachable_gateway_and_saves_nothing(
     assert _stored(session_maker, org.id) is None
 
 
+async def test_a_gateway_that_is_down_can_still_be_turned_off(
+    configured, admin, fake_gateway, session_maker
+):
+    org = configured
+    down = _config(f'http://127.0.0.1:{_closed_port()}/v1')
+
+    off = await _call(org, 'PUT', auth=admin, json={'config': down, 'enabled': False})
+    on = await _call(org, 'PUT', auth=admin, json={'config': down, 'enabled': True})
+
+    assert off.status_code == 200, off.text
+    assert off.json()['enabled'] is False and off.json()['enabled_since'] is None
+    assert on.status_code == 422
+    assert on.json()['detail'] == 'the gateway check failed: unreachable'
+    assert _stored(session_maker, org.id).enabled is False
+
+
 async def test_put_refuses_an_invalid_config_and_saves_nothing(
     org, admin, session_maker
 ):

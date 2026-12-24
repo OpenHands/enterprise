@@ -112,11 +112,13 @@ async def set_org_gateway(
 ) -> str:
     """Save the org's gateway configuration. Returns its ``gateway_id``.
 
-    With ``check_with_gateway``, the gateway is probed first and nothing is saved if
-    the probe fails. A new gateway gets a generated id; an existing one keeps its id.
+    With ``check_with_gateway`` and ``enabled``, the gateway is probed first and nothing
+    is saved if the probe fails. A disabled save is not probed, so an admin can switch
+    off a gateway that is down. A new gateway gets a generated id; an existing one
+    keeps its id.
     """
     gateway_id = f'gw-{uuid4().hex[:12]}'
-    if check_with_gateway:
+    if check_with_gateway and enabled:
         result = await _unsaved(org_id, gateway_id, config).probe()
         if not result.ok:
             raise GatewayCheckFailed(result)
