@@ -126,6 +126,7 @@ from openhands.sdk.skills import Skill
 from openhands.sdk.subagent.schema import AgentDefinition
 from openhands.sdk.tool import ClientToolSpec, Tool
 from openhands.sdk.workspace.remote.async_remote_workspace import AsyncRemoteWorkspace
+from server.auth.saas_user_auth import SaasUserAuth
 
 
 def _runtime_agent(request):
@@ -1058,18 +1059,26 @@ class TestLiveStatusAppConversationService:
             (AuthType.COOKIE, '__SYSTEM__:automation', None),
         ],
     )
-    def test_automation_key_adds_only_provenance(self, auth_type, name, expected):
-        self.mock_user_auth.get_auth_type.return_value = auth_type
-        self.mock_user_auth.api_key_name = name
-        request = AppConversationStartRequest(tags={'team': 'example'})
+    @pytest.mark.parametrize('trigger', [None, ConversationTrigger.SLACK])
+    def test_automation_key_adds_only_provenance(
+        self, auth_type, name, expected, trigger
+    ):
+        self.mock_user_context.user_auth = SaasUserAuth(
+            refresh_token=SecretStr(''),
+            user_id='owner',
+            auth_type=auth_type,
+            api_key_name=name,
+        )
+        request = AppConversationStartRequest(trigger=trigger, tags={'team': 'example'})
 
         self.service._apply_default_trigger(request)
 
-        assert request.trigger == (
+        default = (
             ConversationTrigger.REMOTE_API_KEY
             if auth_type == AuthType.BEARER
             else ConversationTrigger.GUI
         )
+        assert request.trigger == (trigger or default)
         assert request.tags == {
             'team': 'example',
             **({'automationtrigger': expected} if expected else {}),
@@ -1077,7 +1086,7 @@ class TestLiveStatusAppConversationService:
 
     def test_automation_key_preserves_explicit_run_tags(self):
         self.mock_user_auth.get_auth_type.return_value = AuthType.BEARER
-        self.mock_user_auth.api_key_name = '__SYSTEM__:automation'
+        self.mock_user_auth.uses_automation_key = True
         tags = {'automationtrigger': 'cron', 'automationrunid': 'run'}
         request = AppConversationStartRequest(tags=tags)
 
@@ -3833,8 +3842,12 @@ class TestLiveStatusAppConversationService:
         """The start task already carries the defaulted trigger."""
         self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
         self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
-        self.mock_user_auth.get_auth_type.return_value = AuthType.BEARER
-        self.mock_user_auth.api_key_name = key_name
+        self.mock_user_context.user_auth = SaasUserAuth(
+            refresh_token=SecretStr(''),
+            user_id='owner',
+            auth_type=AuthType.BEARER,
+            api_key_name=key_name,
+        )
         request = AppConversationStartRequest()
 
         start = self.service._start_app_conversation(request)
