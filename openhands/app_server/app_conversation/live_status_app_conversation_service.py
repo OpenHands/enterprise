@@ -41,7 +41,9 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ACP_SERVER_TAG_KEY,
     AGENT_PROFILE_ID_TAG_KEY,
     AGENT_PROFILE_REVISION_TAG_KEY,
+    APP_MANAGED_TRIGGER_TAG_KEY,
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    AUTOMATION_ORIGIN_TAG_KEYS,
     AgentType,
     AppConversation,
     AppConversationInfo,
@@ -1518,6 +1520,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     **request.tags,
                     **start_conversation_request.tags,
                 }
+                if request.trigger != ConversationTrigger.AUTOMATION and any(
+                    request.tags.get(key) for key in AUTOMATION_ORIGIN_TAG_KEYS
+                ):
+                    # The first lifecycle callback can arrive before the app saves its trigger.
+                    start_conversation_request.tags[APP_MANAGED_TRIGGER_TAG_KEY] = (
+                        'true'
+                    )
             # Launch invariant for the org's *Require confirmation*: the request
             # is about to leave for the agent server, after every builder and
             # hook has run, so nothing past this point can weaken it.

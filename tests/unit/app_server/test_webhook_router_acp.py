@@ -369,6 +369,46 @@ async def test_conversation_trigger_detected_from_tags(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'existing_trigger', [None, ConversationTrigger.GUI, ConversationTrigger.AUTOMATION]
+)
+async def test_app_launch_tags_do_not_change_visibility(
+    service, sandbox_record, existing_trigger
+):
+    tags = {'automationrunid': 'run', 'automationid': 'automation', 'team': 'example'}
+    info = _make_llm_conversation_info().model_copy(
+        update={'tags': {**tags, 'appmanagedtrigger': 'true'}}
+    )
+    existing = AppConversationInfo(
+        id=info.id,
+        title='Test' if existing_trigger else None,
+        sandbox_id=sandbox_record.id,
+        created_by_user_id=sandbox_record.created_by_user_id,
+        trigger=existing_trigger,
+    )
+    with (
+        patch(
+            'openhands.app_server.event_callback.webhook_router.valid_conversation',
+            return_value=existing,
+        ),
+        patch(
+            'openhands.app_server.event_callback.webhook_router.get_event_callback_service'
+        ) as callbacks,
+    ):
+        callbacks.return_value.__aenter__.return_value = AsyncMock()
+        await on_conversation_update(info, sandbox_record, service)
+
+    saved = await service.get_app_conversation_info(info.id)
+    assert saved.trigger == (existing_trigger or ConversationTrigger.REMOTE_API_KEY)
+    assert saved.tags == (
+        {**tags, 'clientsource': 'agentcanvas'}
+        if existing_trigger == ConversationTrigger.GUI
+        else tags
+    )
+    assert not saved.public
+
+
+@pytest.mark.asyncio
 async def test_conversation_without_trigger_or_automation_tags_defaults_to_api_key(
     async_session, service, sandbox_record
 ):
