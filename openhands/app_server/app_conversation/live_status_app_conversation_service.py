@@ -3103,6 +3103,15 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         auth_type = user_auth.get_auth_type() if user_auth is not None else None
         if auth_type == AuthType.BEARER:
             request.trigger = ConversationTrigger.REMOTE_API_KEY
+            key_name = getattr(user_auth, 'api_key_name', None)
+            if isinstance(key_name, str):
+                from storage.api_key_store import ApiKeyStore
+
+                if key_name == ApiKeyStore.make_system_key_name('automation'):
+                    request.tags = {
+                        'automationtrigger': 'automation',
+                        **(request.tags or {}),
+                    }
         else:
             request.trigger = ConversationTrigger.GUI
 

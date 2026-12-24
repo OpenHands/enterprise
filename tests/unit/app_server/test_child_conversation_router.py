@@ -164,9 +164,54 @@ async def test_provisions_exactly_one_child_linked_to_parent(
     start_request = app_service.requests[0]
     assert start_request.parent_conversation_id == parent.id
     assert start_request.trigger == ConversationTrigger.GUI
+    assert start_request.tags is None
     assert start_request.title == 'Docs'
     assert start_request.initial_message is not None
     assert start_request.initial_message.content[0].text == 'Write the docs'
+
+
+@pytest.mark.asyncio
+async def test_child_inherits_only_parent_automation_tags(
+    sandbox_record, parent, user_auth
+):
+    app_service = _FakeAppConversationService(READY_SEQUENCE)
+    parent.trigger = ConversationTrigger.REMOTE_API_KEY
+    origin = {
+        'automationid': 'id',
+        'automationname': 'Reviewer',
+        'automationrunid': 'run',
+        'automationtrigger': 'automation',
+    }
+    parent.tags = {
+        **origin,
+        'archiveworkspacepath': '/parent',
+        'automationextra': 'unrelated',
+    }
+    async with _launcher(parent, app_service, user_auth):
+        await start_child_conversation(
+            parent.id, StartChildConversationRequest(task='Review'), sandbox_record
+        )
+
+    (child,) = app_service.requests
+    assert child.tags == origin
+    assert child.trigger == parent.trigger
+
+
+@pytest.mark.asyncio
+async def test_child_ignores_unrelated_and_invalid_parent_tags(
+    sandbox_record, parent, user_auth
+):
+    app_service = _FakeAppConversationService(READY_SEQUENCE)
+    parent.tags = {
+        'automationid': 'x' * 257,
+        'automationname': 'name only',
+        'role': 'worker',
+    }
+    async with _launcher(parent, app_service, user_auth):
+        await start_child_conversation(
+            parent.id, StartChildConversationRequest(task='Review'), sandbox_record
+        )
+    assert app_service.requests[0].tags is None
 
 
 @pytest.mark.asyncio

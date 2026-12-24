@@ -1049,6 +1049,44 @@ class TestLiveStatusAppConversationService:
         assert request.trigger == ConversationTrigger.REMOTE_API_KEY
 
     @pytest.mark.parametrize(
+        'auth_type, name, expected',
+        [
+            (AuthType.BEARER, '__SYSTEM__:automation', 'automation'),
+            (AuthType.BEARER, '__SYSTEM__:other', None),
+            (AuthType.BEARER, '__SYSTEM__:automation-preview', None),
+            (AuthType.BEARER, 'automation', None),
+            (AuthType.COOKIE, '__SYSTEM__:automation', None),
+        ],
+    )
+    def test_automation_key_adds_only_provenance(self, auth_type, name, expected):
+        self.mock_user_auth.get_auth_type.return_value = auth_type
+        self.mock_user_auth.api_key_name = name
+        request = AppConversationStartRequest(tags={'team': 'example'})
+
+        self.service._apply_default_trigger(request)
+
+        assert request.trigger == (
+            ConversationTrigger.REMOTE_API_KEY
+            if auth_type == AuthType.BEARER
+            else ConversationTrigger.GUI
+        )
+        assert request.tags == {
+            'team': 'example',
+            **({'automationtrigger': expected} if expected else {}),
+        }
+
+    def test_automation_key_preserves_explicit_run_tags(self):
+        self.mock_user_auth.get_auth_type.return_value = AuthType.BEARER
+        self.mock_user_auth.api_key_name = '__SYSTEM__:automation'
+        tags = {'automationtrigger': 'cron', 'automationrunid': 'run'}
+        request = AppConversationStartRequest(tags=tags)
+
+        self.service._apply_default_trigger(request)
+
+        assert request.trigger == ConversationTrigger.REMOTE_API_KEY
+        assert request.tags == tags
+
+    @pytest.mark.parametrize(
         'model', [AppConversationStartRequest, AppConversationUpdateRequest]
     )
     def test_callers_cannot_control_trigger_inference(self, model):
@@ -3785,11 +3823,18 @@ class TestLiveStatusAppConversationService:
         self.mock_app_conversation_start_task_service.save_app_conversation_start_task.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_start_app_conversation_defaults_trigger_on_first_task(self):
+    @pytest.mark.parametrize(
+        'key_name, expected_tags',
+        [(None, None), ('__SYSTEM__:automation', {'automationtrigger': 'automation'})],
+    )
+    async def test_start_app_conversation_defaults_trigger_on_first_task(
+        self, key_name, expected_tags
+    ):
         """The start task already carries the defaulted trigger."""
         self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
         self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
         self.mock_user_auth.get_auth_type.return_value = AuthType.BEARER
+        self.mock_user_auth.api_key_name = key_name
         request = AppConversationStartRequest()
 
         start = self.service._start_app_conversation(request)
@@ -3797,6 +3842,7 @@ class TestLiveStatusAppConversationService:
         await start.aclose()
 
         assert task.request.trigger == ConversationTrigger.REMOTE_API_KEY
+        assert task.request.tags == expected_tags
 
     @pytest.mark.asyncio
     async def test_build_request_appends_shallow_clone_context(self):

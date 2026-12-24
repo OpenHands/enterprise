@@ -18,6 +18,7 @@ from openhands.agent_server.models import (
     TextContent,
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
+    AUTOMATION_ORIGIN_TAG_KEYS,
     AppConversationStartRequest,
     AppConversationStartTask,
     AppConversationStartTaskStatus,
@@ -39,6 +40,7 @@ from openhands.app_server.user.specifiy_user_context import (
     ADMIN,
     USER_CONTEXT_ATTR,
 )
+from openhands.sdk.conversation.types import TAG_VALUE_MAX_LENGTH
 
 # Same prefix as the webhook router: the SaaS auth middleware exempts
 # ``/api/v1/webhooks/`` because these routes authenticate with the sandbox key.
@@ -115,7 +117,15 @@ async def start_child_conversation(
     if org_id is not None and callable(set_org_override):
         set_org_override(org_id)
 
+    origin = {
+        key: value
+        for key in AUTOMATION_ORIGIN_TAG_KEYS
+        if (value := parent.tags.get(key)) and len(value) <= TAG_VALUE_MAX_LENGTH
+    }
+    if origin and (name := parent.tags.get('automationname')):
+        origin['automationname'] = name[:TAG_VALUE_MAX_LENGTH]
     start_request = AppConversationStartRequest(
+        tags=origin or None,
         parent_conversation_id=parent.id,
         # Not inherited by the start flow; without it the owner's bearer-style
         # auth would record the child as an API-triggered conversation.
