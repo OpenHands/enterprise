@@ -170,15 +170,14 @@ def test_capture_claim(jobs, capture, claim, shared):
         'seccompProfile': {'type': 'RuntimeDefault'},
         'supplementalGroups': [42420],
     }
-    assert pod['volumes'] == [
-        {
-            'name': 'source',
-            'persistentVolumeClaim': {'claimName': CLAIM, 'readOnly': True},
-        },
-        {'name': 'scratch', 'emptyDir': {'sizeLimit': '10Gi'}},
-    ]
+    source, scratch = pod['volumes']
+    assert scratch == {'name': 'scratch', 'emptyDir': {'sizeLimit': '10Gi'}}
     assert 'nodeName' not in pod
     if shared:
+        assert source == {
+            'name': 'source',
+            'persistentVolumeClaim': {'claimName': CLAIM, 'readOnly': True},
+        }
         assert pod['affinity']['podAffinity'][
             'requiredDuringSchedulingIgnoredDuringExecution'
         ] == [
@@ -196,6 +195,7 @@ def test_capture_claim(jobs, capture, claim, shared):
             }
         ]
     else:
+        _assert_clone(pod)
         assert 'affinity' not in pod
         assert 'tolerations' not in pod
     (worker,) = pod['containers']
@@ -476,6 +476,10 @@ def test_pause_requires_detached_runtime_pod(jobs, checkpoint, claim):
     job = jobs.prepare(checkpoint)
     assert job is not None
     pod = k8s.ApiClient().sanitize_for_serialization(job)['spec']['template']['spec']
+    _assert_clone(pod)
+
+
+def _assert_clone(pod):
     source = pod['volumes'][0]
     assert 'persistentVolumeClaim' not in source
     assert source['ephemeral']['volumeClaimTemplate']['spec'] == {
@@ -501,8 +505,8 @@ def test_pause_requires_detached_runtime_pod(jobs, checkpoint, claim):
         ('standard-rwo', '101Gi', '101Gi'),
     ],
 )
-def test_pause_never_mounts_an_unclonable_claim(
-    jobs, checkpoint, claim, storage_class, size, capacity
+def test_only_delete_can_mount_an_unclonable_claim(
+    jobs, capture, checkpoint, claim, storage_class, size, capacity
 ):
     claim.spec.storage_class_name = storage_class
     claim.spec.resources = (
@@ -510,6 +514,12 @@ def test_pause_never_mounts_an_unclonable_claim(
     )
     claim.status.capacity = {'storage': capacity} if capacity else None
     assert jobs.prepare(checkpoint) is None
+    job = jobs.prepare(capture)
+    assert job is not None
+    source = job.spec.template.spec.volumes[0]
+    assert source.ephemeral is None
+    assert source.persistent_volume_claim.claim_name == CLAIM
+    assert source.persistent_volume_claim.read_only
 
 
 def test_pause_requires_snapshot_from_current_pause(jobs, checkpoint, snapshot):

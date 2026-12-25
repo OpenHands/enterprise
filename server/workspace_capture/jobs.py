@@ -136,24 +136,11 @@ class SourceJobs:
         placement = self._claim_placement(capture, name)
         if placement is None:
             return None
-        if capture.paused_at is not None:
-            size = (status.capacity or {}).get('storage')
-            if (
-                spec.storage_class_name != 'standard-rwo'
-                or not size
-                or not spec.resources
-                or (spec.resources.requests or {}).get('storage') != size
-            ):
-                return None
-            # A direct mount can keep the single-writer disk attached during resume.
-            return self._ephemeral_source(
-                'persistent_volume_claim',
-                meta.uid,
-                size,
-                k8s.V1TypedLocalObjectReference(
-                    kind='PersistentVolumeClaim', name=name
-                ),
-            )
+        affinity, tolerations = placement
+        if affinity is None:
+            clone = self._clone_source(claim)
+            if clone is not None or capture.paused_at is not None:
+                return clone
         return _Source(
             'persistent_volume_claim',
             meta.uid,
@@ -163,7 +150,27 @@ class SourceJobs:
                     claim_name=name, read_only=True
                 ),
             ),
-            *placement,
+            affinity,
+            tolerations,
+        )
+
+    def _clone_source(self, claim: k8s.V1PersistentVolumeClaim) -> _Source | None:
+        spec = claim.spec
+        size = (claim.status.capacity or {}).get('storage')
+        if (
+            spec.storage_class_name != 'standard-rwo'
+            or not size
+            or not spec.resources
+            or (spec.resources.requests or {}).get('storage') != size
+        ):
+            return None
+        return self._ephemeral_source(
+            'persistent_volume_claim',
+            claim.metadata.uid,
+            size,
+            k8s.V1TypedLocalObjectReference(
+                kind='PersistentVolumeClaim', name=claim.metadata.name
+            ),
         )
 
     def _claim_placement(
