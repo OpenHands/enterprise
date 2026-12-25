@@ -798,6 +798,11 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
             url, self.sandbox_url_pattern, self.sandbox_internal_url
         )
 
+    @property
+    def local_backend(self) -> str | None:
+        on_docker = self.runtime == OpenSandboxRuntime.DOCKER
+        return OPENSANDBOX_BACKEND if on_docker else None
+
     async def inject(
         self, state: InjectorState, request: Request | None = None
     ) -> AsyncGenerator[SandboxService, None]:

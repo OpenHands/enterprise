@@ -1080,6 +1080,10 @@ class DockerSandboxServiceInjector(ManagedSandboxServiceInjector):
     def internal_sandbox_url(self, url: str) -> str | None:
         return replace_url_origin(url, self.container_url_pattern, self.internal_url)
 
+    @property
+    def local_backend(self) -> str | None:
+        return DOCKER_BACKEND
+
     async def inject(
         self, state: InjectorState, request: Request | None = None
     ) -> AsyncGenerator[SandboxService, None]:

@@ -29,15 +29,19 @@ keep their Docker sandboxes, and new ones start on OpenSandbox.
 
 ## Stop the stack
 
-`docker compose down` does not stop OpenSandbox's containers. They work again
-after the next `up`. While they exist, Docker reports that the network is still in
-use. To remove them, delete their conversations before you stop the stack, or run:
+`docker compose down` pauses the sandboxes and leaves their containers, so they work
+again after the next `up`. While the containers exist, Docker reports that the network
+is still in use. To remove them, delete their conversations before you stop the stack,
+or run:
 
 ```bash
 docker rm -f $(docker ps -aq --filter label=opensandbox.io/id)
 ```
 
 This removes every OpenSandbox container on the machine.
+
+A restart of Docker or of the machine ends these sandboxes. Their conversations then
+show an error, and you need to start new ones.
 
 ## Go back to Docker sandboxes
 

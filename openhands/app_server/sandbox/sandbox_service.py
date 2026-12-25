@@ -584,3 +584,8 @@ class SandboxServiceInjector(DiscriminatedUnionMixin, Injector[SandboxService], 
     def internal_sandbox_url(self, url: str) -> str | None:
         """The app server's own address for a public sandbox URL, if there is one."""
         return None
+
+    @property
+    def local_backend(self) -> str | None:
+        """Its ``StoredSandbox.backend``, if it runs sandboxes on this Docker host."""
+        return None
