@@ -56,8 +56,12 @@ def claim(jobs):
             access_modes=['ReadWriteOnce'],
             volume_mode='Filesystem',
             volume_name='validated-pd',
+            storage_class_name='standard-rwo',
+            resources=k8s.V1VolumeResourceRequirements(requests={'storage': '25Gi'}),
         ),
-        status=k8s.V1PersistentVolumeClaimStatus(phase='Bound'),
+        status=k8s.V1PersistentVolumeClaimStatus(
+            phase='Bound', capacity={'storage': '25Gi'}
+        ),
     )
     jobs._core.read_namespaced_persistent_volume_claim.return_value = claim
     jobs._core.list_namespaced_pod.return_value = k8s.V1PodList(
@@ -469,7 +473,43 @@ def test_pause_requires_detached_runtime_pod(jobs, checkpoint, claim):
     pods.items = [_runtime_pod('sysbox-one')]
     assert jobs.prepare(checkpoint) is None
     pods.items = []
-    assert jobs.prepare(checkpoint) is not None
+    job = jobs.prepare(checkpoint)
+    assert job is not None
+    pod = k8s.ApiClient().sanitize_for_serialization(job)['spec']['template']['spec']
+    source = pod['volumes'][0]
+    assert 'persistentVolumeClaim' not in source
+    assert source['ephemeral']['volumeClaimTemplate']['spec'] == {
+        'accessModes': ['ReadWriteOnce'],
+        'storageClassName': 'standard-rwo',
+        'resources': {'requests': {'storage': '25Gi'}},
+        'dataSource': {'kind': 'PersistentVolumeClaim', 'name': CLAIM},
+    }
+    collector = pod['containers'][0]
+    assert collector['volumeMounts'][0]['readOnly']
+    env = {v['name']: v['value'] for v in collector['env']}
+    assert env['CAPTURE_SOURCE_KIND'] == 'persistent_volume_claim'
+    assert env['CAPTURE_SOURCE_UID'] == UID
+
+
+@pytest.mark.parametrize(
+    ('storage_class', 'size', 'capacity'),
+    [
+        ('other', '25Gi', '25Gi'),
+        ('standard-rwo', '25Gi', None),
+        ('standard-rwo', '50Gi', '25Gi'),
+        ('standard-rwo', None, '25Gi'),
+        ('standard-rwo', '101Gi', '101Gi'),
+    ],
+)
+def test_pause_never_mounts_an_unclonable_claim(
+    jobs, checkpoint, claim, storage_class, size, capacity
+):
+    claim.spec.storage_class_name = storage_class
+    claim.spec.resources = (
+        k8s.V1VolumeResourceRequirements(requests={'storage': size}) if size else None
+    )
+    claim.status.capacity = {'storage': capacity} if capacity else None
+    assert jobs.prepare(checkpoint) is None
 
 
 def test_pause_requires_snapshot_from_current_pause(jobs, checkpoint, snapshot):

@@ -25,15 +25,14 @@ def collect(
     runtime_id: str,
     source_kind: str,
     source_uid: str,
-) -> bool:
+) -> bool | None:
     if source_kind not in _SOURCE_KINDS or not _SOURCE_UID.fullmatch(source_uid):
         _logger.warning('Invalid workspace capture source')
         return False
 
     request = inbox.get(key)
     if request is None:
-        _logger.warning('Workspace capture request is missing')
-        return False
+        return None
     capture, _ = request
     if (
         capture.key != key
@@ -56,7 +55,10 @@ def collect(
             capture_key=capture.key,
         )
         captured_at = datetime.now(UTC)
-        if inbox.get(key) != request or not is_fresh(capture, datetime.now(UTC)):
+        current = inbox.get(key)
+        if current is None:
+            return None
+        if current != request or not is_fresh(capture, datetime.now(UTC)):
             _logger.warning(
                 'Workspace capture request changed or expired during packing'
             )
@@ -91,7 +93,11 @@ def main() -> int:
         bucket = StorageClient(project=destination().project).bucket(
             destination().bucket
         )
-        return 0 if collect(Inbox(bucket), RawStore(bucket), *identity) else 1
+        result = collect(Inbox(bucket), RawStore(bucket), *identity)
+        if result is None:
+            _logger.info('Workspace capture request withdrawn for %s', identity[0])
+            return 0
+        return 0 if result else 1
     except Exception as exc:
         _logger.error('Workspace capture collector failed (%s)', type(exc).__name__)
         return 1
