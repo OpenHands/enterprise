@@ -21,7 +21,6 @@ from openhands.app_server.sandbox.managed_sandbox_service import ProviderOutcome
 from openhands.app_server.sandbox.opensandbox_sandbox_service import (
     CREATED_BY_USER_ID_METADATA_KEY,
     MANAGED_METADATA_KEY,
-    SANDBOX_SPEC_ID_METADATA_KEY,
     OpenSandboxSandboxService,
 )
 from openhands.app_server.sandbox.opensandbox_sandbox_spec_service import (
@@ -185,7 +184,6 @@ class TestStartSandbox:
         assert args.args == (TEMPLATE,)
         assert args.kwargs['metadata'] == {
             MANAGED_METADATA_KEY: 'true',
-            SANDBOX_SPEC_ID_METADATA_KEY: TEMPLATE,
             CREATED_BY_USER_ID_METADATA_KEY: OWNER_ID,
         }
         assert sandbox.id == SANDBOX_ID

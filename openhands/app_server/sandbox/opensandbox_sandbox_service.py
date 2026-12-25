@@ -80,7 +80,6 @@ STATE_DIR = '/var/openhands'
 # found. Ownership itself lives in the sandbox table. Fast Sandbox stores
 # metadata as Kubernetes labels, so keys must be DNS labels.
 MANAGED_METADATA_KEY = 'oh-managed'
-SANDBOX_SPEC_ID_METADATA_KEY = 'oh-spec-id'
 CREATED_BY_USER_ID_METADATA_KEY = 'oh-user-id'
 
 WORKER_1_PORT = 8011
@@ -375,7 +374,6 @@ class OpenSandboxSandboxService(ManagedSandboxService):
 
         metadata = {
             MANAGED_METADATA_KEY: 'true',
-            SANDBOX_SPEC_ID_METADATA_KEY: sandbox_spec.id,
             CREATED_BY_USER_ID_METADATA_KEY: user_id,
         }
         deadline = time.monotonic() + self.resume_timeout_seconds
