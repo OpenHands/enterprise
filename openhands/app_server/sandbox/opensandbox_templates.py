@@ -66,6 +66,11 @@ from openhands.app_server.utils.docker_utils import sandbox_url_for_app_server
 
 _logger = logging.getLogger(__name__)
 
+# The VM's kernel assumes 1500 bytes, but many cluster networks carry less (GKE 1460,
+# overlays about 1450). Connections to some servers then hang after the handshake.
+TEMPLATE_START_COMMAND = (
+    f'echo 1400 > /sys/class/net/eth0/mtu && {AGENT_SERVER_START_COMMAND}'
+)
 REBUILD_HINT = 'OpenHands builds a new one within a few minutes.'
 BUILD_TIMEOUT = timedelta(minutes=45)
 # A replaced template is kept this long, because a start may have just picked it
@@ -102,7 +107,7 @@ class OpenSandboxTemplates:
                 'memory': spec.memory,
                 'disk': spec.disk,
             },
-            entrypoint=['/bin/sh', '-c', AGENT_SERVER_START_COMMAND],
+            entrypoint=['/bin/sh', '-c', TEMPLATE_START_COMMAND],
             env={
                 'OH_DEFERRED_INIT': '1',
                 **init_signing_keys(self.jwt_service)[0].template_env(),

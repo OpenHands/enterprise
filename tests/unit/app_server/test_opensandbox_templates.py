@@ -199,6 +199,7 @@ async def test_a_new_install_gets_a_default_template(run_sync, server, session):
     request = server.requests['tpl-1']
     assert request.image == get_agent_server_image()
     assert request.format == 'overlaybd'
+    assert request.entrypoint[-1].startswith('echo 1400 > /sys/class/net/eth0/mtu')
     # The template trusts the app's public key, and holds no secret.
     assert request.env['OH_DEFERRED_INIT'] == '1'
     assert json.loads(request.env['OH_AUTH_PUBLIC_KEYS_0_PUBLIC_KEY']).keys() == {
