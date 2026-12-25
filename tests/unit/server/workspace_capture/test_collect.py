@@ -111,7 +111,7 @@ def test_collect_rejects_invalid_request_without_packing(collector, capture, rea
     else:
         collector.clock.return_value = capture.requested_at - timedelta(seconds=1)
 
-    assert not collect.collect(
+    result = collect.collect(
         collector.inbox,
         collector.store,
         capture.key,
@@ -119,6 +119,7 @@ def test_collect_rejects_invalid_request_without_packing(collector, capture, rea
         'persistent_volume_claim',
         SOURCE_UID,
     )
+    assert result is (None if reason == 'missing' else False)
     collector.pack.assert_not_called()
     collector.store.stage.assert_not_called()
 
@@ -137,7 +138,7 @@ def test_collect_rechecks_request_before_upload(collector, capture, reason):
     else:
         collector.clock.side_effect = [NOW, NOW, capture.requested_at + SOURCE_WINDOW]
 
-    assert not collect.collect(
+    result = collect.collect(
         collector.inbox,
         collector.store,
         capture.key,
@@ -145,6 +146,7 @@ def test_collect_rechecks_request_before_upload(collector, capture, reason):
         'volume_snapshot',
         SOURCE_UID,
     )
+    assert result is (None if reason == 'removed' else False)
     collector.pack.assert_called_once()
     collector.store.stage.assert_not_called()
 
@@ -160,7 +162,11 @@ def test_collect_rejects_invalid_source_before_access(collector, capture, kind, 
     collector.pack.assert_not_called()
 
 
-def test_main_reports_failure_without_exception_details(monkeypatch, capture, caplog):
+@pytest.mark.parametrize(
+    ('outcome', 'code'),
+    [(None, 0), (False, 1), (True, 0), (RuntimeError('sensitive source details'), 1)],
+)
+def test_main_exit_status(monkeypatch, capture, caplog, outcome, code):
     for key, value in {
         'CAPTURE_KEY': capture.key,
         'CAPTURE_RUNTIME_ID': capture.runtime_id,
@@ -171,11 +177,11 @@ def test_main_reports_failure_without_exception_details(monkeypatch, capture, ca
     bucket = Mock(name='bucket', spec=['name'])
     bucket.name = BUCKET
     client = Mock(return_value=Mock(bucket=Mock(return_value=bucket)))
-    execute = Mock(side_effect=RuntimeError('sensitive source details'))
+    execute = Mock(side_effect=[outcome])
     monkeypatch.setattr(collect, 'StorageClient', client)
     monkeypatch.setattr(collect, 'collect', execute)
 
-    assert collect.main() == 1
+    assert collect.main() == code
     client.assert_called_once_with(project=PROJECT)
     client.return_value.bucket.assert_called_once_with(BUCKET)
     assert execute.call_args.args[2:] == (
@@ -184,5 +190,6 @@ def test_main_reports_failure_without_exception_details(monkeypatch, capture, ca
         'volume_snapshot',
         SOURCE_UID,
     )
-    assert 'RuntimeError' in caplog.text
+    if isinstance(outcome, RuntimeError):
+        assert 'RuntimeError' in caplog.text
     assert 'sensitive source details' not in caplog.text

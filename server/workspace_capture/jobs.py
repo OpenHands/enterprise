@@ -136,6 +136,24 @@ class SourceJobs:
         placement = self._claim_placement(capture, name)
         if placement is None:
             return None
+        if capture.paused_at is not None:
+            size = (status.capacity or {}).get('storage')
+            if (
+                spec.storage_class_name != 'standard-rwo'
+                or not size
+                or not spec.resources
+                or (spec.resources.requests or {}).get('storage') != size
+            ):
+                return None
+            # A direct mount can keep the single-writer disk attached during resume.
+            return self._ephemeral_source(
+                'persistent_volume_claim',
+                meta.uid,
+                size,
+                k8s.V1TypedLocalObjectReference(
+                    kind='PersistentVolumeClaim', name=name
+                ),
+            )
         return _Source(
             'persistent_volume_claim',
             meta.uid,
@@ -243,24 +261,36 @@ class SourceJobs:
             or status.get('readyToUse') is not True
             or status.get('error')
             or status.get('boundVolumeSnapshotContentName') != f'snapcontent-{uid}'
-            or not re.fullmatch(r'(?:[1-9][0-9]?|100)Gi', size)
         ):
+            return None
+        return self._ephemeral_source(
+            'volume_snapshot',
+            uid,
+            size,
+            k8s.V1TypedLocalObjectReference(
+                api_group=SNAPSHOT_GROUP, kind='VolumeSnapshot', name=name
+            ),
+        )
+
+    @staticmethod
+    def _ephemeral_source(
+        kind: str, uid: str, size: str, source: k8s.V1TypedLocalObjectReference
+    ) -> _Source | None:
+        if not re.fullmatch(r'(?:[1-9][0-9]?|100)Gi', size):
             return None
         claim = k8s.V1PersistentVolumeClaimTemplate(
             spec=k8s.V1PersistentVolumeClaimSpec(
                 access_modes=['ReadWriteOnce'],
                 storage_class_name='standard-rwo',
                 resources=k8s.V1VolumeResourceRequirements(requests={'storage': size}),
-                data_source=k8s.V1TypedLocalObjectReference(
-                    api_group=SNAPSHOT_GROUP, kind='VolumeSnapshot', name=name
-                ),
+                data_source=source,
             )
         )
         volume = k8s.V1Volume(
             name='source',
             ephemeral=k8s.V1EphemeralVolumeSource(volume_claim_template=claim),
         )
-        return _Source('volume_snapshot', uid, volume)
+        return _Source(kind, uid, volume)
 
     def _job(self, capture: Capture, source: _Source) -> k8s.V1Job:
         target = destination()
