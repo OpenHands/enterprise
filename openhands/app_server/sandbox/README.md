@@ -328,7 +328,8 @@ not affect the sandboxes started from it.
 
 The first template takes a few minutes. Until it is ready, starting a sandbox
 answers 503. OpenSandbox pulls the image and stores the template with the registry
-credentials from its own configuration.
+credentials from its own configuration. When a build fails, the reason is in the
+log of the pod `<template id>-build-1`.
 
 A pause saves the VM's memory and disk to the artifact store, and a resume may
 land on another node. Processes keep running where they stopped, and the session

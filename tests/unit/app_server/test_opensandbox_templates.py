@@ -267,7 +267,7 @@ async def test_a_failed_build_is_reported_and_not_repeated(run_sync, server, ses
     await run_sync()
     await _edit_default(session, image='example.com/missing:1')
     server.phases['tpl-2'] = TemplatePhase.FAILED
-    server.messages['tpl-2'] = 'manifest unknown'
+    server.messages['tpl-2'] = 'Error (exit code 1)'
     with patch.object(
         FakeOpenSandbox,
         'create_template',
@@ -278,7 +278,9 @@ async def test_a_failed_build_is_reported_and_not_repeated(run_sync, server, ses
 
     create.assert_awaited_once()
     [failed, ready] = await list_templates(session)
-    assert (failed.state, failed.error) == (TemplateState.FAILED, 'manifest unknown')
+    assert failed.state == TemplateState.FAILED
+    assert 'Error (exit code 1)' in failed.error
+    assert 'tpl-2-build-1' in failed.error
     assert (await _default_spec(session)).template_id == ready.id == 'tpl-1'
 
 

@@ -208,7 +208,13 @@ class OpenSandboxTemplates:
         async with self.api.manager() as manager:
             template = await manager.get_template(template_id)
         if template.status.phase == TemplatePhase.FAILED:
-            return TemplateState.FAILED, template.status.message or 'The build failed.'
+            # OpenSandbox's message is only the exit code of the build pod.
+            return TemplateState.FAILED, (
+                f'OpenSandbox could not build the template: '
+                f'{template.status.message or "no reason given"}. Check that the '
+                f'image exists and that OpenSandbox can pull it. The log of the pod '
+                f'{template_id}-build-1 has the reason.'
+            )
         if template.status.phase != TemplatePhase.SUCCEEDED:
             return TemplateState.BUILDING, None
         for attempt in range(1, TEST_ATTEMPTS + 1):
