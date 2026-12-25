@@ -90,7 +90,7 @@ dependencies = [
   "python3-saml==1.16.0",                           # SAML SP login (server.routes.saml): AuthnRequest/Response handling
   "pythonnet==3.2.1; sys_platform=='win32'",
   "pyyaml==6.0.5",
-  "rapidfuzz>=3.14.7",
+  "rapidfuzz>=4.0.0",
   "redis==8.2.1",
   "requests==2.34.2",
   "resend==2.58.0",
