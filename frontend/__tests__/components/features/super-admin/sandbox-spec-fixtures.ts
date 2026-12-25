@@ -1,4 +1,7 @@
-import type { SandboxSpec } from "#/api/sandbox-specs-service/sandbox-specs.types";
+import type {
+  SandboxSpec,
+  SandboxSpecList,
+} from "#/api/sandbox-specs-service/sandbox-specs.types";
 
 export const CONFIGMAP_RUNTIME: SandboxSpec = {
   name: "v1_current",
@@ -35,3 +38,11 @@ export const LARGE_RUNTIME: SandboxSpec = {
   source: "db",
   is_private: true,
 };
+
+/** What runtime-api's spec list answers. */
+export const runtimeApiSpecs = (
+  ...configs: SandboxSpec[]
+): SandboxSpecList => ({
+  provider: "remote",
+  configs,
+});

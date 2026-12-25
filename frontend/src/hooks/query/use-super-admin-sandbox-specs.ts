@@ -1,19 +1,23 @@
 import { useQuery } from "@tanstack/react-query";
 import { sandboxSpecsService } from "#/api/sandbox-specs-service/sandbox-specs-service.api";
+import type { SandboxSpecList } from "#/api/sandbox-specs-service/sandbox-specs.types";
+import { useSandboxSpecProvider } from "#/hooks/use-sandbox-spec-provider";
 
 export const SANDBOX_SPECS_QUERY_KEY = ["super-admin", "sandbox-specs"];
 
-export const sandboxSpecAccessQueryKey = (name: string) => [
-  ...SANDBOX_SPECS_QUERY_KEY,
-  name,
-  "access",
-];
+const BUILD_POLL_INTERVAL_MS = 5000;
 
-export const useSuperAdminSandboxSpecAccess = (name: string) =>
-  useQuery({
-    queryKey: sandboxSpecAccessQueryKey(name),
-    queryFn: () => sandboxSpecsService.getSandboxSpecAccess(name),
+const isBuilding = (list: SandboxSpecList | undefined) =>
+  list?.provider === "opensandbox" &&
+  list.configs.some((spec) => !spec.build || spec.build.state === "building");
+
+export const useSuperAdminSandboxSpecAccess = (name: string) => {
+  const { provider } = useSandboxSpecProvider();
+  return useQuery({
+    queryKey: [...SANDBOX_SPECS_QUERY_KEY, name, "access", provider],
+    queryFn: () => sandboxSpecsService.getSandboxSpecAccess(name, provider),
   });
+};
 
 export const useSuperAdminEgressGroups = () =>
   useQuery({
@@ -24,8 +28,12 @@ export const useSuperAdminEgressGroups = () =>
     retry: false,
   });
 
-export const useSuperAdminSandboxSpecs = () =>
-  useQuery({
-    queryKey: SANDBOX_SPECS_QUERY_KEY,
-    queryFn: () => sandboxSpecsService.listSandboxSpecs(),
+export const useSuperAdminSandboxSpecs = () => {
+  const { provider } = useSandboxSpecProvider();
+  return useQuery({
+    queryKey: [...SANDBOX_SPECS_QUERY_KEY, "list", provider],
+    queryFn: () => sandboxSpecsService.listSandboxSpecs(provider),
+    refetchInterval: (query) =>
+      isBuilding(query.state.data) ? BUILD_POLL_INTERVAL_MS : false,
   });
+};

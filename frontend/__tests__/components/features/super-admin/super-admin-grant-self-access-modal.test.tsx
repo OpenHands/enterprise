@@ -30,9 +30,9 @@ describe("SuperAdminGrantSelfAccessModal", () => {
       />,
     );
 
-    expect(screen.getByTestId("super-admin-grant-self-access-role")).toHaveValue(
-      "admin",
-    );
+    expect(
+      screen.getByTestId("super-admin-grant-self-access-role"),
+    ).toHaveValue("admin");
 
     await events.click(
       screen.getByTestId("super-admin-grant-self-access-confirm"),

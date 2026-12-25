@@ -10,9 +10,8 @@ const setSelectedOrg = vi.fn();
 let organizationId: string | null = "2";
 
 vi.mock("react-router", async () => {
-  const actual = await vi.importActual<typeof import("react-router")>(
-    "react-router",
-  );
+  const actual =
+    await vi.importActual<typeof import("react-router")>("react-router");
   return {
     ...actual,
     useNavigate: () => navigate,

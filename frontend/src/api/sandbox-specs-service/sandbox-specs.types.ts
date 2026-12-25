@@ -11,7 +11,8 @@ export interface SandboxSpecResources {
 
 /** The settings a super admin can change; everything but `name`. */
 export interface SandboxSpecFields {
-  image: string;
+  /** On OpenSandbox, null follows the agent server image of the release. */
+  image: string | null;
   working_dir: string;
   command: string[];
   args: string[];
@@ -33,14 +34,30 @@ export interface SandboxSpecFields {
   egress_group?: string | null;
 }
 
-/** `db` was saved through runtime-api's API; `file` comes from its ConfigMap. */
-export type SandboxSpecSource = "db" | "file";
+/** `db` was saved here; `file` comes from runtime-api's ConfigMap; `built_in` is
+ * OpenSandbox's default spec, which always exists. */
+export type SandboxSpecSource = "db" | "file" | "built_in";
+
+/** The providers whose specs can be edited. */
+export type SandboxSpecProvider = "remote" | "opensandbox";
+
+/** The build of an OpenSandbox spec's template, as the spec is now. */
+export interface SandboxSpecBuild {
+  id: string;
+  state: "building" | "ready" | "failed";
+  error: string | null;
+  state_changed_at: string;
+  /** The template new sandboxes start from. Null: they cannot start. */
+  sandboxes_use: "this" | "previous" | null;
+}
 
 export interface SandboxSpec extends SandboxSpecFields {
   name: string;
   source: SandboxSpecSource | null;
   /** A private runtime is usable only by the organizations granted access. */
   is_private: boolean;
+  /** Only on OpenSandbox. Null until the first build starts. */
+  build?: SandboxSpecBuild | null;
 }
 
 export interface SandboxSpecAccessOrg {
@@ -60,7 +77,31 @@ export interface UpdateSandboxSpecAccessParams {
 }
 
 export interface SandboxSpecList {
+  provider: SandboxSpecProvider;
+  /** What a spec without an image starts. */
+  default_image?: string | null;
   configs: SandboxSpec[];
+}
+
+/** One of the sandbox providers the deployment has. */
+export interface SandboxProvider {
+  name: string;
+  /** The active provider gets every new sandbox. The others keep theirs. */
+  is_active: boolean;
+  has_specs: boolean;
+}
+
+export interface SandboxProviderCount {
+  /** Running and paused sandboxes. */
+  sandboxes: number;
+  running: number;
+  /** False when the provider has more than were counted. */
+  is_complete: boolean;
+}
+
+/** Which provider a request is about. The API picks the active one by default. */
+export interface SandboxSpecProviderParam {
+  provider?: SandboxSpecProvider;
 }
 
 /** The egress groups a deployment admin configured on runtime-api. */

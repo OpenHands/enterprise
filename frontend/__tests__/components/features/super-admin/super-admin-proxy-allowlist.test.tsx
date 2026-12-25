@@ -45,7 +45,10 @@ function renderPage() {
     defaultOptions: { queries: { retry: false } },
   });
   const RouterStub = createRoutesStub([
-    { path: "/super-admin/proxy-allowlist", Component: SuperAdminProxyAllowlist },
+    {
+      path: "/super-admin/proxy-allowlist",
+      Component: SuperAdminProxyAllowlist,
+    },
   ]);
   render(
     <QueryClientProvider client={queryClient}>
@@ -95,7 +98,9 @@ describe("Super Admin proxy allowlist page", () => {
 
     const cloudflare = screen.getByText("*.mcp.cloudflare.com").closest("tr")!;
     expect(
-      within(cloudflare).getByText("SUPER_ADMIN$PROXY_ALLOWLIST_STATUS_DISABLED"),
+      within(cloudflare).getByText(
+        "SUPER_ADMIN$PROXY_ALLOWLIST_STATUS_DISABLED",
+      ),
     ).toBeInTheDocument();
   });
 
@@ -247,7 +252,9 @@ describe("Super Admin proxy allowlist page", () => {
     expect(screen.getByTestId("super-admin-proxy-allowlist-port")).toHaveValue(
       8080,
     );
-    expect(screen.getByTestId("super-admin-proxy-allowlist-http")).toBeChecked();
+    expect(
+      screen.getByTestId("super-admin-proxy-allowlist-http"),
+    ).toBeChecked();
     await user.clear(screen.getByTestId("super-admin-proxy-allowlist-path"));
     await user.type(
       screen.getByTestId("super-admin-proxy-allowlist-path"),
@@ -305,7 +312,9 @@ describe("Super Admin proxy allowlist page", () => {
     renderPage();
 
     await openRowMenu(user, 1);
-    await user.click(screen.getByTestId("super-admin-proxy-allowlist-toggle-1"));
+    await user.click(
+      screen.getByTestId("super-admin-proxy-allowlist-toggle-1"),
+    );
     await waitFor(() =>
       expect(update).toHaveBeenLastCalledWith(
         expect.objectContaining({ id: 1, enabled: false }),
@@ -313,7 +322,9 @@ describe("Super Admin proxy allowlist page", () => {
     );
 
     await openRowMenu(user, 2);
-    await user.click(screen.getByTestId("super-admin-proxy-allowlist-toggle-2"));
+    await user.click(
+      screen.getByTestId("super-admin-proxy-allowlist-toggle-2"),
+    );
     await waitFor(() =>
       expect(update).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -333,7 +344,9 @@ describe("Super Admin proxy allowlist page", () => {
     renderPage();
 
     await openRowMenu(user, 1);
-    await user.click(screen.getByTestId("super-admin-proxy-allowlist-delete-1"));
+    await user.click(
+      screen.getByTestId("super-admin-proxy-allowlist-delete-1"),
+    );
     await user.click(
       screen.getByTestId("super-admin-proxy-allowlist-delete-confirm-submit"),
     );
@@ -354,7 +367,9 @@ describe("Super Admin proxy allowlist page", () => {
     renderPage();
 
     await openRowMenu(user, 1);
-    await user.click(screen.getByTestId("super-admin-proxy-allowlist-delete-1"));
+    await user.click(
+      screen.getByTestId("super-admin-proxy-allowlist-delete-1"),
+    );
     await user.click(
       screen.getByTestId("super-admin-proxy-allowlist-delete-confirm-cancel"),
     );
