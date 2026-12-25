@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, cast
 
 from kubernetes import client as k8s
@@ -161,6 +162,8 @@ class SourceJobs:
             return None
         if not pods.items:
             return None, None
+        if capture.paused_at is not None:
+            return None
 
         nodes = set()
         terminating_nodes = set()
@@ -223,6 +226,12 @@ class SourceJobs:
         status = snapshot.get('status') or {}
         uid = meta.get('uid') or ''
         size = status.get('restoreSize') or ''
+        if capture.paused_at is not None:
+            try:
+                if datetime.fromisoformat(status['creationTime']) < capture.paused_at:
+                    return None
+            except (KeyError, TypeError, ValueError):
+                return None
         if (
             meta.get('name') != name
             or meta.get('namespace') != NAMESPACE

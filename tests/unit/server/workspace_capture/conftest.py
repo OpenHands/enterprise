@@ -110,6 +110,7 @@ async def candidate(
     conversation = StoredConversationMetadata(
         conversation_id=str(conversation_id),
         conversation_version='V1',
+        trigger='gui',
         sandbox_id=sandbox.id,
         created_at=now - timedelta(hours=1),
         tags={ARCHIVE_WORKSPACE_PATH_TAG_KEY: ROOT},

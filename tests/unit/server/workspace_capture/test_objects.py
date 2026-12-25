@@ -553,3 +553,65 @@ def test_store_rejects_production_bucket() -> None:
     bucket.name = 'production-example'
     with pytest.raises(ValueError, match='staging workspace archive bucket'):
         _store(bucket)
+
+
+def test_missing_pointer_after_write_keeps_staging(capture, packed, monkeypatch):
+    bucket = _Bucket()
+    store = _store(bucket)
+    store.stage(capture, *packed, CAPTURED_AT)
+    staging_name = bucket.writes[0]
+
+    def drop_pointer(operation, name):
+        if operation == 'write' and '/by-conversation/' in name:
+            del bucket.objects[name]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bucket, 'after', drop_pointer)
+        with pytest.raises(ValueError, match='publication failed verification'):
+            store.publish(capture)
+    assert staging_name in bucket.objects
+    with pytest.raises(ValueError, match='document failed verification'):
+        store.staged(capture)
+    record = store.publish(capture)
+    assert store.verified(capture, archive_receipt(record))
+    assert staging_name not in bucket.objects
+    assert bucket.rewrites == 1
+
+
+def test_pause_receipt_is_versioned_and_verified(capture, packed):
+    paused = capture.requested_at - timedelta(seconds=1)
+
+    def checkpoint(stamp):
+        return replace(
+            capture,
+            paused_at=stamp,
+            key=Capture.key_for(
+                capture.conversation_id, capture.sandbox_id, capture.runtime_id, stamp
+            ),
+        )
+
+    first = checkpoint(paused)
+    assert first.key != capture.key
+    assert first.key != checkpoint(paused + timedelta(seconds=1)).key
+    assert Capture.from_dict(first.to_dict()) == first
+    with pytest.raises(ValueError):
+        replace(capture, paused_at=paused)
+    with pytest.raises(ValueError):
+        replace(first, runtime_id='replacement')
+    with pytest.raises(ValueError):
+        checkpoint(capture.requested_at + timedelta(seconds=1))
+    bucket = _Bucket()
+    store = _store(bucket)
+    path, stats = packed
+    store.stage(first, path, stats, CAPTURED_AT)
+    record = store.publish(first)
+    assert record['source']['storage_source'] == 'sandbox_pause'
+    assert record['source']['paused_at'] == paused.isoformat()
+    assert 'snapshot_creation_time' not in record['source']
+    receipt = archive_receipt(record)
+    assert store.verified(first, receipt)
+    assert not store.verified(first, {**receipt, 'archive_generation': '999'})
+    assert not store.verified(capture, receipt)
+    store.erase(first, receipt)
+    assert not bucket.objects
+    assert not store.verified(first, receipt)

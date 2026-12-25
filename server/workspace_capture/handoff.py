@@ -5,14 +5,17 @@ from uuid import UUID
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     String,
     and_,
     exists,
     or_,
     select,
+    text,
 )
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +38,7 @@ from openhands.app_server.sandbox.sandbox_models import SandboxInfo
 from openhands.app_server.sandbox.sandbox_service import SandboxService
 from openhands.app_server.sandbox.sandbox_store import (
     REMOTE_BACKEND,
+    StoredSandbox,
     get_stored_sandbox,
 )
 from openhands.app_server.user.specifiy_user_context import SpecifyUserContext
@@ -51,6 +55,7 @@ PREPARED = 'prepared'
 COPYING = 'copying'
 STAGED = 'staged'
 PUBLISHED = 'published'
+COVERED = 'covered'
 ERASING = 'erasing'
 ACQUIRING = (WAITING, PREPARED, COPYING)
 
@@ -59,13 +64,28 @@ class CaptureConflict(SandboxError):
     pass
 
 
-class DeleteCapture(Base):
-    __tablename__ = 'workspace_delete_capture'
+class WorkspaceCapture(Base):
+    __tablename__ = 'workspace_capture'
     __table_args__ = (
         Index('ix_workspace_delete_due', 'next_attempt_at'),
         Index('ix_workspace_delete_sandbox', 'sandbox_id'),
+        Index(
+            'uq_workspace_capture_delete',
+            'conversation_id',
+            unique=True,
+            postgresql_where=text('paused_at IS NULL'),
+        ),
+        Index(
+            'uq_workspace_capture_pause',
+            'conversation_id',
+            'runtime_id',
+            'paused_at',
+            unique=True,
+        ),
     )
-    conversation_id: Mapped[UUID] = mapped_column(primary_key=True)
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    conversation_id: Mapped[UUID] = mapped_column()
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sandbox_id: Mapped[str] = mapped_column(String(63))
     sandbox_created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     owner_id: Mapped[UUID | None] = mapped_column(
@@ -83,18 +103,36 @@ class DeleteCapture(Base):
     attempts: Mapped[int]
 
     @property
+    def key(self) -> str:
+        return Capture.key_for(
+            self.conversation_id, self.sandbox_id, self.runtime_id, self.paused_at
+        )
+
+    @property
     def capture(self) -> Capture:
         if not self.runtime_id:
             raise ValueError('Missing runtime identity')
         return Capture(
-            key=Capture.key_for(self.conversation_id, self.sandbox_id),
+            key=self.key,
             conversation_id=self.conversation_id,
             sandbox_id=self.sandbox_id,
             runtime_id=self.runtime_id,
             workspace_path=self.workspace_path,
             requested_at=self.requested_at,
             expires_at=self.expires_at,
+            paused_at=self.paused_at,
         )
+
+
+async def get_delete(
+    session: AsyncSession, conversation_id: UUID
+) -> WorkspaceCapture | None:
+    return await session.scalar(
+        select(WorkspaceCapture).where(
+            WorkspaceCapture.conversation_id == conversation_id,
+            WorkspaceCapture.paused_at.is_(None),
+        )
+    )
 
 
 async def enqueue(
@@ -127,7 +165,7 @@ async def enqueue(
         .with_for_update()
     )
     if not current:
-        return bool(await session.get(DeleteCapture, info.id))
+        return await get_delete(session, info.id) is not None
 
     path = await policy.eligible(session, info.id, info.sandbox_id, grant)
     if not path:
@@ -139,26 +177,81 @@ async def enqueue(
             headers={'Retry-After': '5'},
         )
 
+    await _insert(session, info.id, grant, stored.created_at, path)
+    return True
+
+
+async def _insert(
+    session: AsyncSession,
+    conversation_id: UUID,
+    grant: policy.Grant,
+    sandbox_created_at: datetime,
+    path: str,
+    *,
+    runtime_id: str | None = None,
+    paused_at: datetime | None = None,
+) -> None:
     now = datetime.now(UTC)
     await session.execute(
-        insert(DeleteCapture)
+        insert(WorkspaceCapture)
         .values(
-            conversation_id=info.id,
+            conversation_id=conversation_id,
             owner_id=grant.owner_id,
-            sandbox_id=info.sandbox_id,
-            sandbox_created_at=stored.created_at,
+            sandbox_id=grant.sandbox_id,
+            sandbox_created_at=sandbox_created_at,
+            runtime_id=runtime_id,
+            paused_at=paused_at,
             workspace_path=path,
             raw_destination=os.environ[DESTINATION_ENV],
             requested_at=now,
             expires_at=grant.expires_at,
             status=WAITING,
             next_attempt_at=now,
-            released=False,
+            released=paused_at is not None,
             attempts=0,
         )
-        .on_conflict_do_nothing(index_elements=[DeleteCapture.conversation_id])
+        .on_conflict_do_nothing()
     )
-    return True
+
+
+async def enqueue_pause(
+    session: AsyncSession,
+    conversation_id: UUID,
+    grant: policy.Grant,
+    runtime_id: str,
+    paused_at: datetime,
+) -> None:
+    if not grant.pause or paused_at > datetime.now(UTC):
+        return
+    known = exists().where(
+        WorkspaceCapture.conversation_id == conversation_id,
+        WorkspaceCapture.runtime_id == runtime_id,
+        WorkspaceCapture.paused_at == paused_at,
+    )
+    stored = await session.scalar(
+        select(StoredSandbox)
+        .where(
+            StoredSandbox.id == grant.sandbox_id,
+            StoredSandbox.backend == REMOTE_BACKEND,
+            ~known,
+        )
+        .with_for_update(skip_locked=True)
+    )
+    if not stored or stored.created_at > paused_at:
+        return
+    path = await policy.eligible(
+        session, conversation_id, grant.sandbox_id, grant, paused_at=paused_at
+    )
+    if path and not await active_start(session, grant.sandbox_id):
+        await _insert(
+            session,
+            conversation_id,
+            grant,
+            stored.created_at,
+            path,
+            runtime_id=runtime_id,
+            paused_at=paused_at,
+        )
 
 
 async def has_live_references(session: AsyncSession, sandbox_id: str) -> bool:
@@ -196,8 +289,9 @@ async def has_handoff(
         await session.scalar(
             select(
                 exists().where(
-                    DeleteCapture.conversation_id == conversation_id,
-                    DeleteCapture.sandbox_id == sandbox_id,
+                    WorkspaceCapture.conversation_id == conversation_id,
+                    WorkspaceCapture.sandbox_id == sandbox_id,
+                    WorkspaceCapture.paused_at.is_(None),
                 )
             )
         )
@@ -239,11 +333,11 @@ async def pending_release(
     sandbox_created_at: datetime | None = None,
 ) -> bool:
     pending = exists().where(
-        DeleteCapture.sandbox_id == sandbox_id,
-        DeleteCapture.released.is_(False),
+        WorkspaceCapture.sandbox_id == sandbox_id,
+        WorkspaceCapture.released.is_(False),
     )
     if sandbox_created_at is not None:
-        pending = pending.where(DeleteCapture.requested_at >= sandbox_created_at)
+        pending = pending.where(WorkspaceCapture.requested_at >= sandbox_created_at)
     return bool(await session.scalar(select(pending)))
 
 
@@ -254,9 +348,9 @@ async def available_for_grouping(
         return candidates
     pending = set(
         await session.scalars(
-            select(DeleteCapture.sandbox_id).where(
-                DeleteCapture.sandbox_id.in_([item.id for item in candidates]),
-                DeleteCapture.released.is_(False),
+            select(WorkspaceCapture.sandbox_id).where(
+                WorkspaceCapture.sandbox_id.in_([item.id for item in candidates]),
+                WorkspaceCapture.released.is_(False),
             )
         )
     )
@@ -305,11 +399,12 @@ async def needs_source(session: AsyncSession, sandbox_id: str) -> bool:
         await session.scalar(
             select(
                 exists().where(
-                    DeleteCapture.sandbox_id == sandbox_id,
-                    DeleteCapture.status.in_(ACQUIRING),
-                    DeleteCapture.requested_at > now - SOURCE_WINDOW,
-                    DeleteCapture.expires_at > now,
-                    DeleteCapture.owner_id.is_not(None),
+                    WorkspaceCapture.sandbox_id == sandbox_id,
+                    WorkspaceCapture.paused_at.is_(None),
+                    WorkspaceCapture.released.is_(False),
+                    WorkspaceCapture.status.not_in((PUBLISHED, COVERED, ERASING)),
+                    WorkspaceCapture.expires_at > now,
+                    WorkspaceCapture.owner_id.is_not(None),
                 )
             )
         )

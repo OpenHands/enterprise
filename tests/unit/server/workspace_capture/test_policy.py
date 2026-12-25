@@ -98,6 +98,8 @@ def test_malformed_grants_deny_without_logging_config(
         json.dumps({str(conversation_id): value}),
         json.dumps({conversation_id.hex.upper(): value}),
         json.dumps({conversation_id.hex: {'owner_id': owner_id}}),
+        json.dumps({conversation_id.hex: {**value, 'pause': 'true'}}),
+        json.dumps({conversation_id.hex: {**value, 'pause': 1}}),
         json.dumps({conversation_id.hex: {**value, 'sandbox_id': 'other/workspace'}}),
         json.dumps({conversation_id.hex: {**value, 'owner_id': 'secret-malformed-id'}}),
         json.dumps(
@@ -378,3 +380,20 @@ async def test_retention_rechecks_deletion_owner_consent_and_grant_without_sandb
     await session.delete(candidate.privacy)
     await session.flush()
     assert not await retained()
+
+
+@pytest.mark.parametrize(
+    'trigger',
+    [None, '', 'GUI', 'openhands_api', 'automation', 'resolver', 'suggested_task'],
+)
+async def test_requires_exact_gui_trigger(candidate, trigger):
+    candidate.conversation.trigger = trigger
+    await candidate.session.flush()
+    assert await candidate.eligible() is None
+
+
+@pytest.mark.parametrize('tag', policy._AUTOMATION_TAGS)
+async def test_gui_does_not_override_automation_evidence(candidate, tag):
+    candidate.conversation.tags = {**candidate.conversation.tags, tag: 'true'}
+    await candidate.session.flush()
+    assert await candidate.eligible() is None
