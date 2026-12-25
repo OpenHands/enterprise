@@ -138,6 +138,11 @@ from openhands.app_server.pending_messages.pending_message_service import (
 )
 from openhands.app_server.sandbox.docker_sandbox_service import DockerSandboxService
 from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
+from openhands.app_server.sandbox.routing_sandbox_service import (
+    active_provider,
+    provider_of,
+    spec_service_of,
+)
 from openhands.app_server.sandbox.sandbox_jwt import (
     FULL_ACCESS,
     mint_agent_token,
@@ -2098,8 +2103,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
         spec: SandboxSpecInfo | None
         if await self._inherits_parent_sandbox(request, sandbox.id):
+            parent_specs = await spec_service_of(service, sandbox.id)
             spec = (
-                await service.get_sandbox_spec(sandbox.sandbox_spec_id)
+                await parent_specs.get_sandbox_spec(sandbox.sandbox_spec_id)
                 if sandbox.sandbox_spec_id
                 else None
             )
@@ -2146,6 +2152,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
     ) -> SandboxInfo | None:
         """Find the running sandbox a launch joins, when its option is to share.
 
+        Only one on the active provider: the others get no new work.
+
         A start whose spec names an egress group never reuses a sandbox: it
         always gets a fresh one (PRD-224). Other starts never reuse a sandbox
         that has a group.
@@ -2189,7 +2197,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             running_sandboxes = []
             page_id = None
             while True:
-                page = await self.sandbox_service.search_sandboxes(
+                page = await active_provider(self.sandbox_service).search_sandboxes(
                     page_id=page_id, limit=100
                 )
 
@@ -2393,9 +2401,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             requested_spec_id = task.request.sandbox_spec_id
             if requested_spec_id is not None:
                 await self._require_selectable_sandbox_spec(requested_spec_id)
-            if not isinstance(self.sandbox_service, RemoteSandboxService):
+            provider = active_provider(self.sandbox_service)
+            if not isinstance(provider, RemoteSandboxService):
                 raise SandboxError('Brokered GitLab needs the Runtime API backend')
-            sandbox = await self.sandbox_service.start_sandbox(
+            sandbox = await provider.start_sandbox(
                 sandbox_spec_id=requested_spec_id,
                 sandbox_id=(
                     task.request.conversation_id.hex
@@ -2623,7 +2632,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             self.user_context, self.jwt_service, self.web_url
         )
         agent_token = _without_broker_withheld_secrets(
-            self._agent_token_secret(sandbox), self.user_context
+            await self._agent_token_secret(sandbox), self.user_context
         )
         has_git_credentials = bool(tokens or azure_devops_token or relay_lease)
         if not has_git_credentials and not agent_token:
@@ -3237,7 +3246,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         """
         return compute_plan_path(working_dir, git_provider)
 
-    def _agent_token_secret(self, sandbox: SandboxInfo) -> dict[str, StaticSecret]:
+    async def _agent_token_secret(
+        self, sandbox: SandboxInfo
+    ) -> dict[str, StaticSecret]:
         """The ``OPENHANDS_API_KEY`` the agent in ``sandbox`` calls the API with.
 
         A signed token for this sandbox, minted at every launch and resume under
@@ -3246,7 +3257,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         started with. Empty when the sandbox has no owner or session key, or its
         backend cannot check such a token.
         """
-        if not isinstance(self.sandbox_service, RemoteSandboxService):
+        provider = await provider_of(self.sandbox_service, sandbox.id)
+        if not isinstance(provider, RemoteSandboxService):
             return {}
         if not sandbox.created_by_user_id or not sandbox.session_api_key:
             return {}
@@ -3396,7 +3408,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         """The webhook secrets URL, when the sandbox can call back to it."""
         return secret_lookup_url(
             self.web_url,
-            remote_sandboxes=isinstance(self.sandbox_service, RemoteSandboxService),
+            remote_sandboxes=isinstance(
+                active_provider(self.sandbox_service), RemoteSandboxService
+            ),
         )
 
     async def _get_provider_token_secrets(
@@ -4521,7 +4535,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             git_provider_id,
         )
 
-        secrets.update(self._agent_token_secret(sandbox))
+        secrets.update(await self._agent_token_secret(sandbox))
 
         # Merge API-provided secrets (they take precedence over existing ones)
         if api_secrets:
@@ -4950,7 +4964,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             secrets[name] = source
         system_message_suffix = enrichment.system_message_suffix
 
-        secrets.update(self._agent_token_secret(sandbox))
+        secrets.update(await self._agent_token_secret(sandbox))
         if api_secrets:
             from openhands.app_server.constants import (
                 validate_secret_name,
@@ -5702,8 +5716,9 @@ def get_sandbox_web_url(
     """Return the URL the sandbox uses to reach OpenHands."""
     web_url = config.sandbox_web_url or config.web_url
     # If no web url has been set and we are using docker, we can use host.docker.internal
-    if web_url is None and isinstance(sandbox_service, DockerSandboxService):
-        web_url = f'http://host.docker.internal:{sandbox_service.host_port}'
+    provider = active_provider(sandbox_service)
+    if web_url is None and isinstance(provider, DockerSandboxService):
+        web_url = f'http://host.docker.internal:{provider.host_port}'
     return web_url
 
 

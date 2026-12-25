@@ -1917,7 +1917,6 @@ class RemoteSandboxServiceInjector(SandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
-            get_sandbox_spec_service,
             get_user_context,
         )
 
@@ -1937,7 +1936,7 @@ class RemoteSandboxServiceInjector(SandboxServiceInjector):
                 )
         async with (
             get_user_context(state, request) as user_context,
-            get_sandbox_spec_service(state, request) as sandbox_spec_service,
+            self.sandbox_spec_service(state, request) as sandbox_spec_service,
             get_httpx_client(state, request) as httpx_client,
             get_db_session(state, request) as db_session,
         ):

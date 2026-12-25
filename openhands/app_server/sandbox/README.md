@@ -23,6 +23,8 @@ Since agents can do things that may harm your system, they are typically run ins
   owns each sandbox for every backend and its lifecycle state, and the helper
   that scopes reads to the caller.
 - **lifecycle**: The rules and background jobs that pause and delete sandboxes.
+- **RoutingSandboxService**: Uses several backends at once. See
+  [Several backends at once](#several-backends-at-once).
 
 ## Features
 
@@ -410,6 +412,39 @@ on the volume still decrypt.
   The app does not initialize it again until the sandbox is paused and resumed.
 - As on E2B, pods must be able to reach `OH_WEB_URL` (or
   `AGENT_SANDBOX_WEBHOOK_BASE_URL`), because there is no polling fallback.
+
+## Several backends at once
+
+A deployment can move to a new backend while its old sandboxes keep working.
+`RUNTIME` is the active backend, which gets every new sandbox.
+`ADDITIONAL_RUNTIMES` lists, separated by commas, the backends that only keep
+the sandboxes they already have:
+
+```bash
+RUNTIME=opensandbox
+ADDITIONAL_RUNTIMES=remote
+```
+
+`ADDITIONAL_RUNTIMES` takes `remote`, `docker`, `e2b`, `k8s-agent-sandbox` and
+`opensandbox`. Keep every setting of an additional backend, such as
+`SANDBOX_API_KEY` and `SANDBOX_REMOTE_RUNTIME_API_URL`. `OH_SANDBOX_SPEC_KIND`,
+if it is set, has to match the active backend.
+
+- `RoutingSandboxService` sends each call to the backend named by the `backend`
+  column of the sandbox's row. A resume always stays on that backend.
+- A user's running limit counts the sandboxes on all backends. When a new one
+  has to make room, the oldest is paused, wherever it runs.
+- The Sandbox Specs on offer are the active backend's. An Agent Profile that
+  names another backend's spec gets the default spec, with a warning in the
+  log. If that spec has an egress group, the launch is refused, because the new
+  sandbox would not have the group's limits.
+- An organization's default spec that belongs to another backend is replaced by
+  the active backend's default, whether or not it has an egress group.
+- The lifecycle jobs cover every backend except `remote`. The runtime API
+  cleans up its own sandboxes.
+
+Take a backend out of `ADDITIONAL_RUNTIMES` once it has no sandboxes left. Its
+remaining conversations then show as archived.
 
 ## Agent token (`OPENHANDS_API_KEY`)
 

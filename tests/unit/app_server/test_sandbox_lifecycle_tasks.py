@@ -31,12 +31,14 @@ from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.docker_sandbox_service import (
     DockerSandboxServiceInjector,
 )
+from openhands.app_server.sandbox.e2b_sandbox_service import E2BSandboxServiceInjector
 from openhands.app_server.sandbox.lifecycle import tasks
 from openhands.app_server.sandbox.lifecycle.rules import Action, Reason
 from openhands.app_server.sandbox.lifecycle.settings import SandboxLifecycleSettings
 from openhands.app_server.sandbox.lifecycle.sweep import find_due_sandbox_ids
 from openhands.app_server.sandbox.managed_sandbox_service import ManagedSandboxService
 from openhands.app_server.sandbox.remote_sandbox_service import (
+    RemoteSandboxService,
     RemoteSandboxServiceInjector,
 )
 from openhands.app_server.sandbox.sandbox_models import SandboxStatus
@@ -1291,7 +1293,9 @@ class TestSweep:
 
         with (
             patch.object(
-                tasks, '_managed_backend', return_value=DockerSandboxServiceInjector()
+                tasks,
+                '_managed_backends',
+                return_value=[DockerSandboxServiceInjector()],
             ),
             patch.object(tasks, '_services', _services),
         ):
@@ -1299,20 +1303,69 @@ class TestSweep:
 
         assert self._queued(connector) == ['due']
 
-    async def test_does_nothing_for_backends_runtime_api_manages(self, connector):
+    async def test_skips_providers_that_do_their_own_cleanup(self, connector):
         config = SimpleNamespace(
-            sandbox=RemoteSandboxServiceInjector(
-                api_url='http://runtime-api', api_key='key'
-            )
+            sandbox_providers=[
+                RemoteSandboxServiceInjector(
+                    api_url='http://runtime-api', api_key='key'
+                )
+            ]
         )
 
-        with patch(
-            'openhands.app_server.config.get_global_config', return_value=config
+        with (
+            patch('openhands.app_server.config.get_global_config', return_value=config),
+            patch.object(tasks, '_services') as services,
         ):
             await tasks.sweep(None, 0)
+
+        services.assert_not_called()
+        assert connector.jobs == {}
+
+    async def test_a_check_skips_a_provider_that_does_its_own_cleanup(self):
+        @contextlib.asynccontextmanager
+        async def services():
+            yield AsyncMock(), Mock(spec=RemoteSandboxService), None
+
+        with (
+            patch.object(tasks, '_services', services),
+            patch.object(tasks, 'check_sandbox') as check_sandbox,
+        ):
             await tasks.check('sb-1')
 
-        assert connector.jobs == {}
+        check_sandbox.assert_not_called()
+
+    async def test_sweeps_every_provider_the_app_manages(
+        self, async_session_maker, connector
+    ):
+        long_ago = datetime.now(UTC) - timedelta(days=1)
+        async with async_session_maker() as db_session:
+            for sandbox_id, backend in (('e2b-1', 'e2b'), ('docker-1', 'docker')):
+                db_session.add(
+                    StoredSandbox(
+                        id=sandbox_id,
+                        backend=backend,
+                        created_by_user_id=OWNER_ID,
+                        sandbox_spec_id='spec',
+                        lifecycle_state=LifecycleState.RUNNING,
+                        state_changed_at=long_ago,
+                        last_active_at=long_ago,
+                    )
+                )
+            await db_session.commit()
+
+        @contextlib.asynccontextmanager
+        async def services():
+            async with async_session_maker() as db_session:
+                yield db_session, None, None
+
+        providers = [E2BSandboxServiceInjector(), DockerSandboxServiceInjector()]
+        with (
+            patch.object(tasks, '_managed_backends', return_value=providers),
+            patch.object(tasks, '_services', services),
+        ):
+            await tasks.sweep(None, 0)
+
+        assert self._queued(connector) == ['docker-1', 'e2b-1']
 
 
 class TestPauseRunningSandboxes:
@@ -1360,11 +1413,13 @@ class TestPauseRunningSandboxes:
 
         with (
             patch.object(
-                tasks, '_managed_backend', return_value=DockerSandboxServiceInjector()
+                tasks,
+                '_managed_backends',
+                return_value=[DockerSandboxServiceInjector()],
             ),
             patch.object(tasks, '_services', _services),
         ):
-            await tasks.pause_running_sandboxes()
+            await tasks.pause_running_sandboxes(DOCKER_BACKEND)
 
         assert {
             sandbox_id: container.status
@@ -1387,15 +1442,6 @@ class TestPauseRunningSandboxes:
                 'oh-test-broken': LifecycleState.RUNNING,
                 'oh-test-paused': LifecycleState.PAUSED,
             }
-
-    async def test_does_nothing_for_backends_runtime_api_manages(self):
-        with (
-            patch.object(tasks, '_managed_backend', return_value=None),
-            patch.object(tasks, '_services') as services,
-        ):
-            await tasks.pause_running_sandboxes()
-
-        services.assert_not_called()
 
     async def test_pauses_sandboxes_at_the_same_time(self, async_session_maker):
         # Each stop blocks until the other one starts, so only parallel pauses finish.
@@ -1499,9 +1545,9 @@ async def _pause_running(async_session_maker, harness) -> int:
 
     with (
         patch.object(
-            tasks, '_managed_backend', return_value=DockerSandboxServiceInjector()
+            tasks, '_managed_backends', return_value=[DockerSandboxServiceInjector()]
         ),
         patch.object(tasks, '_services', _services),
     ):
-        await tasks.pause_running_sandboxes()
+        await tasks.pause_running_sandboxes(DOCKER_BACKEND)
     return opened

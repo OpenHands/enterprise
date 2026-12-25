@@ -307,7 +307,7 @@ class TestReplaceLocalhostHostnameForDocker:
 def _config(sandbox):
     return patch(
         'openhands.app_server.config.get_global_config',
-        return_value=SimpleNamespace(sandbox=sandbox),
+        return_value=SimpleNamespace(sandbox_providers=[sandbox]),
     )
 
 

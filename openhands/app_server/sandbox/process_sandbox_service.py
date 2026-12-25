@@ -477,13 +477,12 @@ class ProcessSandboxServiceInjector(SandboxServiceInjector):
         # Define inline to prevent circular lookup
         from openhands.app_server.config import (
             get_httpx_client,
-            get_sandbox_spec_service,
             get_user_context,
         )
 
         async with (
             get_httpx_client(state, request) as httpx_client,
-            get_sandbox_spec_service(state, request) as sandbox_spec_service,
+            self.sandbox_spec_service(state, request) as sandbox_spec_service,
             get_user_context(state, request) as user_context,
         ):
             user_id = await user_context.get_user_id()
