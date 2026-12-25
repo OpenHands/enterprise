@@ -509,7 +509,7 @@ class TestLiveStatusAppConversationService:
     @pytest.mark.asyncio
     async def test_agent_token_secret_is_a_signed_token_for_the_sandbox(self):
         self._use_real_jwt_service()
-        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        self.service.sandbox_service = Mock(supports_agent_token=True)
         org_id = uuid4()
         sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
         sandbox.credential_org_id = org_id
@@ -528,7 +528,7 @@ class TestLiveStatusAppConversationService:
     @pytest.mark.asyncio
     async def test_agent_token_secret_defaults_to_full_access(self):
         self._use_real_jwt_service()
-        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        self.service.sandbox_service = Mock(supports_agent_token=True)
 
         secrets = await self.service._agent_token_secret(
             self._sandbox(SandboxStatus.RUNNING, 'session-key')
@@ -542,7 +542,7 @@ class TestLiveStatusAppConversationService:
         from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
 
         self._use_real_jwt_service()
-        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        self.service.sandbox_service = Mock(supports_agent_token=True)
 
         before = await self.service._agent_token_secret(
             self._sandbox(SandboxStatus.RUNNING, 'key-before-resume')
@@ -562,7 +562,7 @@ class TestLiveStatusAppConversationService:
     @pytest.mark.asyncio
     async def test_agent_token_secret_is_empty_for_a_sandbox_without_an_owner(self):
         self._use_real_jwt_service()
-        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        self.service.sandbox_service = Mock(supports_agent_token=True)
         sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
         sandbox.created_by_user_id = None
 
@@ -573,7 +573,7 @@ class TestLiveStatusAppConversationService:
         self,
     ):
         self._use_real_jwt_service()
-        self.service.sandbox_service = Mock(spec=RemoteSandboxService)
+        self.service.sandbox_service = Mock(supports_agent_token=True)
 
         assert (
             await self.service._agent_token_secret(
