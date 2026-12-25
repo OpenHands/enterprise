@@ -186,9 +186,9 @@ async def test_resume_waits_for_capture_enqueue_and_requires_release(
         remote._send_runtime_api_request.assert_not_awaited()
         await resume_session.rollback()
 
-        capture = await candidate.session.get(handoff.DeleteCapture, candidate.id)
+        capture = await handoff.get_delete(candidate.session, candidate.id)
         capture.released = True
-        capture.status = handoff.STAGED
+        capture.status = handoff.PUBLISHED
         await candidate.session.commit()
         remote._get_runtime.return_value = {'status': 'running'}
         assert (

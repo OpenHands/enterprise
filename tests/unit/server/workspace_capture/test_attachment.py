@@ -113,7 +113,7 @@ async def test_grouping_skips_pending_and_selected_sandboxes(
     assert await handoff.enqueue(session, service.sandbox_service, _info(candidate))
     monkeypatch.setenv(GRANTS_ENV, '{}')
     assert await handoff.available_for_grouping(session, candidates) == [other]
-    row = await session.get(handoff.DeleteCapture, candidate.id)
+    row = await handoff.get_delete(session, candidate.id)
     row.released = True
     await session.flush()
     assert await handoff.available_for_grouping(session, candidates) == candidates
@@ -170,7 +170,7 @@ async def test_attach_holds_sandbox_lock_until_reservation_is_committed(
             assert not await handoff.has_handoff(
                 candidate.session, info.id, info.sandbox_id
             )
-            assert await candidate.session.get(handoff.DeleteCapture, info.id) is None
+            assert await handoff.get_delete(candidate.session, info.id) is None
             service.sandbox_service.wait_for_sandbox_running.assert_not_awaited()
 
 
@@ -185,7 +185,7 @@ async def test_attach_refused_until_capture_releases_sandbox(
     info = _info(candidate)
     service, task = make_launch(session)
     assert await handoff.enqueue(session, service.sandbox_service, info)
-    capture = await session.get(handoff.DeleteCapture, info.id)
+    capture = await handoff.get_delete(session, info.id)
     capture.status = capture_status
     await session.commit()
     if grants == '{}':

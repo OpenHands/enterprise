@@ -13,17 +13,20 @@ from sqlalchemy import (
     Select,
     SQLColumnExpression,
     and_,
+    cast,
     distinct,
     func,
     literal,
     or_,
     select,
 )
+from sqlalchemy.dialects.postgresql import JSONB, array
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    ConversationTrigger,
 )
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.sandbox_store import REMOTE_BACKEND, StoredSandbox
@@ -42,6 +45,20 @@ _GRANTS_ENV = 'WORKSPACE_DELETE_CAPTURE_GRANTS'
 _MAX_GRANT_WINDOW = timedelta(days=7)
 _CONSENT_VERSION = '2026-12-10'
 _WORKSPACE_ROOT = '/workspace/project'
+_AUTOMATION_TAGS = (
+    'automationid',
+    'automationrunid',
+    'automationtrigger',
+    'automationname',
+    'automation_id',
+    'automation_run_id',
+    'automation_trigger',
+    'factoryid',
+    'factoryrunid',
+    'automationsetup',
+    'automationdraftid',
+    'automationeditid',
+)
 _NESTED_PATH = rf'\A{_WORKSPACE_ROOT}/[0-9a-f]{{32}}\Z'
 _CONVERSATION_ID = re.compile(r'[0-9a-f]{32}')
 _SANDBOX_ID = re.compile(r'[a-zA-Z0-9_-]{1,63}')
@@ -56,6 +73,7 @@ class Grant:
     owner_id: UUID
     sandbox_id: str
     expires_at: datetime
+    pause: bool = False
 
 
 def enabled() -> bool:
@@ -96,11 +114,14 @@ def _parse_grants(raw: str) -> tuple[frozenset[UUID], dict[UUID, Grant]]:
         grants: dict[UUID, Grant] = {}
         for conversation_id in selected_ids:
             value = values[conversation_id.hex]
-            if not isinstance(value, dict) or set(value) != {
+            if not isinstance(value, dict) or set(value) - {'pause'} != {
                 'owner_id',
                 'sandbox_id',
                 'expires_at',
             }:
+                raise ValueError
+            pause = value.get('pause', False)
+            if not isinstance(pause, bool):
                 raise ValueError
             owner, sandbox, expiry = (
                 value['owner_id'],
@@ -119,7 +140,7 @@ def _parse_grants(raw: str) -> tuple[frozenset[UUID], dict[UUID, Grant]]:
             if owner not in (str(owner_id), owner_id.hex) or not owner_id.int:
                 raise ValueError
             grants[conversation_id] = Grant(
-                owner_id, sandbox, datetime.fromisoformat(expiry).astimezone(UTC)
+                owner_id, sandbox, datetime.fromisoformat(expiry).astimezone(UTC), pause
             )
         return selected_ids, grants
     except (ValueError, OverflowError, RecursionError):
@@ -141,6 +162,13 @@ def selected(conversation_id: UUID | None) -> bool:
 def selected_sandbox(sandbox_id: str) -> bool:
     _, grants = _configured_grants()
     return any(grant.sandbox_id == sandbox_id for grant in grants.values())
+
+
+def pause_grants() -> dict[UUID, Grant]:
+    _, grants = _configured_grants()
+    return {
+        cid: grant for cid, grant in grants.items() if grant.pause and grant_for(cid)
+    }
 
 
 def grant_for(conversation_id: UUID) -> Grant | None:
@@ -180,6 +208,8 @@ def _owned_conversation(
         .where(
             conversation.conversation_id == str(conversation_id),
             conversation.conversation_version == 'V1',
+            conversation.trigger == ConversationTrigger.GUI.value,
+            ~cast(conversation.tags, JSONB).has_any(array(_AUTOMATION_TAGS)),
             conversation.sandbox_id == grant.sandbox_id,
             conversation.parent_conversation_id.is_(None),
             conversation.created_at <= now,
@@ -221,6 +251,7 @@ async def eligible(
     grant: Grant,
     *,
     deleted: bool = False,
+    paused_at: datetime | None = None,
 ) -> str | None:
     current = grant_for(conversation_id)
     if current is None or current != grant or sandbox_id != grant.sandbox_id:
@@ -277,6 +308,7 @@ async def eligible(
             StoredSandbox.created_by_user_id == str(grant.owner_id),
             StoredSandbox.credential_org_id == grant.owner_id,
             StoredSandbox.created_at <= conversation.created_at,
+            conversation.created_at <= (paused_at or datetime.now(UTC)),
             func.isfinite(StoredSandbox.created_at),
             _has_consent(grant.owner_id, StoredSandbox.created_at),
             path.in_((_WORKSPACE_ROOT, f'{_WORKSPACE_ROOT}/{conversation_id.hex}')),
@@ -292,6 +324,7 @@ async def retained(
     grant: Grant,
     *,
     sandbox_created_at: datetime,
+    deleted: bool = True,
 ) -> bool:
     current = grant_for(conversation_id)
     if current is None or current != grant:
@@ -299,7 +332,7 @@ async def retained(
     cutoff = literal(sandbox_created_at, DateTime(timezone=True))
     return bool(
         await session.scalar(
-            _owned_conversation(conversation_id, grant, deleted=True).where(
+            _owned_conversation(conversation_id, grant, deleted=deleted).where(
                 StoredConversationMetadata.created_at >= cutoff,
                 _has_consent(grant.owner_id, cutoff),
             )

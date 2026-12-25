@@ -1,5 +1,6 @@
 import base64
 import ssl
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -74,6 +75,24 @@ def test_does_not_dispatch_while_a_job_is_active(dispatcher):
 
     dispatcher.inbox.list_page.assert_not_called()
     dispatcher.jobs.start.assert_not_called()
+
+
+def test_pause_dispatch_requires_explicit_grant(dispatcher):
+    capture = dispatcher.capture
+    paused = capture.requested_at
+    key = Capture.key_for(
+        capture.conversation_id, capture.sandbox_id, capture.runtime_id, paused
+    )
+    checkpoint = replace(capture, paused_at=paused, key=key)
+    dispatcher.inbox.list_page.return_value = ([key], None)
+    dispatcher.inbox.get.return_value = (checkpoint, 7)
+    dispatcher.grant.return_value.pause = False
+    dispatcher.controller.poll()
+    dispatcher.jobs.prepare.assert_not_called()
+    dispatcher.grant.return_value.pause = True
+    dispatcher.controller.poll()
+    dispatcher.jobs.prepare.assert_called_once_with(checkpoint)
+    dispatcher.jobs.start.assert_called_once_with(sentinel.job)
 
 
 def test_checks_for_active_jobs_again_before_starting(dispatcher):

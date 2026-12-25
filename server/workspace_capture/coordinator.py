@@ -83,6 +83,7 @@ def _authorized(capture: Capture, now: datetime) -> bool:
     grant = policy.grant_for(capture.conversation_id)
     return (
         grant is not None
+        and (capture.paused_at is None or grant.pause)
         and grant.expires_at == capture.expires_at
         and grant.sandbox_id == capture.sandbox_id
     )

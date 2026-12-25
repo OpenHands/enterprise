@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 from uuid import UUID
@@ -449,3 +450,36 @@ def test_active_jobs_count_pending_and_terminating(jobs):
 def test_reject_mutable_image():
     with k8s.ApiClient() as client, pytest.raises(ValueError, match='pinned'):
         SourceJobs(client, 'ghcr.io/openhands/enterprise-server:latest')
+
+
+@pytest.fixture
+def checkpoint(capture):
+    paused = capture.requested_at
+    return replace(
+        capture,
+        paused_at=paused,
+        key=Capture.key_for(
+            capture.conversation_id, capture.sandbox_id, capture.runtime_id, paused
+        ),
+    )
+
+
+def test_pause_requires_detached_runtime_pod(jobs, checkpoint, claim):
+    pods = jobs._core.list_namespaced_pod.return_value
+    pods.items = [_runtime_pod('sysbox-one')]
+    assert jobs.prepare(checkpoint) is None
+    pods.items = []
+    assert jobs.prepare(checkpoint) is not None
+
+
+def test_pause_requires_snapshot_from_current_pause(jobs, checkpoint, snapshot):
+    assert jobs.prepare(checkpoint) is None
+    for stamp in (
+        'invalid',
+        checkpoint.paused_at.replace(tzinfo=None).isoformat(),
+        (checkpoint.paused_at - timedelta(seconds=1)).isoformat(),
+    ):
+        snapshot['status']['creationTime'] = stamp
+        assert jobs.prepare(checkpoint) is None
+    snapshot['status']['creationTime'] = checkpoint.paused_at.isoformat()
+    assert jobs.prepare(checkpoint) is not None

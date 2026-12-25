@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
@@ -24,14 +25,15 @@ from openhands.app_server.app_conversation.sql_app_conversation_start_task_servi
 from openhands.app_server.errors import SandboxDeleteRetryError
 from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
 from openhands.app_server.sandbox.sandbox_models import SandboxStatus
+from openhands.app_server.sandbox.sandbox_service import SandboxResumeOutcome
 from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from server.utils.saas_app_conversation_info_injector import (
     SaasSQLAppConversationInfoService,
 )
-from server.workspace_capture import handoff, worker
+from server.workspace_capture import handoff, policy, worker
 from server.workspace_capture.contract import SOURCE_WINDOW
-from server.workspace_capture.handoff import DeleteCapture
+from server.workspace_capture.handoff import WorkspaceCapture
 from server.workspace_capture.inbox import Inbox
 from server.workspace_capture.objects import RawStore
 from storage.stored_conversation_metadata import StoredConversationMetadata
@@ -54,6 +56,7 @@ def remote(candidate: Candidate):
             'session_id': candidate.sandbox.id,
             'runtime_id': RUNTIME_ID,
             'status': 'running',
+            'use_fuse_mount': False,
             'url': 'https://agent.test',
             'session_api_key': 'test',
             'created_at': candidate.sandbox.created_at.isoformat(),
@@ -127,7 +130,7 @@ async def _delete(candidate, remote):
     remote.httpx_client.request.assert_not_awaited()
     assert not getattr(request.state, 'db_session_keep_open', False)
     assert await info.get_app_conversation_info(candidate.id) is None
-    row = await session.get(DeleteCapture, candidate.id)
+    row = await handoff.get_delete(session, candidate.id)
     assert row.status == handoff.WAITING
     return row
 
@@ -148,7 +151,7 @@ async def test_task_write_failure_rolls_back_delete_and_handoff(
     update.assert_awaited_once_with(cid)
     await candidate.session.commit()
     async with async_session_maker() as other:
-        assert await other.get(DeleteCapture, cid) is None
+        assert await handoff.get_delete(other, cid) is None
         assert (
             await other.get(StoredConversationMetadata, str(cid))
         ).deleted_at is None
@@ -182,10 +185,10 @@ async def test_transactional_route_and_retry_after_disconnect(
     with pytest.raises(TimeoutError):
         await processor.advance(row, remote)
     async with async_session_maker() as other:
-        saved = await other.get(DeleteCapture, candidate.id)
-        assert saved.status == handoff.STAGED and saved.released
-        assert await other.get(type(candidate.sandbox), row.sandbox_id) is None
-        assert not await handoff.needs_source(other, row.sandbox_id)
+        saved = await handoff.get_delete(other, candidate.id)
+        assert saved.status == handoff.STAGED and not saved.released
+        assert await other.get(type(candidate.sandbox), row.sandbox_id) is not None
+        assert await handoff.needs_source(other, row.sandbox_id)
     processor.store.publish.side_effect = None
     await processor.advance(row, remote)
     assert row.status == handoff.PUBLISHED
@@ -206,7 +209,7 @@ async def test_erasure_remembers_pinned_generation_after_restart(
     await candidate.session.commit()
     monkeypatch.setenv(GRANTS_ENV, '{}')
     async with async_session_maker() as other:
-        saved = await other.get(DeleteCapture, row.conversation_id)
+        saved = await handoff.get_delete(other, row.conversation_id)
         remote.db_session = other
         assert saved.archive_receipt['archive_generation'] == '57'
         await processor.advance(saved, remote)
@@ -253,11 +256,11 @@ async def test_rollback_and_unapproved_actor(candidate, remote, async_session_ma
     remote.user_context = actor
     assert await handoff.enqueue(session, remote, info)
     assert await handoff.enqueue(session, remote, info)
-    assert len((await session.scalars(select(DeleteCapture))).all()) == 1
+    assert len((await session.scalars(select(WorkspaceCapture))).all()) == 1
     async with async_session_maker() as other:
         assert await worker.claim(other) is None
     await session.rollback()
-    assert await session.get(DeleteCapture, info.id) is None
+    assert await handoff.get_delete(session, info.id) is None
     assert not await handoff.needs_source(session, info.sandbox_id)
 
 
@@ -282,12 +285,12 @@ async def test_revoke_cancels_and_cleans_inflight_upload(
     processor.store.erase.assert_called_once_with(capture, None)
     await processor.advance(row, remote)
     await candidate.session.commit()
-    assert await candidate.session.get(DeleteCapture, candidate.id) is None
+    assert await handoff.get_delete(candidate.session, candidate.id) is None
     assert processor.store.erase.call_count == 2
     processor.store.publish.assert_not_called()
 
 
-async def test_expired_source_releases_with_observable_failure_and_recovers_late_upload(
+async def test_expired_source_stays_protected_and_recovers_late_upload(
     candidate, remote, processor, caplog
 ):
     row = await _delete(candidate, remote)
@@ -324,7 +327,7 @@ async def test_removing_grants_drains_before_source_lookup(
     monkeypatch.delenv(GRANTS_ENV)
     await processor.advance(row, remote)
     await candidate.session.commit()
-    assert await candidate.session.get(DeleteCapture, candidate.id) is None
+    assert await handoff.get_delete(candidate.session, candidate.id) is None
     assert [
         call.args[1]
         for call in remote.httpx_client.request.call_args_list
@@ -349,7 +352,7 @@ async def test_revoked_waiting_does_not_stop_replacement(
     )
     await processor.advance(row, remote)
     await candidate.session.commit()
-    assert await candidate.session.get(DeleteCapture, candidate.id) is None
+    assert await handoff.get_delete(candidate.session, candidate.id) is None
     assert await candidate.session.get(type(candidate.sandbox), row.sandbox_id)
     assert all(
         call.args[0] == 'GET' for call in remote.httpx_client.request.call_args_list
@@ -368,10 +371,10 @@ async def test_unknown_destination_keeps_ledger(
     with pytest.raises(ValueError, match='destination changed'):
         await processor.advance(row, remote)
     processor.store.erase.assert_not_called()
-    assert await candidate.session.get(DeleteCapture, candidate.id) is row
+    assert await handoff.get_delete(candidate.session, candidate.id) is row
 
 
-async def test_failed_source_teardown_is_bounded(
+async def test_acquisition_timeout_does_not_authorize_teardown(
     candidate, remote, processor, monkeypatch
 ):
     row = await _delete(candidate, remote)
@@ -382,18 +385,15 @@ async def test_failed_source_teardown_is_bounded(
     clock.now.return_value = row.requested_at + SOURCE_WINDOW + worker.UPLOAD_GRACE
     monkeypatch.setattr(worker, 'datetime', clock)
     await processor.advance(row, remote)
-    assert row.released and row.status == worker.FAILED
-    assert [
-        call.args[1]
-        for call in remote.httpx_client.request.call_args_list
-        if call.args[0] == 'POST'
-    ] == ['http://runtime.test/stop']
+    assert not row.released and row.status == worker.FAILED
+    assert await handoff.needs_source(candidate.session, row.sandbox_id)
+    remote.httpx_client.request.assert_not_awaited()
     processor.inbox.remove.assert_called_once_with(row.capture)
     processor.store.publish.assert_not_called()
 
 
 @pytest.mark.parametrize('operation', ['inbox', 'stage', 'destination'])
-async def test_lost_storage_cannot_hold_expired_sandbox(
+async def test_lost_storage_preserves_source_until_authorization_expires(
     candidate, remote, processor, monkeypatch, operation
 ):
     row = await _delete(candidate, remote)
@@ -411,9 +411,19 @@ async def test_lost_storage_cannot_hold_expired_sandbox(
         processor.store.staged.side_effect = TimeoutError
     with pytest.raises(ValueError if operation == 'destination' else TimeoutError):
         await processor.advance(row, remote)
+    assert not row.released
+    assert (
+        await candidate.session.get(type(candidate.sandbox), row.sandbox_id) is not None
+    )
+    assert await handoff.get_delete(candidate.session, row.conversation_id) is row
+    monkeypatch.setenv(GRANTS_ENV, '{}')
+    if operation == 'stage':
+        await processor.advance(row, remote)
+    else:
+        with pytest.raises(ValueError if operation == 'destination' else TimeoutError):
+            await processor.advance(row, remote)
     assert row.released
     assert await candidate.session.get(type(candidate.sandbox), row.sandbox_id) is None
-    assert await candidate.session.get(DeleteCapture, row.conversation_id) is row
 
 
 async def test_inbox_conflict_does_not_skip_erasure(
@@ -437,3 +447,281 @@ async def test_pause_mismatch_preserves_replacement_key(candidate, remote):
     with pytest.raises(SandboxDeleteRetryError, match='changed'):
         await remote.pause_sandbox(candidate.sandbox.id, expected_runtime_id='other')
     assert candidate.sandbox.session_api_key_hash == 'replacement-hash'
+
+
+@pytest.fixture
+def paused_runtime(candidate, remote, monkeypatch):
+    grant = candidate.grant
+    monkeypatch.setenv(
+        GRANTS_ENV,
+        json.dumps(
+            {
+                candidate.id.hex: {
+                    'owner_id': str(grant.owner_id),
+                    'sandbox_id': grant.sandbox_id,
+                    'expires_at': grant.expires_at.isoformat(),
+                    'pause': True,
+                }
+            }
+        ),
+    )
+    runtime = {
+        **remote.httpx_client.request.return_value.json(),
+        'status': 'paused',
+        'pod_status': 'not found',
+        'last_state_change': (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+    }
+    monkeypatch.setattr(
+        remote,
+        '_get_runtimes_batch',
+        AsyncMock(return_value={grant.sandbox_id: runtime}),
+    )
+    monkeypatch.setattr(remote, '_get_runtime', AsyncMock(return_value=runtime))
+    return runtime
+
+
+async def _paused(candidate, remote):
+    await worker.discover_pauses(remote, policy.pause_grants())
+    rows = (
+        await candidate.session.scalars(
+            select(WorkspaceCapture)
+            .where(WorkspaceCapture.paused_at.is_not(None))
+            .order_by(WorkspaceCapture.paused_at)
+        )
+    ).all()
+    return rows
+
+
+async def test_pause_opt_in_and_repeated_discovery(
+    candidate, remote, processor, paused_runtime, monkeypatch
+):
+    (row,) = await _paused(candidate, remote)
+    assert list(await _paused(candidate, remote)) == [row]
+    assert not await handoff.has_handoff(
+        candidate.session, candidate.id, candidate.sandbox.id
+    )
+    assert not await handoff.pending_release(candidate.session, candidate.sandbox.id)
+    assert not await handoff.needs_source(candidate.session, candidate.sandbox.id)
+    await processor.advance(row, remote)
+    processor.inbox.submit.assert_called_once_with(row.capture)
+    processor.store.staged.return_value = True
+    await processor.advance(row, remote)
+    assert row.status == handoff.PUBLISHED
+    assert await candidate.session.get(type(candidate.sandbox), row.sandbox_id)
+    remote.httpx_client.request.assert_not_awaited()
+    remote.httpx_client.post.assert_not_awaited()
+    paused_runtime['last_state_change'] = datetime.now(UTC).isoformat()
+    first, second = await _paused(candidate, remote)
+    assert first.key == row.key and second.key != row.key
+    monkeypatch.setenv(GRANTS_ENV, '{}')
+    await processor.advance(first, remote)
+    processor.store.erase.assert_called_once_with(first.capture, first.archive_receipt)
+    assert first.status == worker.SWEEP
+    remote.httpx_client.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'status': 'running'},
+        {'degraded': True},
+        {'pod_status': 'ready'},
+        {'pod_status': 'unknown'},
+        {'pod_status': None},
+        {'use_fuse_mount': True},
+        {'runtime_id': None},
+        {'runtime_id': 'invalid/id'},
+        {'session_id': 'another'},
+        {'last_state_change': None},
+        {'last_state_change': 'invalid'},
+        {'last_state_change': '2020-01-01T00:00:00+00:00'},
+        {'last_state_change': '2080-01-01T00:00:00+00:00'},
+    ],
+)
+async def test_invalid_or_unrelated_pause_is_ignored(
+    candidate, remote, paused_runtime, change
+):
+    paused_runtime.update(change)
+    assert not await _paused(candidate, remote)
+
+
+@pytest.mark.parametrize('inflight', [True, False])
+async def test_delete_joins_same_pause_only_after_publication(
+    candidate, remote, processor, paused_runtime, inflight
+):
+    (pause,) = await _paused(candidate, remote)
+    await processor.advance(pause, remote)
+    if inflight:
+        deletion = await _delete(candidate, remote)
+        await processor.advance(deletion, remote)
+        assert not deletion.released and deletion.status == handoff.WAITING
+        assert await handoff.needs_source(candidate.session, pause.sandbox_id)
+        remote.httpx_client.request.assert_not_awaited()
+    processor.store.staged.return_value = True
+    await processor.advance(pause, remote)
+    assert pause.status == handoff.PUBLISHED
+    if not inflight:
+        deletion = await _delete(candidate, remote)
+    processor.store.verified.return_value = True
+    await processor.advance(deletion, remote)
+    assert deletion.status == handoff.COVERED and deletion.released
+    processor.store.verified.assert_called_once_with(
+        pause.capture, pause.archive_receipt
+    )
+    processor.inbox.submit.assert_called_once_with(pause.capture)
+    processor.store.publish.assert_called_once_with(pause.capture)
+    assert [
+        c.args[1]
+        for c in remote.httpx_client.request.call_args_list
+        if c.args[0] == 'POST'
+    ] == ['http://runtime.test/stop']
+
+
+@pytest.mark.parametrize('reason', ['repaused', 'unverified'])
+async def test_delete_recaptures_changed_or_unverified_pause(
+    candidate, remote, processor, paused_runtime, reason
+):
+    (pause,) = await _paused(candidate, remote)
+    await processor.advance(pause, remote)
+    processor.store.staged.return_value = True
+    await processor.advance(pause, remote)
+    assert pause.status == handoff.PUBLISHED
+    if reason == 'repaused':
+        paused_runtime['last_state_change'] = datetime.now(UTC).isoformat()
+    processor.store.verified.return_value = False
+    deletion = await _delete(candidate, remote)
+    await processor.advance(deletion, remote)
+    assert deletion.status == handoff.COPYING and not deletion.released
+    assert processor.inbox.submit.call_count == 2
+    assert deletion.key != pause.key
+    assert processor.store.verified.call_count == int(reason == 'unverified')
+
+
+async def test_stalled_pause_leaves_room_for_delete_capture(
+    candidate, remote, processor, paused_runtime, monkeypatch
+):
+    (pause,) = await _paused(candidate, remote)
+    await processor.advance(pause, remote)
+    deletion = await _delete(candidate, remote)
+    await processor.advance(deletion, remote)
+    assert deletion.status == handoff.WAITING
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = deletion.requested_at + SOURCE_WINDOW - worker.UPLOAD_GRACE
+    monkeypatch.setattr(worker, 'datetime', clock)
+    await processor.advance(deletion, remote)
+    assert deletion.status == handoff.COPYING and not deletion.released
+    processor.inbox.submit.assert_called_with(deletion.capture)
+    assert await handoff.needs_source(candidate.session, deletion.sandbox_id)
+
+
+@pytest.mark.parametrize(
+    'change',
+    [
+        {'status': 'running'},
+        {'runtime_id': 'newruntime12'},
+        {'last_state_change': '2021-01-01T00:00:00+00:00'},
+    ],
+)
+async def test_discard_pause_on_source_change(
+    candidate, remote, processor, paused_runtime, change
+):
+    (pause,) = await _paused(candidate, remote)
+    await processor.advance(pause, remote)
+    paused_runtime.update(change)
+    processor.store.staged.return_value = True
+    await processor.advance(pause, remote)
+    assert pause.status == worker.SWEEP
+    processor.store.erase.assert_called_once_with(pause.capture, None)
+    processor.store.publish.assert_not_called()
+    remote.httpx_client.request.assert_not_awaited()
+
+
+async def test_delete_only_does_not_enable_pause(candidate):
+    assert not policy.pause_grants()
+
+
+async def test_resume_while_pause_upload_is_pending(
+    candidate, remote, processor, paused_runtime, monkeypatch
+):
+    (row,) = await _paused(candidate, remote)
+    await processor.advance(row, remote)
+    monkeypatch.setattr(remote, 'pause_old_sandboxes', AsyncMock(return_value=[]))
+    outcome = await remote.resume_sandbox_with_outcome(row.sandbox_id)
+    assert outcome == SandboxResumeOutcome.RESUMED
+    assert remote.httpx_client.request.call_args.args[:2] == (
+        'POST',
+        'http://runtime.test/resume',
+    )
+    assert row.status == handoff.COPYING and row.released
+    processor.store.publish.assert_not_called()
+    processor.inbox.submit.assert_called_once_with(row.capture)
+
+
+async def test_pause_retry_on_outage_and_discard_on_removal(
+    candidate, remote, processor, paused_runtime
+):
+    (row,) = await _paused(candidate, remote)
+    await processor.advance(row, remote)
+    paused_runtime['degraded'] = True
+    with pytest.raises(RuntimeError, match='Runtime status unavailable'):
+        await processor.advance(row, remote)
+    assert row.status == handoff.COPYING
+    processor.store.staged.assert_not_called()
+    paused_runtime.pop('degraded')
+    request = httpx.Request('GET', 'http://runtime.test')
+    remote._get_runtime.side_effect = [
+        httpx.HTTPStatusError(
+            'Lookup failed', request=request, response=httpx.Response(status)
+        )
+        for status in (503, 404)
+    ]
+    with pytest.raises(httpx.HTTPStatusError):
+        await processor.advance(row, remote)
+    assert row.status == handoff.COPYING
+    processor.store.erase.assert_not_called()
+    await processor.advance(row, remote)
+    assert row.status == worker.SWEEP
+    processor.store.erase.assert_called_once_with(row.capture, None)
+
+
+@pytest.mark.parametrize('change', ['resume', 'revoke'])
+async def test_change_during_stage_check_cancels_publication(
+    candidate, remote, processor, paused_runtime, monkeypatch, change
+):
+    (row,) = await _paused(candidate, remote)
+    await processor.advance(row, remote)
+
+    def stage_check(capture):
+        if change == 'resume':
+            paused_runtime['status'] = 'running'
+        else:
+            monkeypatch.setenv(GRANTS_ENV, '{}')
+        return True
+
+    processor.store.staged.side_effect = stage_check
+    await processor.advance(row, remote)
+    assert row.status == worker.SWEEP
+    processor.store.erase.assert_called_once_with(row.capture, None)
+    processor.store.publish.assert_not_called()
+
+
+async def test_resume_during_receipt_check_prevents_delete_release(
+    candidate, remote, processor, paused_runtime
+):
+    (pause,) = await _paused(candidate, remote)
+    await processor.advance(pause, remote)
+    processor.store.staged.return_value = True
+    await processor.advance(pause, remote)
+    deletion = await _delete(candidate, remote)
+
+    def verify(capture, receipt):
+        paused_runtime['status'] = 'running'
+        return True
+
+    processor.store.verified.side_effect = verify
+    await processor.advance(deletion, remote)
+    assert deletion.status == handoff.WAITING and not deletion.released
+    remote.httpx_client.request.assert_not_awaited()
+    await processor.advance(deletion, remote)
+    assert deletion.status == handoff.COPYING
+    processor.inbox.submit.assert_called_with(deletion.capture)

@@ -49,7 +49,9 @@ def _stats(values: Mapping[str, int | str]) -> _ArchiveStats:
 def _identity(capture: Capture) -> dict[str, str]:
     identity = capture.to_dict()
     identity['snapshot_key'] = identity.pop('key')
-    identity['storage_source'] = 'conversation_delete'
+    identity['storage_source'] = (
+        'sandbox_pause' if capture.paused_at is not None else 'conversation_delete'
+    )
     return identity
 
 
@@ -61,7 +63,8 @@ def _matches(blob: Blob | None, expected: Mapping[str, str]) -> bool:
 
 
 def _staging_name(capture: Capture) -> str:
-    return f'{destination().prefix}/staging/conversation-delete/{capture.key}/workspace.tar.gz'
+    kind = 'sandbox-pause' if capture.paused_at is not None else 'conversation-delete'
+    return f'{destination().prefix}/staging/{kind}/{capture.key}/workspace.tar.gz'
 
 
 def _record_name(capture: Capture) -> str:
@@ -159,6 +162,16 @@ class RawStore:
         _check_archive(staging, metadata)
         _stamp(metadata['captured_at'])
         return True
+
+    def verified(self, capture: Capture, receipt: dict[str, str]) -> bool:
+        completion = self._get(_record_name(capture))
+        if completion is None:
+            return False
+        try:
+            record = self._publication(capture, completion, completed=True)
+        except (KeyError, ValueError, NotFound, PreconditionFailed):
+            return False
+        return archive_receipt(record) == receipt
 
     def stage(
         self,
@@ -288,7 +301,12 @@ class RawStore:
             raise ValueError('Capture document failed verification')
 
     def _publication(
-        self, capture: Capture, marker: Blob, *, completed: bool
+        self,
+        capture: Capture,
+        marker: Blob,
+        *,
+        completed: bool,
+        repair_pointer: bool = False,
     ) -> dict[str, Any]:
         metadata = self._owned(marker, capture)
         archive_name = _archive_name(metadata['archive_sha256'])
@@ -310,9 +328,11 @@ class RawStore:
         document_metadata = {**archive_metadata, 'archive_generation': generation}
         if completed:
             self._check_document(marker, _encode(record), document_metadata)
-            self._check_document(
-                self._get(pointer_name), _encode(pointer), document_metadata
-            )
+            index = self._get(pointer_name)
+            if index is None and repair_pointer:
+                self._document(pointer_name, pointer, document_metadata)
+                index = self._get(pointer_name)
+            self._check_document(index, _encode(pointer), document_metadata)
         else:
             self._document(pointer_name, pointer, document_metadata)
             self._document(_record_name(capture), record, document_metadata)
@@ -351,7 +371,7 @@ class RawStore:
         source.update(
             {
                 key: metadata[key]
-                for key in ('input_kind', 'input_uid')
+                for key in ('input_kind', 'input_uid', 'paused_at')
                 if key in metadata
             }
         )
@@ -378,7 +398,11 @@ class RawStore:
         marker = completion if completion is not None else staging
         if marker is None:
             raise ValueError('Capture has not been staged')
-        record = self._publication(capture, marker, completed=completion is not None)
+        record = self._publication(
+            capture, marker, completed=completion is not None, repair_pointer=True
+        )
+        if completion is None and not self.verified(capture, archive_receipt(record)):
+            raise ValueError('Capture publication failed verification')
         if staging is not None:
             self._delete(staging)
         return record

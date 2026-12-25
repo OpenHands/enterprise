@@ -2,7 +2,7 @@ import hashlib
 import os
 import re
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 DESTINATION_ENV = 'WORKSPACE_DELETE_CAPTURE_DESTINATION'
@@ -40,17 +40,32 @@ class Capture:
     workspace_path: str
     requested_at: datetime
     expires_at: datetime
+    paused_at: datetime | None = None
 
     @staticmethod
-    def key_for(conversation_id: UUID, sandbox_id: str) -> str:
-        value = f'conversation-delete-v1:{sandbox_id}:{conversation_id.hex}'
+    def key_for(
+        conversation_id: UUID,
+        sandbox_id: str,
+        runtime_id: str | None = None,
+        paused_at: datetime | None = None,
+    ) -> str:
+        if paused_at is None:
+            value = f'conversation-delete-v1:{sandbox_id}:{conversation_id.hex}'
+        else:
+            if not runtime_id or paused_at.utcoffset() is None:
+                raise ValueError('Missing pause identity')
+            stamp = paused_at.astimezone(UTC).isoformat()
+            value = f'conversation-pause-v1:{sandbox_id}:{conversation_id.hex}:{runtime_id}:{stamp}'
         return hashlib.sha256(value.encode()).hexdigest()
 
     def __post_init__(self) -> None:
         if (
             not re.fullmatch(r'[a-z0-9]{8,40}', self.runtime_id)
             or not re.fullmatch(r'[a-zA-Z0-9_-]{1,63}', self.sandbox_id)
-            or self.key != self.key_for(self.conversation_id, self.sandbox_id)
+            or self.key
+            != self.key_for(
+                self.conversation_id, self.sandbox_id, self.runtime_id, self.paused_at
+            )
             or self.workspace_path
             not in (
                 '/workspace/project',
@@ -59,12 +74,18 @@ class Capture:
             or self.requested_at.tzinfo is None
             or self.expires_at.tzinfo is None
             or self.expires_at <= self.requested_at
+            or (self.paused_at is not None and self.paused_at > self.requested_at)
         ):
             raise ValueError('Invalid workspace capture')
 
     def to_dict(self) -> dict[str, str]:
+        data = asdict(self)
+        if self.paused_at is None:
+            del data['paused_at']
+        else:
+            data['paused_at'] = self.paused_at.astimezone(UTC).isoformat()
         return {
-            **asdict(self),
+            **data,
             'conversation_id': self.conversation_id.hex,
             'requested_at': self.requested_at.isoformat(),
             'expires_at': self.expires_at.isoformat(),
@@ -80,4 +101,7 @@ class Capture:
             workspace_path=data['workspace_path'],
             requested_at=datetime.fromisoformat(data['requested_at']),
             expires_at=datetime.fromisoformat(data['expires_at']),
+            paused_at=datetime.fromisoformat(data['paused_at'])
+            if 'paused_at' in data
+            else None,
         )
