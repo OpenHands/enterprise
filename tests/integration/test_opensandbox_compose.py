@@ -23,6 +23,7 @@ import httpx
 import pytest
 
 from openhands.app_server.config import get_global_config
+from openhands.app_server.sandbox.opensandbox_api import OpenSandboxApi
 from openhands.app_server.sandbox.opensandbox_sandbox_service import (
     OpenSandboxSandboxService,
 )
@@ -107,9 +108,7 @@ async def service(stack, async_session_maker):  # noqa: F811
             httpx_client=client,
             db_session=db_session,
             max_num_sandboxes=10,
-            api_domain=f'localhost:{stack.server_port}',
-            api_protocol='http',
-            api_key=API_KEY,
+            api=OpenSandboxApi(f'localhost:{stack.server_port}', 'http', API_KEY),
             sandbox_url_pattern=(
                 f'http://localhost:{stack.proxy_port}'
                 '/runtime/sandbox-{sandbox_id}/{port}'

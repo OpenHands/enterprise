@@ -2,8 +2,6 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from posixpath import dirname
@@ -12,12 +10,11 @@ from urllib.parse import urlsplit
 
 import base62
 from fastapi import Request
-from opensandbox import Sandbox, SandboxManager
-from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import SandboxApiException, SandboxException
+from opensandbox import Sandbox
+from opensandbox.exceptions import SandboxException
 from opensandbox.models.sandboxes import SandboxFilter, SandboxState
 from opensandbox.models.sandboxes import SandboxInfo as OpenSandboxInfo
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.agent_server_init import (
@@ -32,11 +29,19 @@ from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxServiceInjector,
     ProviderOutcome,
 )
+from openhands.app_server.sandbox.opensandbox_api import (
+    MANAGED_METADATA_KEY,
+    OpenSandboxApi,
+    is_busy,
+    is_not_found,
+)
 from openhands.app_server.sandbox.opensandbox_sandbox_spec_service import (
+    AGENT_SERVER_START_COMMAND,
     OpenSandboxRuntime,
     OpenSandboxSandboxSpecInfo,
     get_opensandbox_runtime,
 )
+from openhands.app_server.sandbox.opensandbox_templates import REBUILD_HINT
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -95,10 +100,7 @@ STATE_DIR = '/var/openhands'
 # A container runs as the image's user, who cannot create STATE_DIR.
 DOCKER_STATE_DIR = '/home/openhands/.agent-server'
 
-# Metadata keys that tag managed sandboxes, so that one with no row can be
-# found. Ownership itself lives in the sandbox table. Fast Sandbox stores
-# metadata as Kubernetes labels, so keys must be DNS labels.
-MANAGED_METADATA_KEY = 'oh-managed'
+# Ownership itself lives in the sandbox table.
 CREATED_BY_USER_ID_METADATA_KEY = 'oh-user-id'
 
 # What a sandbox gets when OpenSandbox starts it from an image. A template has
@@ -142,15 +144,6 @@ def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
     )
 
 
-def _is_not_found(exc: SandboxException) -> bool:
-    return isinstance(exc, SandboxApiException) and exc.status_code == 404
-
-
-def _is_busy(exc: SandboxException) -> bool:
-    """OpenSandbox answers 429 or 503 when no node can take the sandbox yet."""
-    return isinstance(exc, SandboxApiException) and exc.status_code in (429, 503)
-
-
 @dataclass
 class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
     """Sandbox service backed by OpenSandbox's Fast Sandbox runtime.
@@ -175,9 +168,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
     supports_agent_token: ClassVar[bool] = True
 
     sandbox_spec_service: SandboxSpecService
-    api_domain: str
-    api_protocol: str
-    api_key: str
+    api: OpenSandboxApi
     sandbox_url_pattern: str
     runtime: OpenSandboxRuntime
     timeout_seconds: int
@@ -190,28 +181,13 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
     sandbox_web_url: str | None = None
     permitted_cors_origins: list[str] = field(default_factory=list)
 
-    def _connection_config(self) -> ConnectionConfig:
-        return ConnectionConfig(
-            domain=self.api_domain,
-            protocol=self.api_protocol,
-            api_key=self.api_key,
-        )
-
-    @asynccontextmanager
-    async def _manager(self) -> AsyncIterator[SandboxManager]:
-        manager = await SandboxManager.create(self._connection_config())
-        try:
-            yield manager
-        finally:
-            await manager.close()
-
     async def _get_info(self, sandbox_id: str) -> OpenSandboxInfo | None:
         """OpenSandbox's info for a sandbox, or None when it has no such one."""
-        async with self._manager() as manager:
+        async with self.api.manager() as manager:
             try:
                 return await manager.get_sandbox_info(sandbox_id)
             except SandboxException as exc:
-                if _is_not_found(exc):
+                if is_not_found(exc):
                     return None
                 raise SandboxError(
                     f'Could not read sandbox {sandbox_id}: {exc}'
@@ -228,7 +204,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             )
         found: dict[str, OpenSandboxInfo] = {}
         page = 1
-        async with self._manager() as manager:
+        async with self.api.manager() as manager:
             while wanted_ids - found.keys():
                 try:
                     result = await manager.list_sandbox_infos(
@@ -314,6 +290,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             agent_profile_id=stored_sandbox.agent_profile_id,
             sandbox_permission_level=stored_sandbox.sandbox_permission_level,
             sandbox_spec_id=stored_sandbox.sandbox_spec_id,
+            sandbox_image=stored_sandbox.sandbox_image,
             status=status,
             session_api_key=session_api_key,
             exposed_urls=exposed_urls,
@@ -415,6 +392,16 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
                 profile_spec_fallback=self.egress_group_support is False,
             )
         )
+        if (
+            self.runtime == OpenSandboxRuntime.FAST_SANDBOX
+            and not sandbox_spec.template_id
+        ):
+            raise SandboxError(
+                f'Sandbox spec {sandbox_spec.id!r} has no template yet. Its build is '
+                'still running, or it failed. A super admin can see which on the '
+                'Sandbox Specs page.',
+                status_code=503,
+            )
         quota_reserved = await self._reserve_daily_sandbox_quota(user_id)
         try:
             return await self._start_from_template(
@@ -448,7 +435,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
                 sandbox = await self._create_at_provider(sandbox_spec, metadata)
                 break
             except SandboxException as exc:
-                if _is_busy(exc) and time.monotonic() < deadline:
+                if is_busy(exc) and time.monotonic() < deadline:
                     await asyncio.sleep(1)
                     continue
                 _logger.exception('Failed to create sandbox', stack_info=True)
@@ -468,6 +455,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
             sandbox_permission_level=permission_level,
             sandbox_spec_id=sandbox_spec.id,
+            sandbox_image=sandbox_spec.image,
             callback_key_hash=hash_callback_key(callback_key) if callback_key else None,
             session_api_key_hash=hash_session_api_key(session_api_key),
             session_api_key=SecretStr(session_api_key),
@@ -496,6 +484,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
             sandbox_permission_level=permission_level,
             sandbox_spec_id=sandbox_spec.id,
+            sandbox_image=sandbox_spec.image,
             status=SandboxStatus.RUNNING,
             session_api_key=session_api_key,
             exposed_urls=self._exposed_urls(
@@ -511,14 +500,17 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             'timeout': timedelta(seconds=self.timeout_seconds),
             'ready_timeout': timedelta(seconds=self.ready_timeout_seconds),
             'metadata': metadata,
-            'connection_config': self._connection_config(),
+            'connection_config': self.api.connection_config(),
             # The agent server's init state is the readiness signal.
             'skip_health_check': True,
         }
         if self.runtime == OpenSandboxRuntime.FAST_SANDBOX:
-            return await Sandbox.create_from_template(sandbox_spec.id, **options)
+            assert sandbox_spec.template_id
+            return await Sandbox.create_from_template(
+                sandbox_spec.template_id, **options
+            )
         return await Sandbox.create(
-            sandbox_spec.id,
+            sandbox_spec.image or sandbox_spec.id,
             entrypoint=['/bin/sh', '-c', self._start_command(sandbox_spec)],
             env={
                 'OH_DEFERRED_INIT': '1',
@@ -535,13 +527,12 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
         vscode_path = urlsplit(vscode_url).path.rstrip('/')
         return (
             f'export {VSCODE_BASE_PATH_VARIABLE}="{vscode_path}"; '
-            'exec /usr/local/bin/openhands-agent-server --host 0.0.0.0 '
-            f'--port {sandbox_spec.agent_server_port}'
+            f'{AGENT_SERVER_START_COMMAND}'
         )
 
     async def _kill_quietly(self, sandbox_id: str) -> None:
         try:
-            async with self._manager() as manager:
+            async with self.api.manager() as manager:
                 await manager.kill_sandbox(sandbox_id)
         except Exception:
             _logger.warning(f'Could not kill sandbox {sandbox_id} after a failed init')
@@ -573,7 +564,8 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             agent_server_url,
             body,
             self.jwt_service,
-            template=f'OpenSandbox template {sandbox_spec.id!r}',
+            template=f'The template of sandbox spec {sandbox_spec.id!r}',
+            rebuild_hint=REBUILD_HINT,
         )
 
     def _build_init_request(
@@ -665,11 +657,11 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
         deadline = time.monotonic() + self.resume_timeout_seconds
         while True:
             try:
-                async with self._manager() as manager:
+                async with self.api.manager() as manager:
                     await manager.resume_sandbox(sandbox_id)
                 break
             except SandboxException as exc:
-                if _is_busy(exc) and time.monotonic() < deadline:
+                if is_busy(exc) and time.monotonic() < deadline:
                     await asyncio.sleep(1)
                     continue
                 _logger.exception(
@@ -695,7 +687,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
         if state != SandboxState.RUNNING:
             return ProviderOutcome.SKIPPED
         try:
-            async with self._manager() as manager:
+            async with self.api.manager() as manager:
                 await manager.pause_sandbox(sandbox_id)
         except SandboxException:
             _logger.exception(f'Error pausing sandbox {sandbox_id}', stack_info=True)
@@ -705,10 +697,10 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
     async def _delete_at_provider(self, stored_sandbox: StoredSandbox) -> None:
         sandbox_id = stored_sandbox.id
         try:
-            async with self._manager() as manager:
+            async with self.api.manager() as manager:
                 await manager.kill_sandbox(sandbox_id)
         except SandboxException as exc:
-            if _is_not_found(exc):
+            if is_not_found(exc):
                 _logger.info(f'Sandbox {sandbox_id} already gone; removing row')
                 return
             _logger.exception(f'Error deleting sandbox {sandbox_id}', stack_info=True)
@@ -762,6 +754,14 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
             'OPENSANDBOX_RUNTIME.'
         ),
     )
+    template_publish: str = Field(
+        default_factory=lambda: os.getenv('OPENSANDBOX_TEMPLATE_PUBLISH', ''),
+        description=(
+            'Where OpenSandbox stores the templates the app builds: '
+            'oci://registry/repository, or s3://bucket/prefix. Defaults to '
+            'OPENSANDBOX_TEMPLATE_PUBLISH.'
+        ),
+    )
     timeout_seconds: int = Field(
         default=30 * 24 * 3600,
         description=(
@@ -792,6 +792,24 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
             'slot when starting one.'
         ),
     )
+
+    @model_validator(mode='after')
+    def _templates_have_a_place(self) -> 'OpenSandboxSandboxServiceInjector':
+        if (
+            self.runtime == OpenSandboxRuntime.FAST_SANDBOX
+            and not self.template_publish.startswith(('oci://', 's3://'))
+        ):
+            raise ValueError(
+                'OPENSANDBOX_TEMPLATE_PUBLISH must be oci://registry/repository or '
+                's3://bucket/prefix'
+            )
+        return self
+
+    @property
+    def api(self) -> OpenSandboxApi:
+        return OpenSandboxApi(
+            domain=self.api_domain, protocol=self.api_protocol, key=self.api_key
+        )
 
     def internal_sandbox_url(self, url: str) -> str | None:
         return replace_url_origin(
@@ -828,9 +846,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
                 user_context=user_context,
                 httpx_client=httpx_client,
                 db_session=db_session,
-                api_domain=self.api_domain,
-                api_protocol=self.api_protocol,
-                api_key=self.api_key,
+                api=self.api,
                 sandbox_url_pattern=self.sandbox_url_pattern,
                 runtime=self.runtime,
                 timeout_seconds=self.timeout_seconds,

@@ -4,6 +4,7 @@ from procrastinate import App, PsycopgConnector
 from pydantic import BaseModel, Field
 
 from openhands.app_server.sandbox.lifecycle.tasks import lifecycle
+from openhands.app_server.sandbox.opensandbox_templates import opensandbox_templates
 from openhands.app_server.worker.housekeeping import housekeeping
 from openhands.app_server.worker.scheduled_jobs import ScheduledJobsConfig
 
@@ -31,6 +32,7 @@ class WorkerConfig(BaseModel):
 app = App(connector=PsycopgConnector())
 app.add_tasks_from(housekeeping, namespace='worker')
 app.add_tasks_from(lifecycle, namespace='sandbox_lifecycle')
+app.add_tasks_from(opensandbox_templates, namespace='opensandbox_templates')
 
 # Only the queues this app's tasks use, so the worker never takes a job it has
 # no task for and fails it with TaskNotFound.
