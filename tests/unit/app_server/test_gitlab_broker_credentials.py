@@ -1048,7 +1048,7 @@ def _restore_service(reissue):
     service.jwt_service = Mock()
     service.user_context = Mock(spec=UserContext)
     service._reissue_gitlab_relay_lease_after_resume = reissue
-    service._agent_token_secret = Mock(return_value={})
+    service._agent_token_secret = AsyncMock(return_value={})
     service._sandbox_git_provider_ids = AsyncMock(return_value=[])
     service._configure_git_credential_helpers = AsyncMock(return_value=set())
     service._configure_azure_devops_git_credentials = AsyncMock()
