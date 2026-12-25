@@ -28,6 +28,7 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
+from dotenv import dotenv_values
 from e2b import AsyncTemplate, wait_for_port
 from e2b.template.main import TemplateFinal
 
@@ -39,12 +40,6 @@ AGENT_SERVER_PORT = 8000
 def default_image() -> str:
     """The published agent-server image matching the installed SDK."""
     return f'{DEFAULT_IMAGE_REPOSITORY}:{version("openhands-agent-server")}-python'
-
-
-def read_init_env(path: Path) -> dict[str, str]:
-    """The settings in the app server's output, one NAME=value per line."""
-    lines = filter(None, path.read_text().splitlines())
-    return dict(line.split('=', 1) for line in lines)
 
 
 def build_template(image: str, init_env: dict[str, str]) -> TemplateFinal:
@@ -95,7 +90,7 @@ async def main() -> int:
     args = parser.parse_args()
 
     image = args.image or default_image()
-    init_env = read_init_env(args.init_env)
+    init_env = dotenv_values(args.init_env, interpolate=False)
 
     print(f'Building template {args.name!r} from {image}')
     info = await AsyncTemplate.build(
