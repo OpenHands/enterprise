@@ -566,6 +566,9 @@ class SandboxService(ABC):
 
 
 class SandboxServiceInjector(DiscriminatedUnionMixin, Injector[SandboxService], ABC):
+    # Its ``StoredSandbox.backend``. None when its sandboxes have no rows.
+    backend: ClassVar[str | None] = None
+
     # The specs of a provider that is not the active one. The active provider
     # uses the specs the deployment configures.
     _sandbox_spec: SandboxSpecServiceInjector | None = PrivateAttr(default=None)

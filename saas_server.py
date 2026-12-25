@@ -112,6 +112,9 @@ from server.routes.proxy_allowlist_admin import (  # noqa: E402
 from server.routes.quota import quota_admin_router, quota_router  # noqa: E402
 from server.routes.readiness import readiness_router  # noqa: E402
 from server.routes.saml import saml_router  # noqa: E402
+from server.routes.sandbox_providers import (  # noqa: E402
+    sandbox_provider_admin_router,
+)
 from server.routes.service import service_router  # noqa: E402
 from server.routes.service_accounts import service_accounts_router  # noqa: E402
 from server.routes.super_admins import (  # noqa: E402
@@ -299,7 +302,10 @@ base_app.include_router(
 )  # Add routes for the proxy allowlist CRUD (super-admin-only)
 base_app.include_router(
     warm_runtime_admin_router
-)  # Add routes for runtime-api warm runtime configs CRUD (super-admin-only)
+)  # Add routes for sandbox specs CRUD (super-admin-only)
+base_app.include_router(
+    sandbox_provider_admin_router
+)  # Which sandbox providers the deployment has (super-admin-only)
 base_app.include_router(
     org_sandbox_access_router
 )  # Which granted sandbox specs an org allows, and its default (OHE-4441)

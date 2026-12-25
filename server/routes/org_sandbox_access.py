@@ -23,12 +23,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openhands.app_server.config import depends_sandbox_spec_service
+from openhands.app_server.config import (
+    depends_sandbox_spec_service,
+    get_global_config,
+)
 from openhands.app_server.sandbox.sandbox_spec_models import (
     DEPLOYMENT_AGENT_SERVER_POLICY_KEY,
     SandboxSpecInfo,
 )
 from openhands.app_server.sandbox.sandbox_spec_service import SandboxSpecService
+from openhands.app_server.sandbox.sandbox_store import OPENSANDBOX_BACKEND
 from openhands.app_server.sandbox.scoped_sandbox_spec_service import (
     ScopedSandboxSpecService,
 )
@@ -43,6 +47,7 @@ from server.services.audit_service import (
     record_audit_event,
 )
 from server.services.feature_flag_service import feature_flag_service
+from server.services.opensandbox_spec_admin_service import get_opensandbox_spec_admin
 from server.services.warm_runtime_admin_service import (
     WarmRuntimeAdminError,
     warm_runtime_admin_service,
@@ -161,13 +166,18 @@ def _cpu_and_memory(config: dict[str, Any]) -> tuple[str | None, str | None]:
 
 
 async def _resources_by_name() -> dict[str, tuple[str | None, str | None]]:
-    """CPU and memory per spec, where runtime-api reports them.
+    """CPU and memory per spec, where runtime-api or OpenSandbox has them.
 
-    Compose and other backends without runtime-api have none; the page then
-    shows names only.
+    Compose and other backends have none; the page then shows names only.
     """
+    active = get_global_config().sandbox
+    opensandbox = (
+        get_opensandbox_spec_admin(a_session_maker)
+        if active and active.backend == OPENSANDBOX_BACKEND
+        else None
+    )
     try:
-        configs = await warm_runtime_admin_service.list_configs()
+        configs = await (opensandbox or warm_runtime_admin_service).list_configs()
     except WarmRuntimeAdminError:
         return {}
     return {
