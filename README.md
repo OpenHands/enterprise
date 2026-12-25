@@ -70,6 +70,8 @@ Open <http://localhost:9043>; the first visit creates the admin account, then ad
 
 For managed per-user usage and budgets, opt in to the [LiteLLM Compose overlay](docs/compose-litellm.md). The guide covers existing-user migration and notes from an existing-account Okta sign-in test.
 
+To try the OpenSandbox integration, add the [OpenSandbox Compose overlay](docs/compose-opensandbox.md). It runs sandboxes as containers, not as microVMs.
+
 To test your local changes, build `app` and `worker` from your checkout instead of pulling the release image:
 
 ```bash

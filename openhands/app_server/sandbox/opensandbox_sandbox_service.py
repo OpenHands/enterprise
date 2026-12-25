@@ -92,6 +92,8 @@ _logger = logging.getLogger(__name__)
 # The agent server keeps conversations and bash events here, outside the
 # workspace the agent may serve on the app ports (OHE-3812).
 STATE_DIR = '/var/openhands'
+# A container runs as the image's user, who cannot create STATE_DIR.
+DOCKER_STATE_DIR = '/home/openhands/.agent-server'
 
 # Metadata keys that tag managed sandboxes, so that one with no row can be
 # found. Ownership itself lives in the sandbox table. Fast Sandbox stores
@@ -586,11 +588,14 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
         workspace_dir = dirname(working_dir)
         if workspace_dir in ('', '/'):
             workspace_dir = working_dir
+        state_dir = (
+            DOCKER_STATE_DIR if self.runtime == OpenSandboxRuntime.DOCKER else STATE_DIR
+        )
         body: dict[str, Any] = {
             'session_api_keys': [session_api_key],
             'secret_key': base62.encodebytes(os.urandom(32)),
-            'conversations_path': f'{STATE_DIR}/conversations',
-            'bash_events_dir': f'{STATE_DIR}/bash_events',
+            'conversations_path': f'{state_dir}/conversations',
+            'bash_events_dir': f'{state_dir}/bash_events',
             'conversation_worktree_root': f'{workspace_dir}/worktrees',
             'env': {
                 WORKER_1: str(WORKER_1_PORT),

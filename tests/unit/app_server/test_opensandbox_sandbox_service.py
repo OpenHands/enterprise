@@ -16,16 +16,23 @@ from opensandbox.models.sandboxes import SandboxState
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from openhands.app_server.config import get_global_config
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import opensandbox_sandbox_service, session_auth
+from openhands.app_server.sandbox.docker_sandbox_spec_service import (
+    DockerSandboxSpecServiceInjector,
+)
 from openhands.app_server.sandbox.managed_sandbox_service import ProviderOutcome
 from openhands.app_server.sandbox.opensandbox_sandbox_service import (
     CREATED_BY_USER_ID_METADATA_KEY,
     MANAGED_METADATA_KEY,
     OpenSandboxSandboxService,
+    OpenSandboxSandboxServiceInjector,
 )
 from openhands.app_server.sandbox.opensandbox_sandbox_spec_service import (
+    OpenSandboxRuntime,
     OpenSandboxSandboxSpecInfo,
+    OpenSandboxSandboxSpecServiceInjector,
 )
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
@@ -38,6 +45,7 @@ from openhands.app_server.sandbox.sandbox_models import (
     SandboxStatus,
 )
 from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
+from openhands.app_server.sandbox.sandbox_spec_service import get_agent_server_image
 from openhands.app_server.sandbox.sandbox_store import (
     OPENSANDBOX_BACKEND,
     StoredSandbox,
@@ -55,6 +63,7 @@ DOMAIN = 'sbx.example.com'
 WEB_URL = 'https://app.example.com'
 WEBHOOK_URL = 'http://app.internal:3000'
 SESSION_API_KEY = 'the-session-key'
+LOCAL_URL_PATTERN = 'http://localhost:9043/runtime/sandbox-{sandbox_id}/{port}'
 CREATED_AT = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -99,7 +108,9 @@ def _user_context(user_id: str | None = OWNER_ID) -> AsyncMock:
     return context
 
 
-def _service(db_session, httpx_client=None):
+def _service(
+    db_session, httpx_client=None, runtime=OpenSandboxRuntime.FAST_SANDBOX, **fields
+):
     spec = OpenSandboxSandboxSpecInfo(
         id=TEMPLATE,
         command=None,
@@ -114,7 +125,10 @@ def _service(db_session, httpx_client=None):
         api_domain='osb-server:80',
         api_protocol='http',
         api_key='osb-key',
-        sandbox_url_pattern=f'https://{{sandbox_id}}-{{port}}.{DOMAIN}',
+        sandbox_url_pattern=fields.get(
+            'sandbox_url_pattern', f'https://{{sandbox_id}}-{{port}}.{DOMAIN}'
+        ),
+        runtime=runtime,
         timeout_seconds=3600,
         ready_timeout_seconds=5,
         init_timeout_seconds=5,
@@ -272,6 +286,74 @@ class TestStartSandbox:
             await _service(db_session).start_sandbox()
 
         assert sdk.create_from_template.await_count == 1
+
+
+class TestDockerRuntime:
+    """The local trial mode: containers from an image, behind a path-based proxy."""
+
+    @pytest.fixture(autouse=True)
+    def global_config(self):
+        injector = OpenSandboxSandboxServiceInjector(
+            sandbox_url_pattern=LOCAL_URL_PATTERN, sandbox_internal_url='http://proxy'
+        )
+        config = SimpleNamespace(
+            sandbox_providers=[injector], jwt=get_global_config().jwt
+        )
+        with patch(
+            'openhands.app_server.config.get_global_config', return_value=config
+        ):
+            yield
+
+    @pytest.mark.asyncio
+    async def test_starts_a_container_that_accepts_only_this_app(
+        self, sdk, manager, db_session
+    ):
+        sdk.create = sdk.create_from_template
+        agent_server = FakeAgentServer()
+        service = _service(
+            db_session,
+            agent_server,
+            OpenSandboxRuntime.DOCKER,
+            sandbox_url_pattern=LOCAL_URL_PATTERN,
+        )
+
+        sandbox = await service.start_sandbox()
+
+        created = sdk.create.await_args.kwargs
+        assert created['env']['OH_DEFERRED_INIT'] == '1'
+        assert created['env']['OH_AUTH_PUBLIC_KEYS_0_KID']
+        # VS Code builds its URLs from the path the browser uses.
+        assert (
+            'OH_VSCODE_BASE_PATH="/runtime/sandbox-$OPENSANDBOX_ID/8001"'
+            in created['entrypoint'][-1]
+        )
+        # Browsers get the public address, and the app uses its own.
+        urls = {url.name: url.url for url in sandbox.exposed_urls}
+        assert urls[AGENT_SERVER] == LOCAL_URL_PATTERN.format(
+            sandbox_id=SANDBOX_ID, port=8000
+        )
+        url, body, _ = agent_server.posts[0]
+        assert url == f'http://proxy/runtime/sandbox-{SANDBOX_ID}/8000/api/init'
+        assert body['conversations_path'].startswith('/home/openhands/')
+
+    @pytest.mark.asyncio
+    async def test_the_spec_is_the_agent_server_image(self, monkeypatch):
+        monkeypatch.setenv('OPENSANDBOX_RUNTIME', 'docker')
+        monkeypatch.setenv('OPENSANDBOX_TEMPLATE_ID', TEMPLATE)
+        injector = OpenSandboxSandboxSpecServiceInjector()
+
+        assert [spec.id for spec in injector.specs] == [get_agent_server_image()]
+        with patch.object(
+            DockerSandboxSpecServiceInjector, 'pull_spec_if_missing', AsyncMock()
+        ) as pull:
+            await injector.prepare()
+        pull.assert_awaited_once_with(injector.specs[0])
+
+    def test_refuses_an_unknown_runtime(self, monkeypatch):
+        monkeypatch.setenv('OPENSANDBOX_RUNTIME', 'kata')
+
+        with pytest.raises(ValueError, match='kata'):
+            OpenSandboxSandboxServiceInjector()
 
 
 class TestReads:

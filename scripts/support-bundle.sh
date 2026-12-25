@@ -63,8 +63,15 @@ inspect_state() {
     '{"RestartCount":{{.RestartCount}},"MemoryLimitBytes":{{.HostConfig.Memory}},"State":{{json .State}}}' "$1"
 }
 
+# The sandbox containers. The app starts them outside of compose, itself or through OpenSandbox.
+list_sandboxes() {
+  for label in openhands.managed=true oh-managed=true; do
+    docker ps --all --filter "label=$label" --format "$1"
+  done
+}
+
 containers=$(compose "$@" ps --all --quiet 2>/dev/null)
-sandboxes=$(docker ps --all --quiet --filter label=openhands.managed=true)
+sandboxes=$(list_sandboxes '{{.ID}}')
 for id in $containers $sandboxes; do
   container=$(docker inspect --format '{{.Name}}' "$id" | sed 's#^/##')
   capture "state/$container.json" inspect_state "$id"
@@ -89,9 +96,8 @@ for service in $services; do
   capture "logs/$service.log" compose "$@" logs --no-color --timestamps --no-log-prefix "$service"
 done
 
-# The app starts sandbox containers outside of compose and labels them openhands.managed=true.
 echo "Collecting the sandbox logs..."
-for container in $(docker ps --all --filter label=openhands.managed=true --format '{{.Names}}'); do
+for container in $(list_sandboxes '{{.Names}}'); do
   capture "sandboxes/$container.log" docker logs --timestamps "$container"
 done
 

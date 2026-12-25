@@ -6,6 +6,7 @@ import pytest
 from openhands.app_server.sandbox.docker_sandbox_service import (
     DockerSandboxServiceInjector,
 )
+from openhands.app_server.sandbox.e2b_sandbox_service import E2BSandboxServiceInjector
 from openhands.app_server.utils.docker_utils import (
     replace_localhost_hostname_for_docker,
     sandbox_url_for_app_server,
@@ -383,7 +384,7 @@ class TestSandboxUrlForAppServer:
             )
 
     def test_other_sandbox_services_use_the_localhost_rewrite(self, mock_is_docker):
-        with _config(SimpleNamespace(internal_url='http://proxy')):
+        with _config(E2BSandboxServiceInjector()):
             assert (
                 sandbox_url_for_app_server('http://localhost:3000/x')
                 == 'http://host.docker.internal:3000/x'
