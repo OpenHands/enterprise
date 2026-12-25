@@ -306,11 +306,10 @@ runtime (1.3.1 or later, x86-64 nodes with KVM). Select it with
 | `OPENSANDBOX_PROTOCOL` | `http` (default) or `https`, for the lifecycle server |
 | `OPENSANDBOX_API_KEY` | **Required.** The lifecycle server's API key |
 | `OPENSANDBOX_TEMPLATE_ID` | **Required.** Template to start sandboxes from |
-| `OPENSANDBOX_SANDBOX_DOMAIN` | **Required.** Wildcard domain of the ingress gateway. A sandbox port is at `https://{sandbox_id}-{port}.{domain}` |
-| `OPENSANDBOX_SANDBOX_URL_SCHEME` | `https` (default) or `http`, for sandbox URLs |
-| `OPENSANDBOX_WEBHOOK_BASE_URL` | The app URL sandboxes post events to, when it is not `OH_WEB_URL` |
+| `OPENSANDBOX_SANDBOX_URL_PATTERN` | **Required.** URL of a sandbox port, such as `https://{sandbox_id}-{port}.sandboxes.example.com`. The wildcard domain points at the ingress gateway |
 
-The ingress gateway has to run with `--fast-sandbox-namespace`.
+The ingress gateway has to run with `--fast-sandbox-namespace`. Sandboxes post
+events to `OH_SANDBOX_WEB_URL`, or to `OH_WEB_URL` when that is not set.
 
 Build the template with the app's public key settings, from
 [Signed init](#signed-init):

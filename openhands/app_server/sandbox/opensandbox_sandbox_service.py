@@ -125,8 +125,8 @@ class OpenSandboxSandboxService(ManagedSandboxService):
     Pause captures memory and disk to the artifact store, and resume may land
     on another node.
 
-    Browsers reach a sandbox port at ``https://{sandbox_id}-{port}.{domain}``.
-    The OpenSandbox ingress gateway routes that host, so it must run with
+    Browsers and the app reach a sandbox port at ``sandbox_url_pattern``. The
+    OpenSandbox ingress gateway routes that host, so it must run with
     ``--fast-sandbox-namespace``. The agent server authenticates every request
     with the session API key.
     """
@@ -138,8 +138,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
     api_domain: str
     api_protocol: str
     api_key: str
-    sandbox_domain: str
-    sandbox_url_scheme: str
+    sandbox_url_pattern: str
     timeout_seconds: int
     ready_timeout_seconds: int
     init_timeout_seconds: int
@@ -147,7 +146,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
     resume_timeout_seconds: int
     jwt_service: JwtService
     web_url: str | None = None
-    webhook_base_url: str | None = None
+    sandbox_web_url: str | None = None
     permitted_cors_origins: list[str] = field(default_factory=list)
 
     def _connection_config(self) -> ConnectionConfig:
@@ -212,7 +211,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         return _as_opensandbox_spec(sandbox_spec)
 
     def _host_url(self, sandbox_id: str, port: int) -> str:
-        return f'{self.sandbox_url_scheme}://{sandbox_id}-{port}.{self.sandbox_domain}'
+        return self.sandbox_url_pattern.format(sandbox_id=sandbox_id, port=port)
 
     def _exposed_urls(
         self,
@@ -506,7 +505,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         if cors_origins:
             body['allow_cors_origins'] = list(dict.fromkeys(cors_origins))
 
-        webhook_base_url = self.webhook_base_url or self.web_url
+        webhook_base_url = (self.sandbox_web_url or self.web_url or '').rstrip('/')
         if webhook_base_url:
             body['webhooks'] = [{'base_url': f'{webhook_base_url}/api/v1/webhooks'}]
         return body
@@ -621,23 +620,12 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
         default_factory=lambda: os.getenv('OPENSANDBOX_API_KEY', ''),
         description='The lifecycle server API key. Defaults to OPENSANDBOX_API_KEY.',
     )
-    sandbox_domain: str = Field(
-        default_factory=lambda: os.getenv('OPENSANDBOX_SANDBOX_DOMAIN', ''),
+    sandbox_url_pattern: str = Field(
+        default_factory=lambda: os.getenv('OPENSANDBOX_SANDBOX_URL_PATTERN', ''),
         description=(
-            'The wildcard domain the ingress gateway serves sandbox ports under, '
-            'as {sandbox_id}-{port}.{domain}. Defaults to '
-            'OPENSANDBOX_SANDBOX_DOMAIN.'
-        ),
-    )
-    sandbox_url_scheme: str = Field(
-        default_factory=lambda: os.getenv('OPENSANDBOX_SANDBOX_URL_SCHEME', 'https'),
-        description='The scheme of sandbox URLs.',
-    )
-    webhook_base_url: str | None = Field(
-        default_factory=lambda: os.getenv('OPENSANDBOX_WEBHOOK_BASE_URL'),
-        description=(
-            'Base URL sandboxes post events to. Defaults to OH_WEB_URL. Set it '
-            'when sandboxes reach the app server at a different address.'
+            'The URL of a sandbox port, with {sandbox_id} and {port}. The ingress '
+            'gateway routes https://{sandbox_id}-{port}.<wildcard domain>. Defaults '
+            'to OPENSANDBOX_SANDBOX_URL_PATTERN.'
         ),
     )
     timeout_seconds: int = Field(
@@ -700,8 +688,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
                 api_domain=self.api_domain,
                 api_protocol=self.api_protocol,
                 api_key=self.api_key,
-                sandbox_domain=self.sandbox_domain,
-                sandbox_url_scheme=self.sandbox_url_scheme,
+                sandbox_url_pattern=self.sandbox_url_pattern,
                 timeout_seconds=self.timeout_seconds,
                 max_num_sandboxes=self.max_num_sandboxes,
                 ready_timeout_seconds=self.ready_timeout_seconds,
@@ -710,7 +697,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
                 resume_timeout_seconds=self.resume_timeout_seconds,
                 jwt_service=jwt_service,
                 web_url=config.web_url,
-                webhook_base_url=self.webhook_base_url,
+                sandbox_web_url=config.sandbox_web_url,
                 permitted_cors_origins=config.permitted_cors_origins,
                 lifecycle=self.lifecycle,
             )

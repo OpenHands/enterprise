@@ -110,8 +110,7 @@ def _service(db_session, httpx_client=None):
         api_domain='osb-server:80',
         api_protocol='http',
         api_key='osb-key',
-        sandbox_domain=DOMAIN,
-        sandbox_url_scheme='https',
+        sandbox_url_pattern=f'https://{{sandbox_id}}-{{port}}.{DOMAIN}',
         timeout_seconds=3600,
         ready_timeout_seconds=5,
         init_timeout_seconds=5,
@@ -119,7 +118,7 @@ def _service(db_session, httpx_client=None):
         resume_timeout_seconds=1,
         jwt_service=JwtService(keys=[EncryptionKey(key=SecretStr('app-secret'))]),
         web_url=WEB_URL,
-        webhook_base_url=WEBHOOK_URL,
+        sandbox_web_url=WEBHOOK_URL,
     )
 
 
