@@ -40,10 +40,11 @@ from openhands.app_server.sandbox.sandbox_store import (
     StoredSandbox,
     hash_session_api_key,
 )
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.utils.encryption_key import EncryptionKey
 
 TEMPLATE = 'tpl_1234'
-INIT_API_KEY = 'template-init-key'
 OWNER_ID = 'user-1'
 SANDBOX_ID = 'fsb-0b9e2d43-5d1c-4f43-9a4f-2f8b1c0a7e11'
 DOMAIN = 'sbx.example.com'
@@ -79,6 +80,9 @@ class FakeAgentServer:
         return _response(200, {'state': 'dormant'})
 
     async def post(self, url: str, **kwargs):
+        # The check that init needs a credential. Its body is not a valid init.
+        if kwargs['json'] == []:
+            return _response(401)
         self.posts.append((url, kwargs['json'], kwargs.get('headers') or {}))
         return _response(self.init_post_status, {'state': 'ready'})
 
@@ -91,12 +95,11 @@ def _user_context(user_id: str | None = OWNER_ID) -> AsyncMock:
     return context
 
 
-def _service(db_session, httpx_client=None, init_api_key: str | None = INIT_API_KEY):
+def _service(db_session, httpx_client=None):
     spec = OpenSandboxSandboxSpecInfo(
         id=TEMPLATE,
         command=None,
         working_dir='/workspace/project',
-        init_api_key=SecretStr(init_api_key) if init_api_key else None,
     )
     return OpenSandboxSandboxService(
         sandbox_spec_service=PresetSandboxSpecService(specs=[spec]),
@@ -114,6 +117,7 @@ def _service(db_session, httpx_client=None, init_api_key: str | None = INIT_API_
         init_timeout_seconds=5,
         init_poll_interval=0,
         resume_timeout_seconds=1,
+        jwt_service=JwtService(keys=[EncryptionKey(key=SecretStr('app-secret'))]),
         web_url=WEB_URL,
         webhook_base_url=WEBHOOK_URL,
     )
@@ -193,7 +197,7 @@ class TestStartSandbox:
 
         url, body, headers = agent_server.posts[0]
         assert url == f'https://{SANDBOX_ID}-8000.{DOMAIN}/api/init'
-        assert headers == {'X-Init-API-Key': INIT_API_KEY}
+        assert headers['Authorization'].startswith('Bearer ')
         assert body['session_api_keys'] == [sandbox.session_api_key]
         assert body['webhooks'] == [{'base_url': f'{WEBHOOK_URL}/api/v1/webhooks'}]
         assert body['allow_cors_origins'] == [WEB_URL]
@@ -206,16 +210,34 @@ class TestStartSandbox:
     async def test_kills_sandbox_when_init_fails(self, sdk, manager, db_session):
         service = _service(db_session, FakeAgentServer(init_post_status=401))
 
-        with pytest.raises(SandboxError, match='rejected the init API key'):
+        with pytest.raises(SandboxError, match=TEMPLATE):
             await service.start_sandbox()
 
         manager.kill_sandbox.assert_awaited_once_with(SANDBOX_ID)
 
     @pytest.mark.asyncio
-    async def test_needs_init_api_key(self, sdk, manager, db_session):
-        with pytest.raises(SandboxError, match='no init API key'):
-            await _service(db_session, init_api_key=None).start_sandbox()
-        sdk.create_from_template.assert_not_called()
+    async def test_waits_for_a_free_slot(self, sdk, manager, db_session):
+        sdk.create_from_template.side_effect = [
+            SandboxApiException('busy', status_code=429),
+            SimpleNamespace(id=SANDBOX_ID, close=AsyncMock()),
+        ]
+
+        with patch('asyncio.sleep', AsyncMock()):
+            sandbox = await _service(db_session).start_sandbox()
+
+        assert sandbox.id == SANDBOX_ID
+        assert sdk.create_from_template.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_other_create_errors_are_not_retried(self, sdk, manager, db_session):
+        sdk.create_from_template.side_effect = SandboxApiException(
+            'no such template', status_code=404
+        )
+
+        with pytest.raises(SandboxError, match='no such template'):
+            await _service(db_session).start_sandbox()
+
+        assert sdk.create_from_template.await_count == 1
 
 
 class TestReads:
@@ -226,6 +248,7 @@ class TestReads:
             (SandboxState.RUNNING, SandboxStatus.RUNNING),
             (SandboxState.PAUSED, SandboxStatus.PAUSED),
             (SandboxState.PENDING, SandboxStatus.STARTING),
+            ('Resuming', SandboxStatus.STARTING),
             (SandboxState.FAILED, SandboxStatus.ERROR),
             (SandboxState.TERMINATED, SandboxStatus.MISSING),
         ],

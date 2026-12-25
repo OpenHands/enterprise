@@ -211,8 +211,8 @@ no network policy: they only label the pod.
 
 ## Signed init
 
-The E2B and Kubernetes agent-sandbox backends start sandboxes from a template
-whose agent server is already running, with no user. The app claims one through
+The E2B, OpenSandbox and Kubernetes agent-sandbox backends start sandboxes from
+a template whose agent server is already running, with no user. The app claims one through
 `POST /api/init`, and signs a short-lived token for that call. The template
 holds only the app's public key, so nothing in it is secret.
 
@@ -292,6 +292,42 @@ filesystem and processes intact. It stays paused until `resume_sandbox` runs.
 The frontend calls it when the user opens the conversation or returns to its
 tab. A run still in progress at expiry stops until then, and a headless run
 has no user to resume it.
+
+## OpenSandbox backend
+
+`OpenSandboxSandboxService` runs each sandbox as a Firecracker microVM on
+[OpenSandbox](https://github.com/opensandbox-group/OpenSandbox)'s Fast Sandbox
+runtime (1.3.1 or later, x86-64 nodes with KVM). Select it with
+`RUNTIME=opensandbox`, which also selects `OpenSandboxSandboxSpecService`.
+
+| Variable | Purpose |
+| --- | --- |
+| `OPENSANDBOX_DOMAIN` | **Required.** Host and port of the OpenSandbox lifecycle server |
+| `OPENSANDBOX_PROTOCOL` | `http` (default) or `https`, for the lifecycle server |
+| `OPENSANDBOX_API_KEY` | **Required.** The lifecycle server's API key |
+| `OPENSANDBOX_TEMPLATE_ID` | **Required.** Template to start sandboxes from |
+| `OPENSANDBOX_SANDBOX_DOMAIN` | **Required.** Wildcard domain of the ingress gateway. A sandbox port is at `https://{sandbox_id}-{port}.{domain}` |
+| `OPENSANDBOX_SANDBOX_URL_SCHEME` | `https` (default) or `http`, for sandbox URLs |
+| `OPENSANDBOX_WEBHOOK_BASE_URL` | The app URL sandboxes post events to, when it is not `OH_WEB_URL` |
+
+The ingress gateway has to run with `--fast-sandbox-namespace`.
+
+Build the template with the app's public key settings, from
+[Signed init](#signed-init):
+
+```bash
+export OPENSANDBOX_DOMAIN=... OPENSANDBOX_API_KEY=...
+uv run scripts/opensandbox/build_template.py --init-env init.env \
+  --publish oci://registry/repository
+```
+
+A template can't be changed, and every build gets a new id. Give the app the
+`OPENSANDBOX_TEMPLATE_ID` the script prints.
+
+A pause saves the VM's memory and disk to the artifact store, and a resume may
+land on another node. Processes keep running where they stopped, and the session
+API key stays the same. While no node has room, OpenSandbox answers 429 or 503,
+and the app keeps trying for up to 10 minutes.
 
 ## Kubernetes agent-sandbox backend
 

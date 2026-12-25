@@ -8,11 +8,15 @@ snapshot, and the app server sends its config on ``POST /api/init``.
 Usage:
     export OPENSANDBOX_DOMAIN=...      # lifecycle server, e.g. localhost:18080
     export OPENSANDBOX_API_KEY=...
-    export OPENSANDBOX_INIT_API_KEY="$(openssl rand -base64 32)"
-    python scripts/opensandbox/build_template.py --publish oci://registry/repository
+    uv run scripts/opensandbox/build_template.py --init-env init.env \
+        --publish oci://registry/repository
 
-OPENSANDBOX_INIT_API_KEY becomes the template's OH_SECRET_KEY. Give the app
-server the same value, plus the OPENSANDBOX_TEMPLATE_ID this script prints.
+`init.env` holds the app server's public key, which lets only that app server
+claim a sandbox. Get it by running this where the app server runs:
+
+    python -m openhands.app_server.sandbox.agent_server_init > init.env
+
+Give the app server the OPENSANDBOX_TEMPLATE_ID this script prints.
 """
 
 import argparse
@@ -21,7 +25,9 @@ import os
 import sys
 import time
 from importlib.metadata import version
+from pathlib import Path
 
+from dotenv import dotenv_values
 from opensandbox import SandboxManager
 from opensandbox.config import ConnectionConfig
 from opensandbox.models.templates import (
@@ -40,7 +46,7 @@ def default_image() -> str:
 
 
 def template_request(
-    args: argparse.Namespace, init_api_key: str
+    args: argparse.Namespace, init_env: dict[str, str]
 ) -> CreateTemplateRequest:
     # The agent server binds loopback unless a session API key is set at boot.
     # Under deferred init there is none, so the host is spelled out; the
@@ -55,7 +61,7 @@ def template_request(
         format=args.format,
         resource_limits={'cpu': args.cpu, 'memory': args.memory, 'disk': args.disk},
         entrypoint=['/bin/sh', '-c', start],
-        env={'OH_DEFERRED_INIT': '1', 'OH_SECRET_KEY': init_api_key},
+        env={'OH_DEFERRED_INIT': '1', **init_env},
         readiness=TemplateReadiness(
             probe=f'tcp://127.0.0.1:{AGENT_SERVER_PORT}', warmup_seconds=120
         ),
@@ -69,6 +75,12 @@ async def main() -> int:
         '--image',
         help='Base image. Defaults to the published agent-server image for the '
         'installed openhands-agent-server version.',
+    )
+    parser.add_argument(
+        '--init-env',
+        type=Path,
+        required=True,
+        help="File with the app server's public key settings. See above.",
     )
     parser.add_argument(
         '--publish',
@@ -91,17 +103,14 @@ async def main() -> int:
     args = parser.parse_args()
     args.image = args.image or default_image()
 
-    init_api_key = os.getenv('OPENSANDBOX_INIT_API_KEY')
-    if not init_api_key:
-        print('Set OPENSANDBOX_INIT_API_KEY first (see --help).', file=sys.stderr)
-        return 1
+    init_env = dotenv_values(args.init_env, interpolate=False)
     config = ConnectionConfig(
         domain=os.environ['OPENSANDBOX_DOMAIN'],
         protocol=os.getenv('OPENSANDBOX_PROTOCOL', 'http'),
         api_key=os.environ['OPENSANDBOX_API_KEY'],
     )
     async with await SandboxManager.create(config) as manager:
-        template = await manager.create_template(template_request(args, init_api_key))
+        template = await manager.create_template(template_request(args, init_env))
         print(f'Building template {template.template_id} from {args.image}', flush=True)
         deadline = time.monotonic() + args.timeout
         while True:

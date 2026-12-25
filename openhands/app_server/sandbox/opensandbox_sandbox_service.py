@@ -10,7 +10,6 @@ from posixpath import dirname
 from typing import Any, AsyncGenerator, ClassVar
 
 import base62
-import httpx
 from fastapi import Request
 from opensandbox import Sandbox, SandboxManager
 from opensandbox.config import ConnectionConfig
@@ -20,6 +19,10 @@ from opensandbox.models.sandboxes import SandboxInfo as OpenSandboxInfo
 from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
+from openhands.app_server.sandbox.agent_server_init import (
+    initialize_agent_server,
+    wait_until_dormant,
+)
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
@@ -63,6 +66,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     search_stored_sandboxes,
 )
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
@@ -90,14 +94,9 @@ STATUS_MAPPING = {
     SandboxState.STOPPING: SandboxStatus.MISSING,
     SandboxState.TERMINATED: SandboxStatus.MISSING,
     SandboxState.FAILED: SandboxStatus.ERROR,
+    # The server also reports this state, but the SDK has no constant for it.
+    'Resuming': SandboxStatus.STARTING,
 }
-
-MISSING_INIT_API_KEY = (
-    'has no init API key. The OpenSandbox template boots its agent server '
-    'with a static OH_SECRET_KEY, and the app server must be configured with '
-    'the same value: set OPENSANDBOX_INIT_API_KEY to the key the template '
-    'was built with (scripts/opensandbox/build_template.py).'
-)
 
 
 def _as_opensandbox_spec(sandbox_spec: SandboxSpecInfo) -> OpenSandboxSandboxSpecInfo:
@@ -105,13 +104,6 @@ def _as_opensandbox_spec(sandbox_spec: SandboxSpecInfo) -> OpenSandboxSandboxSpe
     if isinstance(sandbox_spec, OpenSandboxSandboxSpecInfo):
         return sandbox_spec
     return OpenSandboxSandboxSpecInfo(**sandbox_spec.model_dump())
-
-
-def _init_api_key(sandbox_spec: OpenSandboxSandboxSpecInfo) -> str | None:
-    """The template's init key, treating an empty value as unset."""
-    if sandbox_spec.init_api_key is None:
-        return None
-    return sandbox_spec.init_api_key.get_secret_value() or None
 
 
 def _is_not_found(exc: SandboxException) -> bool:
@@ -153,6 +145,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
     init_timeout_seconds: int
     init_poll_interval: float
     resume_timeout_seconds: int
+    jwt_service: JwtService
     web_url: str | None = None
     webhook_base_url: str | None = None
     permitted_cors_origins: list[str] = field(default_factory=list)
@@ -380,29 +373,31 @@ class OpenSandboxSandboxService(ManagedSandboxService):
                 profile_spec_fallback=self.egress_group_support is False,
             )
         )
-        if _init_api_key(sandbox_spec) is None:
-            raise SandboxError(
-                f'Sandbox spec {sandbox_spec.id!r} {MISSING_INIT_API_KEY}'
-            )
 
         metadata = {
             MANAGED_METADATA_KEY: 'true',
             SANDBOX_SPEC_ID_METADATA_KEY: sandbox_spec.id,
             CREATED_BY_USER_ID_METADATA_KEY: user_id,
         }
-        try:
-            sandbox = await Sandbox.create_from_template(
-                sandbox_spec.id,
-                timeout=timedelta(seconds=self.timeout_seconds),
-                ready_timeout=timedelta(seconds=self.ready_timeout_seconds),
-                metadata=metadata,
-                connection_config=self._connection_config(),
-                # The agent server's init state is the readiness signal.
-                skip_health_check=True,
-            )
-        except SandboxException as exc:
-            _logger.exception('Failed to create sandbox', stack_info=True)
-            raise SandboxError(f'Failed to start sandbox: {exc}') from exc
+        deadline = time.monotonic() + self.resume_timeout_seconds
+        while True:
+            try:
+                sandbox = await Sandbox.create_from_template(
+                    sandbox_spec.id,
+                    timeout=timedelta(seconds=self.timeout_seconds),
+                    ready_timeout=timedelta(seconds=self.ready_timeout_seconds),
+                    metadata=metadata,
+                    connection_config=self._connection_config(),
+                    # The agent server's init state is the readiness signal.
+                    skip_health_check=True,
+                )
+                break
+            except SandboxException as exc:
+                if _is_busy(exc) and time.monotonic() < deadline:
+                    await asyncio.sleep(1)
+                    continue
+                _logger.exception('Failed to create sandbox', stack_info=True)
+                raise SandboxError(f'Failed to start sandbox: {exc}') from exc
         new_sandbox_id = sandbox.id
         await sandbox.close()
 
@@ -424,8 +419,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
                 new_sandbox_id, sandbox_spec, session_api_key, extra_env=extra_env
             )
         except BaseException:
-            # Init is never retried: the rotated secret_key makes a second
-            # attempt answer 401. A restore is fast, so a failed sandbox is
+            # Init is never retried. A restore is fast, so a failed sandbox is
             # thrown away.
             await self._kill_quietly(new_sandbox_id)
             raise
@@ -461,57 +455,21 @@ class OpenSandboxSandboxService(ManagedSandboxService):
     ) -> None:
         """Wait for the dormant agent server and hand it its runtime config."""
         agent_server_url = self._host_url(sandbox_id, sandbox_spec.agent_server_port)
-        await self._wait_for_dormant(agent_server_url)
-
-        init_api_key = _init_api_key(sandbox_spec)
-        headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
-        try:
-            body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
-            await apply_public_skill_policy(body['env'], self.db_session)
-            response = await self.httpx_client.post(
-                f'{agent_server_url}/api/init',
-                json=body,
-                headers=headers,
-            )
-        except httpx.HTTPError as exc:
-            raise SandboxError(
-                f'Could not reach the agent server for sandbox {sandbox_id}'
-            ) from exc
-        if response.status_code != 200:
-            _logger.error(
-                f'Agent server init for sandbox {sandbox_id} returned '
-                f'{response.status_code}: {response.text}'
-            )
-            if response.status_code == 401:
-                raise SandboxError(
-                    f'The agent server in sandbox {sandbox_id} rejected the init '
-                    'API key. It must match the OH_SECRET_KEY baked into '
-                    f'template {sandbox_spec.id!r}.'
-                )
-            raise SandboxError(f'Failed to initialize sandbox {sandbox_id}')
-
-    async def _wait_for_dormant(self, agent_server_url: str) -> None:
-        """Poll ``GET /api/init`` until the agent server is ready to be claimed."""
-        deadline = time.monotonic() + self.init_timeout_seconds
-        while True:
-            try:
-                response = await self.httpx_client.get(f'{agent_server_url}/api/init')
-                if response.status_code == 200:
-                    state = response.json().get('state')
-                    if state == 'dormant':
-                        return
-                    if state == 'ready':
-                        raise SandboxError(
-                            f'Agent server at {agent_server_url} is already initialized'
-                        )
-            except (httpx.HTTPError, ValueError) as exc:
-                _logger.debug(f'Waiting for {agent_server_url}: {exc}')
-            if time.monotonic() >= deadline:
-                raise SandboxError(
-                    f'Agent server at {agent_server_url} did not become ready '
-                    f'within {self.init_timeout_seconds}s'
-                )
-            await asyncio.sleep(self.init_poll_interval)
+        await wait_until_dormant(
+            self.httpx_client,
+            agent_server_url,
+            self.init_timeout_seconds,
+            self.init_poll_interval,
+        )
+        body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
+        await apply_public_skill_policy(body['env'], self.db_session)
+        await initialize_agent_server(
+            self.httpx_client,
+            agent_server_url,
+            body,
+            self.jwt_service,
+            template=f'OpenSandbox template {sandbox_spec.id!r}',
+        )
 
     def _build_init_request(
         self,
@@ -519,7 +477,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         session_api_key: str,
         extra_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """The ``POST /api/init`` body. ``secret_key`` is rotated per sandbox."""
+        """The ``POST /api/init`` body."""
         working_dir = sandbox_spec.working_dir.rstrip('/')
         workspace_dir = dirname(working_dir)
         if workspace_dir in ('', '/'):
@@ -707,7 +665,10 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
     )
     resume_timeout_seconds: int = Field(
         default=600,
-        description='How long to wait for a paused sandbox to run again.',
+        description=(
+            'How long to wait for a paused sandbox to run again, and for a free '
+            'slot when starting one.'
+        ),
     )
 
     async def inject(
@@ -718,6 +679,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
+            get_jwt_service,
             get_sandbox_spec_service,
             get_user_context,
         )
@@ -728,6 +690,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_httpx_client(state, request) as httpx_client,
             get_sandbox_spec_service(state, request) as sandbox_spec_service,
             get_db_session(state, request) as db_session,
+            get_jwt_service(state, request) as jwt_service,
         ):
             yield OpenSandboxSandboxService(
                 sandbox_spec_service=sandbox_spec_service,
@@ -745,6 +708,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
                 init_timeout_seconds=self.init_timeout_seconds,
                 init_poll_interval=self.init_poll_interval,
                 resume_timeout_seconds=self.resume_timeout_seconds,
+                jwt_service=jwt_service,
                 web_url=config.web_url,
                 webhook_base_url=self.webhook_base_url,
                 permitted_cors_origins=config.permitted_cors_origins,

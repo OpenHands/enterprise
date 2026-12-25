@@ -2,7 +2,7 @@ import os
 from typing import AsyncGenerator
 
 from fastapi import Request
-from pydantic import Field, SecretStr
+from pydantic import Field
 
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
@@ -32,13 +32,6 @@ class OpenSandboxSandboxSpecInfo(SandboxSpecInfo):
     ``GET /api/v1/sandbox-specs/search`` endpoint serializes it verbatim.
     """
 
-    init_api_key: SecretStr | None = Field(
-        default=None,
-        description=(
-            'The OH_SECRET_KEY the template boots with, sent as the '
-            'X-Init-API-Key header on POST /api/init.'
-        ),
-    )
     agent_server_port: int = Field(
         default=DEFAULT_AGENT_SERVER_PORT,
         description='Port the agent server listens on inside the sandbox',
@@ -47,11 +40,6 @@ class OpenSandboxSandboxSpecInfo(SandboxSpecInfo):
         default=DEFAULT_VSCODE_PORT,
         description='Port openvscode-server listens on inside the sandbox',
     )
-
-
-def _default_init_api_key() -> SecretStr | None:
-    init_api_key = os.getenv('OPENSANDBOX_INIT_API_KEY')
-    return SecretStr(init_api_key) if init_api_key else None
 
 
 def get_default_sandbox_specs() -> list[OpenSandboxSandboxSpecInfo]:
@@ -67,7 +55,6 @@ def get_default_sandbox_specs() -> list[OpenSandboxSandboxSpecInfo]:
             id=template_id,
             command=None,
             working_dir=DEFAULT_WORKING_DIR,
-            init_api_key=_default_init_api_key(),
         )
     ]
 
