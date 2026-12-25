@@ -108,13 +108,8 @@ class WarmRuntimeAdminService:
     async def delete_config(self, name: str) -> None:
         await self._request('DELETE', f'/api/admin/warm-runtime-configs/{name}')
 
-    async def start_test(
-        self, name: str, config: dict[str, Any], rebuild: bool = False
-    ) -> str:
-        """Start a sandbox from the saved config and return the id to poll.
-
-        ``rebuild`` is for OpenSandbox. Every test here starts a new sandbox.
-        """
+    async def start_test(self, name: str, config: dict[str, Any]) -> str:
+        """Start a sandbox from the saved config and return the id to poll."""
         test_id = f'spec-test-{uuid.uuid4().hex}'
         try:
             await self._request(

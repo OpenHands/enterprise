@@ -6,8 +6,9 @@ so the specs of the next one can be prepared before the switch. A spec's access
 rule goes by its name and holds for both.
 
 OpenSandbox specs are in the app's own database. A template is built from each
-one, and its test is that build (``server.services.opensandbox_spec_admin_service``).
-What follows is about runtime-api, where a spec is a warm runtime config.
+one and tested, so the ``/{name}/build`` route takes the place of ``/{name}/test``
+(``server.services.opensandbox_spec_admin_service``). What follows is about
+runtime-api, where a spec is a warm runtime config.
 
 Every endpoint requires ``Permission.MANAGE_WARM_RUNTIMES``, granted only to the
 ``superadmin`` super role. runtime-api stays the source of truth for the configs:
@@ -83,10 +84,7 @@ NAME_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$'
 
 RuntimeName = Annotated[str, Field(pattern=NAME_PATTERN)]
 
-# runtime-api's test sandboxes, or OpenSandbox's template ids.
-TestId = Annotated[
-    str, Field(pattern=f'{TEST_ID_PATTERN}|^tpl[-_][0-9A-Za-z-]{{1,64}}$')
-]
+TestId = Annotated[str, Field(pattern=TEST_ID_PATTERN)]
 
 SpecProvider = Literal['remote', 'opensandbox']
 SpecAdmin = WarmRuntimeAdminService | OpenSandboxSpecAdminService
@@ -708,10 +706,35 @@ async def update_warm_runtime_access(
     )
 
 
-async def _test_runtime(admin: SpecAdmin, name: str, test_id: str) -> dict[str, Any]:
+@warm_runtime_admin_router.post('/{name}/build')
+async def rebuild_opensandbox_template(
+    name: RuntimeName,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> SandboxSpecBuild:
+    """Build an OpenSandbox spec's template again, for example after a failure or
+    when its image tag has new content. A build that still runs is returned as is.
+    """
+    admin = _spec_admin('opensandbox')
+    assert isinstance(admin, OpenSandboxSpecAdminService)
+    try:
+        build = await admin.rebuild(name)
+    except WarmRuntimeAdminError as exc:
+        raise _to_http_error(exc) from exc
+    if build is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, f'Sandbox spec "{name}" not found'
+        )
+    logger.info(
+        'warm_runtimes:template_rebuild',
+        extra={'caller_user_id': caller_user_id, 'runtime_name': name},
+    )
+    return SandboxSpecBuild.model_validate(build)
+
+
+async def _test_runtime(name: str, test_id: str) -> dict[str, Any]:
     """The runtime of a test of this config; 404 for any other runtime."""
     try:
-        runtime = await admin.get_test(test_id)
+        runtime = await warm_runtime_admin_service.get_test(test_id)
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
     if runtime.get('warm_runtime_config_name') != name:
@@ -722,20 +745,15 @@ async def _test_runtime(admin: SpecAdmin, name: str, test_id: str) -> dict[str, 
 @warm_runtime_admin_router.post('/{name}/test')
 async def start_warm_runtime_test(
     name: RuntimeName,
-    provider: RequestedProvider,
-    rebuild: Annotated[
-        bool,
-        Query(description='On OpenSandbox, build the template again.'),
-    ] = False,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeTestStarted:
-    config = (await _existing(provider)).get(name)
+    config = (await _existing('remote')).get(name)
     if config is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
         )
     try:
-        test_id = await _spec_admin(provider).start_test(name, config, rebuild)
+        test_id = await warm_runtime_admin_service.start_test(name, config)
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
     logger.info(
@@ -753,10 +771,9 @@ async def start_warm_runtime_test(
 async def get_warm_runtime_test(
     name: RuntimeName,
     test_id: TestId,
-    provider: RequestedProvider,
     _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeTestResponse:
-    return _test_result(await _test_runtime(_spec_admin(provider), name, test_id))
+    return _test_result(await _test_runtime(name, test_id))
 
 
 @warm_runtime_admin_router.delete(
@@ -765,13 +782,11 @@ async def get_warm_runtime_test(
 async def stop_warm_runtime_test(
     name: RuntimeName,
     test_id: TestId,
-    provider: RequestedProvider,
     _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> Response:
-    admin = _spec_admin(provider)
-    runtime = await _test_runtime(admin, name, test_id)
+    runtime = await _test_runtime(name, test_id)
     try:
-        await admin.stop_test(runtime['runtime_id'])
+        await warm_runtime_admin_service.stop_test(runtime['runtime_id'])
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)

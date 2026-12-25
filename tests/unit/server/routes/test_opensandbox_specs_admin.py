@@ -161,24 +161,19 @@ async def test_an_edit_keeps_the_previous_template_in_use(client, async_session_
     assert build['sandboxes_use'] == 'previous'
 
 
-async def test_the_test_of_a_spec_is_its_build(client, server, async_session_maker):
+async def test_a_failed_build_can_be_repeated(client, async_session_maker):
     await client.post(BASE, json={'name': 'large', **FIELDS})
-    path = f'{BASE}/large/test'
+    path = f'{BASE}/large/build'
+    # One build at a time.
+    assert (await client.post(path)).json()['id'] == 'tpl-1'
 
-    assert (await client.post(path)).json() == {'id': 'tpl-1'}
-    assert (await client.get(f'{path}/tpl-1')).json()['status'] == 'starting'
     await _set_state(async_session_maker, 'tpl-1', 'failed', 'manifest unknown')
-    failed = (await client.get(f'{path}/tpl-1')).json()
-    assert (failed['status'], failed['detail']) == ('failed', 'manifest unknown')
+    build = (await _config(client, 'large'))['build']
+    assert (build['state'], build['error']) == ('failed', 'manifest unknown')
 
-    # Asking again reports the same build, unless a new one is wanted.
-    assert (await client.post(path)).json() == {'id': 'tpl-1'}
-    rebuilt = await client.post(path, params={'rebuild': True})
-    assert rebuilt.json() == {'id': 'tpl-2'}
-    # Leaving the page does not stop the build.
-    assert (await client.delete(f'{path}/tpl-2')).status_code == 204
-    assert 'tpl-2' in server.ids
-    assert (await client.get(f'{BASE}/default/test/tpl-2')).status_code == 404
+    rebuilt = (await client.post(path)).json()
+    assert (rebuilt['id'], rebuilt['state']) == ('tpl-2', 'building')
+    assert (await client.post(f'{BASE}/gone/build')).status_code == 404
 
 
 @pytest.mark.parametrize(

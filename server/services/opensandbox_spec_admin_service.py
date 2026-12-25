@@ -1,9 +1,7 @@
 """Edits the OpenSandbox sandbox specs, for the admin API.
 
-It has the methods of ``WarmRuntimeAdminService`` and answers in runtime-api's
-shapes, so the routes in ``server.routes.warm_runtimes`` serve both providers.
-A test of an OpenSandbox spec is the build of its template, which ends with
-starting a sandbox from it.
+It answers in runtime-api's shapes, like ``WarmRuntimeAdminService``, so the routes
+in ``server.routes.warm_runtimes`` serve both providers.
 """
 
 import re
@@ -22,7 +20,6 @@ from openhands.app_server.sandbox.opensandbox_spec_store import (
     DEFAULT_SPEC_NAME,
     StoredOpenSandboxSpec,
     StoredOpenSandboxTemplate,
-    TemplateState,
     ensure_default_spec,
     list_specs,
     list_templates,
@@ -40,11 +37,6 @@ _QUANTITY_PATTERNS = {
     'cpu': re.compile(r'[1-9]\d*'),
     'memory': re.compile(r'[1-9]\d*(Mi|Gi)'),
     'ephemeral_storage': re.compile(r'[1-9]\d*(Mi|Gi)'),
-}
-_RUNTIME_STATUS = {
-    TemplateState.BUILDING: 'starting',
-    TemplateState.READY: 'running',
-    TemplateState.FAILED: 'failed',
 }
 
 
@@ -186,34 +178,18 @@ class OpenSandboxSpecAdminService:
                 await session.delete(spec)
                 await session.commit()
 
-    async def start_test(
-        self, name: str, config: dict[str, Any], rebuild: bool = False
-    ) -> str:
-        """The id of the spec's build. ``rebuild`` starts another one."""
+    async def rebuild(self, name: str) -> dict[str, Any] | None:
+        """Start another build of the spec, and return it. None without the spec."""
         async with self._session_maker() as session:
             try:
-                build = await self._templates.ensure_build(session, name, rebuild)
+                await self._templates.ensure_build(session, name, rebuild=True)
             except SandboxException as exc:
                 raise _provider_error(exc) from exc
-            if build is None:
-                raise WarmRuntimeAdminError(404, f'Sandbox spec "{name}" not found')
             await session.commit()
-            return build.id
-
-    async def get_test(self, test_id: str) -> dict[str, Any]:
-        async with self._session_maker() as session:
-            build = await session.get(StoredOpenSandboxTemplate, test_id)
-        if build is None:
-            raise WarmRuntimeAdminError(404, 'Test not found')
-        return {
-            'runtime_id': build.id,
-            'warm_runtime_config_name': build.spec_name,
-            'status': _RUNTIME_STATUS[TemplateState(build.state)],
-            'status_detail': build.error,
-        }
-
-    async def stop_test(self, runtime_id: str) -> None:
-        """A build runs to its end: new sandboxes need its template."""
+            spec = await session.get(StoredOpenSandboxSpec, name)
+            if spec is None:
+                return None
+            return self._build(spec, await list_templates(session, name))
 
 
 def get_opensandbox_spec_admin(
