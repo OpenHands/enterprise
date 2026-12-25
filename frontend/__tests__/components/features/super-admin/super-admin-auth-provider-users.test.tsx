@@ -84,18 +84,8 @@ const DIRECTORY_USERS: SuperAdminApiUser[] = [
     email: "alice@example.com",
     name: "Alice",
     memberships: [
-      {
-        org_id: "user-1",
-        org_name: "user_user-1_org",
-        role: "owner",
-        status: "active",
-      },
-      {
-        org_id: "org-acme",
-        org_name: "Acme Corp",
-        role: "admin",
-        status: "active",
-      },
+      { org_id: "user-1", org_name: "user_user-1_org", role: "owner", status: "active" },
+      { org_id: "org-acme", org_name: "Acme Corp", role: "admin", status: "active" },
     ],
     status: "active",
     is_super_admin: false,
@@ -113,12 +103,7 @@ const DIRECTORY_USERS: SuperAdminApiUser[] = [
     email: "carol@example.com",
     name: "Carol",
     memberships: [
-      {
-        org_id: "org-globex",
-        org_name: "Globex",
-        role: "member",
-        status: "active",
-      },
+      { org_id: "org-globex", org_name: "Globex", role: "member", status: "active" },
     ],
     status: "active",
     is_super_admin: false,
@@ -378,14 +363,10 @@ describe("Super Admin Auth Provider User Links page", () => {
 
     // Before anything is picked: the account the link points at today. The
     // personal workspace shares the user's id, so it's labelled as such.
-    expect(
-      within(target).getByText("Alice <alice@example.com>"),
-    ).toBeInTheDocument();
+    expect(within(target).getByText("Alice <alice@example.com>")).toBeInTheDocument();
     expect(await within(target).findByText("Acme Corp")).toBeInTheDocument();
     expect(within(target).getByText("org-acme")).toBeInTheDocument();
-    expect(
-      within(target).getByText("ORG$PERSONAL_WORKSPACE"),
-    ).toBeInTheDocument();
+    expect(within(target).getByText("ORG$PERSONAL_WORKSPACE")).toBeInTheDocument();
     // The user id, plus the personal workspace's org id (which is the same).
     expect(within(target).getAllByText("user-1")).toHaveLength(2);
 
@@ -394,27 +375,19 @@ describe("Super Admin Auth Provider User Links page", () => {
       screen.getByRole("option", { name: "Carol <carol@example.com>" }),
     );
 
-    expect(
-      within(target).getByText("Carol <carol@example.com>"),
-    ).toBeInTheDocument();
+    expect(within(target).getByText("Carol <carol@example.com>")).toBeInTheDocument();
     expect(within(target).getByText("user-3")).toBeInTheDocument();
     expect(within(target).getByText("Globex")).toBeInTheDocument();
     expect(within(target).getByText("org-globex")).toBeInTheDocument();
-    expect(
-      within(target).queryByText("Alice <alice@example.com>"),
-    ).not.toBeInTheDocument();
+    expect(within(target).queryByText("Alice <alice@example.com>")).not.toBeInTheDocument();
     expect(within(target).queryByText("Acme Corp")).not.toBeInTheDocument();
 
     const combobox = within(dialog).getByRole("combobox");
     await user.clear(combobox);
     await user.type(combobox, "bob");
-    await user.click(
-      screen.getByRole("option", { name: "Bob <bob@example.com>" }),
-    );
+    await user.click(screen.getByRole("option", { name: "Bob <bob@example.com>" }));
 
-    expect(
-      within(target).getByText("Bob <bob@example.com>"),
-    ).toBeInTheDocument();
+    expect(within(target).getByText("Bob <bob@example.com>")).toBeInTheDocument();
     expect(within(target).getByText("ORG$NO_ORGANIZATION")).toBeInTheDocument();
   });
 
