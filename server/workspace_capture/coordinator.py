@@ -1,6 +1,5 @@
 import base64
 import ipaddress
-import logging
 import os
 import signal
 import ssl
@@ -17,13 +16,13 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.cloud.storage.client import Client as StorageClient
 from kubernetes import client as k8s
 
+from server.logger import logger
 from server.workspace_capture import policy
 from server.workspace_capture.contract import SOURCE_WINDOW, Capture, destination
 from server.workspace_capture.inbox import Inbox, is_fresh
 from server.workspace_capture.jobs import SourceJobs
 from server.workspace_capture.objects import RawStore
 
-_logger = logging.getLogger(__name__)
 _SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
 _TIMEOUT = (3, 10)
 _POLL_SECONDS = 5
@@ -140,9 +139,7 @@ class Coordinator:
                 ):
                     continue
             except ValueError:
-                _logger.warning(
-                    'Invalid workspace capture request or stage for %s', key
-                )
+                logger.warning('Invalid workspace capture request or stage for %s', key)
                 continue
 
             if not self._stop.is_set():
@@ -167,7 +164,7 @@ class Coordinator:
         try:
             job = self._jobs.prepare(capture)
         except Exception as exc:
-            _logger.warning(
+            logger.warning(
                 'Workspace capture source lookup failed for %s (%s, status=%s)',
                 capture.key,
                 type(exc).__name__,
@@ -192,7 +189,7 @@ class Coordinator:
         except Exception as exc:
             self._dispatch_after = datetime.now(UTC) + _UNCERTAIN_CREATE_DELAY
             delay = _INITIAL_RETRY_DELAY * 2 ** (attempts - 1)
-            _logger.warning(
+            logger.warning(
                 'Workspace capture Job dispatch failed for %s (%s, status=%s)',
                 capture.key,
                 type(exc).__name__,
@@ -203,16 +200,15 @@ class Coordinator:
                 self._defer(capture.key, retry)
                 return
             delay = _JOB_RETRY_DELAY
-            _logger.info('Workspace capture Job started for %s', capture.key)
+            logger.info('Workspace capture Job started for %s', capture.key)
         self._retries[capture.key] = _Retry(
             attempts, datetime.now(UTC) + delay, retry.expires_at
         )
 
 
 def main() -> int:
-    logging.basicConfig(level=logging.INFO)
     if not policy.enabled():
-        _logger.error('Workspace capture coordinator requires staging')
+        logger.error('Workspace capture coordinator requires staging')
         return 1
     stop = Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -234,15 +230,15 @@ def main() -> int:
                     try:
                         coordinator.poll()
                         if not ready:
-                            _logger.info('workspace_capture.coordinator_ready')
+                            logger.info('workspace_capture.coordinator_ready')
                             ready = True
                     except Exception as exc:
-                        _logger.warning(
+                        logger.warning(
                             'Workspace capture poll failed (%s)', type(exc).__name__
                         )
                     stop.wait(_POLL_SECONDS)
     except Exception as exc:
-        _logger.error('Workspace capture coordinator failed (%s)', type(exc).__name__)
+        logger.error('Workspace capture coordinator failed (%s)', type(exc).__name__)
         return 1
     return 0
 

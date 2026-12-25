@@ -1,4 +1,3 @@
-import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -6,12 +5,12 @@ from pathlib import Path
 
 from google.cloud.storage.client import Client as StorageClient
 
+from server.logger import logger
 from server.workspace_capture.contract import destination
 from server.workspace_capture.inbox import Inbox, is_fresh
 from server.workspace_capture.objects import RawStore
 from server.workspace_capture.pack import pack_workspace
 
-_logger = logging.getLogger(__name__)
 _SOURCE = Path('/source')
 _ARCHIVE = Path('/scratch/workspace.tar.gz')
 _SOURCE_KINDS = frozenset({'persistent_volume_claim', 'volume_snapshot'})
@@ -27,7 +26,7 @@ def collect(
     source_uid: str,
 ) -> bool | None:
     if source_kind not in _SOURCE_KINDS or not _SOURCE_UID.fullmatch(source_uid):
-        _logger.warning('Invalid workspace capture source')
+        logger.warning('Invalid workspace capture source')
         return False
 
     request = inbox.get(key)
@@ -39,9 +38,7 @@ def collect(
         or capture.runtime_id != runtime_id
         or not is_fresh(capture, datetime.now(UTC))
     ):
-        _logger.warning(
-            'Workspace capture request is expired or does not match the Job'
-        )
+        logger.warning('Workspace capture request is expired or does not match the Job')
         return False
 
     if store.staged(capture):
@@ -59,7 +56,7 @@ def collect(
         if current is None:
             return None
         if current != request or not is_fresh(capture, datetime.now(UTC)):
-            _logger.warning(
+            logger.warning(
                 'Workspace capture request changed or expired during packing'
             )
             return False
@@ -74,12 +71,11 @@ def collect(
         )
     finally:
         _ARCHIVE.unlink(missing_ok=True)
-    _logger.info('Workspace capture staged for %s', capture.key)
+    logger.info('Workspace capture staged for %s', capture.key)
     return True
 
 
 def main() -> int:
-    logging.basicConfig(level=logging.INFO)
     try:
         identity = tuple(
             os.environ[name]
@@ -95,11 +91,11 @@ def main() -> int:
         )
         result = collect(Inbox(bucket), RawStore(bucket), *identity)
         if result is None:
-            _logger.info('Workspace capture request withdrawn for %s', identity[0])
+            logger.info('Workspace capture request withdrawn for %s', identity[0])
             return 0
         return 0 if result else 1
     except Exception as exc:
-        _logger.error('Workspace capture collector failed (%s)', type(exc).__name__)
+        logger.error('Workspace capture collector failed (%s)', type(exc).__name__)
         return 1
 
 
