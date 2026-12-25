@@ -6,6 +6,7 @@ reservation, release, and counting all use production code
 metered unit is the sandbox.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
@@ -22,6 +23,10 @@ from openhands.app_server.shared import server_config
 from openhands.app_server.user.user_models import UserInfo
 from server.services.daily_sandbox_quota_service import DailySandboxQuotaService
 from storage.user import User
+from tests.unit.app_server import test_opensandbox_sandbox_service as opensandbox_tests
+
+sdk = opensandbox_tests.sdk
+manager = opensandbox_tests.manager
 
 
 @dataclass
@@ -296,3 +301,41 @@ async def test_resolver_start_uses_resolver_org_limit(
         )
     assert status.daily_limit is None  # exempt via the resolver org
     assert status.used_today == 0  # reservations are not counted when exempt
+
+
+@pytest.mark.parametrize(
+    ('init_status', 'expected_used'),
+    [pytest.param(200, 1, id='started'), pytest.param(401, 0, id='refunded')],
+)
+async def test_opensandbox_starts_are_metered(
+    sandbox_quota, async_session_maker, sdk, manager, init_status, expected_used
+):
+    user, _, used_today = sandbox_quota
+    async with async_session_maker() as db_session:
+        service = opensandbox_tests._service(
+            db_session, opensandbox_tests.FakeAgentServer(init_status)
+        )
+        service.user_context = QuotaUserContext(str(user.id), user.current_org_id)
+
+        with pytest.raises(SandboxError) if init_status != 200 else nullcontext():
+            await service.start_sandbox()
+
+    assert await used_today() == expected_used
+
+
+async def test_opensandbox_refuses_a_start_over_the_limit(
+    sandbox_quota, async_session_maker, sdk, manager
+):
+    user, start, used_today = sandbox_quota
+    for _ in range(3):
+        await start()
+    async with async_session_maker() as db_session:
+        service = opensandbox_tests._service(db_session)
+        service.user_context = QuotaUserContext(str(user.id), user.current_org_id)
+
+        with pytest.raises(HTTPException) as refused:
+            await service.start_sandbox()
+
+    assert refused.value.status_code == 429
+    sdk.create_from_template.assert_not_awaited()
+    assert await used_today() == 3
