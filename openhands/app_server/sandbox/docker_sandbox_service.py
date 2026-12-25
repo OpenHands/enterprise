@@ -43,6 +43,7 @@ from openhands.app_server.sandbox.sandbox_service import (
     LLM_API_KEY_REFRESH_HEADERS_VARIABLE,
     LLM_API_KEY_REFRESH_URL_VARIABLE,
     SESSION_API_KEY_VARIABLE,
+    VSCODE_BASE_PATH_VARIABLE,
     WEBHOOK_CALLBACK_VARIABLE,
     SandboxService,
 )
@@ -69,7 +70,10 @@ from openhands.app_server.settings.settings_models import (
     grouped_workspace_dir,
 )
 from openhands.app_server.utils import customer_gateway_hooks
-from openhands.app_server.utils.docker_utils import sandbox_url_for_app_server
+from openhands.app_server.utils.docker_utils import (
+    replace_url_origin,
+    sandbox_url_for_app_server,
+)
 from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
@@ -79,8 +83,6 @@ MAX_PORT_ATTEMPTS = 100
 # How long archive_conversation_workspace waits for a resumed container's
 # agent-server to answer its health check before treating the capture as failed.
 ARCHIVE_RESUME_HEALTH_TIMEOUT_SECONDS = 60
-# The agent server passes this to openvscode-server as --server-base-path.
-VSCODE_BASE_PATH_VARIABLE = 'OH_VSCODE_BASE_PATH'
 
 # Ownership lives in the sandbox table (see `sandbox_store`). These labels tag
 # managed containers so that one with no row can be found.
@@ -1074,6 +1076,9 @@ class DockerSandboxServiceInjector(ManagedSandboxServiceInjector):
                 'includes {sandbox_id}'
             )
         return self
+
+    def internal_sandbox_url(self, url: str) -> str | None:
+        return replace_url_origin(url, self.container_url_pattern, self.internal_url)
 
     async def inject(
         self, state: InjectorState, request: Request | None = None
