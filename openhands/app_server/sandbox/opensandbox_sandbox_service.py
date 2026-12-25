@@ -218,8 +218,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         sandbox_spec: OpenSandboxSandboxSpecInfo,
         session_api_key: str,
     ) -> list[ExposedUrl]:
-        # The agent server gives VSCode the session API key as its connection
-        # token on POST /api/init.
+        # The frontend replaces `tkn` with the token the agent server reports.
         vscode_url = (
             f'{self._host_url(sandbox_id, sandbox_spec.vscode_port)}'
             f'/?tkn={session_api_key}&folder={sandbox_spec.working_dir}'
