@@ -226,13 +226,8 @@ python -m openhands.app_server.sandbox.agent_server_init > init.env
 The agent server image has to be 1.67.0 or later. An older one ignores the
 public key and lets anyone claim the sandbox, so the app refuses it.
 
-**After you change `JWT_SECRET`,** existing templates work as long as the old
-secret is in `JWT_SECRET_FALLBACKS`. Rebuild them with the new settings before
-you remove it.
-
-**A template built with an `OH_SECRET_KEY`** works while the app has the same
-value in `E2B_INIT_API_KEY` or `AGENT_SANDBOX_INIT_API_KEY`. To replace it,
-rebuild it with the settings above, then remove the variable.
+When you rotate `JWT_SECRET`, templates built before it work as long as the old
+secret is in `JWT_SECRET_FALLBACKS`. Rebuild them before you remove it.
 
 ## E2B backend
 
@@ -245,7 +240,6 @@ with `RUNTIME=e2b`, which also selects `E2BSandboxSpecService`.
 | `E2B_DOMAIN` | Domain sandbox ports are exposed under, as `https://{port}-{sandbox_id}.{domain}` |
 | `E2B_API_URL` | Control plane URL. Self hosted clusters only; otherwise `https://api.{domain}` |
 | `E2B_TEMPLATE` | Template to start sandboxes from. Defaults to `openhands-agent-server` |
-| `E2B_INIT_API_KEY` | Only for a template built with an `OH_SECRET_KEY`. See [Signed init](#signed-init) |
 
 Build the template first — sandboxes are created from it, not from an image
 reference:
@@ -311,7 +305,6 @@ also selects `K8sAgentSandboxSpecService`.
 | --- | --- |
 | `AGENT_SANDBOX_NAMESPACE` | Namespace of the warm pool. The app makes its claims there |
 | `AGENT_SANDBOX_WARM_POOL` | The `SandboxWarmPool` to claim from. Defaults to `openhands-agent-server` |
-| `AGENT_SANDBOX_INIT_API_KEY` | Only for a `SandboxTemplate` with an `OH_SECRET_KEY`. See [Signed init](#signed-init) |
 | `AGENT_SANDBOX_STATE_DIR` | Directory the template mounts a volume at for the agent server's state, outside the workspace. `/var/openhands` with the example manifests. Unset, the state stays on the workspace volume next to the project, where an agent serving its workspace on the app ports can publish it |
 | `AGENT_SANDBOX_ROUTER_URL` | **Required.** Public URL of the agent-sandbox router's path prefix, for example `https://openhands.example.com/sandbox-router` |
 | `AGENT_SANDBOX_WEBHOOK_BASE_URL` | The app URL pods post events to, when it is not `OH_WEB_URL` |

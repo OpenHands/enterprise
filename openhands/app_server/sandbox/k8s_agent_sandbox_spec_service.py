@@ -2,7 +2,7 @@ import os
 from typing import AsyncGenerator
 
 from fastapi import Request
-from pydantic import Field, SecretStr
+from pydantic import Field
 
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
@@ -34,14 +34,6 @@ class K8sAgentSandboxSpecInfo(SandboxSpecInfo):
     builds per sandbox.
     """
 
-    init_api_key: SecretStr | None = Field(
-        default=None,
-        description=(
-            "The OH_SECRET_KEY the pool's SandboxTemplate boots the agent server "
-            'with, sent as the X-Init-API-Key header on POST /api/init. None for '
-            "a template that boots with the app's public key."
-        ),
-    )
     agent_server_port: int = Field(
         default=DEFAULT_AGENT_SERVER_PORT,
         description='Port the agent server listens on inside the sandbox',
@@ -62,11 +54,6 @@ class K8sAgentSandboxSpecInfo(SandboxSpecInfo):
     )
 
 
-def _default_init_api_key() -> SecretStr | None:
-    init_api_key = os.getenv('AGENT_SANDBOX_INIT_API_KEY')
-    return SecretStr(init_api_key) if init_api_key else None
-
-
 def _default_state_dir() -> str | None:
     return os.getenv('AGENT_SANDBOX_STATE_DIR') or None
 
@@ -82,7 +69,6 @@ def get_default_sandbox_specs() -> list[K8sAgentSandboxSpecInfo]:
             id=os.getenv('AGENT_SANDBOX_WARM_POOL') or DEFAULT_WARM_POOL_NAME,
             command=None,
             working_dir=DEFAULT_WORKING_DIR,
-            init_api_key=_default_init_api_key(),
             state_dir=_default_state_dir(),
         )
     ]

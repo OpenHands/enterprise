@@ -64,7 +64,6 @@ from openhands.app_server.utils.encryption_key import EncryptionKey
 
 DOMAIN = 'e2b.example.com'
 TEMPLATE = 'openhands-agent-server'
-INIT_API_KEY = 'template-init-key'
 OWNER_ID = 'user-1'
 OTHER_USER_ID = 'user-2'
 SANDBOX_ID = 'ixyz123'
@@ -227,7 +226,6 @@ def _service(
     httpx_client=None,
     web_url: str | None = WEB_URL,
     permitted_cors_origins: list[str] | None = None,
-    init_api_key: str | None = None,
     init_timeout_seconds: int = 5,
     resume_retries: int = 3,
     lifecycle: SandboxLifecycleSettings | None = None,
@@ -236,7 +234,6 @@ def _service(
         id=TEMPLATE,
         command=None,
         working_dir='/workspace/project',
-        init_api_key=SecretStr(init_api_key) if init_api_key else None,
     )
     return E2BSandboxService(
         sandbox_spec_service=PresetSandboxSpecService(specs=[spec]),
@@ -416,28 +413,9 @@ class TestInitHandshake:
         assert headers['Authorization'].startswith('Bearer ')
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('init_api_key', 'sent'), [(INIT_API_KEY, INIT_API_KEY), ('', None)]
-    )
-    async def test_a_configured_init_key_is_sent_too(
-        self, sdk, db_session, init_api_key, sent
-    ):
-        agent_server = FakeAgentServer()
-
-        await _service(
-            db_session, httpx_client=agent_server, init_api_key=init_api_key
-        ).start_sandbox()
-
-        [headers] = agent_server.init_post_headers
-        assert headers.get('X-Init-API-Key') == sent
-        assert headers['Authorization'].startswith('Bearer ')
-
-    @pytest.mark.asyncio
     async def test_secret_key_is_rotated_per_sandbox(self, sdk, db_session):
         agent_server = FakeAgentServer()
-        service = _service(
-            db_session, httpx_client=agent_server, init_api_key=INIT_API_KEY
-        )
+        service = _service(db_session, httpx_client=agent_server)
 
         await service.start_sandbox()
         sdk.create.return_value = SimpleNamespace(sandbox_id='iother456')
@@ -445,7 +423,6 @@ class TestInitHandshake:
 
         first, second = (body['secret_key'] for body in agent_server.init_post_bodies)
         assert first != second
-        assert INIT_API_KEY not in (first, second)
 
     @pytest.mark.asyncio
     async def test_env_carries_worker_ports_and_agent_server_env(
@@ -523,7 +500,6 @@ class TestInitHandshake:
         detail = str(raised.value.detail)
         assert TEMPLATE in detail
         assert TEMPLATE_SETTINGS_COMMAND in detail
-        assert 'E2B_INIT_API_KEY' in detail
 
     @pytest.mark.asyncio
     async def test_other_init_failures_keep_the_generic_message(self, sdk, db_session):
@@ -532,7 +508,7 @@ class TestInitHandshake:
         with pytest.raises(SandboxError) as raised:
             await _service(db_session, httpx_client=agent_server).start_sandbox()
 
-        assert 'Failed to initialize sandbox' in str(raised.value.detail)
+        assert 'Failed to initialize the agent server' in str(raised.value.detail)
 
     @pytest.mark.asyncio
     async def test_waits_for_dormant_through_edge_errors(self, sdk, db_session):

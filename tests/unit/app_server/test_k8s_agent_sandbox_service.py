@@ -75,7 +75,6 @@ from openhands.app_server.utils.encryption_key import EncryptionKey
 
 NAMESPACE = 'openhands-sandboxes'
 POOL = 'openhands-agent-server'
-INIT_API_KEY = 'template-init-key'
 ROUTER_URL = 'https://app.example.com/sandbox-router'
 WEB_URL = 'https://app.example.com'
 OWNER_ID = 'user-1'
@@ -278,7 +277,6 @@ def _service(
     user_id: str | None = OWNER_ID,
     user_context: UserContext | None = None,
     httpx_client=None,
-    init_api_key: str | None = None,
     router_url: str = ROUTER_URL,
     web_url: str | None = WEB_URL,
     webhook_base_url: str | None = None,
@@ -290,7 +288,6 @@ def _service(
         id=POOL,
         command=None,
         working_dir='/workspace/project',
-        init_api_key=SecretStr(init_api_key) if init_api_key else None,
         state_dir=state_dir,
     )
     return K8sAgentSandboxService(
@@ -431,7 +428,6 @@ class TestStartSandbox:
         detail = str(raised.value.detail)
         assert POOL in detail
         assert TEMPLATE_SETTINGS_COMMAND in detail
-        assert 'AGENT_SANDBOX_INIT_API_KEY' in detail
         assert k8s.deleted == [k8s.claimed[0]['name']]
         assert k8s.claims == {}
 
@@ -487,18 +483,6 @@ class TestInitHandshake:
         assert headers['Authorization'].startswith('Bearer ')
 
     @pytest.mark.asyncio
-    async def test_a_configured_init_key_is_sent_too(self, k8s, db_session):
-        agent_server = FakeAgentServer()
-
-        await _service(
-            db_session, k8s, httpx_client=agent_server, init_api_key=INIT_API_KEY
-        ).start_sandbox()
-
-        [headers] = agent_server.init_post_headers
-        assert headers['X-Init-API-Key'] == INIT_API_KEY
-        assert headers['Authorization'].startswith('Bearer ')
-
-    @pytest.mark.asyncio
     async def test_init_body_keeps_the_state_on_the_template_state_volume(
         self, k8s, db_session
     ):
@@ -519,16 +503,15 @@ class TestInitHandshake:
 
     @pytest.mark.asyncio
     async def test_secret_key_is_the_session_key(self, k8s, db_session):
-        """Per sandbox, never the template's shared key, and stable across resume."""
+        """Per sandbox, and stable across resume."""
         agent_server = FakeAgentServer()
 
         sandbox = await _service(
-            db_session, k8s, httpx_client=agent_server, init_api_key=INIT_API_KEY
+            db_session, k8s, httpx_client=agent_server
         ).start_sandbox()
 
         secret_key = agent_server.init_post_bodies[0]['secret_key']
         assert secret_key == sandbox.session_api_key
-        assert secret_key != INIT_API_KEY
 
     @pytest.mark.asyncio
     async def test_env_carries_worker_ports_and_agent_server_env(

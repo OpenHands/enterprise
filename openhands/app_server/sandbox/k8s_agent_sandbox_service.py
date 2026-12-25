@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -11,7 +10,6 @@ from typing import Any, AsyncGenerator, ClassVar
 
 import aiohttp
 import base62
-import httpx
 from fastapi import Request
 from k8s_agent_sandbox import AsyncSandboxClient
 from k8s_agent_sandbox.constants import (
@@ -29,8 +27,8 @@ from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.agent_server_init import (
-    post_init,
-    rejected_init_message,
+    initialize_agent_server,
+    wait_until_dormant,
 )
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.k8s_agent_sandbox_spec_service import (
@@ -151,13 +149,6 @@ def _as_k8s_spec(sandbox_spec: SandboxSpecInfo) -> K8sAgentSandboxSpecInfo:
     if isinstance(sandbox_spec, K8sAgentSandboxSpecInfo):
         return sandbox_spec
     return K8sAgentSandboxSpecInfo(**sandbox_spec.model_dump())
-
-
-def _init_api_key(sandbox_spec: K8sAgentSandboxSpecInfo) -> str | None:
-    """The template's init key, treating an empty value as unset."""
-    if sandbox_spec.init_api_key is None:
-        return None
-    return sandbox_spec.init_api_key.get_secret_value() or None
 
 
 class AgentSandboxClient:
@@ -608,68 +599,23 @@ class K8sAgentSandboxService(ManagedSandboxService):
         initialized is left alone.
         """
         agent_server_url = self._port_url(sandbox_name, sandbox_spec.agent_server_port)
-        if not await self._wait_for_dormant(agent_server_url, allow_initialized):
+        if not await wait_until_dormant(
+            self.httpx_client,
+            agent_server_url,
+            self.init_timeout_seconds,
+            self.poll_interval,
+            allow_initialized=allow_initialized,
+        ):
             return
-
-        try:
-            body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
-            await apply_public_skill_policy(body['env'], self.db_session)
-            response = await post_init(
-                self.httpx_client,
-                agent_server_url,
-                body,
-                self.jwt_service,
-                _init_api_key(sandbox_spec),
-            )
-        except httpx.HTTPError as exc:
-            raise SandboxError(
-                f'Could not reach the agent server in sandbox {sandbox_name}'
-            ) from exc
-        if response.status_code != 200:
-            _logger.error(
-                f'Agent server init for sandbox {sandbox_name} returned '
-                f'{response.status_code}: {response.text}'
-            )
-            if response.status_code == 401:
-                raise SandboxError(
-                    rejected_init_message(
-                        f'The SandboxTemplate behind warm pool {sandbox_spec.id!r}',
-                        'AGENT_SANDBOX_INIT_API_KEY',
-                    )
-                )
-            raise SandboxError(f'Failed to initialize sandbox {sandbox_name}')
-
-    async def _wait_for_dormant(
-        self, agent_server_url: str, allow_initialized: bool
-    ) -> bool:
-        """Poll ``GET /api/init`` until the agent server can be claimed.
-
-        Returns True when it is dormant, and False when it is already
-        initialized and ``allow_initialized`` is set. The router answers 502
-        until the sandbox's DNS name resolves, which is expected and not fatal.
-        """
-        deadline = time.monotonic() + self.init_timeout_seconds
-        while True:
-            try:
-                response = await self.httpx_client.get(f'{agent_server_url}/api/init')
-                if response.status_code == 200:
-                    state = response.json().get('state')
-                    if state == 'dormant':
-                        return True
-                    if state == 'ready':
-                        if allow_initialized:
-                            return False
-                        raise SandboxError(
-                            f'Agent server at {agent_server_url} is already initialized'
-                        )
-            except (httpx.HTTPError, ValueError) as exc:
-                _logger.debug(f'Waiting for {agent_server_url}: {exc}')
-            if time.monotonic() >= deadline:
-                raise SandboxError(
-                    f'Agent server at {agent_server_url} did not become ready '
-                    f'within {self.init_timeout_seconds}s'
-                )
-            await asyncio.sleep(self.poll_interval)
+        body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
+        await apply_public_skill_policy(body['env'], self.db_session)
+        await initialize_agent_server(
+            self.httpx_client,
+            agent_server_url,
+            body,
+            self.jwt_service,
+            template=f'The SandboxTemplate behind warm pool {sandbox_spec.id!r}',
+        )
 
     def _build_init_request(
         self,
@@ -694,10 +640,8 @@ class K8sAgentSandboxService(ManagedSandboxService):
         state_dir = (sandbox_spec.state_dir or workspace_dir).rstrip('/')
         body: dict[str, Any] = {
             'session_api_keys': [session_api_key],
-            # What the agent server uses when it has no secret key of its own.
-            # Sent because a template may boot it holding a shared init key.
-            # It lives as long as the session key, so secrets persisted on the
-            # volume still decrypt after a resume.
+            # Lives as long as the sandbox, so secrets persisted on the volume
+            # still decrypt after a resume.
             'secret_key': session_api_key,
             'conversations_path': f'{state_dir}/conversations',
             'bash_events_dir': f'{state_dir}/bash_events',

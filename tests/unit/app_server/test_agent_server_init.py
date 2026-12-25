@@ -17,8 +17,9 @@ from openhands.agent_server.init_router import InitRequest, check_init_api_key
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox import agent_server_init
 from openhands.app_server.sandbox.agent_server_init import (
+    TEMPLATE_SETTINGS_COMMAND,
     init_signing_keys,
-    post_init,
+    initialize_agent_server,
 )
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.encryption_key import EncryptionKey
@@ -76,23 +77,31 @@ def agent_server(monkeypatch):
     return _boot
 
 
+async def _initialize(server: SimpleNamespace, jwt_service: JwtService) -> None:
+    await initialize_agent_server(
+        server.client, URL, BODY, jwt_service, template='Template tpl-1'
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_template_with_the_public_key_accepts_the_app(agent_server):
     server = agent_server(_template_env())
 
-    response = await post_init(server.client, URL, BODY, _jwt_service())
+    await _initialize(server, _jwt_service())
 
-    assert response.status_code == 200
     assert [r.session_api_keys for r in server.accepted] == [['session-key']]
 
 
 @pytest.mark.asyncio
-async def test_a_template_of_another_install_rejects_the_app(agent_server):
+async def test_a_template_of_another_install_says_how_to_fix_it(agent_server):
     server = agent_server(_template_env('another-install'))
 
-    response = await post_init(server.client, URL, BODY, _jwt_service())
+    with pytest.raises(SandboxError) as raised:
+        await _initialize(server, _jwt_service())
 
-    assert response.status_code == 401
+    detail = str(raised.value.detail)
+    assert 'Template tpl-1' in detail
+    assert TEMPLATE_SETTINGS_COMMAND in detail
     assert server.accepted == []
 
 
@@ -100,11 +109,8 @@ async def test_a_template_of_another_install_rejects_the_app(agent_server):
 async def test_a_template_from_before_a_secret_rotation_still_works(agent_server):
     server = agent_server(_template_env(OLD_SECRET))
 
-    response = await post_init(
-        server.client, URL, BODY, _jwt_service(SECRET, OLD_SECRET)
-    )
+    await _initialize(server, _jwt_service(SECRET, OLD_SECRET))
 
-    assert response.status_code == 200
     assert len(server.accepted) == 1
 
 
@@ -113,33 +119,12 @@ async def test_a_recovery_secret_does_not_sign(agent_server):
     """It is kept only to decrypt, because it may have leaked."""
     server = agent_server(_template_env(OLD_SECRET))
 
-    response = await post_init(
-        server.client,
-        URL,
-        BODY,
-        _jwt_service(SECRET, OLD_SECRET, verify_signatures=False),
-    )
+    with pytest.raises(SandboxError, match='public key'):
+        await _initialize(
+            server, _jwt_service(SECRET, OLD_SECRET, verify_signatures=False)
+        )
 
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    'template_env',
-    [{'OH_SECRET_KEY': 'static-key'}, _template_env()],
-    ids=['template built with the key', 'template rebuilt with the public key'],
-)
-async def test_a_configured_init_key_covers_old_and_rebuilt_templates(
-    agent_server, template_env
-):
-    server = agent_server(template_env)
-
-    response = await post_init(
-        server.client, URL, BODY, _jwt_service(), init_api_key='static-key'
-    )
-
-    assert response.status_code == 200
-    assert len(server.accepted) == 1
+    assert server.accepted == []
 
 
 @pytest.mark.asyncio
@@ -147,7 +132,7 @@ async def test_a_template_that_anyone_can_initialize_is_refused(agent_server):
     server = agent_server({})
 
     with pytest.raises(SandboxError, match='without a credential'):
-        await post_init(server.client, URL, BODY, _jwt_service())
+        await _initialize(server, _jwt_service())
 
     assert server.accepted == []
 

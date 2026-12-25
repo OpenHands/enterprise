@@ -1,8 +1,8 @@
-"""How the app proves itself to a dormant agent server on ``POST /api/init``.
+"""Claim a dormant agent server: wait for it, then initialize it.
 
 A template boots its agent server with this install's public key, and the app
-signs a one-minute token for each call. So a template holds no secret, and code
-running in one sandbox learns nothing that claims another.
+signs a short-lived token for each ``POST /api/init``. So a template holds no
+secret, and code running in one sandbox learns nothing that claims another.
 
 The key pair is derived from the app's own secret (``JWT_SECRET``), so there is
 nothing to store or configure. Print the settings a template boots with:
@@ -10,8 +10,10 @@ nothing to store or configure. Print the settings a template boots with:
     python -m openhands.app_server.sandbox.agent_server_init
 """
 
+import asyncio
 import hashlib
 import json
+import logging
 import sys
 import time
 from dataclasses import dataclass
@@ -25,6 +27,8 @@ from jwt.algorithms import OKPAlgorithm
 
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.services.jwt_service import JwtService
+
+_logger = logging.getLogger(__name__)
 
 # Templates outlive releases. Changing any of these locks the app out of every
 # template already built.
@@ -94,56 +98,90 @@ def init_signing_keys(jwt_service: JwtService) -> list[InitSigningKey]:
     ]
 
 
-async def post_init(
+async def wait_until_dormant(
+    httpx_client: httpx.AsyncClient,
+    agent_server_url: str,
+    timeout_seconds: float,
+    poll_interval: float,
+    allow_initialized: bool = False,
+) -> bool:
+    """Poll ``GET /api/init`` until the agent server can be claimed.
+
+    Returns True when it is dormant, and False when it is already initialized
+    and ``allow_initialized`` is set. ``/ready`` cannot tell: it answers 200
+    while the server is dormant. A proxy may answer 502 until the server is
+    reachable, which is not fatal.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            response = await httpx_client.get(f'{agent_server_url}/api/init')
+            if response.status_code == 200:
+                state = response.json().get('state')
+                if state == 'dormant':
+                    return True
+                if state == 'ready':
+                    if allow_initialized:
+                        return False
+                    raise SandboxError(
+                        f'Agent server at {agent_server_url} is already initialized'
+                    )
+        except (httpx.HTTPError, ValueError) as exc:
+            _logger.debug(f'Waiting for {agent_server_url}: {exc}')
+        if time.monotonic() >= deadline:
+            raise SandboxError(
+                f'Agent server at {agent_server_url} did not become ready '
+                f'within {timeout_seconds}s'
+            )
+        await asyncio.sleep(poll_interval)
+
+
+async def initialize_agent_server(
     httpx_client: httpx.AsyncClient,
     agent_server_url: str,
     body: dict[str, Any],
     jwt_service: JwtService,
-    init_api_key: str | None = None,
-) -> httpx.Response:
-    """Initialize a dormant agent server, and return its last answer.
+    template: str,
+) -> None:
+    """Send a dormant agent server its runtime config.
 
-    ``init_api_key`` is for a template built with an ``OH_SECRET_KEY`` instead
-    of the public key. A 401 means the template accepts neither.
+    ``template`` names the sandbox's template in an error.
     """
     url = f'{agent_server_url}/api/init'
-    await _require_locked(httpx_client, url)
-    headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
-    for key in init_signing_keys(jwt_service):
-        response = await httpx_client.post(
-            url,
-            json=body,
-            headers={**headers, 'Authorization': f'Bearer {key.token()}'},
-        )
-        if response.status_code != 401:
-            break
-    return response
-
-
-async def _require_locked(httpx_client: httpx.AsyncClient, url: str) -> None:
-    """Refuse an agent server that anyone could initialize.
-
-    One from before public keys ignores the setting and serves init to
-    everyone. The body is not a valid init, so an open server rejects it
-    without leaving the dormant state.
-    """
-    response = await httpx_client.post(url, json=[])
-    if response.status_code != 401:
+    try:
+        # A server from before public keys ignores the setting and lets anyone
+        # initialize it. This body is not a valid init, so such a server
+        # rejects it without leaving the dormant state.
+        unsigned = await httpx_client.post(url, json=[])
+        if unsigned.status_code != 401:
+            raise SandboxError(
+                f'{template} answered {unsigned.status_code} instead of 401 to an '
+                'init call without a credential. Build it from an agent server '
+                'image that supports public keys (1.67.0 or later).'
+            )
+        for key in init_signing_keys(jwt_service):
+            response = await httpx_client.post(
+                url, json=body, headers={'Authorization': f'Bearer {key.token()}'}
+            )
+            if response.status_code != 401:
+                break
+    except httpx.HTTPError as exc:
         raise SandboxError(
-            f'The agent server answered {response.status_code} instead of 401 to an '
-            'init call without a credential. Build its template from an agent server '
-            'image that supports public keys (1.67.0 or later).'
-        )
-
-
-def rejected_init_message(template: str, init_api_key_env: str) -> str:
-    """What to do about a template that answered 401."""
-    return (
-        f"{template} does not accept this app server's init token. Run "
-        f'`{TEMPLATE_SETTINGS_COMMAND}` on the app server and rebuild the template '
-        f'with the settings it prints. For a template built with an OH_SECRET_KEY, '
-        f'set {init_api_key_env} to that value.'
+            f'Could not reach the agent server at {agent_server_url}'
+        ) from exc
+    if response.status_code == 200:
+        return
+    _logger.error(
+        f'Agent server init at {agent_server_url} returned '
+        f'{response.status_code}: {response.text}'
     )
+    if response.status_code == 401:
+        raise SandboxError(
+            f"{template} was not built with this app server's public key. Run "
+            f'`{TEMPLATE_SETTINGS_COMMAND}` on the app server and rebuild the '
+            'template with the settings it prints.'
+        )
+    raise SandboxError(f'Failed to initialize the agent server at {agent_server_url}')
 
 
 def main() -> int:

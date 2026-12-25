@@ -1,13 +1,11 @@
 import asyncio
 import logging
 import os
-import time
 from dataclasses import dataclass, field
 from posixpath import dirname
 from typing import Any, AsyncGenerator, ClassVar
 
 import base62
-import httpx
 from e2b import (
     AsyncSandbox,
     AuthenticationException,
@@ -22,8 +20,8 @@ from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.agent_server_init import (
-    post_init,
-    rejected_init_message,
+    initialize_agent_server,
+    wait_until_dormant,
 )
 from openhands.app_server.sandbox.e2b_sandbox_spec_service import (
     E2BSandboxSpecInfo,
@@ -102,13 +100,6 @@ def _as_e2b_spec(sandbox_spec: SandboxSpecInfo) -> E2BSandboxSpecInfo:
     if isinstance(sandbox_spec, E2BSandboxSpecInfo):
         return sandbox_spec
     return E2BSandboxSpecInfo(**sandbox_spec.model_dump())
-
-
-def _init_api_key(sandbox_spec: E2BSandboxSpecInfo) -> str | None:
-    """The template's init key, treating an empty value as unset."""
-    if sandbox_spec.init_api_key is None:
-        return None
-    return sandbox_spec.init_api_key.get_secret_value() or None
 
 
 # `AuthenticationException` is the one E2B error that does not inherit from
@@ -501,10 +492,9 @@ class E2BSandboxService(ManagedSandboxService):
                 e2b_sandbox_id, sandbox_spec, session_api_key, extra_env=extra_env
             )
         except BaseException:
-            # Init is never retried: the rotated secret_key means a second
-            # attempt answers 401, which is indistinguishable from a wrong key.
-            # Creating a sandbox is sub-second, so throwing away a failed claim
-            # is cheaper than reasoning about a half-initialized one.
+            # Init is never retried. Creating a sandbox is sub-second, so
+            # throwing away a failed claim is cheaper than reasoning about a
+            # half-initialized one.
             await self._kill_quietly(e2b_sandbox_id)
             raise
 
@@ -542,63 +532,21 @@ class E2BSandboxService(ManagedSandboxService):
         agent_server_url = self._host_url(
             e2b_sandbox_id, sandbox_spec.agent_server_port
         )
-        await self._wait_for_dormant(agent_server_url)
-
-        try:
-            body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
-            await apply_public_skill_policy(body['env'], self.db_session)
-            response = await post_init(
-                self.httpx_client,
-                agent_server_url,
-                body,
-                self.jwt_service,
-                _init_api_key(sandbox_spec),
-            )
-        except httpx.HTTPError as exc:
-            raise SandboxError(
-                f'Could not reach the agent server for sandbox {e2b_sandbox_id}'
-            ) from exc
-        if response.status_code != 200:
-            _logger.error(
-                f'Agent server init for sandbox {e2b_sandbox_id} returned '
-                f'{response.status_code}: {response.text}'
-            )
-            if response.status_code == 401:
-                raise SandboxError(
-                    rejected_init_message(
-                        f'E2B template {sandbox_spec.id!r}', 'E2B_INIT_API_KEY'
-                    )
-                )
-            raise SandboxError(f'Failed to initialize sandbox {e2b_sandbox_id}')
-
-    async def _wait_for_dormant(self, agent_server_url: str) -> None:
-        """Poll ``GET /api/init`` until the agent server is ready to be claimed.
-
-        ``/ready`` is not a discriminator here - it answers 200 while the server
-        is dormant - so the init state is the only reliable signal. While
-        uvicorn is still binding the port the E2B edge answers 502 rather than
-        the agent server, which is expected and not fatal.
-        """
-        deadline = time.monotonic() + self.init_timeout_seconds
-        while True:
-            try:
-                response = await self.httpx_client.get(f'{agent_server_url}/api/init')
-                if response.status_code == 200:
-                    state = response.json().get('state')
-                    if state == 'dormant':
-                        return
-                    if state == 'ready':
-                        raise SandboxError(
-                            f'Agent server at {agent_server_url} is already initialized'
-                        )
-            except (httpx.HTTPError, ValueError) as exc:
-                _logger.debug(f'Waiting for {agent_server_url}: {exc}')
-            if time.monotonic() >= deadline:
-                raise SandboxError(
-                    f'Agent server at {agent_server_url} did not become ready '
-                    f'within {self.init_timeout_seconds}s'
-                )
-            await asyncio.sleep(self.init_poll_interval)
+        await wait_until_dormant(
+            self.httpx_client,
+            agent_server_url,
+            self.init_timeout_seconds,
+            self.init_poll_interval,
+        )
+        body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
+        await apply_public_skill_policy(body['env'], self.db_session)
+        await initialize_agent_server(
+            self.httpx_client,
+            agent_server_url,
+            body,
+            self.jwt_service,
+            template=f'E2B template {sandbox_spec.id!r}',
+        )
 
     def _build_init_request(
         self,
@@ -609,9 +557,7 @@ class E2BSandboxService(ManagedSandboxService):
         """Build the ``POST /api/init`` body.
 
         The agent server forbids extra fields, so this carries only what it
-        accepts. ``secret_key`` is rotated per sandbox: it encrypts secrets at
-        rest inside the sandbox, and the template ships with a static value
-        shared by every sandbox built from it.
+        accepts. ``secret_key`` encrypts secrets at rest inside the sandbox.
         """
         # The spec's working dir is the project checkout; its parent is the
         # workspace root. The agent server's own state lives outside it, in
