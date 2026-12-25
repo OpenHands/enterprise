@@ -682,6 +682,9 @@ class GitHubAppServiceAccountGitConnection(BaseModel):
     app_id: int = Field(gt=0)
     installation_id: int = Field(gt=0)
     private_key: SecretStr = Field(min_length=1, max_length=16384)
+    # A GitHub Enterprise Cloud data residency tenant (``TENANT.ghe.com``).
+    # Omitted, empty or ``github.com`` means github.com.
+    host: str | None = Field(default=None, max_length=2048)
 
 
 class BitbucketDataCenterServiceAccountGitConnection(BaseModel):
