@@ -40,6 +40,8 @@ SESSION_API_KEY_VARIABLE = 'OH_SESSION_API_KEYS_0'
 # header must reference this name instead (enterprise#632).
 REMOTE_SESSION_API_KEY_VARIABLE = 'SESSION_API_KEY'
 WEBHOOK_CALLBACK_VARIABLE = 'OH_WEBHOOKS_0_BASE_URL'
+# The agent server passes this to openvscode-server as --server-base-path.
+VSCODE_BASE_PATH_VARIABLE = 'OH_VSCODE_BASE_PATH'
 ALLOW_CORS_ORIGINS_VARIABLE = 'OH_ALLOW_CORS_ORIGINS_0'
 
 # Conversation-secret key under which the per-conversation Azure DevOps
@@ -578,3 +580,12 @@ class SandboxServiceInjector(DiscriminatedUnionMixin, Injector[SandboxService], 
         from openhands.app_server.config import get_sandbox_spec_service
 
         return get_sandbox_spec_service(state, request)
+
+    def internal_sandbox_url(self, url: str) -> str | None:
+        """The app server's own address for a public sandbox URL, if there is one."""
+        return None
+
+    @property
+    def local_backend(self) -> str | None:
+        """Its ``StoredSandbox.backend``, if it runs sandboxes on this Docker host."""
+        return None

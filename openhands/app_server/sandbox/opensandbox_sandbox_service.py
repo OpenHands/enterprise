@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from posixpath import dirname
 from typing import Any, AsyncGenerator, ClassVar
+from urllib.parse import urlsplit
 
 import base62
 from fastapi import Request
@@ -20,6 +21,7 @@ from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.agent_server_init import (
+    init_signing_keys,
     initialize_agent_server,
     wait_until_dormant,
 )
@@ -31,7 +33,9 @@ from openhands.app_server.sandbox.managed_sandbox_service import (
     ProviderOutcome,
 )
 from openhands.app_server.sandbox.opensandbox_sandbox_spec_service import (
+    OpenSandboxRuntime,
     OpenSandboxSandboxSpecInfo,
+    get_opensandbox_runtime,
 )
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
@@ -45,7 +49,10 @@ from openhands.app_server.sandbox.sandbox_models import (
     SandboxStartedBy,
     SandboxStatus,
 )
-from openhands.app_server.sandbox.sandbox_service import SandboxService
+from openhands.app_server.sandbox.sandbox_service import (
+    VSCODE_BASE_PATH_VARIABLE,
+    SandboxService,
+)
 from openhands.app_server.sandbox.sandbox_spec_models import (
     AgentProfileSandboxSpec,
     SandboxSpecInfo,
@@ -74,6 +81,10 @@ from openhands.app_server.sandbox.sandbox_store import (
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.specifiy_user_context import ADMIN
+from openhands.app_server.utils.docker_utils import (
+    replace_url_origin,
+    sandbox_url_for_app_server,
+)
 from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
@@ -81,12 +92,18 @@ _logger = logging.getLogger(__name__)
 # The agent server keeps conversations and bash events here, outside the
 # workspace the agent may serve on the app ports (OHE-3812).
 STATE_DIR = '/var/openhands'
+# A container runs as the image's user, who cannot create STATE_DIR.
+DOCKER_STATE_DIR = '/home/openhands/.agent-server'
 
 # Metadata keys that tag managed sandboxes, so that one with no row can be
 # found. Ownership itself lives in the sandbox table. Fast Sandbox stores
 # metadata as Kubernetes labels, so keys must be DNS labels.
 MANAGED_METADATA_KEY = 'oh-managed'
 CREATED_BY_USER_ID_METADATA_KEY = 'oh-user-id'
+
+# What a sandbox gets when OpenSandbox starts it from an image. A template has
+# its own size.
+DOCKER_RESOURCES = {'cpu': '2', 'memory': '4Gi'}
 
 WORKER_1_PORT = 8011
 WORKER_2_PORT = 8012
@@ -148,6 +165,9 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
     OpenSandbox ingress gateway routes that host, so it must run with
     ``--fast-sandbox-namespace``. The agent server authenticates every request
     with the session API key.
+
+    With ``runtime`` set to ``docker`` each sandbox is a plain container started
+    from an image, for trying OpenSandbox on a machine without KVM.
     """
 
     backend: ClassVar[str] = OPENSANDBOX_BACKEND
@@ -159,6 +179,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
     api_protocol: str
     api_key: str
     sandbox_url_pattern: str
+    runtime: OpenSandboxRuntime
     timeout_seconds: int
     ready_timeout_seconds: int
     init_timeout_seconds: int
@@ -424,15 +445,7 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
         deadline = time.monotonic() + self.resume_timeout_seconds
         while True:
             try:
-                sandbox = await Sandbox.create_from_template(
-                    sandbox_spec.id,
-                    timeout=timedelta(seconds=self.timeout_seconds),
-                    ready_timeout=timedelta(seconds=self.ready_timeout_seconds),
-                    metadata=metadata,
-                    connection_config=self._connection_config(),
-                    # The agent server's init state is the readiness signal.
-                    skip_health_check=True,
-                )
+                sandbox = await self._create_at_provider(sandbox_spec, metadata)
                 break
             except SandboxException as exc:
                 if _is_busy(exc) and time.monotonic() < deadline:
@@ -491,6 +504,41 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             created_at=stored_sandbox.created_at,
         )
 
+    async def _create_at_provider(
+        self, sandbox_spec: OpenSandboxSandboxSpecInfo, metadata: dict[str, str]
+    ) -> Sandbox:
+        options: dict[str, Any] = {
+            'timeout': timedelta(seconds=self.timeout_seconds),
+            'ready_timeout': timedelta(seconds=self.ready_timeout_seconds),
+            'metadata': metadata,
+            'connection_config': self._connection_config(),
+            # The agent server's init state is the readiness signal.
+            'skip_health_check': True,
+        }
+        if self.runtime == OpenSandboxRuntime.FAST_SANDBOX:
+            return await Sandbox.create_from_template(sandbox_spec.id, **options)
+        return await Sandbox.create(
+            sandbox_spec.id,
+            entrypoint=['/bin/sh', '-c', self._start_command(sandbox_spec)],
+            env={
+                'OH_DEFERRED_INIT': '1',
+                **init_signing_keys(self.jwt_service)[0].template_env(),
+            },
+            resource=DOCKER_RESOURCES,
+            **options,
+        )
+
+    def _start_command(self, sandbox_spec: OpenSandboxSandboxSpecInfo) -> str:
+        # Behind a proxy that routes by path, VS Code has to know its path when
+        # it starts. OpenSandbox sets OPENSANDBOX_ID in the container.
+        vscode_url = self._host_url('$OPENSANDBOX_ID', sandbox_spec.vscode_port)
+        vscode_path = urlsplit(vscode_url).path.rstrip('/')
+        return (
+            f'export {VSCODE_BASE_PATH_VARIABLE}="{vscode_path}"; '
+            'exec /usr/local/bin/openhands-agent-server --host 0.0.0.0 '
+            f'--port {sandbox_spec.agent_server_port}'
+        )
+
     async def _kill_quietly(self, sandbox_id: str) -> None:
         try:
             async with self._manager() as manager:
@@ -507,7 +555,9 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
         extra_env: dict[str, str] | None = None,
     ) -> None:
         """Wait for the dormant agent server and hand it its runtime config."""
-        agent_server_url = self._host_url(sandbox_id, sandbox_spec.agent_server_port)
+        agent_server_url = sandbox_url_for_app_server(
+            self._host_url(sandbox_id, sandbox_spec.agent_server_port)
+        )
         await wait_until_dormant(
             self.httpx_client,
             agent_server_url,
@@ -538,11 +588,14 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
         workspace_dir = dirname(working_dir)
         if workspace_dir in ('', '/'):
             workspace_dir = working_dir
+        state_dir = (
+            DOCKER_STATE_DIR if self.runtime == OpenSandboxRuntime.DOCKER else STATE_DIR
+        )
         body: dict[str, Any] = {
             'session_api_keys': [session_api_key],
             'secret_key': base62.encodebytes(os.urandom(32)),
-            'conversations_path': f'{STATE_DIR}/conversations',
-            'bash_events_dir': f'{STATE_DIR}/bash_events',
+            'conversations_path': f'{state_dir}/conversations',
+            'bash_events_dir': f'{state_dir}/bash_events',
             'conversation_worktree_root': f'{workspace_dir}/worktrees',
             'env': {
                 WORKER_1: str(WORKER_1_PORT),
@@ -693,6 +746,22 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
             'to OPENSANDBOX_SANDBOX_URL_PATTERN.'
         ),
     )
+    sandbox_internal_url: str | None = Field(
+        default_factory=lambda: os.getenv('OPENSANDBOX_SANDBOX_INTERNAL_URL') or None,
+        description=(
+            'URL the app server uses to reach sandboxes. It replaces the origin of '
+            'sandbox_url_pattern, which is the address browsers use. Defaults to '
+            'OPENSANDBOX_SANDBOX_INTERNAL_URL.'
+        ),
+    )
+    runtime: OpenSandboxRuntime = Field(
+        default_factory=get_opensandbox_runtime,
+        description=(
+            "'fast-sandbox' starts microVMs from templates. 'docker' starts plain "
+            'containers from an image, for a local trial. Defaults to '
+            'OPENSANDBOX_RUNTIME.'
+        ),
+    )
     timeout_seconds: int = Field(
         default=30 * 24 * 3600,
         description=(
@@ -724,6 +793,16 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
         ),
     )
 
+    def internal_sandbox_url(self, url: str) -> str | None:
+        return replace_url_origin(
+            url, self.sandbox_url_pattern, self.sandbox_internal_url
+        )
+
+    @property
+    def local_backend(self) -> str | None:
+        on_docker = self.runtime == OpenSandboxRuntime.DOCKER
+        return OPENSANDBOX_BACKEND if on_docker else None
+
     async def inject(
         self, state: InjectorState, request: Request | None = None
     ) -> AsyncGenerator[SandboxService, None]:
@@ -753,6 +832,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
                 api_protocol=self.api_protocol,
                 api_key=self.api_key,
                 sandbox_url_pattern=self.sandbox_url_pattern,
+                runtime=self.runtime,
                 timeout_seconds=self.timeout_seconds,
                 max_num_sandboxes=self.max_num_sandboxes,
                 ready_timeout_seconds=self.ready_timeout_seconds,
