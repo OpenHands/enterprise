@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from math import ceil
 from typing import Any, AsyncGenerator, BinaryIO, NamedTuple, Sequence, cast
 from urllib.parse import quote, urlparse
 from uuid import UUID, uuid4
@@ -2514,10 +2515,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         yield task
 
-        # Resume if paused
+        startup_timeout = self.sandbox_startup_timeout
         resumed = sandbox.status == SandboxStatus.PAUSED
         if resumed:
-            await self.sandbox_service.resume_sandbox(sandbox.id)
+            if isinstance(self.sandbox_service, RemoteSandboxService):
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + startup_timeout
+                await self.sandbox_service.resume_sandbox_for_start(
+                    sandbox.id, deadline=deadline
+                )
+                startup_timeout = max(0, ceil(deadline - loop.time()))
+            else:
+                await self.sandbox_service.resume_sandbox(sandbox.id)
 
         # Check for immediate error states
         if sandbox.status in (None, SandboxStatus.ERROR):
@@ -2534,7 +2543,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Use shared wait_for_sandbox_running utility to poll for ready state
         running = await self.sandbox_service.wait_for_sandbox_running(
             sandbox.id,
-            timeout=self.sandbox_startup_timeout,
+            timeout=startup_timeout,
             poll_interval=self.sandbox_startup_poll_frequency,
             httpx_client=self.httpx_client,
         )

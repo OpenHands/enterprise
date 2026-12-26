@@ -136,6 +136,22 @@ class SandboxRuntimeLookupError(Exception):
     """
 
 
+class WorkspaceCopyPending(SandboxError):
+    CODE = 'workspace_copy_pending'
+    RETRY_SECONDS = 4
+
+    def __init__(self, message: str | None = None):
+        super().__init__(
+            status_code=409,
+            detail={
+                'code': self.CODE,
+                'message': message
+                or 'Workspace copy is starting. Retry resume shortly.',
+            },
+            headers={'Retry-After': str(self.RETRY_SECONDS)},
+        )
+
+
 def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
     return SandboxRecord(
         id=stored_sandbox.id,
@@ -147,15 +163,20 @@ def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
     )
 
 
-def _runtime_api_error_detail(response: httpx.Response) -> str | None:
-    """Return the runtime API's ``detail`` string from an error response, if any."""
+def _runtime_api_error_detail(response: httpx.Response) -> str | dict[str, Any] | None:
+    """Read the runtime's structured copy conflict or legacy detail."""
     try:
         data = response.json()
     except ValueError:
         return None
-    if isinstance(data, dict) and isinstance(data.get('detail'), str):
-        return data['detail']
-    return None
+    if not isinstance(data, dict):
+        return None
+    for key in ('error', 'detail'):
+        value = data.get(key)
+        if isinstance(value, dict) and value.get('code') == WorkspaceCopyPending.CODE:
+            return value
+    detail = data.get('detail')
+    return detail if isinstance(detail, str) else None
 
 
 def _runtime_api_error_message(response: httpx.Response) -> str:
@@ -1153,6 +1174,9 @@ class RemoteSandboxService(SandboxService):
         one is a 404, and anything else is a genuine structured conflict.
         """
         upstream_detail = _runtime_api_error_detail(response)
+        if isinstance(upstream_detail, dict):
+            message = upstream_detail.get('message')
+            raise WorkspaceCopyPending(message if isinstance(message, str) else None)
         runtime_data = await self._get_runtime_for_resume(sandbox_id)
         if runtime_data is None:
             return False
@@ -1221,6 +1245,25 @@ class RemoteSandboxService(SandboxService):
         outcome = await self.resume_sandbox_with_outcome(sandbox_id)
         return outcome != SandboxResumeOutcome.NOT_FOUND
 
+    async def resume_sandbox_for_start(
+        self, sandbox_id: str, *, deadline: float
+    ) -> None:
+        """Retry a workspace copy conflict within the conversation startup budget."""
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                await self.resume_sandbox(sandbox_id)
+                return
+            except WorkspaceCopyPending as exc:
+                # Release the database connection while the copy starts.
+                await self.db_session.commit()
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(exc.RETRY_SECONDS, remaining))
+                if loop.time() >= deadline:
+                    raise
+
     async def resume_sandbox_with_outcome(
         self, sandbox_id: str
     ) -> SandboxResumeOutcome:
@@ -1274,6 +1317,11 @@ class RemoteSandboxService(SandboxService):
             # stopped / unknown: the runtime is gone, which is distinct from a
             # state conflict.
             return SandboxResumeOutcome.NOT_FOUND
+        if (
+            status == SandboxStatus.PAUSED
+            and runtime_data.get('workspace_copy_pending') is True
+        ):
+            raise WorkspaceCopyPending()
 
         # Enforce sandbox limits only when a real paused-to-starting transition
         # is about to happen (this fetches the runtime API's global /list).

@@ -29,7 +29,10 @@ from openhands.app_server.app_conversation.sql_app_conversation_start_task_servi
     SQLAppConversationStartTaskService,
 )
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
-from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
+from openhands.app_server.sandbox.remote_sandbox_service import (
+    RemoteSandboxService,
+    WorkspaceCopyPending,
+)
 from openhands.app_server.sandbox.sandbox_router import resume_sandbox
 from openhands.app_server.sandbox.sandbox_store import StoredSandbox
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
@@ -55,6 +58,9 @@ async def delete_case(async_session_maker, monkeypatch):
         lookup_entered=asyncio.Event(),
         stop_release=None,
         stop_status=200,
+        resume_response=httpx.Response(
+            409, json={'detail': 'Workspace copy is starting. Retry resume shortly.'}
+        ),
     )
     finalized = asyncio.Event()
     finalizer_scheduled = asyncio.Event()
@@ -108,10 +114,11 @@ async def delete_case(async_session_maker, monkeypatch):
         if path == '/list':
             return httpx.Response(200, json={'runtimes': []})
         if path == '/resume':
-            return httpx.Response(
-                409,
-                json={'detail': 'Workspace copy is starting. Retry resume shortly.'},
-            )
+            if case.resume_response.is_success:
+                case.runtime['status'] = 'running'
+            return case.resume_response
+        if path == '/alive':
+            return httpx.Response(200)
         if path == '/api/conversations':
             return httpx.Response(200, json=[])
         if path.startswith('/api/conversations/'):
@@ -505,7 +512,7 @@ async def test_flag_accepts_one(delete_case, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_resume_conflict_surfaces_workspace_copy_retry_message(delete_case):
+async def test_legacy_resume_conflict_preserves_ordinary_error(delete_case):
     case = delete_case
     case.runtime['status'] = 'paused'
 
@@ -523,4 +530,109 @@ async def test_resume_conflict_surfaces_workspace_copy_retry_message(delete_case
         'current_status': 'paused',
         'message': 'Workspace copy is starting. Retry resume shortly.',
     }
+    assert exc.value.headers is None
     assert mutations(case) == [('POST', '/resume')]
+
+
+@pytest.mark.asyncio
+async def test_resume_copy_hint_skips_quota_and_returns_retry_after(delete_case):
+    case = delete_case
+    case.runtime.update(status='paused', workspace_copy_pending=True)
+
+    with pytest.raises(WorkspaceCopyPending) as exc:
+        await resume_sandbox(
+            case.target.sandbox_id,
+            case.sandbox.user_context,
+            case.sandbox,
+            case.db_session,
+        )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail == {
+        'code': 'workspace_copy_pending',
+        'message': 'Workspace copy is starting. Retry resume shortly.',
+    }
+    assert exc.value.headers == {'Retry-After': '4'}
+    assert [(req.method, req.url.path) for req in case.requests] == [
+        ('GET', f'/sessions/{case.target.sandbox_id}'),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('envelope', ['error', 'detail'])
+async def test_resume_post_copy_conflict_returns_retry_after(delete_case, envelope):
+    case = delete_case
+    case.runtime['status'] = 'paused'
+    detail = {
+        'code': 'workspace_copy_pending',
+        'message': 'Retry when the copy is ready.',
+    }
+    case.resume_response = httpx.Response(409, json={envelope: detail})
+
+    with pytest.raises(WorkspaceCopyPending) as exc:
+        await resume_sandbox(
+            case.target.sandbox_id,
+            case.sandbox.user_context,
+            case.sandbox,
+            case.db_session,
+        )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail == detail
+    assert exc.value.headers == {'Retry-After': '4'}
+    assert [(req.method, req.url.path) for req in case.requests] == [
+        ('GET', f'/sessions/{case.target.sandbox_id}'),
+        ('GET', '/list'),
+        ('POST', '/resume'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_app_start_retries_copy_without_an_open_transaction(
+    delete_case, app_db_session, monkeypatch
+):
+    case = delete_case
+    case.runtime.update(status='paused', workspace_copy_pending=True)
+    case.resume_response = httpx.Response(200, json={'session_api_key': 'resumed-key'})
+    monkeypatch.setattr(case.app, '_require_profile_spec_available', AsyncMock())
+    monkeypatch.setattr(case.app, '_require_attached_sandbox_egress_group', AsyncMock())
+    sleep = asyncio.sleep
+    copy_waits = []
+
+    async def finish_copy(delay):
+        if delay != WorkspaceCopyPending.RETRY_SECONDS:
+            await sleep(delay)
+            return
+        assert not case.db_session.in_transaction()
+        copy_waits.append(delay)
+        case.runtime['workspace_copy_pending'] = False
+
+    monkeypatch.setattr(asyncio, 'sleep', finish_copy)
+    task = AppConversationStartTask(
+        created_by_user_id=case.owner_id,
+        request=AppConversationStartRequest(sandbox_id=case.target.sandbox_id),
+    )
+    async with aclosing(case.app._wait_for_sandbox_start(task)) as launch:
+        await case.starts.save_app_conversation_start_task(await anext(launch))
+        with pytest.raises(StopAsyncIteration):
+            await anext(launch)
+
+    assert copy_waits == [4]
+    assert mutations(case) == [('POST', '/resume')]
+    assert [req.url.path for req in case.requests].count('/list') == 1
+
+
+@pytest.mark.asyncio
+async def test_app_start_copy_retry_respects_startup_deadline(delete_case):
+    case = delete_case
+    case.runtime.update(status='paused', workspace_copy_pending=True)
+
+    with pytest.raises(WorkspaceCopyPending):
+        await case.sandbox.resume_sandbox_for_start(
+            case.target.sandbox_id, deadline=asyncio.get_running_loop().time() + 1.0
+        )
+
+    assert not case.db_session.in_transaction()
+    assert [(req.method, req.url.path) for req in case.requests] == [
+        ('GET', f'/sessions/{case.target.sandbox_id}'),
+    ]
