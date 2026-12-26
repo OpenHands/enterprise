@@ -34,17 +34,38 @@ def _credential_row(session_maker, org_id, user_id):
 @pytest.fixture
 async def configured(gateway_org):
     await admin_service.set_org_gateway(
-        gateway_org.id, 'gw-1', GATEWAY_CONFIG, enabled=True, actor='setup'
+        gateway_org.id,
+        GATEWAY_CONFIG,
+        enabled=True,
+        actor='setup',
+        check_with_gateway=False,
     )
     return gateway_org
 
 
 async def test_saves_a_valid_config_with_its_actor(gateway_org, session_maker):
-    await admin_service.set_org_gateway(
-        gateway_org.id, 'gw-1', GATEWAY_CONFIG, enabled=True, actor=ACTOR
+    gateway_id = await admin_service.set_org_gateway(
+        gateway_org.id,
+        GATEWAY_CONFIG,
+        enabled=True,
+        actor=ACTOR,
+        check_with_gateway=False,
     )
     row = _config_row(session_maker, gateway_org.id)
-    assert (row.gateway_id, row.enabled, row.updated_by) == ('gw-1', True, ACTOR)
+    assert gateway_id.startswith('gw-')
+    assert (row.gateway_id, row.enabled, row.updated_by) == (gateway_id, True, ACTOR)
+
+
+async def test_a_later_save_keeps_the_gateway_id(configured, session_maker):
+    first = _config_row(session_maker, configured.id).gateway_id
+    kept = await admin_service.set_org_gateway(
+        configured.id,
+        GATEWAY_CONFIG,
+        enabled=False,
+        actor=ACTOR,
+        check_with_gateway=False,
+    )
+    assert kept == first == _config_row(session_maker, configured.id).gateway_id
 
 
 @pytest.mark.parametrize(
@@ -61,7 +82,11 @@ async def test_refuses_an_invalid_config_without_saving(
 ):
     with pytest.raises(GatewayAdminError, match='^invalid gateway configuration: '):
         await admin_service.set_org_gateway(
-            gateway_org.id, 'gw-1', config, enabled=True, actor=ACTOR
+            gateway_org.id,
+            config,
+            enabled=True,
+            actor=ACTOR,
+            check_with_gateway=False,
         )
     assert _config_row(session_maker, gateway_org.id) is None
 
@@ -70,7 +95,12 @@ async def test_sets_a_key_with_stripped_aliases_and_its_actor(
     configured, session_maker
 ):
     version = await admin_service.set_member_key(
-        configured.id, configured.member, KEY, [' alias-a', 'alias-b '], actor=ACTOR
+        configured.id,
+        configured.member,
+        KEY,
+        [' alias-a', 'alias-b '],
+        actor=ACTOR,
+        check_with_gateway=False,
     )
     row = _credential_row(session_maker, configured.id, configured.member)
     assert version == 1
@@ -93,14 +123,24 @@ async def test_refuses_a_key_without_saving(
 ):
     with pytest.raises(GatewayAdminError, match=problem):
         await admin_service.set_member_key(
-            configured.id, configured.member, key, models, actor=ACTOR
+            configured.id,
+            configured.member,
+            key,
+            models,
+            actor=ACTOR,
+            check_with_gateway=False,
         )
     assert _credential_row(session_maker, configured.id, configured.member) is None
 
 
 async def test_saves_the_key_without_surrounding_whitespace(configured, session_maker):
     await admin_service.set_member_key(
-        configured.id, configured.member, f' {KEY}\n', ['alias-a'], actor=ACTOR
+        configured.id,
+        configured.member,
+        f' {KEY}\n',
+        ['alias-a'],
+        actor=ACTOR,
+        check_with_gateway=False,
     )
     row = _credential_row(session_maker, configured.id, configured.member)
     assert row.fingerprint == fingerprint(KEY)
@@ -129,7 +169,12 @@ async def test_refuses_a_key_the_store_refuses_without_saving(
         _set_user(session_maker, user_id, **change)
     with pytest.raises(GatewayAdminError, match=f'^user {user_id} {problem}'):
         await admin_service.set_member_key(
-            configured.id, user_id, KEY, ['alias-a'], actor=ACTOR
+            configured.id,
+            user_id,
+            KEY,
+            ['alias-a'],
+            actor=ACTOR,
+            check_with_gateway=False,
         )
     assert _credential_row(session_maker, configured.id, user_id) is None
 
@@ -145,7 +190,12 @@ async def test_refuses_to_disable_a_member_without_a_key(configured, session_mak
 async def test_refuses_a_key_when_the_org_has_no_gateway(gateway_org, session_maker):
     with pytest.raises(GatewayAdminError, match='no gateway config found'):
         await admin_service.set_member_key(
-            gateway_org.id, gateway_org.member, KEY, ['alias-a'], actor=ACTOR
+            gateway_org.id,
+            gateway_org.member,
+            KEY,
+            ['alias-a'],
+            actor=ACTOR,
+            check_with_gateway=False,
         )
     assert _credential_row(session_maker, gateway_org.id, gateway_org.member) is None
 
@@ -154,7 +204,12 @@ async def test_disabling_bumps_the_policy_version_and_records_its_actor(
     configured, session_maker
 ):
     await admin_service.set_member_key(
-        configured.id, configured.member, KEY, ['alias-a'], actor='setup'
+        configured.id,
+        configured.member,
+        KEY,
+        ['alias-a'],
+        actor='setup',
+        check_with_gateway=False,
     )
     before = _credential_row(session_maker, configured.id, configured.member)
     version = await admin_service.set_member_enabled(
@@ -167,7 +222,12 @@ async def test_disabling_bumps_the_policy_version_and_records_its_actor(
 
 async def test_status_never_carries_the_key(configured):
     await admin_service.set_member_key(
-        configured.id, configured.member, KEY, ['alias-a'], actor=ACTOR
+        configured.id,
+        configured.member,
+        KEY,
+        ['alias-a'],
+        actor=ACTOR,
+        check_with_gateway=False,
     )
     [status] = await admin_service.member_status(configured.id)
     assert status['user_id'] == configured.member

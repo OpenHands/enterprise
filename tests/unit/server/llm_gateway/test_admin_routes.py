@@ -1,0 +1,430 @@
+"""The LLM gateway admin API end to end: PostgreSQL, the real auth path, and a local
+gateway that accepts one key."""
+
+import socket
+
+import httpx
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from sqlalchemy import select, update
+
+from server.auth.auth_error import AuthError
+from server.auth.saas_user_auth import SaasUserAuth
+from server.llm_gateway import admin_service
+from server.llm_gateway.admin_routes import build_router
+from storage.customer_gateway import CustomerGatewayMemberCredential
+from storage.customer_gateway_store import fingerprint
+from storage.gateway_config import StoredGatewayConfig
+from storage.user import User
+from tests.unit.server.llm_gateway.conftest import (
+    GATEWAY_CONFIG,
+    GATEWAY_KEY,
+    api_key,
+    signed_in,
+)
+
+MEMBER_EMAIL = 'member@customer.example'
+
+
+def _app(preset_auth: SaasUserAuth | None) -> FastAPI:
+    app = FastAPI()
+
+    if preset_auth is not None:
+
+        @app.middleware('http')
+        async def preset(request: Request, call_next):
+            request.state.user_auth = preset_auth
+            return await call_next(request)
+
+    app.include_router(build_router())
+
+    @app.exception_handler(AuthError)
+    async def unauthenticated(request: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse(status_code=401, content={'detail': str(exc)})
+
+    return app
+
+
+async def _call(org, method, path='', *, auth=None, headers=None, json=None):
+    transport = httpx.ASGITransport(app=_app(auth))
+    async with httpx.AsyncClient(transport=transport, base_url='http://t') as client:
+        return await client.request(
+            method,
+            f'/api/organizations/{org.id}/llm-gateway{path}',
+            headers=headers or {},
+            json=json,
+        )
+
+
+def _config(base_url):
+    return {**GATEWAY_CONFIG, 'base_url': base_url}
+
+
+def _closed_port() -> int:
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def _stored(session_maker, org_id):
+    with session_maker() as s:
+        return s.execute(
+            select(StoredGatewayConfig).where(StoredGatewayConfig.org_id == org_id)
+        ).scalar_one_or_none()
+
+
+def _credentials(session_maker, org_id):
+    table = CustomerGatewayMemberCredential
+    with session_maker() as s:
+        return s.execute(select(table).where(table.org_id == org_id)).scalars().all()
+
+
+@pytest.fixture
+def admin(org):
+    return signed_in(org.admin)
+
+
+@pytest.fixture
+async def configured(org, admin, fake_gateway, session_maker):
+    """The org's gateway saved through the API, and the member's email set."""
+    with session_maker() as s:
+        s.execute(update(User).where(User.id == org.member).values(email=MEMBER_EMAIL))
+        s.commit()
+    response = await _call(
+        org, 'PUT', auth=admin, json={'config': _config(fake_gateway), 'enabled': True}
+    )
+    assert response.status_code == 200, response.text
+    return org
+
+
+async def _set_key(org, auth, key=GATEWAY_KEY, models=('alias-a',), user=None):
+    return await _call(
+        org,
+        'PUT',
+        f'/credentials/{user or org.member}',
+        auth=auth,
+        json={'key': key, 'models': list(models)},
+    )
+
+
+# 2.3: the org's gateway configuration
+
+
+async def test_an_org_without_a_gateway_reads_as_404(org, admin):
+    response = await _call(org, 'GET', auth=admin)
+    assert response.status_code == 404
+
+
+async def test_put_probes_then_saves_and_turning_on_sets_enabled_since(
+    org, admin, fake_gateway
+):
+    response = await _call(
+        org, 'PUT', auth=admin, json={'config': _config(fake_gateway), 'enabled': True}
+    )
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved['gateway_id'].startswith('gw-')
+    assert saved['kind'] == 'openai_compatible'
+    assert saved['config']['base_url'] == fake_gateway
+    assert saved['config']['models'] == GATEWAY_CONFIG['models']
+    assert saved['config_error'] is None
+    assert saved['enabled'] is True and saved['enabled_since'] is not None
+    assert saved['updated_by'] == f'user:{org.admin} via session'
+    assert (await _call(org, 'GET', auth=admin)).json() == saved
+
+
+async def test_put_refuses_an_unreachable_gateway_and_saves_nothing(
+    org, admin, fake_gateway, session_maker
+):
+    unreachable = f'http://127.0.0.1:{_closed_port()}/v1'
+    response = await _call(
+        org, 'PUT', auth=admin, json={'config': _config(unreachable), 'enabled': True}
+    )
+    assert response.status_code == 422
+    assert response.json()['detail'] == 'the gateway check failed: unreachable'
+    assert _stored(session_maker, org.id) is None
+
+
+async def test_put_refuses_an_invalid_config_and_saves_nothing(
+    org, admin, session_maker
+):
+    response = await _call(
+        org,
+        'PUT',
+        auth=admin,
+        json={'config': {**GATEWAY_CONFIG, 'models': {}}, 'enabled': True},
+    )
+    assert response.status_code == 422
+    assert response.json()['detail'].startswith('invalid gateway configuration: ')
+    assert _stored(session_maker, org.id) is None
+
+
+async def test_an_edit_keeps_the_gateway_id_and_only_off_to_on_moves_enabled_since(
+    configured, admin, fake_gateway
+):
+    org = configured
+    first = (await _call(org, 'GET', auth=admin)).json()
+    edited_config = {**_config(fake_gateway), 'default_alias': 'alias-b'}
+
+    edited = await _call(
+        org, 'PUT', auth=admin, json={'config': edited_config, 'enabled': True}
+    )
+    off = await _call(
+        org, 'PUT', auth=admin, json={'config': edited_config, 'enabled': False}
+    )
+    on = await _call(
+        org, 'PUT', auth=admin, json={'config': edited_config, 'enabled': True}
+    )
+
+    assert edited.json()['gateway_id'] == first['gateway_id']
+    assert edited.json()['enabled_since'] == first['enabled_since']
+    assert edited.json()['config']['default_alias'] == 'alias-b'
+    assert off.json()['enabled'] is False and off.json()['enabled_since'] is None
+    assert on.json()['gateway_id'] == first['gateway_id']
+    assert on.json()['enabled_since'] > first['enabled_since']
+
+
+async def test_probe_checks_a_config_without_saving_it(
+    org, admin, fake_gateway, session_maker
+):
+    reachable = await _call(
+        org, 'POST', '/probe', auth=admin, json={'config': _config(fake_gateway)}
+    )
+    unreachable = await _call(
+        org,
+        'POST',
+        '/probe',
+        auth=admin,
+        json={'config': _config(f'http://127.0.0.1:{_closed_port()}/v1')},
+    )
+    invalid = await _call(org, 'POST', '/probe', auth=admin, json={'config': {}})
+
+    assert reachable.json() == {'ok': True, 'detail': 'HTTP 200'}
+    assert unreachable.json() == {'ok': False, 'detail': 'unreachable'}
+    assert invalid.status_code == 422
+    assert _stored(session_maker, org.id) is None
+
+
+async def test_a_stored_config_that_no_longer_validates_is_reported_not_hidden(
+    configured, admin, monkeypatch
+):
+    monkeypatch.delenv('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
+    response = await _call(configured, 'GET', auth=admin)
+    assert response.status_code == 200
+    gateway = response.json()
+    assert gateway['config'] is None
+    assert 'base_url must be https' in gateway['config_error']
+
+
+# 2.4: set or rotate one member's key
+
+
+async def test_a_key_the_gateway_accepts_is_saved_and_marked_validated(
+    configured, admin, session_maker, gateway_keys_seen
+):
+    response = await _set_key(configured, admin)
+    assert response.status_code == 200, response.text
+    status = response.json()
+    assert status['user_id'] == str(configured.member)
+    assert status['email'] == MEMBER_EMAIL
+    assert status['fingerprint'] == fingerprint(GATEWAY_KEY)
+    assert status['credential_version'] == 1
+    assert status['allowed_models'] == ['alias-a']
+    assert status['enabled'] is True
+    assert status['last_validated_at'] is not None
+    assert GATEWAY_KEY not in response.text
+    assert gateway_keys_seen == [GATEWAY_KEY]
+    [row] = _credentials(session_maker, configured.id)
+    assert row.updated_by == f'user:{configured.admin} via session'
+
+
+async def test_a_key_the_gateway_refuses_changes_nothing(
+    configured, admin, session_maker
+):
+    await _set_key(configured, admin)
+    response = await _set_key(configured, admin, key='sk-wrong-key')
+    assert response.status_code == 422
+    assert response.json()['detail'] == (
+        'the gateway check failed: the gateway refused the key (HTTP 401)'
+    )
+    [row] = _credentials(session_maker, configured.id)
+    assert (row.fingerprint, row.credential_version) == (fingerprint(GATEWAY_KEY), 1)
+
+
+async def test_a_key_needs_a_gateway_first(org, admin, session_maker):
+    response = await _set_key(org, admin)
+    assert response.status_code == 422
+    assert response.json()['detail'].startswith('no gateway config found')
+    assert _credentials(session_maker, org.id) == []
+
+
+@pytest.mark.parametrize(
+    ('key', 'models', 'detail'),
+    [
+        ('  ', ['alias-a'], 'the key is empty'),
+        (GATEWAY_KEY, ['alias-z'], 'models has aliases not in the org catalog'),
+        (GATEWAY_KEY, [], 'models is empty'),
+    ],
+    ids=['empty-key', 'unknown-alias', 'no-models'],
+)
+async def test_an_invalid_key_request_is_refused_before_the_gateway_is_called(
+    configured, admin, session_maker, key, models, detail
+):
+    response = await _set_key(configured, admin, key=key, models=models)
+    assert response.status_code == 422
+    assert detail in response.json()['detail']
+    assert _credentials(session_maker, configured.id) == []
+
+
+async def test_a_key_for_a_non_member_is_refused_before_it_reaches_the_gateway(
+    configured, admin, create_user, session_maker, gateway_keys_seen
+):
+    outsider = create_user()
+    response = await _set_key(
+        configured, admin, key='sk-gateway-would-refuse', user=outsider.id
+    )
+    assert response.status_code == 422
+    assert response.json()['detail'] == (
+        f'user {outsider.id} is not a member of org {configured.id}'
+    )
+    assert gateway_keys_seen == []
+    assert _credentials(session_maker, configured.id) == []
+
+
+@pytest.mark.parametrize(
+    'body',
+    [{'key': GATEWAY_KEY}, {'key': GATEWAY_KEY, 'models': 'alias-a', 'extra': 1}],
+    ids=['missing-models', 'bad-types'],
+)
+async def test_a_malformed_key_request_never_echoes_the_key(configured, admin, body):
+    response = await _call(
+        configured, 'PUT', f'/credentials/{configured.member}', auth=admin, json=body
+    )
+    assert response.status_code == 422
+    assert GATEWAY_KEY not in response.text
+
+
+# 2.5: masked status per member
+
+
+async def test_the_list_shows_masked_status_per_member(configured, admin):
+    assert (await _call(configured, 'GET', '/credentials', auth=admin)).json() == []
+    saved = (await _set_key(configured, admin)).json()
+
+    response = await _call(configured, 'GET', '/credentials', auth=admin)
+
+    assert response.status_code == 200
+    assert response.json() == [saved]
+    assert GATEWAY_KEY not in response.text
+
+
+async def test_a_key_saved_without_a_check_has_no_last_validated_at(configured, admin):
+    await _set_key(configured, admin)
+    await admin_service.set_member_key(
+        configured.id,
+        configured.member,
+        'sk-rotated-by-the-cli',
+        ['alias-a'],
+        actor='operator-cli:ops',
+        check_with_gateway=False,
+    )
+    [status] = (await _call(configured, 'GET', '/credentials', auth=admin)).json()
+    assert status['credential_version'] == 2
+    assert status['last_validated_at'] is None
+
+
+# Who may call it
+
+
+ROUTES = [
+    ('GET', '', None),
+    ('PUT', '', {'config': GATEWAY_CONFIG, 'enabled': True}),
+    ('POST', '/probe', {'config': GATEWAY_CONFIG}),
+    ('GET', '/credentials', None),
+    ('PUT', '/credentials/{member}', {'key': GATEWAY_KEY, 'models': ['alias-a']}),
+]
+
+
+@pytest.mark.parametrize(('method', 'path', 'body'), ROUTES)
+@pytest.mark.parametrize(
+    'caller',
+    ['member', 'outsider', 'admin full-access key', 'admin read_only key'],
+)
+async def test_every_route_refuses_callers_that_may_not_administer(
+    configured, create_user, session_maker, method, path, body, caller
+):
+    org = configured
+    auth, headers = None, {}
+    if caller == 'member':
+        auth = signed_in(org.member)
+    elif caller == 'outsider':
+        auth = signed_in(create_user().id)
+    else:
+        level = None if caller == 'admin full-access key' else 'read_only'
+        headers = {'Authorization': f'Bearer {await api_key(org, org.admin, level)}'}
+    before = _stored(session_maker, org.id).updated_at
+
+    response = await _call(
+        org,
+        method,
+        path.format(member=org.member),
+        auth=auth,
+        headers=headers,
+        json=body,
+    )
+
+    assert response.status_code == 403, response.text
+    assert _stored(session_maker, org.id).updated_at == before
+    assert _credentials(session_maker, org.id) == []
+
+
+@pytest.mark.parametrize(('method', 'path', 'body'), ROUTES)
+@pytest.mark.parametrize('role', ['owner', 'admin'])
+async def test_with_the_flag_off_every_route_is_404_even_for_a_signed_in_admin(
+    configured, session_maker, monkeypatch, method, path, body, role
+):
+    """On SaaS every user is the admin of a personal org."""
+    org = configured
+    before = _stored(session_maker, org.id).updated_at
+    monkeypatch.delenv('CUSTOMER_GATEWAY_ENABLED')
+
+    response = await _call(
+        org,
+        method,
+        path.format(member=org.member),
+        auth=signed_in(getattr(org, role)),
+        json=body,
+    )
+
+    assert response.status_code == 404, response.text
+    assert _stored(session_maker, org.id).updated_at == before
+    assert _credentials(session_maker, org.id) == []
+
+
+@pytest.mark.parametrize(('method', 'path', 'body'), ROUTES)
+async def test_every_route_refuses_a_sandbox_session_key(
+    configured, method, path, body
+):
+    response = await _call(
+        configured,
+        method,
+        path.format(member=configured.member),
+        headers={'X-Session-API-Key': 'sandbox-session-key-0123'},
+        json=body,
+    )
+    assert response.status_code == 401
+
+
+async def test_an_admins_org_admin_key_administers(configured):
+    key = await api_key(configured, configured.admin, 'org_admin')
+    response = await _set_key(configured, None)
+    assert response.status_code == 401  # no credential at all
+    response = await _call(
+        configured,
+        'PUT',
+        f'/credentials/{configured.member}',
+        headers={'Authorization': f'Bearer {key}'},
+        json={'key': GATEWAY_KEY, 'models': ['alias-a']},
+    )
+    assert response.status_code == 200, response.text

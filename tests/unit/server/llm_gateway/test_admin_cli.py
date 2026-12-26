@@ -22,7 +22,7 @@ def run(monkeypatch, capsys):
         monkeypatch.setattr(cli.sys, 'stdin', io.StringIO(stdin))
         assert await cli.main(list(argv)) == 0
         out, err = capsys.readouterr()
-        assert err == ''
+        assert err.strip() == cli.NOTICE
         return json.loads(out)
 
     return _run
@@ -48,9 +48,9 @@ async def test_commands_write_through_the_service_as_the_operator(
 ):
     org, member = str(gateway_org.id), str(gateway_org.member)
 
-    assert await run(
-        'set-org', '--org', org, '--gateway-id', 'gw-1', '--profile-file', config_file
-    ) == {'org': org, 'enabled': True}
+    saved = await run('set-org', '--org', org, '--profile-file', config_file)
+    assert saved['gateway_id'].startswith('gw-')
+    assert saved == {'org': org, 'gateway_id': saved['gateway_id'], 'enabled': True}
     assert await run(
         'set-key',
         '--org',
@@ -82,25 +82,45 @@ async def test_commands_write_through_the_service_as_the_operator(
 
 async def test_disable_flag_saves_the_gateway_off(run, gateway_org, config_file):
     org = str(gateway_org.id)
-    assert await run(
-        'set-org',
-        '--org',
-        org,
-        '--gateway-id',
-        'gw-1',
-        '--profile-file',
-        config_file,
-        '--disable',
-    ) == {'org': org, 'enabled': False}
+    saved = await run(
+        'set-org', '--org', org, '--profile-file', config_file, '--disable'
+    )
+    assert (saved['org'], saved['enabled']) == (org, False)
+
+
+async def test_set_org_keeps_an_existing_gateway_id(
+    run, gateway_org, config_file, session_maker
+):
+    org = str(gateway_org.id)
+    first = await run('set-org', '--org', org, '--profile-file', config_file)
+    again = await run('set-org', '--org', org, '--profile-file', config_file)
+    assert again['gateway_id'] == first['gateway_id']
+    with session_maker() as s:
+        stored = s.execute(select(StoredGatewayConfig)).scalar_one()
+    assert stored.gateway_id == first['gateway_id']
+
+
+async def test_set_org_no_longer_takes_a_gateway_id(gateway_org, config_file):
+    with pytest.raises(SystemExit) as exc:
+        await cli.main(
+            [
+                'set-org',
+                '--org',
+                str(gateway_org.id),
+                '--gateway-id',
+                'cli-typed-id',
+                '--profile-file',
+                config_file,
+            ]
+        )
+    assert exc.value.code == 2
 
 
 async def test_refused_key_exits_with_the_reason_and_saves_nothing(
     run, gateway_org, config_file, session_maker, monkeypatch
 ):
     org, member = str(gateway_org.id), str(gateway_org.member)
-    await run(
-        'set-org', '--org', org, '--gateway-id', 'gw-1', '--profile-file', config_file
-    )
+    await run('set-org', '--org', org, '--profile-file', config_file)
     monkeypatch.setattr(cli.sys, 'stdin', io.StringIO('sk-member-0123456789\n'))
     with pytest.raises(SystemExit, match='alias-typo'):
         await cli.main(
@@ -129,9 +149,7 @@ async def test_a_refusal_by_the_store_exits_with_the_reason(
     run, gateway_org, config_file, create_user, monkeypatch, command, problem
 ):
     org = str(gateway_org.id)
-    await run(
-        'set-org', '--org', org, '--gateway-id', 'gw-1', '--profile-file', config_file
-    )
+    await run('set-org', '--org', org, '--profile-file', config_file)
     user = str(create_user().id if command[0] == 'set-key' else gateway_org.member)
     monkeypatch.setattr(cli.sys, 'stdin', io.StringIO('sk-member-0123456789\n'))
     with pytest.raises(SystemExit, match=f'^user {user} {problem}'):
@@ -149,8 +167,6 @@ async def test_invalid_config_exits_with_the_reason_and_saves_nothing(
                 'set-org',
                 '--org',
                 str(gateway_org.id),
-                '--gateway-id',
-                'gw-1',
                 '--profile-file',
                 str(path),
             ]

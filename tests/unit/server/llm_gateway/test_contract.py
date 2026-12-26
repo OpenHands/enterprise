@@ -23,6 +23,7 @@ from server.llm_gateway.contract import (
     SpendScope,
     SupportsBudgets,
     SupportsCatalogue,
+    SupportsCredentialCheck,
     SupportsDynamicRegistration,
     SupportsGovernanceAssertion,
     SupportsSpendReading,
@@ -31,6 +32,7 @@ from server.llm_gateway.contract import (
 CAPABILITIES = (
     SupportsDynamicRegistration,
     SupportsCatalogue,
+    SupportsCredentialCheck,
     SupportsSpendReading,
     SupportsBudgets,
     SupportsGovernanceAssertion,
@@ -84,6 +86,9 @@ class FullGateway(CoreOnlyGateway):
 
     async def list_catalogue(self, ctx: CallContext) -> list:
         return []
+
+    async def check_credential(self, key: str) -> ProbeResult:
+        return ProbeResult(ok=key == SECRET)
 
     async def read_spend(self, scope: SpendScope) -> SpendReport:
         return SpendReport(scope=scope, spend_usd=Decimal('0'))

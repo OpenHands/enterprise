@@ -21,6 +21,7 @@ from server.llm_gateway.contract import (
     MemberResolution,
     ProbeResult,
     SupportsCatalogue,
+    SupportsCredentialCheck,
 )
 from server.llm_gateway.openai_compatible import (
     OpenAICompatibleConfig,
@@ -65,6 +66,34 @@ class _Recorder(BaseHTTPRequestHandler):
 
     def log_message(self, *args) -> None:
         pass
+
+
+class _AcceptsKey(_Recorder):
+    """A gateway that accepts only KEY, in the Authorization or X-Api-Key header."""
+
+    def do_GET(self) -> None:
+        self.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+        accepted = KEY in (
+            self.headers.get('Authorization', '').removeprefix('Bearer '),
+            self.headers.get('X-Api-Key'),
+        )
+        self.send_response(200 if accepted else 401)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
+class _Forbidden(_Recorder):
+    def do_GET(self) -> None:
+        self.send_response(403)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
+class _Broken(_Recorder):
+    def do_GET(self) -> None:
+        self.send_response(500)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
 
 
 class _HugeBody(_Recorder):
@@ -117,9 +146,10 @@ def _closed_port() -> int:
         return s.getsockname()[1]
 
 
-def test_driver_satisfies_the_core_contract_only():
+def test_driver_satisfies_the_core_contract_and_checks_credentials():
     driver = _driver()
     assert isinstance(driver, GatewayClient)
+    assert isinstance(driver, SupportsCredentialCheck)
     assert not isinstance(driver, SupportsCatalogue)
     assert driver.delivery == 'relay'
     assert driver.config_schema() is OpenAICompatibleConfig
@@ -307,3 +337,63 @@ async def test_probe_deadline_bounds_a_slow_drip(monkeypatch):
         elapsed = time.monotonic() - started
     assert result == ProbeResult(ok=False, detail='unreachable')
     assert elapsed < 1.5
+
+
+@pytest.mark.parametrize(
+    ('header', 'expected'),
+    [('authorization', f'Bearer {KEY}'), ('x-api-key', KEY)],
+)
+async def test_check_credential_accepts_a_key_the_gateway_accepts(header, expected):
+    with _serving(_AcceptsKey) as url:
+        raw = {**RAW, 'base_url': url, 'credential_header': header}
+        result = await _driver(raw, allow_http=True).check_credential(KEY)
+    assert result == ProbeResult(ok=True, detail='HTTP 200')
+    [(path, headers)] = _Recorder.seen
+    assert path == '/v1/models'
+    assert headers[header] == expected
+
+
+async def test_check_credential_refuses_a_key_the_gateway_refuses():
+    with _serving(_AcceptsKey) as url:
+        driver = _driver({**RAW, 'base_url': url}, allow_http=True)
+        result = await driver.check_credential('sk-wrong')
+    assert result == ProbeResult(
+        ok=False, detail='the gateway refused the key (HTTP 401)'
+    )
+
+
+@pytest.mark.parametrize(
+    ('handler', 'detail'),
+    [
+        (_Forbidden, 'the gateway refused the key (HTTP 403)'),
+        (_Broken, 'the gateway could not check the key (HTTP 500)'),
+    ],
+)
+async def test_check_credential_refuses_any_answer_but_success(handler, detail):
+    with _serving(handler) as url:
+        driver = _driver({**RAW, 'base_url': url}, allow_http=True)
+        result = await driver.check_credential(KEY)
+    assert result == ProbeResult(ok=False, detail=detail)
+
+
+async def test_check_credential_reports_unreachable_without_raising():
+    raw = {**RAW, 'base_url': f'http://127.0.0.1:{_closed_port()}/v1'}
+    result = await _driver(raw, allow_http=True).check_credential(KEY)
+    assert result == ProbeResult(ok=False, detail='unreachable')
+
+
+async def test_check_credential_never_sends_a_key_to_an_internal_target():
+    result = await _driver(
+        {**RAW, 'base_url': 'https://169.254.169.254/v1'}
+    ).check_credential(KEY)
+    assert result == ProbeResult(
+        ok=False, detail='base_url resolves to an internal address'
+    )
+
+
+async def test_check_credential_reports_a_bad_config_without_raising():
+    result = await _driver(
+        {**RAW, 'base_url': 'http://gw.example/v1'}
+    ).check_credential(KEY)
+    assert not result.ok
+    assert result.detail is not None and 'https' in result.detail
