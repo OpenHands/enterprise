@@ -110,6 +110,8 @@ DOCKER_RESOURCES = {'cpu': '2', 'memory': '4Gi'}
 WORKER_1_PORT = 8011
 WORKER_2_PORT = 8012
 
+WEBHOOK_FLUSH_DELAY_SECONDS = 1.0
+
 STATUS_MAPPING = {
     SandboxState.PENDING: SandboxStatus.STARTING,
     SandboxState.RUNNING: SandboxStatus.RUNNING,
@@ -608,10 +610,13 @@ class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
             body['allow_cors_origins'] = list(dict.fromkeys(cors_origins))
 
         if callback_key:
+            # A short flush delay tells the app quickly that a turn ended, which
+            # the pause-when-idle mode relies on.
             body['webhooks'] = [
                 {
                     'base_url': self._webhook_url(),
                     'headers': {CALLBACK_KEY_HEADER: callback_key},
+                    'flush_delay': WEBHOOK_FLUSH_DELAY_SECONDS,
                 }
             ]
         return body
@@ -770,7 +775,7 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
         ),
     )
     max_num_sandboxes: int = Field(
-        default=10,
+        default_factory=lambda: int(os.getenv('OPENSANDBOX_MAX_NUM_SANDBOXES', '10')),
         description='Maximum number of sandboxes allowed to run simultaneously',
     )
     ready_timeout_seconds: int = Field(
@@ -786,9 +791,11 @@ class OpenSandboxSandboxServiceInjector(ManagedSandboxServiceInjector):
         description='Seconds between polls while waiting for a dormant agent server',
     )
     resume_timeout_seconds: int = Field(
-        default=600,
+        default_factory=lambda: int(
+            os.getenv('OPENSANDBOX_RESUME_TIMEOUT_SECONDS', '600')
+        ),
         description=(
-            'How long to wait for a paused sandbox to run again, and for a free '
+            'How long to wait for a paused sandbox to run again, or for a free '
             'slot when starting one.'
         ),
     )

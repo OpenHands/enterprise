@@ -42,6 +42,8 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AGENT_PROFILE_ID_TAG_KEY,
     AGENT_PROFILE_REVISION_TAG_KEY,
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    PAUSE_WHEN_IDLE_TAG_KEY,
+    SUBAGENT_OF_TAG_KEY,
     AgentType,
     AppConversation,
     AppConversationInfo,
@@ -1113,6 +1115,22 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.sandbox_id = source_info.sandbox_id
             _inherit_repositories(request, source_info)
 
+        # A subagent gets its own sandbox, so only the repository is inherited.
+        if request.subagent_of:
+            orchestrator = (
+                await self.app_conversation_info_service.get_app_conversation_info(
+                    request.subagent_of
+                )
+            )
+            if orchestrator is None:
+                raise ValueError(f'Conversation not found: {request.subagent_of}')
+            if not request.selected_repository and orchestrator.selected_repository:
+                request.selected_repository = orchestrator.selected_repository
+                request.selected_branch = (
+                    request.selected_branch or orchestrator.selected_branch
+                )
+                request.git_provider = request.git_provider or orchestrator.git_provider
+
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
         await self._select_git_providers(request)
@@ -1620,6 +1638,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 conversation_tags['git_provider'] = git_provider.value
             if request.selected_branch:
                 conversation_tags['selected_branch'] = request.selected_branch
+            if request.pause_when_idle:
+                conversation_tags[PAUSE_WHEN_IDLE_TAG_KEY] = 'true'
+            if request.subagent_of:
+                conversation_tags[SUBAGENT_OF_TAG_KEY] = str(request.subagent_of)
 
             app_conversation_info = AppConversationInfo(
                 id=info.id,

@@ -29,11 +29,13 @@ from openhands import tools  # type: ignore[attr-defined]
 from openhands.agent_server.models import ConversationInfo, Success
 from openhands.analytics import get_analytics_service, resolve_analytics_context
 from openhands.app_server import shared
+from openhands.app_server.app_conversation import auto_pause
 from openhands.app_server.app_conversation.app_conversation_info_service import (
     AppConversationInfoService,
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ACP_SERVER_TAG_KEY,
+    PAUSE_WHEN_IDLE_TAG_KEY,
     AppConversationInfo,
     ConversationTrigger,
 )
@@ -747,6 +749,19 @@ async def on_event(
             app_conversation_info.created_by_user_id,
             parsed_events,
         )
+
+        # Runs after this response, so the agent server is not paused mid-call.
+        if app_conversation_info.tags.get(PAUSE_WHEN_IDLE_TAG_KEY) == 'true' and any(
+            isinstance(event, ConversationStateUpdateEvent)
+            and event.key == 'execution_status'
+            and event.value in {s.value for s in auto_pause.TURN_ENDED_STATUSES}
+            for event in parsed_events
+        ):
+            background_tasks.add_task(
+                auto_pause.on_turn_ended,
+                conversation_id,
+                app_conversation_info.created_by_user_id,
+            )
 
     except Exception:
         _logger.exception('Error in webhook', stack_info=True)

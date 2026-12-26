@@ -558,3 +558,7 @@ async def create_azure_devops_pr(
         raise ToolError(str(error)) from e
 
     return response
+
+
+# Registers the subagent tools on mcp_server.
+from openhands.app_server.mcp import subagent_tools  # noqa: E402, F401

@@ -7,7 +7,7 @@ from typing import Any, AsyncGenerator
 
 from fastapi import Request
 from pydantic import TypeAdapter
-from sqlalchemy import JSON, String, func, select
+from sqlalchemy import JSON, String, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -59,6 +59,10 @@ class PendingMessageService(ABC):
     @abstractmethod
     async def count_pending_messages(self, conversation_id: str) -> int:
         """Count pending messages for a conversation."""
+
+    @abstractmethod
+    async def delete_message(self, message_id: str) -> None:
+        """Delete one delivered message."""
 
     @abstractmethod
     async def delete_messages_for_conversation(self, conversation_id: str) -> int:
@@ -149,6 +153,12 @@ class SQLPendingMessageService(PendingMessageService):
         )
         result = await self.db_session.execute(count_stmt)
         return result.scalar() or 0
+
+    async def delete_message(self, message_id: str) -> None:
+        await self.db_session.execute(
+            delete(StoredPendingMessage).where(StoredPendingMessage.id == message_id)
+        )
+        await self.db_session.commit()
 
     async def delete_messages_for_conversation(self, conversation_id: str) -> int:
         """Delete all pending messages for a conversation, returning count deleted."""

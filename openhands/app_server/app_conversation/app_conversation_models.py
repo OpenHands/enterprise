@@ -84,6 +84,11 @@ CLIENT_TOOL_RESERVED_NAMES = frozenset(
 AGENT_PROFILE_ID_TAG_KEY = 'agentprofileid'
 AGENT_PROFILE_REVISION_TAG_KEY = 'agentprofilerevision'
 
+# Set when the conversation was started with ``pause_when_idle``.
+PAUSE_WHEN_IDLE_TAG_KEY = 'pausewhenidle'
+# The conversation that started this one as a subagent.
+SUBAGENT_OF_TAG_KEY = 'subagentof'
+
 # Tag keys the app server manages itself. Callers can read them but must not set
 # or delete them through the public API.
 RESERVED_TAG_KEYS = frozenset(
@@ -92,6 +97,8 @@ RESERVED_TAG_KEYS = frozenset(
         ARCHIVE_WORKSPACE_PATH_TAG_KEY,
         AGENT_PROFILE_ID_TAG_KEY,
         AGENT_PROFILE_REVISION_TAG_KEY,
+        PAUSE_WHEN_IDLE_TAG_KEY,
+        SUBAGENT_OF_TAG_KEY,
     }
 )
 
@@ -505,6 +512,21 @@ class AppConversationStartRequest(OpenHandsModel):
         ),
     )
     agent_type: AgentType = Field(default=AgentType.DEFAULT)
+    pause_when_idle: bool = Field(
+        default=False,
+        description=(
+            'Pause the sandbox as soon as the agent finishes a turn. Messages sent '
+            'with POST /app-conversations/{id}/queue-message resume it.'
+        ),
+    )
+    subagent_of: OpenHandsUUID | None = Field(
+        default=None,
+        description=(
+            'The conversation that started this one as a subagent. The subagent '
+            'runs in its own sandbox, and its last message after each turn is '
+            'queued to that conversation.'
+        ),
+    )
 
     public: bool | None = None
     observability_metadata: ConversationObservabilityMetadata | None = Field(

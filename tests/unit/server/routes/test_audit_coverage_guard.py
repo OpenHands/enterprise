@@ -468,6 +468,10 @@ EXEMPT: dict[tuple[str, str], str] = {
     ): 'polls a device login; the API key is created by verify-authenticated',
     (
         'POST',
+        '/api/v1/app-conversations/{conversation_id}/queue-message',
+    ): 'sends a message to a conversation; changes no setting',
+    (
+        'POST',
         '/api/admin/warm-runtimes/{name}/test',
     ): 'starts a short-lived test runtime; changes no setting',
     (
