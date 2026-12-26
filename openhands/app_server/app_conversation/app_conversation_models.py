@@ -372,6 +372,31 @@ class GitLabBrokerRequest(BaseModel):
     access: Literal['read', 'read_write'] = 'read'
 
 
+# The reasoning efforts a client may ask for on one launch. Mirrors the SDK's
+# ``AgentLaunchAdditions.selected_reasoning_effort``.
+ReasoningEffort = Literal['low', 'medium', 'high', 'xhigh', 'none']
+
+
+class AgentLaunchAdditionsRequest(BaseModel):
+    """Launch-only additions a client (Agent Canvas) sends on conversation start.
+
+    Only ``selected_reasoning_effort`` is honored. The Canvas also sends
+    ``system_message_suffix_append`` here; the server composes the Model Router
+    "Run on first message" instruction itself, so honoring it would append the
+    same instruction twice. Unknown keys are ignored, as they were before this
+    model existed, so a newer Canvas does not fail the launch.
+    """
+
+    selected_reasoning_effort: ReasoningEffort | None = Field(
+        default=None,
+        description=(
+            'Reasoning effort for this launch only, applied to the LLM the '
+            'server builds. The saved LLM profile is not modified. Refused for '
+            'ACP agent launches.'
+        ),
+    )
+
+
 class AppConversationStartRequest(OpenHandsModel):
     """Start conversation request object.
 
@@ -440,6 +465,15 @@ class AppConversationStartRequest(OpenHandsModel):
     # Profile (by id) without changing the member's active pointer. When unset,
     # the member's active_agent_profile_id is used.
     agent_profile_id: str | None = None
+    # Launch-only additions from the client. Only the reasoning-effort override
+    # is honored; see AgentLaunchAdditionsRequest.
+    agent_launch_additions: AgentLaunchAdditionsRequest | None = Field(
+        default=None,
+        description=(
+            'Launch-only additions from the client (Agent Canvas). Only '
+            'selected_reasoning_effort is honored.'
+        ),
+    )
 
     # Git parameters
     selected_repository: str | None = None
