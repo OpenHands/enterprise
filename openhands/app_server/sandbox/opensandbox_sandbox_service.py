@@ -23,6 +23,7 @@ from openhands.app_server.sandbox.agent_server_init import (
     initialize_agent_server,
     wait_until_dormant,
 )
+from openhands.app_server.sandbox.daily_sandbox_quota import DailySandboxQuotaMixin
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
@@ -134,7 +135,7 @@ def _is_busy(exc: SandboxException) -> bool:
 
 
 @dataclass
-class OpenSandboxSandboxService(ManagedSandboxService):
+class OpenSandboxSandboxService(DailySandboxQuotaMixin, ManagedSandboxService):
     """Sandbox service backed by OpenSandbox's Fast Sandbox runtime.
 
     Each sandbox is a Firecracker microVM restored from a template's golden
@@ -384,12 +385,6 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         ``sandbox_id`` is ignored: OpenSandbox assigns the id.
         """
         user_id = await require_user_id(self.user_context)
-        credential_org_id = await get_credential_org_id(self.user_context)
-
-        await self.pause_old_sandboxes(
-            await instance_sandbox_limit(self.max_num_sandboxes, self.db_session) - 1
-        )
-
         sandbox_spec = _as_opensandbox_spec(
             await resolve_sandbox_spec(
                 sandbox_spec_id,
@@ -398,6 +393,28 @@ class OpenSandboxSandboxService(ManagedSandboxService):
                 agent_profile_spec_lookup(self.user_context, profile_sandbox),
                 profile_spec_fallback=self.egress_group_support is False,
             )
+        )
+        quota_reserved = await self._reserve_daily_sandbox_quota(user_id)
+        try:
+            return await self._start_from_template(
+                sandbox_spec, user_id, extra_env, started_by, profile_sandbox
+            )
+        except BaseException:
+            if quota_reserved:
+                await self._release_daily_sandbox_quota(user_id)
+            raise
+
+    async def _start_from_template(
+        self,
+        sandbox_spec: OpenSandboxSandboxSpecInfo,
+        user_id: str,
+        extra_env: dict[str, str] | None,
+        started_by: SandboxStartedBy,
+        profile_sandbox: AgentProfileSandboxSpec | None,
+    ) -> SandboxInfo:
+        credential_org_id = await get_credential_org_id(self.user_context)
+        await self.pause_old_sandboxes(
+            await instance_sandbox_limit(self.max_num_sandboxes, self.db_session) - 1
         )
 
         metadata = {

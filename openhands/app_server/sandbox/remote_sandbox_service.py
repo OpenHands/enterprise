@@ -23,6 +23,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
 )
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
+from openhands.app_server.sandbox.daily_sandbox_quota import DailySandboxQuotaMixin
 from openhands.app_server.sandbox.final_metrics import persist_sandbox_final_metrics
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.sandbox_models import (
@@ -161,7 +162,7 @@ def _runtime_api_error_message(response: httpx.Response) -> str:
 
 
 @dataclass
-class RemoteSandboxService(SandboxService):
+class RemoteSandboxService(DailySandboxQuotaMixin, SandboxService):
     """Sandbox service that uses HTTP to communicate with a remote runtime API.
 
     This service adapts the legacy RemoteRuntime HTTP protocol to work with
@@ -647,67 +648,6 @@ class RemoteSandboxService(SandboxService):
         )
         return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
 
-    async def _reserve_daily_sandbox_quota(self, user_id: str | None) -> bool:
-        """Reserve one slot of the user's daily sandbox quota.
-
-        Returns True when a reservation was consumed (and must be released if
-        the start fails). Raises HTTP 429 when the user is at their limit.
-        No-ops outside SaaS mode, for unattributed (system/warm) sandboxes,
-        and in OSS builds where the enterprise quota service is not importable.
-
-        Scope, deliberately: only this backend meters starts. Prod SaaS runs
-        the remote backend exclusively; a SaaS deployment on the Docker, E2B
-        or process backends would not be metered. Resuming a paused sandbox
-        is not metered either — it reuses an existing sandbox rather than
-        creating one — so a caller that resumes a single sandbox repeatedly
-        allocates pods outside this quota.
-
-        Refund scope: when ``start_sandbox`` fails (HTTP error) or the
-        runtime already reports ERROR, the reservation is released here.
-        When the sandbox starts but never reaches RUNNING it is refunded
-        only if a caller waits on it through this same service instance (the
-        GUI start flow does, via ``wait_for_sandbox_running``). API and
-        automation callers poll from separate requests and therefore
-        separate service instances, so nobody settles their entry and the
-        slot is kept; a pod stuck unscheduled still loads the scheduler.
-        Persisting pending state on the sandbox row so a later status read
-        could settle it is a natural follow-up.
-        """
-        if not user_id:
-            return False
-        try:
-            from openhands.app_server.shared import server_config
-            from server.services.daily_sandbox_quota_service import (
-                DailySandboxQuotaService,
-            )
-            from storage.database import a_session_maker
-        except ImportError:
-            return False
-        if server_config.app_mode.value != 'saas':
-            return False
-        org_id = await get_credential_org_id(self.user_context)
-        async with a_session_maker() as session:
-            return await DailySandboxQuotaService(session).reserve(user_id, org_id)
-
-    async def _release_daily_sandbox_quota(self, user_id: str | None) -> None:
-        """Best-effort release of a quota reservation after a failed start."""
-        if not user_id:
-            return
-        try:
-            from server.services.daily_sandbox_quota_service import (
-                DailySandboxQuotaService,
-            )
-            from storage.database import a_session_maker
-
-            # Shielded: callers may run in a cancelled scope (e.g. a client
-            # disconnect cancels the streaming start task), and a cancelled
-            # release would silently burn the user's slot.
-            with anyio.CancelScope(shield=True):
-                async with a_session_maker() as session:
-                    await DailySandboxQuotaService(session).release(user_id)
-        except Exception:
-            _logger.exception('Failed to release daily sandbox quota reservation')
-
     async def wait_for_sandbox_running(
         self,
         sandbox_id: str,
@@ -721,7 +661,8 @@ class RemoteSandboxService(SandboxService):
         timeout, ERROR state, or a cancelled wait) refunds its reservation:
         the user must not burn quota because the cluster couldn't schedule
         them. Sandboxes started elsewhere have no pending entry and are
-        never refunded here.
+        never refunded here. API and automation callers poll from other service
+        instances, so their slot is kept even if the sandbox never runs.
         """
         try:
             info = await super().wait_for_sandbox_running(
