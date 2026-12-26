@@ -25,8 +25,10 @@ from server.routes.api_keys import (
     generate_byor_key,
     get_current_api_key,
     get_llm_api_key_for_byor,
+    refresh_llm_api_key_for_byor,
     refresh_managed_llm_api_key,
 )
+from server.routes.org_models import OrgCreditsUnavailableError
 from storage.lite_llm_manager import LiteLlmManager, get_openhands_cloud_key_alias
 from storage.org import Org
 from storage.org_member import OrgMember
@@ -1468,6 +1470,24 @@ class TestCheckByorPermitted:
 
         assert exc_info.value.status_code == 500
         assert 'Failed to check BYOR export permission' in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    @patch('storage.org_service.OrgService.check_byor_export_enabled')
+    async def test_unknown_balance_raises_503(self, mock_check_enabled):
+        """An unknown balance is a temporary error, not a missing payment."""
+        org_id = uuid.uuid4()
+        mock_check_enabled.side_effect = OrgCreditsUnavailableError(str(org_id))
+
+        for call in (
+            check_byor_permitted(user_id='user-123', effective_org_id=org_id),
+            get_llm_api_key_for_byor(user_id='user-123', effective_org_id=org_id),
+            refresh_llm_api_key_for_byor(
+                request=MagicMock(), user_id='user-123', effective_org_id=org_id
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await call
+            assert exc_info.value.status_code == 503
 
 
 class TestGetCurrentApiKey:

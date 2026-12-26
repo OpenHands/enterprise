@@ -36,6 +36,7 @@ from server.auth.authorization import (
 from server.auth.org_context import EFFECTIVE_ORG_ID
 from server.auth.saas_user_auth import SaasUserAuth
 from server.constants import BYOR_KEY_ALIAS_PATTERN
+from server.routes.org_models import OrgCreditsUnavailableError
 from server.services.audit_service import (
     API_KEY_DELETED,
     CATEGORY_API_KEY,
@@ -324,6 +325,17 @@ async def refuse_customer_gateway_org(
         )
 
 
+async def _is_byor_export_permitted(user_id: str, org_id: UUID) -> bool:
+    """Check BYOR export, answering 503 when the org's balance is unknown."""
+    try:
+        return await OrgService.check_byor_export_enabled(user_id, org_id=org_id)
+    except OrgCreditsUnavailableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Credit balance is temporarily unavailable',
+        ) from e
+
+
 async def _record_llm_key_rotated(
     request: Request, user_id: str, org_id: UUID, kind: str
 ) -> None:
@@ -349,10 +361,10 @@ async def check_byor_permitted(
     try:
         if await customer_gateway_hooks.gateway_enabled_for_org(effective_org_id):
             return ByorPermittedResponse(permitted=False)
-        permitted = await OrgService.check_byor_export_enabled(
-            user_id, org_id=effective_org_id
-        )
+        permitted = await _is_byor_export_permitted(user_id, effective_org_id)
         return ByorPermittedResponse(permitted=permitted)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception('Error checking BYOR export permission', stack_info=True)
         raise HTTPException(
@@ -819,9 +831,7 @@ async def get_llm_api_key_for_byor(
     """
     await _validate_litellm_enabled_for_managed_keys()
     try:
-        if not await OrgService.check_byor_export_enabled(
-            user_id, org_id=effective_org_id
-        ):
+        if not await _is_byor_export_permitted(user_id, effective_org_id):
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
                 detail='BYOR key export is not enabled. Purchase credits to enable this feature.',
@@ -902,9 +912,7 @@ async def refresh_llm_api_key_for_byor(
     logger.info('Starting BYOR LLM API key refresh', extra={'user_id': user_id})
 
     try:
-        if not await OrgService.check_byor_export_enabled(
-            user_id, org_id=effective_org_id
-        ):
+        if not await _is_byor_export_permitted(user_id, effective_org_id):
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
                 detail='BYOR key export is not enabled. Purchase credits to enable this feature.',
