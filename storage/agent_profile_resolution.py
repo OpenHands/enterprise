@@ -65,6 +65,29 @@ def load_agent_profiles(org: Org) -> AgentProfiles:
 
 AgentProfileScope = Literal['personal', 'org']
 
+# The one value this host gives ``AgentProfile.secret_scope`` and
+# ``AgentProfile.mcp_server_scope`` (OHE-3842): the profile also draws on what
+# the organization shares. Left unset, a personal profile draws on the member's
+# own secrets or MCP servers only.
+PERSONAL_AND_ORGANIZATION = 'personal_and_organization'
+
+
+def uses_personal_only(
+    scope: AgentProfileScope, refs: list[str] | None, resource_scope: str | None
+) -> bool:
+    """Whether a profile's secrets or MCP servers are the member's own only.
+
+    True for a personal profile that names no entries (``refs`` is ``None``)
+    and has not asked for the organization's as well. A list is used as given,
+    and an org profile never draws on a member's entries, so neither is
+    narrowed here (OHE-3842).
+    """
+    return (
+        scope == 'personal'
+        and refs is None
+        and resource_scope != PERSONAL_AND_ORGANIZATION
+    )
+
 
 def load_member_agent_profiles(member: OrgMember) -> AgentProfiles:
     """Load the member's personal ``AgentProfiles``, defaulting to empty if unset.

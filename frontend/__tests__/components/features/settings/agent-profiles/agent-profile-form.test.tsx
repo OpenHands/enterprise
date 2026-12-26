@@ -1,5 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import type { ACPProviderConfig } from "#/api/option-service/option.types";
 import { AgentProfileForm } from "#/components/features/settings/agent-profiles/agent-profile-form";
 import {
   AgentProfileFormDeps,
@@ -52,12 +54,28 @@ const ORG_SECRET_ITEMS: ProfileScopeItem[] = [
   },
 ];
 
+const ACP_PROVIDERS: ACPProviderConfig[] = [
+  {
+    key: "alpha",
+    display_name: "Alpha",
+    default_command: ["npx", "-y", "alpha-acp"],
+    api_key_env_var: "ALPHA_API_KEY",
+  },
+  {
+    key: "beta",
+    display_name: "Beta",
+    default_command: ["npx", "-y", "beta-acp"],
+    api_key_env_var: "BETA_API_KEY",
+  },
+];
+
 function renderForm({
   state,
   scope,
   mcpServers,
   secrets = [],
   orgMcpServersEnabled,
+  acpProviders = [],
   onChange = vi.fn(),
 }: {
   state: AgentProfileFormState;
@@ -65,6 +83,7 @@ function renderForm({
   mcpServers: ProfileScopeItem[];
   secrets?: ProfileScopeItem[];
   orgMcpServersEnabled?: boolean;
+  acpProviders?: ACPProviderConfig[];
   onChange?: (patch: Partial<AgentProfileFormState>) => void;
 }) {
   render(
@@ -72,8 +91,8 @@ function renderForm({
       state={state}
       onChange={onChange}
       isDisabled={false}
-      isAcpEnabled={false}
-      acpProviders={[]}
+      isAcpEnabled={acpProviders.length > 0}
+      acpProviders={acpProviders}
       llmProfiles={[]}
       schema={null}
       tools={[]}
@@ -86,6 +105,12 @@ function renderForm({
     />,
   );
   return onChange;
+}
+
+async function openDropdown(testId: string) {
+  const user = userEvent.setup();
+  await user.click(screen.getByTestId(testId));
+  return user;
 }
 
 describe("AgentProfileForm MCP servers", () => {
@@ -207,6 +232,126 @@ describe("AgentProfileForm MCP servers", () => {
       "SETTINGS$AGENT_PROFILE_MCP_CHOOSE_HINT",
     );
   });
+
+  it("offers a personal profile to choose servers, or to take its own or the organization's too", async () => {
+    // Arrange
+    renderForm({
+      state: newAgentProfileFormState(deps),
+      scope: "personal",
+      mcpServers: [],
+    });
+
+    // Act
+    await openDropdown("agent-profile-mcp-mode");
+
+    // Assert
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAccessibleName(
+      "SETTINGS$AGENT_PROFILE_MCP_CHOOSE",
+    );
+    expect(options[1]).toHaveAccessibleName(
+      "SETTINGS$AGENT_PROFILE_MCP_PERSONAL_ONLY",
+    );
+    expect(options[2]).toHaveAccessibleName(
+      "SETTINGS$AGENT_PROFILE_MCP_PERSONAL_AND_ORGANIZATION",
+    );
+  });
+
+  it.each([
+    { label: "SETTINGS$AGENT_PROFILE_MCP_PERSONAL_ONLY", scope: "personal" },
+    {
+      label: "SETTINGS$AGENT_PROFILE_MCP_PERSONAL_AND_ORGANIZATION",
+      scope: "personal_and_organization",
+    },
+  ])(
+    "sets the $scope scope picked from the MCP dropdown",
+    async ({ label, scope }) => {
+      // Arrange
+      const onChange = renderForm({
+        state: newAgentProfileFormState(deps),
+        scope: "personal",
+        mcpServers: [],
+      });
+
+      // Act
+      const user = await openDropdown("agent-profile-mcp-mode");
+      await user.click(await screen.findByRole("option", { name: label }));
+
+      // Assert
+      expect(onChange).toHaveBeenCalledWith({
+        mcpMode: "standard",
+        mcpScope: scope,
+      });
+    },
+  );
+
+  it("leaves every server off when a personal profile switches to choosing", async () => {
+    // Arrange
+    const onChange = renderForm({
+      state: { ...newAgentProfileFormState(deps), mcpMode: "standard" },
+      scope: "personal",
+      mcpServers: [{ name: "mine", description: null }, ...ORG_MCP_ITEMS],
+      orgMcpServersEnabled: true,
+    });
+
+    // Act
+    const user = await openDropdown("agent-profile-mcp-mode");
+    await user.click(
+      await screen.findByRole("option", {
+        name: "SETTINGS$AGENT_PROFILE_MCP_CHOOSE",
+      }),
+    );
+
+    // Assert
+    expect(onChange).toHaveBeenCalledWith({ mcpMode: "custom" });
+  });
+
+  it.each([
+    {
+      scope: "personal",
+      orgListingOn: false,
+      hint: "SETTINGS$AGENT_PROFILE_MCP_PERSONAL_ONLY_HINT",
+    },
+    {
+      scope: "personal_and_organization",
+      orgListingOn: true,
+      hint: "SETTINGS$AGENT_PROFILE_MCP_ALL_HINT",
+    },
+  ] as const)(
+    "locks a personal profile on the $scope scope to the servers in it",
+    ({ scope, orgListingOn, hint }) => {
+      // Arrange
+      const state = {
+        ...newAgentProfileFormState(deps),
+        mcpMode: "standard" as const,
+        mcpScope: scope,
+      };
+
+      // Act
+      renderForm({
+        state,
+        scope: "personal",
+        mcpServers: [{ name: "mine", description: null }, ...ORG_MCP_ITEMS],
+        orgMcpServersEnabled: true,
+      });
+
+      // Assert
+      const own = screen.getByTestId<HTMLInputElement>(
+        "agent-profile-mcp-mine",
+      );
+      const shared = screen.getByTestId<HTMLInputElement>(
+        "agent-profile-mcp-datadog-shared",
+      );
+      expect(own).toBeChecked();
+      expect(own).toBeDisabled();
+      expect(shared.checked).toBe(orgListingOn);
+      expect(shared).toBeDisabled();
+      expect(screen.getByTestId("agent-profile-mcp-hint")).toHaveTextContent(
+        hint,
+      );
+    },
+  );
 });
 
 describe("AgentProfileForm secrets", () => {
@@ -285,5 +430,158 @@ describe("AgentProfileForm secrets", () => {
     expect(
       screen.queryByTestId("agent-profile-secret-DIRECT_TOKEN-proxy-badge"),
     ).not.toBeInTheDocument();
+  });
+
+  it("offers a personal profile to choose secrets, or to take its own or the organization's too", async () => {
+    // Arrange
+    renderForm({
+      state: newAgentProfileFormState(deps),
+      scope: "personal",
+      mcpServers: [],
+    });
+
+    // Act
+    await openDropdown("agent-profile-secrets-mode");
+
+    // Assert
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAccessibleName(
+      "SETTINGS$AGENT_PROFILE_SECRETS_CHOOSE",
+    );
+    expect(options[1]).toHaveAccessibleName(
+      "SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY",
+    );
+    expect(options[2]).toHaveAccessibleName(
+      "SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_AND_ORGANIZATION",
+    );
+  });
+
+  it.each([
+    {
+      label: "SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY",
+      scope: "personal",
+    },
+    {
+      label: "SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_AND_ORGANIZATION",
+      scope: "personal_and_organization",
+    },
+  ])(
+    "sets the $scope scope picked from the secrets dropdown",
+    async ({ label, scope }) => {
+      // Arrange
+      const onChange = renderForm({
+        state: newAgentProfileFormState(deps),
+        scope: "personal",
+        mcpServers: [],
+      });
+
+      // Act
+      const user = await openDropdown("agent-profile-secrets-mode");
+      await user.click(await screen.findByRole("option", { name: label }));
+
+      // Assert
+      expect(onChange).toHaveBeenCalledWith({
+        secretsMode: "standard",
+        secretsScope: scope,
+      });
+    },
+  );
+
+  it.each([
+    {
+      scope: "personal",
+      orgSecretOn: false,
+      hint: "SETTINGS$AGENT_PROFILE_SECRETS_PERSONAL_ONLY_HINT",
+    },
+    {
+      scope: "personal_and_organization",
+      orgSecretOn: true,
+      hint: "SETTINGS$AGENT_PROFILE_SECRETS_ALL_HINT",
+    },
+  ] as const)(
+    "locks a personal profile on the $scope scope to the secrets in it",
+    ({ scope, orgSecretOn, hint }) => {
+      // Arrange
+      const state = {
+        ...newAgentProfileFormState(deps),
+        secretsMode: "standard" as const,
+        secretsScope: scope,
+      };
+
+      // Act
+      renderForm({
+        state,
+        scope: "personal",
+        mcpServers: [],
+        secrets: [{ name: "MY_TOKEN", scope: "personal" }, ...ORG_SECRET_ITEMS],
+      });
+
+      // Assert
+      const own = screen.getByTestId<HTMLInputElement>(
+        "agent-profile-secret-MY_TOKEN",
+      );
+      const shared = screen.getByTestId<HTMLInputElement>(
+        "agent-profile-secret-SHARED_DATADOG_KEY",
+      );
+      expect(own).toBeChecked();
+      expect(own).toBeDisabled();
+      expect(shared.checked).toBe(orgSecretOn);
+      expect(shared).toBeDisabled();
+      expect(screen.getByText(hint)).toBeInTheDocument();
+    },
+  );
+});
+
+describe("AgentProfileForm external agent credentials", () => {
+  it("selects the provider's credential when a profile that picks its secrets becomes an external agent", async () => {
+    // Arrange
+    const onChange = renderForm({
+      state: newAgentProfileFormState(deps),
+      scope: "personal",
+      mcpServers: [],
+      acpProviders: ACP_PROVIDERS,
+    });
+
+    // Act
+    const user = await openDropdown("agent-profile-type-selector");
+    await user.click(
+      await screen.findByRole("option", { name: "SETTINGS$AGENT_TYPE_ACP" }),
+    );
+
+    // Assert
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentKind: "acp",
+        secretsSelected: ["ALPHA_API_KEY"],
+      }),
+    );
+  });
+
+  it("adds the new provider's credential when an external agent changes preset", async () => {
+    // Arrange
+    const onChange = renderForm({
+      state: {
+        ...newAgentProfileFormState(deps),
+        agentKind: "acp",
+        acpCommandText: "npx -y alpha-acp",
+        secretsSelected: ["ALPHA_API_KEY"],
+      },
+      scope: "personal",
+      mcpServers: [],
+      acpProviders: ACP_PROVIDERS,
+    });
+
+    // Act
+    const user = await openDropdown("agent-profile-preset-selector");
+    await user.click(await screen.findByRole("option", { name: "Beta" }));
+
+    // Assert
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        acpCommandText: "npx -y beta-acp",
+        secretsSelected: ["ALPHA_API_KEY", "BETA_API_KEY"],
+      }),
+    );
   });
 });

@@ -2540,6 +2540,56 @@ class TestOrgMcpServerListings:
         assert set(launch.agent_settings.mcp_config) == {'datadog-shared', 'a'}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'scope_value, servers, secrets_personal_only',
+        [
+            (None, {'a', 'b', 'c'}, True),
+            (
+                'personal_and_organization',
+                {'a', 'b', 'c', 'datadog-shared', 'bifrost'},
+                False,
+            ),
+        ],
+    )
+    async def test_personal_profile_without_lists_takes_org_entries_only_when_it_asks(
+        self,
+        async_session_maker,
+        patch_agent_routes,
+        scope_value,
+        servers,
+        secrets_personal_only,
+    ):
+        # Arrange
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await _set_org_mcp_servers(async_session_maker, org_id, ORG_LISTINGS)
+        await _set_member_mcp_config(async_session_maker, org_id, MEMBER_MCP_SERVERS)
+        await _save_and_activate(
+            'mine',
+            {
+                'llm_profile_ref': 'Default',
+                'mcp_server_scope': scope_value,
+                'secret_scope': scope_value,
+            },
+            scope='personal',
+        )
+
+        from storage.saas_settings_store import SaasSettingsStore
+
+        # Act
+        with _launch_store_patches(async_session_maker):
+            launch = await SaasSettingsStore(uid, effective_org_id=org_id).load(
+                resolve_agent_profile=True
+            )
+
+        # Assert
+        assert launch is not None
+        assert set(launch.agent_settings.mcp_config) == servers
+        assert (
+            launch.active_agent_profile_personal_secrets_only is secrets_personal_only
+        )
+
+    @pytest.mark.asyncio
     async def test_materialize_resolves_an_org_listing_reference(
         self, async_session_maker, patch_agent_routes
     ):
@@ -2558,6 +2608,32 @@ class TestOrgMcpServerListings:
         )
 
         assert diag.valid is True, diag.errors
+
+    @pytest.mark.asyncio
+    async def test_materialize_previews_a_personal_profile_on_the_members_own_servers(
+        self, async_session_maker, patch_agent_routes
+    ):
+        # Arrange
+        org_id = patch_agent_routes
+        uid = str(USER_ID)
+        await _set_org_mcp_servers(async_session_maker, org_id, ORG_LISTINGS)
+        await _set_member_mcp_config(async_session_maker, org_id, MEMBER_MCP_SERVERS)
+        await save_agent_profile(
+            name='mine',
+            body={'llm_profile_ref': 'Default'},
+            scope='personal',
+            effective_org_id=org_id,
+            user_id=uid,
+        )
+
+        # Act
+        diag = await materialize_agent_profile(
+            name='mine', scope='personal', effective_org_id=org_id, user_id=uid
+        )
+
+        # Assert
+        assert diag.valid is True, diag.errors
+        assert set(diag.resolved_mcp_config_keys) == {'a', 'b', 'c'}
 
 
 # ── Active-profile kind sync (OHE-3851) ─────────────────────────────────────
@@ -2868,6 +2944,30 @@ class TestProfileSandboxGroupingStrategy:
             effective_org_id=ORG_ID, user_id=str(USER_ID)
         )
         assert 'reviewer' not in [p.name for p in listing.profiles]
+
+
+class TestProfileResourceScopes:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('field', ['secret_scope', 'mcp_server_scope'])
+    async def test_save_rejects_a_scope_the_deployment_does_not_know(
+        self, patch_agent_routes, field
+    ):
+        # Act
+        with pytest.raises(HTTPException) as exc:
+            await save_agent_profile(
+                name='mine',
+                body={'llm_profile_ref': 'Default', field: 'organization'},
+                scope='personal',
+                effective_org_id=ORG_ID,
+                user_id=str(USER_ID),
+            )
+
+        # Assert
+        assert exc.value.status_code == 422
+        listing = await list_agent_profiles(
+            effective_org_id=ORG_ID, user_id=str(USER_ID)
+        )
+        assert 'mine' not in [p.name for p in listing.profiles]
 
 
 class TestOrgDefaultAgentProfile:
