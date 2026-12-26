@@ -1,13 +1,11 @@
 import asyncio
 import logging
 import os
-import time
 from dataclasses import dataclass, field
 from posixpath import dirname
 from typing import Any, AsyncGenerator, ClassVar
 
 import base62
-import httpx
 from e2b import (
     AsyncSandbox,
     AuthenticationException,
@@ -21,6 +19,10 @@ from fastapi import Request
 from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
+from openhands.app_server.sandbox.agent_server_init import (
+    initialize_agent_server,
+    wait_until_dormant,
+)
 from openhands.app_server.sandbox.e2b_sandbox_spec_service import (
     E2BSandboxSpecInfo,
 )
@@ -66,6 +68,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     search_stored_sandboxes,
 )
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
@@ -99,13 +102,6 @@ def _as_e2b_spec(sandbox_spec: SandboxSpecInfo) -> E2BSandboxSpecInfo:
     return E2BSandboxSpecInfo(**sandbox_spec.model_dump())
 
 
-def _init_api_key(sandbox_spec: E2BSandboxSpecInfo) -> str | None:
-    """The template's init key, treating an empty value as unset."""
-    if sandbox_spec.init_api_key is None:
-        return None
-    return sandbox_spec.init_api_key.get_secret_value() or None
-
-
 # `AuthenticationException` is the one E2B error that does not inherit from
 # `SandboxException`, so it slips past every provider error handler unless it
 # is caught by name. It has to be caught at each call site, and reported as
@@ -125,14 +121,6 @@ def _auth_error(exc: AuthenticationException) -> SandboxError:
 # the template's footprint against the nodes' capacity, not a busy moment - so
 # it is reported rather than retried.
 PLACEMENT_FAILURE_MARKER = 'failed to place sandbox'
-
-MISSING_INIT_API_KEY = (
-    'has no init API key. The E2B template boots its agent server with a '
-    'static OH_SECRET_KEY, and the app server must be configured with the '
-    'same value: set E2B_INIT_API_KEY (or '
-    'OH_SANDBOX_SPEC_SPECS_0_INIT_API_KEY) to the key the template was built '
-    'with - scripts/e2b/build_template.py prints it.'
-)
 
 
 @dataclass
@@ -162,6 +150,7 @@ class E2BSandboxService(ManagedSandboxService):
     init_poll_interval: float
     resume_retries: int
     resume_retry_interval: float
+    jwt_service: JwtService
     api_url: str | None = None
     web_url: str | None = None
     permitted_cors_origins: list[str] = field(default_factory=list)
@@ -450,14 +439,6 @@ class E2BSandboxService(ManagedSandboxService):
             )
         )
 
-        # Checked before create: without the key the init handshake cannot
-        # succeed, so the sandbox would be built only to be killed a moment
-        # later with a 401 that says nothing about the actual cause.
-        if _init_api_key(sandbox_spec) is None:
-            raise SandboxError(
-                f'Sandbox spec {sandbox_spec.id!r} {MISSING_INIT_API_KEY}'
-            )
-
         metadata = {
             MANAGED_METADATA_KEY: 'true',
             SANDBOX_SPEC_ID_METADATA_KEY: sandbox_spec.id,
@@ -511,10 +492,9 @@ class E2BSandboxService(ManagedSandboxService):
                 e2b_sandbox_id, sandbox_spec, session_api_key, extra_env=extra_env
             )
         except BaseException:
-            # Init is never retried: the rotated secret_key means a second
-            # attempt answers 401, which is indistinguishable from a wrong key.
-            # Creating a sandbox is sub-second, so throwing away a failed claim
-            # is cheaper than reasoning about a half-initialized one.
+            # Init is never retried. Creating a sandbox is sub-second, so
+            # throwing away a failed claim is cheaper than reasoning about a
+            # half-initialized one.
             await self._kill_quietly(e2b_sandbox_id)
             raise
 
@@ -552,63 +532,21 @@ class E2BSandboxService(ManagedSandboxService):
         agent_server_url = self._host_url(
             e2b_sandbox_id, sandbox_spec.agent_server_port
         )
-        await self._wait_for_dormant(agent_server_url)
-
-        init_api_key = _init_api_key(sandbox_spec)
-        headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
-        try:
-            body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
-            await apply_public_skill_policy(body['env'], self.db_session)
-            response = await self.httpx_client.post(
-                f'{agent_server_url}/api/init',
-                json=body,
-                headers=headers,
-            )
-        except httpx.HTTPError as exc:
-            raise SandboxError(
-                f'Could not reach the agent server for sandbox {e2b_sandbox_id}'
-            ) from exc
-        if response.status_code != 200:
-            _logger.error(
-                f'Agent server init for sandbox {e2b_sandbox_id} returned '
-                f'{response.status_code}: {response.text}'
-            )
-            if response.status_code == 401:
-                raise SandboxError(
-                    f'The agent server in sandbox {e2b_sandbox_id} rejected the '
-                    'init API key. It must match the OH_SECRET_KEY baked into '
-                    f'template {sandbox_spec.id!r}.'
-                )
-            raise SandboxError(f'Failed to initialize sandbox {e2b_sandbox_id}')
-
-    async def _wait_for_dormant(self, agent_server_url: str) -> None:
-        """Poll ``GET /api/init`` until the agent server is ready to be claimed.
-
-        ``/ready`` is not a discriminator here - it answers 200 while the server
-        is dormant - so the init state is the only reliable signal. While
-        uvicorn is still binding the port the E2B edge answers 502 rather than
-        the agent server, which is expected and not fatal.
-        """
-        deadline = time.monotonic() + self.init_timeout_seconds
-        while True:
-            try:
-                response = await self.httpx_client.get(f'{agent_server_url}/api/init')
-                if response.status_code == 200:
-                    state = response.json().get('state')
-                    if state == 'dormant':
-                        return
-                    if state == 'ready':
-                        raise SandboxError(
-                            f'Agent server at {agent_server_url} is already initialized'
-                        )
-            except (httpx.HTTPError, ValueError) as exc:
-                _logger.debug(f'Waiting for {agent_server_url}: {exc}')
-            if time.monotonic() >= deadline:
-                raise SandboxError(
-                    f'Agent server at {agent_server_url} did not become ready '
-                    f'within {self.init_timeout_seconds}s'
-                )
-            await asyncio.sleep(self.init_poll_interval)
+        await wait_until_dormant(
+            self.httpx_client,
+            agent_server_url,
+            self.init_timeout_seconds,
+            self.init_poll_interval,
+        )
+        body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
+        await apply_public_skill_policy(body['env'], self.db_session)
+        await initialize_agent_server(
+            self.httpx_client,
+            agent_server_url,
+            body,
+            self.jwt_service,
+            template=f'E2B template {sandbox_spec.id!r}',
+        )
 
     def _build_init_request(
         self,
@@ -619,9 +557,7 @@ class E2BSandboxService(ManagedSandboxService):
         """Build the ``POST /api/init`` body.
 
         The agent server forbids extra fields, so this carries only what it
-        accepts. ``secret_key`` is rotated per sandbox: it encrypts secrets at
-        rest inside the sandbox, and the template ships with a static value
-        shared by every sandbox built from it.
+        accepts. ``secret_key`` encrypts secrets at rest inside the sandbox.
         """
         # The spec's working dir is the project checkout; its parent is the
         # workspace root. The agent server's own state lives outside it, in
@@ -836,6 +772,7 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
+            get_jwt_service,
             get_sandbox_spec_service,
             get_user_context,
         )
@@ -846,6 +783,7 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_httpx_client(state, request) as httpx_client,
             get_sandbox_spec_service(state, request) as sandbox_spec_service,
             get_db_session(state, request) as db_session,
+            get_jwt_service(state, request) as jwt_service,
         ):
             yield E2BSandboxService(
                 sandbox_spec_service=sandbox_spec_service,
@@ -861,6 +799,7 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
                 init_poll_interval=self.init_poll_interval,
                 resume_retries=self.resume_retries,
                 resume_retry_interval=self.resume_retry_interval,
+                jwt_service=jwt_service,
                 web_url=config.web_url,
                 permitted_cors_origins=config.permitted_cors_origins,
                 lifecycle=self.lifecycle,

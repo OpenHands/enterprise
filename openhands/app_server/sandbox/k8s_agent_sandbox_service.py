@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -11,7 +10,6 @@ from typing import Any, AsyncGenerator, ClassVar
 
 import aiohttp
 import base62
-import httpx
 from fastapi import Request
 from k8s_agent_sandbox import AsyncSandboxClient
 from k8s_agent_sandbox.constants import (
@@ -28,6 +26,10 @@ from kubernetes_asyncio.config import ConfigException
 from pydantic import Field, SecretStr
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
+from openhands.app_server.sandbox.agent_server_init import (
+    initialize_agent_server,
+    wait_until_dormant,
+)
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
 from openhands.app_server.sandbox.k8s_agent_sandbox_spec_service import (
     K8sAgentSandboxSpecInfo,
@@ -73,6 +75,7 @@ from openhands.app_server.sandbox.sandbox_store import (
     search_stored_sandboxes,
 )
 from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.utils.public_extension_policy import apply_public_skill_policy
 
 _logger = logging.getLogger(__name__)
@@ -98,12 +101,6 @@ FAILED_REASONS = TERMINAL_CLAIM_READY_REASONS | {
     'PodSucceeded',
 }
 
-MISSING_INIT_API_KEY = (
-    "has no init API key. The pool's SandboxTemplate boots the agent server "
-    'with a static OH_SECRET_KEY, and the app server must be configured with '
-    'the same value: set AGENT_SANDBOX_INIT_API_KEY (or '
-    'OH_SANDBOX_SPEC_SPECS_0_INIT_API_KEY).'
-)
 MISSING_ROUTER_URL = (
     'AGENT_SANDBOX_ROUTER_URL is not set. It is the public URL of the '
     "agent-sandbox router's path-routing prefix, for example "
@@ -152,13 +149,6 @@ def _as_k8s_spec(sandbox_spec: SandboxSpecInfo) -> K8sAgentSandboxSpecInfo:
     if isinstance(sandbox_spec, K8sAgentSandboxSpecInfo):
         return sandbox_spec
     return K8sAgentSandboxSpecInfo(**sandbox_spec.model_dump())
-
-
-def _init_api_key(sandbox_spec: K8sAgentSandboxSpecInfo) -> str | None:
-    """The template's init key, treating an empty value as unset."""
-    if sandbox_spec.init_api_key is None:
-        return None
-    return sandbox_spec.init_api_key.get_secret_value() or None
 
 
 class AgentSandboxClient:
@@ -316,6 +306,7 @@ class K8sAgentSandboxService(ManagedSandboxService):
     claim_timeout_seconds: int
     init_timeout_seconds: int
     poll_interval: float
+    jwt_service: JwtService
     web_url: str | None = None
     webhook_base_url: str | None = None
     permitted_cors_origins: list[str] = field(default_factory=list)
@@ -540,12 +531,6 @@ class K8sAgentSandboxService(ManagedSandboxService):
                 profile_spec_fallback=self.egress_group_support is False,
             )
         )
-        # Checked before the claim: without the key the handshake cannot
-        # succeed, so a warm pod would be spent on a 401.
-        if _init_api_key(sandbox_spec) is None:
-            raise SandboxError(
-                f'Sandbox spec {sandbox_spec.id!r} {MISSING_INIT_API_KEY}'
-            )
 
         claim_name, sandbox_name = await self.k8s.claim(
             sandbox_spec.id,
@@ -614,67 +599,23 @@ class K8sAgentSandboxService(ManagedSandboxService):
         initialized is left alone.
         """
         agent_server_url = self._port_url(sandbox_name, sandbox_spec.agent_server_port)
-        if not await self._wait_for_dormant(agent_server_url, allow_initialized):
+        if not await wait_until_dormant(
+            self.httpx_client,
+            agent_server_url,
+            self.init_timeout_seconds,
+            self.poll_interval,
+            allow_initialized=allow_initialized,
+        ):
             return
-
-        init_api_key = _init_api_key(sandbox_spec)
-        headers = {'X-Init-API-Key': init_api_key} if init_api_key else {}
-        try:
-            body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
-            await apply_public_skill_policy(body['env'], self.db_session)
-            response = await self.httpx_client.post(
-                f'{agent_server_url}/api/init',
-                json=body,
-                headers=headers,
-            )
-        except httpx.HTTPError as exc:
-            raise SandboxError(
-                f'Could not reach the agent server in sandbox {sandbox_name}'
-            ) from exc
-        if response.status_code != 200:
-            _logger.error(
-                f'Agent server init for sandbox {sandbox_name} returned '
-                f'{response.status_code}: {response.text}'
-            )
-            if response.status_code == 401:
-                raise SandboxError(
-                    f'The agent server in sandbox {sandbox_name} rejected the init '
-                    'API key. It must match the OH_SECRET_KEY in the SandboxTemplate '
-                    f'behind warm pool {sandbox_spec.id!r}.'
-                )
-            raise SandboxError(f'Failed to initialize sandbox {sandbox_name}')
-
-    async def _wait_for_dormant(
-        self, agent_server_url: str, allow_initialized: bool
-    ) -> bool:
-        """Poll ``GET /api/init`` until the agent server can be claimed.
-
-        Returns True when it is dormant, and False when it is already
-        initialized and ``allow_initialized`` is set. The router answers 502
-        until the sandbox's DNS name resolves, which is expected and not fatal.
-        """
-        deadline = time.monotonic() + self.init_timeout_seconds
-        while True:
-            try:
-                response = await self.httpx_client.get(f'{agent_server_url}/api/init')
-                if response.status_code == 200:
-                    state = response.json().get('state')
-                    if state == 'dormant':
-                        return True
-                    if state == 'ready':
-                        if allow_initialized:
-                            return False
-                        raise SandboxError(
-                            f'Agent server at {agent_server_url} is already initialized'
-                        )
-            except (httpx.HTTPError, ValueError) as exc:
-                _logger.debug(f'Waiting for {agent_server_url}: {exc}')
-            if time.monotonic() >= deadline:
-                raise SandboxError(
-                    f'Agent server at {agent_server_url} did not become ready '
-                    f'within {self.init_timeout_seconds}s'
-                )
-            await asyncio.sleep(self.poll_interval)
+        body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
+        await apply_public_skill_policy(body['env'], self.db_session)
+        await initialize_agent_server(
+            self.httpx_client,
+            agent_server_url,
+            body,
+            self.jwt_service,
+            template=f'The SandboxTemplate behind warm pool {sandbox_spec.id!r}',
+        )
 
     def _build_init_request(
         self,
@@ -699,10 +640,8 @@ class K8sAgentSandboxService(ManagedSandboxService):
         state_dir = (sandbox_spec.state_dir or workspace_dir).rstrip('/')
         body: dict[str, Any] = {
             'session_api_keys': [session_api_key],
-            # What the agent server uses when it has no secret key of its own.
-            # Sent because the template boots it holding the shared init key.
-            # It lives as long as the session key, so secrets persisted on the
-            # volume still decrypt after a resume.
+            # Lives as long as the sandbox, so secrets persisted on the volume
+            # still decrypt after a resume.
             'secret_key': session_api_key,
             'conversations_path': f'{state_dir}/conversations',
             'bash_events_dir': f'{state_dir}/bash_events',
@@ -877,6 +816,7 @@ class K8sAgentSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
+            get_jwt_service,
             get_sandbox_spec_service,
             get_user_context,
         )
@@ -891,6 +831,7 @@ class K8sAgentSandboxServiceInjector(ManagedSandboxServiceInjector):
                 get_httpx_client(state, request) as httpx_client,
                 get_sandbox_spec_service(state, request) as sandbox_spec_service,
                 get_db_session(state, request) as db_session,
+                get_jwt_service(state, request) as jwt_service,
             ):
                 yield K8sAgentSandboxService(
                     sandbox_spec_service=sandbox_spec_service,
@@ -903,6 +844,7 @@ class K8sAgentSandboxServiceInjector(ManagedSandboxServiceInjector):
                     claim_timeout_seconds=self.claim_timeout_seconds,
                     init_timeout_seconds=self.init_timeout_seconds,
                     poll_interval=self.poll_interval,
+                    jwt_service=jwt_service,
                     web_url=config.web_url,
                     webhook_base_url=self.webhook_base_url,
                     permitted_cors_origins=config.permitted_cors_origins,

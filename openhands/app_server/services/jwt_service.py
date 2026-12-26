@@ -10,6 +10,8 @@ from typing import Any, AsyncGenerator
 
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import Request
 from joserfc import jwe
 from joserfc.jwk import OctKey
@@ -90,6 +92,23 @@ class JwtService:
 
     def get_key(self, key_id: str) -> EncryptionKey:
         return self._keys[key_id]
+
+    def derive_keys(self, info: bytes) -> list[bytes]:
+        """32 bytes for one purpose, named by ``info``, from each signing key.
+
+        The default key comes first. Decrypt-only keys are left out.
+        """
+        keys = [self._keys[self._default_key_id]] + [
+            key
+            for key in self._keys.values()
+            if key.verify_signatures and key.id != self._default_key_id
+        ]
+        return [
+            HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(
+                key.key.get_secret_value().encode()
+            )
+            for key in keys
+        ]
 
     def create_jws_token(
         self,
