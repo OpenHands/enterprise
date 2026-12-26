@@ -26,21 +26,29 @@ export const useUnifiedGitDiff = (config: UseUnifiedGitDiffConfig) => {
   const conversationUrl = conversation?.conversation_url;
   const sessionApiKey = conversation?.session_api_key;
   const selectedRepository = conversation?.selected_repository;
+  const workspaceDir = conversation?.tags?.archiveworkspacepath;
 
   const useSandboxGrouping =
     settings?.sandbox_grouping_strategy !== "NO_GROUPING" &&
     settings?.sandbox_grouping_strategy !== undefined;
 
   // For V1, we need to convert the relative file path to an absolute path
-  // The diff endpoint expects: /workspace/project/RepoName/relative/path
+  // The diff endpoint expects: <working dir>/RepoName/relative/path
   const absoluteFilePath = React.useMemo(() => {
     const gitPath = getGitPath(
       conversationId,
       selectedRepository,
       useSandboxGrouping,
+      workspaceDir,
     );
     return `${gitPath}/${config.filePath}`;
-  }, [conversationId, selectedRepository, useSandboxGrouping, config.filePath]);
+  }, [
+    conversationId,
+    selectedRepository,
+    useSandboxGrouping,
+    workspaceDir,
+    config.filePath,
+  ]);
 
   return useQuery({
     queryKey: [

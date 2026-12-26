@@ -6,7 +6,9 @@ describe("getGitPath", () => {
 
   describe("without sandbox grouping (NO_GROUPING)", () => {
     it("should return /workspace/project when no repository is selected", () => {
-      expect(getGitPath(conversationId, null, false)).toBe("/workspace/project");
+      expect(getGitPath(conversationId, null, false)).toBe(
+        "/workspace/project",
+      );
       expect(getGitPath(conversationId, undefined, false)).toBe(
         "/workspace/project",
       );
@@ -92,6 +94,42 @@ describe("getGitPath", () => {
     it("should default to no sandbox grouping", () => {
       expect(getGitPath(conversationId, null)).toBe("/workspace/project");
       expect(getGitPath(conversationId, "owner/repo")).toBe(
+        "/workspace/project/repo",
+      );
+    });
+  });
+
+  describe("with the working directory pinned by the backend", () => {
+    it("uses it instead of the legacy default, grouped or not", () => {
+      expect(
+        getGitPath(conversationId, null, false, "/home/openhands/project"),
+      ).toBe("/home/openhands/project");
+      expect(
+        getGitPath(
+          conversationId,
+          "OpenHands/OpenHands",
+          true,
+          "/home/openhands/project/abc123",
+        ),
+      ).toBe("/home/openhands/project/abc123/OpenHands");
+    });
+
+    it("ignores a trailing slash", () => {
+      expect(
+        getGitPath(
+          conversationId,
+          "owner/repo",
+          false,
+          "/home/openhands/project/",
+        ),
+      ).toBe("/home/openhands/project/repo");
+    });
+
+    it("falls back to the legacy default when the backend pinned nothing", () => {
+      expect(getGitPath(conversationId, "owner/repo", true, undefined)).toBe(
+        "/workspace/project/abc123/repo",
+      );
+      expect(getGitPath(conversationId, "owner/repo", false, "")).toBe(
         "/workspace/project/repo",
       );
     });
