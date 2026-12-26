@@ -26,6 +26,9 @@ from openhands.app_server.sandbox.e2b_sandbox_service import E2BSandboxServiceIn
 from openhands.app_server.sandbox.k8s_agent_sandbox_service import (
     K8sAgentSandboxServiceInjector,
 )
+from openhands.app_server.sandbox.opensandbox_sandbox_service import (
+    OpenSandboxSandboxServiceInjector,
+)
 from openhands.app_server.sandbox.process_sandbox_service import (
     ProcessSandboxServiceInjector,
 )
@@ -56,7 +59,9 @@ USAGE_REPORTS_PATH = '/api/v1/usage-reports'
 AUTOMATION_USAGE_PATH = '/v1/usage'
 REQUEST_TIMEOUT_SECONDS = 10.0
 
-SandboxStrategy = Literal['docker', 'process', 'remote', 'e2b', 'k8s-agent-sandbox']
+SandboxStrategy = Literal[
+    'docker', 'process', 'remote', 'e2b', 'k8s-agent-sandbox', 'opensandbox', 'other'
+]
 WorkerHealth = Literal['healthy', 'degraded']
 
 # Subclasses report as the strategy they extend.
@@ -68,6 +73,7 @@ _SANDBOX_STRATEGIES: tuple[
     (RemoteSandboxServiceInjector, 'remote'),
     (E2BSandboxServiceInjector, 'e2b'),
     (K8sAgentSandboxServiceInjector, 'k8s-agent-sandbox'),
+    (OpenSandboxSandboxServiceInjector, 'opensandbox'),
 )
 
 
@@ -110,8 +116,6 @@ async def run(
     if config.license_key is None or config.offline:
         return
     report = await collect_usage_report(config.license_key)
-    if report is None:
-        return
     await send_usage_report(
         report,
         config.license_server_url,
@@ -120,15 +124,8 @@ async def run(
     )
 
 
-async def collect_usage_report(license_key: str) -> UsageReport | None:
-    """This install's lifetime totals and settings, or None if they can't be reported."""
-    strategy = sandbox_strategy(get_global_config().sandbox)
-    if strategy is None:
-        logger.warning(
-            'usage_report_unknown_sandbox',
-            extra={'sandbox': type(get_global_config().sandbox).__name__},
-        )
-        return None
+async def collect_usage_report(license_key: str) -> UsageReport:
+    """This install's lifetime totals and settings."""
     instance_id = await InstanceSettingsStore.get_or_create_instance_id()
     async with a_session_maker() as session:
         # Lifetime totals: soft-deleted conversations still count.
@@ -149,7 +146,7 @@ async def collect_usage_report(license_key: str) -> UsageReport | None:
         orgs=orgs,
         sso_enabled=sso,
         personal_workspaces_enabled=await personal_workspaces_enabled(),
-        sandbox_strategy=strategy,
+        sandbox_strategy=sandbox_strategy(get_global_config().sandbox),
     )
 
 
@@ -227,10 +224,10 @@ async def send_usage_report(
     return False
 
 
-def sandbox_strategy(
-    injector: SandboxServiceInjector | None,
-) -> SandboxStrategy | None:
+def sandbox_strategy(injector: SandboxServiceInjector | None) -> SandboxStrategy:
     """The sandbox service in use, as Customer Center names it.
+
+    A service Customer Center has no name for reports as ``other``.
 
     ``config_from_env`` picks it from ``OH_SANDBOX_KIND``, else from
     ``RUNTIME`` (unset is Docker, ``local`` is the process sandbox).
@@ -238,7 +235,7 @@ def sandbox_strategy(
     for cls, strategy in _SANDBOX_STRATEGIES:
         if isinstance(injector, cls):
             return strategy
-    return None
+    return 'other'
 
 
 async def sso_enabled(session: AsyncSession) -> bool:
