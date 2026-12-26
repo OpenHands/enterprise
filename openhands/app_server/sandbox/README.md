@@ -453,15 +453,19 @@ Each conversation launch and resume hands the agent a signed token
 secret. It is a bearer credential on the user API, but unlike a stored API key
 it is tied to one sandbox. The callback key stays a random key that only the
 webhook and sandbox-scoped routes accept, so the two never stand in for each
-other: they have different formats, audiences and routes.
+other: they have different formats, audiences and routes. The runtime API and
+OpenSandbox backends support it.
 
 - It names the sandbox, its owner and the org, and acts as the owner in that
   org. Each use is logged as `sandbox_token_used`.
-- It carries a fingerprint of the sandbox's session key hash. Pause, stop and
-  delete clear that hash and resume replaces it, so the token stops working with
-  the sandbox and a token from before a resume never works again. Every launch
-  and resume mints a new one. The check is one read of the sandbox row on each
-  request, with no cache.
+- It carries a fingerprint of the sandbox's session key hash, and it never works
+  while the sandbox is paused, stopped or deleted. Every launch and resume mints
+  a new one. The check is one read of the sandbox row on each request, with no
+  cache.
+- On the runtime API a resume replaces the session key, so a token from before it
+  never works again. On OpenSandbox the session key and running processes survive
+  a pause, so a token from before it works again after the resume, until it
+  expires.
 - It also stops working when its owner is disabled or leaves the org, and it
   expires after `SANDBOX_AGENT_TOKEN_TTL_SECONDS` (default 14 days).
 - Its permission level is the access level of the sandbox, recorded in

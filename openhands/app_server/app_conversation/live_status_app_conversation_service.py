@@ -3252,13 +3252,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         """The ``OPENHANDS_API_KEY`` the agent in ``sandbox`` calls the API with.
 
         A signed token for this sandbox, minted at every launch and resume under
-        the sandbox's current session key, so it works only until the sandbox is
-        paused, stopped or resumed and has the access level the sandbox was
-        started with. Empty when the sandbox has no owner or session key, or its
+        the sandbox's current session key. It never works while the sandbox is
+        paused or stopped, and it has the access level the sandbox was started
+        with. Empty when the sandbox has no owner or session key, or its
         backend cannot check such a token.
         """
         provider = await provider_of(self.sandbox_service, sandbox.id)
-        if not isinstance(provider, RemoteSandboxService):
+        if provider.supports_agent_token is not True:
             return {}
         if not sandbox.created_by_user_id or not sandbox.session_api_key:
             return {}
