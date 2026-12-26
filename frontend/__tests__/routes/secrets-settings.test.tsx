@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
@@ -620,6 +620,90 @@ describe("Secret actions", () => {
     expect(screen.queryByText("SETTINGS$NAME")).not.toBeInTheDocument();
   });
 
+  it("validates the secret name inline and blocks an invalid save", async () => {
+    const createSecretSpy = vi.spyOn(SecretsService, "createSecret");
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    renderSecretsSettings();
+
+    await userEvent.click(await screen.findByTestId("add-secret-button"));
+
+    const secretForm = screen.getByTestId("add-secret-form");
+    const nameInput = within(secretForm).getByTestId("name-input");
+    const valueInput = within(secretForm).getByTestId("value-input");
+    const submitButton = within(secretForm).getByTestId("submit-button");
+    const rule = within(secretForm).getByTestId("name-input-rule");
+
+    // the rule is shown under the field while adding
+    expect(rule).toHaveTextContent("SETTINGS$SECRET_NAME_PATTERN_TITLE");
+    expect(rule).toHaveClass("text-muted");
+    expect(nameInput).toHaveAttribute("aria-invalid", "false");
+
+    // a name that fails the rule marks the field invalid and disables Save
+    await userEvent.type(nameInput, "9bad-name");
+    await userEvent.type(valueInput, "secret-value");
+
+    expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    expect(rule).toHaveClass("text-danger");
+    expect(submitButton).toBeDisabled();
+
+    // even a direct submit never reaches the API
+    fireEvent.submit(secretForm);
+    expect(createSecretSpy).not.toHaveBeenCalled();
+
+    // a valid name clears the invalid state
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "GOOD_NAME");
+
+    expect(nameInput).toHaveAttribute("aria-invalid", "false");
+    expect(rule).toHaveClass("text-muted");
+    expect(submitButton).toBeEnabled();
+
+    await userEvent.click(submitButton);
+    expect(createSecretSpy).toHaveBeenCalledWith(
+      "GOOD_NAME",
+      "secret-value",
+      undefined,
+    );
+  });
+
+  it("accepts a 64-character secret name and rejects a 65-character one", async () => {
+    const createSecretSpy = vi.spyOn(SecretsService, "createSecret");
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    renderSecretsSettings();
+
+    await userEvent.click(await screen.findByTestId("add-secret-button"));
+
+    const secretForm = screen.getByTestId("add-secret-form");
+    const nameInput = within(secretForm).getByTestId("name-input");
+    const valueInput = within(secretForm).getByTestId("value-input");
+    const submitButton = within(secretForm).getByTestId("submit-button");
+    const name64 = `A${"b".repeat(63)}`;
+    const name65 = `A${"b".repeat(64)}`;
+
+    await userEvent.type(nameInput, name65);
+    await userEvent.type(valueInput, "secret-value");
+
+    expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    expect(submitButton).toBeDisabled();
+
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, name64);
+
+    expect(nameInput).toHaveAttribute("aria-invalid", "false");
+    expect(submitButton).toBeEnabled();
+
+    await userEvent.click(submitButton);
+    expect(createSecretSpy).toHaveBeenCalledWith(
+      name64,
+      "secret-value",
+      undefined,
+    );
+  });
+
   it("should not allow spaces in secret names", async () => {
     const createSecretSpy = vi.spyOn(SecretsService, "createSecret");
     renderSecretsSettings();
@@ -895,6 +979,45 @@ describe("Organization-scoped secrets", () => {
     await userEvent.type(nameInput, "Org_Secret");
     await userEvent.type(valueInput, "org-secret-value");
     await userEvent.click(shareCheckbox);
+    await userEvent.click(submitButton);
+
+    expect(createOrgSecretSpy).toHaveBeenCalledWith("org-1", {
+      name: "Org_Secret",
+      value: "org-secret-value",
+      description: undefined,
+    });
+  });
+
+  it("blocks an invalid name before saving a shared org secret", async () => {
+    vi.spyOn(SecretsService, "searchSecrets").mockResolvedValue(
+      createMockSecretsPage([]),
+    );
+    const createOrgSecretSpy = vi
+      .spyOn(organizationService, "createOrgSecret")
+      .mockResolvedValue(true);
+    renderSaasSecretsSettings("admin");
+
+    const button = await screen.findByTestId("add-secret-button");
+    await userEvent.click(button);
+
+    const form = await screen.findByTestId("add-secret-form");
+    const nameInput = within(form).getByTestId("name-input");
+    const valueInput = within(form).getByTestId("value-input");
+    const submitButton = within(form).getByTestId("submit-button");
+    const shareCheckbox = within(form).getByTestId("share-with-org-checkbox");
+
+    await userEvent.type(nameInput, "Org-Secret");
+    await userEvent.type(valueInput, "org-secret-value");
+    await userEvent.click(shareCheckbox);
+
+    expect(nameInput).toHaveAttribute("aria-invalid", "true");
+    expect(submitButton).toBeDisabled();
+
+    fireEvent.submit(form);
+    expect(createOrgSecretSpy).not.toHaveBeenCalled();
+
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, "Org_Secret");
     await userEvent.click(submitButton);
 
     expect(createOrgSecretSpy).toHaveBeenCalledWith("org-1", {
