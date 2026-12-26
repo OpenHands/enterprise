@@ -1482,7 +1482,11 @@ class RemoteSandboxService(SandboxService):
         )
 
     async def reserve_conversation_start(
-        self, sandbox_id: str, task_session: AsyncSession | None
+        self,
+        sandbox_id: str,
+        task_session: AsyncSession | None,
+        *,
+        same_workspace_source_id: UUID | None = None,
     ) -> bool:
         """Hold the assignment lock until the start task commits."""
         if not self._direct_capture_enabled():
@@ -1498,7 +1502,22 @@ class RemoteSandboxService(SandboxService):
                 )
             )
         )
-        return bool(locked) and await self._get_stored_sandbox(sandbox_id) is not None
+        if not locked or await self._get_stored_sandbox(sandbox_id) is None:
+            return False
+        if same_workspace_source_id is not None and not await task_session.scalar(
+            select(
+                exists().where(
+                    StoredConversationMetadata.conversation_id
+                    == str(same_workspace_source_id),
+                    StoredConversationMetadata.sandbox_id == sandbox_id,
+                    StoredConversationMetadata.deleted_at.is_(None),
+                )
+            )
+        ):
+            raise SandboxError(
+                'The source conversation no longer uses this sandbox.', status_code=409
+            )
+        return True
 
     async def prepare_direct_workspace_capture(
         self, conversation: AppConversationInfo

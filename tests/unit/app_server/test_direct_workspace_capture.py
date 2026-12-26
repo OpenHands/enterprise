@@ -352,6 +352,40 @@ async def test_pending_shared_workspace_skips_scoped_capture(delete_case):
 
 
 @pytest.mark.asyncio
+async def test_same_workspace_start_rechecks_source_after_scoped_delete(
+    delete_case, app_db_session, monkeypatch
+):
+    case = delete_case
+    sibling = await case.add_conversation(case.target.sandbox_id)
+    source = await case.info.get_app_conversation_info(case.target.id)
+    task = AppConversationStartTask(
+        created_by_user_id=case.owner_id,
+        request=AppConversationStartRequest(
+            sandbox_id=source.sandbox_id,
+            source_conversation_id=source.id,
+            sandbox_workspace=SandboxWorkspace.SAME,
+        ),
+    )
+    monkeypatch.setattr(case.app, '_require_profile_spec_available', AsyncMock())
+    monkeypatch.setattr(case.app, '_require_attached_sandbox_egress_group', AsyncMock())
+
+    await case.delete()
+
+    assert await case.info.get_app_conversation_info(sibling.id)
+    assert mutations(case) == [
+        ('POST', f'/api/conversations/{source.id}/interrupt'),
+        ('POST', '/capture'),
+    ]
+    await case.starts.save_app_conversation_start_task(task)
+    async with aclosing(case.app._wait_for_sandbox_start(task)) as launch:
+        with pytest.raises(SandboxError) as exc:
+            await anext(launch)
+
+    assert exc.value.status_code == 409
+    assert task.sandbox_id is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'failure', ['lookup_binding', 'degraded_lookup', 'missing_fuse', 'capture_status']
 )

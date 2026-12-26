@@ -2380,7 +2380,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if await self.sandbox_spec_service.get_sandbox_spec(sandbox_spec_id) is None:
             raise sandbox_spec_unavailable(sandbox_spec_id)
 
-    async def _reserve_sandbox_assignment(self, sandbox_id: str) -> bool:
+    async def _reserve_sandbox_assignment(
+        self, sandbox_id: str, *, same_workspace_source_id: UUID | None = None
+    ) -> bool:
         if not isinstance(self.sandbox_service, RemoteSandboxService):
             return True
         tasks = self.app_conversation_start_task_service
@@ -2389,6 +2391,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             tasks.session
             if isinstance(tasks, SQLAppConversationStartTaskService)
             else None,
+            same_workspace_source_id=same_workspace_source_id,
         )
 
     async def _wait_for_sandbox_start(
@@ -2493,7 +2496,14 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             await self._require_attached_sandbox_egress_group(
                 task.request, sandbox_info, profile_sandbox
             )
-            if not await self._reserve_sandbox_assignment(sandbox_info.id):
+            if not await self._reserve_sandbox_assignment(
+                sandbox_info.id,
+                same_workspace_source_id=(
+                    task.request.source_conversation_id
+                    if task.request.sandbox_workspace == SandboxWorkspace.SAME
+                    else None
+                ),
+            ):
                 raise SandboxError(
                     'Sandbox is being stopped. Retry shortly.', status_code=409
                 )
