@@ -1048,6 +1048,13 @@ class TestLiveStatusAppConversationService:
 
         assert request.trigger == ConversationTrigger.REMOTE_API_KEY
 
+    @pytest.mark.parametrize(
+        'model', [AppConversationStartRequest, AppConversationUpdateRequest]
+    )
+    def test_callers_cannot_control_trigger_inference(self, model):
+        with pytest.raises(ValueError, match='managed by the server'):
+            model(tags={'appmanagedtrigger': 'true'})
+
     def test_apply_default_trigger_defaults_to_gui_without_user_auth(self):
         """Contexts with no auth object (e.g. OSS) fall back to GUI."""
         del self.mock_user_context.user_auth
@@ -7040,20 +7047,35 @@ class TestLiveStatusAppConversationService:
     )
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        'request_tags',
+        'request_tags, trigger, managed',
         [
-            None,
-            {'environmenturl': 'https://env.example.com/abc', 'existing': 'caller'},
-            {
-                'automationtrigger': 'automation',
-                'automationid': 'automation-123',
-                'automationrunid': 'run-456',
-            },
+            (None, ConversationTrigger.GUI, False),
+            (
+                {'environmenturl': 'https://env.example.com/abc', 'existing': 'caller'},
+                ConversationTrigger.GUI,
+                False,
+            ),
+            (
+                {
+                    'automationtrigger': 'automation',
+                    'automationid': 'automation-123',
+                    'automationrunid': 'run-456',
+                },
+                ConversationTrigger.AUTOMATION,
+                False,
+            ),
+            ({'automationrunid': 'run-456'}, ConversationTrigger.REMOTE_API_KEY, True),
+            ({'automationid': 'automation-123'}, ConversationTrigger.GUI, True),
+            ({'automationtrigger': 'automation'}, ConversationTrigger.SLACK, True),
         ],
-        ids=['untagged', 'custom-tags', 'automation-provenance'],
     )
     async def test_start_app_conversation_forwards_tags_to_agent_server(
-        self, mock_conversation_info_class, mock_remote_workspace_class, request_tags
+        self,
+        mock_conversation_info_class,
+        mock_remote_workspace_class,
+        request_tags,
+        trigger,
+        managed,
     ):
         conversation_id = uuid4()
         self._arrange_start_app_conversation(
@@ -7068,14 +7090,7 @@ class TestLiveStatusAppConversationService:
             start_request
         )
         self.service._process_pending_messages = AsyncMock()
-        request = AppConversationStartRequest(
-            tags=request_tags,
-            trigger=(
-                ConversationTrigger.AUTOMATION
-                if request_tags and 'automationid' in request_tags
-                else ConversationTrigger.GUI
-            ),
-        )
+        request = AppConversationStartRequest(tags=request_tags, trigger=trigger)
 
         tasks = [task async for task in self.service._start_app_conversation(request)]
 
@@ -7087,7 +7102,16 @@ class TestLiveStatusAppConversationService:
         posted_request = StartConversationRequest.model_validate(
             posts['http://agent-server:8000/api/conversations']
         )
-        assert posted_request.tags == {**(request_tags or {}), 'existing': 'preserved'}
+        expected = {**(request_tags or {}), 'existing': 'preserved'}
+        if managed:
+            expected['appmanagedtrigger'] = 'true'
+        assert posted_request.tags == expected
+        saved = self.mock_app_conversation_info_service.save_app_conversation_info.call_args.args[
+            0
+        ]
+        assert saved.trigger == trigger
+        assert 'appmanagedtrigger' not in saved.tags
+        assert (request_tags or {}).items() <= saved.tags.items()
         assert request.tags == request_tags
 
     @patch(
