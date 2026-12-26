@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import sys
@@ -15,7 +16,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -149,6 +150,19 @@ router = APIRouter(
     prefix='/app-conversations', tags=['Conversations'], dependencies=get_dependencies()
 )
 logger = logging.getLogger(__name__)
+
+MAX_CONVERSATION_FILE_DOWNLOAD_BYTES = 50 * 1024 * 1024
+# SVG is deliberately absent: it can carry script, so it is served as an attachment.
+_INLINE_SAFE_MEDIA_TYPES = frozenset(
+    {
+        'image/png',
+        'image/jpeg',
+        'image/gif',
+        'image/webp',
+        'image/bmp',
+        'application/pdf',
+    }
+)
 app_conversation_service_dependency = depends_app_conversation_service()
 app_conversation_info_service_dependency = depends_app_conversation_info_service()
 app_conversation_start_task_service_dependency = (
@@ -2000,69 +2014,52 @@ async def batch_get_app_conversation_start_tasks(
     return start_tasks
 
 
-@router.get('/{conversation_id}/file')
-async def read_conversation_file(
+class _ConversationFileUnavailable(Exception):
+    """The conversation's sandbox cannot serve files right now."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+async def _resolve_conversation_file_target(
     conversation_id: UUID,
-    file_path: Annotated[
-        str,
-        Query(
-            title='Path to the file to read within the sandbox workspace; '
-            'an empty value reads the conversation plan artifact'
-        ),
-    ] = '',
-    repository: RepositoryQuery = None,
-    app_conversation_service: AppConversationService = (
-        app_conversation_service_dependency
-    ),
-    sandbox_service: SandboxService = sandbox_service_dependency,
-    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
-) -> str:
-    """Read a file from a specific conversation's sandbox workspace.
+    file_path: str,
+    repository: str | None,
+    app_conversation_service: AppConversationService,
+    sandbox_service: SandboxService,
+    sandbox_spec_service: SandboxSpecService,
+) -> tuple[AsyncRemoteWorkspace, str]:
+    """Resolve the runtime workspace and absolute path for a conversation file.
 
-    Returns the content of the file at the specified path if it exists,
-    otherwise returns an empty string. A path outside the conversation
-    workspace is a 404 rather than an empty string.
-
-    Args:
-        conversation_id: The UUID of the conversation
-        file_path: Path to the file to read within the sandbox workspace; an
-            empty value defaults to the resolved plan artifact (see
-            ``get_conversation_plan``)
-        repository: Folder name of the repository the path is relative to;
-            the primary repository by default. Ignored when ``file_path`` is
-            empty, since the planner is only ever given the default root's
-            plan path.
-
-    Returns:
-        The content of the file, or an empty string if the file doesn't exist.
+    Raises ``_ConversationFileUnavailable`` when the conversation, its sandbox
+    or the agent server cannot be reached, and ``HTTPException(404)`` for a path
+    outside the conversation workspace.
     """
-    # Get the conversation info
     conversation = await app_conversation_service.get_app_conversation(conversation_id)
     if not conversation:
-        return ''
+        raise _ConversationFileUnavailable(404, 'Conversation not found')
 
-    # Get the sandbox info
     sandbox = await sandbox_service.get_sandbox(conversation.sandbox_id)
-    if not sandbox or sandbox.status != SandboxStatus.RUNNING:
-        return ''
+    if not sandbox:
+        raise _ConversationFileUnavailable(404, 'Sandbox not found')
+    if sandbox.status != SandboxStatus.RUNNING:
+        raise _ConversationFileUnavailable(409, 'Sandbox is not running')
 
     # Get the sandbox spec to find the working directory
     sandbox_spec = await sandbox_spec_service.resolve_existing_sandbox_spec(
         sandbox.sandbox_spec_id, sandbox.id
     )
 
-    # Get the agent server URL
-    if not sandbox.exposed_urls:
-        return ''
-
     agent_server_url = None
-    for exposed_url in sandbox.exposed_urls:
+    for exposed_url in sandbox.exposed_urls or []:
         if exposed_url.name == AGENT_SERVER:
             agent_server_url = exposed_url.url
             break
 
     if not agent_server_url:
-        return ''
+        raise _ConversationFileUnavailable(503, 'Agent server is not available')
 
     agent_server_url = sandbox_url_for_app_server(agent_server_url)
 
@@ -2100,31 +2097,30 @@ async def read_conversation_file(
         resolved_path = _resolve_file_path(file_path, ctx, None)
     else:
         resolved_path = _resolve_file_path(file_path, ctx, repository)
+    return remote_workspace, resolved_path
 
-    # Read the file at the specified path
+
+async def _download_remote_file_bytes(
+    remote_workspace: AsyncRemoteWorkspace, resolved_path: str
+) -> bytes | None:
+    """Download a runtime file unchanged, or ``None`` if the download fails."""
     temp_file_path = None
     try:
-        # Create a temporary file path to download the remote file
         with tempfile.NamedTemporaryFile(mode='w+b', delete=False) as temp_file:
             temp_file_path = temp_file.name
 
-        # Download the file from remote system
         result = await remote_workspace.file_download(
             source_path=resolved_path,
             destination_path=temp_file_path,
         )
-
-        if result.success:
-            # Read the content from the temporary file
-            with open(temp_file_path, 'rb') as f:
-                content = f.read()
-            # Decode bytes to string
-            return content.decode('utf-8')
+        if not result.success:
+            return None
+        with open(temp_file_path, 'rb') as f:
+            return f.read()
     except Exception:
-        # If there's any error reading the file, return empty string
-        pass
+        logger.warning('Failed to download conversation file', exc_info=True)
+        return None
     finally:
-        # Clean up the temporary file
         if temp_file_path:
             try:
                 os.unlink(temp_file_path)
@@ -2132,7 +2128,132 @@ async def read_conversation_file(
                 # Ignore errors during cleanup
                 pass
 
-    return ''
+
+@router.get('/{conversation_id}/file')
+async def read_conversation_file(
+    conversation_id: UUID,
+    file_path: Annotated[
+        str,
+        Query(
+            title='Path to the file to read within the sandbox workspace; '
+            'an empty value reads the conversation plan artifact'
+        ),
+    ] = '',
+    repository: RepositoryQuery = None,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+) -> str:
+    """Read a text file from a specific conversation's sandbox workspace.
+
+    Returns the content of the file at the specified path if it exists,
+    otherwise returns an empty string. A path outside the conversation
+    workspace is a 404 rather than an empty string. Files that are not valid
+    UTF-8 also return an empty string; use ``/file/download`` for binary files.
+
+    Args:
+        conversation_id: The UUID of the conversation
+        file_path: Path to the file to read within the sandbox workspace; an
+            empty value defaults to the resolved plan artifact (see
+            ``get_conversation_plan``)
+        repository: Folder name of the repository the path is relative to;
+            the primary repository by default. Ignored when ``file_path`` is
+            empty, since the planner is only ever given the default root's
+            plan path.
+
+    Returns:
+        The content of the file, or an empty string if the file doesn't exist.
+    """
+    try:
+        remote_workspace, resolved_path = await _resolve_conversation_file_target(
+            conversation_id,
+            file_path,
+            repository,
+            app_conversation_service,
+            sandbox_service,
+            sandbox_spec_service,
+        )
+    except _ConversationFileUnavailable:
+        return ''
+
+    content = await _download_remote_file_bytes(remote_workspace, resolved_path)
+    if content is None:
+        return ''
+    try:
+        return content.decode('utf-8')
+    except UnicodeDecodeError:
+        logger.info('Conversation file is not valid UTF-8; returning empty content')
+        return ''
+
+
+@router.get(
+    '/{conversation_id}/file/download',
+    response_class=Response,
+    responses={
+        200: {'content': {'application/octet-stream': {}}},
+        404: {'description': 'Conversation, sandbox or file not found'},
+        409: {'description': 'Sandbox is not running'},
+        413: {'description': 'File exceeds the download size limit'},
+        503: {'description': 'Agent server is not available'},
+    },
+)
+async def download_conversation_file(
+    conversation_id: UUID,
+    file_path: Annotated[
+        str,
+        Query(title='Path to the file to download within the sandbox workspace'),
+    ],
+    repository: RepositoryQuery = None,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    sandbox_spec_service: SandboxSpecService = sandbox_spec_service_dependency,
+) -> Response:
+    """Download a file from a conversation's sandbox workspace byte-for-byte.
+
+    Unlike ``/file``, the bytes are not decoded, so images, PDFs and other
+    binary files survive intact. Failures are real status codes rather than an
+    empty body.
+    """
+    try:
+        remote_workspace, resolved_path = await _resolve_conversation_file_target(
+            conversation_id,
+            file_path,
+            repository,
+            app_conversation_service,
+            sandbox_service,
+            sandbox_spec_service,
+        )
+    except _ConversationFileUnavailable as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+    content = await _download_remote_file_bytes(remote_workspace, resolved_path)
+    if content is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail='File not found or unreadable',
+        )
+    if len(content) > MAX_CONVERSATION_FILE_DOWNLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail='File is too large to download',
+        )
+
+    media_type = mimetypes.guess_type(resolved_path)[0] or 'application/octet-stream'
+    disposition = 'inline' if media_type in _INLINE_SAFE_MEDIA_TYPES else 'attachment'
+    filename = os.path.basename(resolved_path).replace('"', '')
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            'Content-Disposition': f'{disposition}; filename="{filename}"',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': 'sandbox',
+        },
+    )
 
 
 class ConversationPlanArtifact(BaseModel):
