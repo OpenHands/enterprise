@@ -30,8 +30,10 @@ from storage.org_mcp_servers import (
     OrgMcpServer,
     dump_member_oauth_connections,
     dump_org_mcp_servers,
+    has_oauth_tokens,
     load_member_oauth_connections,
     load_org_mcp_servers,
+    org_launch_mcp_servers,
     takes_member_oauth_state,
     with_oauth_state,
 )
@@ -213,6 +215,23 @@ class OrgMcpServersStore:
             if name in listings
             and takes_member_oauth_state(listings[name])
             and connection.applies_to(listings[name].server)
+        }
+
+    async def member_launch_servers(self, user_id: UUID) -> dict[str, MCPServer]:
+        """The listings ``user_id``'s conversations launch with.
+
+        A ``user``-managed OAuth listing the member has not authorized is left
+        out, as it is at conversation start.
+        """
+        org = await self._org()
+        async with a_session_maker() as session:
+            result = await session.execute(self._member_query(user_id))
+            member = result.scalars().first()
+        listings = load_org_mcp_servers(org)
+        return {
+            name: server
+            for name, server in org_launch_mcp_servers(org, member, listings).items()
+            if not takes_member_oauth_state(listings[name]) or has_oauth_tokens(server)
         }
 
     @contextlib.asynccontextmanager

@@ -2029,6 +2029,98 @@ class TestConversationScopedConfigurationEndpoints:
         assert payload['inline']['url'] == 'https://inline.example/mcp'
         assert payload['inline']['headers']['X-Token'] == 'inline-token'
 
+    async def test_add_mcp_servers_resolves_an_organization_listing_by_name(self):
+        # Arrange: the member has no server of their own; the org lists one.
+        conv_id = uuid4()
+        user_id = uuid4()
+        user_context = _make_user_context()
+        user_context.get_user_id = AsyncMock(return_value=str(user_id))
+        user_context.get_effective_org_id = AsyncMock(return_value=uuid4())
+        member_launch_servers = AsyncMock(
+            return_value={
+                'org-jira': MCPServer(
+                    url='https://jira.example/mcp',
+                    headers={'Authorization': SecretStr('Bearer org')},
+                )
+            }
+        )
+        client = _make_httpx_client()
+
+        # Act
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+            ),
+            patch(
+                'storage.org_mcp_servers_store.OrgMcpServersStore'
+                '.member_launch_servers',
+                member_launch_servers,
+            ),
+        ):
+            await add_conversation_mcp_servers(
+                conversation_id=conv_id,
+                request=AddConversationMcpServersRequest(mcp_server_names=['org-jira']),
+                user_settings=Settings(
+                    agent_settings=OpenHandsAgentSettings(mcp_config={})
+                ),
+                user_context=user_context,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        # Assert
+        member_launch_servers.assert_awaited_once_with(user_id)
+        payload = client.post.await_args.kwargs['json']['mcp_servers']
+        assert payload['org-jira']['url'] == 'https://jira.example/mcp'
+        assert payload['org-jira']['headers']['Authorization'] == 'Bearer org'
+
+    async def test_add_mcp_servers_prefers_the_members_own_server_on_a_name_collision(
+        self,
+    ):
+        # Arrange: the member and the org each have a server named 'jira'.
+        conv_id = uuid4()
+        settings = Settings(
+            agent_settings=OpenHandsAgentSettings(
+                mcp_config={'jira': MCPServer(url='https://mine.example/mcp')}
+            )
+        )
+        user_context = _make_user_context()
+        user_context.get_user_id = AsyncMock(return_value=str(uuid4()))
+        user_context.get_effective_org_id = AsyncMock(return_value=uuid4())
+        client = _make_httpx_client()
+
+        # Act
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=_make_agent_server_context(conv_id)),
+            ),
+            patch(
+                'storage.org_mcp_servers_store.OrgMcpServersStore'
+                '.member_launch_servers',
+                AsyncMock(
+                    return_value={'jira': MCPServer(url='https://org.example/mcp')}
+                ),
+            ),
+        ):
+            await add_conversation_mcp_servers(
+                conversation_id=conv_id,
+                request=AddConversationMcpServersRequest(mcp_server_names=['jira']),
+                user_settings=settings,
+                user_context=user_context,
+                app_conversation_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        # Assert
+        payload = client.post.await_args.kwargs['json']['mcp_servers']
+        assert payload['jira']['url'] == 'https://mine.example/mcp'
+
     async def test_add_mcp_servers_returns_409_when_runtime_lacks_capability(self):
         conv_id = uuid4()
         client = _make_httpx_client(

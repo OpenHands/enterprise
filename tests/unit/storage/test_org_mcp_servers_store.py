@@ -410,6 +410,32 @@ class TestMemberOAuthState:
         assert anonymous['jira'].oauth_auth.state is None
 
     @pytest.mark.asyncio
+    async def test_member_launch_servers_leave_out_listings_the_member_has_not_authorized(
+        self, store, member
+    ):
+        # Arrange: every kind of listing; the member authorized only 'jira'.
+        await store.create('datadog', _org_managed())
+        await store.create('bifrost', _user_managed())
+        await store.create('jira', OrgMcpServer(managed_by='user', server=_oauth()))
+        await store.create(
+            'confluence',
+            OrgMcpServer(
+                managed_by='user', server=_oauth('https://confluence.example/mcp')
+            ),
+        )
+        await store.set_member_oauth_state(member, 'jira', _state('mine'))
+
+        # Act
+        servers = await store.member_launch_servers(member)
+
+        # Assert
+        assert set(servers) == {'datadog', 'bifrost', 'jira'}
+        assert (
+            servers['jira'].oauth_auth.state.tokens.access_token.get_secret_value()
+            == 'mine'
+        )
+
+    @pytest.mark.asyncio
     async def test_write_back_by_url_updates_the_listing_or_the_member(
         self, store, member, async_session_maker
     ):
