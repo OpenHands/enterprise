@@ -109,7 +109,7 @@ from openhands.app_server.config import (
     get_event_callback_service,
     resolve_provider_llm_base_url,
 )
-from openhands.app_server.errors import SandboxError
+from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.event.event_service import EventService
 from openhands.app_server.event_callback.event_callback_models import EventCallback
 from openhands.app_server.event_callback.event_callback_service import (
@@ -5399,19 +5399,13 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         return conversations[0]
 
     async def delete_app_conversation(
-        self, conversation_id: UUID, skip_agent_server_delete: bool = False
+        self,
+        conversation_id: UUID,
+        skip_agent_server_delete: bool = False,
+        *,
+        preserve_sdk_history_sandbox_id: str | None = None,
     ) -> bool:
-        """Delete a V1 conversation and all its associated data.
-
-        This method will also cascade delete all sub-conversations of the parent.
-
-        Args:
-            conversation_id: The UUID of the conversation to delete.
-            skip_agent_server_delete: If True, skip the agent server DELETE call.
-                This should be set when the sandbox is shared with other
-                conversations (e.g. created via /new) to avoid destabilizing
-                the shared runtime.
-        """
+        """Delete a V1 conversation and cascade to its children."""
         # Check if we have the required SQL implementation for transactional deletion
         if not isinstance(
             self.app_conversation_info_service, SQLAppConversationInfoService
@@ -5432,18 +5426,28 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
                 return False
 
-            # Delete all sub-conversations first (to maintain referential integrity)
-            await self._delete_sub_conversations(conversation_id)
+            if (
+                preserve_sdk_history_sandbox_id is not None
+                and app_conversation.sandbox_id != preserve_sdk_history_sandbox_id
+            ):
+                raise SandboxDeleteRetryError(
+                    'Conversation sandbox changed during delete'
+                )
 
-            # Now delete the parent conversation
-            # Delete from agent server if sandbox is running (skip if sandbox is shared)
-            if not skip_agent_server_delete:
+            # Delete all sub-conversations first (to maintain referential integrity)
+            await self._delete_sub_conversations(
+                conversation_id, preserve_sdk_history_sandbox_id
+            )
+
+            if not skip_agent_server_delete and preserve_sdk_history_sandbox_id is None:
                 await self._delete_from_agent_server(app_conversation)
 
             # Delete from database using the conversation info from app_conversation
             # AppConversation extends AppConversationInfo, so we can use it directly
             return await self._delete_from_database(app_conversation)
 
+        except SandboxDeleteRetryError:
+            raise
         except Exception:
             _logger.exception(
                 f'Error deleting V1 conversation {conversation_id}',
@@ -5452,15 +5456,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
             return False
 
-    async def _delete_sub_conversations(self, parent_conversation_id: UUID) -> None:
-        """Delete all sub-conversations of a parent conversation.
-
-        This method handles errors gracefully, continuing to delete remaining
-        sub-conversations even if one fails.
-
-        Args:
-            parent_conversation_id: The UUID of the parent conversation.
-        """
+    async def _delete_sub_conversations(
+        self, parent_conversation_id: UUID, preserve_sdk_history_sandbox_id: str | None
+    ) -> None:
+        """Delete the direct children of a conversation."""
         sub_conversation_ids = (
             await self.app_conversation_info_service.get_sub_conversation_ids(
                 parent_conversation_id
@@ -5471,8 +5470,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             try:
                 sub_conversation = await self.get_app_conversation(sub_id)
                 if sub_conversation:
-                    # Delete from agent server if sandbox is running
-                    await self._delete_from_agent_server(sub_conversation)
+                    if sub_conversation.sandbox_id != preserve_sdk_history_sandbox_id:
+                        await self._delete_from_agent_server(sub_conversation)
                     # Delete from database
                     await self._delete_from_database(sub_conversation)
                     _logger.info(

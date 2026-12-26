@@ -85,6 +85,7 @@ from openhands.app_server.integrations.provider import (
     custom_secret_to_static,
     secret_scope_fields,
 )
+from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     SandboxInfo,
@@ -1755,23 +1756,17 @@ async def _finalize_sandbox_delete(
     httpx_client: httpx.AsyncClient,
     conversation_id: UUID | None = None,
     workspace_path: str | None = None,
+    direct_capture_runtime_id: str | None = None,
 ) -> None:
-    """Archive the conversation's workspace, then delete the sandbox if unreferenced.
-
-    Runs detached (background task) AFTER the delete response was already returned.
-    The workspace is captured FIRST — a conversation-scoped step, while the runtime
-    is still up — and only if that succeeds (or archiving is not REQUIRED) is the
-    sandbox torn down, and only when no other conversation still references it
-    (under grouping a sibling conversation keeps it alive). When archiving is
-    REQUIRED and fails, the sandbox + running runtime are kept so the runtime-api
-    idle reap captures the workspace later (the durability backstop). delete_sandbox
-    is sandbox-scoped (stop + delete) and knows nothing about conversations.
-    """
+    """Archive the workspace and stop an unreferenced sandbox."""
     try:
-        archived = await sandbox_service.archive_conversation_workspace(
-            sandbox_id,
-            conversation_id=conversation_id.hex if conversation_id else None,
-            workspace_path=workspace_path,
+        archived = (
+            direct_capture_runtime_id is not None
+            or await sandbox_service.archive_conversation_workspace(
+                sandbox_id,
+                conversation_id=conversation_id.hex if conversation_id else None,
+                workspace_path=workspace_path,
+            )
         )
         if not archived:
             # REQUIRED archive failed: keep the sandbox + running runtime for the
@@ -1780,6 +1775,12 @@ async def _finalize_sandbox_delete(
                 'Workspace archive required but failed for %s; leaving the '
                 'sandbox + runtime for the idle reap',
                 sandbox_id,
+            )
+        elif direct_capture_runtime_id is not None and isinstance(
+            sandbox_service, RemoteSandboxService
+        ):
+            await sandbox_service.delete_sandbox(
+                sandbox_id, expected_capture_runtime_id=direct_capture_runtime_id
             )
         else:
             conversation_count = (
@@ -1808,7 +1809,13 @@ async def _finalize_sandbox_delete(
         )
 
 
-@router.delete('/{conversation_id}', responses={404: {'description': 'Item not found'}})
+@router.delete(
+    '/{conversation_id}',
+    responses={
+        404: {'description': 'Item not found'},
+        503: {'description': 'Workspace capture could not be confirmed'},
+    },
+)
 async def delete_app_conversation(
     request: Request,
     conversation_id: str,
@@ -1822,11 +1829,7 @@ async def delete_app_conversation(
     db_session: AsyncSession = db_session_dependency,
     httpx_client: httpx.AsyncClient = httpx_client_dependency,
 ) -> Success:
-    """Delete an app conversation and its associated data.
-
-    This endpoint deletes the conversation and cleans up sandbox resources
-    if no other conversations are using the same sandbox.
-    """
+    """Delete an app conversation and release an unreferenced sandbox."""
     try:
         conversation_uuid = UUID(conversation_id)
     except ValueError:
@@ -1843,21 +1846,27 @@ async def delete_app_conversation(
 
     sandbox_id = app_conversation_info.sandbox_id
 
-    # Check if sandbox is shared with other conversations
-    sandbox_is_shared = False
-    if sandbox_id:
-        conversation_count = (
+    direct_capture_runtime_id = None
+    if sandbox_id and isinstance(sandbox_service, RemoteSandboxService):
+        direct_capture_runtime_id = (
+            await sandbox_service.prepare_direct_workspace_capture(
+                app_conversation_info
+            )
+        )
+    if direct_capture_runtime_id is not None:
+        deleted = await app_conversation_service.delete_app_conversation(
+            conversation_uuid, preserve_sdk_history_sandbox_id=sandbox_id
+        )
+    else:
+        sandbox_is_shared = bool(sandbox_id) and (
             await app_conversation_info_service.count_conversations_by_sandbox_id(
                 sandbox_id
             )
+            > 1
         )
-        sandbox_is_shared = conversation_count > 1
-
-    # Delete the conversation (skip agent server DELETE if sandbox is shared)
-    deleted = await app_conversation_service.delete_app_conversation(
-        conversation_uuid,
-        skip_agent_server_delete=sandbox_is_shared,
-    )
+        deleted = await app_conversation_service.delete_app_conversation(
+            conversation_uuid, skip_agent_server_delete=sandbox_is_shared
+        )
     if not deleted:
         raise HTTPException(status.HTTP_404_NOT_FOUND, 'Failed to delete conversation')
 
@@ -1895,6 +1904,7 @@ async def delete_app_conversation(
                 httpx_client,
                 conversation_id=conversation_uuid,
                 workspace_path=workspace_path,
+                direct_capture_runtime_id=direct_capture_runtime_id,
             )
         )
 
