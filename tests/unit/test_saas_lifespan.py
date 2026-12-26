@@ -928,6 +928,7 @@ async def test_pause_sandboxes_pauses_containers_on_this_host(
     monkeypatch.setenv(
         'OPENSANDBOX_SANDBOX_URL_PATTERN', 'https://{sandbox_id}-{port}.example.com'
     )
+    monkeypatch.setenv('OPENSANDBOX_TEMPLATE_PUBLISH', 'oci://registry/templates')
     config = MagicMock(
         sandbox_providers=[
             OpenSandboxSandboxServiceInjector(),

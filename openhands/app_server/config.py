@@ -487,6 +487,14 @@ def config_from_env() -> AppServerConfig:
     if config.sandbox_spec is None:
         config.sandbox_spec = sandbox_spec_injector(os.getenv('RUNTIME'))
 
+    if isinstance(config.sandbox, OpenSandboxSandboxServiceInjector) and not isinstance(
+        config.sandbox_spec, OpenSandboxSandboxSpecServiceInjector
+    ):
+        raise ValueError(
+            "RUNTIME=opensandbox cannot use another runtime's sandbox specs. "
+            'Unset OH_SANDBOX_SPEC_KIND.'
+        )
+
     for runtime in get_additional_runtimes():
         injector = sandbox_injector(runtime)
         if isinstance(config.sandbox, type(injector)):
