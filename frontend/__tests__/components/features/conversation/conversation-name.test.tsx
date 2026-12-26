@@ -221,7 +221,6 @@ describe("ConversationName", () => {
     await user.type(inputElement, "  Trimmed Title  ");
     await user.tab();
 
-    // Should call mutation with trimmed value
     expect(mockMutate).toHaveBeenCalledWith(
       {
         conversationId: "test-conversation-id",

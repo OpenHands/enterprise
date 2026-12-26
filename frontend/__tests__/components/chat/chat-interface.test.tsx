@@ -441,8 +441,6 @@ describe.skip("ChatInterface - General functionality", () => {
   });
 
   it("should render both GitHub buttons initially when ghToken is available", () => {
-    // Note: This test may need adjustment since useRouteLoaderData is now globally mocked
-
     const messages: Message[] = [
       {
         sender: "assistant",
@@ -464,8 +462,6 @@ describe.skip("ChatInterface - General functionality", () => {
   });
 
   it("should render only 'Push changes to PR' button after PR is created", async () => {
-    // Note: This test may need adjustment since useRouteLoaderData is now globally mocked
-
     const messages: Message[] = [
       {
         sender: "assistant",
