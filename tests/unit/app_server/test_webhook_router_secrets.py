@@ -7,7 +7,7 @@ and what is under test here is which lookup a token's payload routes to.
 
 import logging
 from datetime import timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
 import pytest
@@ -19,9 +19,11 @@ from openhands.app_server.event_callback.webhook_router import (
     jwt_dependency,
     router,
 )
+from openhands.app_server.integrations.provider import ProviderHandler, ProviderToken
 from openhands.app_server.integrations.service_types import ProviderType
 from openhands.app_server.services.jwt_service import JwtAudience, JwtService
 from openhands.app_server.types import SessionExpiredError
+from openhands.app_server.user.auth_user_context import AuthUserContext
 from openhands.app_server.utils.encryption_key import EncryptionKey
 from server.auth.provider_refresh import UNAVAILABLE_MESSAGE, ProviderRefreshUnavailable
 
@@ -124,6 +126,38 @@ def test_expired_user_session_is_unauthorized():
     )
 
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    'offline_session_lookup',
+    [
+        pytest.param(
+            {'side_effect': SessionExpiredError('Your session has expired.')},
+            id='expired',
+        ),
+        pytest.param({'return_value': None}, id='never-stored'),
+    ],
+)
+def test_provider_token_is_served_without_a_keycloak_offline_session(
+    offline_session_lookup: dict,
+):
+    """An account that only runs automations never signs in, so its Keycloak
+    offline session lapses while its stored provider token stays valid."""
+    user_auth = AsyncMock()
+    user_auth.get_user_id.return_value = 'user-1'
+    user_auth.get_provider_tokens.return_value = {
+        ProviderType.GITHUB: ProviderToken(token=SecretStr('stored-github-token'))
+    }
+    service = MagicMock(get_latest_token=AsyncMock(**offline_session_lookup))
+
+    with patch.object(ProviderHandler, 'get_service', return_value=service):
+        response = _get(
+            {'user_id': 'user-1', 'provider_type': 'github'},
+            AuthUserContext(user_auth=user_auth),
+        )
+
+    assert response.status_code == 200
+    assert response.text == 'stored-github-token'
 
 
 def test_a_git_provider_id_claim_selects_the_connected_provider():
