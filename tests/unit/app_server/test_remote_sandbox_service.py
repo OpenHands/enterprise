@@ -1031,6 +1031,36 @@ class TestSandboxLifecycle:
         )
 
     @pytest.mark.asyncio
+    async def test_resume_refused_by_the_free_model_limit_touches_nothing(
+        self, remote_sandbox_service
+    ):
+        from server.services.free_model_conversation_limit import (
+            DailyFreeModelConversationLimitReached,
+        )
+
+        remote_sandbox_service._get_stored_sandbox = AsyncMock(
+            return_value=create_stored_sandbox()
+        )
+        remote_sandbox_service._get_runtime = AsyncMock(
+            return_value=create_runtime_data(status='paused')
+        )
+        remote_sandbox_service.pause_old_sandboxes = AsyncMock(return_value=[])
+        check = AsyncMock(side_effect=DailyFreeModelConversationLimitReached(3, 4))
+
+        with (
+            patch(
+                'server.services.free_model_conversation_limit.check_can_resume', check
+            ),
+            pytest.raises(DailyFreeModelConversationLimitReached),
+        ):
+            await remote_sandbox_service.resume_sandbox('test-sandbox-123')
+
+        check.assert_awaited_once_with('test-sandbox-123', 'test-user-123')
+        remote_sandbox_service._get_runtime.assert_not_called()
+        remote_sandbox_service.pause_old_sandboxes.assert_not_called()
+        remote_sandbox_service.httpx_client.request.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_resume_sandbox_not_found(self, remote_sandbox_service):
         """Test resuming non-existent sandbox."""
         # Setup

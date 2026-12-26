@@ -1439,6 +1439,14 @@ async def switch_conversation_profile(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=exc.profile_detail,
         ) from exc
+
+    from server.services.free_model_conversation_limit import (
+        check_can_switch,
+        schedule_record_conversation,
+    )
+
+    await check_can_switch(conversation_id, user_context, profile_llm)
+    resolved_llm = profile_llm
     profile_llm = detach_provider_connection(profile_llm)
 
     # The agent-server's model router route API loads profiles from the sandbox
@@ -1537,6 +1545,9 @@ async def switch_conversation_profile(
             conversation_id=conversation_id,
             route_name=route_name,
             headers=headers,
+        )
+        schedule_record_conversation(
+            conversation_id, ctx.sandbox, resolved_llm, switched=True
         )
         logger.info(
             'Switched conversation %s to profile %r through model-router route %r '
