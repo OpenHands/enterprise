@@ -11,6 +11,7 @@ import base62
 import httpx
 from fastapi import Request
 from pydantic import Field
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.agent_server.models import (
@@ -19,7 +20,15 @@ from openhands.agent_server.models import (
 )
 from openhands.agent_server.utils import utc_now
 from openhands.app_server.app_conversation.app_conversation_models import (
+    ARCHIVE_WORKSPACE_PATH_TAG_KEY,
     AppConversationInfo,
+    AppConversationStartTaskStatus,
+)
+from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
+    StoredConversationMetadata,
+)
+from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+    StoredAppConversationStartTask,
 )
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
@@ -158,6 +167,24 @@ def _runtime_api_error_message(response: httpx.Response) -> str:
             if isinstance(data.get(key), str):
                 return data[key]
     return response.text[:200]
+
+
+def _direct_capture_runtime_id(runtime: dict[str, Any], sandbox_id: str) -> str | None:
+    if not isinstance(runtime, dict) or runtime.get('degraded') is True:
+        raise ValueError('Unconfirmed runtime lookup response')
+    if (
+        runtime.get('direct_workspace_capture') is not True
+        or runtime.get('use_fuse_mount') is not False
+    ):
+        return None
+    runtime_id = runtime.get('runtime_id')
+    if (
+        runtime.get('session_id') != sandbox_id
+        or not isinstance(runtime_id, str)
+        or not runtime_id
+    ):
+        raise ValueError('Unconfirmed runtime binding')
+    return runtime_id
 
 
 @dataclass
@@ -1319,32 +1346,143 @@ class RemoteSandboxService(SandboxService):
             _logger.exception(f'Error pausing sandbox {sandbox_id}', stack_info=True)
             return False
 
-    async def delete_sandbox(self, sandbox_id: str) -> bool:
-        """Delete a sandbox by stopping its runtime.
+    async def _has_sandbox_references(
+        self,
+        sandbox_id: str,
+        owner_id: str | None,
+        *,
+        excluding: tuple[UUID, ...] = (),
+    ) -> bool:
+        conversations = exists().where(
+            StoredConversationMetadata.sandbox_id == sandbox_id,
+            StoredConversationMetadata.deleted_at.is_(None),
+        )
+        if excluding:
+            conversations = conversations.where(
+                StoredConversationMetadata.conversation_id.not_in(
+                    [str(conversation_id) for conversation_id in excluding]
+                )
+            )
 
-        Purely sandbox-scoped: stop the runtime and delete the record. Workspace
-        capture is a separate conversation-scoped step
-        (``archive_conversation_workspace``) the conversation-delete finalizer runs
-        BEFORE tearing the sandbox down — so a long archive never blocks this call
-        (and the direct sandbox DELETE route can't 504 on it).
+        task = StoredAppConversationStartTask
+        starts = exists().where(
+            task.created_by_user_id == owner_id,
+            or_(
+                task.sandbox_id == sandbox_id,
+                and_(
+                    task.sandbox_id.is_(None),
+                    task.request['sandbox_id'].as_string() == sandbox_id,
+                ),
+            ),
+            task.deleted_at.is_(None),
+            or_(
+                task.status.is_(None),
+                task.status.not_in(
+                    (
+                        AppConversationStartTaskStatus.READY,
+                        AppConversationStartTaskStatus.ERROR,
+                    )
+                ),
+            ),
+        )
+        return bool(await self.db_session.scalar(select(or_(conversations, starts))))
 
-        If the runtime is already gone (paused/reaped/double-delete, a 404 from
-        the runtime API), the record is deleted directly to avoid orphaning it.
+    async def prepare_direct_workspace_capture(
+        self, conversation: AppConversationInfo
+    ) -> str | None:
+        """Select the runtime that will capture the workspace."""
+        if (
+            os.getenv('RUNTIME_DIRECT_CAPTURE_ENABLED', 'false').lower()
+            not in ('true', '1')
+            or self.user_context == ADMIN
+        ):
+            return None
 
-        Returns False ONLY when the sandbox does not exist (router -> 404). A
-        transient runtime /stop / lookup failure raises ``SandboxDeleteRetryError``
-        (router -> 503) and keeps the row + runtime for a retry — so a live sandbox
-        is never reported as 404.
+        sandbox_id = conversation.sandbox_id
+        try:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+            if not stored_sandbox:
+                return None
+            try:
+                async with asyncio.timeout(10.0):
+                    runtime = await self._get_runtime(sandbox_id)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    return None
+                raise
+            runtime_id = _direct_capture_runtime_id(runtime, sandbox_id)
+            if runtime_id is None:
+                return None
 
-        Keep the session key valid while taking the bounded final-statistics
-        snapshot and unloading conversations, so buffered webhooks and trajectory
-        journals can still arrive. Commit its revocation
-        immediately before stopping the runtime. On a runtime lookup/stop failure,
-        commit revocation before raising so the caller's rollback cannot restore
-        a revoked key; keep the sandbox row for retry.
-        """
+            workspace_path = f'/workspace/project/{conversation.id.hex}'
+            if (
+                runtime.get('status') != 'stopped'
+                and conversation.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY)
+                == workspace_path
+                and await self._has_sandbox_references(
+                    sandbox_id,
+                    stored_sandbox.created_by_user_id,
+                    excluding=(conversation.id, *conversation.sub_conversation_ids),
+                )
+            ):
+                if (
+                    self._get_sandbox_status_from_runtime(runtime)
+                    == SandboxStatus.RUNNING
+                ):
+                    await self._interrupt_conversation_for_capture(
+                        runtime, conversation.id
+                    )
+                response = await self._send_runtime_api_request(
+                    'POST',
+                    '/capture',
+                    json={
+                        'runtime_id': runtime_id,
+                        'sandbox_id': sandbox_id,
+                        'conversation_id': conversation.id.hex,
+                        'workspace_path': workspace_path,
+                    },
+                    timeout=10.0,
+                )
+                if response.status_code != 202:
+                    raise ValueError(
+                        f'Runtime capture returned HTTP {response.status_code}'
+                    )
+            return runtime_id
+        except Exception as exc:
+            _logger.warning(
+                'Could not prepare direct workspace capture for sandbox %s',
+                sandbox_id,
+                exc_info=True,
+            )
+            raise SandboxDeleteRetryError(
+                'Workspace capture could not be confirmed'
+            ) from exc
+
+    async def _interrupt_conversation_for_capture(
+        self, runtime: dict[str, Any], conversation_id: UUID
+    ) -> None:
+        url = replace_localhost_hostname_for_docker(runtime['url']).rstrip('/')
+        response = await self.httpx_client.post(
+            f'{url}/api/conversations/{conversation_id}/interrupt',
+            headers={'X-Session-API-Key': runtime['session_api_key']},
+            timeout=10.0,
+        )
+        if response.status_code != 404:
+            response.raise_for_status()
+
+    async def delete_sandbox(
+        self, sandbox_id: str, *, expected_capture_runtime_id: str | None = None
+    ) -> bool:
+        """Stop the runtime and delete its sandbox record."""
         stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
+            return False
+        if (
+            expected_capture_runtime_id is not None
+            and await self._has_sandbox_references(
+                sandbox_id, stored_sandbox.created_by_user_id
+            )
+        ):
             return False
         try:
             try:
@@ -1360,6 +1498,15 @@ class RemoteSandboxService(SandboxService):
                 await self.db_session.delete(stored_sandbox)
                 return True
 
+            if (
+                expected_capture_runtime_id is not None
+                and _direct_capture_runtime_id(runtime_data, sandbox_id)
+                != expected_capture_runtime_id
+            ):
+                raise SandboxDeleteRetryError(
+                    'Direct workspace capture runtime changed'
+                )
+
             # Paused/stopped runtimes cannot serve live statistics. Preserve
             # their saved totals and keep their existing deletion behavior.
             # A failed snapshot is logged, never a reason to block runtime stop.
@@ -1373,6 +1520,13 @@ class RemoteSandboxService(SandboxService):
                 await unload_sandbox_conversations(
                     sandbox_id, runtime_data, self.httpx_client
                 )
+            if (
+                expected_capture_runtime_id is not None
+                and await self._has_sandbox_references(
+                    sandbox_id, stored_sandbox.created_by_user_id
+                )
+            ):
+                return False
             if stored_sandbox.session_api_key_hash is not None:
                 stored_sandbox.session_api_key_hash = None
                 await self.db_session.commit()
