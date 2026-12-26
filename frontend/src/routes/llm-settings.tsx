@@ -70,10 +70,12 @@ export const LLM_PROVIDER_CONNECTION_KEY = "llm.provider_connection_id";
 const NO_PROVIDER_CONNECTION = "__none__";
 
 // auth_type/subscription_vendor (SDK 1.29.0) are inert in this form and not BYOK-gated; exclude so they don't leak into Basic.
+// stream is always on (the server forces it at launch), so a rendered switch would do nothing.
 const LLM_EXCLUDED_KEYS = new Set([
   "llm.model",
   "llm.api_key",
   "llm.base_url",
+  "llm.stream",
   LLM_PROVIDER_CONNECTION_KEY,
   "llm.auth_type",
   "llm.subscription_vendor",
