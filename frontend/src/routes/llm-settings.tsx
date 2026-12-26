@@ -742,12 +742,28 @@ export function LlmSettingsScreen({
         agentSettings.llm = llm;
       }
 
-      if (context.view === "basic" && llm.model !== undefined) {
-        // Don't clobber a just-cleared base_url (linked connection) with the
-        // schema default — the connection owns the URL now.
-        if (!isLinkedToConnection) {
-          llm.base_url = getSchemaFieldDefaultValue(schema, "llm.base_url");
-        }
+      const baseUrlValue =
+        typeof context.values["llm.base_url"] === "string"
+          ? context.values["llm.base_url"].trim()
+          : "";
+      if (
+        context.view === "basic" &&
+        !isLinkedToConnection &&
+        (llm.model !== undefined || profileFormMode === "edit")
+      ) {
+        // Basic hides the URL, so switching providers explicitly resets it.
+        // A sparse API update can omit the URL to keep a shared gateway.
+        const previousModel = editingProfile?.model ?? "";
+        const previousProvider =
+          extractModelAndProvider(previousModel).provider;
+        const keepInlineUrl =
+          profileFormMode === "edit" &&
+          !editingProfile?.provider_connection_id &&
+          (previousModel === modelValue ||
+            (previousProvider || null) === derivedProvider);
+        llm.base_url =
+          (keepInlineUrl && baseUrlValue) ||
+          getSchemaFieldDefaultValue(schema, "llm.base_url");
         agentSettings.llm = llm;
       }
 
@@ -771,10 +787,6 @@ export function LlmSettingsScreen({
           llm.model = modelValue;
         }
         if (llm.base_url === undefined) {
-          const baseUrlValue =
-            typeof context.values["llm.base_url"] === "string"
-              ? context.values["llm.base_url"].trim()
-              : "";
           llm.base_url = baseUrlValue || null;
         }
         agentSettings.llm = llm;
