@@ -97,6 +97,7 @@ from server.routes.org_mcp_servers import org_mcp_servers_router  # noqa: E402
 from server.routes.org_meta_profiles import (  # noqa: E402
     router as org_meta_profiles_router,
 )
+from server.routes.org_observability import org_observability_router  # noqa: E402
 from server.routes.org_profiles import router as org_profiles_router  # noqa: E402
 from server.routes.org_provider_connections import (  # noqa: E402
     router as org_provider_connections_router,
@@ -270,6 +271,7 @@ base_app.include_router(worklog_summaries_router)
 base_app.include_router(invitation_router)  # Static member paths precede /{user_id}.
 base_app.include_router(org_router)  # Add routes for organization management
 base_app.include_router(org_secrets_router)  # Org-shared secrets CRUD
+base_app.include_router(org_observability_router)  # Org's own tracing backend
 base_app.include_router(audit_events_router)  # Organization audit log
 base_app.include_router(admin_audit_events_router)  # Instance audit log (super admin)
 base_app.include_router(audit_log_retention_router)  # How long events are kept

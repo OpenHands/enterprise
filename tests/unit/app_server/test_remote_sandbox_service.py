@@ -57,6 +57,10 @@ from openhands.app_server.sandbox.sandbox_store import (
 from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from storage.org_observability import (
+    OtlpObservabilityBackend,
+    dump_org_observability,
+)
 
 
 @pytest.fixture
@@ -4391,3 +4395,27 @@ class TestWebhookKeyIsStoredBeforeTheRuntimeCall:
 
         async with async_session_maker() as session:
             assert await session.get(StoredSandbox, 'failed') is None
+
+
+@pytest.mark.asyncio
+async def test_start_sends_the_org_tracing_backend_instead_of_the_deployment_one(
+    remote_sandbox_service, async_session_maker, create_org
+):
+    config = OtlpObservabilityBackend(endpoint='https://otel.acme.example')
+    org = create_org(observability_config=dump_org_observability(config))
+    service = remote_sandbox_service
+    service.sandbox_spec_service.get_default_sandbox_spec.return_value.initial_env = {
+        'LMNR_PROJECT_API_KEY': 'deployment-key'
+    }
+    service.user_context.get_effective_org_id = AsyncMock(return_value=org.id)
+    response = MagicMock()
+    response.json.return_value = create_runtime_data(status='running')
+    service.httpx_client.request.return_value = response
+    service.pause_old_sandboxes = AsyncMock(return_value=[])
+    async with async_session_maker() as session:
+        service.db_session = session
+        await service.start_sandbox(sandbox_id='org-tracing')
+
+    environment = service.httpx_client.request.call_args.kwargs['json']['environment']
+    assert environment['LMNR_PROJECT_API_KEY'] == ''
+    assert environment['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] == config.endpoint

@@ -25,6 +25,7 @@ from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import workspace_archive
 from openhands.app_server.sandbox.final_metrics import persist_sandbox_final_metrics
 from openhands.app_server.sandbox.instance_limits import instance_sandbox_limit
+from openhands.app_server.sandbox.org_observability_env import apply_org_observability
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -808,6 +809,9 @@ class RemoteSandboxService(SandboxService):
             if extra_env:
                 environment.update(extra_env)
             await apply_public_skill_policy(environment, self.db_session)
+            await apply_org_observability(
+                environment, credential_org_id, self.db_session
+            )
 
             # Prepare start request. The webhook key is held only here and in the
             # request; the database gets its hash.
