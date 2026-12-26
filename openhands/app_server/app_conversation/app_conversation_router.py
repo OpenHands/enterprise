@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openhands.agent_server.models import Success
+from openhands.agent_server.models import ReactionRequest, Success
 from openhands.analytics import get_analytics_service, resolve_analytics_context
 from openhands.app_server.acp_providers import validate_acp_provider_surfaced
 from openhands.app_server.app_conversation.additional_repositories import (
@@ -664,6 +664,78 @@ _MAYBE_SAVED = (
 )
 
 
+async def _get_running_sandbox_and_agent_server_url(
+    conversation_id: UUID,
+    app_conversation_service: AppConversationService,
+    sandbox_service: SandboxService,
+    action: str,
+) -> tuple[SandboxInfo, str]:
+    """Return the conversation's RUNNING sandbox and its agent server URL.
+
+    Raises HTTPException (404, 409, 410 or 503) when the sandbox cannot serve it.
+    """
+    # Get conversation info
+    conversation = await app_conversation_service.get_app_conversation(conversation_id)
+    if not conversation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Conversation {conversation_id} not found',
+        )
+
+    # Get sandbox info
+    sandbox = await sandbox_service.get_sandbox(conversation.sandbox_id)
+    if not sandbox:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f'Sandbox not found for conversation {conversation_id}',
+        )
+
+    # Check sandbox status - require RUNNING state
+    if sandbox.status == SandboxStatus.MISSING:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail='Conversation is archived. The sandbox no longer exists.',
+        )
+
+    if sandbox.status == SandboxStatus.ERROR:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f'Sandbox is in an error state and cannot {action}.',
+        )
+
+    if sandbox.status != SandboxStatus.RUNNING:
+        # Sandbox exists but is not running (PAUSED, STARTING, STOPPING, etc.)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f'Sandbox is {sandbox.status.value}. '
+                f'Use POST /api/v1/sandboxes/{sandbox.id}/resume to resume it first.'
+            ),
+        )
+
+    # Get agent server URL from sandbox
+    if not sandbox.exposed_urls:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='No agent server URL found for sandbox.',
+        )
+
+    agent_server_url = None
+    for exposed_url in sandbox.exposed_urls:
+        if exposed_url.name == AGENT_SERVER:
+            agent_server_url = exposed_url.url
+            break
+
+    if not agent_server_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail='Agent server URL not found in sandbox.',
+        )
+
+    agent_server_url = sandbox_url_for_app_server(agent_server_url)
+    return sandbox, agent_server_url
+
+
 async def _forward_message(
     httpx_client: httpx.AsyncClient,
     agent_server_url: str,
@@ -810,65 +882,9 @@ async def send_message_to_conversation(
     Returns:
         AppSendMessageResponse with success status and sandbox state
     """
-    # Get conversation info
-    conversation = await app_conversation_service.get_app_conversation(conversation_id)
-    if not conversation:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f'Conversation {conversation_id} not found',
-        )
-
-    # Get sandbox info
-    sandbox = await sandbox_service.get_sandbox(conversation.sandbox_id)
-    if not sandbox:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f'Sandbox not found for conversation {conversation_id}',
-        )
-
-    # Check sandbox status - require RUNNING state
-    if sandbox.status == SandboxStatus.MISSING:
-        raise HTTPException(
-            status_code=status.HTTP_410_GONE,
-            detail='Conversation is archived. The sandbox no longer exists.',
-        )
-
-    if sandbox.status == SandboxStatus.ERROR:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail='Sandbox is in an error state and cannot accept messages.',
-        )
-
-    if sandbox.status != SandboxStatus.RUNNING:
-        # Sandbox exists but is not running (PAUSED, STARTING, STOPPING, etc.)
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f'Sandbox is {sandbox.status.value}. '
-                f'Use POST /api/v1/sandboxes/{sandbox.id}/resume to resume it first.'
-            ),
-        )
-
-    # Get agent server URL from sandbox
-    if not sandbox.exposed_urls:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail='No agent server URL found for sandbox.',
-        )
-
-    agent_server_url = None
-    for exposed_url in sandbox.exposed_urls:
-        if exposed_url.name == AGENT_SERVER:
-            agent_server_url = exposed_url.url
-            break
-
-    if not agent_server_url:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail='Agent server URL not found in sandbox.',
-        )
-
-    agent_server_url = sandbox_url_for_app_server(agent_server_url)
+    sandbox, agent_server_url = await _get_running_sandbox_and_agent_server_url(
+        conversation_id, app_conversation_service, sandbox_service, 'accept messages'
+    )
 
     payload = {
         'role': request.role,
@@ -887,6 +903,80 @@ async def send_message_to_conversation(
         sandbox_status=sandbox.status,
         message=message,
     )
+
+
+@router.post(
+    '/{conversation_id}/reactions',
+    responses={
+        400: {'description': 'No such message to react to'},
+        404: {'description': 'Conversation or sandbox not found'},
+        409: {'description': 'The sandbox is not running (resume it first)'},
+        410: {'description': 'Conversation is archived (sandbox no longer exists)'},
+        422: {'description': 'The emoji is not one the agent server accepts'},
+        502: {'description': 'The agent server could not be reached or failed'},
+        503: {'description': 'Sandbox is in error state or agent server unavailable'},
+        504: {'description': 'The agent server gave no answer'},
+    },
+)
+async def react_to_conversation_message(
+    conversation_id: UUID,
+    request: ReactionRequest,
+    app_conversation_service: AppConversationService = (
+        app_conversation_service_dependency
+    ),
+    sandbox_service: SandboxService = sandbox_service_dependency,
+    httpx_client: httpx.AsyncClient = httpx_client_dependency,
+) -> dict[str, Any]:
+    """Add or remove the user's emoji reaction on a message.
+
+    A thin proxy to the agent server's `POST /api/conversations/{id}/reactions`.
+    The reaction is saved as a `ReactionEvent` the agent sees on its next turn;
+    it does not run the agent. Without `target_event_id` the reaction goes on
+    the agent's latest message. The sandbox must be RUNNING.
+    """
+    sandbox, agent_server_url = await _get_running_sandbox_and_agent_server_url(
+        conversation_id, app_conversation_service, sandbox_service, 'accept reactions'
+    )
+    try:
+        response = await httpx_client.post(
+            f'{agent_server_url}/api/conversations/{conversation_id}/reactions',
+            json=request.model_dump(mode='json'),
+            headers=(
+                {'X-Session-API-Key': sandbox.session_api_key}
+                if sandbox.session_api_key
+                else {}
+            ),
+            timeout=30.0,
+        )
+    except (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.UnsupportedProtocol,
+    ) as e:
+        logger.exception('Failed to reach agent server', stack_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail='Failed to reach agent server. The reaction was not saved.',
+        ) from e
+    except httpx.RequestError as e:
+        logger.exception('No answer from agent server', stack_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f'No answer from agent server ({type(e).__name__}).',
+        ) from e
+
+    if not 200 <= response.status_code < 300:
+        logger.error(
+            'Agent server returned error when saving reaction: %s - %s',
+            response.status_code,
+            response.text,
+        )
+        raise HTTPException(
+            status_code=_agent_server_error_status(response.status_code),
+            detail=f'Agent server error: {response.status_code}',
+        )
+    return response.json()
 
 
 def _sandbox_router_profile_name(profile_name: str, content_hash: str) -> str:
