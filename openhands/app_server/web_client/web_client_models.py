@@ -125,6 +125,13 @@ class WebClientFeatureFlags(BaseModel):
     # Admin sets, never the environment. Default False because an enabled app
     # runs its code in the browser with the user's own session.
     enable_canvas_apps: bool = False
+    # Agent Canvas Marketplace page: when true, Customize shows the
+    # Marketplace page, which lists the catalog bundled with the Canvas
+    # build. Set from ENABLE_MARKETPLACE (or the
+    # OH_WEB_CLIENT_FEATURE_FLAGS_* form). Defaults to False so the page
+    # stays hidden until an admin opts in. UI-level only -- no enterprise
+    # route backs the page.
+    enable_marketplace: bool = False
     # Org Model Router (OHE-3508): when true, the settings shell shows the
     # org "Model Router" page and the server serves
     # /api/organizations/{org_id}/meta-profiles and applies the active router
