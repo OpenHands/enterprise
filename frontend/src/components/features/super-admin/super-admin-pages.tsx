@@ -15,17 +15,14 @@ import {
   useGrantSuperAdmin,
   useResetSuperAdminSandboxAccess,
   useRevokeSuperAdmin,
-  useSetAgentProfilesEnabled,
   useSetAllHandsModeEnabled,
   useSetAuditLogEnabled,
   useSetCanvasAppsEnabled,
   useSetFactoriesEnabled,
   useSetFactoryDashboardsEnabled,
   useSetGithubRepoSearchScopedToInstallations,
-  useSetOrgMcpServersEnabled,
   useSetOrgSandboxSpecsEnabled,
   useSetSecretProxyEnabled,
-  useSetServiceAccountsEnabled,
   useUpdateSetupState,
 } from "#/hooks/mutation/use-super-admin-mutations";
 import {
@@ -899,14 +896,6 @@ export function SuperAdminInstance() {
   const { data: setupState } = useSetupState();
   const { mutate: updateSetupState } = useUpdateSetupState();
   const hasGuide = Boolean(setupState?.guide_org_id);
-  const {
-    mutate: setServiceAccountsEnabled,
-    isPending: isSettingServiceAccounts,
-  } = useSetServiceAccountsEnabled();
-  const { mutate: setAgentProfilesEnabled, isPending: isSettingAgentProfiles } =
-    useSetAgentProfilesEnabled();
-  const { mutate: setOrgMcpServersEnabled, isPending: isSettingOrgMcpServers } =
-    useSetOrgMcpServersEnabled();
   const { mutate: setFactoriesEnabled, isPending: isSettingFactories } =
     useSetFactoriesEnabled();
   const {
@@ -967,14 +956,6 @@ export function SuperAdminInstance() {
             {t(I18nKey.SUPER_ADMIN$INSTANCE_AUTO_ORG_HINT)}
           </p>
         </div>
-        <SettingsSwitch
-          testId="super-admin-instance-enable-service-accounts"
-          isToggled={config?.feature_flags?.enable_service_accounts === true}
-          isDisabled={isSettingServiceAccounts}
-          onToggle={(enabled) => setServiceAccountsEnabled(enabled)}
-        >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_SERVICE_ACCOUNTS)}
-        </SettingsSwitch>
         <div className="flex flex-col gap-1">
           <SettingsSwitch
             testId="super-admin-instance-enable-audit-log"
@@ -991,19 +972,6 @@ export function SuperAdminInstance() {
         <InstanceAuditLogRetentionSetting />
       </InstanceSettingsSection>
       <InstanceSettingsSection
-        testId="super-admin-instance-section-models-agents"
-        title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_MODELS_AGENTS)}
-      >
-        <SettingsSwitch
-          testId="super-admin-instance-enable-agent-profiles"
-          isToggled={config?.feature_flags?.enable_agent_profiles_page === true}
-          isDisabled={isSettingAgentProfiles}
-          onToggle={(enabled) => setAgentProfilesEnabled(enabled)}
-        >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_AGENT_PROFILES)}
-        </SettingsSwitch>
-      </InstanceSettingsSection>
-      <InstanceSettingsSection
         testId="super-admin-instance-section-skills"
         title={t(I18nKey.SUPER_ADMIN$POLICY_SKILLS)}
       >
@@ -1013,14 +981,6 @@ export function SuperAdminInstance() {
         testId="super-admin-instance-section-features-integrations"
         title={t(I18nKey.SUPER_ADMIN$INSTANCE_SECTION_FEATURES_INTEGRATIONS)}
       >
-        <SettingsSwitch
-          testId="super-admin-instance-enable-org-mcp-servers"
-          isToggled={config?.feature_flags?.enable_org_mcp_servers === true}
-          isDisabled={isSettingOrgMcpServers}
-          onToggle={(enabled) => setOrgMcpServersEnabled(enabled)}
-        >
-          {t(I18nKey.SUPER_ADMIN$INSTANCE_ENABLE_ORG_MCP_SERVERS)}
-        </SettingsSwitch>
         <SettingsSwitch
           testId="super-admin-instance-enable-factories"
           isToggled={config?.feature_flags?.enable_factories === true}

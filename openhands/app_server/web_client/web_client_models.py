@@ -80,8 +80,8 @@ class WebClientFeatureFlags(BaseModel):
     # (``/settings/agents``) and, because that Agent page hosted the memory
     # toggle, also shows the Agent Context page. Set from ENABLE_AGENT_CONTEXT_PAGE and
     # ENABLE_AGENT_PROFILES_PAGE (or the OH_WEB_CLIENT_FEATURE_FLAGS_* form).
-    # Default False so every existing install keeps today's settings UI.
-    # UI-level only -- the agent-profiles API is not gated.
+    # Default False; a self-hosted instance always reports both true
+    # (OHE-4488). UI-level only -- the agent-profiles API is not gated.
     enable_agent_context_page: bool = False
     enable_agent_profiles_page: bool = False
     # Canvas's consolidated /agents UI has a rollout independent of the
@@ -90,18 +90,18 @@ class WebClientFeatureFlags(BaseModel):
     # ``enable_org_agent_profiles`` lets org admins add, edit and delete the
     # organization's shared Agent Profiles on that page (OHE-3088). Set from
     # ENABLE_ORG_AGENT_PROFILES. UI-level only -- the ``scope=org`` API and
-    # its org-scope constraints are not gated. Once a Super Admin sets the
-    # Agent Profiles switch, its ENABLE_AGENT_PROFILES database flag
-    # overrides the env value of all three flags (OHE-4152).
+    # its org-scope constraints are not gated. The ENABLE_AGENT_PROFILES
+    # database flag overrides the env value of all three flags once it has a
+    # row (OHE-4152); a self-hosted instance always reports all three true.
     enable_org_agent_profiles: bool = False
     # Org-scoped MCP servers (OHE-3091): when true, Settings > MCP shows the
     # organization's MCP server listings (admins manage them, members connect
     # to them) and both Agent Profile editors list them. Set from
     # ENABLE_ORG_MCP_SERVERS (or the OH_WEB_CLIENT_FEATURE_FLAGS_* form).
-    # Default False so every existing install keeps today's settings UI.
-    # UI-level only -- the org MCP servers API is not gated. Once a Super
-    # Admin sets the Organization MCP Servers switch, its
-    # ENABLE_ORG_MCP_SERVERS database flag overrides the env value (OHE-4152).
+    # Default False; a self-hosted instance always reports it true
+    # (OHE-4488). UI-level only -- the org MCP servers API is not gated. The
+    # ENABLE_ORG_MCP_SERVERS database flag overrides the env value once it
+    # has a row (OHE-4152).
     enable_org_mcp_servers: bool = False
     # Factories (named groups of automations that run a software development
     # process): when true, Agent Canvas shows the Factories sidebar entry and
@@ -136,7 +136,7 @@ class WebClientFeatureFlags(BaseModel):
     # Service Accounts settings page and the server answers 403 on
     # /api/organizations/{org_id}/service-accounts*. A database feature flag
     # (ENABLE_SERVICE_ACCOUNTS) that falls back to the env var of the same
-    # name, so a Super Admin can toggle it without a redeploy.
+    # name. A self-hosted instance always reports it true (OHE-4488).
     enable_service_accounts: bool = False
     # When true, the repository picker leaves out the user's personal GitHub
     # repos and only shows those of the organizations the GitHub App is

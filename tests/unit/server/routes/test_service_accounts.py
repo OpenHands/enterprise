@@ -964,3 +964,23 @@ async def test_database_row_wins_over_env_var(
 
     assert resp.status_code == 403
     svc.list_service_accounts.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_self_hosted_instance_serves_routes_while_the_flag_is_off(
+    gated_client, flag_db, as_admin, svc, monkeypatch
+):
+    """OHE-4488: a self-hosted instance always has service accounts, whatever
+    the env var and the database flag say."""
+    # Arrange
+    monkeypatch.setattr(f'{MODULE}.DEPLOYMENT_MODE', 'self_hosted')
+    monkeypatch.setenv(FLAG, 'false')
+    await FeatureFlagStore.create_flag(key=FLAG, enabled=False)
+
+    # Act
+    async with gated_client as c:
+        resp = await c.get(_url(sa_id=None))
+
+    # Assert
+    assert resp.status_code == 200
+    assert resp.json()['items'][0]['id'] == str(SA_ID)

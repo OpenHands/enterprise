@@ -235,7 +235,9 @@ def _get_feature_flags() -> WebClientFeatureFlags:
     DB-backed default flags on every request
     (see ``_resolve_flag``). The three Agent Profiles flags and
     enable_org_mcp_servers are re-resolved as well: the value here applies
-    until a Super Admin sets their switch (see ``_resolve_flag_or_env``).
+    until their database flag has a row (see ``_resolve_flag_or_env``). A
+    self-hosted instance reports enable_service_accounts, the three Agent
+    Profiles flags and enable_org_mcp_servers on, whatever the value here.
     enable_factories has no env input: only its ENABLE_FACTORIES database
     flag turns it on, and enable_factory_dashboards only its
     ENABLE_FACTORY_DASHBOARDS database flag. enable_canvas_apps has no env
@@ -449,18 +451,24 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
         # fallback. enable_integrated_idp depends on whether a
         # real IDP is configured in the DB, so it is also resolved here
         # rather than at injector init time. The Agent Profiles and
-        # Organization MCP Servers flags follow their Super Admin switch
+        # Organization MCP Servers flags follow their database flag
         # (ENABLE_AGENT_PROFILES, ENABLE_ORG_MCP_SERVERS) once it has a
-        # database row; until then each keeps its own env value. Factories and
+        # row; until then each keeps its own env value. Factories and
         # Factory dashboards and Agent Canvas Apps are database-only: off until
         # a Super Admin sets ENABLE_FACTORIES, ENABLE_FACTORY_DASHBOARDS or
         # ENABLE_CANVAS_APPS.
+        #
+        # A self-hosted instance always has Service Accounts, Agent Profiles
+        # and Organization MCP Servers (OHE-4488), so it reports their flags
+        # on without resolving them. Only OpenHands Cloud still resolves them.
+        self_hosted = self.feature_flags.deployment_mode == 'self_hosted'
         feature_flags = self.feature_flags.model_copy(
             update={
                 'enable_billing': await _resolve_flag(
                     'ENABLE_BILLING', self.feature_flags.enable_billing
                 ),
-                'enable_service_accounts': await _resolve_flag(
+                'enable_service_accounts': self_hosted
+                or await _resolve_flag(
                     'ENABLE_SERVICE_ACCOUNTS',
                     self.feature_flags.enable_service_accounts,
                 ),
@@ -468,19 +476,23 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
                     'GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS',
                     self.feature_flags.github_scope_repo_search_to_installations,
                 ),
-                'enable_agent_profiles_page': await _resolve_flag_or_env(
+                'enable_agent_profiles_page': self_hosted
+                or await _resolve_flag_or_env(
                     'ENABLE_AGENT_PROFILES',
                     self.feature_flags.enable_agent_profiles_page,
                 ),
-                'enable_agent_context_page': await _resolve_flag_or_env(
+                'enable_agent_context_page': self_hosted
+                or await _resolve_flag_or_env(
                     'ENABLE_AGENT_PROFILES',
                     self.feature_flags.enable_agent_context_page,
                 ),
-                'enable_org_agent_profiles': await _resolve_flag_or_env(
+                'enable_org_agent_profiles': self_hosted
+                or await _resolve_flag_or_env(
                     'ENABLE_AGENT_PROFILES',
                     self.feature_flags.enable_org_agent_profiles,
                 ),
-                'enable_org_mcp_servers': await _resolve_flag_or_env(
+                'enable_org_mcp_servers': self_hosted
+                or await _resolve_flag_or_env(
                     'ENABLE_ORG_MCP_SERVERS',
                     self.feature_flags.enable_org_mcp_servers,
                 ),
