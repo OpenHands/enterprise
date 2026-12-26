@@ -1030,19 +1030,19 @@ class TestLiveStatusAppConversationService:
             with pytest.raises(ValueError, match='empty prompt'):
                 self.service._apply_suggested_task(request)
 
-    def test_apply_default_trigger_attributes_session_callers_to_gui(self):
-        """A request without a trigger from a session (cookie) caller is GUI."""
+    @pytest.mark.parametrize('trigger', [None, ConversationTrigger.GUI])
+    def test_apply_default_trigger_attributes_session_callers_to_gui(self, trigger):
         self.mock_user_auth.get_auth_type.return_value = AuthType.COOKIE
-        request = AppConversationStartRequest()
+        request = AppConversationStartRequest(trigger=trigger)
 
         self.service._apply_default_trigger(request)
 
         assert request.trigger == ConversationTrigger.GUI
 
-    def test_apply_default_trigger_attributes_bearer_callers_to_api_key(self):
-        """A request without a trigger from an API-key (bearer) caller is openhands_api."""
+    @pytest.mark.parametrize('trigger', [None, ConversationTrigger.GUI])
+    def test_apply_default_trigger_attributes_bearer_callers_to_api_key(self, trigger):
         self.mock_user_auth.get_auth_type.return_value = AuthType.BEARER
-        request = AppConversationStartRequest()
+        request = AppConversationStartRequest(trigger=trigger)
 
         self.service._apply_default_trigger(request)
 
@@ -1057,14 +1057,16 @@ class TestLiveStatusAppConversationService:
 
         assert request.trigger == ConversationTrigger.GUI
 
-    def test_apply_default_trigger_keeps_explicit_trigger(self):
-        """A caller-supplied trigger is never overridden by the default."""
+    @pytest.mark.parametrize(
+        'trigger', [ConversationTrigger.SLACK, ConversationTrigger.AUTOMATION]
+    )
+    def test_apply_default_trigger_keeps_explicit_non_gui_trigger(self, trigger):
         self.mock_user_auth.get_auth_type.return_value = AuthType.BEARER
-        request = AppConversationStartRequest(trigger=ConversationTrigger.SLACK)
+        request = AppConversationStartRequest(trigger=trigger)
 
         self.service._apply_default_trigger(request)
 
-        assert request.trigger == ConversationTrigger.SLACK
+        assert request.trigger == trigger
 
     @pytest.mark.asyncio
     async def test_setup_secrets_for_git_providers_no_provider_tokens(self):
