@@ -59,6 +59,7 @@ from openhands.app_server.app_conversation.app_conversation_service import (
     ConversationExportAlreadyRunning,
     ConversationExportLockUnavailable,
     ConversationExportTooLarge,
+    DirectWorkspaceCapture,
 )
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
@@ -1756,17 +1757,13 @@ async def _finalize_sandbox_delete(
     httpx_client: httpx.AsyncClient,
     conversation_id: UUID | None = None,
     workspace_path: str | None = None,
-    direct_capture_runtime_id: str | None = None,
 ) -> None:
     """Archive the workspace and stop an unreferenced sandbox."""
     try:
-        archived = (
-            direct_capture_runtime_id is not None
-            or await sandbox_service.archive_conversation_workspace(
-                sandbox_id,
-                conversation_id=conversation_id.hex if conversation_id else None,
-                workspace_path=workspace_path,
-            )
+        archived = await sandbox_service.archive_conversation_workspace(
+            sandbox_id,
+            conversation_id=conversation_id.hex if conversation_id else None,
+            workspace_path=workspace_path,
         )
         if not archived:
             # REQUIRED archive failed: keep the sandbox + running runtime for the
@@ -1775,12 +1772,6 @@ async def _finalize_sandbox_delete(
                 'Workspace archive required but failed for %s; leaving the '
                 'sandbox + runtime for the idle reap',
                 sandbox_id,
-            )
-        elif direct_capture_runtime_id is not None and isinstance(
-            sandbox_service, RemoteSandboxService
-        ):
-            await sandbox_service.delete_sandbox(
-                sandbox_id, expected_capture_runtime_id=direct_capture_runtime_id
             )
         else:
             conversation_count = (
@@ -1855,7 +1846,10 @@ async def delete_app_conversation(
         )
     if direct_capture_runtime_id is not None:
         deleted = await app_conversation_service.delete_app_conversation(
-            conversation_uuid, preserve_sdk_history_sandbox_id=sandbox_id
+            conversation_uuid,
+            direct_capture=DirectWorkspaceCapture(
+                sandbox_id, direct_capture_runtime_id
+            ),
         )
     else:
         sandbox_is_shared = bool(sandbox_id) and (
@@ -1884,29 +1878,24 @@ async def delete_app_conversation(
     except Exception:
         logger.exception('analytics:conversation_deleted:failed', stack_info=True)
 
-    # Commit the deletion
-    await db_session.commit()
-
-    # Keep connections open for background task
-    set_db_session_keep_open(request.state, True)
-    set_httpx_client_keep_open(request.state, True)
-
-    # Delete the sandbox in the background if no other conversations reference it
-    if sandbox_id:
-        # Path pinned at creation; the finalizer archives exactly this directory.
-        workspace_path = app_conversation_info.tags.get(ARCHIVE_WORKSPACE_PATH_TAG_KEY)
-        asyncio.create_task(
-            _finalize_sandbox_delete(
-                sandbox_service,
-                app_conversation_info_service,
-                sandbox_id,
-                db_session,
-                httpx_client,
-                conversation_id=conversation_uuid,
-                workspace_path=workspace_path,
-                direct_capture_runtime_id=direct_capture_runtime_id,
+    if direct_capture_runtime_id is None:
+        await db_session.commit()
+        if sandbox_id:
+            set_db_session_keep_open(request.state, True)
+            set_httpx_client_keep_open(request.state, True)
+            asyncio.create_task(
+                _finalize_sandbox_delete(
+                    sandbox_service,
+                    app_conversation_info_service,
+                    sandbox_id,
+                    db_session,
+                    httpx_client,
+                    conversation_id=conversation_uuid,
+                    workspace_path=app_conversation_info.tags.get(
+                        ARCHIVE_WORKSPACE_PATH_TAG_KEY
+                    ),
+                )
             )
-        )
 
     return Success()
 

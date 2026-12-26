@@ -1,5 +1,6 @@
 import asyncio
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import datetime
 from typing import AsyncGenerator
 from uuid import UUID
@@ -28,6 +29,12 @@ class ConversationExportLockUnavailable(Exception):
 
 class ConversationExportTooLarge(Exception):
     """Raised when a conversation exceeds the configured export event limit."""
+
+
+@dataclass(frozen=True)
+class DirectWorkspaceCapture:
+    sandbox_id: str
+    runtime_id: str
 
 
 class AppConversationService(ABC):
@@ -143,7 +150,7 @@ class AppConversationService(ABC):
         conversation_id: UUID,
         skip_agent_server_delete: bool = False,
         *,
-        preserve_sdk_history_sandbox_id: str | None = None,
+        direct_capture: DirectWorkspaceCapture | None = None,
     ) -> bool:
         """Delete a V1 conversation, optionally preserving its sandbox history."""
 

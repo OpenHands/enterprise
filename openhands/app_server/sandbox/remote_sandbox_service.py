@@ -11,7 +11,7 @@ import base62
 import httpx
 from fastapi import Request
 from pydantic import Field
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import Exists, and_, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.agent_server.models import (
@@ -23,6 +23,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
     AppConversationInfo,
     AppConversationStartTaskStatus,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
     StoredConversationMetadata,
@@ -106,6 +107,7 @@ from openhands.app_server.utils.public_extension_policy import apply_public_skil
 from openhands.sdk.utils.paging import page_iterator
 
 _logger = logging.getLogger(__name__)
+_SANDBOX_ASSIGNMENT_LOCK_NAMESPACE = 0x4F485743
 polling_task: asyncio.Task | None = None
 STATUS_MAPPING = {
     'running': SandboxStatus.RUNNING,
@@ -169,14 +171,43 @@ def _runtime_api_error_message(response: httpx.Response) -> str:
     return response.text[:200]
 
 
+def _pending_sandbox_starts(sandbox_id: str, owner_id: str | None) -> Exists:
+    task = StoredAppConversationStartTask
+    return exists().where(
+        task.created_by_user_id == owner_id,
+        or_(
+            task.sandbox_id == sandbox_id,
+            and_(
+                task.sandbox_id.is_(None),
+                task.request['sandbox_id'].as_string() == sandbox_id,
+            ),
+        ),
+        task.deleted_at.is_(None),
+        or_(
+            task.status.is_(None),
+            task.status.not_in(
+                (
+                    AppConversationStartTaskStatus.READY,
+                    AppConversationStartTaskStatus.ERROR,
+                )
+            ),
+        ),
+    )
+
+
 def _direct_capture_runtime_id(runtime: dict[str, Any], sandbox_id: str) -> str | None:
     if not isinstance(runtime, dict) or runtime.get('degraded') is True:
         raise ValueError('Unconfirmed runtime lookup response')
-    if (
-        runtime.get('direct_workspace_capture') is not True
-        or runtime.get('use_fuse_mount') is not False
-    ):
+    capability = runtime.get('direct_workspace_capture', False)
+    if capability is False:
         return None
+    if capability is not True:
+        raise ValueError('Invalid direct workspace capture capability')
+    use_fuse_mount = runtime.get('use_fuse_mount')
+    if use_fuse_mount is True:
+        return None
+    if use_fuse_mount is not False:
+        raise ValueError('Unconfirmed runtime workspace storage')
     runtime_id = runtime.get('runtime_id')
     if (
         runtime.get('session_id') != sandbox_id
@@ -1364,38 +1395,68 @@ class RemoteSandboxService(SandboxService):
                 )
             )
 
-        task = StoredAppConversationStartTask
-        starts = exists().where(
-            task.created_by_user_id == owner_id,
+        starts = _pending_sandbox_starts(sandbox_id, owner_id)
+        return bool(await self.db_session.scalar(select(or_(conversations, starts))))
+
+    async def _has_ambiguous_workspace(
+        self,
+        conversation: AppConversationInfo,
+        workspace_path: str,
+        owner_id: str | None,
+    ) -> bool:
+        path = StoredConversationMetadata.tags[
+            ARCHIVE_WORKSPACE_PATH_TAG_KEY
+        ].as_string()
+        overlapping = exists().where(
+            StoredConversationMetadata.sandbox_id == conversation.sandbox_id,
+            StoredConversationMetadata.conversation_id != str(conversation.id),
             or_(
-                task.sandbox_id == sandbox_id,
-                and_(
-                    task.sandbox_id.is_(None),
-                    task.request['sandbox_id'].as_string() == sandbox_id,
-                ),
-            ),
-            task.deleted_at.is_(None),
-            or_(
-                task.status.is_(None),
-                task.status.not_in(
-                    (
-                        AppConversationStartTaskStatus.READY,
-                        AppConversationStartTaskStatus.ERROR,
-                    )
-                ),
+                path.is_(None),
+                path == workspace_path,
+                ~path.regexp_match(r'^/workspace/project/[0-9a-f]{32}$'),
             ),
         )
-        return bool(await self.db_session.scalar(select(or_(conversations, starts))))
+        task = StoredAppConversationStartTask
+        joining = _pending_sandbox_starts(conversation.sandbox_id, owner_id).where(
+            task.request['sandbox_workspace'].as_string()
+            == SandboxWorkspace.SAME.value,
+            task.request['source_conversation_id']
+            .as_string()
+            .in_((str(conversation.id), conversation.id.hex)),
+        )
+        return bool(await self.db_session.scalar(select(or_(overlapping, joining))))
+
+    def _direct_capture_enabled(self) -> bool:
+        return (
+            os.getenv('RUNTIME_DIRECT_CAPTURE_ENABLED', 'false').lower()
+            in ('true', '1')
+            and self.user_context != ADMIN
+        )
+
+    async def reserve_conversation_start(
+        self, sandbox_id: str, task_session: AsyncSession | None
+    ) -> bool:
+        """Hold the assignment lock until the start task commits."""
+        if not self._direct_capture_enabled():
+            return True
+        if task_session is not self.db_session:
+            raise SandboxError(
+                'Sandbox assignment requires a shared database session', status_code=503
+            )
+        locked = await task_session.scalar(
+            select(
+                func.pg_try_advisory_xact_lock_shared(
+                    _SANDBOX_ASSIGNMENT_LOCK_NAMESPACE, func.hashtext(sandbox_id)
+                )
+            )
+        )
+        return bool(locked) and await self._get_stored_sandbox(sandbox_id) is not None
 
     async def prepare_direct_workspace_capture(
         self, conversation: AppConversationInfo
     ) -> str | None:
         """Select the runtime that will capture the workspace."""
-        if (
-            os.getenv('RUNTIME_DIRECT_CAPTURE_ENABLED', 'false').lower()
-            not in ('true', '1')
-            or self.user_context == ADMIN
-        ):
+        if not self._direct_capture_enabled():
             return None
 
         sandbox_id = conversation.sandbox_id
@@ -1413,6 +1474,15 @@ class RemoteSandboxService(SandboxService):
             runtime_id = _direct_capture_runtime_id(runtime, sandbox_id)
             if runtime_id is None:
                 return None
+            async with asyncio.timeout(10.0):
+                await self.db_session.execute(
+                    select(
+                        func.pg_advisory_xact_lock(
+                            _SANDBOX_ASSIGNMENT_LOCK_NAMESPACE,
+                            func.hashtext(sandbox_id),
+                        )
+                    )
+                )
 
             workspace_path = f'/workspace/project/{conversation.id.hex}'
             if (
@@ -1423,6 +1493,9 @@ class RemoteSandboxService(SandboxService):
                     sandbox_id,
                     stored_sandbox.created_by_user_id,
                     excluding=(conversation.id, *conversation.sub_conversation_ids),
+                )
+                and not await self._has_ambiguous_workspace(
+                    conversation, workspace_path, stored_sandbox.created_by_user_id
                 )
             ):
                 if (
@@ -1471,7 +1544,11 @@ class RemoteSandboxService(SandboxService):
             response.raise_for_status()
 
     async def delete_sandbox(
-        self, sandbox_id: str, *, expected_capture_runtime_id: str | None = None
+        self,
+        sandbox_id: str,
+        *,
+        expected_capture_runtime_id: str | None = None,
+        deleting_conversation_ids: tuple[UUID, ...] = (),
     ) -> bool:
         """Stop the runtime and delete its sandbox record."""
         stored_sandbox = await self._get_stored_sandbox(sandbox_id)
@@ -1480,13 +1557,18 @@ class RemoteSandboxService(SandboxService):
         if (
             expected_capture_runtime_id is not None
             and await self._has_sandbox_references(
-                sandbox_id, stored_sandbox.created_by_user_id
+                sandbox_id,
+                stored_sandbox.created_by_user_id,
+                excluding=deleting_conversation_ids,
             )
         ):
             return False
         try:
             try:
-                runtime_data = await self._get_runtime(sandbox_id)
+                async with asyncio.timeout(
+                    10.0 if expected_capture_runtime_id is not None else None
+                ):
+                    runtime_data = await self._get_runtime(sandbox_id)
             except httpx.HTTPStatusError as e:
                 if e.response.status_code != 404:
                     raise
@@ -1510,32 +1592,49 @@ class RemoteSandboxService(SandboxService):
             # Paused/stopped runtimes cannot serve live statistics. Preserve
             # their saved totals and keep their existing deletion behavior.
             # A failed snapshot is logged, never a reason to block runtime stop.
-            if (
+            running = (
                 self._get_sandbox_status_from_runtime(runtime_data)
                 == SandboxStatus.RUNNING
-            ):
+            )
+            if running:
                 await persist_sandbox_final_metrics(
                     sandbox_id, runtime_data, self.user_context, self.httpx_client
-                )
-                await unload_sandbox_conversations(
-                    sandbox_id, runtime_data, self.httpx_client
                 )
             if (
                 expected_capture_runtime_id is not None
                 and await self._has_sandbox_references(
-                    sandbox_id, stored_sandbox.created_by_user_id
+                    sandbox_id,
+                    stored_sandbox.created_by_user_id,
+                    excluding=deleting_conversation_ids,
                 )
             ):
                 return False
+            if running:
+                await unload_sandbox_conversations(
+                    sandbox_id, runtime_data, self.httpx_client
+                )
             if stored_sandbox.session_api_key_hash is not None:
-                stored_sandbox.session_api_key_hash = None
-                await self.db_session.commit()
+                if expected_capture_runtime_id is not None:
+                    # Preserve the assignment lock across committed key revocation.
+                    async with AsyncSession(bind=self.db_session.bind) as revocation:
+                        await revocation.execute(
+                            update(StoredSandbox)
+                            .where(StoredSandbox.id == sandbox_id)
+                            .values(session_api_key_hash=None)
+                        )
+                        await revocation.commit()
+                else:
+                    stored_sandbox.session_api_key_hash = None
+                    await self.db_session.commit()
             response = await self._send_runtime_api_request(
                 'POST',
                 '/stop',
                 json={'runtime_id': runtime_data['runtime_id']},
+                **(
+                    {'timeout': 10.0} if expected_capture_runtime_id is not None else {}
+                ),
             )
-            if response.status_code != 404:
+            if response.status_code != 404 or expected_capture_runtime_id is not None:
                 response.raise_for_status()
             await self.db_session.delete(stored_sandbox)
             return True
@@ -1545,7 +1644,10 @@ class RemoteSandboxService(SandboxService):
             # now: the caller rolls back on this raise, which would otherwise
             # restore the hash and leave a just-revoked key valid.
             _logger.exception(f'Error deleting sandbox {sandbox_id}', stack_info=True)
-            if stored_sandbox.session_api_key_hash is not None:
+            if (
+                expected_capture_runtime_id is None
+                and stored_sandbox.session_api_key_hash is not None
+            ):
                 stored_sandbox.session_api_key_hash = None
                 await self.db_session.commit()
             raise SandboxDeleteRetryError(

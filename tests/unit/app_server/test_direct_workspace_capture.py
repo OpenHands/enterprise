@@ -1,5 +1,7 @@
 import asyncio
 import json
+from contextlib import aclosing
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -14,6 +16,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AppConversationInfo,
     AppConversationStartRequest,
     AppConversationStartTask,
+    SandboxWorkspace,
 )
 from openhands.app_server.app_conversation.live_status_app_conversation_service import (
     LiveStatusAppConversationService,
@@ -29,6 +32,7 @@ from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox.remote_sandbox_service import RemoteSandboxService
 from openhands.app_server.sandbox.sandbox_router import resume_sandbox
 from openhands.app_server.sandbox.sandbox_store import StoredSandbox
+from openhands.app_server.settings.settings_models import SandboxGroupingStrategy
 from openhands.app_server.user.specifiy_user_context import ADMIN, SpecifyUserContext
 
 
@@ -47,8 +51,13 @@ async def delete_case(async_session_maker, monkeypatch):
         capture_status=202,
         replace_for_finalize=False,
         archive=AsyncMock(return_value=True),
+        stop_entered=asyncio.Event(),
+        lookup_entered=asyncio.Event(),
+        stop_release=None,
+        stop_status=200,
     )
     finalized = asyncio.Event()
+    finalizer_scheduled = asyncio.Event()
     finalize = router._finalize_sandbox_delete
 
     async def finalize_and_signal(*args, **kwargs):
@@ -57,7 +66,11 @@ async def delete_case(async_session_maker, monkeypatch):
         finally:
             finalized.set()
 
-    monkeypatch.setattr(router, '_finalize_sandbox_delete', finalize_and_signal)
+    def schedule_finalizer(*args, **kwargs):
+        finalizer_scheduled.set()
+        return finalize_and_signal(*args, **kwargs)
+
+    monkeypatch.setattr(router, '_finalize_sandbox_delete', schedule_finalizer)
 
     async def upstream(request):
         case.requests.append(request)
@@ -70,6 +83,7 @@ async def delete_case(async_session_maker, monkeypatch):
                 ],
             )
         if path.startswith('/sessions/'):
+            case.lookup_entered.set()
             runtime = case.runtimes[path.split('/')[-1]]
             if (
                 case.replace_for_finalize
@@ -87,7 +101,10 @@ async def delete_case(async_session_maker, monkeypatch):
             async with async_session_maker() as session:
                 row = await session.get(StoredSandbox, case.target.sandbox_id)
                 assert row.session_api_key_hash is None
-            return httpx.Response(200)
+            case.stop_entered.set()
+            if case.stop_release is not None:
+                await case.stop_release.wait()
+            return httpx.Response(case.stop_status)
         if path == '/list':
             return httpx.Response(200, json={'runtimes': []})
         if path == '/resume':
@@ -184,13 +201,15 @@ async def delete_case(async_session_maker, monkeypatch):
                 db_session,
                 client,
             )
-            await asyncio.wait_for(finalized.wait(), timeout=10.0)
+            if finalizer_scheduled.is_set():
+                await asyncio.wait_for(finalized.wait(), timeout=10.0)
 
         case.add_conversation = add_conversation
         case.delete = delete
         case.info = info
         case.starts = starts
         case.sandbox = sandbox
+        case.app = app
         case.db_session = db_session
         case.target = await add_conversation('target-sandbox')
         case.runtime = case.runtimes[case.target.sandbox_id]
@@ -211,9 +230,9 @@ async def test_last_conversation_preserves_sdk_history_and_uses_stop(delete_case
     await case.delete()
 
     assert mutations(case) == [
-        ('DELETE', f'/api/conversations/{other_child.id}'),
         ('POST', '/api/conversations/unload'),
         ('POST', '/stop'),
+        ('DELETE', f'/api/conversations/{other_child.id}'),
     ]
     case.archive.assert_not_awaited()
     for conversation_id in (target_id, child.id, other_child.id):
@@ -262,6 +281,32 @@ async def test_ambiguous_workspace_still_deletes_without_scoped_capture(delete_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('deleted_sibling', [False, True])
+async def test_overlapping_sibling_uses_only_full_capture(delete_case, deleted_sibling):
+    case = delete_case
+    sibling = await case.add_conversation(case.target.sandbox_id)
+    sibling.tags = case.target.tags.copy()
+    await case.info.save_app_conversation_info(sibling)
+    if deleted_sibling:
+        await case.info.delete_app_conversation_info(sibling.id)
+        await case.add_conversation(case.target.sandbox_id)
+
+    await case.delete()
+
+    assert mutations(case) == []
+    case.archive.assert_not_awaited()
+    assert await case.info.is_app_conversation_deleted(case.target.id)
+
+    if not deleted_sibling:
+        case.target = sibling
+        await case.delete()
+        assert mutations(case) == [
+            ('POST', '/api/conversations/unload'),
+            ('POST', '/stop'),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_pending_explicit_start_protects_sandbox(delete_case):
     case = delete_case
     await case.starts.save_app_conversation_start_task(
@@ -280,8 +325,28 @@ async def test_pending_explicit_start_protects_sandbox(delete_case):
 
 
 @pytest.mark.asyncio
+async def test_pending_shared_workspace_skips_scoped_capture(delete_case):
+    case = delete_case
+    await case.starts.save_app_conversation_start_task(
+        AppConversationStartTask(
+            created_by_user_id=case.owner_id,
+            request=AppConversationStartRequest(
+                sandbox_id=case.target.sandbox_id,
+                source_conversation_id=case.target.id,
+                sandbox_workspace=SandboxWorkspace.SAME,
+            ),
+        )
+    )
+
+    await case.delete()
+
+    assert mutations(case) == []
+    assert await case.info.is_app_conversation_deleted(case.target.id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'failure', ['lookup_binding', 'degraded_lookup', 'capture_status']
+    'failure', ['lookup_binding', 'degraded_lookup', 'missing_fuse', 'capture_status']
 )
 async def test_unconfirmed_capture_leaves_the_conversation_retryable(
     delete_case, failure
@@ -293,6 +358,8 @@ async def test_unconfirmed_capture_leaves_the_conversation_retryable(
     elif failure == 'degraded_lookup':
         del case.runtime['direct_workspace_capture']
         case.runtime['degraded'] = True
+    elif failure == 'missing_fuse':
+        case.runtime['use_fuse_mount'] = None
     else:
         case.capture_status = 503
 
@@ -311,10 +378,96 @@ async def test_replaced_runtime_is_kept(delete_case):
     case = delete_case
     case.replace_for_finalize = True
 
-    await case.delete()
+    with pytest.raises(SandboxDeleteRetryError) as exc:
+        await case.delete()
+
+    assert exc.value.status_code == 503
+    assert mutations(case) == []
+    assert await case.info.get_app_conversation_info(case.target.id)
+    assert await case.sandbox.get_sandbox_record(case.target.sandbox_id)
+
+
+@pytest.mark.asyncio
+async def test_stop_failure_keeps_parent_and_child_visible(delete_case):
+    case = delete_case
+    child = await case.add_conversation('child-sandbox', case.target.id)
+    case.stop_status = 503
+
+    with pytest.raises(SandboxDeleteRetryError) as exc:
+        await case.delete()
+
+    assert exc.value.status_code == 503
+    assert mutations(case) == [('POST', '/api/conversations/unload'), ('POST', '/stop')]
+    assert await case.info.get_app_conversation_info(case.target.id)
+    assert await case.info.get_app_conversation_info(child.id)
+
+
+@pytest.mark.asyncio
+async def test_stop_acceptance_fences_assignment_and_completes_delete(
+    delete_case, async_session_maker
+):
+    case = delete_case
+    case.stop_release = asyncio.Event()
+    deletion = asyncio.create_task(case.delete())
+    try:
+        await asyncio.wait_for(case.stop_entered.wait(), timeout=10.0)
+        assert not deletion.done()
+        async with async_session_maker() as session:
+            starter = replace(case.sandbox, db_session=session)
+            assert not await starter.reserve_conversation_start(
+                case.target.sandbox_id, session
+            )
+            row = await session.get(StoredConversationMetadata, str(case.target.id))
+            assert row.deleted_at is None
+    finally:
+        case.stop_release.set()
+        await deletion
+
+    assert await case.info.is_app_conversation_deleted(case.target.id)
+
+
+@pytest.mark.asyncio
+async def test_grouped_start_claim_prevents_sandbox_unload(
+    delete_case, async_session_maker, monkeypatch
+):
+    case = delete_case
+    case.target.tags.clear()
+    await case.info.save_app_conversation_info(case.target)
+    async with async_session_maker() as session:
+        sandbox = replace(case.sandbox, db_session=session)
+        tasks = SQLAppConversationStartTaskService(
+            session=session, user_id=case.owner_id
+        )
+        app = replace(
+            case.app,
+            sandbox_service=sandbox,
+            app_conversation_start_task_service=tasks,
+            sandbox_grouping_strategy=SandboxGroupingStrategy.GROUP_BY_NEWEST,
+        )
+        candidate = await sandbox.get_sandbox(case.target.sandbox_id)
+        monkeypatch.setattr(
+            app, '_find_running_sandbox_for_user', AsyncMock(return_value=candidate)
+        )
+        monkeypatch.setattr(app, '_require_profile_spec_available', AsyncMock())
+        task = AppConversationStartTask(
+            created_by_user_id=case.owner_id, request=AppConversationStartRequest()
+        )
+        await tasks.save_app_conversation_start_task(task)
+        assert task.sandbox_id is None
+        async with aclosing(app._wait_for_sandbox_start(task)) as launch:
+            assigned = await anext(launch)
+            assert assigned.sandbox_id == case.target.sandbox_id
+            case.lookup_entered.clear()
+            deletion = asyncio.create_task(case.delete())
+            try:
+                await asyncio.wait_for(case.lookup_entered.wait(), timeout=10.0)
+                await tasks.save_app_conversation_start_task(assigned)
+            finally:
+                await session.rollback()
+                await deletion
 
     assert mutations(case) == []
-    assert await case.sandbox.get_sandbox_record(case.target.sandbox_id)
+    assert await case.info.is_app_conversation_deleted(case.target.id)
 
 
 @pytest.mark.asyncio
