@@ -140,6 +140,15 @@ services:
       AUTOMATION_DB_USER: ${DB_USER:-openhands}
       AUTOMATION_DB_PASS: ${DB_PASS:-openhands}
       AUTOMATION_DB_SSL_MODE: disable
+      # Optional read replica for heavy read-only queries. Leave
+      # AUTOMATION_READ_DB_HOST unset to use only the primary database above.
+      # Any other value left unset falls back to the primary's.
+      AUTOMATION_READ_DB_HOST: ${AUTOMATION_READ_DB_HOST:-}
+      AUTOMATION_READ_DB_PORT: ${AUTOMATION_READ_DB_PORT:-5432}
+      AUTOMATION_READ_DB_NAME: ${AUTOMATION_READ_DB_NAME:-}
+      AUTOMATION_READ_DB_USER: ${AUTOMATION_READ_DB_USER:-}
+      AUTOMATION_READ_DB_PASS: ${AUTOMATION_READ_DB_PASS:-}
+      AUTOMATION_READ_DB_SSL_MODE: ${AUTOMATION_READ_DB_SSL_MODE:-}
       FILE_STORE: local
       LOCAL_STORAGE_PATH: /data
       AUTOMATION_OPENHANDS_API_BASE_URL: http://app:3000
