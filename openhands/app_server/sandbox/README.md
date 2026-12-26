@@ -452,6 +452,9 @@ if it is set, has to match the active backend.
 Take a backend out of `ADDITIONAL_RUNTIMES` once it has no sandboxes left. Its
 remaining conversations then show as archived.
 
+[`docs/move-to-opensandbox.md`](../../../docs/move-to-opensandbox.md) has the steps for
+a move from the runtime API to OpenSandbox.
+
 ## Agent token (`OPENHANDS_API_KEY`)
 
 Each conversation launch and resume hands the agent a signed token
