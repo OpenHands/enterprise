@@ -36,7 +36,9 @@ from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxService,
     ManagedSandboxServiceInjector,
 )
+from openhands.app_server.sandbox.routing_sandbox_service import provider_of
 from openhands.app_server.sandbox.sandbox_models import SandboxStatus
+from openhands.app_server.sandbox.sandbox_service import SandboxService
 from openhands.app_server.sandbox.sandbox_store import (
     LifecycleState,
     StoredSandbox,
@@ -74,19 +76,20 @@ ARCHIVE_STEP_BUDGET_SECONDS = 90
 lifecycle = Blueprint()
 
 
-def _managed_backend() -> ManagedSandboxServiceInjector | None:
-    """The configured backend, when the app manages its sandboxes."""
+def _managed_backends() -> list[ManagedSandboxServiceInjector]:
+    """The configured backends whose sandboxes the app manages."""
     from openhands.app_server.config import get_global_config
 
-    injector = get_global_config().sandbox
-    if isinstance(injector, ManagedSandboxServiceInjector):
-        return injector
-    return None
+    return [
+        injector
+        for injector in get_global_config().sandbox_providers
+        if isinstance(injector, ManagedSandboxServiceInjector)
+    ]
 
 
 @contextlib.asynccontextmanager
 async def _services() -> AsyncIterator[
-    tuple[AsyncSession, ManagedSandboxService, AppConversationInfoService]
+    tuple[AsyncSession, SandboxService, AppConversationInfoService]
 ]:
     """The services the jobs use, acting for every user.
 
@@ -107,26 +110,21 @@ async def _services() -> AsyncIterator[
         get_sandbox_service(state) as sandbox_service,
         get_user_context(state, None) as user_context,
     ):
-        # The jobs only run when the backend's injector is managed.
-        assert isinstance(sandbox_service, ManagedSandboxService)
         conversation_info_service = SQLAppConversationInfoService(
             db_session=db_session, user_context=user_context
         )
         yield db_session, sandbox_service, conversation_info_service
 
 
-async def pause_running_sandboxes() -> None:
-    """Pause every sandbox recorded as running, at once.
+async def pause_running_sandboxes(backend: str) -> None:
+    """Pause every sandbox of one backend recorded as running, at once.
 
     Each pause has its own transaction, so one failure does not undo the others.
     """
-    backend = _managed_backend()
-    if backend is None:
-        return
     async with _services() as (db_session, _, _):
         result = await db_session.execute(
             select(StoredSandbox.id).where(
-                StoredSandbox.backend == backend.backend,
+                StoredSandbox.backend == backend,
                 StoredSandbox.lifecycle_state == LifecycleState.RUNNING,
             )
         )
@@ -155,18 +153,16 @@ async def pause_running_sandboxes() -> None:
 )
 async def sweep(context: JobContext, timestamp: int) -> None:
     """Queue a check for every sandbox that may be due for a pause or delete."""
-    backend = _managed_backend()
-    if backend is None:
-        return
-    async with _services() as (db_session, _, _):
-        sandbox_ids = await find_due_sandbox_ids(
-            db_session,
-            backend.backend,
-            backend.lifecycle,
-            now=datetime.now(UTC),
-            limit=SWEEP_BATCH_SIZE,
-        )
-    await queue_checks(sandbox_ids)
+    for backend in _managed_backends():
+        async with _services() as (db_session, _, _):
+            sandbox_ids = await find_due_sandbox_ids(
+                db_session,
+                backend.backend,
+                backend.lifecycle,
+                now=datetime.now(UTC),
+                limit=SWEEP_BATCH_SIZE,
+            )
+        await queue_checks(sandbox_ids)
 
 
 async def queue_checks(sandbox_ids: Iterable[str]) -> None:
@@ -187,19 +183,19 @@ async def queue_checks(sandbox_ids: Iterable[str]) -> None:
 @lifecycle.task(name='check')
 async def check(sandbox_id: str) -> None:
     """Pause or delete one sandbox, if a lifecycle rule says so."""
-    backend = _managed_backend()
-    if backend is None:
-        return
     async with (
         asyncio.timeout(CHECK_TIMEOUT_SECONDS),
         _services() as (db_session, sandbox_service, conversation_info_service),
     ):
+        provider = await provider_of(sandbox_service, sandbox_id)
+        if not isinstance(provider, ManagedSandboxService):
+            return
         await check_sandbox(
             sandbox_id,
-            backend=backend.backend,
-            settings=backend.lifecycle,
+            backend=provider.backend,
+            settings=provider.lifecycle,
             db_session=db_session,
-            sandbox_service=sandbox_service,
+            sandbox_service=provider,
             conversation_info_service=conversation_info_service,
             now=datetime.now(UTC),
         )

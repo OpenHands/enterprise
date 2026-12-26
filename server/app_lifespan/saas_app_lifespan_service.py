@@ -27,6 +27,7 @@ from openhands.app_server.sandbox.docker_sandbox_service import (
     DockerSandboxServiceInjector,
 )
 from openhands.app_server.sandbox.lifecycle.tasks import pause_running_sandboxes
+from openhands.app_server.sandbox.sandbox_store import DOCKER_BACKEND
 from openhands.app_server.utils.logger import openhands_logger as logger
 from openhands.server.types import AppMode
 from server.constants import DEPLOYMENT_MODE, IS_FEATURE_ENV, OH_RESOLVER_LABEL
@@ -200,11 +201,14 @@ class SaasAppLifespanService(AppLifespanService):
 
         Docker only: on Kubernetes the app restarts while sandboxes stay in use.
         """
-        if not isinstance(get_global_config().sandbox, DockerSandboxServiceInjector):
+        if not any(
+            isinstance(provider, DockerSandboxServiceInjector)
+            for provider in get_global_config().sandbox_providers
+        ):
             return
         try:
             async with asyncio.timeout(_SHUTDOWN_PAUSE_TIMEOUT_SECONDS):
-                await pause_running_sandboxes()
+                await pause_running_sandboxes(DOCKER_BACKEND)
         except Exception:
             logger.exception('sandbox_shutdown_pause_failed', stack_info=True)
 
