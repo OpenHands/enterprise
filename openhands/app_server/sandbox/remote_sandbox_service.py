@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, AsyncGenerator, ClassVar
 from urllib.parse import quote, urlparse
 from uuid import UUID
@@ -334,9 +335,15 @@ class RemoteSandboxService(SandboxService):
 
         return SandboxStatus.MISSING
 
-    async def _get_stored_sandbox(self, sandbox_id: str) -> StoredSandbox | None:
+    async def _get_stored_sandbox(
+        self, sandbox_id: str, *, for_update: bool = False
+    ) -> StoredSandbox | None:
         return await get_stored_sandbox(
-            self.db_session, self.user_context, REMOTE_BACKEND, sandbox_id
+            self.db_session,
+            self.user_context,
+            REMOTE_BACKEND,
+            sandbox_id,
+            for_update=for_update,
         )
 
     async def _get_runtime(self, sandbox_id: str) -> dict[str, Any]:
@@ -1195,9 +1202,19 @@ class RemoteSandboxService(SandboxService):
         session_api_key and returns it. This invalidates any previously leaked
         keys and ensures that only the new key can be used to access secrets.
         """
-        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        from server.workspace_capture import handoff, policy
+
+        capture_enabled = policy.enabled()
+        if capture_enabled:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id, for_update=True)
+        else:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
             return SandboxResumeOutcome.NOT_FOUND
+        if capture_enabled and await handoff.pending_release(
+            self.db_session, sandbox_id, sandbox_created_at=stored_sandbox.created_at
+        ):
+            raise SandboxError('Sandbox workspace capture pending', status_code=409)
         await customer_gateway_hooks.assert_resume_allowed(
             stored_sandbox.credential_org_id, stored_sandbox.created_at
         )
@@ -1280,7 +1297,9 @@ class RemoteSandboxService(SandboxService):
             )
         return SandboxResumeOutcome.RESUMED
 
-    async def pause_sandbox(self, sandbox_id: str) -> bool:
+    async def pause_sandbox(
+        self, sandbox_id: str, *, expected_runtime_id: str | None = None
+    ) -> bool:
         """Pause a running sandbox.
 
         Security: Clears the session_api_key_hash to invalidate any existing
@@ -1291,8 +1310,17 @@ class RemoteSandboxService(SandboxService):
             if not stored_sandbox:
                 return False
 
+            changed = False
             try:
                 runtime_data = await self._get_runtime(sandbox_id)
+                if (
+                    expected_runtime_id is not None
+                    and runtime_data.get('runtime_id') != expected_runtime_id
+                ):
+                    changed = True
+                    raise SandboxDeleteRetryError(
+                        'Runtime changed during workspace capture'
+                    )
                 if (
                     self._get_sandbox_status_from_runtime(runtime_data)
                     == SandboxStatus.RUNNING
@@ -1303,7 +1331,8 @@ class RemoteSandboxService(SandboxService):
             finally:
                 # Security: Invalidate the session API key hash to prevent
                 # leaked keys from being used while the sandbox is paused.
-                stored_sandbox.session_api_key_hash = None
+                if not changed:
+                    stored_sandbox.session_api_key_hash = None
 
             response = await self._send_runtime_api_request(
                 'POST',
@@ -1319,36 +1348,69 @@ class RemoteSandboxService(SandboxService):
             _logger.exception(f'Error pausing sandbox {sandbox_id}', stack_info=True)
             return False
 
-    async def delete_sandbox(self, sandbox_id: str) -> bool:
-        """Delete a sandbox by stopping its runtime.
+    async def delete_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        expected_runtime_id: str | None = None,
+        capture_requested_at: datetime | None = None,
+        only_if_unreferenced: bool = False,
+    ) -> bool:
+        """Stop the matching runtime and remove its sandbox record."""
+        from server.workspace_capture import handoff, policy
 
-        Purely sandbox-scoped: stop the runtime and delete the record. Workspace
-        capture is a separate conversation-scoped step
-        (``archive_conversation_workspace``) the conversation-delete finalizer runs
-        BEFORE tearing the sandbox down — so a long archive never blocks this call
-        (and the direct sandbox DELETE route can't 504 on it).
-
-        If the runtime is already gone (paused/reaped/double-delete, a 404 from
-        the runtime API), the record is deleted directly to avoid orphaning it.
-
-        Returns False ONLY when the sandbox does not exist (router -> 404). A
-        transient runtime /stop / lookup failure raises ``SandboxDeleteRetryError``
-        (router -> 503) and keeps the row + runtime for a retry — so a live sandbox
-        is never reported as 404.
-
-        Keep the session key valid while taking the bounded final-statistics
-        snapshot and unloading conversations, so buffered webhooks and trajectory
-        journals can still arrive. Commit its revocation
-        immediately before stopping the runtime. On a runtime lookup/stop failure,
-        commit revocation before raising so the caller's rollback cannot restore
-        a revoked key; keep the sandbox row for retry.
-        """
-        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        defer_commit = (
+            only_if_unreferenced
+            or capture_requested_at is not None
+            or policy.selected_sandbox(sandbox_id)
+        )
+        if policy.enabled() or only_if_unreferenced:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id, for_update=True)
+            if stored_sandbox:
+                if await handoff.needs_source(self.db_session, sandbox_id) or (
+                    defer_commit
+                    and await handoff.active_start(self.db_session, sandbox_id)
+                ):
+                    raise SandboxDeleteRetryError('Workspace capture or start pending')
+                if only_if_unreferenced and await handoff.has_live_references(
+                    self.db_session, sandbox_id
+                ):
+                    return False
+        else:
+            stored_sandbox = await self._get_stored_sandbox(sandbox_id)
         if not stored_sandbox:
             return False
+        if (
+            capture_requested_at is not None
+            and stored_sandbox.created_at > capture_requested_at
+        ):
+            return False
+        verified = capture_requested_at is None
         try:
             try:
                 runtime_data = await self._get_runtime(sandbox_id)
+                if capture_requested_at is not None:
+                    if (
+                        runtime_data.get('session_id') != sandbox_id
+                        or not runtime_data.get('created_at')
+                        or datetime.fromisoformat(runtime_data['created_at'])
+                        > capture_requested_at
+                        or expected_runtime_id is not None
+                        and runtime_data.get('runtime_id') != expected_runtime_id
+                    ):
+                        _logger.warning('workspace_capture.replaced_runtime')
+                        return False
+                    verified = True
+                    if runtime_data.get('status') == 'stopped':
+                        await self.db_session.delete(stored_sandbox)
+                        return True
+                elif (
+                    expected_runtime_id is not None
+                    and runtime_data.get('runtime_id') != expected_runtime_id
+                ):
+                    raise SandboxDeleteRetryError(
+                        'Runtime changed during workspace capture'
+                    )
             except httpx.HTTPStatusError as e:
                 if e.response.status_code != 404:
                     raise
@@ -1375,7 +1437,8 @@ class RemoteSandboxService(SandboxService):
                 )
             if stored_sandbox.session_api_key_hash is not None:
                 stored_sandbox.session_api_key_hash = None
-                await self.db_session.commit()
+                if not defer_commit:
+                    await self.db_session.commit()
             response = await self._send_runtime_api_request(
                 'POST',
                 '/stop',
@@ -1391,7 +1454,9 @@ class RemoteSandboxService(SandboxService):
             # now: the caller rolls back on this raise, which would otherwise
             # restore the hash and leave a just-revoked key valid.
             _logger.exception(f'Error deleting sandbox {sandbox_id}', stack_info=True)
-            if stored_sandbox.session_api_key_hash is not None:
+            if verified and (
+                defer_commit or stored_sandbox.session_api_key_hash is not None
+            ):
                 stored_sandbox.session_api_key_hash = None
                 await self.db_session.commit()
             raise SandboxDeleteRetryError(

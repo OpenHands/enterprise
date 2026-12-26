@@ -2219,6 +2219,12 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 if not isinstance(getattr(sandbox, 'egress_group', None), str)
                 or not sandbox.egress_group
             ]
+            if isinstance(self.sandbox_service, RemoteSandboxService):
+                from server.workspace_capture.handoff import available_for_grouping
+
+                running_sandboxes = await available_for_grouping(
+                    self.sandbox_service.db_session, running_sandboxes
+                )
             if not running_sandboxes:
                 return None
             if await self._selected_egress_group(profile_sandbox):
@@ -2389,6 +2395,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Get or create the sandbox. Declared once: a reused sandbox may be
         # absent until a new one is started; every branch ends with one.
         sandbox: SandboxInfo | None
+        attaching = False
         if gitlab_brokered:
             requested_spec_id = task.request.sandbox_spec_id
             if requested_spec_id is not None:
@@ -2447,6 +2454,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     profile_sandbox=profile_sandbox,
                 )
                 task.sandbox_from_warm_pool = sandbox.from_warm_pool
+            else:
+                attaching = True
             task.sandbox_id = sandbox.id
         else:
             sandbox_info = await self.sandbox_service.get_sandbox(
@@ -2474,10 +2483,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 task.request, sandbox_info, profile_sandbox
             )
             sandbox = sandbox_info
+            attaching = True
 
         # Update the listener with sandbox info
         task.status = AppConversationStartTaskStatus.WAITING_FOR_SANDBOX
         task.sandbox_id = sandbox.id
+
+        if attaching and isinstance(self.sandbox_service, RemoteSandboxService):
+            from server.workspace_capture.handoff import reserve_attachment
+
+            await reserve_attachment(
+                self.sandbox_service, self.app_conversation_start_task_service, task
+            )
 
         # Log sandbox assignment for observability
         conversation_id_str = (
@@ -5422,6 +5439,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
             return False
 
+        from server.workspace_capture import handoff, policy
+
         try:
             # First, fetch the conversation to get the full object needed for agent server deletion
             app_conversation = await self.get_app_conversation(conversation_id)
@@ -5435,8 +5454,21 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # Delete all sub-conversations first (to maintain referential integrity)
             await self._delete_sub_conversations(conversation_id)
 
-            # Now delete the parent conversation
-            # Delete from agent server if sandbox is running (skip if sandbox is shared)
+            if policy.selected(conversation_id):
+                info = self.app_conversation_info_service
+                async with info.db_session.begin_nested():
+                    if await handoff.enqueue(
+                        info.db_session, self.sandbox_service, app_conversation
+                    ):
+                        await handoff.delete_start_tasks(
+                            info.db_session,
+                            self.app_conversation_start_task_service,
+                            conversation_id,
+                        )
+                        return await info.delete_app_conversation_info(
+                            conversation_id, commit=False
+                        )
+
             if not skip_agent_server_delete:
                 await self._delete_from_agent_server(app_conversation)
 
@@ -5444,12 +5476,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # AppConversation extends AppConversationInfo, so we can use it directly
             return await self._delete_from_database(app_conversation)
 
-        except Exception:
+        except handoff.CaptureConflict:
+            raise
+        except Exception as exc:
             _logger.exception(
                 f'Error deleting V1 conversation {conversation_id}',
                 extra={'conversation_id': str(conversation_id)},
                 stack_info=True,
             )
+            if policy.selected(conversation_id):
+                raise SandboxError(
+                    'Deletion failed. Retry later.', status_code=503
+                ) from exc
             return False
 
     async def _delete_sub_conversations(self, parent_conversation_id: UUID) -> None:
