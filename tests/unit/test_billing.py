@@ -565,6 +565,59 @@ async def test_success_callback_success(
 
 
 @pytest.mark.asyncio
+async def test_success_callback_credits_checkout_org_after_org_switch(
+    async_session_maker,
+    create_org,
+    test_org,
+    test_user,
+    patched_billing_session_maker,
+    mock_callback_request,
+    mock_stripe_session_retrieve,
+):
+    """Credits go to the org that paid, not the user's current org."""
+    session_id = 'test_switched_org_session'
+    other_org = create_org()
+    async with async_session_maker() as session:
+        session.add(
+            BillingSession(
+                id=session_id,
+                user_id=str(test_user.id),
+                org_id=test_org.id,
+                status='in_progress',
+                price=25,
+                price_code='NA',
+            )
+        )
+        await session.commit()
+
+    mock_stripe_session_retrieve.return_value = MagicMock(
+        status='complete',
+        payment_status='paid',
+        amount_subtotal=2500,
+        customer='mock_customer_id',
+    )
+
+    with (
+        patch(
+            'storage.user_store.UserStore.get_user_by_id',
+            new_callable=AsyncMock,
+            return_value=MagicMock(current_org_id=other_org.id),
+        ),
+        patch(
+            'storage.lite_llm_manager.LiteLlmManager.get_user_team_info',
+            return_value={'spend': 0, 'max_budget_in_team': 10.0},
+        ) as mock_get_team_info,
+        patch(
+            'storage.lite_llm_manager.LiteLlmManager.update_team_and_users_budget'
+        ) as mock_update_budget,
+    ):
+        await success_callback(session_id, mock_callback_request)
+
+    mock_get_team_info.assert_called_once_with(str(test_user.id), str(test_org.id))
+    mock_update_budget.assert_called_once_with(str(test_org.id), 35.0)
+
+
+@pytest.mark.asyncio
 async def test_success_callback_lite_llm_error(
     async_session_maker,
     test_org,
