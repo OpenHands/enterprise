@@ -1818,6 +1818,8 @@ def _get_max_num_sandboxes_default() -> int:
 class RemoteSandboxServiceInjector(SandboxServiceInjector):
     """Dependency injector for remote sandbox services."""
 
+    backend: ClassVar[str | None] = REMOTE_BACKEND
+
     api_url: str = Field(description='The API URL for remote runtimes')
     api_key: str = Field(description='The API Key for remote runtimes')
     polling_interval: int = Field(

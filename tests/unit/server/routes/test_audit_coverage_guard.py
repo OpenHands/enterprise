@@ -476,6 +476,10 @@ EXEMPT: dict[tuple[str, str], str] = {
     ): 'stops a short-lived test runtime; changes no setting',
     (
         'POST',
+        '/api/admin/warm-runtimes/{name}/build',
+    ): 'builds the same OpenSandbox template again; changes no setting',
+    (
+        'POST',
         '/github-proxy/{subdomain}/login/oauth/access_token',
     ): 'login proxy for feature branches; forwards to GitHub and stores nothing',
     (
