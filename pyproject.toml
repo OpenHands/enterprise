@@ -54,7 +54,7 @@ dependencies = [
   "limits==5.8.0",
   "litellm==1.108.3",                               # Exact pin; openhands-sdk 1.63.1 requires litellm>=1.108.3,<1.109. Bump explicitly when upgrading to ensure only the tested version is used.
   "lmnr>=0.7.20",
-  "mcp==2.3.0",
+  "mcp==2.4.0",
   "openai==2.33.0",                                 # Pin because litellm 1.84.1 requires 2.33.0 and is incompatible with >=1.100.0 (BerriAI/litellm#13711). litellm 1.94.0 allows >=2.20.0, so this pin could be relaxed but is kept for stability.
   "openhands-agent-server==1.73.1",
   "openhands-sdk==1.73.1",
