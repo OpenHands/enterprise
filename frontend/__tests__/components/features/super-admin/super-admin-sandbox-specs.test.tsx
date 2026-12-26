@@ -16,7 +16,11 @@ import {
 import { sandboxSpecsService } from "#/api/sandbox-specs-service/sandbox-specs-service.api";
 import { SuperAdminSandboxSpecs } from "#/components/features/super-admin/super-admin-sandbox-specs";
 import translations from "#/i18n/translation.json";
-import { CONFIGMAP_RUNTIME, LARGE_RUNTIME } from "./sandbox-spec-fixtures";
+import {
+  CONFIGMAP_RUNTIME,
+  LARGE_RUNTIME,
+  runtimeApiSpecs,
+} from "./sandbox-spec-fixtures";
 
 function EditPathProbe() {
   const { name } = useParams<{ name: string }>();
@@ -79,10 +83,9 @@ beforeAll(async () => {
 
 describe("Super Admin Sandbox Specs page", () => {
   beforeEach(() => {
-    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
-      CONFIGMAP_RUNTIME,
-      LARGE_RUNTIME,
-    ]);
+    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue(
+      runtimeApiSpecs(CONFIGMAP_RUNTIME, LARGE_RUNTIME),
+    );
   });
 
   afterEach(() => {
@@ -112,9 +115,9 @@ describe("Super Admin Sandbox Specs page", () => {
   });
 
   it("hides the ConfigMap notice when every runtime was saved through the API", async () => {
-    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
-      LARGE_RUNTIME,
-    ]);
+    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue(
+      runtimeApiSpecs(LARGE_RUNTIME),
+    );
     renderPage();
 
     await screen.findByText("large");
@@ -125,7 +128,9 @@ describe("Super Admin Sandbox Specs page", () => {
   });
 
   it("shows an empty state", async () => {
-    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([]);
+    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue(
+      runtimeApiSpecs(),
+    );
     renderPage();
 
     expect(

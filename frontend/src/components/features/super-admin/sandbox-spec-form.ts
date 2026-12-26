@@ -48,7 +48,10 @@ export type SandboxSpecFormErrorKey =
   | "runAsUser"
   | "runAsGroup"
   | "fsGroup"
-  | "egressGroup";
+  | "egressGroup"
+  | "cpuLimit"
+  | "memoryLimit"
+  | "ephemeralStorageLimit";
 
 export type SandboxSpecFormErrors = Partial<
   Record<
@@ -81,6 +84,15 @@ export const EMPTY_SANDBOX_SPEC_FORM: SandboxSpecFormState = {
   egressGroup: "",
 };
 
+/** What a new OpenSandbox spec starts with. */
+export const EMPTY_OPENSANDBOX_SPEC_FORM: SandboxSpecFormState = {
+  ...EMPTY_SANDBOX_SPEC_FORM,
+  workingDir: "/workspace/project",
+  cpuLimit: "2",
+  memoryLimit: "4Gi",
+  ephemeralStorageLimit: "16Gi",
+};
+
 const fromLines = (text: string) =>
   text
     .split("\n")
@@ -97,7 +109,7 @@ const toEnvironmentText = (environment: Record<string, string>) =>
 
 export const toFormState = (runtime: SandboxSpec): SandboxSpecFormState => ({
   name: runtime.name,
-  image: runtime.image,
+  image: runtime.image ?? "",
   imagePullSecrets: (runtime.image_pull_secrets ?? []).join("\n"),
   workingDir: runtime.working_dir,
   command: runtime.command.join("\n"),
@@ -190,6 +202,26 @@ export const validateSandboxSpecForm = (
   );
 };
 
+const patternError = (value: string, pattern: RegExp) =>
+  pattern.test(value.trim()) ? undefined : ("invalid" as const);
+
+/** An OpenSandbox spec has a fixed size, and may leave out the image. */
+export const validateOpenSandboxSpecForm = (
+  form: SandboxSpecFormState,
+  options: { isNew: boolean },
+): SandboxSpecFormErrors => {
+  const { image, ...errors } = validateSandboxSpecForm(form, options);
+  errors.cpuLimit = patternError(form.cpuLimit, /^[1-9]\d*$/);
+  errors.memoryLimit = patternError(form.memoryLimit, /^[1-9]\d*(Mi|Gi)$/);
+  errors.ephemeralStorageLimit = patternError(
+    form.ephemeralStorageLimit,
+    /^[1-9]\d*(Mi|Gi)$/,
+  );
+  return Object.fromEntries(
+    Object.entries(errors).filter(([, value]) => value !== undefined),
+  );
+};
+
 const resourceValues = (
   cpu: string,
   memory: string,
@@ -235,7 +267,7 @@ const toOptionalLines = (text: string) => {
 export const buildSandboxSpecPayload = (
   form: SandboxSpecFormState,
 ): SandboxSpecFields => ({
-  image: form.image.trim(),
+  image: form.image.trim() || null,
   working_dir: form.workingDir.trim(),
   command: fromLines(form.command),
   args: fromLines(form.args),
