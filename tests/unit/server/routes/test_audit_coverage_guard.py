@@ -318,6 +318,7 @@ EXEMPT: dict[tuple[str, str], str] = {
     ('POST', '/api/v1/app-conversations/stream-start'): _CONVERSATION,
     ('PATCH', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
     ('DELETE', '/api/v1/app-conversations/{conversation_id}'): _CONVERSATION,
+    ('POST', '/api/v1/app-conversations/{conversation_id}/fork'): _CONVERSATION,
     ('POST', '/api/v1/app-conversations/{conversation_id}/mcp'): _CONVERSATION,
     ('POST', '/api/v1/app-conversations/{conversation_id}/secrets'): _CONVERSATION,
     (
