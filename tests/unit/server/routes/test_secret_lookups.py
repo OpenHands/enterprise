@@ -930,7 +930,9 @@ async def _connect_service_account(monkeypatch, user, org_id, provider):
     minted: list[str] = []
 
     # GitHub's installation-token endpoint is the only external call.
-    async def mint(app_id, installation_id, private_key):
+    async def mint(app_id, installation_id, private_key, *, host=None):
+        # The connection below is a github.com one (no host).
+        assert host is None
         minted.append(f'fake-installation-token-{len(minted)}')
         return _InstallationToken(
             minted[-1], datetime.now(timezone.utc) + timedelta(hours=1)

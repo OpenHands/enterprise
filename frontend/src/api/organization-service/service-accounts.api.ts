@@ -30,6 +30,9 @@ export type ServiceAccountGitConnectionUpsert =
       app_id: number;
       installation_id: number;
       private_key: string;
+      // GitHub Enterprise Cloud data residency tenant (TENANT.ghe.com).
+      // Omitted for github.com.
+      host?: string;
     }
   | {
       provider: "bitbucket_data_center";

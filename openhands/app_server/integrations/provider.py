@@ -28,6 +28,7 @@ from openhands.app_server.integrations.bitbucket_data_center.bitbucket_dc_servic
 )
 from openhands.app_server.integrations.forgejo.forgejo_service import ForgejoServiceImpl
 from openhands.app_server.integrations.github.github_service import GithubServiceImpl
+from openhands.app_server.integrations.github.service.base import GitHubMixinBase
 from openhands.app_server.integrations.gitlab.constants import GITLAB_HOST
 from openhands.app_server.integrations.gitlab.gitlab_service import GitLabServiceImpl
 from openhands.app_server.integrations.service_types import (
@@ -59,6 +60,10 @@ class ProviderToken(BaseModel):
     # admin-managed connection): never embedded in a Git URL, and never refreshed
     # through the linked-account token stores, which hold nothing for it.
     managed: bool = Field(default=False, exclude=True)
+    # For a managed GitHub token: the GitHub App installation it was minted
+    # for. The token is an installation token, so repositories are listed and
+    # searched through that installation, never through a user's endpoints.
+    github_installation_id: int | None = Field(default=None, exclude=True)
 
     model_config = ConfigDict(
         frozen=True,  # Makes the entire model immutable
@@ -286,6 +291,14 @@ class ProviderHandler:
             # So a token refresh re-reads this provider's token, not the newest
             # one of its type.
             service.auth_provider_id = auth_provider_id
+        if (
+            token.managed
+            and provider == ProviderType.GITHUB
+            and isinstance(service, GitHubMixinBase)
+        ):
+            # A service account's GitHub App installation token: repositories
+            # come from the installation, not the /user endpoints it cannot use.
+            service.use_managed_installation(token.github_installation_id)
         return service
 
     async def get_user(self) -> User:
