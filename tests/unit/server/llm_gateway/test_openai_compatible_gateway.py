@@ -14,6 +14,7 @@ import pytest
 from server.llm_gateway import openai_compatible
 from server.llm_gateway.contract import (
     CallContext,
+    CredentialCheck,
     CustomerGatewayDenied,
     GatewayClient,
     GatewayConfigError,
@@ -99,6 +100,24 @@ class _Broken(_Recorder):
 class _NotFound(_Recorder):
     def do_GET(self) -> None:
         self.send_response(404)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
+class _Redirects(_Recorder):
+    def do_GET(self) -> None:
+        self.send_response(302)
+        self.send_header('Location', 'https://elsewhere.example/v1/models')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
+class _Open(_Recorder):
+    """A gateway whose /models needs no key: it answers 200 to anything."""
+
+    def do_GET(self) -> None:
+        self.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+        self.send_response(200)
         self.send_header('Content-Length', '0')
         self.end_headers()
 
@@ -274,7 +293,16 @@ def test_config_accepts_exactly_what_the_legacy_profile_accepted(raw, legacy_acc
     assert config.default_alias == raw.get('default_alias')
 
 
-async def test_probe_reports_reachable_on_a_non_404_answer_and_sends_no_key(
+def test_strict_parsing_names_unknown_fields_and_lenient_parsing_ignores_them():
+    raw = {**RAW, 'defualt_alias': 'sonnet', 'api_key': 'sk-pasted'}
+    with pytest.raises(GatewayConfigError) as exc:
+        parse_config(raw, strict=True)
+    assert "unknown fields: ['api_key', 'defualt_alias']" in str(exc.value)
+    assert 'sk-pasted' not in str(exc.value)
+    assert parse_config(raw).default_alias is None
+
+
+async def test_probe_reports_reachable_on_a_401_and_sends_no_key(
     gateway_server,
 ):
     driver = _driver({**RAW, 'base_url': gateway_server}, allow_http=True)
@@ -291,10 +319,31 @@ WRONG_PATH = ProbeResult(
 )
 
 
-async def test_probe_refuses_a_404_as_a_wrong_base_url_path():
-    with _serving(_NotFound) as url:
+@pytest.mark.parametrize(
+    ('handler', 'detail'),
+    [
+        (_NotFound, WRONG_PATH.detail),
+        (
+            _Redirects,
+            'base_url answered HTTP 302 for /models, a redirect; the relay does '
+            'not follow redirects, so use the final URL',
+        ),
+        (
+            _Broken,
+            'the gateway answered HTTP 500 for /models; it is up but failing',
+        ),
+    ],
+)
+async def test_probe_refuses_an_answer_the_relay_cannot_use(handler, detail):
+    with _serving(handler) as url:
         result = await _driver({**RAW, 'base_url': url}, allow_http=True).probe()
-    assert result == WRONG_PATH
+    assert result == ProbeResult(ok=False, detail=detail)
+
+
+async def test_probe_counts_a_403_without_a_key_as_reachable():
+    with _serving(_Forbidden) as url:
+        result = await _driver({**RAW, 'base_url': url}, allow_http=True).probe()
+    assert result == ProbeResult(ok=True, detail='HTTP 403')
 
 
 async def test_probe_reports_unreachable_without_raising():
@@ -366,18 +415,33 @@ async def test_check_credential_accepts_a_key_the_gateway_accepts(header, expect
     with _serving(_AcceptsKey) as url:
         raw = {**RAW, 'base_url': url, 'credential_header': header}
         result = await _driver(raw, allow_http=True).check_credential(KEY)
-    assert result == ProbeResult(ok=True, detail='HTTP 200')
-    [(path, headers)] = _Recorder.seen
-    assert path == '/v1/models'
+    assert result == CredentialCheck(ok=True, detail='HTTP 200', verified=True)
+    [(path, headers), (keyless_path, keyless)] = _Recorder.seen
+    assert path == keyless_path == '/v1/models'
     assert headers[header] == expected
+    assert header not in keyless
+
+
+async def test_check_credential_cannot_verify_a_key_when_models_is_open():
+    with _serving(_Open) as url:
+        driver = _driver({**RAW, 'base_url': url}, allow_http=True)
+        result = await driver.check_credential('total-garbage')
+    assert result == CredentialCheck(
+        ok=True,
+        detail=(
+            'HTTP 200, but /models also answers without a key, '
+            'so the key could not be checked'
+        ),
+        verified=False,
+    )
 
 
 async def test_check_credential_refuses_a_key_the_gateway_refuses():
     with _serving(_AcceptsKey) as url:
         driver = _driver({**RAW, 'base_url': url}, allow_http=True)
         result = await driver.check_credential('sk-wrong')
-    assert result == ProbeResult(
-        ok=False, detail='the gateway refused the key (HTTP 401)'
+    assert result == CredentialCheck(
+        ok=False, detail='the gateway refused the key (HTTP 401)', verified=False
     )
 
 
@@ -385,7 +449,7 @@ async def test_check_credential_refuses_a_key_the_gateway_refuses():
     ('handler', 'detail'),
     [
         (_Forbidden, 'the gateway refused the key (HTTP 403)'),
-        (_Broken, 'the gateway could not check the key (HTTP 500)'),
+        (_Broken, 'the gateway answered HTTP 500 for /models; it is up but failing'),
         (_NotFound, WRONG_PATH.detail),
     ],
 )
@@ -393,21 +457,21 @@ async def test_check_credential_refuses_any_answer_but_success(handler, detail):
     with _serving(handler) as url:
         driver = _driver({**RAW, 'base_url': url}, allow_http=True)
         result = await driver.check_credential(KEY)
-    assert result == ProbeResult(ok=False, detail=detail)
+    assert result == CredentialCheck(ok=False, detail=detail, verified=False)
 
 
 async def test_check_credential_reports_unreachable_without_raising():
     raw = {**RAW, 'base_url': f'http://127.0.0.1:{_closed_port()}/v1'}
     result = await _driver(raw, allow_http=True).check_credential(KEY)
-    assert result == ProbeResult(ok=False, detail='unreachable')
+    assert result == CredentialCheck(ok=False, detail='unreachable', verified=False)
 
 
 async def test_check_credential_never_sends_a_key_to_an_internal_target():
     result = await _driver(
         {**RAW, 'base_url': 'https://169.254.169.254/v1'}
     ).check_credential(KEY)
-    assert result == ProbeResult(
-        ok=False, detail='base_url resolves to an internal address'
+    assert result == CredentialCheck(
+        ok=False, detail='base_url resolves to an internal address', verified=False
     )
 
 

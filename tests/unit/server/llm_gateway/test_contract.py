@@ -11,6 +11,7 @@ from server.llm_gateway.contract import (
     BudgetRequest,
     BudgetState,
     CallContext,
+    CredentialCheck,
     CustomerGatewayDenied,
     GatewayClient,
     GatewayConfig,
@@ -87,8 +88,8 @@ class FullGateway(CoreOnlyGateway):
     async def list_catalogue(self, ctx: CallContext) -> list:
         return []
 
-    async def check_credential(self, key: str) -> ProbeResult:
-        return ProbeResult(ok=key == SECRET)
+    async def check_credential(self, key: str) -> CredentialCheck:
+        return CredentialCheck(ok=key == SECRET, verified=True)
 
     async def read_spend(self, scope: SpendScope) -> SpendReport:
         return SpendReport(scope=scope, spend_usd=Decimal('0'))

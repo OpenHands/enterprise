@@ -21,7 +21,11 @@ from server.llm_gateway.contract import (
 )
 from server.llm_gateway.openai_compatible import OpenAICompatibleConfig, parse_config
 from server.llm_gateway.registry import build_gateway
-from storage.customer_gateway_store import CustomerGatewayStore, OrgGateway
+from storage.customer_gateway_store import (
+    CustomerGatewayStore,
+    MemberKeysAtRisk,
+    OrgGateway,
+)
 
 
 class GatewayAdminError(ValueError):
@@ -36,6 +40,18 @@ class GatewayCheckFailed(GatewayAdminError):
         self.result = result
 
 
+class GatewayKeysWouldBeRemoved(GatewayAdminError):
+    """The save moves the gateway to another origin, which removes members' keys."""
+
+    def __init__(self, count: int):
+        super().__init__(
+            f'this changes the gateway host, which removes the {count} member keys '
+            'saved for the current host: they would otherwise be sent to the new one. '
+            'Send it again with remove_member_keys set to true, then set the keys again'
+        )
+        self.count = count
+
+
 def _allow_http() -> bool:
     return env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
 
@@ -45,6 +61,11 @@ _DENIALS = {
     'not_a_member': 'user {user_id} is not a member of org {org_id}',
     'service_account': 'user {user_id} is a service account; only people get keys',
     'user_inactive': 'user {user_id} is disabled or pending deletion',
+    'membership_inactive': 'user {user_id} is not an active member of org {org_id}',
+    'gateway_changed': (
+        'the gateway host of org {org_id} changed while the key was being saved; '
+        'set the key again'
+    ),
     'no_credential': 'user {user_id} has no key in org {org_id}; set one first',
 }
 
@@ -60,9 +81,10 @@ def _store_refusals(org_id: UUID, user_id: UUID) -> Iterator[None]:
         raise GatewayAdminError(message) from exc
 
 
-def _parse(raw: Any) -> OpenAICompatibleConfig:
+def _parse(raw: Any, *, strict: bool = False) -> OpenAICompatibleConfig:
+    """``strict`` for a config an admin submits; stored ones are read leniently."""
     try:
-        return parse_config(raw, allow_http=_allow_http())
+        return parse_config(raw, allow_http=_allow_http(), strict=strict)
     except GatewayConfigError as exc:
         raise GatewayAdminError(f'invalid gateway configuration: {exc}') from exc
 
@@ -75,7 +97,7 @@ def _gateway(stored: OrgGateway) -> GatewayClient:
 
 
 def _unsaved(org_id: UUID, gateway_id: str, config: dict[str, Any]) -> GatewayClient:
-    _parse(config)
+    _parse(config, strict=True)
     return _gateway(OrgGateway(org_id, gateway_id, config, kind='openai_compatible'))
 
 
@@ -114,6 +136,7 @@ async def set_org_gateway(
     enabled: bool,
     actor: str,
     check_with_gateway: bool,
+    remove_member_keys: bool,
 ) -> str:
     """Save the org's gateway configuration. Returns its ``gateway_id``.
 
@@ -121,6 +144,10 @@ async def set_org_gateway(
     is saved if the probe fails. A disabled save is not probed, so an admin can switch
     off a gateway that is down. A new gateway gets a generated id; an existing one
     keeps its id.
+
+    A change of scheme, host or port removes every member's key, because the relay
+    would send them to the new host. It needs ``remove_member_keys``; otherwise
+    ``GatewayKeysWouldBeRemoved`` is raised and nothing is saved.
     """
     gateway_id = f'gw-{uuid4().hex[:12]}'
     if check_with_gateway and enabled:
@@ -128,10 +155,18 @@ async def set_org_gateway(
         if not result.ok:
             raise GatewayCheckFailed(result)
     else:
-        _parse(config)
-    return await CustomerGatewayStore.set_org_gateway(
-        org_id, gateway_id, config, enabled, actor
-    )
+        _parse(config, strict=True)
+    try:
+        return await CustomerGatewayStore.set_org_gateway(
+            org_id,
+            gateway_id,
+            config,
+            enabled,
+            actor,
+            remove_member_keys=remove_member_keys,
+        )
+    except MemberKeysAtRisk as exc:
+        raise GatewayKeysWouldBeRemoved(exc.count) from exc
 
 
 async def set_member_key(
@@ -145,8 +180,9 @@ async def set_member_key(
 ) -> int:
     """Set or rotate one member's key, granting catalogue aliases. Returns its version.
 
-    With ``check_with_gateway``, the key is saved only if the gateway accepts it, and
-    its ``last_validated_at`` is set.
+    With ``check_with_gateway``, the key is saved only if the gateway accepts it. Its
+    ``last_validated_at`` is set only if the check could tell the key mattered: a
+    gateway whose ``/models`` needs no key accepts any key.
     """
     aliases = [m.strip() for m in models]
     if not aliases:
@@ -160,6 +196,12 @@ async def set_member_key(
     key = key.strip()
     if not key:
         raise GatewayAdminError('the key is empty')
+    # httpx cannot put such a key in a header, which would read as "unreachable".
+    if not (key.isascii() and key.isprintable()):
+        raise GatewayAdminError(
+            'the key has characters that cannot be sent in an HTTP header, such as '
+            'a line break, a non-ASCII letter or an invisible character; paste it again'
+        )
     # Before the gateway call, so a key for someone who may not hold one never leaves.
     with _store_refusals(org_id, user_id):
         await CustomerGatewayStore.require_key_holder(org_id, user_id)
@@ -169,13 +211,15 @@ async def set_member_key(
     stored = await CustomerGatewayStore.get_org_gateway(org_id)
     if stored is None:
         raise GatewayAdminError(f'no gateway config found for org {org_id}')
-    catalog = _parse(stored.config).models
+    config = _parse(stored.config)
+    catalog = config.models
     unknown = [m for m in aliases if m not in catalog]
     if unknown:
         raise GatewayAdminError(
             f'models has aliases not in the org catalog: {unknown}; '
             f'known aliases: {sorted(catalog)}'
         )
+    validated = False
     if check_with_gateway:
         gateway = _gateway(stored)
         if not isinstance(gateway, SupportsCredentialCheck):
@@ -185,9 +229,16 @@ async def set_member_key(
         result = await gateway.check_credential(key)
         if not result.ok:
             raise GatewayCheckFailed(result)
+        validated = result.verified
     with _store_refusals(org_id, user_id):
         return await CustomerGatewayStore.set_member_credential(
-            org_id, user_id, key, aliases, actor, validated=check_with_gateway
+            org_id,
+            user_id,
+            key,
+            aliases,
+            actor,
+            validated=validated,
+            gateway_base_url=config.base_url,
         )
 
 

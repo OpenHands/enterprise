@@ -23,6 +23,7 @@ from pydantic import ValidationError, ValidationInfo, field_validator, model_val
 
 from server.llm_gateway.contract import (
     CallContext,
+    CredentialCheck,
     CustomerGatewayDenied,
     Delivery,
     GatewayConfig,
@@ -39,11 +40,24 @@ _FORBIDDEN_HEADERS = frozenset(
     {'host', 'content-length', 'content-type', 'transfer-encoding', 'cookie'}
 )
 PROBE_TIMEOUT_S = 10.0
-# The host answered but has no /models under base_url: usually a missing or extra /v1.
-_WRONG_PATH = ProbeResult(
-    ok=False,
-    detail='base_url answered HTTP 404 for /models; check its path (for example /v1)',
-)
+
+
+def _unusable(status: int) -> str | None:
+    """Why an answer to ``GET /models`` shows that ``base_url`` cannot serve the relay,
+    or None. Applies with or without a key."""
+    if status == 404:
+        # The host answered but has no /models there: usually a missing or extra /v1.
+        return (
+            'base_url answered HTTP 404 for /models; check its path (for example /v1)'
+        )
+    if 300 <= status < 400:
+        return (
+            f'base_url answered HTTP {status} for /models, a redirect; the relay '
+            'does not follow redirects, so use the final URL'
+        )
+    if status >= 500:
+        return f'the gateway answered HTTP {status} for /models; it is up but failing'
+    return None
 
 
 class OpenAICompatibleConfig(GatewayConfig):
@@ -108,10 +122,23 @@ class OpenAICompatibleConfig(GatewayConfig):
         return self
 
 
-def parse_config(raw: Any, *, allow_http: bool = False) -> OpenAICompatibleConfig:
-    """Validate an admin-supplied configuration. allow_http is for isolated test networks only."""
+def parse_config(
+    raw: Any, *, allow_http: bool = False, strict: bool = False
+) -> OpenAICompatibleConfig:
+    """Validate an admin-supplied configuration. allow_http is for isolated test networks only.
+
+    ``strict`` refuses keys the schema does not know, for writes: a typo would
+    otherwise be dropped silently, and a pasted secret stored as it is. Reads stay
+    lenient so rows saved before this check still load.
+    """
     if not isinstance(raw, dict):
         raise GatewayConfigError('gateway configuration must be a JSON object')
+    unknown = sorted(set(raw) - set(OpenAICompatibleConfig.model_fields))
+    if strict and unknown:
+        raise GatewayConfigError(
+            f'unknown fields: {unknown}; '
+            f'known fields: {sorted(OpenAICompatibleConfig.model_fields)}'
+        )
     try:
         return OpenAICompatibleConfig.model_validate(
             raw, context={'allow_http': allow_http}
@@ -225,37 +252,59 @@ class OpenAICompatibleGatewayClient:
             return ProbeResult(ok=False, detail='unreachable')
 
     async def probe(self) -> ProbeResult:
-        """Any HTTP answer from ``GET /models`` but 404 proves the gateway is reachable.
-        A 404 means the host answers but ``base_url`` has the wrong path. There is no
-        deployment-wide credential: member keys are checked when they are set."""
+        """``GET /models`` without a key. A 2xx or 4xx answer proves the gateway is
+        reachable (a 401 is normal: there is no deployment-wide credential, and member
+        keys are checked when they are set). A 404, a redirect or a 5xx shows that
+        ``base_url`` cannot serve the relay."""
         status = await self._models_status({})
         if isinstance(status, ProbeResult):
             return status
-        if status == 404:
-            return _WRONG_PATH
+        if reason := _unusable(status):
+            return ProbeResult(ok=False, detail=reason)
         return ProbeResult(ok=True, detail=f'HTTP {status}')
 
-    async def check_credential(self, key: str) -> ProbeResult:
+    async def check_credential(self, key: str) -> CredentialCheck:
         """``GET /models`` with the member's key: a 2xx accepts it, 401 or 403 refuses it.
-        Any other answer cannot vouch for the key, so it is refused too."""
+        Any other answer cannot vouch for the key, so it is refused too.
+
+        After a 2xx the call is repeated without a key. If that succeeds as well,
+        ``/models`` is open and the 2xx proved nothing: the check is ``ok`` but not
+        ``verified``, so the key is saved without ``last_validated_at``.
+        """
         try:
             headers = self._credential_headers(key)
         except GatewayConfigError as exc:
-            return ProbeResult(ok=False, detail=f'invalid config: {exc}')
+            return CredentialCheck(
+                ok=False, detail=f'invalid config: {exc}', verified=False
+            )
         status = await self._models_status(headers)
         if isinstance(status, ProbeResult):
-            return status
-        if 200 <= status < 300:
-            return ProbeResult(ok=True, detail=f'HTTP {status}')
-        if status == 404:
-            return _WRONG_PATH
+            return CredentialCheck(ok=False, detail=status.detail, verified=False)
+        if reason := _unusable(status):
+            return CredentialCheck(ok=False, detail=reason, verified=False)
         if status in (401, 403):
-            return ProbeResult(
-                ok=False, detail=f'the gateway refused the key (HTTP {status})'
+            return CredentialCheck(
+                ok=False,
+                detail=f'the gateway refused the key (HTTP {status})',
+                verified=False,
             )
-        return ProbeResult(
-            ok=False, detail=f'the gateway could not check the key (HTTP {status})'
-        )
+        if not 200 <= status < 300:
+            return CredentialCheck(
+                ok=False,
+                detail=f'the gateway could not check the key (HTTP {status})',
+                verified=False,
+            )
+        keyless = await self._models_status({})
+        if isinstance(keyless, int) and 200 <= keyless < 300:
+            return CredentialCheck(
+                ok=True,
+                detail=(
+                    f'HTTP {status}, but /models also answers without a key, '
+                    'so the key could not be checked'
+                ),
+                verified=False,
+            )
+        return CredentialCheck(ok=True, detail=f'HTTP {status}', verified=True)
 
     async def resolve_call_target(
         self, *, member_id: UUID, org_id: UUID, model: str, ctx: CallContext

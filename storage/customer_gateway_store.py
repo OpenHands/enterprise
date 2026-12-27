@@ -8,9 +8,10 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from server.llm_gateway.contract import CustomerGatewayDenied, MemberResolution
@@ -49,6 +50,22 @@ def _audit(event: str, actor: str, **fields: Any) -> None:
             **{k: str(v) for k, v in fields.items()},
         },
     )
+
+
+class MemberKeysAtRisk(Exception):
+    """A new gateway host would receive keys saved for the old one."""
+
+    def __init__(self, count: int):
+        super().__init__(f'{count} member keys are saved for the old gateway host')
+        self.count = count
+
+
+def gateway_origin(base_url: str) -> tuple[str, str, int | None]:
+    """Scheme, host and port: where the relay sends members' keys. A path change
+    keeps the keys on the same server; an origin change does not."""
+    url = urlsplit(base_url)
+    port = url.port or {'https': 443, 'http': 80}.get(url.scheme)
+    return url.scheme, url.hostname or '', port
 
 
 def _require_active_user(is_disabled: bool, deletion_pending: bool) -> None:
@@ -110,11 +127,19 @@ class CustomerGatewayStore:
         config: dict[str, Any],
         enabled: bool,
         actor: str,
+        *,
+        remove_member_keys: bool = False,
     ) -> str:
         """Insert or update the org's gateway. Returns its ``gateway_id``.
 
         ``new_gateway_id`` names a new row only. An existing row keeps its id, because
         inference tokens carry it and changing it ends every running conversation.
+
+        Members' keys are tied to the gateway origin (``gateway_origin``) they were
+        saved for: the relay would send them to a new one. So an origin change deletes
+        them in the same transaction, which needs ``remove_member_keys``; without it,
+        ``MemberKeysAtRisk`` is raised and nothing changes. Deleting a key also ends
+        its inference tokens, because the relay resolves the key on every call.
         """
         values = dict(
             org_id=org_id,
@@ -145,7 +170,28 @@ class CustomerGatewayStore:
         # identical until dropped; otherwise a rollback re-enables a disabled gateway.
         legacy = CustomerGatewayOrgConfig
         legacy_values = dict(profile=config, enabled=enabled, updated_by=actor)
+        cred = CustomerGatewayMemberCredential
+        removed = 0
         async with a_session_maker() as session:
+            # Locked, so a key saved concurrently for the old origin waits for this
+            # change and is then refused (set_member_credential's gateway_base_url).
+            old = (
+                await session.execute(
+                    select(table.config).where(table.org_id == org_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if old is not None and gateway_origin(old['base_url']) != gateway_origin(
+                config['base_url']
+            ):
+                held = (
+                    await session.execute(
+                        select(func.count()).where(cred.org_id == org_id)
+                    )
+                ).scalar_one()
+                if held and not remove_member_keys:
+                    raise MemberKeysAtRisk(held)
+                await session.execute(delete(cred).where(cred.org_id == org_id))
+                removed = held
             gateway_id, enabled_since = (await session.execute(upsert)).one()
             legacy_values['gateway_id'] = gateway_id
             legacy_stmt = insert(legacy).values(
@@ -168,6 +214,7 @@ class CustomerGatewayStore:
             org_id=org_id,
             gateway_id=gateway_id,
             enabled=enabled,
+            member_keys_removed=removed,
         )
         return gateway_id
 
@@ -183,6 +230,7 @@ class CustomerGatewayStore:
                         User.is_disabled,
                         User.deletion_pending,
                         OrgMember.user_id.label('member_id'),
+                        OrgMember.status.label('member_status'),
                     )
                     .outerjoin(
                         OrgMember,
@@ -195,6 +243,9 @@ class CustomerGatewayStore:
         # enforces membership at insert time.
         if user is None or user.member_id is None:
             raise CustomerGatewayDenied('not_a_member')
+        # The relay's rule (_load): an invited or removed member cannot use a key.
+        if user.member_status not in ('active', None):
+            raise CustomerGatewayDenied('membership_inactive')
         if user.account_type != ACCOUNT_TYPE_HUMAN:
             raise CustomerGatewayDenied('service_account')
         _require_active_user(user.is_disabled, user.deletion_pending)
@@ -208,11 +259,16 @@ class CustomerGatewayStore:
         actor: str,
         *,
         validated: bool = False,
+        gateway_base_url: str | None = None,
     ) -> int:
         """Insert or atomically rotate one member's key; identity stays (org_id, user_id).
 
         ``validated`` says the gateway accepted this key just now. A key saved without
         that check clears ``last_validated_at``, since the earlier check was of another key.
+
+        ``gateway_base_url`` is the gateway the key was entered (and checked) for. The
+        write is refused with ``gateway_changed`` if the org's gateway has moved to
+        another origin since, so the key never goes to a host it was not meant for.
         """
         if not key.strip():
             raise ValueError('empty key')
@@ -241,6 +297,20 @@ class CustomerGatewayStore:
             },
         ).returning(table.credential_version)
         async with a_session_maker() as session:
+            if gateway_base_url is not None:
+                # Shares the lock set_org_gateway takes, so an origin change and this
+                # write run one after the other.
+                current = (
+                    await session.execute(
+                        select(StoredGatewayConfig.config)
+                        .where(StoredGatewayConfig.org_id == org_id)
+                        .with_for_update(read=True)
+                    )
+                ).scalar_one_or_none()
+                if current is None or gateway_origin(
+                    current['base_url']
+                ) != gateway_origin(gateway_base_url):
+                    raise CustomerGatewayDenied('gateway_changed')
             version = (await session.execute(upsert)).scalar_one()
             await session.commit()
         _audit(

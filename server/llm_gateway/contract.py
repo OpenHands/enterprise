@@ -81,6 +81,13 @@ class ProbeResult(BaseModel):
     detail: str | None = None
 
 
+class CredentialCheck(ProbeResult):
+    """``verified`` is False when the gateway answered without needing any key, so
+    an ``ok`` check proved nothing about this one."""
+
+    verified: bool
+
+
 @dataclass(frozen=True)
 class ResolvedCallTarget:
     """Everything the relay needs to send one request upstream.
@@ -171,10 +178,10 @@ class SupportsCatalogue(Protocol):
 
 @runtime_checkable
 class SupportsCredentialCheck(Protocol):
-    """Checks a member credential with one harmless call before the admin API saves
+    """Checks a member credential with harmless calls before the admin API saves
     it (D11). Never raises; ``ok`` is False when the gateway refuses the key."""
 
-    async def check_credential(self, key: str) -> ProbeResult: ...
+    async def check_credential(self, key: str) -> CredentialCheck: ...
 
 
 class SpendScope(BaseModel):

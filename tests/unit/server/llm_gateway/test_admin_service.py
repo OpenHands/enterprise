@@ -39,6 +39,7 @@ async def configured(gateway_org):
         enabled=True,
         actor='setup',
         check_with_gateway=False,
+        remove_member_keys=False,
     )
     return gateway_org
 
@@ -50,6 +51,7 @@ async def test_saves_a_valid_config_with_its_actor(gateway_org, session_maker):
         enabled=True,
         actor=ACTOR,
         check_with_gateway=False,
+        remove_member_keys=False,
     )
     row = _config_row(session_maker, gateway_org.id)
     assert gateway_id.startswith('gw-')
@@ -64,6 +66,7 @@ async def test_a_later_save_keeps_the_gateway_id(configured, session_maker):
         enabled=False,
         actor=ACTOR,
         check_with_gateway=False,
+        remove_member_keys=False,
     )
     assert kept == first == _config_row(session_maker, configured.id).gateway_id
 
@@ -87,6 +90,7 @@ async def test_refuses_an_invalid_config_without_saving(
             enabled=True,
             actor=ACTOR,
             check_with_gateway=False,
+            remove_member_keys=False,
         )
     assert _config_row(session_maker, gateway_org.id) is None
 

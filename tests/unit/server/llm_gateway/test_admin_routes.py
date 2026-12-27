@@ -13,14 +13,17 @@ from server.auth.auth_error import AuthError
 from server.auth.saas_user_auth import SaasUserAuth
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_routes import build_router
+from storage.audit_event import AuditEvent
 from storage.customer_gateway import CustomerGatewayMemberCredential
 from storage.customer_gateway_store import fingerprint
 from storage.gateway_config import StoredGatewayConfig
+from storage.org_member import OrgMember
 from storage.user import User
 from tests.unit.server.llm_gateway.conftest import (
     GATEWAY_CONFIG,
     GATEWAY_KEY,
     api_key,
+    running_sandbox,
     signed_in,
 )
 
@@ -162,6 +165,88 @@ async def test_a_gateway_that_is_down_can_still_be_turned_off(
     assert _stored(session_maker, org.id).enabled is False
 
 
+async def test_put_refuses_unknown_config_fields_and_saves_nothing(
+    org, admin, fake_gateway, session_maker
+):
+    config = {**_config(fake_gateway), 'defualt_alias': 'alias-b', 'api_key': 'sk-x1'}
+    response = await _call(
+        org, 'PUT', auth=admin, json={'config': config, 'enabled': True}
+    )
+    assert response.status_code == 422
+    assert "unknown fields: ['api_key', 'defualt_alias']" in response.json()['detail']
+    assert 'sk-x1' not in response.text
+    assert _stored(session_maker, org.id) is None
+
+
+async def _moved(org, admin, base_url, **extra):
+    return await _call(
+        org,
+        'PUT',
+        auth=admin,
+        json={'config': _config(base_url), 'enabled': True, **extra},
+    )
+
+
+async def test_moving_the_gateway_to_another_host_needs_consent_and_removes_keys(
+    configured, admin, open_models_gateway, session_maker
+):
+    org = configured
+    await _set_key(org, admin)
+
+    refused = await _moved(org, admin, open_models_gateway)
+    assert refused.status_code == 409
+    assert 'removes the 1 member keys' in refused.json()['detail']
+    assert len(_credentials(session_maker, org.id)) == 1
+    assert _stored(session_maker, org.id).config['base_url'] != open_models_gateway
+
+    moved = await _moved(org, admin, open_models_gateway, remove_member_keys=True)
+    assert moved.status_code == 200, moved.text
+    assert moved.json()['config']['base_url'] == open_models_gateway
+    assert _credentials(session_maker, org.id) == []
+    assert (await _call(org, 'GET', '/credentials', auth=admin)).json() == []
+
+
+async def test_a_path_change_on_the_same_host_keeps_the_keys(
+    configured, admin, fake_gateway, session_maker
+):
+    await _set_key(configured, admin)
+    new_path = fake_gateway.removesuffix('/v1') + '/api/v1'
+    response = await _moved(configured, admin, new_path)
+    assert response.status_code == 200, response.text
+    assert response.json()['config']['base_url'] == new_path
+    assert len(_credentials(session_maker, configured.id)) == 1
+
+
+async def test_saves_are_in_the_org_audit_log(
+    configured, admin, open_models_gateway, fake_gateway, session_maker
+):
+    org = configured
+    await _set_key(org, admin)
+    await _moved(org, admin, open_models_gateway, remove_member_keys=True)
+
+    with session_maker() as s:
+        events = s.execute(select(AuditEvent).order_by(AuditEvent.id)).scalars().all()
+    created, key_set, moved = events
+    assert [e.action for e in events] == [
+        'org.llm_gateway.updated',
+        'org.llm_gateway.member_key.set',
+        'org.llm_gateway.updated',
+    ]
+    assert all(e.org_id == org.id for e in events)
+    assert all(str(e.actor_user_id) == str(org.admin) for e in events)
+    assert {'field': 'base_url', 'old': None, 'new': fake_gateway} in created.changes
+    assert {
+        'field': 'base_url',
+        'old': fake_gateway,
+        'new': open_models_gateway,
+    } in moved.changes
+    assert moved.event_metadata['remove_member_keys'] is True
+    assert key_set.target_id == str(org.member)
+    assert {'field': 'credential_version', 'old': None, 'new': 1} in key_set.changes
+    assert key_set.event_metadata['validated'] is True
+    assert all(GATEWAY_KEY not in str(e.changes) for e in events)
+
+
 async def test_put_refuses_an_invalid_config_and_saves_nothing(
     org, admin, session_maker
 ):
@@ -216,7 +301,8 @@ async def test_probe_checks_a_config_without_saving_it(
     )
     invalid = await _call(org, 'POST', '/probe', auth=admin, json={'config': {}})
 
-    assert reachable.json() == {'ok': True, 'detail': 'HTTP 200'}
+    # The fake gateway answers 401 without a key, as a real one does.
+    assert reachable.json() == {'ok': True, 'detail': 'HTTP 401'}
     assert unreachable.json() == {'ok': False, 'detail': 'unreachable'}
     assert invalid.status_code == 422
     assert _stored(session_maker, org.id) is None
@@ -281,16 +367,63 @@ async def test_a_key_needs_a_gateway_first(org, admin, session_maker):
         ('  ', ['alias-a'], 'the key is empty'),
         (GATEWAY_KEY, ['alias-z'], 'models has aliases not in the org catalog'),
         (GATEWAY_KEY, [], 'models is empty'),
+        ('sk-line\nbreak', ['alias-a'], 'cannot be sent in an HTTP header'),
+        ('sk-zero\u200bwidth', ['alias-a'], 'cannot be sent in an HTTP header'),
+        ('sk-accent-\u00e9', ['alias-a'], 'cannot be sent in an HTTP header'),
     ],
-    ids=['empty-key', 'unknown-alias', 'no-models'],
+    ids=[
+        'empty-key',
+        'unknown-alias',
+        'no-models',
+        'line-break',
+        'zero-width-space',
+        'accented-letter',
+    ],
 )
 async def test_an_invalid_key_request_is_refused_before_the_gateway_is_called(
-    configured, admin, session_maker, key, models, detail
+    configured, admin, session_maker, gateway_keys_seen, key, models, detail
 ):
     response = await _set_key(configured, admin, key=key, models=models)
     assert response.status_code == 422
     assert detail in response.json()['detail']
+    assert gateway_keys_seen == []
     assert _credentials(session_maker, configured.id) == []
+
+
+@pytest.mark.parametrize('member_status', ['invited', 'inactive'])
+async def test_a_key_for_a_member_who_is_not_active_never_reaches_the_gateway(
+    configured, admin, session_maker, gateway_keys_seen, member_status
+):
+    with session_maker() as s:
+        s.execute(
+            update(OrgMember)
+            .where(OrgMember.user_id == configured.member)
+            .values(status=member_status)
+        )
+        s.commit()
+    response = await _set_key(configured, admin)
+    assert response.status_code == 422
+    assert response.json()['detail'] == (
+        f'user {configured.member} is not an active member of org {configured.id}'
+    )
+    assert gateway_keys_seen == []
+    assert _credentials(session_maker, configured.id) == []
+
+
+async def test_a_key_is_saved_unvalidated_when_models_needs_no_key(
+    org, admin, open_models_gateway, gateway_keys_seen
+):
+    saved = await _call(
+        org,
+        'PUT',
+        auth=admin,
+        json={'config': _config(open_models_gateway), 'enabled': True},
+    )
+    assert saved.status_code == 200, saved.text
+    response = await _set_key(org, admin, key='total-garbage')
+    assert response.status_code == 200, response.text
+    assert response.json()['last_validated_at'] is None
+    assert gateway_keys_seen == ['total-garbage']
 
 
 async def test_a_key_for_a_non_member_is_refused_before_it_reaches_the_gateway(
@@ -419,17 +552,26 @@ async def test_with_the_flag_off_every_route_is_404_even_for_a_signed_in_admin(
 
 
 @pytest.mark.parametrize(('method', 'path', 'body'), ROUTES)
-async def test_every_route_refuses_a_sandbox_session_key(
-    configured, method, path, body
+@pytest.mark.parametrize('header', ['Authorization', 'X-Session-API-Key'])
+async def test_every_route_refuses_a_sandbox_agent_token_at_org_admin_level(
+    configured, session_maker, method, path, body, header
 ):
-    response = await _call(
-        configured,
-        method,
-        path.format(member=configured.member),
-        headers={'X-Session-API-Key': 'sandbox-session-key-0123'},
-        json=body,
-    )
-    assert response.status_code == 401
+    """The OPENHANDS_API_KEY of an admin's sandbox started at the org_admin level."""
+    org = configured
+    before = _stored(session_maker, org.id).updated_at
+    with running_sandbox(org, 'org_admin') as token:
+        value = f'Bearer {token}' if header == 'Authorization' else token
+        response = await _call(
+            org,
+            method,
+            path.format(member=org.member),
+            headers={header: value},
+            json=body,
+        )
+    assert response.status_code == 403, response.text
+    assert 'sandbox credentials are refused' in response.json()['detail']
+    assert _stored(session_maker, org.id).updated_at == before
+    assert _credentials(session_maker, org.id) == []
 
 
 async def test_an_admins_org_admin_key_administers(configured):

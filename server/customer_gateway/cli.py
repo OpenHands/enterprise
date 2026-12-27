@@ -5,7 +5,7 @@ CUSTOMER_GATEWAY_ENABLED) is the supported path. This CLI calls the same service
 (server.llm_gateway.admin_service) and is kept for operators. Keys are read from
 stdin, never argv.
 
-  python -m server.customer_gateway.cli set-org --org ORG --profile-file F [--disable]
+  python -m server.customer_gateway.cli set-org --org ORG --profile-file F [--disable] [--remove-member-keys]
   python -m server.customer_gateway.cli set-key --org ORG --user USER --models a,b  < key
   python -m server.customer_gateway.cli disable|enable --org ORG --user USER
   python -m server.customer_gateway.cli status --org ORG
@@ -14,7 +14,9 @@ stdin, never argv.
 name). It may name an optional "default_alias" (one of its "models" keys) for
 member launches that select no model; members still need a key granting that alias.
 A new gateway gets a generated gateway_id; an existing one keeps its id, because
-changing it ends running conversations.
+changing it ends running conversations. --gateway-id is still accepted for one
+release and ignored, so documented commands keep working. Changing the gateway's
+scheme, host or port removes every member's key and needs --remove-member-keys.
 """
 
 import argparse
@@ -33,6 +35,10 @@ NOTICE = (
     '/api/organizations/{org_id}/llm-gateway, is the supported way to manage the '
     'gateway. This CLI calls the same service.'
 )
+GATEWAY_ID_IGNORED = (
+    'Notice: --gateway-id is ignored and will be removed. A new gateway gets a '
+    'generated id; an existing one keeps its id.'
+)
 
 
 def _actor() -> str:
@@ -48,6 +54,9 @@ async def main(argv: list[str]) -> int:
     o.add_argument('--org', type=UUID, required=True)
     o.add_argument('--profile-file', required=True)
     o.add_argument('--disable', action='store_true')
+    o.add_argument('--remove-member-keys', action='store_true')
+    # Deprecated: ignored, kept so commands in the published docs still run.
+    o.add_argument('--gateway-id', help=argparse.SUPPRESS)
     k = sub.add_parser('set-key')
     k.add_argument('--org', type=UUID, required=True)
     k.add_argument('--user', type=UUID, required=True)
@@ -62,6 +71,8 @@ async def main(argv: list[str]) -> int:
     print(NOTICE, file=sys.stderr)
     try:
         if a.cmd == 'set-org':
+            if a.gateway_id is not None:
+                print(GATEWAY_ID_IGNORED, file=sys.stderr)
             with open(a.profile_file) as f:
                 raw = json.load(f)
             gateway_id = await admin_service.set_org_gateway(
@@ -70,6 +81,7 @@ async def main(argv: list[str]) -> int:
                 enabled=not a.disable,
                 actor=_actor(),
                 check_with_gateway=False,
+                remove_member_keys=a.remove_member_keys,
             )
             print(
                 json.dumps(

@@ -82,6 +82,8 @@ TARGET_ORG_INVITATION = 'org_invitation'
 CATEGORY_ORGANIZATION = 'organization'
 TARGET_ORG = 'org'
 TARGET_ORG_GIT_CLAIM = 'org_git_claim'
+TARGET_LLM_GATEWAY = 'llm_gateway'
+TARGET_LLM_GATEWAY_MEMBER_KEY = 'llm_gateway_member_key'
 CATEGORY_BUDGET = 'budget'
 TARGET_ORG_BUDGET = 'org_budget'
 TARGET_ORG_BUDGET_OVERRIDE = 'org_budget_override'
@@ -145,6 +147,8 @@ ORG_UPDATED = 'org.updated'
 ORG_DELETED = 'org.deleted'
 ORG_GIT_CLAIM_ADDED = 'org.git_claim.added'
 ORG_GIT_CLAIM_REMOVED = 'org.git_claim.removed'
+ORG_LLM_GATEWAY_UPDATED = 'org.llm_gateway.updated'
+ORG_LLM_GATEWAY_MEMBER_KEY_SET = 'org.llm_gateway.member_key.set'
 
 ORG_BUDGET_UPDATED = 'org.budget.updated'
 ORG_BUDGET_OVERRIDE_SET = 'org.budget.override.set'
@@ -224,6 +228,21 @@ _VALUE_FIELDS: dict[str, frozenset[str]] = {
     ),
     TARGET_ORG_MEMBER: frozenset({'role', 'status'}),
     TARGET_ORG_INVITATION: frozenset({'role'}),
+    # The gateway config has no secret fields; member keys are never in an event.
+    TARGET_LLM_GATEWAY: frozenset(
+        {
+            'base_url',
+            'enabled',
+            'models',
+            'protocol',
+            'credential_header',
+            'capabilities',
+            'default_alias',
+        }
+    ),
+    TARGET_LLM_GATEWAY_MEMBER_KEY: frozenset(
+        {'credential_version', 'allowed_models', 'enabled'}
+    ),
     TARGET_ORG: frozenset(
         {
             'name',

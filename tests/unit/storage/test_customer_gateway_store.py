@@ -17,6 +17,7 @@ from storage.customer_gateway import CustomerGatewayMemberCredential
 from storage.customer_gateway_store import (
     CustomerGatewayDenied,
     CustomerGatewayStore,
+    MemberKeysAtRisk,
     OrgGateway,
 )
 from storage.encrypt_utils import decrypt_value
@@ -452,3 +453,80 @@ async def test_reads_a_row_as_migration_242_leaves_it(store, session_maker):
     await store.set_org_gateway(ORG_ID, 'gw-legacy', PROFILE, False, 'op')
     assert await store.get_enabled_org_gateway(ORG_ID) is None
     assert (await store.get_org_gateway(ORG_ID)).gateway_id == 'gw-legacy'
+
+
+@pytest.mark.parametrize('member_status', ['invited', 'inactive'])
+async def test_a_key_needs_an_active_membership(store, session_maker, member_status):
+    """The relay refuses such a member; saving a key for them is refused too."""
+    with session_maker() as s:
+        s.execute(
+            text('update org_member set status=:st where user_id=:u'),
+            {'st': member_status, 'u': SUSAN},
+        )
+        s.commit()
+    with pytest.raises(CustomerGatewayDenied, match='membership_inactive'):
+        await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
+
+
+MOVED = {**PROFILE, 'base_url': 'https://other.customer.example/v1'}
+
+
+async def test_moving_the_gateway_host_needs_consent_and_removes_every_key(
+    store, session_maker
+):
+    await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
+    await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
+    await store.set_member_credential(ORG_ID, DAVID, KEY_D, ['deepseek'], 'op')
+
+    with pytest.raises(MemberKeysAtRisk) as exc:
+        await store.set_org_gateway(ORG_ID, 'gw', MOVED, True, 'op')
+    assert exc.value.count == 2
+    assert (await store.resolve(ORG_ID, SUSAN, 1)).upstream_key == KEY_1
+    stored = await store.get_enabled_org_gateway(ORG_ID)
+    assert stored.config['base_url'] == PROFILE['base_url']
+
+    await store.set_org_gateway(
+        ORG_ID, 'gw', MOVED, True, 'op', remove_member_keys=True
+    )
+    with pytest.raises(CustomerGatewayDenied, match='no_credential'):
+        await store.resolve(ORG_ID, SUSAN, 1)
+    assert await store.masked_status(ORG_ID) == []
+
+
+@pytest.mark.parametrize(
+    'base_url',
+    [
+        'https://gw.customer.example/v2',
+        'https://gw.customer.example:443/v1',
+        'https://GW.customer.example/v1',
+    ],
+    ids=['path', 'default-port', 'host-case'],
+)
+async def test_the_same_origin_keeps_the_keys(store, base_url):
+    await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
+    await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
+    await store.set_org_gateway(
+        ORG_ID, 'gw', {**PROFILE, 'base_url': base_url}, True, 'op'
+    )
+    assert (await store.resolve(ORG_ID, SUSAN, 1)).upstream_key == KEY_1
+
+
+async def test_a_key_entered_for_the_old_host_is_refused_after_a_move(store):
+    """The admin API checks a key against the gateway, then saves it. If the host
+    moved in between, the key must not be saved for the new host."""
+    await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
+    await store.set_org_gateway(ORG_ID, 'gw', MOVED, True, 'op')
+    with pytest.raises(CustomerGatewayDenied, match='gateway_changed'):
+        await store.set_member_credential(
+            ORG_ID,
+            SUSAN,
+            KEY_1,
+            ['deepseek'],
+            'op',
+            gateway_base_url=PROFILE['base_url'],
+        )
+    assert await store.masked_status(ORG_ID) == []
+    await store.set_member_credential(
+        ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op', gateway_base_url=MOVED['base_url']
+    )
+    assert (await store.resolve(ORG_ID, SUSAN, 1)).upstream_key == KEY_1

@@ -100,20 +100,50 @@ async def test_set_org_keeps_an_existing_gateway_id(
     assert stored.gateway_id == first['gateway_id']
 
 
-async def test_set_org_no_longer_takes_a_gateway_id(gateway_org, config_file):
-    with pytest.raises(SystemExit) as exc:
-        await cli.main(
-            [
-                'set-org',
-                '--org',
-                str(gateway_org.id),
-                '--gateway-id',
-                'cli-typed-id',
-                '--profile-file',
-                config_file,
-            ]
-        )
-    assert exc.value.code == 2
+async def test_set_org_still_accepts_a_gateway_id_and_ignores_it(
+    gateway_org, config_file, session_maker, capsys
+):
+    """The published docs, rollback steps included, still pass --gateway-id."""
+    argv = ['set-org', '--org', str(gateway_org.id), '--profile-file', config_file]
+    assert await cli.main([*argv, '--gateway-id', 'cli-typed-id']) == 0
+    out, err = capsys.readouterr()
+    assert cli.GATEWAY_ID_IGNORED in err
+    saved = json.loads(out)
+    assert saved['gateway_id'].startswith('gw-')
+    with session_maker() as s:
+        stored = s.execute(select(StoredGatewayConfig)).scalar_one()
+    assert stored.gateway_id == saved['gateway_id']
+
+
+async def test_set_org_needs_a_flag_to_move_keys_to_another_host(
+    run, gateway_org, config_file, tmp_path, session_maker, capsys
+):
+    org, member = str(gateway_org.id), str(gateway_org.member)
+    await run('set-org', '--org', org, '--profile-file', config_file)
+    await run(
+        'set-key',
+        '--org',
+        org,
+        '--user',
+        member,
+        '--models',
+        'alias-a',
+        stdin='sk-member-0123456789\n',
+    )
+    moved = tmp_path / 'moved.json'
+    moved.write_text(
+        json.dumps({**GATEWAY_CONFIG, 'base_url': 'https://other.example/v1'})
+    )
+
+    with pytest.raises(SystemExit, match='removes the 1 member keys'):
+        await cli.main(['set-org', '--org', org, '--profile-file', str(moved)])
+    assert _credential(session_maker, gateway_org.id, gateway_org.member)
+    capsys.readouterr()  # the refused run's notice
+
+    await run(
+        'set-org', '--org', org, '--profile-file', str(moved), '--remove-member-keys'
+    )
+    assert _credential(session_maker, gateway_org.id, gateway_org.member) is None
 
 
 async def test_refused_key_exits_with_the_reason_and_saves_nothing(
