@@ -41,8 +41,12 @@ def test_run_budget_maintenance_sets_immediate_task_delay() -> None:
 async def test_run_drains_only_budget_tasks() -> None:
     drain = AsyncMock(return_value=0)
     drain_everything = AsyncMock()
+    sweep = AsyncMock()
 
     with (
+        patch.object(
+            run_budget_maintenance, 'flag_exhausted_personal_workspaces', sweep
+        ),
         patch.object(run_budget_maintenance, 'enqueue_budget_tasks', return_value=1),
         patch.object(run_budget_maintenance.run_maintenance_tasks, 'run_tasks', drain),
         patch.object(
@@ -53,6 +57,7 @@ async def test_run_drains_only_budget_tasks() -> None:
 
     drain.assert_awaited_once_with(BUDGET_PROCESSOR_TYPE)
     drain_everything.assert_not_awaited()
+    sweep.assert_awaited_once_with()
 
 
 async def test_run_exits_nonzero_when_a_budget_task_fails() -> None:
