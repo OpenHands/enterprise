@@ -359,6 +359,55 @@ async def test_api_failure_is_isolated(info, live, monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+async def test_burst_waits_within_limit_and_coalesces_duplicates(
+    info, live, monkeypatch
+):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    seen = []
+
+    async def lookup(item, owner):
+        seen.append(item.sandbox_id)
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(visibility, '_record', lookup)
+    monkeypatch.setattr(visibility, '_slots', asyncio.Semaphore(1))
+    monkeypatch.setattr(visibility, '_MAX_PENDING', 3)
+    items = [info.model_copy(update={'sandbox_id': str(i)}) for i in range(4)]
+    first = asyncio.create_task(visibility.record(items[0]))
+    await asyncio.wait_for(started.wait(), 1)
+    waiting = asyncio.create_task(visibility.record(items[1]))
+    cancelled = asyncio.create_task(visibility.record(items[2]))
+    await asyncio.sleep(0)
+    assert seen == ['0']
+    assert visibility._active == {'0', '1', '2'}
+    await visibility.record(items[3])
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    assert visibility._active == {'0', '1'}
+    await visibility.record(items[1])
+    release.set()
+    await asyncio.gather(first, waiting)
+    await visibility.record(items[3])
+    assert seen == ['0', '1', '3']
+    assert not visibility._active
+
+
+@pytest.mark.asyncio
+async def test_waiting_counts_towards_deadline(info, live, monkeypatch):
+    lookup = AsyncMock()
+    timeout = asyncio.timeout
+    monkeypatch.setattr(visibility, '_record', lookup)
+    monkeypatch.setattr(visibility, '_slots', asyncio.Semaphore(0))
+    monkeypatch.setattr(asyncio, 'timeout', lambda _: timeout(0))
+    await visibility.record(info)
+    lookup.assert_not_awaited()
+    assert not visibility._active
+
+
+@pytest.mark.asyncio
 async def test_cancellation_releases_slot(info, live, monkeypatch):
     monkeypatch.setattr(
         visibility, '_record', AsyncMock(side_effect=asyncio.CancelledError)

@@ -35,6 +35,8 @@ from server.services.secret_lookup_service import (
 
 _logger = logging.getLogger(__name__)
 _SIGNING_KEY = 'WORKSPACE_GIT_VISIBILITY_SIGNING_KEY'
+_slots = asyncio.Semaphore(8)
+_MAX_PENDING = 256
 _active: set[str] = set()
 _WRITE = """
 import os, secrets, sys
@@ -233,12 +235,12 @@ async def record(info: AppConversationInfo) -> None:
         or not owner
         or info.parent_conversation_id
         or info.sandbox_id in _active
-        or len(_active) >= 8
+        or len(_active) >= _MAX_PENDING
     ):
         return
     _active.add(info.sandbox_id)
     try:
-        async with asyncio.timeout(12):
+        async with asyncio.timeout(12), _slots:
             await _record(info, owner)
     except Exception as exc:
         _logger.warning('workspace_git_visibility_failed type=%s', type(exc).__name__)
