@@ -239,9 +239,10 @@ class RemoteSandboxService(SandboxService):
                     exposed_urls.append(
                         ExposedUrl(name=AGENT_SERVER, url=url, port=AGENT_SERVER_PORT)
                     )
+                    folder = quote(runtime['working_dir'], safe='')
                     vscode_url = (
                         _build_service_url(url, 'vscode', runtime_id)
-                        + f'?tkn={session_api_key}&folder=%2Fworkspace%2Fproject'
+                        + f'?tkn={session_api_key}&folder={folder}'
                     )
                     exposed_urls.append(
                         ExposedUrl(name=VSCODE, url=vscode_url, port=VSCODE_PORT)

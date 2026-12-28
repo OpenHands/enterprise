@@ -12,6 +12,8 @@ export type AgentKind = "openhands" | "acp";
  */
 export interface ConversationTags {
   acpserver?: string;
+  /** Working directory the sandbox actually created for the conversation. */
+  archiveworkspacepath?: string;
   [key: string]: string | undefined;
 }
 

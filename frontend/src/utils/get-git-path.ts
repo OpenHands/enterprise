@@ -10,17 +10,24 @@
  * @param conversationId The conversation ID
  * @param selectedRepository The selected repository (e.g., "OpenHands/OpenHands", "owner/repo", or "group/subgroup/repo")
  * @param useSandboxGrouping Whether sandbox grouping is enabled (strategy != NO_GROUPING)
+ * @param workspaceDir The working directory the backend pinned for the conversation
+ *   (the ``archiveworkspacepath`` tag). It already includes the grouping
+ *   subdirectory and, unlike the legacy default, follows wherever the sandbox put
+ *   the workspace. Conversations started before it was pinned fall back to
+ *   /workspace/project.
  * @returns The git path to use
  */
 export function getGitPath(
   conversationId: string,
   selectedRepository: string | null | undefined,
   useSandboxGrouping: boolean = false,
+  workspaceDir?: string | null,
 ): string {
   // Base path depends on sandbox grouping strategy
-  const basePath = useSandboxGrouping
+  const legacyBasePath = useSandboxGrouping
     ? `/workspace/project/${conversationId}`
     : "/workspace/project";
+  const basePath = workspaceDir?.replace(/\/+$/, "") || legacyBasePath;
 
   if (!selectedRepository) {
     return basePath;

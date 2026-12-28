@@ -327,6 +327,7 @@ def create_runtime_data(
     url: str = 'https://sandbox.example.com',
     session_api_key: str = 'test-session-key',
     runtime_id: str = 'runtime-456',
+    working_dir: str = '/workspace/project',
 ) -> dict[str, Any]:
     """Helper function to create runtime data for testing."""
     return {
@@ -335,6 +336,7 @@ def create_runtime_data(
         'url': url,
         'session_api_key': session_api_key,
         'runtime_id': runtime_id,
+        'working_dir': working_dir,
     }
 
 
@@ -708,6 +710,24 @@ class TestSandboxInfoConversion:
         assert VSCODE in url_names
         assert WORKER_1 in url_names
         assert WORKER_2 in url_names
+
+    @pytest.mark.parametrize(
+        ('working_dir', 'encoded'),
+        [
+            ('/workspace/project', '%2Fworkspace%2Fproject'),
+            ('/home/openhands/project', '%2Fhome%2Fopenhands%2Fproject'),
+        ],
+    )
+    def test_vscode_url_opens_the_runtimes_own_working_dir(
+        self, remote_sandbox_service, working_dir, encoded
+    ):
+        sandbox_info = remote_sandbox_service._to_sandbox_info(
+            create_stored_sandbox(),
+            create_runtime_data(status='running', working_dir=working_dir),
+        )
+
+        vscode = next(u for u in sandbox_info.exposed_urls if u.name == VSCODE)
+        assert vscode.url.endswith(f'?tkn=test-session-key&folder={encoded}')
 
     @pytest.mark.asyncio
     async def test_to_sandbox_info_with_starting_runtime(self, remote_sandbox_service):
