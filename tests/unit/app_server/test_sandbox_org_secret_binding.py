@@ -473,6 +473,7 @@ async def resolver_sandbox_factory(async_session_maker, monkeypatch):
                     'url': 'https://runtime.invalid',
                     'session_api_key': 'fake-session',
                     'runtime_id': 'fake-runtime',
+                    'working_dir': '/home/openhands/project',
                 }
                 client.request.return_value = response
                 service = RemoteSandboxService(

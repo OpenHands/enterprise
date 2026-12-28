@@ -62,6 +62,7 @@ async def quota_service(async_session_maker):
                     'runtime_id': f'rt-{sandbox_id}',
                     'status': 'running',
                     'session_api_key': 'new-key',
+                    'working_dir': '/home/openhands/project',
                 },
             )
         raise AssertionError(f'Unexpected request: {request.method} {path}')
@@ -116,6 +117,7 @@ async def seed(service, runtimes, target_owner='owner', target_status='paused'):
                 'runtime_id': f'rt-{sandbox_id}',
                 'status': target_status if sandbox_id == 'target' else 'running',
                 'session_api_key': 'original-key',
+                'working_dir': '/home/openhands/project',
             }
     await service.db_session.flush()
 

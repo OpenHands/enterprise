@@ -90,6 +90,7 @@ async def sandbox_quota(app_db_session, async_session_maker, create_user, monkey
                 'url': 'https://sandbox.example.com',
                 'session_api_key': 'key',
                 'runtime_id': 'runtime-1',
+                'working_dir': '/home/openhands/project',
             }
             response.raise_for_status = MagicMock()
             service._send_runtime_api_request = AsyncMock(return_value=response)
@@ -177,6 +178,7 @@ async def test_wait_timeout_refunds_and_running_keeps_reservation(
             'url': 'https://sandbox.example.com',
             'session_api_key': 'key',
             'runtime_id': 'runtime-1',
+            'working_dir': '/home/openhands/project',
         }
         response.raise_for_status = MagicMock()
         service._send_runtime_api_request = AsyncMock(return_value=response)

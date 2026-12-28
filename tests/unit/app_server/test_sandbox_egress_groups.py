@@ -234,6 +234,7 @@ def _runtime(**fields) -> dict[str, Any]:
         'status': 'starting',
         'url': 'https://rt-1.example.com',
         'session_api_key': 'key',
+        'working_dir': '/home/openhands/project',
         **fields,
     }
 
