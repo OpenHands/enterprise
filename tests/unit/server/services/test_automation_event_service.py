@@ -2373,3 +2373,341 @@ class TestResolveDefaultOrgFallback:
             assert context is not None
             assert context.org_id == org.id
             assert context.git_org == 'Fabrikam'
+
+
+SELF_HOSTED = patch('integrations.resolver_org_router.DEPLOYMENT_MODE', 'self_hosted')
+
+
+class TestForwardEventWithoutClaims:
+    """A self-hosted install sends a Git event to every org with an automation
+    on the source instead of the org that claimed the Git organization."""
+
+    FIRST_ORG = uuid.UUID('12345678-1234-5678-1234-567812345678')
+    SECOND_ORG = uuid.UUID('87654321-4321-8765-4321-876543218765')
+
+    @staticmethod
+    def _metadata(org_ids: list[uuid.UUID] | None):
+        from server.services.automation_event_service import (
+            EventDetectionRule,
+            RequestedEventTypesCacheEntry,
+        )
+
+        return RequestedEventTypesCacheEntry(
+            event_types={'pull_request'},
+            event_detection_rules=[
+                EventDetectionRule(
+                    event_type='pull_request', jmespath="action == 'opened'"
+                )
+            ],
+            loaded_at=0,
+            org_ids=org_ids,
+        )
+
+    async def _forward(
+        self,
+        mock_token_manager,
+        provider,
+        payload,
+        metadata,
+        *,
+        claimed_org=None,
+        send_side_effect=None,
+        unusable_orgs=(),
+    ):
+        """Forward one event; returns (sends, claim lookups)."""
+        from server.auth.org_access import OrgNotUsableError
+        from server.services.automation_event_service import AutomationEventService
+
+        async def assert_usable(org_id, **kwargs):
+            if org_id in unusable_orgs:
+                raise OrgNotUsableError('Organization is suspended')
+
+        mock_redis = AsyncMock()
+        mock_redis.get = AsyncMock(return_value=None)
+        mock_redis.setex = AsyncMock()
+
+        with (
+            patch.object(
+                AutomationEventService,
+                '_get_requested_event_metadata',
+                new_callable=AsyncMock,
+                return_value=metadata,
+            ),
+            patch(
+                'server.services.automation_event_service.resolve_org_for_repo',
+                new_callable=AsyncMock,
+                return_value=claimed_org,
+            ) as mock_resolver,
+            patch(
+                'server.services.automation_event_service.'
+                'assert_org_usable_for_product',
+                side_effect=assert_usable,
+            ),
+            patch(REDIS_PATCH, return_value=mock_redis),
+            patch.object(
+                AutomationEventService,
+                '_send_to_automation_service',
+                new_callable=AsyncMock,
+                side_effect=send_side_effect,
+            ) as mock_send,
+        ):
+            service = AutomationEventService(mock_token_manager)
+            await service.forward_event(
+                provider=provider,
+                payload=payload,
+                installation_id=99999,
+                delivery_id='delivery-1',
+            )
+        return mock_send, mock_resolver
+
+    @pytest.mark.asyncio
+    async def test_event_reaches_every_org_with_an_automation_and_no_claim(
+        self, mock_token_manager, github_org_payload
+    ):
+        """
+        GIVEN: A self-hosted install where two orgs have a GitHub automation
+               and nobody claimed the Git organization
+        WHEN: A GitHub event is forwarded
+        THEN: Both orgs receive it, each under its own org id, and the claim
+              is not looked up
+        """
+        with SELF_HOSTED:
+            mock_send, mock_resolver = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+            )
+
+        mock_resolver.assert_not_awaited()
+        assert [call.args[1] for call in mock_send.call_args_list] == [
+            self.FIRST_ORG,
+            self.SECOND_ORG,
+        ]
+        assert [call.args[2]['organization'] for call in mock_send.call_args_list] == [
+            {'git_org': 'test-org', 'openhands_org_id': str(self.FIRST_ORG)},
+            {'git_org': 'test-org', 'openhands_org_id': str(self.SECOND_ORG)},
+        ]
+        # The same delivery id for each org: a redelivery is dropped per org.
+        assert [call.kwargs for call in mock_send.call_args_list] == [
+            {'delivery_id': 'delivery-1'},
+            {'delivery_id': 'delivery-1'},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_existing_claim_does_not_keep_the_event_from_other_orgs(
+        self, mock_token_manager, github_org_payload
+    ):
+        """An install upgraded with a claim in place: the claiming org and any
+        other org with an automation both receive the event."""
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+                claimed_org=self.FIRST_ORG,
+            )
+
+        assert [call.args[1] for call in mock_send.call_args_list] == [
+            self.FIRST_ORG,
+            self.SECOND_ORG,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_sent_when_no_org_has_an_automation(
+        self, mock_token_manager, github_org_payload
+    ):
+        with SELF_HOSTED:
+            mock_send, mock_resolver = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([]),
+                claimed_org=self.FIRST_ORG,
+            )
+
+        mock_send.assert_not_awaited()
+        mock_resolver.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('unknown', ['no_metadata', 'no_org_ids'])
+    async def test_falls_back_to_the_claim_when_the_orgs_are_not_reported(
+        self, mock_token_manager, github_org_payload, unknown
+    ):
+        """An automation service that predates the org list, or cannot be
+        reached, leaves routing as it was before."""
+        metadata = None if unknown == 'no_metadata' else self._metadata(None)
+        with SELF_HOSTED:
+            mock_send, mock_resolver = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                metadata,
+                claimed_org=self.FIRST_ORG,
+            )
+
+        mock_resolver.assert_awaited_once()
+        mock_send.assert_awaited_once()
+        assert mock_send.call_args.args[1] == self.FIRST_ORG
+
+    @pytest.mark.asyncio
+    async def test_a_suspended_org_does_not_receive_the_event(
+        self, mock_token_manager, github_org_payload
+    ):
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+                unusable_orgs={self.FIRST_ORG},
+            )
+
+        assert [call.args[1] for call in mock_send.call_args_list] == [self.SECOND_ORG]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_delivery_to_one_org_does_not_stop_the_others(
+        self, mock_token_manager, github_org_payload
+    ):
+        import aiohttp
+
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+                send_side_effect=[aiohttp.ClientError('boom'), None],
+            )
+
+        assert [call.args[1] for call in mock_send.call_args_list] == [
+            self.FIRST_ORG,
+            self.SECOND_ORG,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('provider', 'payload_fixture', 'git_org'),
+        [
+            (ProviderType.BITBUCKET_DATA_CENTER, 'bitbucket_dc_pr_payload', 'PROJ'),
+            (ProviderType.AZURE_DEVOPS, 'azure_devops_pr_payload', 'Fabrikam'),
+        ],
+    )
+    async def test_bitbucket_dc_and_azure_devops_events_fan_out_too(
+        self, mock_token_manager, request, provider, payload_fixture, git_org
+    ):
+        from server.services.automation_event_service import AutomationEventService
+
+        payload = request.getfixturevalue(payload_fixture)
+        with (
+            SELF_HOSTED,
+            patch.object(
+                AutomationEventService,
+                '_should_forward_source_event',
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+        ):
+            mock_send, mock_resolver = await self._forward(
+                mock_token_manager,
+                provider,
+                payload,
+                self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+            )
+
+        mock_resolver.assert_not_awaited()
+        assert [
+            (call.args[0], call.args[1], call.args[2]['organization']['git_org'])
+            for call in mock_send.call_args_list
+        ] == [
+            (provider, self.FIRST_ORG, git_org),
+            (provider, self.SECOND_ORG, git_org),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_cloud_still_routes_by_claim(
+        self, mock_token_manager, github_org_payload
+    ):
+        """On OpenHands Cloud the reported orgs are not used: only the org
+        that claimed the Git organization receives the event."""
+        mock_send, mock_resolver = await self._forward(
+            mock_token_manager,
+            ProviderType.GITHUB,
+            github_org_payload,
+            self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+            claimed_org=self.SECOND_ORG,
+        )
+
+        mock_resolver.assert_awaited_once()
+        assert [call.args[1] for call in mock_send.call_args_list] == [self.SECOND_ORG]
+
+    @staticmethod
+    async def _fetch(mock_token_manager, response_body: dict):
+        """Fetch github metadata; returns (metadata, session.get call)."""
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.json = AsyncMock(return_value=response_body)
+        mock_get_context = MagicMock()
+        mock_get_context.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_get_context.__aexit__ = AsyncMock(return_value=None)
+        mock_session_instance = MagicMock()
+        mock_session_instance.get = MagicMock(return_value=mock_get_context)
+        mock_session_context = MagicMock()
+        mock_session_context.__aenter__ = AsyncMock(return_value=mock_session_instance)
+        mock_session_context.__aexit__ = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                'server.services.automation_event_service.AUTOMATION_SERVICE_URL',
+                'https://automation.example.com',
+            ),
+            patch(
+                'server.services.automation_event_service.aiohttp.ClientSession',
+                return_value=mock_session_context,
+            ),
+        ):
+            service = create_service(mock_token_manager)
+            metadata = await service._fetch_requested_event_metadata('github')
+        return metadata, mock_session_instance.get.call_args
+
+    GITHUB_METADATA = {
+        'source': 'github',
+        'event_types': ['pull_request'],
+        'event_detection_rules': [
+            {'event_type': 'pull_request', 'jmespath': 'pull_request != null'}
+        ],
+    }
+
+    @pytest.mark.asyncio
+    async def test_self_hosted_asks_which_orgs_have_an_automation(
+        self, mock_token_manager
+    ):
+        with SELF_HOSTED:
+            metadata, get_call = await self._fetch(
+                mock_token_manager,
+                {**self.GITHUB_METADATA, 'org_ids': [str(self.FIRST_ORG)]},
+            )
+
+        assert get_call.kwargs['params'] == {'include_org_ids': 'true'}
+        assert metadata.org_ids == [self.FIRST_ORG]
+
+    @pytest.mark.asyncio
+    async def test_an_older_automation_service_reports_no_orgs(
+        self, mock_token_manager
+    ):
+        """`org_ids` missing or null is "not reported", which is not the same
+        as "no org has an automation"."""
+        with SELF_HOSTED:
+            metadata, _ = await self._fetch(
+                mock_token_manager, {**self.GITHUB_METADATA, 'org_ids': None}
+            )
+
+        assert metadata.org_ids is None
+
+    @pytest.mark.asyncio
+    async def test_cloud_does_not_ask_for_the_orgs(self, mock_token_manager):
+        metadata, get_call = await self._fetch(mock_token_manager, self.GITHUB_METADATA)
+
+        assert get_call.kwargs['params'] is None
+        assert metadata.org_ids is None

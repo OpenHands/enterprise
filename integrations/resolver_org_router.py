@@ -2,15 +2,151 @@
 
 This module provides a reusable utility for routing resolver conversations
 (GitHub, GitLab, Bitbucket, Slack, etc.) to the correct OpenHands organization
-workspace based on claimed Git organizations.
+workspace.
+
+On OpenHands Cloud the workspace is the one that claimed the repository's Git
+organization. A self-hosted install is one company, so claims are not used
+there: the conversation goes to the organization the person last worked in.
 """
 
 from uuid import UUID
 
+from sqlalchemy import select
+
+from openhands.app_server.app_conversation.app_conversation_models import (
+    ConversationTrigger,
+)
+from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
+    StoredConversationMetadata,
+)
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.org_access import OrgNotUsableError, assert_org_usable_for_product
+from server.constants import DEPLOYMENT_MODE
+from storage.database import a_session_maker
+from storage.default_org_service import get_default_org_config
+from storage.org import Org
 from storage.org_git_claim_store import OrgGitClaimStore
 from storage.org_member_store import OrgMemberStore
+from storage.stored_conversation_metadata_saas import StoredConversationMetadataSaas
+
+# Conversations a person starts themselves in the app, as opposed to ones a
+# mention, an automation or an API client starts for them.
+_STARTED_IN_APP_TRIGGERS = (
+    ConversationTrigger.GUI.value,
+    ConversationTrigger.SUGGESTED_TASK.value,
+)
+
+
+def uses_git_org_claims() -> bool:
+    """Whether Git organization claims decide where mentions and Git events go.
+
+    Claims keep a company's repositories apart from personal workspaces on
+    OpenHands Cloud. A self-hosted install is one company, so they are not
+    used there.
+    """
+    return DEPLOYMENT_MODE != 'self_hosted'
+
+
+async def _usable_orgs(user_id: UUID) -> list[Org]:
+    """Organizations the user can start a conversation in."""
+    orgs = [
+        org
+        for member, org in await OrgMemberStore.list_memberships_with_orgs(user_id)
+        if org.status != 'suspended' and member.status != 'inactive'
+    ]
+    team_orgs = [org for org in orgs if org.id != user_id]
+    # A hidden personal workspace cannot be opened in the app, so a mention
+    # should not start work there either.
+    if team_orgs and get_default_org_config().hide_personal_workspaces:
+        return team_orgs
+    return orgs
+
+
+async def _last_org_worked_in(user_id: UUID, org_ids: list[UUID]) -> UUID | None:
+    """The org, among ``org_ids``, of the user's latest conversation started in the app."""
+    async with a_session_maker() as session:
+        result = await session.execute(
+            select(StoredConversationMetadataSaas.org_id)
+            .join(
+                StoredConversationMetadata,
+                StoredConversationMetadata.conversation_id
+                == StoredConversationMetadataSaas.conversation_id,
+            )
+            .where(
+                StoredConversationMetadataSaas.user_id == user_id,
+                StoredConversationMetadataSaas.org_id.in_(org_ids),
+                StoredConversationMetadata.trigger.in_(_STARTED_IN_APP_TRIGGERS),
+            )
+            .order_by(StoredConversationMetadata.created_at.desc().nulls_last())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
+
+async def resolve_org_for_user(keycloak_user_id: str) -> UUID | None:
+    """Determine the org for a self-hosted user's resolver conversation.
+
+    The user's only organization, or, when they belong to several, the one
+    where they last started a conversation in the app. Someone who has not
+    started one yet gets their current organization.
+
+    Returns None on OpenHands Cloud, where the caller's own default applies.
+    """
+    if uses_git_org_claims():
+        return None
+
+    try:
+        user_id = UUID(keycloak_user_id)
+        orgs = await _usable_orgs(user_id)
+        if len(orgs) <= 1:
+            return orgs[0].id if orgs else None
+
+        org_ids = [org.id for org in orgs]
+        org_id = await _last_org_worked_in(user_id, org_ids)
+        if org_id is None:
+            member = await OrgMemberStore.get_org_member_for_current_org(user_id)
+            if member is not None and member.org_id in org_ids:
+                org_id = member.org_id
+        if org_id is None:
+            # The current org is hidden or suspended: prefer the install's
+            # default org, then the first by name, so the choice is stable.
+            org_id = min(orgs, key=lambda org: (not org.is_default, org.name)).id
+
+        logger.info(
+            f'[OrgResolver] Routing conversation to org {org_id} '
+            f'(user {keycloak_user_id} belongs to {len(orgs)} orgs)',
+        )
+        return org_id
+    except Exception:
+        logger.exception(
+            f'[OrgResolver] Error resolving org for user {keycloak_user_id}',
+            stack_info=True,
+        )
+        return None
+
+
+async def org_note_for_reply(keycloak_user_id: str, org_id: UUID | None) -> str:
+    """Words naming the org a resolver conversation was started in.
+
+    Returns e.g. `` in the Platform organization`` to append to the reply when
+    the user belongs to several organizations on a self-hosted install, where
+    nothing else tells them which one was picked. Empty otherwise.
+    """
+    if org_id is None or uses_git_org_claims():
+        return ''
+
+    try:
+        orgs = await _usable_orgs(UUID(keycloak_user_id))
+        if len(orgs) < 2:
+            return ''
+        name = next((org.name for org in orgs if org.id == org_id), None)
+        return f' in the {name} organization' if name else ''
+    except Exception:
+        logger.exception(
+            f'[OrgResolver] Error naming org {org_id} for user {keycloak_user_id}',
+            stack_info=True,
+        )
+        return ''
 
 
 async def resolve_org_for_repo(
@@ -23,6 +159,11 @@ async def resolve_org_for_repo(
     If the repo's git organization is claimed by an OpenHands org, returns the
     claiming org's ID. When keycloak_user_id is provided, also verifies the user
     is a member of that org.
+
+    A self-hosted install does not use claims for a user's conversation; see
+    resolve_org_for_user. Without a user the claim is still read: Git event
+    forwarding falls back to it when the automation service does not report
+    which orgs have automations.
 
     Raises:
         OrgNotUsableError: If the claimed org (or the user's membership) is
@@ -39,6 +180,9 @@ async def resolve_org_for_repo(
         The org_id if the repo's org is claimed (and user is a member when
         keycloak_user_id is provided), else None
     """
+    if keycloak_user_id is not None and not uses_git_org_claims():
+        return await resolve_org_for_user(keycloak_user_id)
+
     git_org = full_repo_name.split('/')[0].lower()
 
     try:

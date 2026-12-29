@@ -77,18 +77,23 @@ function ManageOrg() {
     organization.is_personal !== true &&
     config?.feature_flags?.enable_service_accounts === true &&
     config?.feature_flags?.enable_all_hands_mode === true;
-  // In org-only installs with a single visible org, git claims are not
-  // needed while the server routes unclaimed automation events to the
-  // default org: resolver conversations follow the user's current org.
+  // A self-hosted install does not use git claims: Git events reach every
+  // org with a matching automation, and resolver conversations follow the
+  // org the user last worked in.
+  //
+  // Elsewhere, in org-only installs with a single visible org, git claims
+  // are not needed while the server routes unclaimed automation events to
+  // the default org: resolver conversations follow the user's current org.
   // That fallback depends on the team orgs in the install, not on the orgs
   // this user sees, so the server reports it. The section reappears as
   // soon as a second team org exists, when claims become the routing
   // mechanism again.
   const hideGitConversationRouting =
-    config?.feature_flags?.hide_personal_workspaces === true &&
-    orgsData?.defaultOrgFallbackActive === true &&
-    orgsData?.organizations?.length === 1 &&
-    orgsData.organizations[0]?.is_personal !== true;
+    config?.feature_flags?.deployment_mode === "self_hosted" ||
+    (config?.feature_flags?.hide_personal_workspaces === true &&
+      orgsData?.defaultOrgFallbackActive === true &&
+      orgsData?.organizations?.length === 1 &&
+      orgsData.organizations[0]?.is_personal !== true);
 
   const handleToggleSharedConversationDiscovery = async (value: boolean) => {
     await mutateWithToast(updateSharedConversationDiscovery, value, {

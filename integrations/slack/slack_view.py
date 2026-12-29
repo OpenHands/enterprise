@@ -14,7 +14,11 @@ from slack_sdk.errors import SlackApiError, SlackClientError
 from integrations.mentioned_repositories import MentionedRepositories, join_names
 from integrations.models import Message
 from integrations.resolver_context import ResolverUserContext
-from integrations.resolver_org_router import resolve_org_for_repo
+from integrations.resolver_org_router import (
+    org_note_for_reply,
+    resolve_org_for_repo,
+    resolve_org_for_user,
+)
 from integrations.slack.slack_attachments import collect_message_attachment_content
 from integrations.slack.slack_errors import SlackError, SlackErrorCode
 from integrations.slack.slack_types import (
@@ -593,6 +597,8 @@ class SlackNewConversationView(SlackViewInterface):
     additional_repos: list[Repository] = field(default_factory=list, init=False)
     inaccessible_repos: list[str] = field(default_factory=list, init=False)
     skipped_repos: list[str] = field(default_factory=list, init=False)
+    # Names the conversation's org in the reply when the user belongs to several.
+    org_note: str = field(default='', init=False)
 
     trigger: SlackTrigger | None = field(default=None, kw_only=True)
 
@@ -860,13 +866,16 @@ class SlackNewConversationView(SlackViewInterface):
             repository = await provider_handler.verify_repo_provider(self.selected_repo)
             self._resolved_git_provider = repository.git_provider
 
-        self.resolved_org_id = None
+        keycloak_user_id = self.slack_to_openhands_user.keycloak_user_id
         if self._resolved_git_provider and self.selected_repo:
             self.resolved_org_id = await resolve_org_for_repo(
                 provider=self._resolved_git_provider.value,
                 full_repo_name=self.selected_repo,
-                keycloak_user_id=self.slack_to_openhands_user.keycloak_user_id,
+                keycloak_user_id=keycloak_user_id,
             )
+        else:
+            self.resolved_org_id = await resolve_org_for_user(keycloak_user_id)
+        self.org_note = await org_note_for_reply(keycloak_user_id, self.resolved_org_id)
 
         await self._create_v1_conversation(jinja)
         return self.conversation_id
@@ -1004,7 +1013,7 @@ class SlackNewConversationView(SlackViewInterface):
             prefix += '!'
         else:
             prefix = "I'm on it!"
-        message = f'{prefix} {user_info.slack_display_name} can [track my progress here]({conversation_link}).'
+        message = f'{prefix} {user_info.slack_display_name} can [track my progress here]({conversation_link}){self.org_note}.'
         message += MentionedRepositories(
             inaccessible=self.inaccessible_repos, skipped=self.skipped_repos
         ).notes()

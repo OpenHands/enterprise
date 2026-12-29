@@ -18,7 +18,11 @@ from integrations.jira_dc.jira_dc_v1_callback_processor import JiraDcV1CallbackP
 from integrations.mentioned_repositories import MentionedRepositories, join_names
 from integrations.models import JobContext
 from integrations.resolver_context import ResolverUserContext
-from integrations.resolver_org_router import resolve_org_for_repo
+from integrations.resolver_org_router import (
+    org_note_for_reply,
+    resolve_org_for_repo,
+    resolve_org_for_user,
+)
 from integrations.utils import CONVERSATION_URL
 from openhands.agent_server.models import SendMessageRequest
 from openhands.app_server.app_conversation.additional_repositories import (
@@ -64,6 +68,8 @@ class JiraDcNewConversationView(JiraDcViewInterface):
 
     # Resolved org ID for V1 conversations
     resolved_org_id: UUID | None = None
+    # Names that org in the reply when the user belongs to several.
+    org_note: str = ''
     additional_repos: list[Repository] = field(default_factory=list)
     inaccessible_repos: list[str] = field(default_factory=list)
     skipped_repos: list[str] = field(default_factory=list)
@@ -111,6 +117,9 @@ class JiraDcNewConversationView(JiraDcViewInterface):
 
         # Create V1 conversation
         await self._create_v1_conversation(jinja_env)
+        self.org_note = await org_note_for_reply(
+            self.jira_dc_user.keycloak_user_id, self.resolved_org_id
+        )
         return self.conversation_id
 
     async def _create_v1_conversation(self, jinja_env: Environment):
@@ -205,7 +214,7 @@ class JiraDcNewConversationView(JiraDcViewInterface):
         """Resolve the org ID for V1 conversations."""
         selected_repo = self.selected_repo
         if not selected_repo:
-            return None
+            return await resolve_org_for_user(self.jira_dc_user.keycloak_user_id)
 
         provider_tokens = await self.saas_user_auth.get_provider_tokens()
         if not provider_tokens:
@@ -235,7 +244,7 @@ class JiraDcNewConversationView(JiraDcViewInterface):
             prefix += '!'
         else:
             prefix = "I'm on it!"
-        message = f'{prefix} {self.job_context.display_name} can [track my progress here|{conversation_link}].'
+        message = f'{prefix} {self.job_context.display_name} can [track my progress here|{conversation_link}]{self.org_note}.'
         message += MentionedRepositories(
             inaccessible=self.inaccessible_repos, skipped=self.skipped_repos
         ).notes()
