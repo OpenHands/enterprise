@@ -4999,7 +4999,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         acp_settings = user.agent_settings  # already verified to be ACPAgentSettings
         assert isinstance(acp_settings, ACPAgentSettings)
 
-        # Isolate the CLI data dir onto the durable /workspace tree so the SDK
+        # Isolate the CLI data dir onto the durable workspace tree so the SDK
         # self-resumes the provider session (session/load from base_state.json)
         # across pause/resume — matching the regular-agent lifecycle (#1274).
         # ACP settings carry no LLM: ACP CLIs handle their own LLM calls.

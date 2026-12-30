@@ -195,6 +195,32 @@ class TestGroupedWorkspaceRootResolution:
             == f'/workspace/project/{conv_id.hex}/enterprise/README.md'
         )
 
+    def test_resolve_file_path_remaps_legacy_paths_in_a_home_workspace(self):
+        """Once the sandbox spec's working dir is ``/home/openhands/project``
+        the frontend can still send paths rooted at the old ``/workspace``
+        convention (a conversation that predates the pinned tag); they are
+        re-anchored under the real clone instead of 404-ing."""
+        conv_id = uuid4()
+        ctx = _make_agent_server_context(
+            conv_id,
+            working_dir='/home/openhands/project',
+            selected_repository='OpenHands/enterprise',
+            archive_workspace_path=f'/home/openhands/project/{conv_id.hex}',
+        )
+        clone = f'/home/openhands/project/{conv_id.hex}/enterprise'
+        assert (
+            _resolve_file_path('/workspace/project/enterprise/README.md', ctx)
+            == f'{clone}/README.md'
+        )
+        assert (
+            _resolve_file_path('/home/openhands/project/enterprise/README.md', ctx)
+            == f'{clone}/README.md'
+        )
+        assert (
+            _resolve_file_path('/workspace/project/.agents_tmp/PLAN.md', ctx)
+            == f'{clone}/.agents_tmp/PLAN.md'
+        )
+
     def test_resolve_file_path_remaps_stale_default_with_project_base(self):
         """Same remap as above, but with the production sandbox-spec base
         (``/workspace/project``) rather than ``/workspace``. Without the

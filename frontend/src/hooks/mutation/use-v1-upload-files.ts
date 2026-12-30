@@ -6,6 +6,8 @@ interface V1UploadFilesVariables {
   conversationUrl: string | null | undefined;
   sessionApiKey: string | null | undefined;
   files: File[];
+  /** Directory to upload into; defaults to the legacy /workspace. */
+  workspaceDir?: string | null;
 }
 
 /**
@@ -20,11 +22,12 @@ export const useV1UploadFiles = () =>
     mutationFn: async (
       variables: V1UploadFilesVariables,
     ): Promise<FileUploadSuccessResponse> => {
-      const { conversationUrl, sessionApiKey, files } = variables;
+      const { conversationUrl, sessionApiKey, files, workspaceDir } = variables;
+      const uploadDir = workspaceDir?.replace(/\/+$/, "") || "/workspace";
 
       const uploadPromises = files.map(async (file) => {
         try {
-          const filePath = `/workspace/${file.name}`;
+          const filePath = `${uploadDir}/${file.name}`;
           await V1ConversationService.uploadFile(
             conversationUrl,
             sessionApiKey,
@@ -36,7 +39,7 @@ export const useV1UploadFiles = () =>
           return {
             success: false as const,
             fileName: file.name,
-            filePath: `/workspace/${file.name}`,
+            filePath: `${uploadDir}/${file.name}`,
             error: error instanceof Error ? error.message : "Unknown error",
           };
         }
