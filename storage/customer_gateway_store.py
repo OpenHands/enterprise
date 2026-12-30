@@ -336,14 +336,17 @@ class CustomerGatewayStore:
     async def set_member_enabled(
         org_id: UUID, user_id: UUID, enabled: bool, actor: str
     ) -> int:
-        """Disabling also bumps policy_version so every outstanding inference token dies."""
+        """Disabling bumps policy_version so every outstanding inference token dies.
+
+        Enabling leaves it alone: the disable already revoked the old tokens, and
+        enabling a key that is already on must not end its member's conversations."""
         table = CustomerGatewayMemberCredential
         stmt = (
             update(table)
             .where(table.org_id == org_id, table.user_id == user_id)
             .values(
                 enabled=enabled,
-                policy_version=table.policy_version + 1,
+                policy_version=table.policy_version + (0 if enabled else 1),
                 updated_by=actor,
                 updated_at=func.now(),
             )
@@ -363,6 +366,53 @@ class CustomerGatewayStore:
             policy_version=version,
         )
         return version
+
+    @staticmethod
+    async def delete_member_credential(org_id: UUID, user_id: UUID, actor: str) -> None:
+        """Remove one member's key. The relay finds no credential on the member's next
+        request, so outstanding inference tokens stop working at once."""
+        table = CustomerGatewayMemberCredential
+        stmt = (
+            delete(table)
+            .where(table.org_id == org_id, table.user_id == user_id)
+            .returning(table.fingerprint)
+        )
+        async with a_session_maker() as session:
+            removed = (await session.execute(stmt)).scalar_one_or_none()
+            await session.commit()
+        if removed is None:
+            raise CustomerGatewayDenied('no_credential')
+        _audit(
+            'member_credential_removed',
+            actor,
+            org_id=org_id,
+            user_id=user_id,
+            fingerprint=removed,
+        )
+
+    @staticmethod
+    async def member_ids_by_email(
+        org_id: UUID, emails: list[str]
+    ) -> dict[str, list[UUID]]:
+        """The org's members for each normalized email. ``User.email`` is not unique,
+        so an email can name more than one member; callers refuse those."""
+        wanted = {e.lower().strip() for e in emails if e.strip()}
+        if not wanted:
+            return {}
+        query = (
+            select(func.lower(User.email), User.id)
+            .join(
+                OrgMember,
+                (OrgMember.user_id == User.id) & (OrgMember.org_id == org_id),
+            )
+            .where(func.lower(User.email).in_(wanted))
+            .order_by(User.id)
+        )
+        found: dict[str, list[UUID]] = {}
+        async with a_session_maker() as session:
+            for email, user_id in await session.execute(query):
+                found.setdefault(email, []).append(user_id)
+        return found
 
     @staticmethod
     async def masked_status(

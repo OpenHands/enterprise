@@ -1,29 +1,35 @@
 """LLM gateway admin API: the org's gateway configuration and its members' keys.
 
 Mounted with the relay when CUSTOMER_GATEWAY_ENABLED=true. Every route requires
-``require_llm_gateway_admin``. Configurations and keys are checked against the gateway
-before they are saved. No route returns a member's key.
+``require_llm_gateway_admin`` and every write is in the org's audit log.
+Configurations and keys are checked against the gateway before they are saved. No
+route returns a member's key. The guide is docs/customer-llm-gateway.md.
 """
 
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, SecretStr
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from openhands.app_server.user_auth import get_user_id
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_access import require_llm_gateway_admin
 from server.llm_gateway.admin_service import (
+    MAX_IMPORT_ROWS,
     GatewayAdminError,
     GatewayKeysWouldBeRemoved,
+    GatewayMemberKeyNotFound,
+    ImportRow,
 )
 from server.llm_gateway.contract import ProbeResult
 from server.routes.org_secret_validation import OrgSecretValidationRoute
 from server.services.audit_service import (
     CATEGORY_ORGANIZATION,
+    ORG_LLM_GATEWAY_MEMBER_KEY_REMOVED,
     ORG_LLM_GATEWAY_MEMBER_KEY_SET,
+    ORG_LLM_GATEWAY_MEMBER_KEY_UPDATED,
     ORG_LLM_GATEWAY_UPDATED,
     TARGET_LLM_GATEWAY,
     TARGET_LLM_GATEWAY_MEMBER_KEY,
@@ -53,6 +59,22 @@ class MemberKeyUpdate(_Body):
     models: list[str]
 
 
+class MemberKeyEnabledUpdate(_Body):
+    enabled: bool
+
+
+class MemberKeyImportRow(_Body):
+    # Exactly one of the two; a row with neither or both is reported, not refused.
+    user_id: UUID | None = None
+    email: str | None = None
+    key: SecretStr
+    models: list[str]
+
+
+class MemberKeyImport(_Body):
+    rows: list[MemberKeyImportRow] = Field(min_length=1, max_length=MAX_IMPORT_ROWS)
+
+
 class OrgGatewayResponse(BaseModel):
     gateway_id: str
     kind: str
@@ -75,12 +97,35 @@ class MemberKeyStatus(BaseModel):
     last_validated_at: datetime | None
 
 
+class MemberKeyImportResult(BaseModel):
+    row: int
+    user_id: UUID | None
+    email: str | None
+    saved: bool
+    # Why the row was not saved; None when it was.
+    detail: str | None
+    status: MemberKeyStatus | None
+
+
+class MemberKeyImportResponse(BaseModel):
+    saved: int
+    failed: int
+    results: list[MemberKeyImportResult]
+
+
 def _refused(exc: GatewayAdminError) -> HTTPException:
     if isinstance(exc, GatewayKeysWouldBeRemoved):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    if isinstance(exc, GatewayMemberKeyNotFound):
+        return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     return HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
     )
+
+
+def _key_fields(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What a member-key audit event compares. Never the key."""
+    return None if row is None else {f: row[f] for f in _KEY_FIELDS}
 
 
 def _gateway_fields(gateway: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -235,12 +280,156 @@ def build_router() -> APIRouter:
             target_id=str(user_id),
             target_name=row['email'],
             changes=field_changes(
-                TARGET_LLM_GATEWAY_MEMBER_KEY,
-                {f: before[f] for f in _KEY_FIELDS} if before else None,
-                {f: row[f] for f in _KEY_FIELDS},
+                TARGET_LLM_GATEWAY_MEMBER_KEY, _key_fields(before), _key_fields(row)
             ),
             metadata={'validated': row['last_validated_at'] is not None},
         )
         return MemberKeyStatus(**row)
+
+    @router.patch('/credentials/{user_id}')
+    async def patch_member_key(
+        request: Request,
+        org_id: UUID,
+        user_id: UUID,
+        body: MemberKeyEnabledUpdate,
+        actor: str = Depends(require_llm_gateway_admin),
+        admin_id: str = Depends(get_user_id),
+    ) -> MemberKeyStatus:
+        """Turn one member's key off or on. The gateway is not called.
+
+        Turning it off revokes the member's outstanding inference tokens: running
+        sandboxes are refused on their next request. Turning it back on lets new
+        conversations through; sandboxes started before the disable stay refused
+        until they get a new token."""
+        before = await audit_snapshot(admin_service.member_key_status(org_id, user_id))
+        try:
+            await admin_service.set_member_enabled(
+                org_id, user_id, body.enabled, actor=actor
+            )
+        except GatewayAdminError as exc:
+            raise _refused(exc) from None
+        row = await admin_service.member_key_status(org_id, user_id)
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f'user {user_id} holds no key in this organization',
+            )
+        await record_audit_event(
+            request,
+            user_id=admin_id,
+            org_id=org_id,
+            action=ORG_LLM_GATEWAY_MEMBER_KEY_UPDATED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_LLM_GATEWAY_MEMBER_KEY,
+            target_id=str(user_id),
+            target_name=row['email'],
+            changes=field_changes(
+                TARGET_LLM_GATEWAY_MEMBER_KEY, _key_fields(before), _key_fields(row)
+            ),
+        )
+        return MemberKeyStatus(**row)
+
+    @router.delete('/credentials/{user_id}', status_code=status.HTTP_204_NO_CONTENT)
+    async def delete_member_key(
+        request: Request,
+        org_id: UUID,
+        user_id: UUID,
+        actor: str = Depends(require_llm_gateway_admin),
+        admin_id: str = Depends(get_user_id),
+    ) -> Response:
+        """Remove one member's key. Running sandboxes lose access on their next
+        request. The member needs a new key, set with ``PUT``, to use the gateway again."""
+        before = await audit_snapshot(admin_service.member_key_status(org_id, user_id))
+        try:
+            await admin_service.remove_member_key(org_id, user_id, actor=actor)
+        except GatewayAdminError as exc:
+            raise _refused(exc) from None
+        await record_audit_event(
+            request,
+            user_id=admin_id,
+            org_id=org_id,
+            action=ORG_LLM_GATEWAY_MEMBER_KEY_REMOVED,
+            category=CATEGORY_ORGANIZATION,
+            target_type=TARGET_LLM_GATEWAY_MEMBER_KEY,
+            target_id=str(user_id),
+            target_name=before['email'] if before else None,
+            changes=field_changes(
+                TARGET_LLM_GATEWAY_MEMBER_KEY, _key_fields(before), None
+            ),
+        )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @router.post('/credentials/import')
+    async def import_member_keys(
+        request: Request,
+        org_id: UUID,
+        body: MemberKeyImport,
+        actor: str = Depends(require_llm_gateway_admin),
+        admin_id: str = Depends(get_user_id),
+    ) -> MemberKeyImportResponse:
+        """Set or rotate many members' keys, each checked against the gateway first.
+
+        Rows name a member by ``user_id`` or ``email``. Each row is saved or refused
+        on its own, so the answer is 200 with one result per row, in order, even
+        when some rows fail. A member named by more than one row is refused in all
+        of them. Send a failed row again on its own, or in a new import, once it is
+        fixed."""
+        before = await audit_snapshot(admin_service.member_status(org_id))
+        before_by_user = {r['user_id']: r for r in before or []}
+        try:
+            outcomes = await admin_service.import_member_keys(
+                org_id,
+                [
+                    ImportRow(
+                        key=r.key.get_secret_value(),
+                        models=r.models,
+                        user_id=r.user_id,
+                        email=r.email,
+                    )
+                    for r in body.rows
+                ],
+                actor=actor,
+            )
+        except GatewayAdminError as exc:
+            raise _refused(exc) from None
+        after = {r['user_id']: r for r in await admin_service.member_status(org_id)}
+        results = []
+        for out in outcomes:
+            row = after.get(out.user_id) if out.error is None else None
+            results.append(
+                MemberKeyImportResult(
+                    row=out.row,
+                    user_id=out.user_id,
+                    email=row['email'] if row else out.email,
+                    saved=out.error is None,
+                    detail=out.error,
+                    status=MemberKeyStatus(**row) if row else None,
+                )
+            )
+            if out.error is not None or row is None:
+                continue
+            await record_audit_event(
+                request,
+                user_id=admin_id,
+                org_id=org_id,
+                action=ORG_LLM_GATEWAY_MEMBER_KEY_SET,
+                category=CATEGORY_ORGANIZATION,
+                target_type=TARGET_LLM_GATEWAY_MEMBER_KEY,
+                target_id=str(out.user_id),
+                target_name=row['email'],
+                changes=field_changes(
+                    TARGET_LLM_GATEWAY_MEMBER_KEY,
+                    _key_fields(before_by_user.get(out.user_id)),
+                    _key_fields(row),
+                ),
+                metadata={
+                    'validated': row['last_validated_at'] is not None,
+                    'import': True,
+                },
+            )
+        saved = sum(r.saved for r in results)
+        return MemberKeyImportResponse(
+            saved=saved, failed=len(results) - saved, results=results
+        )
 
     return router

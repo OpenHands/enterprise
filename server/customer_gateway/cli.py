@@ -1,13 +1,14 @@
 """Operator CLI for the LLM gateway (run inside the app image with its DB/encryption config).
 
 The admin API at /api/organizations/{org_id}/llm-gateway (on with
-CUSTOMER_GATEWAY_ENABLED) is the supported path. This CLI calls the same service
+CUSTOMER_GATEWAY_ENABLED, described in docs/customer-llm-gateway.md) is the
+supported path. This CLI calls the same service
 (server.llm_gateway.admin_service) and is kept for operators. Keys are read from
 stdin, never argv.
 
   python -m server.customer_gateway.cli set-org --org ORG --profile-file F [--disable] [--remove-member-keys]
   python -m server.customer_gateway.cli set-key --org ORG --user USER --models a,b  < key
-  python -m server.customer_gateway.cli disable|enable --org ORG --user USER
+  python -m server.customer_gateway.cli disable|enable|remove --org ORG --user USER
   python -m server.customer_gateway.cli status --org ORG
 
 --profile-file holds the gateway configuration JSON (the flag keeps its documented
@@ -61,7 +62,7 @@ async def main(argv: list[str]) -> int:
     k.add_argument('--org', type=UUID, required=True)
     k.add_argument('--user', type=UUID, required=True)
     k.add_argument('--models', required=True)
-    for name in ('disable', 'enable'):
+    for name in ('disable', 'enable', 'remove'):
         d = sub.add_parser(name)
         d.add_argument('--org', type=UUID, required=True)
         d.add_argument('--user', type=UUID, required=True)
@@ -109,6 +110,9 @@ async def main(argv: list[str]) -> int:
                 a.org, a.user, a.cmd == 'enable', actor=_actor()
             )
             print(json.dumps({'user': str(a.user), 'policy_version': v}))
+        elif a.cmd == 'remove':
+            await admin_service.remove_member_key(a.org, a.user, actor=_actor())
+            print(json.dumps({'user': str(a.user), 'removed': True}))
         else:
             status = await admin_service.member_status(a.org)
             print(json.dumps(status, default=str))
