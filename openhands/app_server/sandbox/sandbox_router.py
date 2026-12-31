@@ -276,13 +276,31 @@ async def _find_sandbox_to_share(
     from openhands.app_server.app_conversation.live_status_app_conversation_service import (  # noqa: E501
         LiveStatusAppConversationService,
     )
+    from openhands.app_server.sandbox.remote_sandbox_service import (
+        RemoteSandboxService,
+    )
+    from server.workspace_capture import handoff, policy
 
     async with get_app_conversation_service(
         http_request.state, http_request
     ) as service:
         if not isinstance(service, LiveStatusAppConversationService):
             return None
-        return await service.find_sandbox_to_share(profile_sandbox)
+        sandbox = await service.find_sandbox_to_share(profile_sandbox)
+        if sandbox is None or not policy.enabled():
+            return sandbox
+        if policy.selected_sandbox(sandbox.id):
+            return None
+        sandbox_service = service.sandbox_service
+        if isinstance(
+            sandbox_service, RemoteSandboxService
+        ) and await handoff.pending_release(
+            sandbox_service.db_session,
+            sandbox.id,
+            sandbox_created_at=sandbox.created_at,
+        ):
+            return None
+        return sandbox
 
 
 @router.post('/{sandbox_id}/pause', responses={404: {'description': 'Item not found'}})

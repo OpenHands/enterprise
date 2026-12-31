@@ -1017,7 +1017,9 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         )
         return deleted_at is not None
 
-    async def delete_app_conversation_info(self, conversation_id: UUID) -> bool:
+    async def delete_app_conversation_info(
+        self, conversation_id: UUID, *, commit: bool = True
+    ) -> bool:
         """Soft-delete a conversation by marking ``deleted_at`` instead of removing the row.
 
         The row (and its data/audit trail) is retained so deleted conversations stay
@@ -1046,7 +1048,8 @@ class SQLAppConversationInfoService(AppConversationInfoService):
 
         # Execute the secure soft-delete query
         result = cast(CursorResult, await self.db_session.execute(update_query))
-        await self.db_session.commit()
+        if commit:
+            await self.db_session.commit()
 
         return result.rowcount > 0
 
