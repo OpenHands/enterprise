@@ -1,4 +1,14 @@
-"""Super-admin CRUD for runtime-api warm runtime configs.
+"""Super-admin CRUD for sandbox specs, on runtime-api and on OpenSandbox.
+
+``?provider=`` names whose specs a request is about, by default the provider that
+gets the new sandboxes. A deployment that moves from one to the other has both,
+so the specs of the next one can be prepared before the switch. A spec's access
+rule goes by its name and holds for both.
+
+OpenSandbox specs are in the app's own database. A template is built from each
+one and tested, so the ``/{name}/build`` route takes the place of ``/{name}/test``
+(``server.services.opensandbox_spec_admin_service``). What follows is about
+runtime-api, where a spec is a warm runtime config.
 
 Every endpoint requires ``Permission.MANAGE_WARM_RUNTIMES``, granted only to the
 ``superadmin`` super role. runtime-api stays the source of truth for the configs:
@@ -29,12 +39,19 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
+from openhands.app_server.config import get_global_config
+from openhands.app_server.sandbox.opensandbox_templates import get_opensandbox_templates
 from openhands.app_server.sandbox.sandbox_spec_models import (
     EGRESS_GROUP_LABEL,
     EGRESS_GROUP_NAME_PATTERN,
+)
+from openhands.app_server.sandbox.sandbox_spec_service import get_agent_server_image
+from openhands.app_server.sandbox.sandbox_store import (
+    OPENSANDBOX_BACKEND,
+    REMOTE_BACKEND,
 )
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.authorization import Permission, require_permission
@@ -48,9 +65,14 @@ from server.services.audit_service import (
     field_changes,
     record_audit_event,
 )
+from server.services.opensandbox_spec_admin_service import (
+    OpenSandboxSpecAdminService,
+    get_opensandbox_spec_admin,
+)
 from server.services.warm_runtime_admin_service import (
     TEST_ID_PATTERN,
     WarmRuntimeAdminError,
+    WarmRuntimeAdminService,
     warm_runtime_admin_service,
 )
 from storage import sandbox_spec_access_store
@@ -63,6 +85,9 @@ NAME_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$'
 RuntimeName = Annotated[str, Field(pattern=NAME_PATTERN)]
 
 TestId = Annotated[str, Field(pattern=TEST_ID_PATTERN)]
+
+SpecProvider = Literal['remote', 'opensandbox']
+SpecAdmin = WarmRuntimeAdminService | OpenSandboxSpecAdminService
 
 # How long a conversation waits for its sandbox by default, and how long
 # runtime-api gives a pod to appear.
@@ -110,7 +135,14 @@ class ResourceRequirements(BaseModel):
 
 
 class WarmRuntimeFields(BaseModel):
-    image: str = Field(min_length=1)
+    image: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            'Required on runtime-api. On OpenSandbox, none follows the agent '
+            'server image of the running release.'
+        ),
+    )
     working_dir: str = Field(min_length=1)
     command: list[str] = Field(default_factory=list)
     args: list[str] = Field(default_factory=list)
@@ -141,13 +173,30 @@ class WarmRuntimeFields(BaseModel):
     )
 
 
+class SandboxSpecBuild(BaseModel):
+    """The build of an OpenSandbox spec's template, as the spec is now."""
+
+    id: str
+    state: Literal['building', 'ready', 'failed']
+    error: str | None = None
+    state_changed_at: datetime
+    sandboxes_use: Literal['this', 'previous'] | None = Field(
+        description='The template new sandboxes start from. None: they cannot start.'
+    )
+
+
 class WarmRuntimeResponse(WarmRuntimeFields):
     name: str
     source: str | None = None
     is_private: bool = False
+    build: SandboxSpecBuild | None = None
 
 
 class WarmRuntimeListResponse(BaseModel):
+    provider: SpecProvider
+    default_image: str | None = Field(
+        default=None, description='What a spec without an image starts.'
+    )
     configs: list[WarmRuntimeResponse]
 
 
@@ -194,6 +243,39 @@ class WarmRuntimeTestResponse(BaseModel):
         default=None,
         description='What runtime-api reported about the pod, as it reported it.',
     )
+
+
+def spec_providers() -> list[SpecProvider]:
+    """The configured providers whose specs can be edited, the active one first."""
+    providers: list[SpecProvider] = []
+    for injector in get_global_config().sandbox_providers:
+        if injector.backend == REMOTE_BACKEND:
+            providers.append('remote')
+        elif injector.backend == OPENSANDBOX_BACKEND and get_opensandbox_templates():
+            providers.append('opensandbox')
+    return providers
+
+
+def _spec_admin(provider: SpecProvider) -> SpecAdmin:
+    if provider == 'remote':
+        # It answers 503 itself when runtime-api is not configured.
+        return warm_runtime_admin_service
+    admin = get_opensandbox_spec_admin(a_session_maker)
+    if admin is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, 'OpenSandbox is not configured.')
+    return admin
+
+
+def _requested_provider(
+    provider: Annotated[SpecProvider | None, Query()] = None,
+) -> SpecProvider:
+    if provider is not None:
+        return provider
+    providers = spec_providers()
+    return providers[0] if providers else 'remote'
+
+
+RequestedProvider = Annotated[SpecProvider, Depends(_requested_provider)]
 
 
 def _to_http_error(exc: WarmRuntimeAdminError) -> HTTPException:
@@ -288,7 +370,9 @@ async def _audit(
     action: str,
     name: str,
     changes: list[dict[str, Any]],
+    provider: SpecProvider | None = None,
 ) -> None:
+    """Record a change. ``provider`` is None for one that holds for all of them."""
     await record_audit_event(
         request,
         user_id=user_id,
@@ -298,12 +382,12 @@ async def _audit(
         category=CATEGORY_SANDBOX_SPEC,
         target_type=TARGET_SANDBOX_SPEC,
         target_id=name,
-        target_name=name,
+        target_name=f'{name} (OpenSandbox)' if provider == 'opensandbox' else name,
         changes=changes,
     )
 
 
-async def _check_egress_group(fields: WarmRuntimeFields) -> None:
+async def _check_egress_group(admin: SpecAdmin, fields: WarmRuntimeFields) -> None:
     """Refuse a grouped config runtime-api would not honor (PRD-224).
 
     runtime-api checks the same rules on save; checking here first means an
@@ -324,13 +408,15 @@ async def _check_egress_group(fields: WarmRuntimeFields) -> None:
             'A sandbox spec with an egress group cannot use a fuse S3 mount.',
         )
     try:
-        groups = await warm_runtime_admin_service.list_egress_groups()
+        groups = await admin.list_egress_groups()
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
     if groups is None:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            'This runtime-api does not support egress groups.',
+            'OpenSandbox does not support egress groups.'
+            if isinstance(admin, OpenSandboxSpecAdminService)
+            else 'This runtime-api does not support egress groups.',
         )
     if group not in groups:
         raise HTTPException(
@@ -341,6 +427,7 @@ async def _check_egress_group(fields: WarmRuntimeFields) -> None:
 
 async def _save(
     request: Request,
+    provider: SpecProvider,
     name: str,
     fields: WarmRuntimeFields,
     caller_user_id: str,
@@ -348,15 +435,20 @@ async def _save(
     previous: dict[str, Any] | None = None,
 ) -> WarmRuntimeResponse:
     """Save a spec. ``previous`` is the spec as it was, or None for a new one."""
-    await _check_egress_group(fields)
+    admin = _spec_admin(provider)
+    if provider == 'remote' and not fields.image:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, 'A sandbox spec needs an image.'
+        )
+    await _check_egress_group(admin, fields)
     if fields.egress_group and fields.count is None:
         # runtime-api keeps a default warm pool for a config without a count.
         fields = fields.model_copy(update={'count': 0})
     try:
-        saved = await warm_runtime_admin_service.save_config(name, _payload(fields))
+        saved = await admin.save_config(name, _payload(fields))
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
-    # runtime-api has saved the spec: recorded here, so that it is recorded
+    # The provider has saved the spec: recorded here, so that it is recorded
     # even when the check below refuses what was saved.
     changes = field_changes(
         TARGET_SANDBOX_SPEC, _spec_values(previous), _spec_values(saved)
@@ -368,6 +460,7 @@ async def _save(
             SANDBOX_SPEC_CREATED if previous is None else SANDBOX_SPEC_UPDATED,
             name,
             changes,
+            provider,
         )
     if (saved.get('egress_group') or None) != fields.egress_group:
         # Never report a spec as grouped when runtime-api did not keep the group.
@@ -390,21 +483,30 @@ async def _save(
     return WarmRuntimeResponse.model_validate(saved)
 
 
-async def _existing() -> dict[str, dict[str, Any]]:
+async def _existing(provider: SpecProvider) -> dict[str, dict[str, Any]]:
     try:
-        configs = await warm_runtime_admin_service.list_configs()
+        configs = await _spec_admin(provider).list_configs()
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
     return {config['name']: config for config in configs}
 
 
+async def _is_used_elsewhere(name: str, provider: SpecProvider) -> bool:
+    """Whether another provider has a spec of this name, under the same access rule."""
+    for other in spec_providers():
+        if other != provider and name in await _existing(other):
+            return True
+    return False
+
+
 @warm_runtime_admin_router.get('/egress-groups')
 async def list_egress_groups(
+    provider: RequestedProvider,
     _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> EgressGroupsResponse:
     """The egress groups a sandbox spec may name, from runtime-api."""
     try:
-        groups = await warm_runtime_admin_service.list_egress_groups()
+        groups = await _spec_admin(provider).list_egress_groups()
     except WarmRuntimeAdminError as exc:
         raise _to_http_error(exc) from exc
     return EgressGroupsResponse(supported=groups is not None, groups=groups or [])
@@ -412,9 +514,10 @@ async def list_egress_groups(
 
 @warm_runtime_admin_router.get('')
 async def list_warm_runtimes(
+    provider: RequestedProvider,
     _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeListResponse:
-    configs = await _existing()
+    configs = await _existing(provider)
     async with a_session_maker() as session:
         private = {
             rule.sandbox_name
@@ -422,12 +525,14 @@ async def list_warm_runtimes(
             if rule.is_private
         }
     return WarmRuntimeListResponse(
+        provider=provider,
+        default_image=get_agent_server_image() if provider == 'opensandbox' else None,
         configs=[
             WarmRuntimeResponse.model_validate(
                 {**config, 'is_private': name in private}
             )
             for name, config in configs.items()
-        ]
+        ],
     )
 
 
@@ -435,15 +540,16 @@ async def list_warm_runtimes(
 async def create_warm_runtime(
     request: Request,
     body: CreateWarmRuntimeRequest,
+    provider: RequestedProvider,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeResponse:
     async with a_session_maker() as session:
         await sandbox_spec_access_store.lock_spec_policy_changes(session)
-        if body.name in await _existing():
+        if body.name in await _existing(provider):
             raise HTTPException(
                 status.HTTP_409_CONFLICT, f'Warm runtime "{body.name}" already exists'
             )
-        return await _save(request, body.name, body, caller_user_id, 'create')
+        return await _save(request, provider, body.name, body, caller_user_id, 'create')
 
 
 @warm_runtime_admin_router.put('/{name}')
@@ -451,25 +557,29 @@ async def update_warm_runtime(
     request: Request,
     name: RuntimeName,
     body: WarmRuntimeFields,
+    provider: RequestedProvider,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeResponse:
-    existing = await _existing()
+    existing = await _existing(provider)
     if name not in existing:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
         )
-    return await _save(request, name, body, caller_user_id, 'update', existing[name])
+    return await _save(
+        request, provider, name, body, caller_user_id, 'update', existing[name]
+    )
 
 
 @warm_runtime_admin_router.delete('/{name}', status_code=status.HTTP_204_NO_CONTENT)
 async def delete_warm_runtime(
     request: Request,
     name: RuntimeName,
+    provider: RequestedProvider,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> Response:
     async with a_session_maker() as session:
         await sandbox_spec_access_store.lock_spec_policy_changes(session)
-        existing = (await _existing()).get(name)
+        existing = (await _existing(provider)).get(name)
         if existing is None:
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
@@ -481,15 +591,17 @@ async def delete_warm_runtime(
                 'cannot be deleted here',
             )
         try:
-            await warm_runtime_admin_service.delete_config(name)
+            await _spec_admin(provider).delete_config(name)
         except WarmRuntimeAdminError as exc:
             raise _to_http_error(exc) from exc
-        # runtime-api has deleted the spec: recorded here, so that it is
+        # The provider has deleted the spec: recorded here, so that it is
         # recorded even when forgetting its access rule below fails.
-        await _audit(request, caller_user_id, SANDBOX_SPEC_DELETED, name, [])
+        await _audit(request, caller_user_id, SANDBOX_SPEC_DELETED, name, [], provider)
         # Deleting a saved override can bring back the ConfigMap runtime of the same
         # name, which must keep its access rule.
-        if name not in await _existing():
+        if name not in await _existing(provider) and not await _is_used_elsewhere(
+            name, provider
+        ):
             await sandbox_spec_access_store.delete_rule(session, name)
         await session.commit()
     logger.info(
@@ -502,9 +614,10 @@ async def delete_warm_runtime(
 @warm_runtime_admin_router.get('/{name}/access')
 async def get_warm_runtime_access(
     name: RuntimeName,
+    provider: RequestedProvider,
     _: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeAccessResponse:
-    if name not in await _existing():
+    if name not in await _existing(provider):
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
         )
@@ -534,12 +647,13 @@ async def update_warm_runtime_access(
     request: Request,
     name: RuntimeName,
     body: WarmRuntimeAccessUpdate,
+    provider: RequestedProvider,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeAccessResponse:
     org_ids = set(body.org_ids) if body.is_private else set()
     async with a_session_maker() as session:
         await sandbox_spec_access_store.lock_spec_policy_changes(session)
-        if name not in await _existing():
+        if name not in await _existing(provider):
             raise HTTPException(
                 status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'
             )
@@ -592,6 +706,31 @@ async def update_warm_runtime_access(
     )
 
 
+@warm_runtime_admin_router.post('/{name}/build')
+async def rebuild_opensandbox_template(
+    name: RuntimeName,
+    caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
+) -> SandboxSpecBuild:
+    """Build an OpenSandbox spec's template again, for example after a failure or
+    when its image tag has new content. A build that still runs is returned as is.
+    """
+    admin = _spec_admin('opensandbox')
+    assert isinstance(admin, OpenSandboxSpecAdminService)
+    try:
+        build = await admin.rebuild(name)
+    except WarmRuntimeAdminError as exc:
+        raise _to_http_error(exc) from exc
+    if build is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, f'Sandbox spec "{name}" not found'
+        )
+    logger.info(
+        'warm_runtimes:template_rebuild',
+        extra={'caller_user_id': caller_user_id, 'runtime_name': name},
+    )
+    return SandboxSpecBuild.model_validate(build)
+
+
 async def _test_runtime(name: str, test_id: str) -> dict[str, Any]:
     """The runtime of a test of this config; 404 for any other runtime."""
     try:
@@ -608,7 +747,7 @@ async def start_warm_runtime_test(
     name: RuntimeName,
     caller_user_id: str = Depends(require_permission(Permission.MANAGE_WARM_RUNTIMES)),
 ) -> WarmRuntimeTestStarted:
-    config = (await _existing()).get(name)
+    config = (await _existing('remote')).get(name)
     if config is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, f'Warm runtime "{name}" not found'

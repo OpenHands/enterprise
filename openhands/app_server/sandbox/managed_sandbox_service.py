@@ -201,7 +201,7 @@ class ManagedSandboxServiceInjector(SandboxServiceInjector, ABC):
     one of these. It applies the rules in ``lifecycle`` to the backend's rows.
     """
 
-    backend: ClassVar[str]
+    backend: ClassVar[str]  # type: ignore[misc]
     lifecycle: SandboxLifecycleSettings = Field(
         # The legacy RUNTIME setting builds the injector without reading env.
         default_factory=lambda: from_env(
