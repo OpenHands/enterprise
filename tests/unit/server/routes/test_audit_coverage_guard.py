@@ -326,6 +326,10 @@ EXEMPT: dict[tuple[str, str], str] = {
     ): _CONVERSATION,
     (
         'POST',
+        '/api/v1/app-conversations/{conversation_id}/reactions',
+    ): _CONVERSATION,
+    (
+        'POST',
         '/api/v1/app-conversations/{conversation_id}/switch_acp_effort',
     ): _CONVERSATION,
     (
