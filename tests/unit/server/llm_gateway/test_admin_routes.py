@@ -203,8 +203,64 @@ async def test_moving_the_gateway_to_another_host_needs_consent_and_removes_keys
     moved = await _moved(org, admin, open_models_gateway, remove_member_keys=True)
     assert moved.status_code == 200, moved.text
     assert moved.json()['config']['base_url'] == open_models_gateway
+    # The row stays, without its key, so the list shows who needs a new one.
+    [row] = _credentials(session_maker, org.id)
+    assert (row.ciphertext, row.fingerprint, row.last_validated_at) == (None,) * 3
+    [status] = (await _call(org, 'GET', '/credentials', auth=admin)).json()
+    assert status['user_id'] == str(org.member)
+    assert (status['fingerprint'], status['last_validated_at']) == (None, None)
+
+
+async def test_a_member_disabled_before_a_host_move_stays_disabled_after_it(
+    configured, admin, open_models_gateway, session_maker
+):
+    """Setting the key again after a move is a rotation: the member's enabled flag
+    stays, and no inference token from before the move works again."""
+    org = configured
+    await _set_key(org, admin)
+    [row] = _credentials(session_maker, org.id)
+    before_disable = row.policy_version
+    await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': False}
+    )
+    [row] = _credentials(session_maker, org.id)
+    disabled = row.policy_version
+
+    moved = await _moved(org, admin, open_models_gateway, remove_member_keys=True)
+    assert moved.status_code == 200, moved.text
+    assert await _denied(org, org.member, disabled) == 'no_credential'
+    rekeyed = await _set_key(org, admin, key='sk-any-key-for-the-open-gateway')
+
+    assert rekeyed.status_code == 200, rekeyed.text
+    assert rekeyed.json()['enabled'] is False
+    assert rekeyed.json()['credential_version'] == 2
+    assert await _denied(org, org.member, disabled) == 'credential_disabled'
+    await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': True}
+    )
+    [row] = _credentials(session_maker, org.id)
+    assert row.policy_version > disabled > before_disable
+    assert await _denied(org, org.member, before_disable) == 'token_revoked'
+    # Issued before the move, while the member was disabled: still refused.
+    assert await _denied(org, org.member, disabled) == 'token_revoked'
+    assert await _denied(org, org.member, row.policy_version) == 'allowed'
+
+
+async def test_a_member_without_a_key_after_a_move_can_be_disabled_or_removed(
+    configured, admin, open_models_gateway, session_maker
+):
+    org = configured
+    await _set_key(org, admin)
+    await _moved(org, admin, open_models_gateway, remove_member_keys=True)
+
+    off = await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': False}
+    )
+    assert off.status_code == 200, off.text
+    assert (off.json()['enabled'], off.json()['fingerprint']) == (False, None)
+    removed = await _call(org, 'DELETE', f'/credentials/{org.member}', auth=admin)
+    assert removed.status_code == 204, removed.text
     assert _credentials(session_maker, org.id) == []
-    assert (await _call(org, 'GET', '/credentials', auth=admin)).json() == []
 
 
 async def test_a_path_change_on_the_same_host_keeps_the_keys(

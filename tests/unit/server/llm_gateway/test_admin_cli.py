@@ -156,7 +156,8 @@ async def test_set_org_needs_a_flag_to_move_keys_to_another_host(
     await run(
         'set-org', '--org', org, '--profile-file', str(moved), '--remove-member-keys'
     )
-    assert _credential(session_maker, gateway_org.id, gateway_org.member) is None
+    row = _credential(session_maker, gateway_org.id, gateway_org.member)
+    assert (row.ciphertext, row.fingerprint) == (None, None)
 
 
 async def test_refused_key_exits_with_the_reason_and_saves_nothing(

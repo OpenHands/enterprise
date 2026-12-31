@@ -35,7 +35,11 @@ class CustomerGatewayOrgConfig(Base):
 
 
 class CustomerGatewayMemberCredential(Base):
-    """Customer key is ciphertext only; no code path returns it outside the relay."""
+    """Customer key is ciphertext only; no code path returns it outside the relay.
+
+    A row with no ``ciphertext`` holds no key (migration 256): a gateway host move
+    cleared it, keeping ``enabled`` and ``policy_version``. It gives no access.
+    """
 
     __tablename__ = 'customer_gateway_member_credential'
     __table_args__ = (
@@ -48,8 +52,8 @@ class CustomerGatewayMemberCredential(Base):
 
     org_id: Mapped[UUID] = mapped_column(primary_key=True)
     user_id: Mapped[UUID] = mapped_column(primary_key=True)
-    ciphertext: Mapped[str] = mapped_column(String, nullable=False)
-    fingerprint: Mapped[str] = mapped_column(String(16), nullable=False)
+    ciphertext: Mapped[str | None] = mapped_column(String, nullable=True)
+    fingerprint: Mapped[str | None] = mapped_column(String(16), nullable=True)
     credential_version: Mapped[int] = mapped_column(nullable=False, default=1)
     policy_version: Mapped[int] = mapped_column(nullable=False, default=1)
     allowed_models: Mapped[list[str]] = mapped_column(JSON, nullable=False)

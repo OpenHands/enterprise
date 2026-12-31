@@ -90,7 +90,9 @@ class OrgGatewayResponse(BaseModel):
 class MemberKeyStatus(BaseModel):
     user_id: UUID
     email: str | None
-    fingerprint: str
+    # None when moving the gateway to another host cleared the key: the member
+    # needs a new one, and keeps their enabled state.
+    fingerprint: str | None
     credential_version: int
     enabled: bool
     allowed_models: list[str]
