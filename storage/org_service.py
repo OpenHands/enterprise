@@ -26,6 +26,7 @@ from server.routes.org_models import (
     LiteLLMIntegrationError,
     OrgAuthorizationError,
     OrgCreditsResult,
+    OrgCreditsUnavailableError,
     OrgDatabaseError,
     OrgNameExistsError,
     OrgNotFoundError,
@@ -910,8 +911,9 @@ class OrgService:
         """Check if BYOR export is enabled for an organization.
 
         Export is granted by the ``ENABLE_BYOR_EXPORT`` opt-in or, only when
-        billing is enabled, by the org's persisted flag or a positive credit
-        balance.
+        billing is enabled, to orgs that have completed a Stripe payment and
+        currently have credits. ``Org.byor_export_enabled`` is deliberately not
+        consulted: it is also set on orgs that only ever had free credits.
 
         Args:
             user_id: User ID (used only as fallback to look up the user's
@@ -921,13 +923,15 @@ class OrgService:
 
         Returns:
             bool: True if BYOR export is enabled, False otherwise.
+
+        Raises:
+            OrgCreditsUnavailableError: If a paying org's balance cannot be read.
         """
         if ENABLE_BYOR_EXPORT:
             return True
 
-        # The org flag and the credits check are billing concepts (a completed
-        # Stripe checkout sets the flag; credits are the LiteLLM budget). Without
-        # billing, only the ENABLE_BYOR_EXPORT opt-in above can grant export.
+        # Payments and credits are billing concepts. Without billing, only the
+        # ENABLE_BYOR_EXPORT opt-in above can grant export.
         if not await _is_billing_enabled():
             return False
 
@@ -937,23 +941,14 @@ class OrgService:
                 return False
             org_id = user.current_org_id
 
-        org = await OrgStore.get_org_by_id(org_id)
-        if not org:
+        if not await OrgStore.has_completed_payment(org_id):
             return False
-
-        if org.byor_export_enabled:
-            return True
 
         credit_result = await OrgService.get_org_credits(user_id, org_id)
-        if (
-            not credit_result.available
-            or credit_result.credits is None
-            or credit_result.credits <= 0
-        ):
-            return False
-
-        org = await OrgStore.enable_byor_export(org_id)
-        return bool(org and org.byor_export_enabled)
+        if not credit_result.available:
+            raise OrgCreditsUnavailableError(str(org_id))
+        # Available but ``None`` means an explicitly unlimited budget.
+        return credit_result.credits is None or credit_result.credits > 0
 
     @staticmethod
     async def switch_org(user_id: str, org_id: UUID) -> Org:

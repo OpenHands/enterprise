@@ -129,6 +129,14 @@ class OrgCreditsResult(BaseModel):
     available: bool = False
 
 
+class OrgCreditsUnavailableError(Exception):
+    """Raised when an organization's credit balance cannot be determined."""
+
+    def __init__(self, org_id: str):
+        self.org_id = org_id
+        super().__init__(f'Credit balance unavailable for organization "{org_id}"')
+
+
 class OrgConcurrentModificationError(Exception):
     """Raised when a concurrent modification conflict is detected.
 

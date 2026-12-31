@@ -48,6 +48,7 @@ from storage.agent_profile_resolution import (
     check_org_default_provider_connection,
     org_default_provider_connection_id,
 )
+from storage.billing_session import BillingSession
 from storage.daily_sandbox_usage import DailySandboxUsage
 from storage.database import a_session_maker
 from storage.lite_llm_manager import (
@@ -286,12 +287,18 @@ class OrgStore:
         return await OrgStore._validate_org_version(org)
 
     @staticmethod
-    async def enable_byor_export(org_id: UUID) -> Org | None:
-        """Persist BYOR export enablement for an organization."""
-        return await OrgStore._update_org_kwargs(
-            org_id,
-            {'byor_export_enabled': True},
-        )
+    async def has_completed_payment(org_id: UUID) -> bool:
+        """Whether the organization has at least one paid Stripe checkout."""
+        async with a_session_maker() as session:
+            result = await session.execute(
+                select(BillingSession.id)
+                .where(
+                    BillingSession.org_id == org_id,
+                    BillingSession.status == 'completed',
+                )
+                .limit(1)
+            )
+            return result.scalar_one_or_none() is not None
 
     @staticmethod
     async def set_org_status(org_id: UUID, status: str) -> Org | None:

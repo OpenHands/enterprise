@@ -15,10 +15,12 @@ from server.routes.org_models import (
     LiteLLMIntegrationError,
     OrgAuthorizationError,
     OrgCreditsResult,
+    OrgCreditsUnavailableError,
     OrgDatabaseError,
     OrgNameExistsError,
     OrgNotFoundError,
 )
+from storage.billing_session import BillingSession
 from storage.org import Org
 from storage.org_member import OrgMember
 from storage.org_service import OrgService
@@ -2251,57 +2253,115 @@ async def test_update_org_with_permissions_only_non_llm_fields(
         assert result.enable_proactive_conversation_starters is False
 
 
-@pytest.mark.asyncio
-async def test_check_byor_export_enabled_returns_true_when_enabled():
+@pytest.fixture
+def byor_billing(async_session_maker):
+    """Enable billing and read payments from the test database.
+
+    Yields the ``get_org_credits`` mock: the balance lives in LiteLLM.
     """
-    GIVEN: User has current_org with byor_export_enabled=True
-    WHEN: check_byor_export_enabled is called
-    THEN: Returns True
-    """
-    # Arrange
-    user_id = 'test-user-123'
-    org_id = uuid.uuid4()
-
-    mock_user = MagicMock()
-    mock_user.current_org_id = org_id
-
-    mock_org = MagicMock()
-    mock_org.byor_export_enabled = True
-
     with (
-        patch(
-            'storage.org_service.ENABLE_BYOR_EXPORT',
-            False,
-        ),
+        patch('storage.org_service.ENABLE_BYOR_EXPORT', False),
         patch(
             'storage.org_service._is_billing_enabled',
             AsyncMock(return_value=True),
         ),
-        patch(
-            'storage.org_service.UserStore.get_user_by_id',
-            AsyncMock(return_value=mock_user),
-        ),
-        patch(
-            'storage.org_service.OrgStore.get_org_by_id',
-            new_callable=AsyncMock,
-            return_value=mock_org,
-        ),
+        patch('storage.org_store.a_session_maker', async_session_maker),
         patch(
             'storage.org_service.OrgService.get_org_credits',
-            new_callable=AsyncMock,
+            AsyncMock(return_value=OrgCreditsResult(credits=25.0, available=True)),
         ) as mock_get_credits,
-        patch(
-            'storage.org_service.OrgStore.enable_byor_export',
-            new_callable=AsyncMock,
-        ) as mock_enable_byor_export,
     ):
-        # Act
-        result = await OrgService.check_byor_export_enabled(user_id)
+        yield mock_get_credits
 
-        # Assert
-        assert result is True
-        mock_get_credits.assert_not_called()
-        mock_enable_byor_export.assert_not_called()
+
+async def _add_billing_session(async_session_maker, org_id, status='completed'):
+    async with async_session_maker() as session:
+        session.add(
+            BillingSession(
+                id=f'cs_{uuid.uuid4().hex}',
+                user_id=str(uuid.uuid4()),
+                org_id=org_id,
+                status=status,
+                price=25,
+                price_code='NA',
+            )
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('credits', 'expected'), [(25.0, True), (None, True), (0.0, False)]
+)
+async def test_check_byor_export_enabled_paid_org_needs_credits(
+    byor_billing, async_session_maker, create_org, credits, expected
+):
+    """A paid org can export only while it has credits (``None`` is unlimited)."""
+    org = create_org(byor_export_enabled=True)
+    await _add_billing_session(async_session_maker, org.id)
+    byor_billing.return_value = OrgCreditsResult(credits=credits, available=True)
+
+    result = await OrgService.check_byor_export_enabled('user-1', org_id=org.id)
+
+    assert result is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [None, 'in_progress', 'cancelled', 'error'])
+async def test_check_byor_export_enabled_rejects_unpaid_org_with_credits(
+    byor_billing, async_session_maker, create_org, status
+):
+    """Credits and a previously persisted flag do not replace a payment."""
+    org = create_org(byor_export_enabled=True)
+    if status is not None:
+        await _add_billing_session(async_session_maker, org.id, status=status)
+
+    result = await OrgService.check_byor_export_enabled('user-1', org_id=org.id)
+
+    assert result is False
+    byor_billing.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_check_byor_export_enabled_ignores_other_orgs_payment(
+    byor_billing, async_session_maker, create_org
+):
+    paid_org, unpaid_org = create_org(), create_org()
+    await _add_billing_session(async_session_maker, paid_org.id)
+
+    assert await OrgService.check_byor_export_enabled('user-1', org_id=paid_org.id)
+    assert not await OrgService.check_byor_export_enabled(
+        'user-1', org_id=unpaid_org.id
+    )
+
+
+@pytest.mark.asyncio
+async def test_check_byor_export_enabled_raises_when_credits_unavailable(
+    byor_billing, async_session_maker, create_org
+):
+    """A LiteLLM outage must not look like a missing payment."""
+    org = create_org()
+    await _add_billing_session(async_session_maker, org.id)
+    byor_billing.return_value = OrgCreditsResult()
+
+    with pytest.raises(OrgCreditsUnavailableError):
+        await OrgService.check_byor_export_enabled('user-1', org_id=org.id)
+
+
+@pytest.mark.asyncio
+async def test_check_byor_export_enabled_returns_false_when_billing_disabled(
+    byor_billing, async_session_maker, create_org
+):
+    org = create_org()
+    await _add_billing_session(async_session_maker, org.id)
+
+    with patch(
+        'storage.org_service._is_billing_enabled', AsyncMock(return_value=False)
+    ):
+        result = await OrgService.check_byor_export_enabled('user-1', org_id=org.id)
+
+    assert result is False
+    byor_billing.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2338,167 +2398,6 @@ async def test_check_byor_export_enabled_returns_true_when_env_var_set():
         mock_get_user.assert_not_called()
         mock_get_org.assert_not_called()
         mock_get_credits.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_check_byor_export_enabled_returns_false_when_disabled_without_credits():
-    """
-    GIVEN: User has current_org with byor_export_enabled=False and no credits
-    WHEN: check_byor_export_enabled is called
-    THEN: Returns False
-    """
-    # Arrange
-    user_id = 'test-user-123'
-    org_id = uuid.uuid4()
-
-    mock_user = MagicMock()
-    mock_user.current_org_id = org_id
-
-    mock_org = MagicMock()
-    mock_org.byor_export_enabled = False
-
-    with (
-        patch(
-            'storage.org_service.ENABLE_BYOR_EXPORT',
-            False,
-        ),
-        patch(
-            'storage.org_service._is_billing_enabled',
-            AsyncMock(return_value=True),
-        ),
-        patch(
-            'storage.org_service.UserStore.get_user_by_id',
-            AsyncMock(return_value=mock_user),
-        ),
-        patch(
-            'storage.org_service.OrgStore.get_org_by_id',
-            new_callable=AsyncMock,
-            return_value=mock_org,
-        ),
-        patch(
-            'storage.org_service.OrgService.get_org_credits',
-            AsyncMock(return_value=OrgCreditsResult(credits=0, available=True)),
-        ) as mock_get_credits,
-        patch(
-            'storage.org_service.OrgStore.enable_byor_export',
-            new_callable=AsyncMock,
-        ) as mock_enable_byor_export,
-    ):
-        # Act
-        result = await OrgService.check_byor_export_enabled(user_id)
-
-        # Assert
-        assert result is False
-        mock_get_credits.assert_called_once_with(user_id, org_id)
-        mock_enable_byor_export.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_check_byor_export_enabled_sets_flag_when_disabled_with_credits():
-    """
-    GIVEN: User has current_org with byor_export_enabled=False and credits
-    WHEN: check_byor_export_enabled is called
-    THEN: Persists byor_export_enabled=True and returns True
-    """
-    # Arrange
-    user_id = 'test-user-123'
-    org_id = uuid.uuid4()
-
-    mock_user = MagicMock()
-    mock_user.current_org_id = org_id
-
-    mock_org = MagicMock()
-    mock_org.byor_export_enabled = False
-    enabled_org = MagicMock()
-    enabled_org.byor_export_enabled = True
-
-    with (
-        patch(
-            'storage.org_service.ENABLE_BYOR_EXPORT',
-            False,
-        ),
-        patch(
-            'storage.org_service._is_billing_enabled',
-            AsyncMock(return_value=True),
-        ),
-        patch(
-            'storage.org_service.UserStore.get_user_by_id',
-            AsyncMock(return_value=mock_user),
-        ),
-        patch(
-            'storage.org_service.OrgStore.get_org_by_id',
-            new_callable=AsyncMock,
-            return_value=mock_org,
-        ),
-        patch(
-            'storage.org_service.OrgService.get_org_credits',
-            AsyncMock(return_value=OrgCreditsResult(credits=25.0, available=True)),
-        ) as mock_get_credits,
-        patch(
-            'storage.org_service.OrgStore.enable_byor_export',
-            AsyncMock(return_value=enabled_org),
-        ) as mock_enable_byor_export,
-    ):
-        # Act
-        result = await OrgService.check_byor_export_enabled(user_id)
-
-        # Assert
-        assert result is True
-        mock_get_credits.assert_called_once_with(user_id, org_id)
-        mock_enable_byor_export.assert_called_once_with(org_id)
-
-
-@pytest.mark.asyncio
-async def test_check_byor_export_enabled_returns_false_when_billing_disabled_with_credits():
-    """
-    GIVEN: Billing is disabled, ENABLE_BYOR_EXPORT is unset, and the org has credits
-    WHEN: check_byor_export_enabled is called
-    THEN: Returns False without consulting credits or persisting the flag
-    """
-    # Arrange
-    user_id = 'test-user-123'
-    org_id = uuid.uuid4()
-
-    mock_user = MagicMock()
-    mock_user.current_org_id = org_id
-
-    mock_org = MagicMock()
-    mock_org.byor_export_enabled = False
-
-    with (
-        patch(
-            'storage.org_service.ENABLE_BYOR_EXPORT',
-            False,
-        ),
-        patch(
-            'storage.org_service._is_billing_enabled',
-            AsyncMock(return_value=False),
-        ),
-        patch(
-            'storage.org_service.UserStore.get_user_by_id',
-            AsyncMock(return_value=mock_user),
-        ),
-        patch(
-            'storage.org_service.OrgStore.get_org_by_id',
-            new_callable=AsyncMock,
-            return_value=mock_org,
-        ),
-        patch(
-            'storage.org_service.OrgService.get_org_credits',
-            AsyncMock(return_value=OrgCreditsResult(credits=25.0, available=True)),
-        ) as mock_get_credits,
-        patch(
-            'storage.org_service.OrgStore.enable_byor_export',
-            new_callable=AsyncMock,
-        ) as mock_enable_byor_export,
-    ):
-        # Act
-        result = await OrgService.check_byor_export_enabled(user_id)
-
-        # Assert
-        assert result is False
-        mock_get_credits.assert_not_called()
-        mock_enable_byor_export.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2549,42 +2448,6 @@ async def test_check_byor_export_enabled_returns_false_when_no_current_org():
         patch(
             'storage.org_service.UserStore.get_user_by_id',
             AsyncMock(return_value=mock_user),
-        ),
-    ):
-        # Act
-        result = await OrgService.check_byor_export_enabled(user_id)
-
-        # Assert
-        assert result is False
-
-
-@pytest.mark.asyncio
-async def test_check_byor_export_enabled_returns_false_when_org_not_found():
-    """
-    GIVEN: User has current_org_id but org does not exist
-    WHEN: check_byor_export_enabled is called
-    THEN: Returns False
-    """
-    # Arrange
-    user_id = 'test-user-123'
-    org_id = uuid.uuid4()
-
-    mock_user = MagicMock()
-    mock_user.current_org_id = org_id
-
-    with (
-        patch(
-            'storage.org_service.ENABLE_BYOR_EXPORT',
-            False,
-        ),
-        patch(
-            'storage.org_service.UserStore.get_user_by_id',
-            AsyncMock(return_value=mock_user),
-        ),
-        patch(
-            'storage.org_service.OrgStore.get_org_by_id',
-            new_callable=AsyncMock,
-            return_value=None,
         ),
     ):
         # Act
