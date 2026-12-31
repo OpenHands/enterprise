@@ -36,6 +36,7 @@ REMOTE_BACKEND = 'remote'
 DOCKER_BACKEND = 'docker'
 E2B_BACKEND = 'e2b'
 K8S_AGENT_SANDBOX_BACKEND = 'k8s-agent-sandbox'
+OPENSANDBOX_BACKEND = 'opensandbox'
 
 # The header a sandbox's webhook spec carries its webhook key in. Not
 # ``X-Session-API-Key``: the agent server overwrites that one with the session

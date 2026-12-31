@@ -20,6 +20,9 @@ from openhands.app_server.sandbox.e2b_sandbox_service import E2BSandboxServiceIn
 from openhands.app_server.sandbox.k8s_agent_sandbox_service import (
     K8sAgentSandboxServiceInjector,
 )
+from openhands.app_server.sandbox.opensandbox_sandbox_service import (
+    OpenSandboxSandboxServiceInjector,
+)
 from openhands.app_server.sandbox.process_sandbox_service import (
     ProcessSandboxServiceInjector,
 )
@@ -265,7 +268,6 @@ async def test_every_report_carries_the_same_instance_id(
     first = await usage_report.collect_usage_report(LICENSE_KEY)
     second = await usage_report.collect_usage_report(LICENSE_KEY)
 
-    assert first is not None and second is not None
     assert first.instance_id == second.instance_id
 
 
@@ -277,7 +279,6 @@ async def test_reports_personal_workspaces_off_when_the_web_client_hides_them(
 
     report = await usage_report.collect_usage_report(LICENSE_KEY)
 
-    assert report is not None
     assert report.personal_workspaces_enabled is False
 
 
@@ -292,20 +293,12 @@ async def test_reports_personal_workspaces_off_when_the_web_client_hides_them(
         ),
         (E2BSandboxServiceInjector(), 'e2b'),
         (K8sAgentSandboxServiceInjector(), 'k8s-agent-sandbox'),
-        (None, None),
+        (OpenSandboxSandboxServiceInjector(), 'opensandbox'),
+        (None, 'other'),
     ],
 )
 def test_names_the_sandbox_service_in_use(injector, expected):
     assert sandbox_strategy(injector) == expected
-
-
-@pytest.mark.usefixtures('personal_workspaces', 'no_sso')
-async def test_sends_nothing_for_a_sandbox_customer_center_does_not_know(
-    report_db, monkeypatch
-):
-    monkeypatch.setattr(get_global_config(), 'sandbox', None)
-
-    assert await usage_report.collect_usage_report(LICENSE_KEY) is None
 
 
 # SSO
@@ -375,7 +368,6 @@ async def test_reports_the_automation_count(report_db, automation_service):
 
     report = await usage_report.collect_usage_report(LICENSE_KEY)
 
-    assert report is not None
     assert report.automations == 3
     [request] = service.requests
     assert str(request.url) == 'http://automation/api/automation/v1/usage'
