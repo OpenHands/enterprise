@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AgentProfileFormDeps,
+  agentProfileFormStateFromProfile,
   buildAgentProfileSaveInput,
   newAgentProfileFormState,
 } from "#/components/features/settings/agent-profiles/agent-profile-form-state";
@@ -47,9 +48,12 @@ describe("buildAgentProfileSaveInput MCP server references", () => {
     ).toEqual([]);
   });
 
-  it("keeps the personal semantics: null for all servers, the list when chosen", () => {
+  it("keeps the personal semantics: null for a whole scope, the list when chosen", () => {
     const personalDeps = { ...deps, orgMcpServersEnabled: true };
-    const standard = newAgentProfileFormState(personalDeps);
+    const standard = {
+      ...newAgentProfileFormState(personalDeps),
+      mcpMode: "standard" as const,
+    };
 
     expect(
       buildAgentProfileSaveInput(standard, personalDeps).mcp_server_refs,
@@ -82,4 +86,88 @@ describe("buildAgentProfileSaveInput secret references", () => {
       ).secret_refs,
     ).toEqual(["SHARED_DATADOG_KEY"]);
   });
+});
+
+describe("personal profile MCP server and secret scopes", () => {
+  it("starts a new personal profile with no MCP server and no secret selected", () => {
+    // Arrange
+    const state = newAgentProfileFormState(deps);
+
+    // Act
+    const input = buildAgentProfileSaveInput(state, deps);
+
+    // Assert
+    expect(input.mcp_server_refs).toEqual([]);
+    expect(input.secret_refs).toEqual([]);
+  });
+
+  it.each([
+    { mode: "standard", scope: "personal", refs: null, sent: null },
+    {
+      mode: "standard",
+      scope: "personal_and_organization",
+      refs: null,
+      sent: "personal_and_organization",
+    },
+    {
+      mode: "custom",
+      scope: "personal_and_organization",
+      refs: [],
+      sent: null,
+    },
+  ] as const)(
+    "saves a $mode picker on $scope with scope $sent",
+    ({ mode, scope, refs, sent }) => {
+      // Arrange
+      const state = {
+        ...newAgentProfileFormState(deps),
+        mcpMode: mode,
+        mcpScope: scope,
+        secretsMode: mode,
+        secretsScope: scope,
+      };
+
+      // Act
+      const input = buildAgentProfileSaveInput(state, deps);
+
+      // Assert
+      expect(input.mcp_server_refs).toEqual(refs);
+      expect(input.mcp_server_scope).toBe(sent);
+      expect(input.secret_refs).toEqual(refs);
+      expect(input.secret_scope).toBe(sent);
+    },
+  );
+
+  it.each([
+    { stored: undefined, scope: "personal" },
+    {
+      stored: "personal_and_organization",
+      scope: "personal_and_organization",
+    },
+  ])(
+    "edits an unrestricted profile stored with scope $stored as $scope",
+    ({ stored, scope }) => {
+      // Arrange: a profile saved before the scope existed has neither field.
+      const profile = {
+        agent_kind: "openhands" as const,
+        id: "p1",
+        name: "reviewer",
+        revision: 1,
+        llm_profile_ref: "Default",
+        mcp_server_refs: null,
+        mcp_server_scope: stored,
+        secret_refs: null,
+        secret_scope: stored,
+      };
+
+      // Act
+      const state = agentProfileFormStateFromProfile(profile, deps);
+
+      // Assert
+      expect(state.mcpMode).toBe("standard");
+      expect(state.mcpScope).toBe(scope);
+      expect(state.secretsMode).toBe("standard");
+      expect(state.secretsScope).toBe(scope);
+    },
+  );
 });

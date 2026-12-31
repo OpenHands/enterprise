@@ -46,9 +46,24 @@ export const AGENT_PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export type ProfileScopeMode = "standard" | "custom";
 
 /**
+ * What a personal profile's "standard" MCP or secrets picker covers: the
+ * member's own entries, or the organization's as well (OHE-3842).
+ */
+export type ProfileResourceScope = "personal" | "personal_and_organization";
+
+/**
+ * Read a stored ``mcp_server_scope`` / ``secret_scope``. Unset means the
+ * member's own entries, so a profile saved before the field existed reads
+ * that way too.
+ */
+function readProfileResourceScope(value: unknown): ProfileResourceScope {
+  return value === "personal_and_organization" ? value : "personal";
+}
+
+/**
  * Read a stored profile's named scope (MCP servers or secrets) into picker
- * state. Tri-state on the wire: `null`/absent = no restriction, an array =
- * only those names (`[]` = none).
+ * state. Tri-state on the wire: `null`/absent = every entry in the profile's
+ * scope, an array = only those names (`[]` = none).
  */
 export function readProfileScope(value: unknown): {
   mode: ProfileScopeMode;
@@ -80,8 +95,12 @@ export interface AgentProfileFormState {
   verification: SettingsFormValues;
   mcpMode: ProfileScopeMode;
   mcpSelected: string[];
+  /** What ``mcpMode === "standard"`` covers on a personal profile. */
+  mcpScope: ProfileResourceScope;
   secretsMode: ProfileScopeMode;
   secretsSelected: string[];
+  /** What ``secretsMode === "standard"`` covers on a personal profile. */
+  secretsScope: ProfileResourceScope;
   /** Skill names this profile keeps the agent from loading (``disabled_skills``). */
   disabledSkills: string[];
   /** Shell string shown in the ACP command textarea. */
@@ -147,6 +166,11 @@ export interface AgentProfileFormDeps {
 export function newAgentProfileFormState(
   deps: AgentProfileFormDeps,
 ): AgentProfileFormState {
+  // A new personal profile starts with no MCP server and no secret selected,
+  // so each one it uses is a deliberate choice (OHE-3842). An org profile
+  // keeps its default of every organization-shared secret.
+  const scopeMode: ProfileScopeMode =
+    deps.profileScope === "org" ? "standard" : "custom";
   return {
     agentKind: "openhands",
     llmProfileRef: deps.defaultLlmProfileRef,
@@ -161,10 +185,12 @@ export function newAgentProfileFormState(
     systemPromptText: "",
     condenser: toBehaviorFormValues(deps.schema, "condenser", undefined),
     verification: toBehaviorFormValues(deps.schema, "verification", undefined),
-    mcpMode: "standard",
+    mcpMode: scopeMode,
     mcpSelected: [],
-    secretsMode: "standard",
+    mcpScope: "personal",
+    secretsMode: scopeMode,
     secretsSelected: [],
+    secretsScope: "personal",
     disabledSkills: [],
     acpCommandText: "",
     acpModel: "",
@@ -174,12 +200,26 @@ export function newAgentProfileFormState(
   };
 }
 
-/** The wire value of a picker: ``null`` (no restriction) or the chosen names. */
+/** The wire value of a picker: ``null`` (everything in its scope) or the chosen names. */
 function scopeRefs(
   mode: ProfileScopeMode,
   selected: string[],
 ): string[] | null {
   return mode === "custom" ? selected : null;
+}
+
+/**
+ * The wire value of a picker's scope: set only when a "standard" picker also
+ * takes the organization's entries. Unset is the member's own, and a list
+ * names its entries outright.
+ */
+function scopeValue(
+  mode: ProfileScopeMode,
+  scope: ProfileResourceScope,
+): string | null {
+  return mode === "standard" && scope === "personal_and_organization"
+    ? scope
+    : null;
 }
 
 /** A persona replaces the default prompt; a suffix extends it. */
@@ -203,8 +243,10 @@ export function agentProfileFormStateFromProfile(
   const scoped = {
     mcpMode: mcp.mode,
     mcpSelected: mcp.selected,
+    mcpScope: readProfileResourceScope(profile.mcp_server_scope),
     secretsMode: secrets.mode,
     secretsSelected: secrets.selected,
+    secretsScope: readProfileResourceScope(profile.secret_scope),
     sandboxSpecId: profile.sandbox?.spec_id ?? null,
     sandboxGroupingStrategy: sandboxOptionFromStrategy(
       profile.sandbox_grouping_strategy,
@@ -327,6 +369,8 @@ export function buildAgentProfileSaveInput(
     mcpServerRefs = [];
   }
   const secretRefs = scopeRefs(state.secretsMode, state.secretsSelected);
+  const mcpServerScope = scopeValue(state.mcpMode, state.mcpScope);
+  const secretScope = scopeValue(state.secretsMode, state.secretsScope);
   const sandbox = state.sandboxSpecId ? { spec_id: state.sandboxSpecId } : null;
 
   if (state.agentKind === "acp") {
@@ -348,7 +392,9 @@ export function buildAgentProfileSaveInput(
           : null,
       acp_model: state.acpModel.trim() || null,
       mcp_server_refs: mcpServerRefs,
+      mcp_server_scope: mcpServerScope,
       secret_refs: secretRefs,
+      secret_scope: secretScope,
       sandbox,
       sandbox_grouping_strategy: state.sandboxGroupingStrategy,
       sandbox_permission_level: state.sandboxPermissionLevel,
@@ -373,7 +419,9 @@ export function buildAgentProfileSaveInput(
             isStandardToolList(storedTools) ? storedTools : undefined,
           ),
     mcp_server_refs: mcpServerRefs,
+    mcp_server_scope: mcpServerScope,
     secret_refs: secretRefs,
+    secret_scope: secretScope,
     sandbox,
     sandbox_grouping_strategy: state.sandboxGroupingStrategy,
     sandbox_permission_level: state.sandboxPermissionLevel,

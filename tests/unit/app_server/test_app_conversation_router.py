@@ -1906,6 +1906,7 @@ class TestConversationScopedConfigurationEndpoints:
             user_id='user-1',
             org_id=org_id,
             org_only=False,
+            personal_only=False,
             names=['PROXIED_SECRET'],
             taken=(),
             sandbox_id=ctx.sandbox.id,

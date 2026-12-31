@@ -112,6 +112,7 @@ from server.verified_models.default_profile import (
     materialize_default_llm_profile,
 )
 from storage.agent_profile_resolution import (
+    PERSONAL_AND_ORGANIZATION,
     AgentProfileScope,
     launch_mcp_config,
     load_agent_profiles,
@@ -119,6 +120,7 @@ from storage.agent_profile_resolution import (
     load_member_agent_profiles,
     member_mcp_config,
     org_launch_stores,
+    uses_personal_only,
 )
 from storage.database import a_session_maker
 from storage.org import Org
@@ -731,6 +733,20 @@ def _reject_unknown_sandbox_permission_level(profile: AgentProfile) -> None:
         )
 
 
+def _reject_unknown_resource_scopes(profile: AgentProfile) -> None:
+    """422 unless the profile's secret and MCP server scopes are ones this
+    deployment knows: unset, or the organization's as well as the member's."""
+    for label, value in (
+        ('Secret scope', profile.secret_scope),
+        ('MCP server scope', profile.mcp_server_scope),
+    ):
+        if value is not None and value != PERSONAL_AND_ORGANIZATION:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"{label} '{value}' is not supported",
+            )
+
+
 def _with_canonical_sandbox_grouping_strategy(profile: AgentProfile) -> AgentProfile:
     """The profile with its sandbox option reduced to one of the two.
 
@@ -1038,7 +1054,9 @@ async def save_agent_profile(
     names a sandbox spec this deployment does not offer, or when
     ``sandbox_grouping_strategy`` is not a ``SandboxGroupingStrategy`` value, or
     when ``sandbox_permission_level`` is neither ``full_access`` nor an access
-    level. A retired sharing strategy is saved as ``GROUP_BY_NEWEST``.
+    level, or when ``secret_scope`` or ``mcp_server_scope`` is set to anything
+    but ``personal_and_organization``. A retired sharing strategy is saved as
+    ``GROUP_BY_NEWEST``.
     """
     # Validation needs no row lock, and the secret-name lookup opens its own
     # session, so both run before the collection is locked.
@@ -1046,6 +1064,7 @@ async def save_agent_profile(
     await _reject_unknown_sandbox_spec(profile, sandbox_spec_service)
     _reject_unknown_sandbox_grouping_strategy(profile)
     _reject_unknown_sandbox_permission_level(profile)
+    _reject_unknown_resource_scopes(profile)
     profile = _with_canonical_sandbox_grouping_strategy(profile)
     if scope == 'org':
         await _enforce_org_profile_constraints(profile, effective_org_id)
@@ -1386,9 +1405,16 @@ async def materialize_agent_profile(
     redacted. Delegates entirely to ``resolve_agent_profile_dry_run``.
     """
     org, member = await _get_org_and_member(effective_org_id, user_id)
-    profile, _found_scope = _load_named_profile(scope, org, member, name)
+    profile, found_scope = _load_named_profile(scope, org, member, name)
 
-    mcp_config = launch_mcp_config(org, member)
+    if member is not None and uses_personal_only(
+        found_scope, profile.mcp_server_refs, profile.mcp_server_scope
+    ):
+        # The launch leaves the organization's listings out of this profile,
+        # so the preview does too (OHE-3842).
+        mcp_config = member_mcp_config(member)
+    else:
+        mcp_config = launch_mcp_config(org, member)
     async with a_session_maker() as session:
         model_name = await get_openhands_default_model_name(session)
     stores = org_launch_stores(

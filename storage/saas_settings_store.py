@@ -70,6 +70,7 @@ from server.verified_models.default_profile import (
     uses_deployment_default_profile,
 )
 from storage.agent_profile_resolution import (
+    AgentProfileScope,
     apply_provider_connection,
     load_agent_profiles,
     load_llm_profiles,
@@ -77,8 +78,10 @@ from storage.agent_profile_resolution import (
     load_meta_profiles,
     load_provider_connections,
     locate_agent_profile,
+    member_mcp_config,
     org_launch_stores,
     resolve_org_profile_llm,
+    uses_personal_only,
 )
 from storage.database import a_session_maker
 from storage.lite_llm_manager import (
@@ -370,12 +373,24 @@ class SaasSettingsStore(SettingsStore):
             break
         if profile is None:
             raise HTTPException(404, detail={'code': 'agent_profile_not_found'})
-        try:
-            mcp_config = coerce_persisted_mcp_config(
-                merged_agent_settings.get('mcp_config') or {}
-            )
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(422, detail={'code': 'invalid_mcp_config'}) from exc
+        # The personal collection is searched first, so an id it holds is the
+        # profile found above.
+        scope: AgentProfileScope = (
+            'personal'
+            if active_id in (personal_envelope or {}).get('profiles', {})
+            else 'org'
+        )
+        if uses_personal_only(scope, profile.mcp_server_refs, profile.mcp_server_scope):
+            # The organization's listings merged into the launch view stay out
+            # of this profile (OHE-3842).
+            mcp_config = member_mcp_config(org_member)
+        else:
+            try:
+                mcp_config = coerce_persisted_mcp_config(
+                    merged_agent_settings.get('mcp_config') or {}
+                )
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(422, detail={'code': 'invalid_mcp_config'}) from exc
         try:
             launched = resolve(
                 profile,
@@ -840,10 +855,18 @@ class SaasSettingsStore(SettingsStore):
                 # Which collection the launched profile came from, read by
                 # conversation-start's secrets setup: an org-scoped profile
                 # with an explicit list resolves it against the org-shared
-                # secrets only (OHE-3088).
+                # secrets only (OHE-3088). A personal profile that lists no
+                # secrets and has not asked for the organization's as well
+                # launches with the member's own only (OHE-3842).
                 located = locate_agent_profile(org, org_member, resolved_id)
                 if located is not None:
-                    kwargs['active_agent_profile_scope'] = located[1]
+                    launched, launched_scope = located
+                    kwargs['active_agent_profile_scope'] = launched_scope
+                    kwargs['active_agent_profile_personal_secrets_only'] = (
+                        uses_personal_only(
+                            launched_scope, launched.secret_refs, launched.secret_scope
+                        )
+                    )
             # The org's active Model Router applies to every launch, whether it
             # runs the composed settings or a resolved Agent Profile.
             self._apply_org_model_router(

@@ -739,6 +739,15 @@ def _apply_profile_secret_scope(
     return {name: value for name, value in secrets.items() if name in allowed}
 
 
+def _personal_secrets_only(user: UserInfo) -> bool:
+    """Whether the launched profile takes the member's own secrets only.
+
+    Set for a personal profile that lists no secrets and has not asked for the
+    organization's shared ones as well (OHE-3842).
+    """
+    return getattr(user, 'active_agent_profile_personal_secrets_only', False) is True
+
+
 def _compose_system_message_suffix(
     profile_suffix: str | None,
     runtime_suffix: str | None,
@@ -3276,7 +3285,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         The member's personal secrets merged with the org's shared ones, as
         ``user_context.get_secrets()`` returns them — unless the launched Agent
-        Profile is org-scoped. An org profile is shared configuration, so it
+        Profile narrows them. An org profile is shared configuration, so it
         launches with the org-shared secrets only, never with a member's
         personal secrets (OHE-3088): every shared secret when the profile sets
         no ``secret_refs`` ("no profile restriction", OHE-3935), otherwise the
@@ -3291,8 +3300,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         one to shield and its personal secrets are the only secrets it has:
         the exclusion is vacuous there and would only strip the member's own
         secrets (OSS-15493). Keep the merged view for that case.
+
+        A personal profile that lists no secrets and has not asked for the
+        organization's as well launches with the member's own secrets only:
+        the org-shared ones are left out (OHE-3842).
         """
         secrets = await self.user_context.get_secrets()
+        if _personal_secrets_only(user):
+            return {
+                name: secret
+                for name, secret in secrets.items()
+                if secret.scope != CustomSecretScope.ORGANIZATION.value
+            }
         if getattr(user, 'active_agent_profile_scope', None) != 'org':
             return secrets
 
@@ -3350,7 +3369,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         approved hosts. The launched profile's scope applies as it does to
         delivered secrets, and so does a custom secret's precedence: a name
         already in ``secrets`` keeps its source. An org-scoped profile gets the
-        org's shared secrets only, as in ``_launch_custom_secrets``.
+        org's shared secrets only, and a personal profile limited to the
+        member's own gets none of the shared ones, as in
+        ``_launch_custom_secrets``.
         """
         if not secret_proxy_hooks.enabled():
             return
@@ -3364,6 +3385,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     getattr(user, 'active_agent_profile_scope', None) == 'org'
                     and str(org_id) != user.id
                 ),
+                personal_only=_personal_secrets_only(user),
                 names=getattr(user, 'active_agent_profile_secret_refs', None),
                 taken=set(secrets),
                 sandbox_id=sandbox.id,
