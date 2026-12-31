@@ -127,18 +127,16 @@ def test_upgrade_creates_missing_table_independently_on_partial_schema(
             ).scalar_one()
             == 0
         )
-    with session_maker() as session:
-        session.add(
-            CustomerGatewayMemberCredential(
-                org_id=org,
-                user_id=user,
-                ciphertext='NEW-CIPHERTEXT',
-                fingerprint='fp2',
-                allowed_models=[],
-                updated_by='op',
-            )
+    # Plain SQL: the ORM model also has columns that later migrations add.
+    with engine.begin() as c:
+        c.execute(
+            text(
+                'INSERT INTO customer_gateway_member_credential '
+                '(org_id, user_id, ciphertext, fingerprint, allowed_models, updated_by) '
+                "VALUES (:o, :u, 'NEW-CIPHERTEXT', 'fp2', '[]', 'op')"
+            ),
+            {'o': org, 'u': user},
         )
-        session.commit()
     assert _ciphertexts(engine) == ['NEW-CIPHERTEXT']
 
 

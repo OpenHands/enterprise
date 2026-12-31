@@ -314,6 +314,14 @@ _SCOPE_ROUTES: dict[str, tuple[str, ...]] = {
         'DELETE /api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
         'PUT /api/organizations/{org_id}/service-accounts/{sa_id}/secrets/{secret_name}',
     ),
+    # No response returns a member's key; see server.llm_gateway.admin_routes.
+    LLM_GATEWAY_ADMIN: (
+        'GET /api/organizations/{org_id}/llm-gateway',
+        'PUT /api/organizations/{org_id}/llm-gateway',
+        'POST /api/organizations/{org_id}/llm-gateway/probe',
+        'GET /api/organizations/{org_id}/llm-gateway/credentials',
+        'PUT /api/organizations/{org_id}/llm-gateway/credentials/{user_id}',
+    ),
     'org:budgets:write': (
         'PATCH /api/organizations/{org_id}/budgets',
         'DELETE /api/organizations/{org_id}/budgets/overrides/{user_id}',
