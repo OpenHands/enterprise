@@ -68,10 +68,10 @@ uvx "uv@${UV_VERSION}" lock
 
 This ensures that lockfile updates only contain actual dependency changes, not tool version migration artifacts.
 
-`pyproject.toml` currently pins SDK 1.67.0, LiteLLM 1.108.3, and
-`filelock>=4.3.2`. The lockfile resolves Pydantic 2.14.4 and virtualenv
-21.15.6; the separate mypy pre-commit environment pins the same SDK and
-Pydantic versions in `dev_config/python/.pre-commit-config.yaml`. Check both
+`pyproject.toml` currently pins SDK 1.73.1, LiteLLM 1.108.3, and
+`filelock>=4.5.2`. The lockfile resolves Pydantic 2.14.4 and virtualenv
+21.15.6; the separate mypy pre-commit environment pins SDK 1.73.0 and
+Pydantic 2.14.4 in `dev_config/python/.pre-commit-config.yaml`. Check both
 environments when updating these dependencies.
 
 ## PR-Specific Artifacts (`.pr/` directory)
