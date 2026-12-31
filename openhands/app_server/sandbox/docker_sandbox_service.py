@@ -25,6 +25,7 @@ from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxServiceInjector,
     ProviderOutcome,
 )
+from openhands.app_server.sandbox.org_observability_env import apply_org_observability
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -525,6 +526,7 @@ class DockerSandboxService(ManagedSandboxService):
         env_vars = await customer_gateway_hooks.sandbox_environment(
             credential_org_id, env_vars
         )
+        await apply_org_observability(env_vars, credential_org_id, self.db_session)
 
         # Set CORS origins for remote browser access when web_url is configured.
         # This allows the agent-server container to accept requests from the

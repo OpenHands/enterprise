@@ -75,6 +75,10 @@ from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.user.user_models import LOCAL_USER_ID
 from openhands.app_server.user_auth.default_user_auth import DefaultUserAuth
+from storage.org_observability import (
+    OtlpObservabilityBackend,
+    dump_org_observability,
+)
 
 OWNER_ID = 'user123'
 CREATED_AT = datetime(2024, 1, 15, 10, 30, tzinfo=timezone.utc)
@@ -3438,3 +3442,18 @@ async def test_start_defaults_to_started_through_the_sandbox_api(service, db_ses
     stored = await db_session.get(StoredSandbox, sandbox.id)
     assert stored.started_by == 'SANDBOX_API'
     assert sandbox.started_by is SandboxStartedBy.SANDBOX_API
+
+
+@pytest.mark.asyncio
+async def test_start_sends_the_org_tracing_backend(service, create_org):
+    config = OtlpObservabilityBackend(endpoint='https://otel.acme.example')
+    org = create_org(observability_config=dump_org_observability(config))
+    service.user_context.get_effective_org_id = AsyncMock(return_value=org.id)
+    with patch.object(service, 'pause_old_sandboxes', return_value=[]):
+        container = service.docker_client.containers.run.return_value
+        container.status = 'running'
+        container.attrs = {'Config': {'Env': []}, 'NetworkSettings': {'Ports': {}}}
+        await service.start_sandbox(sandbox_id='org-tracing')
+    environment = service.docker_client.containers.run.call_args[1]['environment']
+    assert environment['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] == config.endpoint
+    assert environment['LMNR_PROJECT_API_KEY'] == ''

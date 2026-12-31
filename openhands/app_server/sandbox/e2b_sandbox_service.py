@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from posixpath import dirname
 from typing import Any, AsyncGenerator, ClassVar
+from uuid import UUID
 
 import base62
 import httpx
@@ -30,6 +31,7 @@ from openhands.app_server.sandbox.managed_sandbox_service import (
     ManagedSandboxServiceInjector,
     ProviderOutcome,
 )
+from openhands.app_server.sandbox.org_observability_env import apply_org_observability
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
@@ -508,7 +510,11 @@ class E2BSandboxService(ManagedSandboxService):
             self.db_session.add(stored_sandbox)
             await self.db_session.flush()
             await self._initialize_agent_server(
-                e2b_sandbox_id, sandbox_spec, session_api_key, extra_env=extra_env
+                e2b_sandbox_id,
+                sandbox_spec,
+                session_api_key,
+                credential_org_id,
+                extra_env=extra_env,
             )
         except BaseException:
             # Init is never retried: the rotated secret_key means a second
@@ -546,6 +552,7 @@ class E2BSandboxService(ManagedSandboxService):
         e2b_sandbox_id: str,
         sandbox_spec: E2BSandboxSpecInfo,
         session_api_key: str,
+        credential_org_id: UUID | None,
         extra_env: dict[str, str] | None = None,
     ) -> None:
         """Wait for the dormant agent server and hand it its runtime config."""
@@ -559,6 +566,9 @@ class E2BSandboxService(ManagedSandboxService):
         try:
             body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
             await apply_public_skill_policy(body['env'], self.db_session)
+            await apply_org_observability(
+                body['env'], credential_org_id, self.db_session
+            )
             response = await self.httpx_client.post(
                 f'{agent_server_url}/api/init',
                 json=body,
