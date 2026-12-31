@@ -5,6 +5,7 @@ import { Plus } from "lucide-react";
 import { OrgModal } from "#/components/shared/modals/org-modal";
 import { useDeleteSandboxSpec } from "#/hooks/mutation/use-sandbox-spec-mutations";
 import { useSuperAdminSandboxSpecs } from "#/hooks/query/use-super-admin-sandbox-specs";
+import { useSandboxSpecProvider } from "#/hooks/use-sandbox-spec-provider";
 import type { SandboxSpec } from "#/api/sandbox-specs-service/sandbox-specs.types";
 import LinkExternalIcon from "#/icons/link-external.svg?react";
 import { I18nKey } from "#/i18n/declaration";
@@ -15,6 +16,8 @@ import {
   SuperAdminRowMenu,
   SuperAdminTable,
 } from "./super-admin-chrome";
+import { TemplateStatusLabel } from "./opensandbox-template-status";
+import { SandboxProviders } from "./sandbox-provider-tabs";
 import { summarizeResources } from "./sandbox-spec-form";
 
 const CUSTOM_IMAGE_DOCS_URL =
@@ -29,14 +32,25 @@ export const sandboxSpecPermissionsPath = (name: string) =>
 export function SuperAdminSandboxSpecs() {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const { search } = useSandboxSpecProvider();
   const { data, isLoading, isError } = useSuperAdminSandboxSpecs();
   const deleteRuntime = useDeleteSandboxSpec();
   const [runtimeToDelete, setRuntimeToDelete] = useState<SandboxSpec | null>(
     null,
   );
 
-  const runtimes = useMemo(() => data ?? [], [data]);
+  const runtimes = useMemo(() => data?.configs ?? [], [data]);
+  const isOpenSandbox = data?.provider === "opensandbox";
   const hasConfigMapRuntimes = runtimes.some((row) => row.source === "file");
+
+  const undeletableReason = ({ source }: SandboxSpec) => {
+    if (source === "file") {
+      return t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_DELETE_CONFIGMAP);
+    }
+    return source === "built_in"
+      ? t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_DELETE_BUILT_IN)
+      : undefined;
+  };
 
   const confirmDelete = () => {
     if (!runtimeToDelete) {
@@ -81,12 +95,15 @@ export function SuperAdminSandboxSpecs() {
             variant="primary"
             testId="super-admin-add-sandbox-spec"
             startContent={<Plus className="h-4 w-4" />}
-            onClick={() => navigate(`${SUPER_ADMIN_PATHS.sandboxSpecs}/new`)}
+            onClick={() =>
+              navigate(`${SUPER_ADMIN_PATHS.sandboxSpecs}/new${search}`)
+            }
           >
             {t(I18nKey.SUPER_ADMIN$ADD_SANDBOX_SPEC)}
           </BrandButton>
         }
       />
+      <SandboxProviders current={data?.provider} />
       {hasConfigMapRuntimes ? (
         <p
           data-testid="super-admin-sandbox-specs-configmap-notice"
@@ -121,11 +138,14 @@ export function SuperAdminSandboxSpecs() {
             key: "image",
             header: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_IMAGE),
             className: "w-[30%]",
-            render: (row) => (
-              <span className="block truncate" title={row.image}>
-                {row.image}
-              </span>
-            ),
+            render: (row) => {
+              const image = row.image ?? data?.default_image ?? "";
+              return (
+                <span className="block truncate" title={image}>
+                  {image}
+                </span>
+              );
+            },
           },
           {
             key: "resources",
@@ -133,12 +153,20 @@ export function SuperAdminSandboxSpecs() {
             className: "w-[14%]",
             render: (row) => summarizeResources(row) || "—",
           },
-          {
-            key: "idle",
-            header: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_COL_IDLE_TIMEOUT),
-            className: "w-[12%]",
-            render: (row) => (row.idle_seconds ? `${row.idle_seconds}s` : "—"),
-          },
+          isOpenSandbox
+            ? {
+                key: "template",
+                header: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_COL_TEMPLATE),
+                className: "w-[12%]",
+                render: (row) => <TemplateStatusLabel build={row.build} />,
+              }
+            : {
+                key: "idle",
+                header: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_COL_IDLE_TIMEOUT),
+                className: "w-[12%]",
+                render: (row) =>
+                  row.idle_seconds ? `${row.idle_seconds}s` : "—",
+              },
           {
             key: "access",
             header: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_COL_ACCESS),
@@ -148,15 +176,19 @@ export function SuperAdminSandboxSpecs() {
                 ? t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PRIVATE)
                 : t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_ACCESS_PUBLIC),
           },
-          {
-            key: "source",
-            header: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_COL_SOURCE),
-            className: "w-[12%]",
-            render: (row) =>
-              row.source === "file"
-                ? t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_SOURCE_FILE)
-                : t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_SOURCE_DB),
-          },
+          ...(isOpenSandbox
+            ? []
+            : [
+                {
+                  key: "source",
+                  header: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_COL_SOURCE),
+                  className: "w-[12%]",
+                  render: (row: SandboxSpec) =>
+                    row.source === "file"
+                      ? t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_SOURCE_FILE)
+                      : t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_SOURCE_DB),
+                },
+              ]),
           {
             key: "actions",
             header: "",
@@ -169,23 +201,23 @@ export function SuperAdminSandboxSpecs() {
                   {
                     label: t(I18nKey.BUTTON$EDIT),
                     testId: `super-admin-sandbox-spec-edit-${row.name}`,
-                    onSelect: () => navigate(sandboxSpecPath(row.name)),
+                    onSelect: () =>
+                      navigate(`${sandboxSpecPath(row.name)}${search}`),
                   },
                   {
                     label: t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_PERMISSIONS),
                     testId: `super-admin-sandbox-spec-permissions-${row.name}`,
                     onSelect: () =>
-                      navigate(sandboxSpecPermissionsPath(row.name)),
+                      navigate(
+                        `${sandboxSpecPermissionsPath(row.name)}${search}`,
+                      ),
                   },
                   {
                     label: t(I18nKey.BUTTON$DELETE),
                     testId: `super-admin-sandbox-spec-delete-${row.name}`,
                     destructive: true,
-                    isDisabled: row.source === "file",
-                    title:
-                      row.source === "file"
-                        ? t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_DELETE_CONFIGMAP)
-                        : undefined,
+                    isDisabled: row.source !== null && row.source !== "db",
+                    title: undeletableReason(row),
                     onSelect: () => setRuntimeToDelete(row),
                   },
                 ]}

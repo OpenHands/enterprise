@@ -8,6 +8,7 @@ import type { SandboxSpecAccess } from "#/api/sandbox-specs-service/sandbox-spec
 import { useUpdateSandboxSpecAccess } from "#/hooks/mutation/use-sandbox-spec-mutations";
 import { useSuperAdminTeamOrganizations } from "#/hooks/query/use-super-admin";
 import { useSuperAdminSandboxSpecAccess } from "#/hooks/query/use-super-admin-sandbox-specs";
+import { useSandboxSpecProvider } from "#/hooks/use-sandbox-spec-provider";
 import { cn } from "#/utils/utils";
 import { I18nKey } from "#/i18n/declaration";
 import { SUPER_ADMIN_PATHS } from "#/constants/super-admin-nav";
@@ -140,6 +141,7 @@ export function SuperAdminSandboxSpecPermissions() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { name = "" } = useParams<{ name: string }>();
+  const { search } = useSandboxSpecProvider();
   const {
     data: access,
     isLoading,
@@ -154,7 +156,7 @@ export function SuperAdminSandboxSpecPermissions() {
       <button
         type="button"
         data-testid="super-admin-sandbox-spec-permissions-back"
-        onClick={() => navigate(SUPER_ADMIN_PATHS.sandboxSpecs)}
+        onClick={() => navigate(`${SUPER_ADMIN_PATHS.sandboxSpecs}${search}`)}
         className={cn(
           "inline-flex w-fit shrink-0 items-center gap-1.5",
           "text-xs font-medium text-[var(--oh-muted)] hover:text-white",

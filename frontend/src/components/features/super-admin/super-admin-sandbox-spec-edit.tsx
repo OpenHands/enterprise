@@ -17,6 +17,7 @@ import type {
   SandboxSpecTest,
   SandboxSpecTestReason,
 } from "#/api/sandbox-specs-service/sandbox-specs.types";
+import { useSandboxSpecProvider } from "#/hooks/use-sandbox-spec-provider";
 import { cn } from "#/utils/utils";
 import { I18nKey } from "#/i18n/declaration";
 import { SUPER_ADMIN_PATHS } from "#/constants/super-admin-nav";
@@ -26,6 +27,7 @@ import {
   SettingsTextarea,
   SuperAdminPageHeader,
 } from "./super-admin-chrome";
+import { OpenSandboxSpecForm } from "./opensandbox-spec-form";
 import {
   EMPTY_SANDBOX_SPEC_FORM,
   type SandboxSpecFormErrors,
@@ -161,6 +163,7 @@ function SandboxSpecForm({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const { search } = useSandboxSpecProvider();
   const createRuntime = useCreateSandboxSpec();
   const updateRuntime = useUpdateSandboxSpec();
   const isNew = runtime === null;
@@ -204,7 +207,7 @@ function SandboxSpecForm({
         {
           // The new spec's own page tests it and shows how that went.
           onSuccess: (created) =>
-            navigate(sandboxSpecPath(created.name), {
+            navigate(`${sandboxSpecPath(created.name)}${search}`, {
               state: { runTest: true },
             }),
         },
@@ -544,8 +547,11 @@ export function SuperAdminSandboxSpecEdit() {
   const location = useLocation();
   const { name } = useParams<{ name: string }>();
   const isNew = name === undefined;
+  const { search } = useSandboxSpecProvider();
   const { data, isLoading, isError } = useSuperAdminSandboxSpecs();
-  const runtime = isNew ? null : data?.find((item) => item.name === name);
+  const runtime = data?.configs.find((item) => item.name === name) ?? null;
+  // A build that moves on must not reset what the form holds.
+  const { build, ...saved } = runtime ?? {};
   // Held here because the form below is replaced whenever its spec is saved.
   const test = useSandboxSpecTest(name);
 
@@ -554,7 +560,7 @@ export function SuperAdminSandboxSpecEdit() {
   const runTest = Boolean(location.state?.runTest);
   useEffect(() => {
     if (name && runTest) {
-      navigate(location.pathname, { replace: true, state: null });
+      navigate(`${location.pathname}${search}`, { replace: true, state: null });
       test.start(name);
     }
   }, [name, runTest]);
@@ -567,7 +573,7 @@ export function SuperAdminSandboxSpecEdit() {
       <button
         type="button"
         data-testid="super-admin-sandbox-spec-edit-back"
-        onClick={() => navigate(SUPER_ADMIN_PATHS.sandboxSpecs)}
+        onClick={() => navigate(`${SUPER_ADMIN_PATHS.sandboxSpecs}${search}`)}
         className={cn(
           "inline-flex w-fit shrink-0 items-center gap-1.5",
           "text-xs font-medium text-[var(--oh-muted)] hover:text-white",
@@ -585,13 +591,12 @@ export function SuperAdminSandboxSpecEdit() {
         }
         subtitle={isNew ? "" : (name ?? "")}
       />
-      {isNew ? <SandboxSpecForm runtime={null} test={test} /> : null}
-      {!isNew && isLoading ? (
+      {isLoading ? (
         <p className="text-sm text-[var(--oh-muted)]">
           {t(I18nKey.SUPER_ADMIN$LOADING)}
         </p>
       ) : null}
-      {!isNew && isError ? (
+      {isError ? (
         <p className="text-sm text-red-400">
           {t(I18nKey.SUPER_ADMIN$LOAD_ERROR)}
         </p>
@@ -604,9 +609,16 @@ export function SuperAdminSandboxSpecEdit() {
           {t(I18nKey.SUPER_ADMIN$SANDBOX_SPEC_NOT_FOUND)}
         </p>
       ) : null}
-      {runtime ? (
+      {data?.provider === "opensandbox" && (isNew || runtime) ? (
+        <OpenSandboxSpecForm
+          key={JSON.stringify(saved)}
+          spec={runtime}
+          defaultImage={data.default_image ?? ""}
+        />
+      ) : null}
+      {data?.provider === "remote" && (isNew || runtime) ? (
         <SandboxSpecForm
-          key={JSON.stringify(runtime)}
+          key={JSON.stringify(saved)}
           runtime={runtime}
           test={test}
         />

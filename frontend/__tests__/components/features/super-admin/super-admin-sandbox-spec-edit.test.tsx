@@ -6,7 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sandboxSpecsService } from "#/api/sandbox-specs-service/sandbox-specs-service.api";
 import type { SandboxSpecTest } from "#/api/sandbox-specs-service/sandbox-specs.types";
 import { SuperAdminSandboxSpecEdit } from "#/components/features/super-admin/super-admin-sandbox-spec-edit";
-import { CONFIGMAP_RUNTIME, LARGE_RUNTIME } from "./sandbox-spec-fixtures";
+import {
+  CONFIGMAP_RUNTIME,
+  LARGE_RUNTIME,
+  runtimeApiSpecs,
+} from "./sandbox-spec-fixtures";
 
 function renderPage(path: string) {
   const queryClient = new QueryClient({
@@ -41,10 +45,9 @@ const submitButton = () =>
 
 describe("Super Admin sandbox spec form", () => {
   beforeEach(() => {
-    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
-      CONFIGMAP_RUNTIME,
-      LARGE_RUNTIME,
-    ]);
+    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue(
+      runtimeApiSpecs(CONFIGMAP_RUNTIME, LARGE_RUNTIME),
+    );
   });
 
   afterEach(() => {
@@ -57,9 +60,9 @@ describe("Super Admin sandbox spec form", () => {
     const createRuntime = vi
       .spyOn(sandboxSpecsService, "createSandboxSpec")
       .mockResolvedValue(created);
-    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
-      created,
-    ]);
+    vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue(
+      runtimeApiSpecs(created),
+    );
     renderPage("/super-admin/sandbox-specs/new");
 
     await screen.findByTestId("super-admin-sandbox-spec-form");
@@ -338,9 +341,9 @@ describe("Super Admin sandbox spec form", () => {
       vi.spyOn(sandboxSpecsService, "createSandboxSpec").mockResolvedValue(
         created,
       );
-      vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue([
-        created,
-      ]);
+      vi.spyOn(sandboxSpecsService, "listSandboxSpecs").mockResolvedValue(
+        runtimeApiSpecs(created),
+      );
       const { start } = mockTest(PASSED);
       renderPage("/super-admin/sandbox-specs/new");
       await screen.findByTestId("super-admin-sandbox-spec-form");
