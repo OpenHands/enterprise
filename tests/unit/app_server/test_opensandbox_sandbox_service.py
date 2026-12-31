@@ -227,6 +227,7 @@ class TestStartSandbox:
         assert webhook['base_url'] == f'{WEBHOOK_URL}/api/v1/webhooks'
         callback_key = webhook['headers']['X-Callback-Key']
         assert callback_key != sandbox.session_api_key
+        assert webhook['flush_delay'] == 1.0
         assert body['allow_cors_origins'] == [WEB_URL]
 
         row = (await db_session.execute(select(StoredSandbox))).scalar_one()
