@@ -276,6 +276,7 @@ def _get_feature_flags() -> WebClientFeatureFlags:
         ),
         enable_org_agent_profiles=_env_flag_enabled('ENABLE_ORG_AGENT_PROFILES'),
         enable_org_mcp_servers=_env_flag_enabled('ENABLE_ORG_MCP_SERVERS'),
+        enable_marketplace=_env_flag_enabled('ENABLE_MARKETPLACE'),
         enable_model_router=_env_flag_enabled('ENABLE_MODEL_ROUTER'),
         enable_service_accounts=_env_flag_enabled('ENABLE_SERVICE_ACCOUNTS'),
         github_scope_repo_search_to_installations=_env_flag_enabled(

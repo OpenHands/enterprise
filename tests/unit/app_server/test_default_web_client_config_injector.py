@@ -574,6 +574,52 @@ class TestGetFeatureFlags:
 
         assert config.feature_flags.enable_org_mcp_servers is True
 
+    def test_enable_marketplace_false_by_default(self):
+        """Without ENABLE_MARKETPLACE, Customize keeps the Marketplace hidden."""
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            result = _get_feature_flags()
+            assert result.enable_marketplace is False
+
+    @pytest.mark.parametrize(
+        'value,expected',
+        [
+            ('true', True),
+            ('1', True),
+            ('TRUE', True),
+            ('false', False),
+            ('0', False),
+            ('yes', False),
+        ],
+    )
+    def test_enable_marketplace_env_values(self, value, expected):
+        """ENABLE_MARKETPLACE accepts 'true' and '1' (older Helm charts use '1')."""
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            _get_feature_flags,
+        )
+
+        with patch.dict(os.environ, {'ENABLE_MARKETPLACE': value}):
+            assert _get_feature_flags().enable_marketplace is expected
+
+    def test_enable_marketplace_true_from_structured_env(self):
+        """OHE sets web-client flags in the structured form; that enables it too."""
+        from openhands.agent_server.env_parser import from_env
+        from openhands.app_server.web_client.default_web_client_config_injector import (
+            DefaultWebClientConfigInjector,
+        )
+
+        with patch.dict(
+            os.environ,
+            {'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_MARKETPLACE': 'true'},
+            clear=True,
+        ):
+            config = from_env(DefaultWebClientConfigInjector, 'OH_WEB_CLIENT')
+
+        assert config.feature_flags.enable_marketplace is True
+
     def test_retired_onboarding_flag_in_structured_env_is_ignored(self):
         """A deployment that still sets the removed onboarding flag keeps its other flags."""
         # Arrange
