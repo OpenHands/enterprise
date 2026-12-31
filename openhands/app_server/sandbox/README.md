@@ -209,6 +209,26 @@ no network policy: they only label the pod.
   `egress_group` entries from ConfigMap configs.
 - Specs without a group behave as before, with or without a catalog.
 
+## Signed init
+
+The E2B and Kubernetes agent-sandbox backends start sandboxes from a template
+whose agent server is already running, with no user. The app claims one through
+`POST /api/init`, and signs a short-lived token for that call. The template
+holds only the app's public key, so nothing in it is secret.
+
+The app derives its key pair from `JWT_SECRET`. Print the settings a template
+needs by running this in the app server's container:
+
+```bash
+python -m openhands.app_server.sandbox.agent_server_init > init.env
+```
+
+The agent server image has to be 1.67.0 or later. An older one ignores the
+public key and lets anyone claim the sandbox, so the app refuses it.
+
+When you rotate `JWT_SECRET`, templates built before it work as long as the old
+secret is in `JWT_SECRET_FALLBACKS`. Rebuild them before you remove it.
+
 ## E2B backend
 
 `E2BSandboxService` runs each sandbox as an E2B Firecracker microVM. Select it
@@ -220,23 +240,16 @@ with `RUNTIME=e2b`, which also selects `E2BSandboxSpecService`.
 | `E2B_DOMAIN` | Domain sandbox ports are exposed under, as `https://{port}-{sandbox_id}.{domain}` |
 | `E2B_API_URL` | Control plane URL. Self hosted clusters only; otherwise `https://api.{domain}` |
 | `E2B_TEMPLATE` | Template to start sandboxes from. Defaults to `openhands-agent-server` |
-| `E2B_INIT_API_KEY` | **Required.** The `OH_SECRET_KEY` baked into the template, sent as `X-Init-API-Key` on `POST /api/init` |
 
 Build the template first — sandboxes are created from it, not from an image
 reference:
 
 ```bash
-uv run scripts/e2b/build_template.py
+uv run scripts/e2b/build_template.py --init-env init.env
 ```
 
-The script generates an init key, bakes it into the template as
-`OH_SECRET_KEY`, and prints it at the end as `E2B_INIT_API_KEY=...`. **That
-value must be given to the app server** as `E2B_INIT_API_KEY`. The two are one
-key seen from two sides: the template boots its agent server holding it, and
-the app server has to present the same value to claim a sandbox. Without it
-`start_sandbox` fails before creating anything; with the wrong value the agent
-server answers `POST /api/init` with a 401. Pass `--init-api-key` to rebuild a
-template without rotating its key.
+`init.env` holds the app's public key settings, from
+[Signed init](#signed-init).
 
 The agent server keeps conversations and bash events at `/var/openhands`,
 outside the workspace, so an agent serving its workspace on the app ports
@@ -292,7 +305,6 @@ also selects `K8sAgentSandboxSpecService`.
 | --- | --- |
 | `AGENT_SANDBOX_NAMESPACE` | Namespace of the warm pool. The app makes its claims there |
 | `AGENT_SANDBOX_WARM_POOL` | The `SandboxWarmPool` to claim from. Defaults to `openhands-agent-server` |
-| `AGENT_SANDBOX_INIT_API_KEY` | **Required.** The `OH_SECRET_KEY` in the pool's `SandboxTemplate`, sent as `X-Init-API-Key` on `POST /api/init` |
 | `AGENT_SANDBOX_STATE_DIR` | Directory the template mounts a volume at for the agent server's state, outside the workspace. `/var/openhands` with the example manifests. Unset, the state stays on the workspace volume next to the project, where an agent serving its workspace on the app ports can publish it |
 | `AGENT_SANDBOX_ROUTER_URL` | **Required.** Public URL of the agent-sandbox router's path prefix, for example `https://openhands.example.com/sandbox-router` |
 | `AGENT_SANDBOX_WEBHOOK_BASE_URL` | The app URL pods post events to, when it is not `OH_WEB_URL` |
@@ -308,16 +320,16 @@ it. Set the app's host in `40-ingress.yaml` and the app's ServiceAccount in
 ```bash
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.3/sandbox-with-extensions.yaml
 kubectl apply -f scripts/k8s_agent_sandbox/00-namespace.yaml
-kubectl -n openhands-sandboxes create secret generic agent-server-init \
-  --from-literal=init-api-key="$(openssl rand -hex 32)"
+kubectl -n openhands-sandboxes create configmap agent-server-init \
+  --from-env-file=init.env
 kubectl apply -f scripts/k8s_agent_sandbox/
 ```
 
-Give the app the Secret's value as `AGENT_SANDBOX_INIT_API_KEY`. The manifests
-set up:
+`init.env` holds the app's public key settings, from
+[Signed init](#signed-init). The manifests set up:
 
 - A `SandboxTemplate` running the agent server image with `OH_DEFERRED_INIT=1`
-  and `OH_SECRET_KEY` from that Secret, `service: true`, a readiness probe on
+  and the public key from that ConfigMap, `service: true`, a readiness probe on
   `/ready`, a volume at `/workspace` for the project and one at
   `/var/openhands` for the agent server's state (set
   `AGENT_SANDBOX_STATE_DIR=/var/openhands`). A claim that sets env or volumes is

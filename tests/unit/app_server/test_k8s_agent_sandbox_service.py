@@ -38,6 +38,7 @@ from openhands.app_server.errors import (
     SandboxError,
 )
 from openhands.app_server.sandbox import k8s_agent_sandbox_service
+from openhands.app_server.sandbox.agent_server_init import TEMPLATE_SETTINGS_COMMAND
 from openhands.app_server.sandbox.k8s_agent_sandbox_service import (
     MANAGED_LABEL,
     OWNER_LABEL,
@@ -67,12 +68,13 @@ from openhands.app_server.sandbox.sandbox_store import (
     StoredSandbox,
     hash_session_api_key,
 )
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.utils.encryption_key import EncryptionKey
 
 NAMESPACE = 'openhands-sandboxes'
 POOL = 'openhands-agent-server'
-INIT_API_KEY = 'template-init-key'
 ROUTER_URL = 'https://app.example.com/sandbox-router'
 WEB_URL = 'https://app.example.com'
 OWNER_ID = 'user-1'
@@ -226,6 +228,9 @@ class FakeAgentServer:
 
     async def post(self, url: str, **kwargs):
         assert url.endswith('/api/init'), f'unexpected POST {url}'
+        # The check that init needs a credential. Its body is not a valid init.
+        if kwargs['json'] == []:
+            return _response(401)
         self.init_post_urls.append(url)
         self.init_post_bodies.append(kwargs['json'])
         self.init_post_headers.append(kwargs.get('headers') or {})
@@ -272,7 +277,6 @@ def _service(
     user_id: str | None = OWNER_ID,
     user_context: UserContext | None = None,
     httpx_client=None,
-    init_api_key: str | None = INIT_API_KEY,
     router_url: str = ROUTER_URL,
     web_url: str | None = WEB_URL,
     webhook_base_url: str | None = None,
@@ -284,7 +288,6 @@ def _service(
         id=POOL,
         command=None,
         working_dir='/workspace/project',
-        init_api_key=SecretStr(init_api_key) if init_api_key else None,
         state_dir=state_dir,
     )
     return K8sAgentSandboxService(
@@ -298,6 +301,7 @@ def _service(
         claim_timeout_seconds=CLAIM_TIMEOUT,
         init_timeout_seconds=5,
         poll_interval=0,
+        jwt_service=JwtService(keys=[EncryptionKey(key=SecretStr('app-secret'))]),
         web_url=web_url,
         webhook_base_url=webhook_base_url,
         lifecycle=lifecycle or SandboxLifecycleSettings(),
@@ -398,13 +402,6 @@ class TestStartSandbox:
         assert k8s.claimed == []
 
     @pytest.mark.asyncio
-    async def test_needs_an_init_key_before_claiming(self, k8s, db_session):
-        with pytest.raises(SandboxError, match='AGENT_SANDBOX_INIT_API_KEY'):
-            await _service(db_session, k8s, init_api_key=None).start_sandbox()
-
-        assert k8s.claimed == []
-
-    @pytest.mark.asyncio
     async def test_needs_a_router_url(self, k8s, db_session):
         with pytest.raises(SandboxError, match='AGENT_SANDBOX_ROUTER_URL'):
             await _service(db_session, k8s, router_url='').start_sandbox()
@@ -422,12 +419,15 @@ class TestStartSandbox:
         assert result.scalars().all() == []
 
     @pytest.mark.asyncio
-    async def test_rejected_init_key_deletes_the_claim(self, k8s, db_session):
+    async def test_a_rejected_init_deletes_the_claim(self, k8s, db_session):
         agent_server = FakeAgentServer(init_post_status=401)
 
-        with pytest.raises(SandboxError, match='rejected the init API key'):
+        with pytest.raises(SandboxError) as raised:
             await _service(db_session, k8s, httpx_client=agent_server).start_sandbox()
 
+        detail = str(raised.value.detail)
+        assert POOL in detail
+        assert TEMPLATE_SETTINGS_COMMAND in detail
         assert k8s.deleted == [k8s.claimed[0]['name']]
         assert k8s.claims == {}
 
@@ -478,7 +478,9 @@ class TestInitHandshake:
         assert body['webhooks'] == [{'base_url': f'{WEB_URL}/api/v1/webhooks'}]
         assert body['allow_cors_origins'] == [WEB_URL]
         assert agent_server.init_post_urls == [f'{AGENT_SERVER_URL}/api/init']
-        assert agent_server.init_post_headers[0] == {'X-Init-API-Key': INIT_API_KEY}
+        [headers] = agent_server.init_post_headers
+        assert list(headers) == ['Authorization']
+        assert headers['Authorization'].startswith('Bearer ')
 
     @pytest.mark.asyncio
     async def test_init_body_keeps_the_state_on_the_template_state_volume(
@@ -501,7 +503,7 @@ class TestInitHandshake:
 
     @pytest.mark.asyncio
     async def test_secret_key_is_the_session_key(self, k8s, db_session):
-        """Per sandbox, never the template's shared key, and stable across resume."""
+        """Per sandbox, and stable across resume."""
         agent_server = FakeAgentServer()
 
         sandbox = await _service(
@@ -510,7 +512,6 @@ class TestInitHandshake:
 
         secret_key = agent_server.init_post_bodies[0]['secret_key']
         assert secret_key == sandbox.session_api_key
-        assert secret_key != INIT_API_KEY
 
     @pytest.mark.asyncio
     async def test_env_carries_worker_ports_and_agent_server_env(

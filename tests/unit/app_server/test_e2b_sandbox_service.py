@@ -31,6 +31,7 @@ from openhands.app_server.errors import (
     SandboxError,
 )
 from openhands.app_server.sandbox import e2b_sandbox_service
+from openhands.app_server.sandbox.agent_server_init import TEMPLATE_SETTINGS_COMMAND
 from openhands.app_server.sandbox.e2b_sandbox_service import (
     CREATED_BY_USER_ID_METADATA_KEY,
     MANAGED_METADATA_KEY,
@@ -56,12 +57,13 @@ from openhands.app_server.sandbox.sandbox_store import (
     StoredSandbox,
     hash_session_api_key,
 )
+from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.specifiy_user_context import ADMIN
 from openhands.app_server.user.user_context import UserContext
+from openhands.app_server.utils.encryption_key import EncryptionKey
 
 DOMAIN = 'e2b.example.com'
 TEMPLATE = 'openhands-agent-server'
-INIT_API_KEY = 'template-init-key'
 OWNER_ID = 'user-1'
 OTHER_USER_ID = 'user-2'
 SANDBOX_ID = 'ixyz123'
@@ -171,6 +173,9 @@ class FakeAgentServer:
 
     async def post(self, url: str, **kwargs):
         assert url.endswith('/api/init'), f'unexpected POST {url}'
+        # The check that init needs a credential. Its body is not a valid init.
+        if kwargs['json'] == []:
+            return _response(401)
         self.init_post_bodies.append(kwargs['json'])
         self.init_post_headers.append(kwargs.get('headers') or {})
         return _response(self.init_post_status, {'state': 'ready'})
@@ -221,7 +226,6 @@ def _service(
     httpx_client=None,
     web_url: str | None = WEB_URL,
     permitted_cors_origins: list[str] | None = None,
-    init_api_key: str | None = INIT_API_KEY,
     init_timeout_seconds: int = 5,
     resume_retries: int = 3,
     lifecycle: SandboxLifecycleSettings | None = None,
@@ -230,7 +234,6 @@ def _service(
         id=TEMPLATE,
         command=None,
         working_dir='/workspace/project',
-        init_api_key=SecretStr(init_api_key) if init_api_key else None,
     )
     return E2BSandboxService(
         sandbox_spec_service=PresetSandboxSpecService(specs=[spec]),
@@ -245,6 +248,7 @@ def _service(
         init_poll_interval=0,
         resume_retries=resume_retries,
         resume_retry_interval=0,
+        jwt_service=JwtService(keys=[EncryptionKey(key=SecretStr('app-secret'))]),
         api_url='https://api.e2b.example.com',
         web_url=web_url,
         permitted_cors_origins=permitted_cors_origins or [],
@@ -404,7 +408,9 @@ class TestInitHandshake:
         assert body['conversation_worktree_root'] == '/workspace/worktrees'
         assert body['webhooks'] == [{'base_url': f'{WEB_URL}/api/v1/webhooks'}]
         assert body['allow_cors_origins'] == [WEB_URL]
-        assert agent_server.init_post_headers[0] == {'X-Init-API-Key': INIT_API_KEY}
+        [headers] = agent_server.init_post_headers
+        assert list(headers) == ['Authorization']
+        assert headers['Authorization'].startswith('Bearer ')
 
     @pytest.mark.asyncio
     async def test_secret_key_is_rotated_per_sandbox(self, sdk, db_session):
@@ -417,7 +423,6 @@ class TestInitHandshake:
 
         first, second = (body['secret_key'] for body in agent_server.init_post_bodies)
         assert first != second
-        assert INIT_API_KEY not in (first, second)
 
     @pytest.mark.asyncio
     async def test_env_carries_worker_ports_and_agent_server_env(
@@ -486,37 +491,15 @@ class TestInitHandshake:
         assert 'OH_WEB_URL' in warning.call_args.args[0]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('init_api_key', [None, ''])
-    async def test_a_missing_init_key_fails_before_creating_a_sandbox(
-        self,
-        sdk,
-        init_api_key,
-        db_session,
-    ):
-        agent_server = FakeAgentServer()
-
-        with pytest.raises(SandboxError) as raised:
-            await _service(
-                db_session, httpx_client=agent_server, init_api_key=init_api_key
-            ).start_sandbox()
-
-        sdk.create.assert_not_awaited()
-        sdk.kill.assert_not_awaited()
-        assert not agent_server.init_post_bodies
-        assert 'E2B_INIT_API_KEY' in str(raised.value.detail)
-        assert 'OH_SECRET_KEY' in str(raised.value.detail)
-
-    @pytest.mark.asyncio
-    async def test_a_rejected_init_key_says_so(self, sdk, db_session):
+    async def test_a_rejected_init_says_how_to_fix_the_template(self, sdk, db_session):
         agent_server = FakeAgentServer(init_post_status=401)
 
         with pytest.raises(SandboxError) as raised:
             await _service(db_session, httpx_client=agent_server).start_sandbox()
 
         detail = str(raised.value.detail)
-        assert 'init API key' in detail
-        assert 'OH_SECRET_KEY' in detail
-        assert INIT_API_KEY not in detail
+        assert TEMPLATE in detail
+        assert TEMPLATE_SETTINGS_COMMAND in detail
 
     @pytest.mark.asyncio
     async def test_other_init_failures_keep_the_generic_message(self, sdk, db_session):
@@ -525,7 +508,7 @@ class TestInitHandshake:
         with pytest.raises(SandboxError) as raised:
             await _service(db_session, httpx_client=agent_server).start_sandbox()
 
-        assert 'Failed to initialize sandbox' in str(raised.value.detail)
+        assert 'Failed to initialize the agent server' in str(raised.value.detail)
 
     @pytest.mark.asyncio
     async def test_waits_for_dormant_through_edge_errors(self, sdk, db_session):
