@@ -1252,6 +1252,31 @@ class TestSwitchConversationProfile:
         assert 'agent-server 1.62.0' in exc_info.value.detail
         client.post.assert_not_awaited()
 
+    async def test_refused_by_the_free_model_limit_before_reaching_the_sandbox(self):
+        context = AsyncMock()
+        with (
+            patch(
+                'server.services.free_model_conversation_limit.check_can_switch',
+                AsyncMock(side_effect=HTTPException(status_code=429)),
+            ),
+            patch(_ROUTER + '_get_agent_server_context', new=context),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await switch_conversation_profile(
+                conversation_id=uuid4(),
+                request=SwitchProfileRequest(profile_name='gpt-5'),
+                user_settings=_make_settings_with_profile(),
+                user_context=_make_user_context(),
+                app_conversation_service=MagicMock(),
+                app_conversation_info_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=_make_httpx_client(),
+            )
+
+        assert exc_info.value.status_code == 429
+        context.assert_not_awaited()
+
     async def test_propagates_status_when_conversation_not_reachable(self):
         """A JSONResponse from the helper is mirrored as an HTTPException."""
         settings = _make_settings_with_profile()

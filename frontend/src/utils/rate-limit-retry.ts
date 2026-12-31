@@ -35,6 +35,11 @@ function getHeaderValue(headers: unknown, name: string): string | undefined {
   return typeof matchingHeader === "string" ? matchingHeader : undefined;
 }
 
+const DAILY_LIMIT_CODES = new Set([
+  "daily_sandbox_limit_reached",
+  "daily_free_model_conversation_limit_reached",
+]);
+
 export function isRateLimitError(error: unknown): boolean {
   const axiosError = error as
     | AxiosError<{
@@ -44,7 +49,7 @@ export function isRateLimitError(error: unknown): boolean {
   const detail = axiosError?.response?.data?.detail;
   return (
     (axiosError?.response?.status === 429 || axiosError?.status === 429) &&
-    detail?.code !== "daily_sandbox_limit_reached"
+    !DAILY_LIMIT_CODES.has(detail?.code ?? "")
   );
 }
 

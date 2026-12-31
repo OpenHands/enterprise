@@ -5,10 +5,11 @@ This model stores the SaaS-specific metadata for conversations,
 containing only the conversation_id, user_id, and org_id.
 """
 
+from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, Index, String
+from sqlalchemy import DateTime, ForeignKey, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from storage.base import Base
@@ -31,11 +32,20 @@ class StoredConversationMetadataSaas(Base):
         #   (org_id): org-admin paths select/delete by org_id alone.
         Index('ix_conversation_metadata_saas_user_id_org_id', 'user_id', 'org_id'),
         Index('ix_conversation_metadata_saas_org_id', 'org_id'),
+        Index(
+            'ix_conversation_metadata_saas_user_id_free_model_counted_at',
+            'user_id',
+            'free_model_counted_at',
+            postgresql_where=text('free_model_counted_at IS NOT NULL'),
+        ),
     )
 
     conversation_id: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[UUID] = mapped_column(ForeignKey('user.id'), nullable=False)
     org_id: Mapped[UUID] = mapped_column(ForeignKey('org.id'), nullable=False)
+    free_model_counted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # Relationships
     user: Mapped['User'] = relationship(

@@ -87,6 +87,7 @@ from openhands.app_server.utils.docker_utils import (
 )
 from openhands.sdk import ConversationExecutionStatus, Event
 from openhands.sdk.event import ConversationStateUpdateEvent, ObservationEvent
+from openhands.sdk.llm import LLM, RouterLLM
 from openhands.sdk.mcp.config import (
     MCPOAuthAuthCredential,
     MCPOAuthState,
@@ -454,6 +455,13 @@ async def _resolve_acp_server_key(agent: Any, user_id: str | None) -> str | None
     return None
 
 
+def _llms_in_use(llm: LLM) -> list[LLM]:
+    """Return a router's active LLM, or all its routes before it has picked one."""
+    if not isinstance(llm, RouterLLM):
+        return [llm]
+    return [llm.active_llm] if llm.active_llm else list(llm.llms_for_routing.values())
+
+
 @router.post('/conversations')
 async def on_conversation_update(
     conversation_info: ConversationInfo,
@@ -524,7 +532,7 @@ async def on_conversation_update(
     else:
         # ``AgentBase.llm: LLM`` is non-optional on both arms of the union.
         agent_kind = 'openhands'
-        llm_model = agent.llm.model
+        llm_model = _llms_in_use(agent.llm)[0].model
 
     app_conversation_info = AppConversationInfo(
         id=conversation_info.id,
@@ -568,6 +576,14 @@ async def on_conversation_update(
         await app_conversation_info_service.save_app_conversation_info(
             app_conversation_info, preserve_title=True
         )
+
+    if agent.agent_kind != 'acp':
+        from server.services.free_model_conversation_limit import (
+            schedule_record_conversation,
+        )
+
+        for llm in _llms_in_use(agent.llm):
+            schedule_record_conversation(conversation_info.id, sandbox_record, llm)
 
     # Register SetTitleCallbackProcessor for new conversations created via webhook.
     # This enables auto-titling for conversations created directly on the agent-server
@@ -647,6 +663,7 @@ async def on_event(
     conversation_id: UUID,
     events: list[Any] = Body(...),
     app_conversation_info: AppConversationInfo = Depends(valid_conversation),
+    sandbox_record: SandboxRecord = Depends(valid_sandbox),
     app_conversation_info_service: AppConversationInfoService = app_conversation_info_service_dependency,
     event_service: EventService = event_service_dependency,
 ) -> Success:
@@ -695,6 +712,14 @@ async def on_event(
                 and event.observation.active_model
             ):
                 switched_model = event.observation.active_model
+        if switched_model:
+            from server.services.free_model_conversation_limit import (
+                schedule_record_switched_model,
+            )
+
+            schedule_record_switched_model(
+                conversation_id, sandbox_record, switched_model
+            )
         if switched_model and app_conversation_info.llm_model != switched_model:
             info = await app_conversation_info_service.get_app_conversation_info(
                 conversation_id
@@ -702,6 +727,20 @@ async def on_event(
             if info is not None and info.llm_model != switched_model:
                 info.llm_model = switched_model
                 await app_conversation_info_service.save_app_conversation_info(info)
+
+        # The conversation webhook does not fire when a conversation starts running.
+        model = switched_model or app_conversation_info.llm_model
+        if model and any(
+            isinstance(event, ConversationStateUpdateEvent)
+            and event.key == 'execution_status'
+            and event.value == ConversationExecutionStatus.RUNNING.value
+            for event in parsed_events
+        ):
+            from server.services.free_model_conversation_limit import (
+                schedule_enforce_on_run,
+            )
+
+            schedule_enforce_on_run(conversation_id, sandbox_record, model)
 
         # Analytics: conversation terminal state detection
         # Also persist execution status to database for dashboard queries

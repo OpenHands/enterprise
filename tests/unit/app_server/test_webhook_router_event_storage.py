@@ -12,10 +12,12 @@ from openhands.app_server.event_callback.webhook_router import (
     app_conversation_info_service_dependency,
     event_service_dependency,
     valid_conversation,
+    valid_sandbox,
 )
 from openhands.app_server.event_callback.webhook_router import (
     router as webhook_router,
 )
+from openhands.app_server.sandbox.sandbox_models import SandboxRecord
 from openhands.sdk.event import ConversationStateUpdateEvent
 
 
@@ -39,6 +41,9 @@ def conversation_id():
 def _client(store: _Store, conversation_id, info_service=None) -> TestClient:
     app = FastAPI()
     app.include_router(webhook_router, prefix='/api/v1')
+    app.dependency_overrides[valid_sandbox] = lambda: SandboxRecord(
+        id='sandbox-1', created_by_user_id='user-1'
+    )
     app.dependency_overrides[valid_conversation] = lambda: AppConversationInfo(
         id=conversation_id, sandbox_id='sandbox', created_by_user_id='user'
     )
