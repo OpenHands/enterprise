@@ -34,6 +34,8 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ACP_SERVER_TAG_KEY,
+    APP_MANAGED_TRIGGER_TAG_KEY,
+    AUTOMATION_ORIGIN_TAG_KEYS,
     AppConversationInfo,
     ConversationTrigger,
 )
@@ -242,29 +244,11 @@ def detect_automation_trigger(
     conversation_id: str | None = None,
     sandbox_id: str | None = None,
 ) -> ConversationTrigger | None:
-    """Detect if conversation should have AUTOMATION trigger based on tags.
-
-    Only sets AUTOMATION trigger if:
-    - Current trigger is None (don't override existing trigger)
-    - Tags contain 'automationtrigger', 'automationid', or 'automationrunid' key
-
-    Args:
-        current_trigger: The existing trigger value (may be None)
-        merged_tags: Merged tags dict to inspect
-        conversation_id: Optional conversation ID for logging
-        sandbox_id: Optional sandbox ID for logging
-
-    Returns:
-        ConversationTrigger.AUTOMATION if detected, otherwise current_trigger
-    """
+    """Infer an automation trigger for direct agent-server launches."""
     if current_trigger is not None:
         return current_trigger
 
-    if merged_tags and (
-        merged_tags.get('automationtrigger')
-        or merged_tags.get('automationid')
-        or merged_tags.get('automationrunid')
-    ):
+    if merged_tags and any(merged_tags.get(key) for key in AUTOMATION_ORIGIN_TAG_KEYS):
         _logger.info(
             'Detected automation trigger from conversation tags',
             extra={
@@ -483,13 +467,14 @@ async def on_conversation_update(
     # SDK can set tags via Conversation(tags=...) which includes automation context
     merged_tags = merge_conversation_tags(existing.tags, conversation_info.tags)
 
-    # Determine trigger - check if tags indicate automation, then fall back to existing
-    trigger = detect_automation_trigger(
-        existing.trigger,
-        merged_tags,
-        conversation_id=str(conversation_info.id),
-        sandbox_id=sandbox_record.id,
-    )
+    trigger = existing.trigger
+    if merged_tags.pop(APP_MANAGED_TRIGGER_TAG_KEY, None) != 'true':
+        trigger = detect_automation_trigger(
+            trigger,
+            merged_tags,
+            conversation_id=str(conversation_info.id),
+            sandbox_id=sandbox_record.id,
+        )
     # Conversations created directly on the agent-server (SDK, API clients)
     # carry no trigger; treat them as API-driven, like the V0 bearer default.
     if trigger is None:

@@ -83,6 +83,8 @@ CLIENT_TOOL_RESERVED_NAMES = frozenset(
 # tag-key rule forbids underscores, hence the squashed keys.
 AGENT_PROFILE_ID_TAG_KEY = 'agentprofileid'
 AGENT_PROFILE_REVISION_TAG_KEY = 'agentprofilerevision'
+APP_MANAGED_TRIGGER_TAG_KEY = 'appmanagedtrigger'
+AUTOMATION_ORIGIN_TAG_KEYS = ('automationtrigger', 'automationid', 'automationrunid')
 
 # Tag keys the app server manages itself. Callers can read them but must not set
 # or delete them through the public API.
@@ -92,6 +94,7 @@ RESERVED_TAG_KEYS = frozenset(
         ARCHIVE_WORKSPACE_PATH_TAG_KEY,
         AGENT_PROFILE_ID_TAG_KEY,
         AGENT_PROFILE_REVISION_TAG_KEY,
+        APP_MANAGED_TRIGGER_TAG_KEY,
     }
 )
 
