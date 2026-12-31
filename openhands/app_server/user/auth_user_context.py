@@ -19,6 +19,7 @@ from openhands.app_server.integrations.provider import (
 from openhands.app_server.integrations.service_types import UserGitInfo
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.settings.provider_connections import ProviderConnections
+from openhands.app_server.types import SessionExpiredError
 from openhands.app_server.user.specifiy_user_context import USER_CONTEXT_ATTR
 from openhands.app_server.user.user_context import (
     UserContext,
@@ -296,7 +297,14 @@ class AuthUserContext(UserContext):
             managed_token = provider_token.token
             return managed_token.get_secret_value() if managed_token else None
         service = provider_handler.get_service(provider_type)
-        token = await service.get_latest_token()
+        try:
+            token = await service.get_latest_token()
+        except SessionExpiredError:
+            # The service re-reads the token through the user's Keycloak offline
+            # session, which lapses for an account that only runs automations.
+            token = None
+        # The handler's token was loaded by user id and refreshed at the provider.
+        token = token or provider_token.token
         if isinstance(token, SecretStr):
             return token.get_secret_value()
         return token
