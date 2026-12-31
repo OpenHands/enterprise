@@ -1,5 +1,6 @@
 """Retryable instance-level user lifecycle operations."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from uuid import UUID
@@ -20,6 +21,12 @@ from storage.user_data_cleanup import (
     delete_user_data,
 )
 from storage.user_store import USER_LIFECYCLE_LOCK_NAMESPACE
+
+SANDBOX_STATUS_BATCH_SIZE = 50
+SANDBOX_PAUSE_CONCURRENCY = 5
+PAUSE_INCOMPLETE = (
+    'Lifecycle cleanup incomplete; user remains disabled. Retry the same operation.'
+)
 
 
 class LastSuperAdminError(RuntimeError):
@@ -46,7 +53,10 @@ class AdminUserLifecycleService:
         self.remote = remote or UserLifecycleRemote()
 
     async def disable_user(self, user_id: str):
-        return await self._operate(user_id, 'disable')
+        result = await self._operate(user_id, 'disable')
+        if result is not None:
+            await self._pause_sandboxes(UUID(user_id))
+        return result
 
     async def enable_user(self, user_id: str):
         return await self._operate(user_id, 'enable')
@@ -68,6 +78,86 @@ class AdminUserLifecycleService:
         """
         await self._delete_service_account_sandboxes(UUID(user_id))
         return await self._operate(user_id, 'delete', service_account=True)
+
+    async def _pause_sandboxes(self, uid: UUID) -> None:
+        """Pause every starting or running sandbox the user created.
+
+        Raises:
+            LifecycleCleanupError: If a sandbox may still be running. Retry.
+        """
+        # Local imports to avoid circular dependencies.
+        from openhands.app_server.config import get_sandbox_service
+        from openhands.app_server.sandbox.sandbox_models import SandboxStatus
+        from openhands.app_server.services.injector import InjectorState
+        from openhands.app_server.user.specifiy_user_context import (
+            USER_CONTEXT_ATTR,
+            SpecifyUserContext,
+        )
+
+        async with self.session_factory() as session:
+            sandbox_ids = (
+                await session.scalars(
+                    select(StoredSandbox.id).where(
+                        StoredSandbox.created_by_user_id == str(uid)
+                    )
+                )
+            ).all()
+        if not sandbox_ids:
+            return
+
+        def open_sandbox_service():
+            state = InjectorState()
+            setattr(state, USER_CONTEXT_ATTR, SpecifyUserContext(user_id=str(uid)))
+            return get_sandbox_service(state)
+
+        limiter = asyncio.Semaphore(SANDBOX_PAUSE_CONCURRENCY)
+
+        async def pause(sandbox_id: str) -> str | None:
+            # Each pause needs its own service: they share no database session.
+            try:
+                async with limiter, open_sandbox_service() as sandbox_service:
+                    if await sandbox_service.pause_sandbox(sandbox_id):
+                        return sandbox_id
+            except Exception:
+                logger.exception(
+                    'Disabled user sandbox pause failed',
+                    extra={'user_id': str(uid), 'sandbox_id': sandbox_id},
+                )
+            return None
+
+        try:
+            async with open_sandbox_service() as sandbox_service:
+                # Read before pausing: an outage that fails the pauses would also
+                # hide the sandboxes from a later read.
+                active: set[str] = set()
+                for start in range(0, len(sandbox_ids), SANDBOX_STATUS_BATCH_SIZE):
+                    batch = list(sandbox_ids[start : start + SANDBOX_STATUS_BATCH_SIZE])
+                    active.update(
+                        sandbox.id
+                        for sandbox in await sandbox_service.batch_get_sandboxes(batch)
+                        if sandbox
+                        and sandbox.status
+                        in (SandboxStatus.STARTING, SandboxStatus.RUNNING)
+                    )
+            paused = {i for i in await asyncio.gather(*map(pause, active)) if i}
+            # Catches a sandbox that started meanwhile or had no readable status.
+            async with open_sandbox_service() as sandbox_service:
+                paused.update(await sandbox_service.pause_old_sandboxes(0))
+        except Exception as exc:
+            logger.exception(
+                'Disabled user sandbox pause failed', extra={'user_id': str(uid)}
+            )
+            raise LifecycleCleanupError(PAUSE_INCOMPLETE) from exc
+        logger.info(
+            'Disabled user sandboxes paused',
+            extra={'user_id': str(uid), 'sandbox_ids': sorted(paused)},
+        )
+        if not_paused := active.difference(paused):
+            logger.error(
+                'Disabled user sandboxes not paused',
+                extra={'user_id': str(uid), 'sandbox_ids': sorted(not_paused)},
+            )
+            raise LifecycleCleanupError(PAUSE_INCOMPLETE)
 
     async def _delete_service_account_sandboxes(self, uid: UUID) -> None:
         """Delete every sandbox the service account created.
