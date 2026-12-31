@@ -25,6 +25,8 @@ interface ConversationCardContextMenuProps {
   onShowSkills?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   onDownloadViaVSCode?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   onDownloadConversation?: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  onTogglePublic?: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  isPublic?: boolean;
   position?: "top" | "bottom";
 }
 
@@ -38,6 +40,8 @@ export function ConversationCardContextMenu({
   onShowSkills,
   onDownloadViaVSCode,
   onDownloadConversation,
+  onTogglePublic,
+  isPublic = false,
   position = "bottom",
 }: ConversationCardContextMenuProps) {
   const { t } = useTranslation();
@@ -169,6 +173,23 @@ export function ConversationCardContextMenu({
                 icon={<CreditCardIcon width={16} height={16} />}
                 text={t(I18nKey.BUTTON$DISPLAY_COST)}
               />
+            </ContextMenuListItem>
+          ),
+          onTogglePublic && (
+            <ContextMenuListItem
+              key="share-publicly-button"
+              testId="share-publicly-button"
+              onClick={onTogglePublic}
+            >
+              <div className="flex w-full items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={isPublic}
+                  readOnly
+                  className="h-4 w-4"
+                />
+                <span>{t(I18nKey.CONVERSATION$SHARE_PUBLICLY)}</span>
+              </div>
             </ContextMenuListItem>
           ),
           onDelete && (

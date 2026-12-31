@@ -26,6 +26,8 @@ interface ConversationCardProps {
   contextMenuOpen?: boolean;
   onContextMenuToggle?: (isOpen: boolean) => void;
   agentChip?: AgentChip | null;
+  isPublic?: boolean;
+  onTogglePublic?: (isPublic: boolean) => void;
 }
 
 export function ConversationCard({
@@ -45,6 +47,8 @@ export function ConversationCard({
   contextMenuOpen = false,
   onContextMenuToggle,
   agentChip,
+  isPublic = false,
+  onTogglePublic,
 }: ConversationCardProps) {
   const [titleMode, setTitleMode] = React.useState<"view" | "edit">("view");
   const { mutateAsync: downloadConversation } = useDownloadConversation();
@@ -113,6 +117,13 @@ export function ConversationCard({
     onContextMenuToggle?.(false);
   };
 
+  const handleTogglePublic = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onTogglePublic?.(!isPublic);
+    onContextMenuToggle?.(false);
+  };
+
   const hasContextMenu = !!(onDelete || onChangeTitle || showOptions);
 
   return (
@@ -145,6 +156,8 @@ export function ConversationCard({
             onEdit={onChangeTitle && handleEdit}
             onDownloadViaVSCode={handleDownloadViaVSCode}
             onDownloadConversation={handleDownloadConversation}
+            onTogglePublic={onTogglePublic && handleTogglePublic}
+            isPublic={isPublic}
             sandboxStatus={sandboxStatus}
             conversationId={conversationId}
             showOptions={showOptions}

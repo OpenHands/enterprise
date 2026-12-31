@@ -12,6 +12,8 @@ interface ConversationCardActionsProps {
   onEdit?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   onDownloadViaVSCode?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   onDownloadConversation?: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  onTogglePublic?: (event: React.MouseEvent<HTMLButtonElement>) => void;
+  isPublic?: boolean;
   sandboxStatus?: V1SandboxStatus;
   conversationId?: string;
   showOptions?: boolean;
@@ -25,6 +27,8 @@ export function ConversationCardActions({
   onEdit,
   onDownloadViaVSCode,
   onDownloadConversation,
+  onTogglePublic,
+  isPublic,
   sandboxStatus,
   conversationId,
   showOptions,
@@ -71,6 +75,8 @@ export function ConversationCardActions({
           onDownloadConversation={
             conversationId ? onDownloadConversation : undefined
           }
+          onTogglePublic={onTogglePublic}
+          isPublic={isPublic}
           position="bottom"
         />
       </div>
