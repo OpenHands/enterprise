@@ -45,7 +45,7 @@ async def configured(gateway_org):
 
 
 async def test_saves_a_valid_config_with_its_actor(gateway_org, session_maker):
-    gateway_id = await admin_service.set_org_gateway(
+    saved = await admin_service.set_org_gateway(
         gateway_org.id,
         GATEWAY_CONFIG,
         enabled=True,
@@ -54,8 +54,12 @@ async def test_saves_a_valid_config_with_its_actor(gateway_org, session_maker):
         remove_member_keys=False,
     )
     row = _config_row(session_maker, gateway_org.id)
-    assert gateway_id.startswith('gw-')
-    assert (row.gateway_id, row.enabled, row.updated_by) == (gateway_id, True, ACTOR)
+    assert saved.gateway_id.startswith('gw-')
+    assert (row.gateway_id, row.enabled, row.updated_by) == (
+        saved.gateway_id,
+        True,
+        ACTOR,
+    )
 
 
 async def test_a_later_save_keeps_the_gateway_id(configured, session_maker):
@@ -68,7 +72,8 @@ async def test_a_later_save_keeps_the_gateway_id(configured, session_maker):
         check_with_gateway=False,
         remove_member_keys=False,
     )
-    assert kept == first == _config_row(session_maker, configured.id).gateway_id
+    assert kept.gateway_id == first
+    assert first == _config_row(session_maker, configured.id).gateway_id
 
 
 @pytest.mark.parametrize(

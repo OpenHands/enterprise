@@ -267,9 +267,11 @@ class OpenAICompatibleGatewayClient:
         """``GET /models`` with the member's key: a 2xx accepts it, 401 or 403 refuses it.
         Any other answer cannot vouch for the key, so it is refused too.
 
-        After a 2xx the call is repeated without a key. If that succeeds as well,
-        ``/models`` is open and the 2xx proved nothing: the check is ``ok`` but not
-        ``verified``, so the key is saved without ``last_validated_at``.
+        After a 2xx the call is repeated without a key. The key is ``verified`` only if
+        that call is refused with 401 or 403, which shows the gateway checks keys. Any
+        other answer (another 2xx because ``/models`` is open, a 429, a 5xx, a timeout)
+        leaves the 2xx unexplained: the check is ``ok`` but not ``verified``, so the key
+        is saved without ``last_validated_at``.
         """
         try:
             headers = self._credential_headers(key)
@@ -295,16 +297,19 @@ class OpenAICompatibleGatewayClient:
                 verified=False,
             )
         keyless = await self._models_status({})
+        if keyless in (401, 403):
+            return CredentialCheck(ok=True, detail=f'HTTP {status}', verified=True)
         if isinstance(keyless, int) and 200 <= keyless < 300:
-            return CredentialCheck(
-                ok=True,
-                detail=(
-                    f'HTTP {status}, but /models also answers without a key, '
-                    'so the key could not be checked'
-                ),
-                verified=False,
-            )
-        return CredentialCheck(ok=True, detail=f'HTTP {status}', verified=True)
+            why = '/models also answers without a key'
+        elif isinstance(keyless, int):
+            why = f'/models answered HTTP {keyless} without a key'
+        else:
+            why = f'/models without a key was {keyless.detail}'
+        return CredentialCheck(
+            ok=True,
+            detail=f'HTTP {status}, but {why}, so the key could not be checked',
+            verified=False,
+        )
 
     async def resolve_call_target(
         self, *, member_id: UUID, org_id: UUID, model: str, ctx: CallContext

@@ -37,6 +37,13 @@ class OrgGateway:
     kind: str = field(kw_only=True)
 
 
+@dataclass(frozen=True)
+class GatewaySaved:
+    gateway_id: str
+    # Members' keys deleted because the gateway moved to another origin.
+    member_keys_removed: int = 0
+
+
 def fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
@@ -129,8 +136,9 @@ class CustomerGatewayStore:
         actor: str,
         *,
         remove_member_keys: bool = False,
-    ) -> str:
-        """Insert or update the org's gateway. Returns its ``gateway_id``.
+    ) -> GatewaySaved:
+        """Insert or update the org's gateway. Returns its ``gateway_id`` and how many
+        members' keys were removed.
 
         ``new_gateway_id`` names a new row only. An existing row keeps its id, because
         inference tokens carry it and changing it ends every running conversation.
@@ -216,7 +224,7 @@ class CustomerGatewayStore:
             enabled=enabled,
             member_keys_removed=removed,
         )
-        return gateway_id
+        return GatewaySaved(gateway_id, removed)
 
     @staticmethod
     async def require_key_holder(org_id: UUID, user_id: UUID) -> None:

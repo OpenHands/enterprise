@@ -222,14 +222,17 @@ async def test_saves_are_in_the_org_audit_log(
 ):
     org = configured
     await _set_key(org, admin)
+    # Consent alone removes nothing: the host is the same.
+    await _moved(org, admin, fake_gateway, remove_member_keys=True)
     await _moved(org, admin, open_models_gateway, remove_member_keys=True)
 
     with session_maker() as s:
         events = s.execute(select(AuditEvent).order_by(AuditEvent.id)).scalars().all()
-    created, key_set, moved = events
+    created, key_set, same_host, moved = events
     assert [e.action for e in events] == [
         'org.llm_gateway.updated',
         'org.llm_gateway.member_key.set',
+        'org.llm_gateway.updated',
         'org.llm_gateway.updated',
     ]
     assert all(e.org_id == org.id for e in events)
@@ -240,7 +243,9 @@ async def test_saves_are_in_the_org_audit_log(
         'old': fake_gateway,
         'new': open_models_gateway,
     } in moved.changes
-    assert moved.event_metadata['remove_member_keys'] is True
+    for event, removed in ((same_host, 0), (moved, 1)):
+        assert event.event_metadata['remove_member_keys'] is True
+        assert event.event_metadata['member_keys_removed'] == removed
     assert key_set.target_id == str(org.member)
     assert {'field': 'credential_version', 'old': None, 'new': 1} in key_set.changes
     assert key_set.event_metadata['validated'] is True

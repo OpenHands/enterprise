@@ -122,6 +122,25 @@ class _Open(_Recorder):
         self.end_headers()
 
 
+class _KeylessAnswers(_Recorder):
+    """Accepts any key; ``keyless`` is the status for a call without one, or None to
+    drop the connection without answering."""
+
+    keyless: int | None = 503
+
+    def do_GET(self) -> None:
+        if self.headers.get('Authorization'):
+            status: int | None = 200
+        else:
+            status = self.keyless
+        if status is None:
+            self.close_connection = True
+            return
+        self.send_response(status)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+
 class _HugeBody(_Recorder):
     """Promises a body far larger than memory and stalls after the first byte."""
 
@@ -434,6 +453,50 @@ async def test_check_credential_cannot_verify_a_key_when_models_is_open():
         ),
         verified=False,
     )
+
+
+@pytest.mark.parametrize(
+    ('keyless', 'verified', 'detail'),
+    [
+        (401, True, 'HTTP 200'),
+        (403, True, 'HTTP 200'),
+        (
+            429,
+            False,
+            'HTTP 200, but /models answered HTTP 429 without a key, '
+            'so the key could not be checked',
+        ),
+        (
+            500,
+            False,
+            'HTTP 200, but /models answered HTTP 500 without a key, '
+            'so the key could not be checked',
+        ),
+        (
+            503,
+            False,
+            'HTTP 200, but /models answered HTTP 503 without a key, '
+            'so the key could not be checked',
+        ),
+        (
+            None,
+            False,
+            'HTTP 200, but /models without a key was unreachable, '
+            'so the key could not be checked',
+        ),
+    ],
+    ids=['401', '403', '429', '500', '503', 'dropped'],
+)
+async def test_check_credential_verifies_only_when_a_keyless_call_is_refused(
+    monkeypatch, keyless, verified, detail
+):
+    """A 2xx for the key vouches for it only if the gateway refuses a call without
+    one. A failure of that second call says nothing, so the key stays unverified."""
+    monkeypatch.setattr(_KeylessAnswers, 'keyless', keyless)
+    with _serving(_KeylessAnswers) as url:
+        driver = _driver({**RAW, 'base_url': url}, allow_http=True)
+        result = await driver.check_credential('total-garbage')
+    assert result == CredentialCheck(ok=True, detail=detail, verified=verified)
 
 
 async def test_check_credential_refuses_a_key_the_gateway_refuses():

@@ -50,7 +50,12 @@ async def test_commands_write_through_the_service_as_the_operator(
 
     saved = await run('set-org', '--org', org, '--profile-file', config_file)
     assert saved['gateway_id'].startswith('gw-')
-    assert saved == {'org': org, 'gateway_id': saved['gateway_id'], 'enabled': True}
+    assert saved == {
+        'org': org,
+        'gateway_id': saved['gateway_id'],
+        'enabled': True,
+        'member_keys_removed': 0,
+    }
     assert await run(
         'set-key',
         '--org',

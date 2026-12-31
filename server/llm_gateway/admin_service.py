@@ -23,6 +23,7 @@ from server.llm_gateway.openai_compatible import OpenAICompatibleConfig, parse_c
 from server.llm_gateway.registry import build_gateway
 from storage.customer_gateway_store import (
     CustomerGatewayStore,
+    GatewaySaved,
     MemberKeysAtRisk,
     OrgGateway,
 )
@@ -137,8 +138,9 @@ async def set_org_gateway(
     actor: str,
     check_with_gateway: bool,
     remove_member_keys: bool,
-) -> str:
-    """Save the org's gateway configuration. Returns its ``gateway_id``.
+) -> GatewaySaved:
+    """Save the org's gateway configuration. Returns its ``gateway_id`` and how many
+    members' keys were removed.
 
     With ``check_with_gateway`` and ``enabled``, the gateway is probed first and nothing
     is saved if the probe fails. A disabled save is not probed, so an admin can switch

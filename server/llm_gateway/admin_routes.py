@@ -141,7 +141,7 @@ def build_router() -> APIRouter:
         send them to the new host. ``PUT`` replaces the whole config."""
         before = await audit_snapshot(admin_service.org_gateway(org_id))
         try:
-            gateway_id = await admin_service.set_org_gateway(
+            saved = await admin_service.set_org_gateway(
                 org_id,
                 body.config,
                 enabled=body.enabled,
@@ -159,14 +159,17 @@ def build_router() -> APIRouter:
             action=ORG_LLM_GATEWAY_UPDATED,
             category=CATEGORY_ORGANIZATION,
             target_type=TARGET_LLM_GATEWAY,
-            target_id=gateway_id,
-            target_name=gateway_id,
+            target_id=saved.gateway_id,
+            target_name=saved.gateway_id,
             changes=field_changes(
                 TARGET_LLM_GATEWAY,
                 _gateway_fields(before),
                 _gateway_fields(after.model_dump(mode='json')),
             ),
-            metadata={'remove_member_keys': body.remove_member_keys},
+            metadata={
+                'remove_member_keys': body.remove_member_keys,
+                'member_keys_removed': saved.member_keys_removed,
+            },
         )
         return after
 

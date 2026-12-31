@@ -75,7 +75,7 @@ async def main(argv: list[str]) -> int:
                 print(GATEWAY_ID_IGNORED, file=sys.stderr)
             with open(a.profile_file) as f:
                 raw = json.load(f)
-            gateway_id = await admin_service.set_org_gateway(
+            saved = await admin_service.set_org_gateway(
                 a.org,
                 raw,
                 enabled=not a.disable,
@@ -87,8 +87,9 @@ async def main(argv: list[str]) -> int:
                 json.dumps(
                     {
                         'org': str(a.org),
-                        'gateway_id': gateway_id,
+                        'gateway_id': saved.gateway_id,
                         'enabled': not a.disable,
+                        'member_keys_removed': saved.member_keys_removed,
                     }
                 )
             )

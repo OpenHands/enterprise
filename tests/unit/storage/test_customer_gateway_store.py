@@ -1,5 +1,6 @@
 """CustomerGatewayStore on PostgreSQL (shared fixtures; migration 219 applied via template)."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from openhands.app_server.services.jwt_service import JwtService
@@ -77,11 +78,10 @@ async def test_org_gateway_default_off_and_toggle(store):
 
 
 async def test_an_existing_gateway_keeps_its_id_in_both_tables(store, session_maker):
-    assert await store.set_org_gateway(ORG_ID, 'first-id', PROFILE, True, 'op') == (
-        'first-id'
-    )
+    first = await store.set_org_gateway(ORG_ID, 'first-id', PROFILE, True, 'op')
+    assert first.gateway_id == 'first-id'
     kept = await store.set_org_gateway(ORG_ID, 'cli-typed-id', PROFILE, True, 'op')
-    assert kept == 'first-id'
+    assert kept.gateway_id == 'first-id'
     with session_maker() as s:
         legacy = s.execute(
             text(
@@ -485,9 +485,10 @@ async def test_moving_the_gateway_host_needs_consent_and_removes_every_key(
     stored = await store.get_enabled_org_gateway(ORG_ID)
     assert stored.config['base_url'] == PROFILE['base_url']
 
-    await store.set_org_gateway(
+    saved = await store.set_org_gateway(
         ORG_ID, 'gw', MOVED, True, 'op', remove_member_keys=True
     )
+    assert saved.member_keys_removed == 2
     with pytest.raises(CustomerGatewayDenied, match='no_credential'):
         await store.resolve(ORG_ID, SUSAN, 1)
     assert await store.masked_status(ORG_ID) == []
@@ -505,9 +506,15 @@ async def test_moving_the_gateway_host_needs_consent_and_removes_every_key(
 async def test_the_same_origin_keeps_the_keys(store, base_url):
     await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
     await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
-    await store.set_org_gateway(
-        ORG_ID, 'gw', {**PROFILE, 'base_url': base_url}, True, 'op'
+    saved = await store.set_org_gateway(
+        ORG_ID,
+        'gw',
+        {**PROFILE, 'base_url': base_url},
+        True,
+        'op',
+        remove_member_keys=True,
     )
+    assert saved.member_keys_removed == 0
     assert (await store.resolve(ORG_ID, SUSAN, 1)).upstream_key == KEY_1
 
 
@@ -530,3 +537,91 @@ async def test_a_key_entered_for_the_old_host_is_refused_after_a_move(store):
         ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op', gateway_base_url=MOVED['base_url']
     )
     assert (await store.resolve(ORG_ID, SUSAN, 1)).upstream_key == KEY_1
+
+
+async def _wait_until_blocked_on_a_lock(async_session_maker, task) -> None:
+    """Return once ``task`` waits on a row lock, or has finished because nothing
+    made it wait (the test's assertions then fail)."""
+    for _ in range(200):
+        if task.done():
+            return
+        # A new transaction each time: pg_stat_activity is a per-transaction snapshot.
+        async with async_session_maker() as watcher:
+            waiting = (
+                await watcher.execute(
+                    text(
+                        'select count(*) from pg_stat_activity '
+                        'where datname = current_database() '
+                        "and wait_event_type = 'Lock'"
+                    )
+                )
+            ).scalar_one()
+        if waiting:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError('the write neither waited on a lock nor finished')
+
+
+async def test_a_key_save_for_the_old_host_waits_for_a_move_and_is_refused(
+    store, async_session_maker
+):
+    """set_member_credential reads the config with FOR SHARE. Without it, the save
+    would read the committed old host while the move is in flight and keep the key."""
+    await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
+    table = StoredGatewayConfig
+    async with async_session_maker() as move:
+        await move.execute(
+            update(table).where(table.org_id == ORG_ID).values(config=MOVED)
+        )
+        save = asyncio.create_task(
+            store.set_member_credential(
+                ORG_ID,
+                SUSAN,
+                KEY_1,
+                ['deepseek'],
+                'op',
+                gateway_base_url=PROFILE['base_url'],
+            )
+        )
+        await _wait_until_blocked_on_a_lock(async_session_maker, save)
+        await move.commit()
+    with pytest.raises(CustomerGatewayDenied, match='gateway_changed'):
+        await save
+    assert await store.masked_status(ORG_ID) == []
+
+
+async def test_a_move_waits_for_a_key_save_in_progress_and_removes_that_key(
+    store, async_session_maker
+):
+    """set_org_gateway reads the config with FOR UPDATE. Without it, the move would
+    count the keys before an in-flight save commits and leave that key in place."""
+    await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
+    table = StoredGatewayConfig
+    async with async_session_maker() as key_save:
+        # What set_member_credential holds between its host check and its commit.
+        await key_save.execute(
+            select(table.config)
+            .where(table.org_id == ORG_ID)
+            .with_for_update(read=True)
+        )
+        key_save.add(
+            CustomerGatewayMemberCredential(
+                org_id=ORG_ID,
+                user_id=SUSAN,
+                ciphertext='not-read',
+                fingerprint='fp',
+                allowed_models=['deepseek'],
+                updated_by='op',
+            )
+        )
+        await key_save.flush()
+        move = asyncio.create_task(
+            store.set_org_gateway(
+                ORG_ID, 'gw', MOVED, True, 'op', remove_member_keys=True
+            )
+        )
+        await _wait_until_blocked_on_a_lock(async_session_maker, move)
+        await key_save.commit()
+    saved = await move
+    assert saved.member_keys_removed == 1
+    assert await store.masked_status(ORG_ID) == []
