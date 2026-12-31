@@ -293,7 +293,12 @@ async def test_reports_personal_workspaces_off_when_the_web_client_hides_them(
         ),
         (E2BSandboxServiceInjector(), 'e2b'),
         (K8sAgentSandboxServiceInjector(), 'k8s-agent-sandbox'),
-        (OpenSandboxSandboxServiceInjector(), 'opensandbox'),
+        (
+            OpenSandboxSandboxServiceInjector(
+                template_publish='oci://registry/templates'
+            ),
+            'opensandbox',
+        ),
         (None, 'other'),
     ],
 )

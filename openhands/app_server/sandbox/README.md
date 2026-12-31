@@ -307,7 +307,7 @@ runtime (1.3.1 or later, x86-64 nodes with KVM). Select it with
 | `OPENSANDBOX_DOMAIN` | **Required.** Host and port of the OpenSandbox lifecycle server |
 | `OPENSANDBOX_PROTOCOL` | `http` (default) or `https`, for the lifecycle server |
 | `OPENSANDBOX_API_KEY` | **Required.** The lifecycle server's API key |
-| `OPENSANDBOX_TEMPLATE_ID` | **Required** on `fast-sandbox`. Template to start sandboxes from |
+| `OPENSANDBOX_TEMPLATE_PUBLISH` | **Required** on `fast-sandbox`. Where OpenSandbox stores the templates: `oci://registry/repository`, or `s3://bucket/prefix`. With a registry, a sandbox loads its disk on demand and a pause uploads only what changed |
 | `OPENSANDBOX_SANDBOX_URL_PATTERN` | **Required.** URL of a sandbox port, such as `https://{sandbox_id}-{port}.sandboxes.example.com`. The wildcard domain points at the ingress gateway |
 | `OPENSANDBOX_SANDBOX_INTERNAL_URL` | Replaces the origin of that URL when the app calls a sandbox |
 | `OPENSANDBOX_RUNTIME` | `fast-sandbox` (default) for microVMs, or `docker` for plain containers. See [`docs/compose-opensandbox.md`](../../../docs/compose-opensandbox.md) |
@@ -315,17 +315,21 @@ runtime (1.3.1 or later, x86-64 nodes with KVM). Select it with
 The ingress gateway has to run with `--fast-sandbox-namespace`. Sandboxes post
 events to `OH_SANDBOX_WEB_URL`, or to `OH_WEB_URL` when that is not set.
 
-Build the template with the app's public key settings, from
-[Signed init](#signed-init):
+The background worker builds the templates, so it has to run. Each sandbox spec
+in the `opensandbox_spec` table has one template in use. The spec `default` exists
+on every install and uses the agent server image of the running release.
 
-```bash
-export OPENSANDBOX_DOMAIN=... OPENSANDBOX_API_KEY=...
-uv run scripts/opensandbox/build_template.py --init-env init.env \
-  --publish oci://registry/repository
-```
+A template can't be changed, so the worker builds a new one when a spec changes,
+when an upgrade brings another agent server image, and when the app secret changes.
+It starts a sandbox from each new template and claims it with a
+[signed init](#signed-init). New sandboxes use the previous template until that
+test has passed. The worker deletes a replaced template after an hour, which does
+not affect the sandboxes started from it.
 
-A template can't be changed, and every build gets a new id. Give the app the
-`OPENSANDBOX_TEMPLATE_ID` the script prints.
+The first template takes a few minutes. Until it is ready, starting a sandbox
+answers 503. OpenSandbox pulls the image and stores the template with the registry
+credentials from its own configuration. When a build fails, the reason is in the
+log of the pod `<template id>-build-1`.
 
 A pause saves the VM's memory and disk to the artifact store, and a resume may
 land on another node. Processes keep running where they stopped, and the session

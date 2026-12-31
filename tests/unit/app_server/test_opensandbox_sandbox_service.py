@@ -16,16 +16,22 @@ from opensandbox.models.sandboxes import SandboxState
 from pydantic import SecretStr
 from sqlalchemy import select
 
-from openhands.app_server.config import get_global_config
+from openhands.app_server.config import config_from_env, get_global_config
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.sandbox import opensandbox_sandbox_service, session_auth
 from openhands.app_server.sandbox.docker_sandbox_spec_service import (
     DockerSandboxSpecServiceInjector,
 )
+from openhands.app_server.sandbox.e2b_sandbox_spec_service import (
+    E2BSandboxSpecServiceInjector,
+)
 from openhands.app_server.sandbox.managed_sandbox_service import ProviderOutcome
+from openhands.app_server.sandbox.opensandbox_api import (
+    MANAGED_METADATA_KEY,
+    OpenSandboxApi,
+)
 from openhands.app_server.sandbox.opensandbox_sandbox_service import (
     CREATED_BY_USER_ID_METADATA_KEY,
-    MANAGED_METADATA_KEY,
     OpenSandboxSandboxService,
     OpenSandboxSandboxServiceInjector,
 )
@@ -52,11 +58,13 @@ from openhands.app_server.sandbox.sandbox_store import (
     hash_callback_key,
     hash_session_api_key,
 )
+from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user.user_context import UserContext
 from openhands.app_server.utils.encryption_key import EncryptionKey
 
 TEMPLATE = 'tpl_1234'
+IMAGE = 'registry.example.com/agent-server:1'
 OWNER_ID = 'user-1'
 SANDBOX_ID = 'fsb-0b9e2d43-5d1c-4f43-9a4f-2f8b1c0a7e11'
 DOMAIN = 'sbx.example.com'
@@ -112,7 +120,9 @@ def _service(
     db_session, httpx_client=None, runtime=OpenSandboxRuntime.FAST_SANDBOX, **fields
 ):
     spec = OpenSandboxSandboxSpecInfo(
-        id=TEMPLATE,
+        id='default',
+        image=IMAGE,
+        template_id=TEMPLATE,
         command=None,
         working_dir='/workspace/project',
     )
@@ -122,9 +132,7 @@ def _service(
         httpx_client=httpx_client or FakeAgentServer(),
         db_session=db_session,
         max_num_sandboxes=10,
-        api_domain='osb-server:80',
-        api_protocol='http',
-        api_key='osb-key',
+        api=OpenSandboxApi('osb-server:80', 'http', 'osb-key'),
         sandbox_url_pattern=fields.get(
             'sandbox_url_pattern', f'https://{{sandbox_id}}-{{port}}.{DOMAIN}'
         ),
@@ -145,7 +153,7 @@ def _stored(session_api_key: str | None = SESSION_API_KEY) -> StoredSandbox:
         id=SANDBOX_ID,
         backend=OPENSANDBOX_BACKEND,
         created_by_user_id=OWNER_ID,
-        sandbox_spec_id=TEMPLATE,
+        sandbox_spec_id='default',
         session_api_key_hash=(
             hash_session_api_key(session_api_key) if session_api_key else None
         ),
@@ -178,7 +186,7 @@ def manager():
     async def _manager(self):
         yield mock
 
-    with patch.object(OpenSandboxSandboxService, '_manager', _manager):
+    with patch.object(OpenSandboxApi, 'manager', _manager):
         yield mock
 
 
@@ -223,6 +231,7 @@ class TestStartSandbox:
 
         row = (await db_session.execute(select(StoredSandbox))).scalar_one()
         assert row.backend == OPENSANDBOX_BACKEND
+        assert (row.sandbox_spec_id, row.sandbox_image) == ('default', IMAGE)
         assert row.session_api_key.get_secret_value() == sandbox.session_api_key
         assert row.callback_key_hash == hash_callback_key(callback_key)
 
@@ -258,10 +267,23 @@ class TestStartSandbox:
     async def test_kills_sandbox_when_init_fails(self, sdk, manager, db_session):
         service = _service(db_session, FakeAgentServer(init_post_status=401))
 
-        with pytest.raises(SandboxError, match=TEMPLATE):
+        with pytest.raises(SandboxError, match='default'):
             await service.start_sandbox()
 
         manager.kill_sandbox.assert_awaited_once_with(SANDBOX_ID)
+
+    @pytest.mark.asyncio
+    async def test_a_spec_without_a_template_starts_nothing(
+        self, sdk, manager, db_session
+    ):
+        service = _service(db_session)
+        service.sandbox_spec_service.specs[0].template_id = None
+
+        with pytest.raises(SandboxError, match='no template yet') as raised:
+            await service.start_sandbox()
+
+        assert raised.value.status_code == 503
+        sdk.create_from_template.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_waits_for_a_free_slot(self, sdk, manager, db_session):
@@ -294,7 +316,9 @@ class TestDockerRuntime:
     @pytest.fixture(autouse=True)
     def global_config(self):
         injector = OpenSandboxSandboxServiceInjector(
-            sandbox_url_pattern=LOCAL_URL_PATTERN, sandbox_internal_url='http://proxy'
+            runtime=OpenSandboxRuntime.DOCKER,
+            sandbox_url_pattern=LOCAL_URL_PATTERN,
+            sandbox_internal_url='http://proxy',
         )
         config = SimpleNamespace(
             sandbox_providers=[injector], jwt=get_global_config().jwt
@@ -339,21 +363,48 @@ class TestDockerRuntime:
     @pytest.mark.asyncio
     async def test_the_spec_is_the_agent_server_image(self, monkeypatch):
         monkeypatch.setenv('OPENSANDBOX_RUNTIME', 'docker')
-        monkeypatch.setenv('OPENSANDBOX_TEMPLATE_ID', TEMPLATE)
         injector = OpenSandboxSandboxSpecServiceInjector()
 
-        assert [spec.id for spec in injector.specs] == [get_agent_server_image()]
+        async with injector.context(InjectorState()) as specs:
+            spec = await specs.get_default_sandbox_spec()
+        assert spec.id == get_agent_server_image()
         with patch.object(
             DockerSandboxSpecServiceInjector, 'pull_spec_if_missing', AsyncMock()
         ) as pull:
             await injector.prepare()
-        pull.assert_awaited_once_with(injector.specs[0])
+        assert pull.await_args.args[0].id == spec.id
 
     def test_refuses_an_unknown_runtime(self, monkeypatch):
         monkeypatch.setenv('OPENSANDBOX_RUNTIME', 'kata')
 
         with pytest.raises(ValueError, match='kata'):
             OpenSandboxSandboxServiceInjector()
+
+
+class TestConfig:
+    @pytest.fixture(autouse=True)
+    def env(self, monkeypatch):
+        monkeypatch.delenv('OH_SANDBOX_KIND', raising=False)
+        monkeypatch.setenv('RUNTIME', 'opensandbox')
+        monkeypatch.setenv('OPENSANDBOX_TEMPLATE_PUBLISH', 'oci://registry/templates')
+
+    def test_refuses_the_specs_of_another_runtime(self, monkeypatch):
+        assert isinstance(
+            config_from_env().sandbox_spec, OpenSandboxSandboxSpecServiceInjector
+        )
+        monkeypatch.setenv(
+            'OH_SANDBOX_SPEC_KIND',
+            f'{E2BSandboxSpecServiceInjector.__module__}.E2BSandboxSpecServiceInjector',
+        )
+
+        with pytest.raises(ValueError, match='Unset OH_SANDBOX_SPEC_KIND'):
+            config_from_env()
+
+    def test_needs_a_place_for_the_templates(self, monkeypatch):
+        monkeypatch.setenv('OPENSANDBOX_TEMPLATE_PUBLISH', 'registry/templates')
+
+        with pytest.raises(ValueError, match='OPENSANDBOX_TEMPLATE_PUBLISH'):
+            config_from_env()
 
 
 class TestReads:

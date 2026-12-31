@@ -142,10 +142,15 @@ async def initialize_agent_server(
     body: dict[str, Any],
     jwt_service: JwtService,
     template: str,
+    rebuild_hint: str = (
+        f'Run `{TEMPLATE_SETTINGS_COMMAND}` on the app server and rebuild the '
+        'template with the settings it prints.'
+    ),
 ) -> None:
     """Send a dormant agent server its runtime config.
 
-    ``template`` names the sandbox's template in an error.
+    ``template`` names the sandbox's template in an error, and ``rebuild_hint``
+    says how to replace one that does not trust this app server.
     """
     url = f'{agent_server_url}/api/init'
     try:
@@ -177,9 +182,8 @@ async def initialize_agent_server(
     )
     if response.status_code == 401:
         raise SandboxError(
-            f"{template} was not built with this app server's public key. Run "
-            f'`{TEMPLATE_SETTINGS_COMMAND}` on the app server and rebuild the '
-            'template with the settings it prints.'
+            f"{template} was not built with this app server's public key. "
+            f'{rebuild_hint}'
         )
     raise SandboxError(f'Failed to initialize the agent server at {agent_server_url}')
 
