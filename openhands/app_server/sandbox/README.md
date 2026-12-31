@@ -307,8 +307,10 @@ runtime (1.3.1 or later, x86-64 nodes with KVM). Select it with
 | `OPENSANDBOX_DOMAIN` | **Required.** Host and port of the OpenSandbox lifecycle server |
 | `OPENSANDBOX_PROTOCOL` | `http` (default) or `https`, for the lifecycle server |
 | `OPENSANDBOX_API_KEY` | **Required.** The lifecycle server's API key |
-| `OPENSANDBOX_TEMPLATE_ID` | **Required.** Template to start sandboxes from |
+| `OPENSANDBOX_TEMPLATE_ID` | **Required** on `fast-sandbox`. Template to start sandboxes from |
 | `OPENSANDBOX_SANDBOX_URL_PATTERN` | **Required.** URL of a sandbox port, such as `https://{sandbox_id}-{port}.sandboxes.example.com`. The wildcard domain points at the ingress gateway |
+| `OPENSANDBOX_SANDBOX_INTERNAL_URL` | Replaces the origin of that URL when the app calls a sandbox |
+| `OPENSANDBOX_RUNTIME` | `fast-sandbox` (default) for microVMs, or `docker` for plain containers. See [`docs/compose-opensandbox.md`](../../../docs/compose-opensandbox.md) |
 
 The ingress gateway has to run with `--fast-sandbox-namespace`. Sandboxes post
 events to `OH_SANDBOX_WEB_URL`, or to `OH_WEB_URL` when that is not set.

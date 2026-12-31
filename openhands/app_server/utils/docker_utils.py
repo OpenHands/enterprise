@@ -32,27 +32,35 @@ def replace_localhost_hostname_for_docker(
     return url
 
 
+def replace_url_origin(
+    url: str, url_pattern: str, internal_url: str | None
+) -> str | None:
+    """``url`` with ``internal_url`` in place of the origin of ``url_pattern``.
+
+    None when there is no ``internal_url``, or ``url`` has another origin.
+    """
+    if not internal_url:
+        return None
+    pattern = urlsplit(url_pattern)
+    public_origin = f'{pattern.scheme}://{pattern.netloc}'
+    if url != public_origin and not url.startswith(f'{public_origin}/'):
+        return None
+    return internal_url.rstrip('/') + url[len(public_origin) :]
+
+
 def sandbox_url_for_app_server(url: str) -> str:
     """Return the URL the app server uses to reach a sandbox URL.
 
-    Sandbox URLs carry the public address that browsers use. When the docker
-    sandbox service sets internal_url (SANDBOX_INTERNAL_URL), that URL replaces
-    the origin of container_url_pattern. Otherwise a localhost URL goes to
-    host.docker.internal.
+    Sandbox URLs carry the public address that browsers use. A sandbox service
+    with an internal URL (SANDBOX_INTERNAL_URL,
+    OPENSANDBOX_SANDBOX_INTERNAL_URL) replaces it. Otherwise a localhost URL goes
+    to host.docker.internal.
     """
-    # The config imports the docker sandbox service, which imports this module.
+    # The config imports the sandbox services, which import this module.
     from openhands.app_server.config import get_global_config
-    from openhands.app_server.sandbox.docker_sandbox_service import (
-        DockerSandboxServiceInjector,
-    )
 
-    for sandbox in get_global_config().sandbox_providers:
-        if not isinstance(sandbox, DockerSandboxServiceInjector):
-            continue
-        if not sandbox.internal_url:
-            continue
-        pattern = urlsplit(sandbox.container_url_pattern)
-        public_origin = f'{pattern.scheme}://{pattern.netloc}'
-        if url == public_origin or url.startswith(f'{public_origin}/'):
-            return sandbox.internal_url.rstrip('/') + url[len(public_origin) :]
+    for provider in get_global_config().sandbox_providers:
+        internal_url = provider.internal_sandbox_url(url)
+        if internal_url is not None:
+            return internal_url
     return replace_localhost_hostname_for_docker(url)

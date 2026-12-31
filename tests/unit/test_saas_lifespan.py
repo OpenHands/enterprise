@@ -908,13 +908,32 @@ async def test_aexit_pauses_sandboxes_only_when_enabled(monkeypatch, flag):
 
 
 @pytest.mark.asyncio
-async def test_pause_sandboxes_pauses_docker_sandboxes():
+@pytest.mark.parametrize(
+    'runtime, paused', [('docker', {'docker', 'opensandbox'}), ('', {'docker'})]
+)
+async def test_pause_sandboxes_pauses_containers_on_this_host(
+    monkeypatch, runtime, paused
+):
     from openhands.app_server.sandbox.docker_sandbox_service import (
         DockerSandboxServiceInjector,
     )
+    from openhands.app_server.sandbox.opensandbox_sandbox_service import (
+        OpenSandboxSandboxServiceInjector,
+    )
     from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
 
-    config = MagicMock(sandbox_providers=[DockerSandboxServiceInjector()])
+    monkeypatch.setenv('OPENSANDBOX_RUNTIME', runtime)
+    monkeypatch.setenv('OPENSANDBOX_DOMAIN', 'opensandbox-server:8080')
+    monkeypatch.setenv('OPENSANDBOX_API_KEY', 'key')
+    monkeypatch.setenv(
+        'OPENSANDBOX_SANDBOX_URL_PATTERN', 'https://{sandbox_id}-{port}.example.com'
+    )
+    config = MagicMock(
+        sandbox_providers=[
+            OpenSandboxSandboxServiceInjector(),
+            DockerSandboxServiceInjector(),
+        ]
+    )
     with (
         patch(
             'server.app_lifespan.saas_app_lifespan_service.get_global_config',
@@ -927,14 +946,21 @@ async def test_pause_sandboxes_pauses_docker_sandboxes():
     ):
         await SaasAppLifespanService()._pause_sandboxes()
 
-    pause.assert_awaited_once_with('docker')
+    assert {call.args[0] for call in pause.await_args_list} == paused
 
 
 @pytest.mark.asyncio
 async def test_pause_sandboxes_leaves_other_backends_alone():
+    from openhands.app_server.sandbox.remote_sandbox_service import (
+        RemoteSandboxServiceInjector,
+    )
     from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
 
-    config = MagicMock(sandbox_providers=[MagicMock()])
+    config = MagicMock(
+        sandbox_providers=[
+            RemoteSandboxServiceInjector(api_url='http://runtime', api_key='key')
+        ]
+    )
     with (
         patch(
             'server.app_lifespan.saas_app_lifespan_service.get_global_config',

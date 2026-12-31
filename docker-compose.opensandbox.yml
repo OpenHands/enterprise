@@ -1,0 +1,62 @@
+# This file runs new sandboxes on OpenSandbox. See docs/compose-opensandbox.md before you enable it.
+x-opensandbox: &opensandbox
+  RUNTIME: opensandbox
+  # Sandboxes from before you added this file keep working.
+  ADDITIONAL_RUNTIMES: docker
+  # Plain containers. OpenSandbox's microVMs need Kubernetes and KVM.
+  OPENSANDBOX_RUNTIME: docker
+  OPENSANDBOX_DOMAIN: opensandbox-server:8080
+  OPENSANDBOX_API_KEY: ${OPENSANDBOX_API_KEY:-local-compose-opensandbox-key}
+  OPENSANDBOX_SANDBOX_URL_PATTERN: ${WEB_URL:-http://localhost:${APP_PORT:-9043}}/runtime/sandbox-{sandbox_id}/{port}
+  OPENSANDBOX_SANDBOX_INTERNAL_URL: http://proxy
+
+services:
+  app:
+    environment: *opensandbox
+    depends_on:
+      opensandbox-server:
+        condition: service_healthy
+
+  worker:
+    environment: *opensandbox
+    depends_on:
+      opensandbox-server:
+        condition: service_healthy
+
+  opensandbox-server:
+    image: opensandbox/server:release-1.3.1
+    environment:
+      OPENSANDBOX_SERVER_API_KEY: ${OPENSANDBOX_API_KEY:-local-compose-opensandbox-key}
+    expose:
+      - '8080'
+    volumes:
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock
+    security_opt:
+      - label=disable
+    configs:
+      - source: opensandbox
+        target: /etc/opensandbox/config.toml
+    healthcheck:
+      test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+configs:
+  opensandbox:
+    content: |
+      [server]
+      host = "0.0.0.0"
+      port = 8080
+
+      [runtime]
+      type = "docker"
+      execd_image = "opensandbox/execd:release-1.3.1"
+
+      # Sandboxes join the network of this stack, so the proxy can reach them.
+      [docker]
+      network_mode = "${COMPOSE_PROJECT_NAME}_default"
+
+      [ingress]
+      mode = "direct"
