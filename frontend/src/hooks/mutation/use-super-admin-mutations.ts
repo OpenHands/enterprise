@@ -251,8 +251,6 @@ export const useUpdateSetupState = () => {
   });
 };
 
-export const SERVICE_ACCOUNTS_FLAG_KEY = "ENABLE_SERVICE_ACCOUNTS";
-
 interface InstanceFeatureFlag {
   /** The database flag the switch writes. */
   key: string;
@@ -312,29 +310,6 @@ const useSetInstanceFeatureFlag = ({
   });
 };
 
-/** Writes the ``ENABLE_SERVICE_ACCOUNTS`` database flag. */
-export const useSetServiceAccountsEnabled = () =>
-  useSetInstanceFeatureFlag({
-    key: SERVICE_ACCOUNTS_FLAG_KEY,
-    description: "Enable Service Accounts",
-    configFlags: ["enable_service_accounts"],
-  });
-
-/**
- * Writes the ``ENABLE_AGENT_PROFILES`` database flag, which drives the Agent
- * Profiles page, the Agent Context page and organization agent profiles.
- */
-export const useSetAgentProfilesEnabled = () =>
-  useSetInstanceFeatureFlag({
-    key: "ENABLE_AGENT_PROFILES",
-    description: "Enable Agent Profiles",
-    configFlags: [
-      "enable_agent_profiles_page",
-      "enable_agent_context_page",
-      "enable_org_agent_profiles",
-    ],
-  });
-
 /** Writes the ``GITHUB_SCOPE_REPO_SEARCH_TO_INSTALLATIONS`` database flag. */
 export const useSetGithubRepoSearchScopedToInstallations = () =>
   useSetInstanceFeatureFlag({
@@ -342,14 +317,6 @@ export const useSetGithubRepoSearchScopedToInstallations = () =>
     description:
       "Limit GitHub repository search to organizations with the App installed",
     configFlags: ["github_scope_repo_search_to_installations"],
-  });
-
-/** Writes the ``ENABLE_ORG_MCP_SERVERS`` database flag. */
-export const useSetOrgMcpServersEnabled = () =>
-  useSetInstanceFeatureFlag({
-    key: "ENABLE_ORG_MCP_SERVERS",
-    description: "Enable Organization MCP Servers",
-    configFlags: ["enable_org_mcp_servers"],
   });
 
 /** Writes the ``ENABLE_FACTORIES`` database flag. */

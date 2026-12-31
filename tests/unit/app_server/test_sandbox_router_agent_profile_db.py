@@ -1,8 +1,7 @@
 """POST /api/v1/sandboxes/start-with-agent-profile through the real launch path.
 
 The caller is a real ``AuthUserContext`` over ``SaasUserAuth`` with an
-org-bound API key, so the effective org, the Agent Profiles flag
-(``is_agent_profiles_enabled``) and profile resolution all run as in
+org-bound API key, so the effective org and profile resolution run as in
 production against the test database (``SaasSettingsStore.load``). Spec access
 is the database-backed ``SaasSandboxSpecAccess``. Only the sandbox service is a
 recorder: it resolves the spec with the real ``resolve_sandbox_spec`` instead of
@@ -197,22 +196,6 @@ def profiles_on(monkeypatch):
     monkeypatch.setattr(constants, 'DEPLOYMENT_MODE', 'cloud')
 
 
-@pytest.fixture
-def profiles_off(monkeypatch):
-    """A self-hosted install whose Agent Profiles toggle is off."""
-    from server import constants
-    from server.services.feature_flag_service import FeatureFlagService
-
-    monkeypatch.setattr(constants, 'DEPLOYMENT_MODE', 'self_hosted')
-    monkeypatch.delenv(
-        'OH_WEB_CLIENT_FEATURE_FLAGS_ENABLE_AGENT_PROFILES_PAGE', raising=False
-    )
-    monkeypatch.delenv('ENABLE_AGENT_PROFILES_PAGE', raising=False)
-    FeatureFlagService._cache.clear()
-    yield
-    FeatureFlagService._cache.clear()
-
-
 class _RecordingSandboxService:
     def __init__(self, user_context, spec_service):
         self.user_context = user_context
@@ -400,19 +383,3 @@ async def test_a_dangling_llm_reference_is_refused_with_its_own_code(
     assert detail['code'] == 'unresolved_profile_references'
     assert 'missing-llm' in detail['message']
     start.assert_not_awaited()
-
-
-async def test_profiles_off_starts_on_the_usual_spec_with_a_null_echo(
-    async_session_maker, world, grants, profiles_off
-):
-    response, start = await _start(
-        async_session_maker,
-        user_id=world['human'],
-        key_org_id=world['org_a'],
-        profile_id=world['small'],
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()['agent_profile_id'] is None
-    assert response.json()['sandbox_spec_id'] == ORG_DEFAULT
-    assert start.await_args.kwargs == {}

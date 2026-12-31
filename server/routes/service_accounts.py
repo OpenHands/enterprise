@@ -24,6 +24,7 @@ from openhands.app_server.utils.models import EditResponse
 from server.auth.authorization import Permission, require_permission
 from server.auth.constants import AUTOMATION_SERVICE_URL
 from server.auth.org_context import REJECT_X_ORG_ID_PATH_MISMATCH
+from server.constants import DEPLOYMENT_MODE
 from server.routes.org_models import (
     LiteLLMIntegrationError,
     OrgNotFoundError,
@@ -71,10 +72,13 @@ from storage.user_data_cleanup import UserCleanupConflict
 async def validate_service_accounts_enabled() -> None:
     """Reject every service account route unless ENABLE_SERVICE_ACCOUNTS is on.
 
-    Resolution goes through the feature flag service's default-flag pattern:
-    DB row first, the registered env-var default as fallback, and the same
-    fallback if evaluation errors.
+    A self-hosted instance always has service accounts (OHE-4488), so only
+    OpenHands Cloud resolves the flag. Resolution goes through the feature
+    flag service's default-flag pattern: DB row first, the registered env-var
+    default as fallback, and the same fallback if evaluation errors.
     """
+    if DEPLOYMENT_MODE == 'self_hosted':
+        return
     if not await feature_flag_service.resolve('ENABLE_SERVICE_ACCOUNTS'):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

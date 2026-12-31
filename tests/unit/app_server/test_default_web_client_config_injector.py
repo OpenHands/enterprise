@@ -1640,6 +1640,22 @@ class TestEnableServiceAccounts:
         feature_flag_service.invalidate('ENABLE_SERVICE_ACCOUNTS')
         assert (await self._config(None)).feature_flags.enable_service_accounts is False
 
+    @pytest.mark.asyncio
+    async def test_self_hosted_instance_reports_it_on(self, flag_db):
+        """OHE-4488: a self-hosted instance always has service accounts,
+        whatever the env var and the database flag say."""
+        # Arrange
+        from storage.feature_flag_store import FeatureFlagStore
+
+        await FeatureFlagStore.create_flag(key='ENABLE_SERVICE_ACCOUNTS', enabled=False)
+
+        # Act
+        with patch.dict(os.environ, {'OH_DEPLOYMENT_MODE': 'self_hosted'}):
+            config = await self._config('false')
+
+        # Assert
+        assert config.feature_flags.enable_service_accounts is True
+
 
 class TestGithubScopeRepoSearchToInstallations:
     """github_scope_repo_search_to_installations resolves from the
@@ -1944,6 +1960,27 @@ class TestInstanceFeatureSwitches:
 
         # Assert
         assert flags == {flag: flag in switched_on for flag in _ALL_FLAGS}
+
+    @pytest.mark.asyncio
+    async def test_self_hosted_instance_always_has_agent_profiles_and_org_mcp_servers(
+        self, flag_db
+    ):
+        """OHE-4488: a self-hosted instance reports the Agent Profiles and
+        Organization MCP Servers flags on, whatever the environment and their
+        database flags say. The database-only flags still follow their row."""
+        # Arrange
+        from storage.feature_flag_store import FeatureFlagStore
+
+        await FeatureFlagStore.create_flag(key='ENABLE_AGENT_PROFILES', enabled=False)
+        await FeatureFlagStore.create_flag(key='ENABLE_ORG_MCP_SERVERS', enabled=False)
+
+        # Act
+        flags = await self._flags(
+            {**_structured_switch_env('false'), 'OH_DEPLOYMENT_MODE': 'self_hosted'}
+        )
+
+        # Assert
+        assert flags == {flag: flag in _SWITCH_FLAGS for flag in _ALL_FLAGS}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
