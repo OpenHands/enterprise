@@ -114,7 +114,7 @@ class GitHubMixinBase(BaseGitService, HTTPClient):
             raise self.handle_http_error(e) from e
 
     async def execute_graphql_query(
-        self, query: str, variables: dict[str, Any]
+        self, query: str, variables: dict[str, Any], *, allow_partial: bool = False
     ) -> dict[str, Any]:
         try:
             async with httpx.AsyncClient(verify=httpx_verify_option()) as client:
@@ -128,7 +128,9 @@ class GitHubMixinBase(BaseGitService, HTTPClient):
                 response.raise_for_status()
 
                 result = response.json()
-                if 'errors' in result:
+                if 'errors' in result and not (
+                    allow_partial and isinstance(result.get('data'), dict)
+                ):
                     raise UnknownException(
                         f'GraphQL query error: {json.dumps(result["errors"])}'
                     )

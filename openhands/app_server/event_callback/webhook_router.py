@@ -51,6 +51,7 @@ from openhands.app_server.config_api.config_models import AppMode
 from openhands.app_server.errors import AuthError
 from openhands.app_server.event.event_parsing import parse_event_payload
 from openhands.app_server.event.event_service import EventService
+from openhands.app_server.event_callback import repository_visibility
 from openhands.app_server.event_callback.event_callback_models import EventCallback
 from openhands.app_server.event_callback.event_callback_result_models import (
     EventCallbackResultStatus,
@@ -747,6 +748,10 @@ async def on_event(
             app_conversation_info.created_by_user_id,
             parsed_events,
         )
+        if run_ended and repository_visibility.enabled():
+            background_tasks.add_task(
+                repository_visibility.record, app_conversation_info
+            )
 
     except Exception:
         _logger.exception('Error in webhook', stack_info=True)
