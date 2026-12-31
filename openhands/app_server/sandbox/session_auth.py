@@ -380,7 +380,7 @@ async def validate_agent_jwt(token: str) -> tuple[SandboxJwtClaims, SandboxRecor
     The signature and expiry say who minted it. The sandbox row says whether it
     still counts: the sandbox must exist, belong to the token's user, hold the
     access level the token carries, and still have the session key the token was
-    minted under. Pause, stop and delete clear that key and resume replaces it.
+    minted under. The record has no key while the sandbox is paused or stopped.
 
     Raises:
         HTTPException(401): for any of those failing.

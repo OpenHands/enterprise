@@ -10,13 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import SandboxState
 from pydantic import SecretStr
 from sqlalchemy import select
 
 from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
-from openhands.app_server.sandbox import opensandbox_sandbox_service
+from openhands.app_server.sandbox import opensandbox_sandbox_service, session_auth
 from openhands.app_server.sandbox.managed_sandbox_service import ProviderOutcome
 from openhands.app_server.sandbox.opensandbox_sandbox_service import (
     CREATED_BY_USER_ID_METADATA_KEY,
@@ -29,14 +30,18 @@ from openhands.app_server.sandbox.opensandbox_sandbox_spec_service import (
 from openhands.app_server.sandbox.preset_sandbox_spec_service import (
     PresetSandboxSpecService,
 )
+from openhands.app_server.sandbox.sandbox_jwt import mint_agent_token
 from openhands.app_server.sandbox.sandbox_models import (
     AGENT_SERVER,
     VSCODE,
+    SandboxRecord,
     SandboxStatus,
 )
+from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
 from openhands.app_server.sandbox.sandbox_store import (
     OPENSANDBOX_BACKEND,
     StoredSandbox,
+    hash_callback_key,
     hash_session_api_key,
 )
 from openhands.app_server.services.jwt_service import JwtService
@@ -196,12 +201,44 @@ class TestStartSandbox:
         assert url == f'https://{SANDBOX_ID}-8000.{DOMAIN}/api/init'
         assert headers['Authorization'].startswith('Bearer ')
         assert body['session_api_keys'] == [sandbox.session_api_key]
-        assert body['webhooks'] == [{'base_url': f'{WEBHOOK_URL}/api/v1/webhooks'}]
+        [webhook] = body['webhooks']
+        assert webhook['base_url'] == f'{WEBHOOK_URL}/api/v1/webhooks'
+        callback_key = webhook['headers']['X-Callback-Key']
+        assert callback_key != sandbox.session_api_key
         assert body['allow_cors_origins'] == [WEB_URL]
 
         row = (await db_session.execute(select(StoredSandbox))).scalar_one()
         assert row.backend == OPENSANDBOX_BACKEND
         assert row.session_api_key.get_secret_value() == sandbox.session_api_key
+        assert row.callback_key_hash == hash_callback_key(callback_key)
+
+    @pytest.mark.asyncio
+    async def test_records_the_access_level_of_the_agent_profile(
+        self, sdk, manager, db_session
+    ):
+        service = _service(db_session)
+
+        started = await service.start_sandbox(
+            profile_sandbox=AgentProfileSandboxSpec(
+                profile_id='profile-1', spec_id=None, permission_level='read_only'
+            )
+        )
+
+        assert started.sandbox_permission_level == 'read_only'
+        found = await service.get_sandbox(SANDBOX_ID)
+        assert found and found.sandbox_permission_level == 'read_only'
+
+    @pytest.mark.asyncio
+    async def test_no_webhook_key_without_an_app_url(self, sdk, manager, db_session):
+        agent_server = FakeAgentServer()
+        service = _service(db_session, agent_server)
+        service.web_url = service.sandbox_web_url = None
+
+        await service.start_sandbox()
+
+        assert 'webhooks' not in agent_server.posts[0][1]
+        row = (await db_session.execute(select(StoredSandbox))).scalar_one()
+        assert row.callback_key_hash is None
 
     @pytest.mark.asyncio
     async def test_kills_sandbox_when_init_fails(self, sdk, manager, db_session):
@@ -283,6 +320,87 @@ class TestReads:
             MANAGED_METADATA_KEY: 'true',
             CREATED_BY_USER_ID_METADATA_KEY: OWNER_ID,
         }
+
+
+class TestRecords:
+    """What the agent token and the webhooks are checked against."""
+
+    @pytest.mark.asyncio
+    async def test_found_by_id_and_by_either_key(self, manager, db_session):
+        row = _stored()
+        row.callback_key_hash = hash_callback_key('the-callback-key')
+        row.sandbox_permission_level = 'read_only'
+        db_session.add(row)
+        await db_session.flush()
+        service = _service(db_session)
+
+        by_id = await service.get_sandbox_record(SANDBOX_ID)
+
+        assert by_id == SandboxRecord(
+            id=SANDBOX_ID,
+            created_by_user_id=OWNER_ID,
+            has_callback_key=True,
+            sandbox_permission_level='read_only',
+            session_api_key_hash=hash_session_api_key(SESSION_API_KEY),
+        )
+        assert by_id == await service.get_sandbox_record_by_callback_key(
+            'the-callback-key'
+        )
+        assert by_id == await service.get_sandbox_record_by_session_api_key(
+            SESSION_API_KEY
+        )
+        # Neither key works in place of the other.
+        assert await service.get_sandbox_record_by_callback_key(SESSION_API_KEY) is None
+        assert (
+            await service.get_sandbox_record_by_session_api_key('the-callback-key')
+            is None
+        )
+        manager.get_sandbox_info.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_agent_token_works_only_while_the_sandbox_runs(
+        self, manager, db_session
+    ):
+        db_session.add(_stored())
+        await db_session.flush()
+        service = _service(db_session)
+        token = mint_agent_token(
+            service.jwt_service,
+            sandbox_id=SANDBOX_ID,
+            user_id=OWNER_ID,
+            org_id=None,
+            level=None,
+            session_api_key=SESSION_API_KEY,
+        )
+
+        @asynccontextmanager
+        async def provide(value):
+            yield value
+
+        with (
+            patch.object(
+                session_auth, 'get_sandbox_service', lambda state: provide(service)
+            ),
+            patch.object(
+                session_auth,
+                'get_jwt_service',
+                lambda state: provide(service.jwt_service),
+            ),
+        ):
+            claims, _ = await session_auth.validate_agent_jwt(token)
+            assert claims.sandbox_id == SANDBOX_ID
+
+            assert await service.pause_sandbox(SANDBOX_ID)
+            with pytest.raises(HTTPException) as refused:
+                await session_auth.validate_agent_jwt(token)
+            assert refused.value.status_code == 401
+
+            manager.get_sandbox_info.side_effect = [
+                _info(SandboxState.PAUSED),
+                _info(SandboxState.RUNNING),
+            ]
+            assert await service.resume_sandbox(SANDBOX_ID)
+            await session_auth.validate_agent_jwt(token)
 
 
 class TestLifecycle:

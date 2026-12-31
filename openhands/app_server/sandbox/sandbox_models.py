@@ -59,8 +59,9 @@ class SandboxRecord(BaseModel):
     ownership without paying for a runtime API round-trip.
 
     ``session_api_key_hash`` is None while the sandbox is paused, stopped or
-    deleted, and changes on every resume. A credential that carries a
-    fingerprint of it therefore stops working with the sandbox.
+    deleted, and changes on a resume that gives the sandbox a new session key. A
+    credential that carries a fingerprint of it therefore stops working with the
+    sandbox.
 
     Use ``SandboxInfo`` when you additionally need live status, exposed URLs,
     or the plain-text session key returned by the runtime.

@@ -56,10 +56,15 @@ from openhands.app_server.sandbox.sandbox_spec_service import (
     resolve_sandbox_spec,
 )
 from openhands.app_server.sandbox.sandbox_store import (
+    CALLBACK_KEY_HEADER,
     OPENSANDBOX_BACKEND,
+    LifecycleState,
     StoredSandbox,
+    generate_callback_key,
     get_credential_org_id,
+    get_stored_sandbox_by_callback_key,
     get_stored_sandbox_by_session_api_key,
+    hash_callback_key,
     hash_session_api_key,
     require_user_id,
     sandbox_started_by,
@@ -105,6 +110,20 @@ def _as_opensandbox_spec(sandbox_spec: SandboxSpecInfo) -> OpenSandboxSandboxSpe
     return OpenSandboxSandboxSpecInfo(**sandbox_spec.model_dump())
 
 
+def _to_sandbox_record(stored_sandbox: StoredSandbox) -> SandboxRecord:
+    # A resumed sandbox has the same session key, so the hash stays in the row.
+    # The agent token has to stop working while the sandbox is paused.
+    running = stored_sandbox.lifecycle_state == LifecycleState.RUNNING
+    return SandboxRecord(
+        id=stored_sandbox.id,
+        created_by_user_id=stored_sandbox.created_by_user_id,
+        credential_org_id=stored_sandbox.credential_org_id,
+        has_callback_key=stored_sandbox.callback_key_hash is not None,
+        sandbox_permission_level=stored_sandbox.sandbox_permission_level,
+        session_api_key_hash=stored_sandbox.session_api_key_hash if running else None,
+    )
+
+
 def _is_not_found(exc: SandboxException) -> bool:
     return isinstance(exc, SandboxApiException) and exc.status_code == 404
 
@@ -132,6 +151,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
 
     backend: ClassVar[str] = OPENSANDBOX_BACKEND
     egress_group_support: ClassVar[bool | None] = False
+    supports_agent_token: ClassVar[bool] = True
 
     sandbox_spec_service: SandboxSpecService
     api_domain: str
@@ -270,6 +290,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
             credential_org_id=stored_sandbox.credential_org_id,
             started_by=sandbox_started_by(stored_sandbox),
             agent_profile_id=stored_sandbox.agent_profile_id,
+            sandbox_permission_level=stored_sandbox.sandbox_permission_level,
             sandbox_spec_id=stored_sandbox.sandbox_spec_id,
             status=status,
             session_api_key=session_api_key,
@@ -334,13 +355,21 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         stored_sandbox = await get_stored_sandbox_by_session_api_key(
             self.db_session, self.user_context, OPENSANDBOX_BACKEND, session_api_key
         )
-        if stored_sandbox is None:
-            return None
-        return SandboxRecord(
-            id=stored_sandbox.id,
-            created_by_user_id=stored_sandbox.created_by_user_id,
-            credential_org_id=stored_sandbox.credential_org_id,
+        return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
+
+    async def get_sandbox_record_by_callback_key(
+        self, callback_key: str
+    ) -> SandboxRecord | None:
+        """Sandbox identity by webhook key, with no OpenSandbox call."""
+        stored_sandbox = await get_stored_sandbox_by_callback_key(
+            self.db_session, self.user_context, OPENSANDBOX_BACKEND, callback_key
         )
+        return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
+
+    async def get_sandbox_record(self, sandbox_id: str) -> SandboxRecord | None:
+        """Sandbox identity by id, with no OpenSandbox call."""
+        stored_sandbox = await self._get_stored_sandbox(sandbox_id)
+        return _to_sandbox_record(stored_sandbox) if stored_sandbox else None
 
     async def start_sandbox(
         self,
@@ -398,13 +427,18 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         await sandbox.close()
 
         session_api_key = base62.encodebytes(os.urandom(32))
+        # Held only here and in the VM. The database gets its hash.
+        callback_key = generate_callback_key() if self._webhook_url() else None
+        permission_level = profile_sandbox.permission_level if profile_sandbox else None
         stored_sandbox = self._new_stored_sandbox(
             id=new_sandbox_id,
             created_by_user_id=user_id,
             credential_org_id=credential_org_id,
             started_by=started_by.value,
             agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
+            sandbox_permission_level=permission_level,
             sandbox_spec_id=sandbox_spec.id,
+            callback_key_hash=hash_callback_key(callback_key) if callback_key else None,
             session_api_key_hash=hash_session_api_key(session_api_key),
             session_api_key=SecretStr(session_api_key),
         )
@@ -412,7 +446,11 @@ class OpenSandboxSandboxService(ManagedSandboxService):
             self.db_session.add(stored_sandbox)
             await self.db_session.flush()
             await self._initialize_agent_server(
-                new_sandbox_id, sandbox_spec, session_api_key, extra_env=extra_env
+                new_sandbox_id,
+                sandbox_spec,
+                session_api_key,
+                callback_key,
+                extra_env=extra_env,
             )
         except BaseException:
             # Init is never retried. A restore is fast, so a failed sandbox is
@@ -426,6 +464,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
             credential_org_id=credential_org_id,
             started_by=started_by,
             agent_profile_id=profile_sandbox.profile_id if profile_sandbox else None,
+            sandbox_permission_level=permission_level,
             sandbox_spec_id=sandbox_spec.id,
             status=SandboxStatus.RUNNING,
             session_api_key=session_api_key,
@@ -447,6 +486,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         sandbox_id: str,
         sandbox_spec: OpenSandboxSandboxSpecInfo,
         session_api_key: str,
+        callback_key: str | None,
         extra_env: dict[str, str] | None = None,
     ) -> None:
         """Wait for the dormant agent server and hand it its runtime config."""
@@ -457,7 +497,9 @@ class OpenSandboxSandboxService(ManagedSandboxService):
             self.init_timeout_seconds,
             self.init_poll_interval,
         )
-        body = self._build_init_request(sandbox_spec, session_api_key, extra_env)
+        body = self._build_init_request(
+            sandbox_spec, session_api_key, callback_key, extra_env
+        )
         await apply_public_skill_policy(body['env'], self.db_session)
         await initialize_agent_server(
             self.httpx_client,
@@ -471,6 +513,7 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         self,
         sandbox_spec: OpenSandboxSandboxSpecInfo,
         session_api_key: str,
+        callback_key: str | None,
         extra_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """The ``POST /api/init`` body."""
@@ -502,10 +545,18 @@ class OpenSandboxSandboxService(ManagedSandboxService):
         if cors_origins:
             body['allow_cors_origins'] = list(dict.fromkeys(cors_origins))
 
-        webhook_base_url = (self.sandbox_web_url or self.web_url or '').rstrip('/')
-        if webhook_base_url:
-            body['webhooks'] = [{'base_url': f'{webhook_base_url}/api/v1/webhooks'}]
+        if callback_key:
+            body['webhooks'] = [
+                {
+                    'base_url': self._webhook_url(),
+                    'headers': {CALLBACK_KEY_HEADER: callback_key},
+                }
+            ]
         return body
+
+    def _webhook_url(self) -> str | None:
+        base_url = (self.sandbox_web_url or self.web_url or '').rstrip('/')
+        return f'{base_url}/api/v1/webhooks' if base_url else None
 
     async def _wait_for_state(self, sandbox_id: str, state: str) -> bool:
         deadline = time.monotonic() + self.resume_timeout_seconds

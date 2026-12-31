@@ -174,6 +174,7 @@ class RemoteSandboxService(SandboxService):
     """
 
     egress_group_support: ClassVar[bool | None] = True
+    supports_agent_token: ClassVar[bool] = True
 
     sandbox_spec_service: SandboxSpecService
     api_url: str

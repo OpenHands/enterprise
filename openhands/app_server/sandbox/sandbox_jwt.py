@@ -4,10 +4,11 @@ It is handed to the agent as ``OPENHANDS_API_KEY`` and presented as a bearer
 token. It names the sandbox, its owner and the org, and carries the sandbox's
 permission level. It is minted at every conversation launch and resume.
 
-It carries a fingerprint of the sandbox's session API key hash, which is cleared
-when the sandbox is paused, stopped or deleted and replaced on resume. A token
-therefore stops working when the sandbox does, and an old one stays dead after
-the sandbox resumes. The callback key is not a token: it is a random key that
+It carries a fingerprint of the sandbox's session API key hash, which has no
+value while the sandbox is paused, stopped or deleted. A token therefore stops
+working when the sandbox does. On the runtime API a resume replaces the session
+key, so an old token stays dead. On OpenSandbox the key survives a pause with the
+VM's memory, and so does the token. The callback key is not a token: it is a random key that
 authenticates a sandbox to the webhook routes and never the user API.
 """
 

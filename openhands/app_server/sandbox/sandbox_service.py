@@ -241,6 +241,10 @@ class SandboxService(ABC):
     #: grouped. Explicit sandbox spec ids are never relaxed.
     egress_group_support: ClassVar[bool | None] = None
 
+    #: Whether this backend can check the agent token (``sandbox_jwt.py``). It
+    #: needs ``get_sandbox_record`` and the sandbox's access level in its row.
+    supports_agent_token: ClassVar[bool] = False
+
     @abstractmethod
     async def search_sandboxes(
         self,
