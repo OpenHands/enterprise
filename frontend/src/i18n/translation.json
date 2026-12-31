@@ -18988,6 +18988,23 @@
     "uk": "наприклад OpenAI_API_Key",
     "ca": "p. ex. OpenAI_API_Key"
   },
+  "SETTINGS$SECRET_NAME_PATTERN_TITLE": {
+    "en": "Must start with a letter, contain only letters/numbers/underscores, and be 1-64 characters",
+    "ja": "先頭は英字で、英数字とアンダースコアのみを使用し、1〜64文字にしてください",
+    "zh-CN": "必须以字母开头，只能包含字母/数字/下划线，且长度为 1-64 个字符",
+    "zh-TW": "必須以字母開頭，只能包含字母/數字/底線，且長度為 1-64 個字元",
+    "ko-KR": "문자로 시작하고 영문자/숫자/밑줄만 포함하며 1~64자여야 합니다",
+    "no": "Må begynne med en bokstav, kan bare inneholde bokstaver/tall/understreker og være 1–64 tegn",
+    "ar": "يجب أن يبدأ بحرف، وأن يحتوي على أحرف/أرقام/شرطات سفلية فقط، وأن يتراوح طوله بين 1 و64 حرفًا",
+    "de": "Muss mit einem Buchstaben beginnen, darf nur Buchstaben/Zahlen/Unterstriche enthalten und 1–64 Zeichen lang sein",
+    "fr": "Doit commencer par une lettre, ne contenir que des lettres/chiffres/traits de soulignement et comporter entre 1 et 64 caractères",
+    "it": "Deve iniziare con una lettera, contenere solo lettere/numeri/trattini bassi ed essere lungo da 1 a 64 caratteri",
+    "pt": "Deve começar com uma letra, conter apenas letras/números/sublinhados e ter de 1 a 64 caracteres",
+    "es": "Debe empezar por una letra, contener solo letras/números/guiones bajos y tener entre 1 y 64 caracteres",
+    "ca": "Ha de començar amb una lletra, contenir només lletres/números/guions baixos i tenir entre 1 i 64 caràcters",
+    "tr": "Bir harfle başlamalı, yalnızca harf/rakam/alt çizgi içermeli ve 1-64 karakter olmalıdır",
+    "uk": "Має починатися з літери, містити лише літери/цифри/підкреслення та мати від 1 до 64 символів"
+  },
   "MODEL$CUSTOM_MODEL": {
     "en": "Custom Model",
     "ja": "カスタムモデル",
