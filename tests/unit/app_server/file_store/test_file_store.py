@@ -7,7 +7,7 @@ import tempfile
 import threading
 from abc import ABC
 from dataclasses import dataclass, field
-from io import StringIO
+from io import BytesIO, StringIO
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -57,7 +57,14 @@ class _MockGoogleCloudBlob:
             if self.content is None:
                 raise FileNotFoundError()
             return StringIO(self.content)
-        if op == 'w':
+        if op == 'rb':
+            if self.content is None:
+                raise FileNotFoundError()
+            content = self.content
+            return BytesIO(
+                content.encode('utf-8') if isinstance(content, str) else content
+            )
+        if op in ('w', 'wb'):
             return _MockGoogleCloudBlobWriter(self)
 
     def delete(self):
@@ -91,8 +98,12 @@ class _MockGoogleCloudBlobWriter:
 # =============================================================================
 
 
+BINARY_BYTES = b'\x89PNG\r\n\x1a\n\x00\xff\xfe\xfd'
+
+
 class _StorageTest(ABC):
     store: FileStore
+    supports_binary = True
 
     def get_store(self) -> FileStore:
         try:
@@ -110,6 +121,23 @@ class _StorageTest(ABC):
         store.delete(filename)
         with self.assertRaises(FileNotFoundError):
             store.read(filename)
+
+    def test_read_bytes_returns_text_as_utf8(self):
+        store = self.get_store()
+        store.write('text.txt', 'héllo')
+        self.assertEqual(store.read_bytes('text.txt'), 'héllo'.encode('utf-8'))
+
+    def test_read_bytes_missing_raises_file_not_found(self):
+        store = self.get_store()
+        with self.assertRaises(FileNotFoundError):
+            store.read_bytes('missing.bin')
+
+    def test_binary_round_trip_is_byte_exact(self):
+        if not self.supports_binary:
+            self.skipTest('store holds text only')
+        store = self.get_store()
+        store.write('image.png', BINARY_BYTES)
+        self.assertEqual(store.read_bytes('image.png'), BINARY_BYTES)
 
     def test_complex_path_fileops(self):
         filenames = ['foo.bar.baz', './foo/bar/baz', 'foo/bar/baz', '/foo/bar/baz']
@@ -247,6 +275,8 @@ class TestLocalFileStore(TestCase, _StorageTest):
 
 
 class TestInMemoryFileStore(TestCase, _StorageTest):
+    supports_binary = False
+
     def setUp(self):
         self.store = InMemoryFileStore()
 

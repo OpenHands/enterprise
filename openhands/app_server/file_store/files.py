@@ -34,6 +34,15 @@ class FileStore(DiscriminatedUnionMixin, ABC):
         pass
 
     @abstractmethod
+    def read_bytes(self, path: str) -> bytes:
+        """Return the object at ``path`` byte-for-byte, with no text decoding.
+
+        Use this for binary content (images, PDFs, archives). ``read`` decodes
+        as text and fails on anything that is not valid text. Raises
+        ``FileNotFoundError`` if the object does not exist.
+        """
+
+    @abstractmethod
     def list(self, path: str) -> list[str]:
         pass
 

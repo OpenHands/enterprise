@@ -17,7 +17,7 @@ store = LocalFileStore(root="/tmp/file_store")
 
 # Write, read, list, and delete operations
 store.write("example.txt", "Hello, world!")
-content = store.read("example.txt")
+content = store.read("example.txt")  # text; use read_bytes() for binary files
 files = store.list("/")
 store.delete("example.txt")
 ```

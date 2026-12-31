@@ -86,12 +86,21 @@ class S3FileStore(FileStore):
             ) from e
 
     def read(self, path: str) -> str:
+        data = self.read_bytes(path)
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError as e:
+            raise FileNotFoundError(
+                f"Error: Failed to read from bucket '{self._get_bucket_name()}' at path {path}"
+            ) from e
+
+    def read_bytes(self, path: str) -> bytes:
         try:
             response: GetObjectOutputDict = self.client.get_object(
                 Bucket=self._get_bucket_name(), Key=path
             )
             with response['Body'] as stream:
-                return str(stream.read().decode('utf-8'))
+                return bytes(stream.read())
         except botocore.exceptions.ClientError as e:
             # Catch all S3-related errors
             if e.response['Error']['Code'] == 'NoSuchBucket':
