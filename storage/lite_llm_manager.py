@@ -507,6 +507,11 @@ class LiteLlmManager:
                             client, keycloak_user_id, org_id, team_budget
                         )
 
+                    if str(org_id) == keycloak_user_id and _is_free_budget(team_budget):
+                        await LiteLlmManager._set_sandbox_only(
+                            client, keycloak_user_id, True
+                        )
+
                     # We delete the key if it already exists. In environments where multiple
                     # installations are using the same keycloak and litellm instance, this
                     # will mean other installations will have their key invalidated.
@@ -1350,6 +1355,60 @@ class LiteLlmManager:
                 },
             )
         response.raise_for_status()
+
+    @staticmethod
+    async def _set_sandbox_only(
+        client: httpx.AsyncClient,
+        keycloak_user_id: str,
+        sandbox_only: bool,
+    ) -> bool:
+        """Set ``metadata.sandbox_only``, which makes the proxy reject the user's
+        keys when they are used outside sandboxes. Returns True if it changed.
+        """
+        if (
+            not await is_litellm_enabled()
+            or LITE_LLM_API_KEY is None
+            or LITE_LLM_API_URL is None
+        ):
+            logger.warning('LiteLLM API configuration not found')
+            return False
+
+        user = await LiteLlmManager._get_user(client, keycloak_user_id)
+        assert user is not None
+        metadata = user.get('metadata') or {}
+        if (metadata.get('sandbox_only') is True) == sandbox_only:
+            return False
+        # /user/update replaces metadata, so send the existing keys back.
+        await LiteLlmManager._update_user(
+            client,
+            keycloak_user_id,
+            metadata={**metadata, 'sandbox_only': sandbox_only},
+        )
+        return True
+
+    @staticmethod
+    async def _list_teams(client: httpx.AsyncClient) -> list[dict]:
+        if (
+            not await is_litellm_enabled()
+            or LITE_LLM_API_KEY is None
+            or LITE_LLM_API_URL is None
+        ):
+            logger.warning('LiteLLM API configuration not found')
+            return []
+
+        teams: list[dict] = []
+        page = 1
+        while True:
+            response = await client.get(
+                f'{LITE_LLM_API_URL}/v2/team/list',
+                params={'page': page, 'page_size': 100, 'sort_by': 'team_id'},
+            )
+            response.raise_for_status()
+            body = response.json()
+            teams.extend(body['teams'])
+            if page >= body['total_pages']:
+                return teams
+            page += 1
 
     @staticmethod
     async def _update_key(
@@ -2608,6 +2667,8 @@ class LiteLlmManager:
     create_user = staticmethod(with_http_client(_create_user))
     get_user = staticmethod(with_http_client(_get_user))
     update_user = staticmethod(with_http_client(_update_user))
+    set_sandbox_only = staticmethod(with_http_client(_set_sandbox_only))
+    list_teams = staticmethod(with_http_client(_list_teams))
     delete_user = staticmethod(with_http_client(_delete_user))
     delete_team = staticmethod(with_http_client(_delete_team))
     add_user_to_team = staticmethod(with_http_client(_add_user_to_team))

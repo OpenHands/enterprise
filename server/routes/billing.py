@@ -336,6 +336,16 @@ async def success_callback(session_id: str, request: Request):
         )
         await session.commit()
 
+        # Only after the budget is raised, which the exhausted-budget sweep relies
+        # on. A failure must not fail a payment that is already committed.
+        try:
+            await LiteLlmManager.set_sandbox_only(billing_session.user_id, False)
+        except Exception:
+            logger.exception(
+                'stripe_checkout_clear_sandbox_only_failed',
+                extra={'user_id': billing_session.user_id},
+            )
+
         # Analytics: credit purchased event (fires after commit so event only fires on success)
         try:
             analytics = get_analytics_service()

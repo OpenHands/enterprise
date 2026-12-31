@@ -10,6 +10,7 @@ from server.logger import logger
 from server.maintenance_task_processor.org_budget_maintenance_processor import (
     OrgBudgetMaintenanceProcessor,
 )
+from server.services.sandbox_only_sweep import flag_exhausted_personal_workspaces
 from storage.database import session_maker
 from storage.maintenance_task import MaintenanceTask, MaintenanceTaskStatus
 from storage.org_budget_settings import OrgBudgetSettings
@@ -100,6 +101,7 @@ async def run() -> None:
     # Only budget tasks run here. The rest of the queue belongs to
     # run_maintenance_tasks, so an unrelated failing task cannot fail this job.
     failed_task_count = await run_maintenance_tasks.run_tasks(BUDGET_PROCESSOR_TYPE)
+    await flag_exhausted_personal_workspaces()
     if failed_task_count:
         logger.error(f'{failed_task_count} budget maintenance task(s) failed')
         raise SystemExit(1)
