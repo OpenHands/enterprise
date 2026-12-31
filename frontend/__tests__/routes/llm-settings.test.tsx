@@ -559,6 +559,40 @@ describe("LlmSettingsScreen", () => {
     expect(screen.getByTestId("sdk-section-all-toggle")).toBeInTheDocument();
   });
 
+  it("hides the always-on Stream switch on the personal LLM page", async () => {
+    const schema = structuredClone(
+      MOCK_DEFAULT_USER_SETTINGS.agent_settings_schema!,
+    );
+    const llmSection = schema.sections.find((section) => section.key === "llm")!;
+    const temperatureField = llmSection.fields.find(
+      (field) => field.key === "llm.temperature",
+    )!;
+    llmSection.fields.push({
+      ...temperatureField,
+      key: "llm.stream",
+      label: "Stream",
+      description: "Enable streaming responses from the LLM.",
+      value_type: "boolean",
+      default: false,
+    });
+
+    vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
+      buildSettings({ agent_settings_schema: schema }),
+    );
+
+    await renderLlmSettingsScreen({ appMode: "oss" });
+
+    await screen.findByTestId("llm-settings-form-basic");
+    await userEvent.click(screen.getByTestId("sdk-section-all-toggle"));
+
+    expect(
+      screen.getByTestId("sdk-settings-llm.temperature"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("sdk-settings-llm.stream"),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps Advanced visible but hides All on personal settings in SaaS mode for the default LLM route schema", async () => {
     vi.spyOn(SettingsService, "getSettings").mockResolvedValue(
       buildSettings({
@@ -3400,6 +3434,47 @@ describe("LlmSettingsScreen", () => {
       ).not.toBeInTheDocument();
       expect(
         screen.queryByTestId("sdk-settings-llm.extra_headers"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("hides the always-on Stream switch", async () => {
+      const schema = structuredClone(
+        MOCK_DEFAULT_USER_SETTINGS.agent_settings_schema!,
+      );
+      const llmSection = schema.sections.find(
+        (section) => section.key === "llm",
+      )!;
+      const temperatureField = llmSection.fields.find(
+        (field) => field.key === "llm.temperature",
+      )!;
+      llmSection.fields.push({
+        ...temperatureField,
+        key: "llm.stream",
+        label: "Stream",
+        description: "Enable streaming responses from the LLM.",
+        value_type: "boolean",
+        default: false,
+      });
+      vi.spyOn(
+        organizationService,
+        "getOrganizationSettings",
+      ).mockResolvedValue(
+        buildSettings({
+          agent_settings_schema: schema,
+          agent_settings: { llm: { model: "openai/gpt-4o" } },
+        }),
+      );
+
+      await renderOrgDefaults();
+      await userEvent.click(
+        await screen.findByTestId("sdk-section-all-toggle"),
+      );
+
+      expect(
+        screen.getByTestId("sdk-settings-llm.temperature"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByTestId("sdk-settings-llm.stream"),
       ).not.toBeInTheDocument();
     });
 
