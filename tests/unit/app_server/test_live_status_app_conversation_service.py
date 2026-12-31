@@ -506,7 +506,8 @@ class TestLiveStatusAppConversationService:
             self.service.jwt_service, secrets['OPENHANDS_API_KEY'].get_value()
         )
 
-    def test_agent_token_secret_is_a_signed_token_for_the_sandbox(self):
+    @pytest.mark.asyncio
+    async def test_agent_token_secret_is_a_signed_token_for_the_sandbox(self):
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
         org_id = uuid4()
@@ -514,7 +515,7 @@ class TestLiveStatusAppConversationService:
         sandbox.credential_org_id = org_id
         sandbox.sandbox_permission_level = 'read_only'
 
-        secrets = self.service._agent_token_secret(sandbox)
+        secrets = await self.service._agent_token_secret(sandbox)
 
         assert set(secrets) == {'OPENHANDS_API_KEY'}
         claims = self._agent_claims(secrets)
@@ -524,27 +525,29 @@ class TestLiveStatusAppConversationService:
         assert claims.level == 'read_only'
         assert secrets['OPENHANDS_API_KEY'].scope == 'personal'
 
-    def test_agent_token_secret_defaults_to_full_access(self):
+    @pytest.mark.asyncio
+    async def test_agent_token_secret_defaults_to_full_access(self):
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
 
-        secrets = self.service._agent_token_secret(
+        secrets = await self.service._agent_token_secret(
             self._sandbox(SandboxStatus.RUNNING, 'session-key')
         )
 
         assert self._agent_claims(secrets).level == 'full_access'
 
-    def test_agent_token_secret_is_bound_to_the_current_session_key(self):
+    @pytest.mark.asyncio
+    async def test_agent_token_secret_is_bound_to_the_current_session_key(self):
         from openhands.app_server.sandbox.sandbox_jwt import session_fingerprint
         from openhands.app_server.sandbox.sandbox_store import hash_session_api_key
 
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
 
-        before = self.service._agent_token_secret(
+        before = await self.service._agent_token_secret(
             self._sandbox(SandboxStatus.RUNNING, 'key-before-resume')
         )
-        after = self.service._agent_token_secret(
+        after = await self.service._agent_token_secret(
             self._sandbox(SandboxStatus.RUNNING, 'key-after-resume')
         )
 
@@ -556,29 +559,36 @@ class TestLiveStatusAppConversationService:
             != self._agent_claims(after).session_fingerprint
         )
 
-    def test_agent_token_secret_is_empty_for_a_sandbox_without_an_owner(self):
+    @pytest.mark.asyncio
+    async def test_agent_token_secret_is_empty_for_a_sandbox_without_an_owner(self):
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
         sandbox = self._sandbox(SandboxStatus.RUNNING, 'session-key')
         sandbox.created_by_user_id = None
 
-        assert self.service._agent_token_secret(sandbox) == {}
+        assert await self.service._agent_token_secret(sandbox) == {}
 
-    def test_agent_token_secret_is_empty_for_a_sandbox_without_a_session_key(self):
+    @pytest.mark.asyncio
+    async def test_agent_token_secret_is_empty_for_a_sandbox_without_a_session_key(
+        self,
+    ):
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock(spec=RemoteSandboxService)
 
         assert (
-            self.service._agent_token_secret(self._sandbox(SandboxStatus.PAUSED, None))
+            await self.service._agent_token_secret(
+                self._sandbox(SandboxStatus.PAUSED, None)
+            )
             == {}
         )
 
-    def test_agent_token_secret_is_empty_where_the_backend_cannot_check_it(self):
+    @pytest.mark.asyncio
+    async def test_agent_token_secret_is_empty_where_the_backend_cannot_check_it(self):
         self._use_real_jwt_service()
         self.service.sandbox_service = Mock()
 
         assert (
-            self.service._agent_token_secret(
+            await self.service._agent_token_secret(
                 self._sandbox(SandboxStatus.RUNNING, 'session-key')
             )
             == {}
@@ -10589,7 +10599,7 @@ class TestBuildAcpStartConversationRequestSecrets:
         service.user_context.get_provider_connections = AsyncMock(
             return_value=provider_connections or ProviderConnections()
         )
-        sandbox = Mock(spec=SandboxInfo)
+        sandbox = Mock(spec=SandboxInfo, id='sb-1')
         return service._build_acp_start_conversation_request(
             user=user,
             sandbox=sandbox,

@@ -1,13 +1,13 @@
 """Configuration for the OpenHands App Server."""
 
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import AsyncContextManager, AsyncGenerator, Literal
 
 import httpx
 from fastapi import Depends, Request
-from pydantic import Field, SecretStr
+from pydantic import Field, PrivateAttr, SecretStr
 
 # Import the event_callback module to ensure all processors are registered
 import openhands.app_server.event_callback  # noqa: F401
@@ -61,7 +61,7 @@ from openhands.app_server.services.db_session_injector import (
     DbSessionInjector,
 )
 from openhands.app_server.services.httpx_client_injector import HttpxClientInjector
-from openhands.app_server.services.injector import InjectorState
+from openhands.app_server.services.injector import Injector, InjectorState
 from openhands.app_server.services.jwt_service import JwtService, JwtServiceInjector
 from openhands.app_server.user.user_context import UserContext, UserContextInjector
 from openhands.app_server.utils.environment import StorageProvider, get_storage_provider
@@ -182,6 +182,23 @@ def _get_default_lifespan() -> AppLifespanService:
     return SaasAppLifespanService()
 
 
+# Runtimes whose sandboxes have a row that names the provider.
+_ROUTABLE_RUNTIMES = ('remote', 'docker', 'e2b', 'k8s-agent-sandbox', 'opensandbox')
+
+
+def get_additional_runtimes() -> list[str]:
+    """The runtimes that only keep their sandboxes, from ADDITIONAL_RUNTIMES."""
+    names = (n.strip() for n in os.getenv('ADDITIONAL_RUNTIMES', '').split(','))
+    runtimes = list(dict.fromkeys(filter(None, names)))
+    for runtime in runtimes:
+        if runtime not in _ROUTABLE_RUNTIMES:
+            raise ValueError(
+                f'ADDITIONAL_RUNTIMES does not support {runtime!r}. '
+                f'Use {", ".join(_ROUTABLE_RUNTIMES)}.'
+            )
+    return runtimes
+
+
 def _get_default_file_store() -> FileStore:
     """Create a default LocalFileStore using the default persistence directory."""
     return LocalFileStore(root=str(get_default_persistence_dir()))
@@ -235,6 +252,10 @@ class AppServerConfig(OpenHandsModel):
     event_callback: EventCallbackServiceInjector | None = None
     sandbox: SandboxServiceInjector | None = None
     sandbox_spec: SandboxSpecServiceInjector | None = None
+    # Private, because the env parser cannot read a dict of injectors.
+    _additional_sandboxes: dict[str, SandboxServiceInjector] = PrivateAttr(
+        default_factory=dict
+    )
     # When set, limits the sandbox specs a request may use (see
     # ScopedSandboxSpecService). Unset means every spec is available to everyone.
     sandbox_spec_access: SandboxSpecAccessInjector | None = None
@@ -256,6 +277,20 @@ class AppServerConfig(OpenHandsModel):
     web_client: WebClientConfigInjector = Field(
         default_factory=DefaultWebClientConfigInjector
     )
+
+    @property
+    def additional_sandboxes(self) -> dict[str, SandboxServiceInjector]:
+        """Providers that only keep the sandboxes they already have.
+
+        By ``StoredSandbox.backend``. ``sandbox`` gets every new one.
+        """
+        return self._additional_sandboxes
+
+    @property
+    def sandbox_providers(self) -> list[SandboxServiceInjector]:
+        """Every provider that may have a sandbox, the active one first."""
+        active = [self.sandbox] if self.sandbox is not None else []
+        return [*active, *self.additional_sandboxes.values()]
 
 
 def config_from_env() -> AppServerConfig:
@@ -286,6 +321,9 @@ def config_from_env() -> AppServerConfig:
     )
     from openhands.app_server.sandbox.docker_sandbox_spec_service import (
         DockerSandboxSpecServiceInjector,
+    )
+    from openhands.app_server.sandbox.dynamic_remote_sandbox_spec_service import (
+        DynamicRemoteSandboxSpecServiceInjector,
     )
     from openhands.app_server.sandbox.e2b_sandbox_service import (
         E2BSandboxServiceInjector,
@@ -368,21 +406,20 @@ def config_from_env() -> AppServerConfig:
     if config.event_callback is None:
         config.event_callback = SQLEventCallbackServiceInjector()
 
-    if config.sandbox is None:
-        # Legacy fallback
-        if os.getenv('RUNTIME') == 'remote':
-            config.sandbox = RemoteSandboxServiceInjector(
+    def sandbox_injector(runtime: str | None) -> SandboxServiceInjector:
+        if runtime == 'remote':
+            return RemoteSandboxServiceInjector(
                 api_key=os.environ['SANDBOX_API_KEY'],
                 api_url=os.environ['SANDBOX_REMOTE_RUNTIME_API_URL'],
             )
-        elif os.getenv('RUNTIME') == 'e2b':
-            config.sandbox = E2BSandboxServiceInjector()
-        elif os.getenv('RUNTIME') == 'k8s-agent-sandbox':
-            config.sandbox = K8sAgentSandboxServiceInjector()
-        elif os.getenv('RUNTIME') == 'opensandbox':
-            config.sandbox = OpenSandboxSandboxServiceInjector()
-        elif os.getenv('RUNTIME') in ('local', 'process'):
-            config.sandbox = ProcessSandboxServiceInjector()
+        elif runtime == 'e2b':
+            return E2BSandboxServiceInjector()
+        elif runtime == 'k8s-agent-sandbox':
+            return K8sAgentSandboxServiceInjector()
+        elif runtime == 'opensandbox':
+            return OpenSandboxSandboxServiceInjector()
+        elif runtime in ('local', 'process'):
+            return ProcessSandboxServiceInjector()
         else:
             # Support legacy environment variables for Docker sandbox configuration
             docker_sandbox_kwargs: dict = {}
@@ -428,21 +465,41 @@ def config_from_env() -> AppServerConfig:
                         )
                 if mounts:
                     docker_sandbox_kwargs['mounts'] = mounts
-            config.sandbox = DockerSandboxServiceInjector(**docker_sandbox_kwargs)
+            return DockerSandboxServiceInjector(**docker_sandbox_kwargs)
+
+    def sandbox_spec_injector(runtime: str | None) -> SandboxSpecServiceInjector:
+        if runtime == 'remote':
+            return RemoteSandboxSpecServiceInjector()
+        elif runtime == 'e2b':
+            return E2BSandboxSpecServiceInjector()
+        elif runtime == 'k8s-agent-sandbox':
+            return K8sAgentSandboxSpecServiceInjector()
+        elif runtime == 'opensandbox':
+            return OpenSandboxSandboxSpecServiceInjector()
+        elif runtime in ('local', 'process'):
+            return ProcessSandboxSpecServiceInjector()
+        else:
+            return DockerSandboxSpecServiceInjector()
+
+    if config.sandbox is None:
+        config.sandbox = sandbox_injector(os.getenv('RUNTIME'))
 
     if config.sandbox_spec is None:
-        if os.getenv('RUNTIME') == 'remote':
-            config.sandbox_spec = RemoteSandboxSpecServiceInjector()
-        elif os.getenv('RUNTIME') == 'e2b':
-            config.sandbox_spec = E2BSandboxSpecServiceInjector()
-        elif os.getenv('RUNTIME') == 'k8s-agent-sandbox':
-            config.sandbox_spec = K8sAgentSandboxSpecServiceInjector()
-        elif os.getenv('RUNTIME') == 'opensandbox':
-            config.sandbox_spec = OpenSandboxSandboxSpecServiceInjector()
-        elif os.getenv('RUNTIME') in ('local', 'process'):
-            config.sandbox_spec = ProcessSandboxSpecServiceInjector()
-        else:
-            config.sandbox_spec = DockerSandboxSpecServiceInjector()
+        config.sandbox_spec = sandbox_spec_injector(os.getenv('RUNTIME'))
+
+    for runtime in get_additional_runtimes():
+        injector = sandbox_injector(runtime)
+        if isinstance(config.sandbox, type(injector)):
+            raise ValueError(f'{runtime!r} is both RUNTIME and in ADDITIONAL_RUNTIMES')
+        if isinstance(config.sandbox, ProcessSandboxServiceInjector):
+            raise ValueError('RUNTIME=process does not support ADDITIONAL_RUNTIMES')
+        # The runtime API's own configs, which name any egress groups.
+        injector._sandbox_spec = (
+            DynamicRemoteSandboxSpecServiceInjector()
+            if runtime == 'remote'
+            else sandbox_spec_injector(runtime)
+        )
+        config.additional_sandboxes[runtime] = injector
 
     if config.app_conversation_info is None:
         config.app_conversation_info = SQLAppConversationInfoServiceInjector()
@@ -500,26 +557,53 @@ def get_event_callback_service(
     return injector.context(state, request)
 
 
+def _sandbox_service_injector() -> Injector[SandboxService]:
+    from openhands.app_server.sandbox.routing_sandbox_service import (
+        RoutingSandboxServiceInjector,
+    )
+
+    config = get_global_config()
+    assert config.sandbox is not None
+    if not config.additional_sandboxes:
+        return config.sandbox
+    return RoutingSandboxServiceInjector(config.sandbox, config.additional_sandboxes)
+
+
 def get_sandbox_service(
     state: InjectorState, request: Request | None = None
 ) -> AsyncContextManager[SandboxService]:
-    injector = get_global_config().sandbox
-    assert injector is not None
-    return injector.context(state, request)
+    return _sandbox_service_injector().context(state, request)
 
 
 @asynccontextmanager
 async def get_sandbox_spec_service(
     state: InjectorState, request: Request | None = None
 ) -> AsyncGenerator[SandboxSpecService, None]:
+    from openhands.app_server.sandbox.routing_sandbox_service import (
+        RoutingSandboxSpecService,
+    )
+
     config = get_global_config()
     assert config.sandbox_spec is not None
-    async with config.sandbox_spec.context(state, request) as service:
-        if config.sandbox_spec_access is None:
-            yield service
-            return
-        async with config.sandbox_spec_access.context(state, request) as access:
-            yield ScopedSandboxSpecService(delegate=service, access=access)
+    async with AsyncExitStack() as stack:
+        service = await stack.enter_async_context(
+            config.sandbox_spec.context(state, request)
+        )
+        if config.sandbox_spec_access is not None:
+            access = await stack.enter_async_context(
+                config.sandbox_spec_access.context(state, request)
+            )
+            service = ScopedSandboxSpecService(delegate=service, access=access)
+        if config.additional_sandboxes:
+            others = {
+                backend: await stack.enter_async_context(
+                    injector.sandbox_spec_service(state, request)
+                )
+                for backend, injector in config.additional_sandboxes.items()
+            }
+            db_session = await stack.enter_async_context(get_db_session(state, request))
+            service = RoutingSandboxSpecService(service, others, db_session)
+        yield service
 
 
 def get_app_conversation_info_service(
@@ -594,9 +678,7 @@ def depends_event_callback_service():
 
 
 def depends_sandbox_service():
-    injector = get_global_config().sandbox
-    assert injector is not None
-    return Depends(injector.depends)
+    return Depends(_sandbox_service_injector().depends)
 
 
 def depends_sandbox_spec_service():

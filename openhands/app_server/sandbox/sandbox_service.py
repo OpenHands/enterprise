@@ -3,10 +3,13 @@ import json
 import logging
 import time
 from abc import ABC, abstractmethod
+from contextlib import AbstractAsyncContextManager
 from enum import StrEnum
 from typing import ClassVar
 
 import httpx
+from fastapi import Request
+from pydantic import PrivateAttr
 
 from openhands.app_server.errors import SandboxError
 from openhands.app_server.sandbox.sandbox_models import (
@@ -18,7 +21,11 @@ from openhands.app_server.sandbox.sandbox_models import (
     SandboxStatus,
 )
 from openhands.app_server.sandbox.sandbox_spec_models import AgentProfileSandboxSpec
-from openhands.app_server.services.injector import Injector
+from openhands.app_server.sandbox.sandbox_spec_service import (
+    SandboxSpecService,
+    SandboxSpecServiceInjector,
+)
+from openhands.app_server.services.injector import Injector, InjectorState
 from openhands.app_server.utils.docker_utils import (
     sandbox_url_for_app_server,
 )
@@ -553,4 +560,17 @@ class SandboxService(ABC):
 
 
 class SandboxServiceInjector(DiscriminatedUnionMixin, Injector[SandboxService], ABC):
-    pass
+    # The specs of a provider that is not the active one. The active provider
+    # uses the specs the deployment configures.
+    _sandbox_spec: SandboxSpecServiceInjector | None = PrivateAttr(default=None)
+
+    def sandbox_spec_service(
+        self, state: InjectorState, request: Request | None = None
+    ) -> AbstractAsyncContextManager[SandboxSpecService]:
+        """The specs this provider's sandboxes start from."""
+        if self._sandbox_spec is not None:
+            return self._sandbox_spec.context(state, request)
+        # Define inline to prevent circular lookup
+        from openhands.app_server.config import get_sandbox_spec_service
+
+        return get_sandbox_spec_service(state, request)

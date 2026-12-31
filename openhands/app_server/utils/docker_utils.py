@@ -46,8 +46,11 @@ def sandbox_url_for_app_server(url: str) -> str:
         DockerSandboxServiceInjector,
     )
 
-    sandbox = get_global_config().sandbox
-    if isinstance(sandbox, DockerSandboxServiceInjector) and sandbox.internal_url:
+    for sandbox in get_global_config().sandbox_providers:
+        if not isinstance(sandbox, DockerSandboxServiceInjector):
+            continue
+        if not sandbox.internal_url:
+            continue
         pattern = urlsplit(sandbox.container_url_pattern)
         public_origin = f'{pattern.scheme}://{pattern.netloc}'
         if url == public_origin or url.startswith(f'{public_origin}/'):

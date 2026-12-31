@@ -1083,7 +1083,6 @@ class DockerSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_db_session,
             get_global_config,
             get_httpx_client,
-            get_sandbox_spec_service,
             get_user_context,
         )
 
@@ -1094,7 +1093,7 @@ class DockerSandboxServiceInjector(ManagedSandboxServiceInjector):
         async with (
             get_user_context(state, request) as user_context,
             get_httpx_client(state) as httpx_client,
-            get_sandbox_spec_service(state) as sandbox_spec_service,
+            self.sandbox_spec_service(state, request) as sandbox_spec_service,
             get_db_session(state, request) as db_session,
         ):
             yield DockerSandboxService(

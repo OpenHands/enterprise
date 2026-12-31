@@ -21,6 +21,7 @@ from openhands.app_server.sandbox.remote_sandbox_service import (
     RemoteSandboxService,
     SandboxRuntimeLookupError,
 )
+from openhands.app_server.sandbox.routing_sandbox_service import provider_of
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
 from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.services.injector import InjectorState
@@ -84,14 +85,15 @@ async def get_sandbox(sandbox_id: str) -> SandboxInfo | None:
         # transient lookup failure apart from a confirmed-inactive sandbox
         # (see get_sandbox_or_raise's docstring). Other backends (local/dev)
         # keep today's behavior unchanged.
-        if isinstance(sandbox_service, RemoteSandboxService):
+        provider = await provider_of(sandbox_service, sandbox_id)
+        if isinstance(provider, RemoteSandboxService):
             try:
-                return await sandbox_service.get_sandbox_or_raise(sandbox_id)
+                return await provider.get_sandbox_or_raise(sandbox_id)
             except SandboxRuntimeLookupError as exc:
                 raise CustomerGatewaySandboxLookupUnavailable(
                     'sandbox_status_unknown'
                 ) from exc
-        return await sandbox_service.get_sandbox(sandbox_id)
+        return await provider.get_sandbox(sandbox_id)
 
 
 async def _enabled_row(org_id: UUID | None) -> OrgGateway | None:

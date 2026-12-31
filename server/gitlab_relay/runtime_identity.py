@@ -132,17 +132,22 @@ def capabilities_declare_pod_identity(payload: Any) -> bool:
     return isinstance(capabilities, list) and POD_IDENTITY_CAPABILITY in capabilities
 
 
-async def _with_remote_sandbox_service(callback):
+async def _with_remote_sandbox_service(callback, sandbox_id: str | None = None):
     """Run ``callback(service)`` on the Runtime API sandbox service.
 
-    Raises ``PodIdentityUnavailable`` for any other sandbox backend: only the
-    Runtime API can declare the capability.
+    That is the provider that has ``sandbox_id``, or without one the provider
+    new sandboxes start on. Raises ``PodIdentityUnavailable`` for any other
+    sandbox backend: only the Runtime API can declare the capability.
     """
     # Imported lazily: the app server config graph imports this package's
     # callers.
     from openhands.app_server.config import get_sandbox_service
     from openhands.app_server.sandbox.remote_sandbox_service import (
         RemoteSandboxService,
+    )
+    from openhands.app_server.sandbox.routing_sandbox_service import (
+        active_provider,
+        provider_of,
     )
     from openhands.app_server.services.injector import InjectorState
     from openhands.app_server.user.specifiy_user_context import (
@@ -153,9 +158,14 @@ async def _with_remote_sandbox_service(callback):
     state = InjectorState()
     setattr(state, USER_CONTEXT_ATTR, ADMIN)
     async with get_sandbox_service(state) as sandbox_service:
-        if not isinstance(sandbox_service, RemoteSandboxService):
+        provider = (
+            await provider_of(sandbox_service, sandbox_id)
+            if sandbox_id is not None
+            else active_provider(sandbox_service)
+        )
+        if not isinstance(provider, RemoteSandboxService):
             raise PodIdentityUnavailable('sandbox backend has no pod identity')
-        return await callback(sandbox_service)
+        return await callback(provider)
 
 
 async def runtime_declares_pod_identity() -> bool:
@@ -180,7 +190,7 @@ async def lookup_pod_identity(sandbox_id: str) -> PodIdentity:
     """
     try:
         payload = await _with_remote_sandbox_service(
-            lambda service: service.get_pod_identity(sandbox_id)
+            lambda service: service.get_pod_identity(sandbox_id), sandbox_id
         )
     except PodIdentityUnavailable:
         raise

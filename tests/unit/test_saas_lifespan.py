@@ -914,7 +914,7 @@ async def test_pause_sandboxes_pauses_docker_sandboxes():
     )
     from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
 
-    config = MagicMock(sandbox=DockerSandboxServiceInjector())
+    config = MagicMock(sandbox_providers=[DockerSandboxServiceInjector()])
     with (
         patch(
             'server.app_lifespan.saas_app_lifespan_service.get_global_config',
@@ -927,14 +927,14 @@ async def test_pause_sandboxes_pauses_docker_sandboxes():
     ):
         await SaasAppLifespanService()._pause_sandboxes()
 
-    pause.assert_awaited_once_with()
+    pause.assert_awaited_once_with('docker')
 
 
 @pytest.mark.asyncio
 async def test_pause_sandboxes_leaves_other_backends_alone():
     from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
 
-    config = MagicMock(sandbox=MagicMock())
+    config = MagicMock(sandbox_providers=[MagicMock()])
     with (
         patch(
             'server.app_lifespan.saas_app_lifespan_service.get_global_config',
@@ -957,7 +957,7 @@ async def test_a_failed_pause_does_not_stop_shutdown():
     )
     from server.app_lifespan.saas_app_lifespan_service import SaasAppLifespanService
 
-    config = MagicMock(sandbox=DockerSandboxServiceInjector())
+    config = MagicMock(sandbox_providers=[DockerSandboxServiceInjector()])
     with (
         patch(
             'server.app_lifespan.saas_app_lifespan_service.get_global_config',

@@ -773,7 +773,6 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
             get_global_config,
             get_httpx_client,
             get_jwt_service,
-            get_sandbox_spec_service,
             get_user_context,
         )
 
@@ -781,7 +780,7 @@ class E2BSandboxServiceInjector(ManagedSandboxServiceInjector):
         async with (
             get_user_context(state, request) as user_context,
             get_httpx_client(state, request) as httpx_client,
-            get_sandbox_spec_service(state, request) as sandbox_spec_service,
+            self.sandbox_spec_service(state, request) as sandbox_spec_service,
             get_db_session(state, request) as db_session,
             get_jwt_service(state, request) as jwt_service,
         ):

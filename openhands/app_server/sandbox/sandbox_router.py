@@ -39,6 +39,7 @@ from openhands.app_server.config import (
     get_sandbox_spec_service,
 )
 from openhands.app_server.integrations.provider import CustomSecret, SecretDelivery
+from openhands.app_server.sandbox.routing_sandbox_service import provider_of
 from openhands.app_server.sandbox.sandbox_models import (
     AgentProfileSandboxStartRequest,
     SandboxInfo,
@@ -408,7 +409,9 @@ async def _resume_and_schedule_restore(
 
     await db_session.commit()
     pod_changed = outcome != SandboxResumeOutcome.ALREADY_ACTIVE
-    pod_replaced = pod_changed and _replaces_pod_on_resume(sandbox_service)
+    pod_replaced = pod_changed and _replaces_pod_on_resume(
+        await provider_of(sandbox_service, sandbox_id)
+    )
     if pod_changed:
         # A resumed sandbox runs on a new pod: its relay lease must not
         # outlive the old one, whoever resumed it (OHE-4328). A no-op resume
