@@ -49,6 +49,7 @@ _RETRY_AFTER = '5'
 _STORAGE_ERRORS = (BotoCoreError, ClientError, GoogleAPIError, GoogleAuthError, OSError)
 _ROW_KEYS = frozenset({'v', 'seq', 'id', 'kind', 'time', 'run_id', 'data', 'payloads'})
 _ENVELOPE_KEYS = _ROW_KEYS - {'data', 'payloads'}
+_MILESTONES = frozenset({'capture_start', 'capture_gap', 'capture_end'})
 # Parsing costs up to ~24 bytes of memory per byte, so larger rows get an envelope check.
 _PARSED_ROW_BYTES = 256 * 2**10
 _ENVELOPE_BYTES = 4096
@@ -196,33 +197,75 @@ def _load_row(body: bytes, start: int, end: int) -> Any:
     return {**envelope, 'data': {}, 'payloads': {}}
 
 
-def _row_error(body: bytes, first: int, conversation: str, capture: str) -> str | None:
+class _NotJournalRows(Exception):
+    pass
+
+
+def _check_batch(
+    body: bytes, first: int, conversation: str, capture: str
+) -> list[dict[str, Any]]:
+    """Check the rows; return the capture_start, capture_gap and capture_end rows."""
+    milestones = []
     start, seq = 0, first
     while start < len(body):
         end = body.index(b'\n', start)
         try:
             row = _load_row(body, start, end)
-        except (ValueError, RecursionError):
-            return f'Trajectory row {seq} is not a v1 journal row'
+        except (ValueError, RecursionError) as exc:
+            raise _NotJournalRows(
+                f'Trajectory row {seq} is not a v1 journal row'
+            ) from exc
         if not _is_row(row, seq):
-            return f'Trajectory row {seq} is not a v1 journal row'
+            raise _NotJournalRows(f'Trajectory row {seq} is not a v1 journal row')
         if (row['kind'] == 'capture_start') != (seq == 1):
-            return 'Trajectory capture_start must be row 1, and only row 1'
+            raise _NotJournalRows(
+                'Trajectory capture_start must be row 1, and only row 1'
+            )
         named = (row['data'].get('conversation_id'), row['data'].get('capture_id'))
         if seq == 1 and named != (conversation, capture):
-            return 'Trajectory capture_start names another capture'
+            raise _NotJournalRows('Trajectory capture_start names another capture')
+        if row['kind'] in _MILESTONES:
+            milestones.append(row)
         start, seq = end + 1, seq + 1
-    return None
+    return milestones
 
 
 async def _check_rows(
     body: bytes, first: int, conversation_id: UUID, capture_id: UUID
+) -> list[dict[str, Any]]:
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            _executor, _check_batch, body, first, conversation_id.hex, capture_id.hex
+        )
+    except _NotJournalRows as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+
+
+def _text(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    return value[:64] if isinstance(value, str) else None
+
+
+def _log_milestones(
+    milestones: list[dict[str, Any]], conversation_id: UUID, capture_id: UUID
 ) -> None:
-    error = await asyncio.get_running_loop().run_in_executor(
-        _executor, _row_error, body, first, conversation_id.hex, capture_id.hex
-    )
-    if error:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, error)
+    for row in milestones:
+        data = row['data']
+        extra = {
+            'conversation_id': conversation_id.hex,
+            'capture_id': capture_id.hex,
+            'trajectory_row': row['kind'],
+            'trajectory_seq': row['seq'],
+        }
+        if row['kind'] == 'capture_gap':
+            extra['gap_kind'] = _text(data, 'kind')
+            extra['gap_error_type'] = _text(data, 'error_type')
+            logger.warning('trajectory:capture_gap', extra=extra)
+        else:
+            if row['kind'] == 'capture_start':
+                extra['capture_reason'] = _text(data, 'reason')
+                extra['sdk_version'] = _text(data, 'sdk_version')
+            logger.info('trajectory:%s', row['kind'], extra=extra)
 
 
 async def _store[T](call: Callable[..., T], *args: Any) -> T:
@@ -270,8 +313,10 @@ async def post_rows(
             request, conversation_id, capture_id, session_api_key, callback_key, config
         )
         body = await _read_batch(request)
-        await _check_rows(body, first, conversation_id, capture_id)
+        milestones = await _check_rows(body, first, conversation_id, capture_id)
         ack = await _store(capture.append, first, body)
+    if ack.stored:
+        _log_milestones(milestones, conversation_id, capture_id)
     return JSONResponse(
         {'acked_through': ack.acked_through},
         status_code=status.HTTP_200_OK if ack.stored else status.HTTP_409_CONFLICT,
