@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from math import ceil
 from typing import Any, AsyncGenerator, BinaryIO, NamedTuple, Sequence, cast
 from urllib.parse import quote, urlparse
 from uuid import UUID, uuid4
@@ -64,6 +65,7 @@ from openhands.app_server.app_conversation.app_conversation_service import (
     ConversationExportAlreadyRunning,
     ConversationExportLockUnavailable,
     ConversationExportTooLarge,
+    DirectWorkspaceCapture,
 )
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
@@ -100,6 +102,9 @@ from openhands.app_server.app_conversation.skill_loader import (
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
     SQLAppConversationInfoService,
 )
+from openhands.app_server.app_conversation.sql_app_conversation_start_task_service import (
+    SQLAppConversationStartTaskService,
+)
 from openhands.app_server.app_conversation.start_title import (
     generate_start_title,
     pending_start_title,
@@ -109,7 +114,7 @@ from openhands.app_server.config import (
     get_event_callback_service,
     resolve_provider_llm_base_url,
 )
-from openhands.app_server.errors import SandboxError
+from openhands.app_server.errors import SandboxDeleteRetryError, SandboxError
 from openhands.app_server.event.event_service import EventService
 from openhands.app_server.event_callback.event_callback_models import EventCallback
 from openhands.app_server.event_callback.event_callback_service import (
@@ -2375,6 +2380,20 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         if await self.sandbox_spec_service.get_sandbox_spec(sandbox_spec_id) is None:
             raise sandbox_spec_unavailable(sandbox_spec_id)
 
+    async def _reserve_sandbox_assignment(
+        self, sandbox_id: str, *, same_workspace_source_id: UUID | None = None
+    ) -> bool:
+        if not isinstance(self.sandbox_service, RemoteSandboxService):
+            return True
+        tasks = self.app_conversation_start_task_service
+        return await self.sandbox_service.reserve_conversation_start(
+            sandbox_id,
+            tasks.session
+            if isinstance(tasks, SQLAppConversationStartTaskService)
+            else None,
+            same_workspace_source_id=same_workspace_source_id,
+        )
+
     async def _wait_for_sandbox_start(
         self,
         task: AppConversationStartTask,
@@ -2423,6 +2442,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 if requested_spec_id is None
                 else None
             )
+            if sandbox is not None and not await self._reserve_sandbox_assignment(
+                sandbox.id
+            ):
+                sandbox = None
             if requested_spec_id is None and (
                 await self._get_sandbox_grouping_strategy(profile_sandbox)
                 != SandboxGroupingStrategy.NO_GROUPING
@@ -2473,6 +2496,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             await self._require_attached_sandbox_egress_group(
                 task.request, sandbox_info, profile_sandbox
             )
+            if not await self._reserve_sandbox_assignment(
+                sandbox_info.id,
+                same_workspace_source_id=(
+                    task.request.source_conversation_id
+                    if task.request.sandbox_workspace == SandboxWorkspace.SAME
+                    else None
+                ),
+            ):
+                raise SandboxError(
+                    'Sandbox is being stopped. Retry shortly.', status_code=409
+                )
             sandbox = sandbox_info
 
         # Update the listener with sandbox info
@@ -2491,10 +2525,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         yield task
 
-        # Resume if paused
+        startup_timeout = self.sandbox_startup_timeout
         resumed = sandbox.status == SandboxStatus.PAUSED
         if resumed:
-            await self.sandbox_service.resume_sandbox(sandbox.id)
+            if isinstance(self.sandbox_service, RemoteSandboxService):
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + startup_timeout
+                await self.sandbox_service.resume_sandbox_for_start(
+                    sandbox.id, deadline=deadline
+                )
+                startup_timeout = max(0, ceil(deadline - loop.time()))
+            else:
+                await self.sandbox_service.resume_sandbox(sandbox.id)
 
         # Check for immediate error states
         if sandbox.status in (None, SandboxStatus.ERROR):
@@ -2511,7 +2553,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Use shared wait_for_sandbox_running utility to poll for ready state
         running = await self.sandbox_service.wait_for_sandbox_running(
             sandbox.id,
-            timeout=self.sandbox_startup_timeout,
+            timeout=startup_timeout,
             poll_interval=self.sandbox_startup_poll_frequency,
             httpx_client=self.httpx_client,
         )
@@ -3083,12 +3125,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.llm_model = parent_info.llm_model
 
     def _apply_default_trigger(self, request: AppConversationStartRequest) -> None:
-        """Default the trigger when the caller did not supply one.
-
-        Mirrors the V0 endpoint: bearer (API key) auth is ``REMOTE_API_KEY``,
-        everything else is ``GUI``.
-        """
-        if request.trigger is not None:
+        """Attribute GUI and unspecified triggers using the caller's authentication."""
+        if request.trigger not in (None, ConversationTrigger.GUI):
             return
         user_auth = getattr(self.user_context, 'user_auth', None)
         auth_type = user_auth.get_auth_type() if user_auth is not None else None
@@ -5399,19 +5437,17 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         return conversations[0]
 
     async def delete_app_conversation(
-        self, conversation_id: UUID, skip_agent_server_delete: bool = False
+        self,
+        conversation_id: UUID,
+        skip_agent_server_delete: bool = False,
+        *,
+        direct_capture: DirectWorkspaceCapture | None = None,
     ) -> bool:
-        """Delete a V1 conversation and all its associated data.
-
-        This method will also cascade delete all sub-conversations of the parent.
-
-        Args:
-            conversation_id: The UUID of the conversation to delete.
-            skip_agent_server_delete: If True, skip the agent server DELETE call.
-                This should be set when the sandbox is shared with other
-                conversations (e.g. created via /new) to avoid destabilizing
-                the shared runtime.
-        """
+        """Delete a V1 conversation and cascade to its children."""
+        if direct_capture is not None:
+            return await self._delete_with_direct_capture(
+                conversation_id, direct_capture
+            )
         # Check if we have the required SQL implementation for transactional deletion
         if not isinstance(
             self.app_conversation_info_service, SQLAppConversationInfoService
@@ -5435,8 +5471,6 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             # Delete all sub-conversations first (to maintain referential integrity)
             await self._delete_sub_conversations(conversation_id)
 
-            # Now delete the parent conversation
-            # Delete from agent server if sandbox is running (skip if sandbox is shared)
             if not skip_agent_server_delete:
                 await self._delete_from_agent_server(app_conversation)
 
@@ -5452,15 +5486,84 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             )
             return False
 
+    async def _delete_with_direct_capture(
+        self, conversation_id: UUID, capture: DirectWorkspaceCapture
+    ) -> bool:
+        sandbox = self.sandbox_service
+        infos = self.app_conversation_info_service
+        tasks = self.app_conversation_start_task_service
+        if (
+            not isinstance(sandbox, RemoteSandboxService)
+            or not isinstance(infos, SQLAppConversationInfoService)
+            or not isinstance(tasks, SQLAppConversationStartTaskService)
+            or infos.db_session is not sandbox.db_session
+            or tasks.session is not sandbox.db_session
+        ):
+            raise SandboxDeleteRetryError(
+                'Workspace capture requires a shared database session'
+            )
+
+        session = sandbox.db_session
+        try:
+            parent = await infos.get_app_conversation_info(conversation_id)
+            if parent is None:
+                await session.rollback()
+                return False
+            if parent.sandbox_id != capture.sandbox_id:
+                raise SandboxDeleteRetryError(
+                    'Conversation sandbox changed during delete'
+                )
+            children = [
+                child
+                for child in await infos.batch_get_app_conversation_info(
+                    parent.sub_conversation_ids
+                )
+                if child is not None
+            ]
+            deleting = [parent, *children]
+            await sandbox.delete_sandbox(
+                capture.sandbox_id,
+                expected_capture_runtime_id=capture.runtime_id,
+                deleting_conversation_ids=tuple(info.id for info in deleting),
+            )
+            for info in deleting:
+                deleted = await infos.delete_app_conversation_info(
+                    info.id, commit=False
+                )
+                if not deleted and info is parent:
+                    await session.rollback()
+                    return False
+                await tasks.delete_app_conversation_start_tasks(info.id)
+            await session.commit()
+        except Exception as exc:
+            await session.rollback()
+            if isinstance(exc, SandboxDeleteRetryError):
+                raise
+            _logger.exception(
+                'Could not complete workspace capture delete for %s', conversation_id
+            )
+            raise SandboxDeleteRetryError(
+                'Workspace capture delete could not be completed'
+            ) from exc
+
+        other_children = [
+            child for child in children if child.sandbox_id != capture.sandbox_id
+        ]
+        if other_children:
+            try:
+                for child in await self._build_app_conversations(other_children):
+                    if child is not None:
+                        await self._delete_from_agent_server(child)
+            except Exception:
+                _logger.warning(
+                    'Could not clean up child SDK state for %s',
+                    conversation_id,
+                    exc_info=True,
+                )
+        return True
+
     async def _delete_sub_conversations(self, parent_conversation_id: UUID) -> None:
-        """Delete all sub-conversations of a parent conversation.
-
-        This method handles errors gracefully, continuing to delete remaining
-        sub-conversations even if one fails.
-
-        Args:
-            parent_conversation_id: The UUID of the parent conversation.
-        """
+        """Delete the direct children of a conversation."""
         sub_conversation_ids = (
             await self.app_conversation_info_service.get_sub_conversation_ids(
                 parent_conversation_id
@@ -5471,7 +5574,6 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             try:
                 sub_conversation = await self.get_app_conversation(sub_id)
                 if sub_conversation:
-                    # Delete from agent server if sandbox is running
                     await self._delete_from_agent_server(sub_conversation)
                     # Delete from database
                     await self._delete_from_database(sub_conversation)

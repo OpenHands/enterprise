@@ -17,8 +17,9 @@ Key components:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import AsyncGenerator, cast
 from uuid import UUID
 
@@ -26,14 +27,18 @@ from fastapi import Request
 from sqlalchemy import (
     JSON,
     Boolean,
+    DateTime,
     Enum,
     ForeignKey,
     Integer,
     String,
+    Text,
     func,
+    literal,
     select,
     update,
 )
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
@@ -51,6 +56,7 @@ from openhands.app_server.app_conversation.app_conversation_start_task_service i
     AppConversationStartTaskService,
     AppConversationStartTaskServiceInjector,
 )
+from openhands.app_server.sandbox.sandbox_store import REMOTE_BACKEND, StoredSandbox
 from openhands.app_server.services.injector import InjectorState
 from openhands.app_server.utils.sql_utils import (
     Base,
@@ -96,6 +102,18 @@ class StoredAppConversationStartTask(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(
         UtcDateTime, nullable=True, index=True
     )
+
+
+class StoredWorkspaceAssignment(Base):
+    __tablename__ = 'v1_workspace_assignment'
+
+    sandbox_id: Mapped[str] = mapped_column(
+        Text, ForeignKey('v1_remote_sandbox.id', ondelete='CASCADE'), primary_key=True
+    )
+    start_id: Mapped[UUID] = mapped_column(primary_key=True)
+    app_conversation_id: Mapped[UUID | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    allocated: Mapped[bool]
 
 
 @dataclass
@@ -278,9 +296,65 @@ class SQLAppConversationStartTaskService(AppConversationStartTaskService):
         if existing is not None:
             # The title worker owns this field after the initial insert.
             values.pop('title_generation')
+        if task.sandbox_id and os.getenv(
+            'RUNTIME_DIRECT_CAPTURE_ENABLED', ''
+        ).lower() in (
+            'true',
+            '1',
+        ):
+            await self._save_workspace_assignment(task, task.sandbox_id, existing)
         await self.session.merge(StoredAppConversationStartTask(**values))
         await self.session.commit()
         return task
+
+    async def _save_workspace_assignment(
+        self,
+        task: AppConversationStartTask,
+        sandbox_id: str,
+        existing: StoredAppConversationStartTask | None,
+    ) -> None:
+        assignment = StoredWorkspaceAssignment
+        new_assignment = existing is None or existing.sandbox_id != sandbox_id
+        if new_assignment:
+            previous_start = existing.created_at if existing is not None else None
+            created_at = previous_start or task.created_at
+            if created_at.tzinfo is not None:
+                created_at = created_at.astimezone(UTC).replace(tzinfo=None)
+            source = select(
+                StoredSandbox.id,
+                literal(task.id),
+                literal(created_at),
+                literal(task.sandbox_from_warm_pool is not None),
+            ).where(
+                StoredSandbox.id == sandbox_id, StoredSandbox.backend == REMOTE_BACKEND
+            )
+            await self.session.execute(
+                insert(assignment)
+                .from_select(
+                    ('sandbox_id', 'start_id', 'created_at', 'allocated'), source
+                )
+                .on_conflict_do_nothing()
+            )
+
+        if (
+            task.status == AppConversationStartTaskStatus.READY
+            and task.app_conversation_id is not None
+            and (
+                existing is None
+                or new_assignment
+                or existing.status != task.status
+                or existing.app_conversation_id != task.app_conversation_id
+            )
+        ):
+            await self.session.execute(
+                update(assignment)
+                .where(
+                    assignment.sandbox_id == sandbox_id,
+                    assignment.start_id == task.id,
+                    assignment.app_conversation_id.is_(None),
+                )
+                .values(app_conversation_id=task.app_conversation_id)
+            )
 
     async def update_title_generation(
         self, task_id: UUID, generation: ConversationTitleGeneration

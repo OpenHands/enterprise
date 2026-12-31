@@ -139,6 +139,63 @@ describe("useUnifiedResumeConversationSandbox", () => {
     expect(batchGetAppConversations).toHaveBeenCalledTimes(3);
   });
 
+  it("retries a pending workspace copy until the runtime can resume", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(
+      V1ConversationService,
+      "batchGetAppConversations",
+    ).mockResolvedValue([createConversation()]);
+    const resumeSandbox = vi
+      .spyOn(SandboxService, "resumeSandbox")
+      .mockRejectedValueOnce({
+        isAxiosError: true,
+        response: {
+          status: 409,
+          data: { detail: { code: "workspace_copy_pending" } },
+        },
+      })
+      .mockResolvedValueOnce({ success: true });
+    const { result } = renderHook(() => useUnifiedResumeConversationSandbox(), {
+      wrapper,
+    });
+    const resume = result.current.mutateAsync({
+      conversationId: "test-conv-id",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3999);
+    });
+    expect(resumeSandbox).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    await expect(resume).resolves.toEqual({ success: true });
+    expect(resumeSandbox).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry unrelated resume conflicts", async () => {
+    vi.spyOn(
+      V1ConversationService,
+      "batchGetAppConversations",
+    ).mockResolvedValue([createConversation()]);
+    const conflict = {
+      isAxiosError: true,
+      response: {
+        status: 409,
+        data: { detail: { code: "runtime_not_resumable" } },
+      },
+    };
+    const resumeSandbox = vi
+      .spyOn(SandboxService, "resumeSandbox")
+      .mockRejectedValue(conflict);
+    const { result } = renderHook(() => useUnifiedResumeConversationSandbox(), {
+      wrapper,
+    });
+    await expect(
+      result.current.mutateAsync({ conversationId: "test-conv-id" }),
+    ).rejects.toEqual(conflict);
+    expect(resumeSandbox).toHaveBeenCalledTimes(1);
+  });
+
   it("invalidates sandbox and vscode_url queries on settled", async () => {
     vi.spyOn(
       V1ConversationService,

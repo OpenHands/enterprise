@@ -5,6 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import SecretStr
 
+from openhands.app_server.app_conversation.app_conversation_models import (
+    AppConversationStartRequest,
+)
 from openhands.app_server.sandbox.sandbox_models import SandboxInfo, SandboxStatus
 from openhands.app_server.sandbox.sandbox_router import get_secret_value
 from openhands.app_server.sandbox.sandbox_store import (
@@ -367,7 +370,6 @@ async def test_explicit_sandbox_requires_caller_org(
     service = conversation_service(context, sandbox, None)
     from openhands.app_server.app_conversation.app_conversation_models import (
         AppConversationInfo,
-        AppConversationStartRequest,
     )
 
     request = AppConversationStartRequest(sandbox_id=None if inherited else sandbox.id)
@@ -425,7 +427,7 @@ async def test_unscoped_context_cannot_reuse_legacy_enterprise_sandbox(
     result = await service._find_running_sandbox_for_user()
     assert result == (sandbox if app_mode == 'openhands' else None)
     task = SimpleNamespace(
-        request=SimpleNamespace(sandbox_id=sandbox.id, conversation_id=None),
+        request=AppConversationStartRequest(sandbox_id=sandbox.id),
         sandbox_id=None,
     )
     stream = service._wait_for_sandbox_start(task)

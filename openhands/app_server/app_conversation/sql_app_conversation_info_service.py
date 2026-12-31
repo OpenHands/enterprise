@@ -1017,21 +1017,10 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         )
         return deleted_at is not None
 
-    async def delete_app_conversation_info(self, conversation_id: UUID) -> bool:
-        """Soft-delete a conversation by marking ``deleted_at`` instead of removing the row.
-
-        The row (and its data/audit trail) is retained so deleted conversations stay
-        reconcilable with telemetry and can be audited for abuse. Every user-facing
-        read path filters ``deleted_at`` out, so to the outside world the
-        conversation is gone exactly as if it had been hard-deleted (returns 404
-        from ``get`` and no longer appears in listings/counts).
-
-        Args:
-            conversation_id: The ID of the conversation to soft-delete.
-
-        Returns True if the conversation was soft-deleted successfully, False
-        otherwise (e.g. it did not exist or was already soft-deleted).
-        """
+    async def delete_app_conversation_info(
+        self, conversation_id: UUID, *, commit: bool = True
+    ) -> bool:
+        """Mark the conversation as deleted."""
         from sqlalchemy import update
 
         # Build secure soft-delete query with user context filtering
@@ -1046,7 +1035,8 @@ class SQLAppConversationInfoService(AppConversationInfoService):
 
         # Execute the secure soft-delete query
         result = cast(CursorResult, await self.db_session.execute(update_query))
-        await self.db_session.commit()
+        if commit:
+            await self.db_session.commit()
 
         return result.rowcount > 0
 
