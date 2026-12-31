@@ -3,7 +3,8 @@
 Mounted with the relay when CUSTOMER_GATEWAY_ENABLED=true. Every route requires
 ``require_llm_gateway_admin`` and every write is in the org's audit log.
 Configurations and keys are checked against the gateway before they are saved. No
-route returns a member's key. The guide is docs/customer-llm-gateway.md.
+route returns a member's key. The guide is
+https://docs.openhands.dev/enterprise/integrations/customer-llm-gateway.
 """
 
 from datetime import datetime

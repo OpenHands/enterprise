@@ -1,8 +1,8 @@
 """Operator CLI for the LLM gateway (run inside the app image with its DB/encryption config).
 
 The admin API at /api/organizations/{org_id}/llm-gateway (on with
-CUSTOMER_GATEWAY_ENABLED, described in docs/customer-llm-gateway.md) is the
-supported path. This CLI calls the same service
+CUSTOMER_GATEWAY_ENABLED, described in
+https://docs.openhands.dev/enterprise/integrations/customer-llm-gateway) is the supported path. This CLI calls the same service
 (server.llm_gateway.admin_service) and is kept for operators. Keys are read from
 stdin, never argv.
 

@@ -3,8 +3,8 @@
 # The customer's gateway (e.g. their LiteLLM) is external; this file runs no gateway, holds
 # no gateway master/admin key, and runs no init/discovery/budget job against it. Org admins
 # connect the gateway and set members' keys with the admin API described in
-# docs/customer-llm-gateway.md; the operator CLI (python -m server.customer_gateway.cli)
-# still works.
+# https://docs.openhands.dev/enterprise/integrations/customer-llm-gateway; the operator CLI
+# (python -m server.customer_gateway.cli) still works.
 x-customer-gateway: &customer-gateway
   CUSTOMER_GATEWAY_ENABLED: 'true'
   # Must be reachable from sandbox containers (the same host they use for webhooks).
