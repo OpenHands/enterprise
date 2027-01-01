@@ -200,6 +200,7 @@ class TestFilesPerRepository:
                 app_conversation_service=MagicMock(),
                 sandbox_service=MagicMock(),
                 sandbox_spec_service=MagicMock(),
+                user_settings=None,
             )
         return client.post.await_args.kwargs['json']['cwd']
 
