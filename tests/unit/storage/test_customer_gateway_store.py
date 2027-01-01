@@ -491,7 +491,41 @@ async def test_moving_the_gateway_host_needs_consent_and_removes_every_key(
     assert saved.member_keys_removed == 2
     with pytest.raises(CustomerGatewayDenied, match='no_credential'):
         await store.resolve(ORG_ID, SUSAN, 1)
-    assert await store.masked_status(ORG_ID) == []
+    with pytest.raises(CustomerGatewayDenied, match='no_credential'):
+        await store.current_policy_version(ORG_ID, SUSAN)
+    rows = await store.masked_status(ORG_ID)
+    assert {r['user_id'] for r in rows} == {SUSAN, DAVID}
+    assert all(r['fingerprint'] is None for r in rows)
+    assert all(r['policy_version'] == 2 for r in rows)
+
+    # Rows without a key are not at risk: moving back needs no consent.
+    back = await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
+    assert back.member_keys_removed == 0
+
+
+async def test_a_new_key_after_a_host_move_keeps_the_disable_and_the_revocation(
+    store,
+):
+    await store.set_org_gateway(ORG_ID, 'gw', PROFILE, True, 'op')
+    await store.set_member_credential(ORG_ID, SUSAN, KEY_1, ['deepseek'], 'op')
+    disabled = await store.set_member_enabled(ORG_ID, SUSAN, False, 'op')
+    await store.set_org_gateway(
+        ORG_ID, 'gw', MOVED, True, 'op', remove_member_keys=True
+    )
+
+    version = await store.set_member_credential(
+        ORG_ID, SUSAN, KEY_2, ['deepseek'], 'op'
+    )
+
+    assert version == 2
+    [row] = await store.masked_status(ORG_ID)
+    assert row['enabled'] is False
+    assert row['policy_version'] == disabled + 1
+    await store.set_member_enabled(ORG_ID, SUSAN, True, 'op')
+    for revoked in (1, disabled):
+        with pytest.raises(CustomerGatewayDenied, match='token_revoked'):
+            await store.resolve(ORG_ID, SUSAN, revoked)
+    assert (await store.resolve(ORG_ID, SUSAN, disabled + 1)).upstream_key == KEY_2
 
 
 @pytest.mark.parametrize(
@@ -624,4 +658,5 @@ async def test_a_move_waits_for_a_key_save_in_progress_and_removes_that_key(
         await key_save.commit()
     saved = await move
     assert saved.member_keys_removed == 1
-    assert await store.masked_status(ORG_ID) == []
+    [row] = await store.masked_status(ORG_ID)
+    assert (row['user_id'], row['fingerprint']) == (SUSAN, None)

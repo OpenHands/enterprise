@@ -144,10 +144,14 @@ class CustomerGatewayStore:
         inference tokens carry it and changing it ends every running conversation.
 
         Members' keys are tied to the gateway origin (``gateway_origin``) they were
-        saved for: the relay would send them to a new one. So an origin change deletes
+        saved for: the relay would send them to a new one. So an origin change clears
         them in the same transaction, which needs ``remove_member_keys``; without it,
-        ``MemberKeysAtRisk`` is raised and nothing changes. Deleting a key also ends
-        its inference tokens, because the relay resolves the key on every call.
+        ``MemberKeysAtRisk`` is raised and nothing changes.
+
+        Clearing keeps each member's row, so ``enabled`` survives the move and the next
+        key saved for them does not re-enable a disabled member. It also bumps
+        ``policy_version``, so inference tokens issued before the move, and any revoked
+        before it, stay dead once a new key is saved.
         """
         values = dict(
             org_id=org_id,
@@ -191,14 +195,24 @@ class CustomerGatewayStore:
             if old is not None and gateway_origin(old['base_url']) != gateway_origin(
                 config['base_url']
             ):
+                keyed = (cred.org_id == org_id) & cred.ciphertext.is_not(None)
                 held = (
-                    await session.execute(
-                        select(func.count()).where(cred.org_id == org_id)
-                    )
+                    await session.execute(select(func.count()).where(keyed))
                 ).scalar_one()
                 if held and not remove_member_keys:
                     raise MemberKeysAtRisk(held)
-                await session.execute(delete(cred).where(cred.org_id == org_id))
+                await session.execute(
+                    update(cred)
+                    .where(keyed)
+                    .values(
+                        ciphertext=None,
+                        fingerprint=None,
+                        last_validated_at=None,
+                        policy_version=cred.policy_version + 1,
+                        updated_by=actor,
+                        updated_at=func.now(),
+                    )
+                )
                 removed = held
             gateway_id, enabled_since = (await session.execute(upsert)).one()
             legacy_values['gateway_id'] = gateway_id
@@ -336,14 +350,17 @@ class CustomerGatewayStore:
     async def set_member_enabled(
         org_id: UUID, user_id: UUID, enabled: bool, actor: str
     ) -> int:
-        """Disabling also bumps policy_version so every outstanding inference token dies."""
+        """Disabling bumps policy_version so every outstanding inference token dies.
+
+        Enabling leaves it alone: the disable already revoked the old tokens, and
+        enabling a key that is already on must not end its member's conversations."""
         table = CustomerGatewayMemberCredential
         stmt = (
             update(table)
             .where(table.org_id == org_id, table.user_id == user_id)
             .values(
                 enabled=enabled,
-                policy_version=table.policy_version + 1,
+                policy_version=table.policy_version + (0 if enabled else 1),
                 updated_by=actor,
                 updated_at=func.now(),
             )
@@ -365,10 +382,61 @@ class CustomerGatewayStore:
         return version
 
     @staticmethod
+    async def delete_member_credential(org_id: UUID, user_id: UUID, actor: str) -> None:
+        """Remove one member's key. The relay finds no credential on the member's next
+        request, so outstanding inference tokens stop working at once."""
+        table = CustomerGatewayMemberCredential
+        stmt = (
+            delete(table)
+            .where(table.org_id == org_id, table.user_id == user_id)
+            .returning(table.fingerprint, table.user_id)
+        )
+        async with a_session_maker() as session:
+            removed = (await session.execute(stmt)).first()
+            await session.commit()
+        if removed is None:
+            raise CustomerGatewayDenied('no_credential')
+        _audit(
+            'member_credential_removed',
+            actor,
+            org_id=org_id,
+            user_id=user_id,
+            fingerprint=removed.fingerprint,
+        )
+
+    @staticmethod
+    async def member_ids_by_email(
+        org_id: UUID, emails: list[str]
+    ) -> dict[str, list[UUID]]:
+        """The org's members for each normalized email. ``User.email`` is not unique,
+        so an email can name more than one member; callers refuse those."""
+        wanted = {e.lower().strip() for e in emails if e.strip()}
+        if not wanted:
+            return {}
+        query = (
+            select(func.lower(User.email), User.id)
+            .join(
+                OrgMember,
+                (OrgMember.user_id == User.id) & (OrgMember.org_id == org_id),
+            )
+            .where(func.lower(User.email).in_(wanted))
+            .order_by(User.id)
+        )
+        found: dict[str, list[UUID]] = {}
+        async with a_session_maker() as session:
+            for email, user_id in await session.execute(query):
+                found.setdefault(email, []).append(user_id)
+        return found
+
+    @staticmethod
     async def masked_status(
         org_id: UUID, user_id: UUID | None = None
     ) -> list[dict[str, Any]]:
-        """Masked status per member, or only ``user_id``'s when given."""
+        """Masked status per member, or only ``user_id``'s when given.
+
+        A member whose key a gateway host move cleared is listed with ``fingerprint``
+        None, so the admin can see who needs a new key.
+        """
         table = CustomerGatewayMemberCredential
         query = (
             select(
@@ -437,6 +505,10 @@ class CustomerGatewayStore:
         if row is None:
             raise CustomerGatewayDenied('no_credential')
         cred, member_status, account_type, is_disabled, deletion_pending = row
+        ciphertext, fp = cred.ciphertext, cred.fingerprint
+        # A row whose key a gateway host move cleared gives no access either.
+        if ciphertext is None or fp is None:
+            raise CustomerGatewayDenied('no_credential')
         # Principal from the user row, never from a caller-supplied launch trigger.
         if account_type != ACCOUNT_TYPE_HUMAN:
             raise CustomerGatewayDenied('service_account')
@@ -448,8 +520,8 @@ class CustomerGatewayStore:
         if not cred.enabled:
             raise CustomerGatewayDenied('credential_disabled')
         return MemberResolution(
-            upstream_key=decrypt_value(cred.ciphertext),
-            fingerprint=cred.fingerprint,
+            upstream_key=decrypt_value(ciphertext),
+            fingerprint=fp,
             credential_version=cred.credential_version,
             policy_version=cred.policy_version,
             allowed_models=frozenset(cred.allowed_models),

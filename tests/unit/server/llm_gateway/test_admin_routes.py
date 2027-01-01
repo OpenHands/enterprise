@@ -13,9 +13,10 @@ from server.auth.auth_error import AuthError
 from server.auth.saas_user_auth import SaasUserAuth
 from server.llm_gateway import admin_service
 from server.llm_gateway.admin_routes import build_router
+from server.llm_gateway.contract import CustomerGatewayDenied
 from storage.audit_event import AuditEvent
 from storage.customer_gateway import CustomerGatewayMemberCredential
-from storage.customer_gateway_store import fingerprint
+from storage.customer_gateway_store import CustomerGatewayStore, fingerprint
 from storage.gateway_config import StoredGatewayConfig
 from storage.org_member import OrgMember
 from storage.user import User
@@ -202,8 +203,64 @@ async def test_moving_the_gateway_to_another_host_needs_consent_and_removes_keys
     moved = await _moved(org, admin, open_models_gateway, remove_member_keys=True)
     assert moved.status_code == 200, moved.text
     assert moved.json()['config']['base_url'] == open_models_gateway
+    # The row stays, without its key, so the list shows who needs a new one.
+    [row] = _credentials(session_maker, org.id)
+    assert (row.ciphertext, row.fingerprint, row.last_validated_at) == (None,) * 3
+    [status] = (await _call(org, 'GET', '/credentials', auth=admin)).json()
+    assert status['user_id'] == str(org.member)
+    assert (status['fingerprint'], status['last_validated_at']) == (None, None)
+
+
+async def test_a_member_disabled_before_a_host_move_stays_disabled_after_it(
+    configured, admin, open_models_gateway, session_maker
+):
+    """Setting the key again after a move is a rotation: the member's enabled flag
+    stays, and no inference token from before the move works again."""
+    org = configured
+    await _set_key(org, admin)
+    [row] = _credentials(session_maker, org.id)
+    before_disable = row.policy_version
+    await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': False}
+    )
+    [row] = _credentials(session_maker, org.id)
+    disabled = row.policy_version
+
+    moved = await _moved(org, admin, open_models_gateway, remove_member_keys=True)
+    assert moved.status_code == 200, moved.text
+    assert await _denied(org, org.member, disabled) == 'no_credential'
+    rekeyed = await _set_key(org, admin, key='sk-any-key-for-the-open-gateway')
+
+    assert rekeyed.status_code == 200, rekeyed.text
+    assert rekeyed.json()['enabled'] is False
+    assert rekeyed.json()['credential_version'] == 2
+    assert await _denied(org, org.member, disabled) == 'credential_disabled'
+    await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': True}
+    )
+    [row] = _credentials(session_maker, org.id)
+    assert row.policy_version > disabled > before_disable
+    assert await _denied(org, org.member, before_disable) == 'token_revoked'
+    # Issued before the move, while the member was disabled: still refused.
+    assert await _denied(org, org.member, disabled) == 'token_revoked'
+    assert await _denied(org, org.member, row.policy_version) == 'allowed'
+
+
+async def test_a_member_without_a_key_after_a_move_can_be_disabled_or_removed(
+    configured, admin, open_models_gateway, session_maker
+):
+    org = configured
+    await _set_key(org, admin)
+    await _moved(org, admin, open_models_gateway, remove_member_keys=True)
+
+    off = await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': False}
+    )
+    assert off.status_code == 200, off.text
+    assert (off.json()['enabled'], off.json()['fingerprint']) == (False, None)
+    removed = await _call(org, 'DELETE', f'/credentials/{org.member}', auth=admin)
+    assert removed.status_code == 204, removed.text
     assert _credentials(session_maker, org.id) == []
-    assert (await _call(org, 'GET', '/credentials', auth=admin)).json() == []
 
 
 async def test_a_path_change_on_the_same_host_keeps_the_keys(
@@ -488,6 +545,251 @@ async def test_a_key_saved_without_a_check_has_no_last_validated_at(configured, 
     assert status['last_validated_at'] is None
 
 
+# 2.6: disable, enable and remove a member's key
+
+
+def _events(session_maker, action):
+    with session_maker() as s:
+        return (
+            s.execute(
+                select(AuditEvent)
+                .where(AuditEvent.action == action)
+                .order_by(AuditEvent.id)
+            )
+            .scalars()
+            .all()
+        )
+
+
+async def _denied(org, user_id, policy_version) -> str:
+    try:
+        await CustomerGatewayStore.resolve(org.id, user_id, policy_version)
+    except CustomerGatewayDenied as exc:
+        return exc.reason
+    return 'allowed'
+
+
+async def test_disabling_a_key_revokes_its_tokens_and_enabling_lets_new_ones_in(
+    configured, admin, session_maker
+):
+    org = configured
+    await _set_key(org, admin)
+    [row] = _credentials(session_maker, org.id)
+    issued = row.policy_version
+    assert await _denied(org, org.member, issued) == 'allowed'
+
+    off = await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': False}
+    )
+
+    assert off.status_code == 200, off.text
+    assert off.json()['enabled'] is False
+    assert await _denied(org, org.member, issued) == 'credential_disabled'
+
+    on = await _call(
+        org, 'PATCH', f'/credentials/{org.member}', auth=admin, json={'enabled': True}
+    )
+
+    assert on.status_code == 200, on.text
+    assert on.json()['enabled'] is True
+    # A token issued before the disable stays dead; a new one works.
+    assert await _denied(org, org.member, issued) == 'token_revoked'
+    [row] = _credentials(session_maker, org.id)
+    assert await _denied(org, org.member, row.policy_version) == 'allowed'
+    assert row.updated_by == f'user:{org.admin} via session'
+    disabled, enabled = _events(session_maker, 'org.llm_gateway.member_key.updated')
+    assert disabled.target_id == str(org.member)
+    assert disabled.target_name == MEMBER_EMAIL
+    assert disabled.changes == [{'field': 'enabled', 'old': True, 'new': False}]
+    assert enabled.changes == [{'field': 'enabled', 'old': False, 'new': True}]
+
+
+async def test_removing_a_key_cuts_the_member_off_and_is_audited(
+    configured, admin, session_maker
+):
+    org = configured
+    await _set_key(org, admin)
+    [row] = _credentials(session_maker, org.id)
+
+    response = await _call(org, 'DELETE', f'/credentials/{org.member}', auth=admin)
+
+    assert response.status_code == 204, response.text
+    assert _credentials(session_maker, org.id) == []
+    assert await _denied(org, org.member, row.policy_version) == 'no_credential'
+    assert (await _call(org, 'GET', '/credentials', auth=admin)).json() == []
+    [event] = _events(session_maker, 'org.llm_gateway.member_key.removed')
+    assert (event.target_id, event.target_name) == (str(org.member), MEMBER_EMAIL)
+    assert {'field': 'fingerprint'} in event.changes
+    assert GATEWAY_KEY not in str(event.changes)
+
+
+@pytest.mark.parametrize(
+    ('method', 'body'), [('PATCH', {'enabled': False}), ('DELETE', None)]
+)
+async def test_changing_a_key_the_member_does_not_hold_is_404(
+    configured, admin, session_maker, method, body
+):
+    response = await _call(
+        configured, method, f'/credentials/{configured.member}', auth=admin, json=body
+    )
+    assert response.status_code == 404, response.text
+    assert 'has no key in org' in response.json()['detail']
+    assert _events(session_maker, 'org.llm_gateway.member_key.updated') == []
+    assert _events(session_maker, 'org.llm_gateway.member_key.removed') == []
+
+
+async def test_patch_takes_only_enabled(configured, admin, session_maker):
+    await _set_key(configured, admin)
+    response = await _call(
+        configured,
+        'PATCH',
+        f'/credentials/{configured.member}',
+        auth=admin,
+        json={'enabled': False, 'key': 'sk-sneaky-123'},
+    )
+    assert response.status_code == 422
+    assert 'sk-sneaky-123' not in response.text
+    [row] = _credentials(session_maker, configured.id)
+    assert row.enabled is True
+
+
+# 2.7: bulk import
+
+
+async def _import(org, auth, rows):
+    return await _call(
+        org, 'POST', '/credentials/import', auth=auth, json={'rows': rows}
+    )
+
+
+async def test_an_import_saves_good_rows_and_lists_the_failures_by_row(
+    configured, admin, create_user, session_maker, gateway_keys_seen
+):
+    org = configured
+    outsider = create_user().id
+    rows = [
+        # Emails match whatever their case.
+        {'email': MEMBER_EMAIL.upper(), 'key': GATEWAY_KEY, 'models': ['alias-a']},
+        {'user_id': str(org.owner), 'key': 'sk-wrong-key', 'models': ['alias-a']},
+        {'email': 'nobody@customer.example', 'key': GATEWAY_KEY, 'models': ['alias-a']},
+        {'user_id': str(outsider), 'key': GATEWAY_KEY, 'models': ['alias-a']},
+        {'user_id': str(org.admin), 'key': GATEWAY_KEY, 'models': ['alias-typo']},
+        {'key': GATEWAY_KEY, 'models': ['alias-a']},
+    ]
+
+    response = await _import(org, admin, rows)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body['saved'], body['failed']) == (1, 5)
+    results = body['results']
+    assert [r['row'] for r in results] == list(range(6))
+    assert [r['saved'] for r in results] == [True] + [False] * 5
+    saved = results[0]
+    assert (saved['user_id'], saved['email']) == (str(org.member), MEMBER_EMAIL)
+    assert saved['detail'] is None
+    assert saved['status']['fingerprint'] == fingerprint(GATEWAY_KEY)
+    assert saved['status']['last_validated_at'] is not None
+    details = [r['detail'] for r in results[1:]]
+    assert details[0] == (
+        'the gateway check failed: the gateway refused the key (HTTP 401)'
+    )
+    assert details[1] == (
+        f'no member of org {org.id} has the email nobody@customer.example'
+    )
+    assert details[2] == f'user {outsider} is not a member of org {org.id}'
+    assert 'not in the org catalog' in details[3]
+    assert details[4] == 'give exactly one of user_id and email'
+    assert all(r['status'] is None for r in results[1:])
+    assert GATEWAY_KEY not in response.text and 'sk-wrong-key' not in response.text
+    [row] = _credentials(session_maker, org.id)
+    assert row.user_id == org.member
+    # Only keys for rows naming a member who may hold one reached the gateway.
+    assert sorted(gateway_keys_seen) == sorted([GATEWAY_KEY, 'sk-wrong-key'])
+    [event] = _events(session_maker, 'org.llm_gateway.member_key.set')
+    assert event.target_id == str(org.member)
+    assert event.event_metadata['validated'] is True
+    assert event.event_metadata['import'] is True
+
+
+async def test_an_import_rotates_existing_keys(configured, admin, session_maker):
+    org = configured
+    await _set_key(org, admin)
+    response = await _import(
+        org,
+        admin,
+        [{'user_id': str(org.member), 'key': GATEWAY_KEY, 'models': ['alias-b']}],
+    )
+    assert response.json()['saved'] == 1, response.text
+    [row] = _credentials(session_maker, org.id)
+    assert (row.credential_version, row.allowed_models) == (2, ['alias-b'])
+    _, rotated = _events(session_maker, 'org.llm_gateway.member_key.set')
+    assert {'field': 'credential_version', 'old': 1, 'new': 2} in rotated.changes
+
+
+async def test_a_member_named_twice_in_an_import_is_refused_in_every_row(
+    configured, admin, session_maker, gateway_keys_seen
+):
+    org = configured
+    rows = [
+        {'email': MEMBER_EMAIL, 'key': GATEWAY_KEY, 'models': ['alias-a']},
+        {'user_id': str(org.member), 'key': GATEWAY_KEY, 'models': ['alias-b']},
+    ]
+    body = (await _import(org, admin, rows)).json()
+    assert body['saved'] == 0
+    for result in body['results']:
+        assert result['detail'] == (
+            f'user {org.member} is in rows [0, 1]; give one key per member'
+        )
+    assert _credentials(session_maker, org.id) == []
+    assert gateway_keys_seen == []
+
+
+async def test_an_email_shared_by_two_members_needs_a_user_id(
+    configured, admin, session_maker
+):
+    org = configured
+    with session_maker() as s:
+        s.execute(update(User).where(User.id == org.owner).values(email=MEMBER_EMAIL))
+        s.commit()
+    body = (
+        await _import(
+            org,
+            admin,
+            [{'email': MEMBER_EMAIL, 'key': GATEWAY_KEY, 'models': ['alias-a']}],
+        )
+    ).json()
+    assert body['results'][0]['detail'] == (
+        f'2 members of org {org.id} have the email {MEMBER_EMAIL}; '
+        'name this member by user_id'
+    )
+    assert _credentials(session_maker, org.id) == []
+
+
+@pytest.mark.parametrize(
+    'rows',
+    [[], [{'email': MEMBER_EMAIL, 'key': GATEWAY_KEY, 'models': ['alias-a']}] * 501],
+    ids=['empty', 'too-many'],
+)
+async def test_an_empty_or_oversized_import_is_refused_whole(
+    configured, admin, session_maker, rows
+):
+    response = await _import(configured, admin, rows)
+    assert response.status_code == 422
+    assert GATEWAY_KEY not in response.text
+    assert _credentials(session_maker, configured.id) == []
+
+
+async def test_an_import_into_an_org_without_a_gateway_is_refused(org, admin):
+    response = await _import(
+        org,
+        admin,
+        [{'user_id': str(org.member), 'key': GATEWAY_KEY, 'models': ['alias-a']}],
+    )
+    assert response.status_code == 422
+    assert response.json()['detail'].startswith('no gateway config found')
+
+
 # Who may call it
 
 
@@ -497,6 +799,13 @@ ROUTES = [
     ('POST', '/probe', {'config': GATEWAY_CONFIG}),
     ('GET', '/credentials', None),
     ('PUT', '/credentials/{member}', {'key': GATEWAY_KEY, 'models': ['alias-a']}),
+    ('PATCH', '/credentials/{member}', {'enabled': False}),
+    ('DELETE', '/credentials/{member}', None),
+    (
+        'POST',
+        '/credentials/import',
+        {'rows': [{'email': MEMBER_EMAIL, 'key': GATEWAY_KEY, 'models': ['alias-a']}]},
+    ),
 ]
 
 
@@ -577,6 +886,26 @@ async def test_every_route_refuses_a_sandbox_agent_token_at_org_admin_level(
     assert 'sandbox credentials are refused' in response.json()['detail']
     assert _stored(session_maker, org.id).updated_at == before
     assert _credentials(session_maker, org.id) == []
+
+
+async def test_an_admins_org_admin_key_reaches_every_route(configured):
+    """Each route is listed for the org_admin level, so the key gets past the
+    access-level check to the handler. PUT and probe of the config are left out:
+    they would call the made-up host in GATEWAY_CONFIG."""
+    org = configured
+    key = await api_key(org, org.admin, 'org_admin')
+    expected = {'GET': 200, 'PUT': 200, 'POST': 200, 'PATCH': 200, 'DELETE': 204}
+    # Set the key before PATCH, and DELETE it last.
+    order = [0, 3, 4, 7, 5, 6]
+    for method, path, body in (ROUTES[i] for i in order):
+        response = await _call(
+            org,
+            method,
+            path.format(member=org.member),
+            headers={'Authorization': f'Bearer {key}'},
+            json=body,
+        )
+        assert response.status_code == expected[method], (method, path, response.text)
 
 
 async def test_an_admins_org_admin_key_administers(configured):

@@ -5,7 +5,11 @@ import pytest
 from sqlalchemy import select, update
 
 from server.llm_gateway import admin_service
-from server.llm_gateway.admin_service import GatewayAdminError
+from server.llm_gateway.admin_service import (
+    GatewayAdminError,
+    GatewayMemberKeyNotFound,
+    ImportRow,
+)
 from storage.customer_gateway import CustomerGatewayMemberCredential
 from storage.customer_gateway_store import fingerprint
 from storage.gateway_config import StoredGatewayConfig
@@ -227,6 +231,75 @@ async def test_disabling_bumps_the_policy_version_and_records_its_actor(
     row = _credential_row(session_maker, configured.id, configured.member)
     assert version == row.policy_version == before.policy_version + 1
     assert (row.enabled, row.updated_by) == (False, ACTOR)
+
+
+async def test_enabling_keeps_the_policy_version_so_running_sandboxes_keep_access(
+    configured, session_maker
+):
+    await admin_service.set_member_key(
+        configured.id,
+        configured.member,
+        KEY,
+        ['alias-a'],
+        actor='setup',
+        check_with_gateway=False,
+    )
+    disabled = await admin_service.set_member_enabled(
+        configured.id, configured.member, False, actor=ACTOR
+    )
+    enabled = await admin_service.set_member_enabled(
+        configured.id, configured.member, True, actor=ACTOR
+    )
+    again = await admin_service.set_member_enabled(
+        configured.id, configured.member, True, actor=ACTOR
+    )
+    assert disabled == enabled == again
+    row = _credential_row(session_maker, configured.id, configured.member)
+    assert (row.enabled, row.policy_version) == (True, disabled)
+
+
+async def test_removing_a_key_deletes_it_and_a_missing_key_is_not_found(
+    configured, session_maker
+):
+    await admin_service.set_member_key(
+        configured.id,
+        configured.member,
+        KEY,
+        ['alias-a'],
+        actor='setup',
+        check_with_gateway=False,
+    )
+    await admin_service.remove_member_key(configured.id, configured.member, actor=ACTOR)
+    assert _credential_row(session_maker, configured.id, configured.member) is None
+    with pytest.raises(GatewayMemberKeyNotFound, match='has no key in org'):
+        await admin_service.remove_member_key(
+            configured.id, configured.member, actor=ACTOR
+        )
+
+
+@pytest.mark.parametrize(
+    'rows, problem',
+    [
+        ([], 'rows is empty'),
+        (
+            [ImportRow(key=KEY, models=['alias-a'], email='x@example.com')]
+            * (admin_service.MAX_IMPORT_ROWS + 1),
+            'at most 500 rows',
+        ),
+    ],
+    ids=['empty', 'too-many'],
+)
+async def test_an_import_is_refused_whole_when_it_is_empty_or_too_big(
+    configured, rows, problem
+):
+    with pytest.raises(GatewayAdminError, match=problem):
+        await admin_service.import_member_keys(configured.id, rows, actor=ACTOR)
+
+
+async def test_an_import_needs_a_gateway(gateway_org):
+    row = ImportRow(key=KEY, models=['alias-a'], user_id=gateway_org.member)
+    with pytest.raises(GatewayAdminError, match='no gateway config found'):
+        await admin_service.import_member_keys(gateway_org.id, [row], actor=ACTOR)
 
 
 async def test_status_never_carries_the_key(configured):

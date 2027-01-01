@@ -321,6 +321,9 @@ _SCOPE_ROUTES: dict[str, tuple[str, ...]] = {
         'POST /api/organizations/{org_id}/llm-gateway/probe',
         'GET /api/organizations/{org_id}/llm-gateway/credentials',
         'PUT /api/organizations/{org_id}/llm-gateway/credentials/{user_id}',
+        'PATCH /api/organizations/{org_id}/llm-gateway/credentials/{user_id}',
+        'DELETE /api/organizations/{org_id}/llm-gateway/credentials/{user_id}',
+        'POST /api/organizations/{org_id}/llm-gateway/credentials/import',
     ),
     'org:budgets:write': (
         'PATCH /api/organizations/{org_id}/budgets',

@@ -70,9 +70,10 @@ async def test_commands_write_through_the_service_as_the_operator(
         'user': member,
         'policy_version': 2,
     }
+    # Enabling does not revoke tokens again: the disable already did.
     assert await run('enable', '--org', org, '--user', member) == {
         'user': member,
-        'policy_version': 3,
+        'policy_version': 2,
     }
     [status] = await run('status', '--org', org)
 
@@ -83,6 +84,13 @@ async def test_commands_write_through_the_service_as_the_operator(
     with session_maker() as s:
         config = s.execute(select(StoredGatewayConfig)).scalar_one()
     assert config.updated_by == 'operator-cli:ops-alice'
+
+    assert await run('remove', '--org', org, '--user', member) == {
+        'user': member,
+        'removed': True,
+    }
+    assert await run('status', '--org', org) == []
+    assert _credential(session_maker, gateway_org.id, gateway_org.member) is None
 
 
 async def test_disable_flag_saves_the_gateway_off(run, gateway_org, config_file):
@@ -148,7 +156,8 @@ async def test_set_org_needs_a_flag_to_move_keys_to_another_host(
     await run(
         'set-org', '--org', org, '--profile-file', str(moved), '--remove-member-keys'
     )
-    assert _credential(session_maker, gateway_org.id, gateway_org.member) is None
+    row = _credential(session_maker, gateway_org.id, gateway_org.member)
+    assert (row.ciphertext, row.fingerprint) == (None, None)
 
 
 async def test_refused_key_exits_with_the_reason_and_saves_nothing(
@@ -177,8 +186,9 @@ async def test_refused_key_exits_with_the_reason_and_saves_nothing(
     [
         (['set-key', '--models', 'alias-a'], 'is not a member of org'),
         (['disable'], 'has no key in org'),
+        (['remove'], 'has no key in org'),
     ],
-    ids=['set-key-for-an-outsider', 'disable-without-a-key'],
+    ids=['set-key-for-an-outsider', 'disable-without-a-key', 'remove-without-a-key'],
 )
 async def test_a_refusal_by_the_store_exits_with_the_reason(
     run, gateway_org, config_file, create_user, monkeypatch, command, problem

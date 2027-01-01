@@ -6,11 +6,14 @@ The admin API checks every configuration and key against the gateway before savi
 it; the CLI does not call the gateway.
 """
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
 
+from openhands.app_server.utils.logger import openhands_logger as logger
 from server.customer_gateway.config import env_flag
 from server.llm_gateway.contract import (
     CustomerGatewayDenied,
@@ -53,6 +56,10 @@ class GatewayKeysWouldBeRemoved(GatewayAdminError):
         self.count = count
 
 
+class GatewayMemberKeyNotFound(GatewayAdminError):
+    """The member holds no key in the org."""
+
+
 def _allow_http() -> bool:
     return env_flag('CUSTOMER_GATEWAY_ALLOW_HTTP_TEST_ONLY')
 
@@ -79,6 +86,8 @@ def _store_refusals(org_id: UUID, user_id: UUID) -> Iterator[None]:
         if exc.reason not in _DENIALS:
             raise
         message = _DENIALS[exc.reason].format(user_id=user_id, org_id=org_id)
+        if exc.reason == 'no_credential':
+            raise GatewayMemberKeyNotFound(message) from exc
         raise GatewayAdminError(message) from exc
 
 
@@ -252,6 +261,125 @@ async def set_member_enabled(
         return await CustomerGatewayStore.set_member_enabled(
             org_id, user_id, enabled, actor
         )
+
+
+async def remove_member_key(org_id: UUID, user_id: UUID, *, actor: str) -> None:
+    """Remove one member's key. Their running sandboxes lose access on the next request."""
+    with _store_refusals(org_id, user_id):
+        await CustomerGatewayStore.delete_member_credential(org_id, user_id, actor)
+
+
+MAX_IMPORT_ROWS = 500
+# Gateway checks in flight at once during an import, so a large import does not
+# flood the customer's gateway.
+IMPORT_CONCURRENCY = 8
+
+
+@dataclass(frozen=True)
+class ImportRow:
+    """One member's key in a bulk import, named by ``user_id`` or by ``email``."""
+
+    key: str
+    models: list[str]
+    user_id: UUID | None = None
+    email: str | None = None
+
+
+@dataclass
+class ImportOutcome:
+    """What happened to one row. ``error`` is None when the key was saved."""
+
+    row: int
+    user_id: UUID | None
+    email: str | None
+    credential_version: int | None = None
+    error: str | None = None
+
+
+async def _resolve_import_members(
+    org_id: UUID, rows: list[ImportRow]
+) -> list[ImportOutcome]:
+    """Who each row names. A row that names nobody, or a member named by more than
+    one row, gets an error, and none of that member's rows is saved."""
+    emails = [r.email for r in rows if r.user_id is None and r.email]
+    by_email = await CustomerGatewayStore.member_ids_by_email(org_id, emails)
+    outcomes = []
+    for i, r in enumerate(rows):
+        out = ImportOutcome(row=i, user_id=r.user_id, email=r.email)
+        if (r.user_id is None) == (not r.email):
+            out.error = 'give exactly one of user_id and email'
+        elif r.user_id is None:
+            assert r.email is not None
+            matches = by_email.get(r.email.lower().strip(), [])
+            if not matches:
+                out.error = f'no member of org {org_id} has the email {r.email}'
+            elif len(matches) > 1:
+                out.error = (
+                    f'{len(matches)} members of org {org_id} have the email '
+                    f'{r.email}; name this member by user_id'
+                )
+            else:
+                out.user_id = matches[0]
+        outcomes.append(out)
+    rows_by_member: dict[UUID, list[int]] = {}
+    for out in outcomes:
+        if out.error is None and out.user_id is not None:
+            rows_by_member.setdefault(out.user_id, []).append(out.row)
+    for user_id, numbers in rows_by_member.items():
+        if len(numbers) > 1:
+            twice = f'user {user_id} is in rows {numbers}; give one key per member'
+            for n in numbers:
+                outcomes[n].error = twice
+    return outcomes
+
+
+async def import_member_keys(
+    org_id: UUID, rows: list[ImportRow], *, actor: str
+) -> list[ImportOutcome]:
+    """Set many members' keys, each checked against the gateway as ``set_member_key``
+    checks one. Rows are independent: a refused row is reported and the others are
+    still saved. Outcomes come back in row order.
+    """
+    if not rows:
+        raise GatewayAdminError('rows is empty; give at least one member key')
+    if len(rows) > MAX_IMPORT_ROWS:
+        raise GatewayAdminError(
+            f'an import takes at most {MAX_IMPORT_ROWS} rows; got {len(rows)}. '
+            'Split it into several imports'
+        )
+    if await CustomerGatewayStore.get_org_gateway(org_id) is None:
+        raise GatewayAdminError(f'no gateway config found for org {org_id}')
+    outcomes = await _resolve_import_members(org_id, rows)
+    slots = asyncio.Semaphore(IMPORT_CONCURRENCY)
+
+    async def save(out: ImportOutcome) -> None:
+        assert out.user_id is not None
+        row = rows[out.row]
+        async with slots:
+            try:
+                out.credential_version = await set_member_key(
+                    org_id,
+                    out.user_id,
+                    row.key,
+                    row.models,
+                    actor=actor,
+                    check_with_gateway=True,
+                )
+            except GatewayAdminError as exc:
+                out.error = str(exc)
+            except Exception:
+                # Report it on the row, so the admin learns which keys were saved.
+                logger.exception(
+                    'llm_gateway_import_row_failed',
+                    extra={'org_id': str(org_id), 'user_id': str(out.user_id)},
+                )
+                out.error = (
+                    'an unexpected error stopped this row; '
+                    "check the member's status and set the key again"
+                )
+
+    await asyncio.gather(*(save(o) for o in outcomes if o.error is None))
+    return outcomes
 
 
 async def member_status(org_id: UUID) -> list[dict[str, Any]]:

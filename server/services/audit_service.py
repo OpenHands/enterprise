@@ -149,6 +149,8 @@ ORG_GIT_CLAIM_ADDED = 'org.git_claim.added'
 ORG_GIT_CLAIM_REMOVED = 'org.git_claim.removed'
 ORG_LLM_GATEWAY_UPDATED = 'org.llm_gateway.updated'
 ORG_LLM_GATEWAY_MEMBER_KEY_SET = 'org.llm_gateway.member_key.set'
+ORG_LLM_GATEWAY_MEMBER_KEY_UPDATED = 'org.llm_gateway.member_key.updated'
+ORG_LLM_GATEWAY_MEMBER_KEY_REMOVED = 'org.llm_gateway.member_key.removed'
 
 ORG_BUDGET_UPDATED = 'org.budget.updated'
 ORG_BUDGET_OVERRIDE_SET = 'org.budget.override.set'
