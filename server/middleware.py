@@ -1,4 +1,8 @@
-from typing import Callable, cast
+import os
+import re
+from dataclasses import dataclass
+from typing import Callable, Iterable, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import jwt
@@ -7,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from openhands.app_server.config import get_global_config
 from openhands.app_server.sandbox.sandbox_store import CALLBACK_KEY_HEADER
 from openhands.app_server.user_auth.user_auth import AuthType, UserAuth, get_user_auth
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -25,14 +30,16 @@ from server.auth.saas_user_auth import (
     decode_oauth_v2_cookie,
     token_manager,
 )
-from server.constants import REQUIRE_VERIFIED_EMAILS
+from server.auth.session_cookies import (
+    KEYCLOAK_AUTH_COOKIE_NAME,
+    OAUTH_V2_COOKIE_NAME,
+    has_session_cookie,
+)
+from server.constants import PERMITTED_CORS_ORIGINS, REQUIRE_VERIFIED_EMAILS
 from server.logger import request_id_var
 from server.routes.auth import set_response_cookie
 from server.routes.oauth_v2 import _set_oauth_v2_cookie
 from server.utils.url_utils import get_cookie_domain, get_cookie_samesite
-
-# The small JWT cookie set by the OAuth v2 login flow (Phase 2).
-OAUTH_V2_COOKIE_NAME = 'openhands_auth'
 
 
 class SetAuthCookieMiddleware:
@@ -52,7 +59,7 @@ class SetAuthCookieMiddleware:
             return await call_next(request)
 
         v2_cookie = request.cookies.get(OAUTH_V2_COOKIE_NAME)
-        keycloak_auth_cookie = read_chunked_cookie(request, 'keycloak_auth')
+        keycloak_auth_cookie = read_chunked_cookie(request, KEYCLOAK_AUTH_COOKIE_NAME)
         logger.debug(
             'request_with_cookie',
             extra={
@@ -151,7 +158,7 @@ class SetAuthCookieMiddleware:
             if keycloak_auth_cookie:
                 delete_chunked_cookie(
                     response,
-                    'keycloak_auth',
+                    KEYCLOAK_AUTH_COOKIE_NAME,
                     domain=get_cookie_domain(),
                     samesite=get_cookie_samesite(),
                 )
@@ -182,7 +189,7 @@ class SetAuthCookieMiddleware:
 
     def _check_tos(self, request: Request):
         v2_cookie = request.cookies.get(OAUTH_V2_COOKIE_NAME)
-        keycloak_auth_cookie = read_chunked_cookie(request, 'keycloak_auth')
+        keycloak_auth_cookie = read_chunked_cookie(request, KEYCLOAK_AUTH_COOKIE_NAME)
         auth_header = request.headers.get('Authorization')
         mcp_auth_header = request.headers.get('X-Session-API-Key')
         api_auth_header = request.headers.get('X-Access-Token')
@@ -400,6 +407,258 @@ class ApiKeyAwareCORSMiddleware:
             if name in (b'x-session-api-key', b'x-access-token'):
                 return True
         return False
+
+
+_SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'TRACE'})
+# A browser's own statement that this is not a request from another site.
+_SAME_ORIGIN_FETCH_SITES = frozenset({'same-origin', 'none'})
+_CROSS_SITE_FETCH_SITES = frozenset({'same-site', 'cross-site'})
+
+# Pre-session callbacks that must stay reachable while the browser still holds
+# a session cookie, and that do not act on that cookie. The SAML ACS validates
+# a signed assertion and an encrypted ``RelayState`` instead
+# (``server/routes/saml.py``); an IdP on the app's own site posts from
+# ``sso.example.com`` to ``openhands.example.com`` with
+# ``Sec-Fetch-Site: same-site``, and a user who opens the SSO link, or finishes
+# signing in from a second tab, still has a cookie in the browser -- so without
+# this the guard would refuse a legitimate sign-in.
+_PRE_SESSION_WRITE_PATHS = (re.compile(r'^/saml/[^/]+/acs/?$'),)
+
+# ``enforce`` refuses the write, ``report`` only logs it, ``off`` does nothing.
+CROSS_ORIGIN_WRITE_GUARD_ENV = 'CROSS_ORIGIN_WRITE_GUARD'
+CROSS_ORIGIN_WRITE_GUARD_MODES = ('enforce', 'report', 'off')
+
+CROSS_ORIGIN_WRITE_ERROR = (
+    'Cross-origin write rejected: this request carried a session cookie and '
+    'came from an origin this deployment does not serve. An operator can see '
+    'the Origin, Host and Sec-Fetch-Site values of the rejected request in the '
+    'server log.'
+)
+
+
+def _origin_key(origin: str) -> tuple[str, str, int] | None:
+    """``(scheme, host, port)`` of an ``Origin`` header, or None if opaque.
+
+    ``Origin: null``, and anything else without a scheme and host, has no key.
+    """
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    host = parts.hostname
+    if scheme not in ('http', 'https') or not host:
+        return None
+    return (scheme, host.lower(), port or (443 if scheme == 'https' else 80))
+
+
+def _host_of(authority: str | None) -> str | None:
+    """The hostname of a ``Host`` header, without its port."""
+    if not authority:
+        return None
+    try:
+        return (urlsplit(f'//{authority}').hostname or '').lower() or None
+    except ValueError:
+        return None
+
+
+def credentialed_cors_origins() -> list[str]:
+    """Origins this deployment already answers for a cookie-carrying request.
+
+    That is the set the cross-origin write guard allows, and deliberately the
+    same set CORS already has to accept for the browser to read a
+    cookie-authenticated response: ``PERMITTED_CORS_ORIGINS`` (the list
+    ``ApiKeyAwareCORSMiddleware`` uses with credentials enabled) plus
+    ``AppServerConfig.permitted_cors_origins`` (``OH_PERMITTED_CORS_ORIGINS_N``,
+    which the inner CORS layer accepts). A front-end that works today is in one
+    of them, so enforcing by default cannot lock it out.
+    """
+    origins = list(PERMITTED_CORS_ORIGINS)
+    try:
+        origins.extend(get_global_config().permitted_cors_origins)
+    except Exception:  # pragma: no cover - a broken config fails elsewhere first
+        logger.exception('cross_origin_write_guard:config_unreadable')
+    return list(dict.fromkeys(origin.strip() for origin in origins if origin.strip()))
+
+
+def cross_origin_write_guard_mode(explicit: str | None = None) -> str:
+    """The configured mode. Call it where the app is assembled, not in ``__init__``.
+
+    Starlette builds the middleware stack lazily, on the first ASGI call, and
+    uvicorn treats an exception during the lifespan event as "lifespan not
+    supported" -- so a ``ValueError`` from ``__init__`` alone would leave the
+    process running and answering 500s. ``saas_server.py`` calls this while it
+    imports and passes the result in, which makes a typo stop the process.
+    """
+    mode = explicit if explicit is not None else os.getenv(CROSS_ORIGIN_WRITE_GUARD_ENV)
+    # Empty means unset, as for ``PERMITTED_CORS_ORIGINS``: a chart template
+    # that renders the variable empty should not fail a deployment.
+    mode = (mode or '').strip().lower() or 'enforce'
+    if mode not in CROSS_ORIGIN_WRITE_GUARD_MODES:
+        # Loud on a typo: silently falling back to a default is how a guard
+        # ends up switched off for a whole deployment.
+        raise ValueError(
+            f'{CROSS_ORIGIN_WRITE_GUARD_ENV} must be one of '
+            f'{CROSS_ORIGIN_WRITE_GUARD_MODES}, got {mode!r}'
+        )
+    return mode
+
+
+@dataclass(frozen=True)
+class _WriteDecision:
+    allowed: bool
+    reason: str
+
+
+class CrossOriginWriteGuardMiddleware:
+    """Refuse a cookie-authenticated write from an origin this deployment does not serve.
+
+    Cookie authentication is ambient: the browser attaches the session cookie
+    to any request it is told to send. This deployment serves user-controlled
+    code from a sibling subdomain of the API (``work-1-<id>.staging-runtime.
+    all-hands.dev`` next to ``staging.all-hands.dev``), which is *same-site*,
+    so ``SameSite=Lax`` -- and ``SameSite=Strict`` -- still send the cookie on
+    a request from the sandbox page. CORS does not stop the write either: a
+    ``<form>`` POST, a ``multipart/form-data`` upload and a ``text/plain``
+    ``fetch`` are simple requests, which are sent without a preflight; CORS
+    only decides whether the page may read the reply.
+
+    So the refusal happens here, before the handler runs, for every unsafe
+    method on every route. Two conditions gate the check:
+
+    1. The method is unsafe -- ``GET``/``HEAD``/``OPTIONS``/``TRACE`` pass, so
+       reads are untouched and a preflight still reaches the CORS middleware
+       to be answered.
+    2. The request carries one of the app's session cookies (see
+       ``server.auth.session_cookies``) -- presence, not validity. A request
+       with no session cookie has no borrowed authority to abuse, so the CLI,
+       the SDK, API-key callers, webhooks and the runtime manager are
+       unaffected without a second allowlist.
+
+    Then the origin decides. ``Sec-Fetch-Site: same-origin``/``none`` passes,
+    a configured origin passes, and everything else -- a sandbox origin,
+    ``Origin: null``, ``Sec-Fetch-Site: same-site`` or ``cross-site`` -- is
+    refused with a 403 and a log line carrying the inputs of the decision.
+    A host-only match (the ``Origin`` host equals the request's ``Host``) is a
+    fallback for a request with no ``Sec-Fetch-Site`` at all, so a
+    TLS-terminating proxy that rewrites ``Host`` does not make every write look
+    cross-origin; it never overrides what the browser said, because a cookie is
+    not scoped by port and another port on this host is another origin.
+
+    The SAML ACS callback in ``_PRE_SESSION_WRITE_PATHS`` passes regardless:
+    it acts on a signed assertion, not on the cookie, and it has to be reachable
+    while a session cookie is still in the browser.
+
+    Reads are out of scope: a page can still make the victim's browser ``GET``
+    a resource and leak the reply through a side channel.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        allow_origins: Iterable[str] | None = None,
+        mode: str | None = None,
+    ) -> None:
+        self.app = app
+        origins = (
+            credentialed_cors_origins()
+            if allow_origins is None
+            else list(allow_origins)
+        )
+        keys = {key for key in (_origin_key(origin) for origin in origins) if key}
+        self._allowed_origins = frozenset(keys)
+        # Values with no scheme+host -- notably ``null`` -- match literally, and
+        # only when an operator allowlisted them on purpose.
+        self._allowed_opaque_origins = frozenset(
+            origin.strip().lower() for origin in origins if _origin_key(origin) is None
+        )
+        self._mode = cross_origin_write_guard_mode(mode)
+        logger.info(
+            'cross_origin_write_guard:configured',
+            extra={
+                'mode': self._mode,
+                'allowed_origins': sorted(origin for origin in origins),
+            },
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http' or self._mode == 'off':
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        decision = self._decide(request)
+        if decision.allowed:
+            logger.debug(
+                'cross_origin_write_allowed',
+                extra={'reason': decision.reason, 'mode': self._mode},
+            )
+            await self.app(scope, receive, send)
+            return
+
+        # Never the cookie value: it is a bearer credential.
+        logger.warning(
+            'cross_origin_write_rejected',
+            extra={
+                'reason': decision.reason,
+                'mode': self._mode,
+                'method': request.method,
+                'path': scope.get('path'),
+                'origin': request.headers.get('origin'),
+                'host': request.headers.get('host'),
+                'sec_fetch_site': request.headers.get('sec-fetch-site'),
+            },
+        )
+        if self._mode == 'report':
+            await self.app(scope, receive, send)
+            return
+
+        # Refused before the handler and before any middleware inside this one,
+        # so nothing is written on a rejection.
+        response = JSONResponse(
+            {'error': CROSS_ORIGIN_WRITE_ERROR}, status.HTTP_403_FORBIDDEN
+        )
+        await response(scope, receive, send)
+
+    def _decide(self, request: Request) -> _WriteDecision:
+        if request.method.upper() in _SAFE_METHODS:
+            return _WriteDecision(True, 'safe_method')
+        if not has_session_cookie(request.cookies):
+            return _WriteDecision(True, 'no_session_cookie')
+        path = request.url.path
+        if any(pattern.search(path) for pattern in _PRE_SESSION_WRITE_PATHS):
+            return _WriteDecision(True, 'pre_session_callback')
+
+        origin = request.headers.get('origin')
+        fetch_site = (request.headers.get('sec-fetch-site') or '').strip().lower()
+        if origin is None and not fetch_site:
+            # No browser statement of origin at all: a non-browser client that
+            # happens to hold a session cookie, not a page borrowing one.
+            return _WriteDecision(True, 'non_browser')
+        if fetch_site in _SAME_ORIGIN_FETCH_SITES:
+            # ``Sec-Fetch-*`` is a forbidden header name in ``fetch``: page
+            # JavaScript cannot set it, so this is the browser's own word.
+            return _WriteDecision(True, 'same_origin')
+        if origin is not None:
+            key = _origin_key(origin)
+            if key is None:
+                if origin.strip().lower() in self._allowed_opaque_origins:
+                    return _WriteDecision(True, 'allowlisted_origin')
+            elif key in self._allowed_origins:
+                return _WriteDecision(True, 'allowlisted_origin')
+            elif not fetch_site and key[1] == _host_of(request.headers.get('host')):
+                # Fallback only: the browser said nothing, and a proxy may have
+                # rewritten ``Host``. Cookies are not scoped by port, so a
+                # browser's own ``same-site`` word outranks this comparison.
+                return _WriteDecision(True, 'host_match')
+        if fetch_site in _CROSS_SITE_FETCH_SITES:
+            return _WriteDecision(False, f'{fetch_site.replace("-", "_")}_request')
+        if origin is None:
+            return _WriteDecision(False, 'unrecognised_sec_fetch_site')
+        if _origin_key(origin) is None:
+            return _WriteDecision(False, 'opaque_origin')
+        return _WriteDecision(False, 'untrusted_origin')
 
 
 class PostHogSessionMiddleware:
