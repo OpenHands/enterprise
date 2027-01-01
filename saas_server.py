@@ -46,6 +46,7 @@ from server.middleware import (  # noqa: E402
     CrossOriginWriteGuardMiddleware,
     RequestIdMiddleware,
     SetAuthCookieMiddleware,
+    cross_origin_write_guard_mode,
 )
 from server.rate_limit import setup_rate_limit_handler  # noqa: E402
 from server.routes.admin_users import admin_user_router  # noqa: E402
@@ -387,7 +388,13 @@ base_app.middleware('http')(SetAuthCookieMiddleware())
 # serve. Sandboxes live on a sibling subdomain of the API, which is same-site,
 # so SameSite does not keep their pages away from these routes. Added after
 # SetAuthCookieMiddleware so a rejected write never costs a token refresh.
-base_app.add_middleware(CrossOriginWriteGuardMiddleware)
+# The mode is read here rather than inside the middleware: Starlette builds the
+# stack lazily, so a typo in the variable would otherwise 500 the first request
+# instead of stopping the process.
+base_app.add_middleware(
+    CrossOriginWriteGuardMiddleware,
+    mode=cross_origin_write_guard_mode(),
+)
 # Keep this last: the last middleware added is the outermost, so every log
 # line of a request carries its ID.
 base_app.add_middleware(RequestIdMiddleware)

@@ -94,25 +94,58 @@ allowlist.
 |---|---|
 | `GET` / `HEAD` / `OPTIONS` / `TRACE` | pass |
 | no session cookie | pass |
+| `POST /saml/{provider_id}/acs` | pass (see the SAML ACS note below) |
 | cookie, neither `Origin` nor `Sec-Fetch-Site` | pass (not a browser) |
 | `Sec-Fetch-Site: same-origin` / `none` | pass |
-| `Origin` host == `Host` host | pass (host only, so a `Host`-rewriting proxy is fine) |
 | `Origin` on the allowlist | pass |
-| `Origin: null` | reject, unless `null` is allowlisted on purpose |
 | `Sec-Fetch-Site: same-site` / `cross-site` | reject |
+| no `Sec-Fetch-Site`, and `Origin` host == `Host` host | pass (host only, so a `Host`-rewriting proxy is fine) |
+| `Origin: null` | reject, unless `null` is allowlisted on purpose |
 | anything else | reject |
+
+The host comparison is a fallback that only applies when the request carries no
+`Sec-Fetch-Site`: browsers send that header, page JavaScript cannot forge it (it
+is a forbidden header name), and a cookie is not scoped by port -- so a page on
+`http://localhost:34567` writing to `http://localhost:9043` is refused rather
+than read as same-origin.
 
 A sandbox origin is never on the allowlist: it is the untrusted case, not a
 customer front-end.
 
+The SAML Assertion Consumer Service (ACS) is exempt because it never acts on
+the cookie: it validates the IdP's signed assertion and the encrypted
+`RelayState` instead (`server/routes/saml.py`). An IdP on the app's own site
+(for example `sso.example.com` posting to `openhands.example.com`) sends
+`Sec-Fetch-Site: same-site` **and** the session cookie, so without the exemption
+a user who opens the SSO link while signed in, or finishes signing in from a
+second tab, would get a 403 instead of being signed in.
+
 Reads are out of scope. A page can still make the victim's browser `GET` an API
 resource and leak the response through a side channel.
+
+### What this does not cover
+
+Two setups serve user code from the app's own origin, where every request is
+`Sec-Fetch-Site: same-origin` and the guard cannot tell a sandbox page from the
+SPA:
+
+* **Docker Compose.** `SANDBOX_CONTAINER_URL_PATTERN` in `docker-compose.yml` is
+  `<WEB_URL>/runtime/{sandbox_id}/{port}`, so a sandbox preview is a path on the
+  app's own host and port, and Compose users sign in with the session cookie. A
+  page served from `/runtime/...` can write with the victim's cookie.
+* **A sandbox served from the same host on a different port**, which
+  `Sec-Fetch-Site: same-site` now covers for writes but not for reads.
+
+Neither is fixed by this guard, and neither is fixed by tightening the cookie or
+the CORS policy. Isolating a sandbox on its own site, or requiring a
+double-submit token for cookie-authenticated writes, is the real fix for those
+installs.
 
 ### Configuration
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `CROSS_ORIGIN_WRITE_GUARD` | `enforce` | `enforce` refuses the write with a 403; `report` only logs `cross_origin_write_rejected` and lets it through; `off` disables the check. Any other value fails at startup. |
+| `CROSS_ORIGIN_WRITE_GUARD` | `enforce` | `enforce` refuses the write with a 403; `report` only logs `cross_origin_write_rejected` and lets it through; `off` disables the check. Empty means `enforce`; any other value fails at startup. |
 | `PERMITTED_CORS_ORIGINS` | `https://$WEB_HOST` | Comma-separated allowlist, the same list the credential-carrying CORS layer uses. |
 | `OH_PERMITTED_CORS_ORIGINS_0`, `_1`, ... | empty | Extra allowlist entries for the app server's own CORS configuration. |
 
@@ -128,8 +161,12 @@ PERMITTED_CORS_ORIGINS=https://openhands.example.com,https://app.all-hands.dev
 ```
 
 Keep the app's own origin in the list if the API is also used from the app's
-origin. Local development on another port needs nothing: the comparison is on
-the host, so `http://localhost:3000` writing to `http://localhost:8001` passes.
+origin. Local development needs nothing: the Vite dev server proxies `/api` and
+the websocket to the backend, so the browser sees same-origin requests. A
+front-end that calls the API directly on another port is a different origin --
+`http://localhost:3000` writing to `http://localhost:8001` is refused unless
+`http://localhost:3000` is on the allowlist, and the browser reports it as
+`Sec-Fetch-Site: same-site`.
 
 Rollout: start with `CROSS_ORIGIN_WRITE_GUARD=report` if a deployment's front-end
 origins are uncertain. Every refusal that *would* have happened is logged with

@@ -10,9 +10,11 @@ stop the write either: a ``<form>`` POST, a ``multipart/form-data`` upload and a
 and CORS only decides whether the page may read the reply.
 
 Every test drives real routers through the real middleware over real
-PostgreSQL storage. Only ``get_user_id`` is overridden -- the convention in
+PostgreSQL storage: the org secrets, auth and SAML routers, and the app
+server's webhook router. Only ``get_user_id`` is overridden -- the convention in
 ``tests/unit/server/routes/test_audit_events.py`` -- because the guard decides
-on the cookie's *presence*, not on what it decodes to.
+on the cookie's *presence*, not on what it decodes to, plus the auth provider
+store for the SAML routes.
 """
 
 from __future__ import annotations
@@ -28,9 +30,13 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from openhands.app_server.event_callback.webhook_router import (
+    router as app_server_webhook_router,
+)
 from openhands.app_server.services.jwt_service import JwtService
 from openhands.app_server.user_auth import get_user_id
 from openhands.app_server.utils.encryption_key import EncryptionKey
+from server.auth import provider_identity
 from server.auth.oauth_v2_refresh import (
     create_oauth_v2_cookie_payload,
     sign_oauth_v2_cookie,
@@ -40,12 +46,15 @@ from server.middleware import (
     ApiKeyAwareCORSMiddleware,
     CrossOriginWriteGuardMiddleware,
     RequestIdMiddleware,
+    cross_origin_write_guard_mode,
 )
 from server.routes import audit_events
 from server.routes.auth import api_router as auth_router
 from server.routes.auth import oauth_router
 from server.routes.org_secrets import org_secrets_router
+from server.routes.saml import saml_router
 from storage.audit_event import AuditEvent
+from storage.auth_provider_details import SamlProviderDetails, generate_sp_keypair
 from storage.org_secrets_store import OrgSecretsStore
 from storage.stored_custom_secrets import StoredCustomSecrets
 
@@ -59,10 +68,15 @@ VSCODE_SANDBOX_ORIGIN = (
 )
 # A customer-hosted front-end, configured as an allowed origin.
 FRONTEND_ORIGIN = 'https://console.example.com'
-# Where the SAML/OAuth IdP posts its assertion back from.
+# Where the SAML/OAuth IdP posts its assertion back from. The second shares the
+# app's site, so a POST from it carries the session cookie and arrives with
+# ``Sec-Fetch-Site: same-site``.
 IDP_ORIGIN = 'https://login.example.com'
+SAME_SITE_IDP_ORIGIN = 'https://sso.all-hands.dev'
 SECRET_NAME = 'CANARY_KEY'
 REJECTION_LOG = 'cross_origin_write_rejected'
+# PEM fixtures for a SAML provider row: one keygen for the whole module.
+SP_PRIVATE_KEY_PEM, SP_CERT_PEM = generate_sp_keypair()
 
 
 def _session_cookie(user_id: str = USER_ID) -> str:
@@ -121,6 +135,9 @@ def surface(monkeypatch, async_session_maker, create_org):
         app.include_router(org_secrets_router)
         app.include_router(auth_router)
         app.include_router(oauth_router)
+        app.include_router(saml_router)
+        # Mounted at the path saas_server.py uses for the sandbox callbacks.
+        app.include_router(app_server_webhook_router, prefix='/api/v1')
         # As in saas_server.py: CORS first, then the guard, then the request ID
         # outermost so every log line of a rejected request carries one.
         app.add_middleware(
@@ -142,6 +159,24 @@ def surface(monkeypatch, async_session_maker, create_org):
         session_maker=async_session_maker,
         client=_client,
     )
+
+
+def _saml_provider(provider_id: int = 1) -> MagicMock:
+    """A configured SAML provider row, as ``get_provider_or_404`` returns one."""
+    provider = MagicMock()
+    provider.id = provider_id
+    provider.kind = SamlProviderDetails.__name__
+    provider.title = 'Acme SSO'
+    provider.enabled = True
+    provider.details = SamlProviderDetails(
+        idp_entity_id='https://idp.example.com/entity',
+        sso_url='https://idp.example.com/sso',
+        idp_x509_cert=SP_CERT_PEM,
+        sp_private_key=SecretStr(SP_PRIVATE_KEY_PEM),
+        sp_x509_cert=SP_CERT_PEM,
+        attribute_mapping={'email': 'mail'},
+    )
+    return provider
 
 
 def _create_secret(client: TestClient, surface, **headers):
@@ -360,6 +395,51 @@ async def test_a_proxy_that_rewrites_host_does_not_make_writes_look_cross_origin
     assert response.status_code == 201, response.text
 
 
+async def test_a_write_from_another_port_on_the_same_host_is_refused(surface, caplog):
+    """A cookie is not scoped by port, so another port is another origin.
+
+    A Docker sandbox by default serves on ``http://localhost:{port}`` next to the
+    app on ``http://localhost:9043``. The host matches, but the browser says
+    ``Sec-Fetch-Site: same-site`` -- and it sends the cookie -- so the browser's
+    word decides and the write is refused.
+    """
+    # Arrange
+    client = surface.client()
+    caplog.set_level(logging.WARNING)
+
+    # Act
+    response = _create_secret(
+        client,
+        surface,
+        Origin='http://localhost:34567',
+        Host='localhost:9043',
+        **{'Sec-Fetch-Site': 'same-site', **_cookie_header()},
+    )
+
+    # Assert
+    assert response.status_code == 403, response.text
+    (rejection,) = _rejections(caplog)
+    assert rejection.reason == 'same_site_request'
+
+
+async def test_a_host_match_still_passes_when_the_browser_says_nothing(surface):
+    """Only a client with no ``Sec-Fetch-Site`` falls back to the host comparison."""
+    # Arrange
+    client = surface.client()
+
+    # Act
+    response = _create_secret(
+        client,
+        surface,
+        Origin='http://localhost:34567',
+        Host='localhost:9043',
+        **_cookie_header(),
+    )
+
+    # Assert
+    assert response.status_code == 201, response.text
+
+
 async def test_a_write_with_no_session_cookie_passes(surface):
     """CLI, SDK, CI and API-key callers send no cookie, so they are not gated."""
     # Arrange
@@ -409,34 +489,102 @@ async def test_a_signed_webhook_callback_is_unaffected(surface, caplog):
     client = surface.client()
     caplog.set_level(logging.WARNING)
 
-    # Act
+    # Act -- the app server's real callback route, from a cross-site origin.
     response = client.post(
-        '/api/v1/webhooks/conversations/abc/events',
-        json={'foo': 'bar'},
+        f'/api/v1/webhooks/events/{uuid4()}',
+        json=[],
         headers={'Origin': 'https://github.com', 'Sec-Fetch-Site': 'cross-site'},
     )
 
-    # Assert -- whatever the route answers, the guard never looked at it.
-    assert response.status_code != 403
+    # Assert -- the route's own credential check answers, not the guard.
+    assert response.status_code == 401, response.text
+    assert response.json() == {'detail': 'X-Session-API-Key header is required'}
     assert _rejections(caplog) == []
 
 
-async def test_an_idp_form_post_callback_is_unaffected(surface, caplog):
+async def test_an_idp_form_post_callback_is_unaffected(surface, caplog, monkeypatch):
     """The SAML ACS receives a cross-site form POST before a session exists."""
     # Arrange
+    monkeypatch.setattr(
+        provider_identity.AuthProviderStore,
+        'get_by_id',
+        AsyncMock(return_value=_saml_provider()),
+    )
     client = surface.client()
     caplog.set_level(logging.WARNING)
 
     # Act
     response = client.post(
         '/saml/1/acs',
-        data={'SAMLResponse': 'x', 'RelayState': 'y'},
+        data={},
         headers={'Origin': IDP_ORIGIN, 'Sec-Fetch-Site': 'cross-site'},
     )
 
-    # Assert -- the route rejects the assertion, not the guard.
-    assert response.status_code != 403
+    # Assert -- the route rejects the missing assertion, not the guard.
+    assert response.status_code == 400, response.text
+    assert response.json() == {'detail': 'Missing SAMLResponse'}
     assert _rejections(caplog) == []
+
+
+async def test_a_same_site_idp_post_reaches_the_acs_with_a_session_cookie(
+    surface, caplog, monkeypatch
+):
+    """A user who clicks the SSO link while signed in still gets signed in.
+
+    An IdP on the app's own site posts from ``sso.<domain>`` to
+    ``<domain>``: ``Sec-Fetch-Site`` is ``same-site``, so the browser attaches
+    the session cookie, and the guard would refuse a legitimate sign-in. The ACS
+    acts on the signed assertion and the encrypted ``RelayState``, never on the
+    cookie, so it is exempt.
+    """
+    # Arrange
+    monkeypatch.setattr(
+        provider_identity.AuthProviderStore,
+        'get_by_id',
+        AsyncMock(return_value=_saml_provider()),
+    )
+    client = surface.client()
+    caplog.set_level(logging.WARNING)
+
+    # Act
+    response = client.post(
+        '/saml/1/acs',
+        data={},
+        headers={
+            'Origin': SAME_SITE_IDP_ORIGIN,
+            'Sec-Fetch-Site': 'same-site',
+            **_cookie_header(),
+        },
+    )
+
+    # Assert
+    assert response.status_code == 400, response.text
+    assert response.json() == {'detail': 'Missing SAMLResponse'}
+    assert _rejections(caplog) == []
+
+
+@pytest.mark.parametrize('path', ['/x/saml/1/acs', '/saml/1/acs/extra'])
+async def test_only_the_acs_path_itself_is_exempt(surface, caplog, path):
+    """The exemption is one route, not everything with ``saml`` in the path."""
+    # Arrange
+    client = surface.client()
+    caplog.set_level(logging.WARNING)
+
+    # Act
+    response = client.post(
+        path,
+        data={},
+        headers={
+            'Origin': SANDBOX_ORIGIN,
+            'Sec-Fetch-Site': 'same-site',
+            **_cookie_header(),
+        },
+    )
+
+    # Assert
+    assert response.status_code == 403, response.text
+    (rejection,) = _rejections(caplog)
+    assert rejection.reason == 'same_site_request'
 
 
 async def test_the_oauth_callback_is_unaffected(surface, caplog):
@@ -645,3 +793,26 @@ def test_a_typo_in_the_configured_mode_fails_loudly(monkeypatch):
     # Act / Assert
     with pytest.raises(ValueError, match='CROSS_ORIGIN_WRITE_GUARD'):
         CrossOriginWriteGuardMiddleware(FastAPI(), allow_origins=[APP_ORIGIN])
+
+
+@pytest.mark.parametrize(
+    ('configured', 'expected'),
+    [
+        (None, 'enforce'),
+        ('', 'enforce'),
+        ('  ', 'enforce'),
+        ('enforce', 'enforce'),
+        ('REPORT', 'report'),
+        (' off ', 'off'),
+    ],
+)
+def test_the_mode_is_read_from_the_environment(monkeypatch, configured, expected):
+    """Empty means unset: a chart template may render the variable empty."""
+    # Arrange
+    if configured is None:
+        monkeypatch.delenv('CROSS_ORIGIN_WRITE_GUARD', raising=False)
+    else:
+        monkeypatch.setenv('CROSS_ORIGIN_WRITE_GUARD', configured)
+
+    # Act / Assert
+    assert cross_origin_write_guard_mode() == expected

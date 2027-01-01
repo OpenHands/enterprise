@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass
 from typing import Callable, Iterable, cast
 from urllib.parse import urlsplit
@@ -413,6 +414,16 @@ _SAFE_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS', 'TRACE'})
 _SAME_ORIGIN_FETCH_SITES = frozenset({'same-origin', 'none'})
 _CROSS_SITE_FETCH_SITES = frozenset({'same-site', 'cross-site'})
 
+# Pre-session callbacks that must stay reachable while the browser still holds
+# a session cookie, and that do not act on that cookie. The SAML ACS validates
+# a signed assertion and an encrypted ``RelayState`` instead
+# (``server/routes/saml.py``); an IdP on the app's own site posts from
+# ``sso.example.com`` to ``openhands.example.com`` with
+# ``Sec-Fetch-Site: same-site``, and a user who opens the SSO link, or finishes
+# signing in from a second tab, still has a cookie in the browser -- so without
+# this the guard would refuse a legitimate sign-in.
+_PRE_SESSION_WRITE_PATHS = (re.compile(r'^/saml/[^/]+/acs/?$'),)
+
 # ``enforce`` refuses the write, ``report`` only logs it, ``off`` does nothing.
 CROSS_ORIGIN_WRITE_GUARD_ENV = 'CROSS_ORIGIN_WRITE_GUARD'
 CROSS_ORIGIN_WRITE_GUARD_MODES = ('enforce', 'report', 'off')
@@ -471,13 +482,19 @@ def credentialed_cors_origins() -> list[str]:
     return list(dict.fromkeys(origin.strip() for origin in origins if origin.strip()))
 
 
-def _configured_mode(explicit: str | None) -> str:
-    mode = (
-        explicit
-        if explicit is not None
-        else os.getenv(CROSS_ORIGIN_WRITE_GUARD_ENV, 'enforce')
-    )
-    mode = mode.strip().lower()
+def cross_origin_write_guard_mode(explicit: str | None = None) -> str:
+    """The configured mode. Call it where the app is assembled, not in ``__init__``.
+
+    Starlette builds the middleware stack lazily, on the first ASGI call, and
+    uvicorn treats an exception during the lifespan event as "lifespan not
+    supported" -- so a ``ValueError`` from ``__init__`` alone would leave the
+    process running and answering 500s. ``saas_server.py`` calls this while it
+    imports and passes the result in, which makes a typo stop the process.
+    """
+    mode = explicit if explicit is not None else os.getenv(CROSS_ORIGIN_WRITE_GUARD_ENV)
+    # Empty means unset, as for ``PERMITTED_CORS_ORIGINS``: a chart template
+    # that renders the variable empty should not fail a deployment.
+    mode = (mode or '').strip().lower() or 'enforce'
     if mode not in CROSS_ORIGIN_WRITE_GUARD_MODES:
         # Loud on a typo: silently falling back to a default is how a guard
         # ends up switched off for a whole deployment.
@@ -519,13 +536,19 @@ class CrossOriginWriteGuardMiddleware:
        the SDK, API-key callers, webhooks and the runtime manager are
        unaffected without a second allowlist.
 
-    Then the origin decides: ``Sec-Fetch-Site: same-origin``/``none`` passes,
-    an ``Origin`` whose host is the request's own ``Host`` passes (host only, so
-    a TLS-terminating proxy that rewrites ``Host`` does not make every write
-    look cross-origin), a configured origin passes, and everything else --
-    a sandbox origin, ``Origin: null``, ``Sec-Fetch-Site: same-site`` or
-    ``cross-site`` -- is refused with a 403 and a log line carrying the inputs
-    of the decision.
+    Then the origin decides. ``Sec-Fetch-Site: same-origin``/``none`` passes,
+    a configured origin passes, and everything else -- a sandbox origin,
+    ``Origin: null``, ``Sec-Fetch-Site: same-site`` or ``cross-site`` -- is
+    refused with a 403 and a log line carrying the inputs of the decision.
+    A host-only match (the ``Origin`` host equals the request's ``Host``) is a
+    fallback for a request with no ``Sec-Fetch-Site`` at all, so a
+    TLS-terminating proxy that rewrites ``Host`` does not make every write look
+    cross-origin; it never overrides what the browser said, because a cookie is
+    not scoped by port and another port on this host is another origin.
+
+    The SAML ACS callback in ``_PRE_SESSION_WRITE_PATHS`` passes regardless:
+    it acts on a signed assertion, not on the cookie, and it has to be reachable
+    while a session cookie is still in the browser.
 
     Reads are out of scope: a page can still make the victim's browser ``GET``
     a resource and leak the reply through a side channel.
@@ -550,7 +573,7 @@ class CrossOriginWriteGuardMiddleware:
         self._allowed_opaque_origins = frozenset(
             origin.strip().lower() for origin in origins if _origin_key(origin) is None
         )
-        self._mode = _configured_mode(mode)
+        self._mode = cross_origin_write_guard_mode(mode)
         logger.info(
             'cross_origin_write_guard:configured',
             extra={
@@ -603,6 +626,9 @@ class CrossOriginWriteGuardMiddleware:
             return _WriteDecision(True, 'safe_method')
         if not has_session_cookie(request.cookies):
             return _WriteDecision(True, 'no_session_cookie')
+        path = request.url.path
+        if any(pattern.search(path) for pattern in _PRE_SESSION_WRITE_PATHS):
+            return _WriteDecision(True, 'pre_session_callback')
 
         origin = request.headers.get('origin')
         fetch_site = (request.headers.get('sec-fetch-site') or '').strip().lower()
@@ -616,12 +642,16 @@ class CrossOriginWriteGuardMiddleware:
             return _WriteDecision(True, 'same_origin')
         if origin is not None:
             key = _origin_key(origin)
-            if key is not None and key[1] == _host_of(request.headers.get('host')):
+            if key is None:
+                if origin.strip().lower() in self._allowed_opaque_origins:
+                    return _WriteDecision(True, 'allowlisted_origin')
+            elif key in self._allowed_origins:
+                return _WriteDecision(True, 'allowlisted_origin')
+            elif not fetch_site and key[1] == _host_of(request.headers.get('host')):
+                # Fallback only: the browser said nothing, and a proxy may have
+                # rewritten ``Host``. Cookies are not scoped by port, so a
+                # browser's own ``same-site`` word outranks this comparison.
                 return _WriteDecision(True, 'host_match')
-            if key is not None and key in self._allowed_origins:
-                return _WriteDecision(True, 'allowlisted_origin')
-            if key is None and origin.strip().lower() in self._allowed_opaque_origins:
-                return _WriteDecision(True, 'allowlisted_origin')
         if fetch_site in _CROSS_SITE_FETCH_SITES:
             return _WriteDecision(False, f'{fetch_site.replace("-", "_")}_request')
         if origin is None:

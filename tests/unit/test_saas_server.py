@@ -582,3 +582,36 @@ def test_the_real_app_refuses_a_sandbox_write_that_carries_a_session_cookie(tmp_
     assert logged['origin'] == 'https://work-1-abc.staging-runtime.all-hands.dev'
     assert logged['host'] == 'staging.all-hands.dev'
     assert 'not-a-jwt' not in rejection
+
+
+def test_a_typo_in_the_cross_origin_write_guard_mode_stops_the_server(tmp_path):
+    """The mode is read while ``saas_server`` imports, not on the first request.
+
+    Starlette builds its middleware lazily, so a ``ValueError`` raised from the
+    middleware constructor would surface as a 500 on the first request with the
+    process still running -- and a failed startup is what an operator needs.
+    """
+    frontend_build = tmp_path / 'frontend' / 'build'
+    frontend_build.mkdir(parents=True)
+    (frontend_build / 'index.html').write_text('<html></html>')
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=f'{repo_root}:{env.get("PYTHONPATH", "")}',
+        OPENHANDS_SUPPRESS_BANNER='1',
+        POSTHOG_CLIENT_KEY='test-posthog-key',
+        SERVE_FRONTEND='false',
+        FRONTEND_DIRECTORY=str(frontend_build),
+        CROSS_ORIGIN_WRITE_GUARD='enforced',
+    )
+
+    result = subprocess.run(
+        [sys.executable, '-c', 'import saas_server'],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode != 0, result.stdout
+    assert 'CROSS_ORIGIN_WRITE_GUARD' in result.stdout + result.stderr
