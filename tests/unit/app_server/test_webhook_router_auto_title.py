@@ -144,6 +144,54 @@ class TestOnConversationUpdateAutoTitle:
             assert not await service.complete_title_generation(original.id, generated)
 
     @pytest.mark.asyncio
+    async def test_lifecycle_webhook_keeps_user_tag_edits(
+        self,
+        app_conversation_info_service,
+        sandbox_record,
+        mock_conversation_info,
+    ):
+        """A PAUSED payload with creation-time tags keeps the row's user tags."""
+        service = app_conversation_info_service
+        await service.save_app_conversation_info(
+            AppConversationInfo(
+                id=mock_conversation_info.id,
+                title='Tagged conversation',
+                sandbox_id=sandbox_record.id,
+                created_by_user_id=sandbox_record.created_by_user_id,
+                tags={
+                    'tag1': 'edited',
+                    'tag3': 'canvas',
+                    'clientsource': 'agentcanvas',
+                    'automationrunid': 'run-1',
+                },
+            )
+        )
+        existing = await service.get_app_conversation_info(mock_conversation_info.id)
+        mock_conversation_info.execution_status = ConversationExecutionStatus.PAUSED
+        mock_conversation_info.tags = {
+            'tag1': 'original',
+            'tag2': 'deleted',
+            'clientsource': 'sdk',
+            'automationrunid': 'run-2',
+        }
+
+        with patch(
+            'openhands.app_server.event_callback.webhook_router.valid_conversation',
+            return_value=existing,
+        ):
+            await on_conversation_update(
+                mock_conversation_info, sandbox_record, service
+            )
+
+        saved = await service.get_app_conversation_info(mock_conversation_info.id)
+        assert saved.tags == {
+            'tag1': 'edited',
+            'tag3': 'canvas',
+            'clientsource': 'sdk',
+            'automationrunid': 'run-2',
+        }
+
+    @pytest.mark.asyncio
     async def test_registers_set_title_callback_for_new_conversation(
         self,
         async_session,
