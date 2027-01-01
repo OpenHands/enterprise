@@ -705,6 +705,13 @@ class OrgStore:
                     setattr(org, key, value)
 
             if agent_settings_diff is not None:
+                if update_data is not None:
+                    update_data = update_data.resolve_llm_defaults(
+                        org.agent_settings or {}
+                    )
+                    agent_settings_diff = (
+                        update_data.agent_settings_diff or agent_settings_diff
+                    )
                 previous_connection_id = org_default_provider_connection_id(
                     org.agent_settings
                 )
