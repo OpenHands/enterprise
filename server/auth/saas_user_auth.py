@@ -63,6 +63,10 @@ from server.auth.provider_refresh import (
     UNAVAILABLE_MESSAGE,
     RefreshTokenRejectedError,
 )
+from server.auth.session_cookies import (
+    KEYCLOAK_AUTH_COOKIE_NAME,
+    OAUTH_V2_COOKIE_NAME,
+)
 from server.auth.terms_of_service import session_predates_current_tos
 from server.auth.token_manager import TokenManager
 from server.logger import logger
@@ -1694,14 +1698,14 @@ async def saas_user_auth_from_cookie(request: Request) -> SaasUserAuth | None:
     # Dual-cookie (Phase 2): prefer the new small ``openhands_auth`` JWT
     # cookie, then fall back to the legacy ``keycloak_auth`` chunked cookie so
     # existing sessions keep working until their cookies naturally expire.
-    v2_signed = request.cookies.get('openhands_auth')
+    v2_signed = request.cookies.get(OAUTH_V2_COOKIE_NAME)
     if v2_signed:
         try:
             return await saas_user_auth_from_oauth_v2_cookie(v2_signed)
         except Exception as exc:
             raise CookieError from exc
     try:
-        signed_token = read_chunked_cookie(request, 'keycloak_auth')
+        signed_token = read_chunked_cookie(request, KEYCLOAK_AUTH_COOKIE_NAME)
         if not signed_token:
             return None
         return await saas_user_auth_from_signed_token(signed_token)

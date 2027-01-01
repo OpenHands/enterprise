@@ -26,6 +26,7 @@ from pydantic import SecretStr
 
 from openhands.app_server.settings.settings_models import agent_llm
 from openhands.app_server.utils.logger import openhands_logger as logger
+from server.auth.session_cookies import OAUTH_V2_COOKIE_NAME
 from server.constants import ROLE_MEMBER
 from server.utils.url_utils import get_cookie_domain, get_cookie_samesite, get_web_url
 from storage.auth_provider import AuthProvider
@@ -391,7 +392,7 @@ def set_oauth_v2_cookie(
     signed = sign_oauth_v2_cookie(payload, max_age_seconds)
     web_url = get_web_url(request)
     response.set_cookie(
-        key='openhands_auth',
+        key=OAUTH_V2_COOKIE_NAME,
         value=signed,
         max_age=max_age_seconds,
         domain=get_cookie_domain(),

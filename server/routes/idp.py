@@ -121,6 +121,7 @@ from server.auth.password_hashing import (
     hash_password,
     verify_password,
 )
+from server.auth.session_cookies import OAUTH_V2_COOKIE_NAME
 from server.auth.terms_of_service import has_accepted_current_tos
 from server.constants import (
     DEPLOYMENT_MODE,
@@ -1866,7 +1867,7 @@ def _set_idp_cookie(
     )
     signed = sign_oauth_v2_cookie(payload, max_age_seconds)
     response.set_cookie(
-        key='openhands_auth',
+        key=OAUTH_V2_COOKIE_NAME,
         value=signed,
         max_age=max_age_seconds,
         domain=get_cookie_domain(),

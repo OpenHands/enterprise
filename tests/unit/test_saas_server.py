@@ -510,3 +510,75 @@ def test_the_log_line_of_a_rejected_request_carries_a_request_id(tmp_path):
         line for line in result.stdout.splitlines() if '"NoCredentialsError"' in line
     ]
     assert json.loads(rejection)['request_id']
+
+
+def test_the_real_app_refuses_a_sandbox_write_that_carries_a_session_cookie(tmp_path):
+    """The guard is in `saas_server`'s chain, inside the request-ID middleware.
+
+    A sandbox subdomain is same-site with the app, so the browser attaches the
+    session cookie; the write must be refused before the route runs. The app's
+    own origin still logs out, so the guard is not simply refusing everything.
+    """
+    frontend_build = tmp_path / 'frontend' / 'build'
+    frontend_build.mkdir(parents=True)
+    (frontend_build / 'index.html').write_text('<html></html>')
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env.update(
+        PYTHONPATH=f'{repo_root}:{env.get("PYTHONPATH", "")}',
+        OPENHANDS_SUPPRESS_BANNER='1',
+        POSTHOG_CLIENT_KEY='test-posthog-key',
+        SERVE_FRONTEND='false',
+        FRONTEND_DIRECTORY=str(frontend_build),
+        LOG_JSON='1',
+        LOG_JSON_FOR_CONSOLE='0',
+        WEB_HOST='staging.all-hands.dev',
+    )
+    script = textwrap.dedent(
+        """
+        from fastapi.testclient import TestClient
+        import saas_server
+
+        client = TestClient(saas_server.app, base_url='https://staging.all-hands.dev')
+        sandbox = client.post(
+            '/api/logout',
+            headers={
+                'Cookie': 'openhands_auth=not-a-jwt',
+                'Origin': 'https://work-1-abc.staging-runtime.all-hands.dev',
+                'Sec-Fetch-Site': 'same-site',
+            },
+        )
+        print(f'RESULT sandbox={sandbox.status_code}')
+        print(f'RESULT set_cookie={"set-cookie" in sandbox.headers}')
+        same_origin = client.post(
+            '/api/logout',
+            headers={
+                'Cookie': 'openhands_auth=not-a-jwt',
+                'Origin': 'https://staging.all-hands.dev',
+                'Sec-Fetch-Site': 'same-origin',
+            },
+        )
+        print(f'RESULT same_origin={same_origin.status_code}')
+        """
+    )
+
+    result = subprocess.run(
+        [sys.executable, '-c', script],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert 'RESULT sandbox=403' in lines
+    assert 'RESULT set_cookie=False' in lines
+    assert 'RESULT same_origin=200' in lines
+    (rejection,) = [line for line in lines if '"cross_origin_write_rejected"' in line]
+    logged = json.loads(rejection)
+    assert logged['request_id']
+    assert logged['reason'] == 'same_site_request'
+    assert logged['origin'] == 'https://work-1-abc.staging-runtime.all-hands.dev'
+    assert logged['host'] == 'staging.all-hands.dev'
+    assert 'not-a-jwt' not in rejection

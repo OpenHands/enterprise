@@ -43,6 +43,7 @@ from server.customer_gateway.config import (  # noqa: E402
 from server.logger import logger  # noqa: E402
 from server.middleware import (  # noqa: E402
     ApiKeyAwareCORSMiddleware,
+    CrossOriginWriteGuardMiddleware,
     RequestIdMiddleware,
     SetAuthCookieMiddleware,
 )
@@ -382,6 +383,11 @@ base_app.add_middleware(
 )
 base_app.add_middleware(CacheControlMiddleware)
 base_app.middleware('http')(SetAuthCookieMiddleware())
+# Refuse a cookie-authenticated write from an origin this deployment does not
+# serve. Sandboxes live on a sibling subdomain of the API, which is same-site,
+# so SameSite does not keep their pages away from these routes. Added after
+# SetAuthCookieMiddleware so a rejected write never costs a token refresh.
+base_app.add_middleware(CrossOriginWriteGuardMiddleware)
 # Keep this last: the last middleware added is the outermost, so every log
 # line of a request carries its ID.
 base_app.add_middleware(RequestIdMiddleware)

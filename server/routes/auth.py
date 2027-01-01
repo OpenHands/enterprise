@@ -51,6 +51,10 @@ from server.auth.cookie_chunking import (
 from server.auth.gitlab_sync import schedule_gitlab_repo_sync
 from server.auth.recaptcha_service import recaptcha_service
 from server.auth.saas_user_auth import SaasUserAuth
+from server.auth.session_cookies import (
+    KEYCLOAK_AUTH_COOKIE_NAME,
+    OAUTH_V2_COOKIE_NAME,
+)
 from server.auth.terms_of_service import (
     CLOUD_LEGAL_DOCUMENT_VERSIONS,
     has_accepted_current_tos,
@@ -143,7 +147,7 @@ def set_response_cookie(
     # byte-identical for values that fit in one cookie.
     set_chunked_cookie(
         response,
-        'keycloak_auth',
+        KEYCLOAK_AUTH_COOKIE_NAME,
         signed_token,
         domain=get_cookie_domain(),
         secure=secure,
@@ -651,7 +655,7 @@ async def keycloak_callback(
                 )
                 delete_chunked_cookie(
                     response,
-                    'keycloak_auth',
+                    KEYCLOAK_AUTH_COOKIE_NAME,
                     domain=get_cookie_domain(),
                     samesite=get_cookie_samesite(),
                 )
@@ -991,18 +995,18 @@ async def authenticate(request: Request):
         )
 
         # Delete the auth cookie (and any sibling chunks) if it exists
-        keycloak_auth_cookie = read_chunked_cookie(request, 'keycloak_auth')
+        keycloak_auth_cookie = read_chunked_cookie(request, KEYCLOAK_AUTH_COOKIE_NAME)
         if keycloak_auth_cookie:
             delete_chunked_cookie(
                 response,
-                'keycloak_auth',
+                KEYCLOAK_AUTH_COOKIE_NAME,
                 domain=get_cookie_domain(),
                 samesite=get_cookie_samesite(),
             )
         # Also clear the OAuth v2 cookie if present.
-        if request.cookies.get('openhands_auth'):
+        if request.cookies.get(OAUTH_V2_COOKIE_NAME):
             response.delete_cookie(
-                'openhands_auth',
+                OAUTH_V2_COOKIE_NAME,
                 domain=get_cookie_domain(),
                 samesite=get_cookie_samesite(),
             )
@@ -1316,13 +1320,13 @@ async def logout(request: Request):
     # Always delete the cookie (and any sibling chunks) regardless of what happens
     delete_chunked_cookie(
         response,
-        'keycloak_auth',
+        KEYCLOAK_AUTH_COOKIE_NAME,
         domain=get_cookie_domain(),
         samesite=get_cookie_samesite(),
     )
     # Also clear the OAuth v2 (Phase 2) cookie so v2-cookie sessions log out.
     response.delete_cookie(
-        'openhands_auth',
+        OAUTH_V2_COOKIE_NAME,
         domain=get_cookie_domain(),
         samesite=get_cookie_samesite(),
     )
