@@ -62,12 +62,12 @@ from openhands.app_server.app_conversation.app_conversation_service import (
 )
 from openhands.app_server.app_conversation.app_conversation_service_base import (
     AppConversationServiceBase,
-    compute_plan_path,
     get_project_dir,
 )
 from openhands.app_server.app_conversation.app_conversation_start_task_service import (
     AppConversationStartTaskService,
 )
+from openhands.app_server.app_conversation.plan_artifact import compute_plan_path
 from openhands.app_server.config import (
     depends_app_conversation_info_service,
     depends_app_conversation_service,
