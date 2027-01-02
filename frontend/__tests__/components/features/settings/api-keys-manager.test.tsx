@@ -40,12 +40,10 @@ vi.mock("#/hooks/query/use-api-keys", () => ({
   }),
 }));
 
-// Mock the config hook so we can control feature flags per-test.
 vi.mock("#/hooks/query/use-config", () => ({
   useConfig: vi.fn(),
 }));
 
-// Mock the LLM API key hook so we can control the payment-required state.
 vi.mock("#/hooks/query/use-llm-api-key", () => ({
   useLlmApiKey: vi.fn(),
 }));

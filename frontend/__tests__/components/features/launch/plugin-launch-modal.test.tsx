@@ -41,14 +41,12 @@ describe("PluginLaunchModal", () => {
     it("should extract plugin name from repo_path when provided", () => {
       renderModal([{ source: "github:owner/repo", repo_path: "plugins/my-plugin" }]);
 
-      // Plugin name should be "my-plugin" from the path
       expect(screen.getByText("my-plugin")).toBeInTheDocument();
     });
 
     it("should show repo path when no repo_path (repo IS the plugin)", () => {
       renderModal([{ source: "github:owner/my-plugin" }]);
 
-      // When no repo_path, the whole repo is the plugin, show "owner/my-plugin"
       const elements = screen.getAllByText("owner/my-plugin");
       expect(elements.length).toBeGreaterThan(0);
     });
@@ -285,7 +283,6 @@ describe("PluginLaunchModal", () => {
       ]);
 
       expect(screen.getByText("LAUNCH$ADDITIONAL_PLUGINS")).toBeInTheDocument();
-      // When no repo_path, the full repo path is shown
       expect(screen.getAllByText("owner/without-params").length).toBeGreaterThan(0);
     });
 
