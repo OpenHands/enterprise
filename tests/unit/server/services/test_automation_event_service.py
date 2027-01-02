@@ -2378,16 +2378,131 @@ class TestResolveDefaultOrgFallback:
 SELF_HOSTED = patch('integrations.resolver_org_router.DEPLOYMENT_MODE', 'self_hosted')
 
 
+class TestAcceptBroadcastEvents:
+    """Before a claim is released, its org's automations are told to accept
+    the broadcasts that replace the events they were sent directly."""
+
+    ORG_ID = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    @staticmethod
+    async def _accept(
+        status=200, body=None, error=None, url='https://automation.example.com/'
+    ):
+        """Call it; returns the session.post call, or None if none was made."""
+        from server.services.automation_event_service import accept_broadcast_events
+
+        mock_response = MagicMock()
+        mock_response.status = status
+        mock_response.json = AsyncMock(return_value=body or {'updated': 0})
+        mock_post_context = MagicMock()
+        mock_post_context.__aenter__ = AsyncMock(
+            return_value=mock_response, side_effect=error
+        )
+        mock_post_context.__aexit__ = AsyncMock(return_value=None)
+        mock_session_instance = MagicMock()
+        mock_session_instance.post = MagicMock(return_value=mock_post_context)
+        mock_session_context = MagicMock()
+        mock_session_context.__aenter__ = AsyncMock(return_value=mock_session_instance)
+        mock_session_context.__aexit__ = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                'server.services.automation_event_service.AUTOMATION_SERVICE_URL', url
+            ),
+            patch(
+                'server.services.automation_event_service.AUTOMATION_WEBHOOK_SECRET',
+                'test-shared-secret',
+            ),
+            patch(
+                'server.services.automation_event_service.aiohttp.ClientSession',
+                return_value=mock_session_context,
+            ),
+        ):
+            await accept_broadcast_events(
+                'bitbucket_data_center', TestAcceptBroadcastEvents.ORG_ID
+            )
+        return mock_session_instance.post.call_args
+
+    @pytest.mark.asyncio
+    async def test_signs_the_org_and_source_it_asks_for(self):
+        import hashlib
+        import hmac
+
+        post_call = await self._accept()
+
+        path = f'{self.ORG_ID}/bitbucket_data_center/accept-broadcast'
+        assert post_call.args == (f'https://automation.example.com/v1/events/{path}',)
+        expected = hmac.new(
+            b'test-shared-secret', path.encode(), hashlib.sha256
+        ).hexdigest()
+        assert post_call.kwargs['headers'] == {
+            'X-Hub-Signature-256': f'sha256={expected}'
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_provider_the_automation_service_takes_no_events_from_is_not_an_error(
+        self,
+    ):
+        """The org has no automations on that provider to keep running."""
+        post_call = await self._accept(
+            status=404, body={'detail': 'Unknown builtin webhook source: gitlab'}
+        )
+
+        assert post_call is not None
+
+    @pytest.mark.asyncio
+    async def test_an_automation_service_too_old_to_know_the_request_is_raised(self):
+        """It is not sent broadcasts either, so once the claim is released the
+        Git organization's events would reach nobody: keep the claim."""
+        from server.services.automation_event_service import AutomationServiceError
+
+        with pytest.raises(AutomationServiceError):
+            await self._accept(status=404, body={'detail': 'Not Found'})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', [401, 500, 503])
+    async def test_a_refusal_is_raised_so_the_claim_can_be_kept(self, status):
+        from server.services.automation_event_service import AutomationServiceError
+
+        with pytest.raises(AutomationServiceError):
+            await self._accept(status=status)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('error', ['client', 'timeout'])
+    async def test_an_unreachable_service_is_raised_so_the_claim_can_be_kept(
+        self, error
+    ):
+        import asyncio
+
+        import aiohttp
+
+        from server.services.automation_event_service import AutomationServiceError
+
+        raised = (
+            aiohttp.ClientError('boom') if error == 'client' else asyncio.TimeoutError()
+        )
+        with pytest.raises(AutomationServiceError):
+            await self._accept(error=raised)
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_asked_when_event_forwarding_is_not_configured(self):
+        assert await self._accept(url='') is None
+
+
 class TestForwardEventWithoutClaims:
-    """A self-hosted install sends a Git event to every org with an automation
-    on the source, unless an org claimed the Git organization: then only that
-    org receives it, as before claims became optional."""
+    """A self-hosted install broadcasts a Git event to the orgs whose
+    automations accept broadcasts, unless an org claimed the Git organization:
+    then only that org receives it, as before claims became optional. The org
+    that was sent the event before still gets it directly."""
 
     FIRST_ORG = uuid.UUID('12345678-1234-5678-1234-567812345678')
     SECOND_ORG = uuid.UUID('87654321-4321-8765-4321-876543218765')
 
     @staticmethod
-    def _metadata(org_ids: list[uuid.UUID] | None):
+    def _metadata(
+        broadcast_org_ids: list[uuid.UUID] | None,
+        org_ids: list[uuid.UUID] | None = None,
+    ):
         from server.services.automation_event_service import (
             EventDetectionRule,
             RequestedEventTypesCacheEntry,
@@ -2402,6 +2517,7 @@ class TestForwardEventWithoutClaims:
             ],
             loaded_at=0,
             org_ids=org_ids,
+            broadcast_org_ids=broadcast_org_ids,
         )
 
     async def _forward(
@@ -2413,6 +2529,8 @@ class TestForwardEventWithoutClaims:
         *,
         claimed_org=None,
         claim_error=None,
+        default_org=None,
+        personal_org=None,
         send_side_effect=None,
         unusable_orgs=(),
     ):
@@ -2441,6 +2559,18 @@ class TestForwardEventWithoutClaims:
                 return_value=claimed_org,
                 side_effect=claim_error,
             ) as mock_resolver,
+            patch.object(
+                AutomationEventService,
+                '_resolve_default_org_fallback',
+                new_callable=AsyncMock,
+                return_value=default_org,
+            ),
+            patch.object(
+                AutomationEventService,
+                '_resolve_personal_org',
+                new_callable=AsyncMock,
+                return_value=personal_org,
+            ),
             patch(
                 'server.services.automation_event_service.'
                 'assert_org_usable_for_product',
@@ -2463,15 +2593,25 @@ class TestForwardEventWithoutClaims:
             )
         return mock_send, mock_resolver
 
+    @staticmethod
+    def _deliveries(mock_send) -> list[tuple[uuid.UUID, bool]]:
+        """(org, marked as a broadcast) for each delivery, in order."""
+        return [
+            (call.args[1], call.args[2].get('broadcast', False))
+            for call in mock_send.call_args_list
+        ]
+
     @pytest.mark.asyncio
-    async def test_event_reaches_every_org_with_an_automation_and_no_claim(
+    async def test_unclaimed_event_is_broadcast_to_the_orgs_that_accept_one(
         self, mock_token_manager, github_org_payload
     ):
         """
         GIVEN: A self-hosted install where two orgs have a GitHub automation
-               and nobody claimed the Git organization
+               that accepts broadcasts and nobody claimed the Git organization
         WHEN: A GitHub event is forwarded
-        THEN: Both orgs receive it, each under its own org id
+        THEN: Both orgs receive it, each under its own org id and marked as a
+              broadcast, so that an automation from before the upgrade in
+              either org does not start
         """
         with SELF_HOSTED:
             mock_send, mock_resolver = await self._forward(
@@ -2484,9 +2624,9 @@ class TestForwardEventWithoutClaims:
         mock_resolver.assert_awaited_once_with(
             provider='github', full_repo_name='test-org/'
         )
-        assert [call.args[1] for call in mock_send.call_args_list] == [
-            self.FIRST_ORG,
-            self.SECOND_ORG,
+        assert self._deliveries(mock_send) == [
+            (self.FIRST_ORG, True),
+            (self.SECOND_ORG, True),
         ]
         assert [call.args[2]['organization'] for call in mock_send.call_args_list] == [
             {'git_org': 'test-org', 'openhands_org_id': str(self.FIRST_ORG)},
@@ -2499,13 +2639,69 @@ class TestForwardEventWithoutClaims:
         ]
 
     @pytest.mark.asyncio
+    async def test_the_org_that_got_unclaimed_events_before_still_gets_them_directly(
+        self, mock_token_manager, github_org_payload
+    ):
+        """A single-org install's default org received unclaimed events before
+        claims became optional. It still does, unmarked and once, so every
+        automation it already had keeps running; a workspace created since is
+        sent a broadcast."""
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+                default_org=self.FIRST_ORG,
+            )
+
+        assert self._deliveries(mock_send) == [
+            (self.FIRST_ORG, False),
+            (self.SECOND_ORG, True),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_org_that_got_unclaimed_events_before_needs_no_automation_that_accepts_a_broadcast(
+        self, mock_token_manager, github_org_payload
+    ):
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([]),
+                default_org=self.FIRST_ORG,
+            )
+
+        assert self._deliveries(mock_send) == [(self.FIRST_ORG, False)]
+
+    @pytest.mark.asyncio
+    async def test_a_personal_repository_event_still_reaches_its_owners_workspace_directly(
+        self, mock_token_manager, github_user_payload
+    ):
+        personal_org = uuid.uuid4()
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_user_payload,
+                self._metadata([self.FIRST_ORG]),
+                personal_org=personal_org,
+            )
+
+        assert self._deliveries(mock_send) == [
+            (personal_org, False),
+            (self.FIRST_ORG, True),
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('claimer_has_automation', [True, False])
     async def test_an_existing_claim_keeps_the_event_to_its_org(
         self, mock_token_manager, github_org_payload, claimer_has_automation
     ):
         """An install upgraded with a claim in place: the claiming org alone
-        receives the event, so another org's automation does not start running
-        on the claimed Git organization's repositories."""
+        receives the event, unmarked, so another org's automation does not
+        start running on the claimed Git organization's repositories."""
         claimer = self.FIRST_ORG if claimer_has_automation else uuid.uuid4()
         with SELF_HOSTED:
             mock_send, _ = await self._forward(
@@ -2516,7 +2712,7 @@ class TestForwardEventWithoutClaims:
                 claimed_org=claimer,
             )
 
-        assert [call.args[1] for call in mock_send.call_args_list] == [claimer]
+        assert self._deliveries(mock_send) == [(claimer, False)]
 
     @pytest.mark.asyncio
     async def test_a_suspended_claiming_org_does_not_release_the_event_to_others(
@@ -2536,15 +2732,17 @@ class TestForwardEventWithoutClaims:
         mock_send.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_nothing_is_sent_when_no_org_has_an_automation(
+    async def test_nothing_is_sent_when_no_org_accepts_a_broadcast(
         self, mock_token_manager, github_org_payload
     ):
+        """Orgs whose automations all predate the upgrade are not sent the
+        event: those automations keep the routing they had."""
         with SELF_HOSTED:
             mock_send, _ = await self._forward(
                 mock_token_manager,
                 ProviderType.GITHUB,
                 github_org_payload,
-                self._metadata([]),
+                self._metadata([], org_ids=[self.FIRST_ORG, self.SECOND_ORG]),
             )
 
         mock_send.assert_not_awaited()
@@ -2567,20 +2765,23 @@ class TestForwardEventWithoutClaims:
             )
 
         mock_resolver.assert_awaited()
-        mock_send.assert_awaited_once()
-        assert mock_send.call_args.args[1] == self.FIRST_ORG
+        assert self._deliveries(mock_send) == [(self.FIRST_ORG, False)]
 
     @pytest.mark.asyncio
-    async def test_unclaimed_event_is_routed_as_before_when_the_orgs_are_not_reported(
-        self, mock_token_manager, github_org_payload
+    @pytest.mark.parametrize('org_ids', [None, [FIRST_ORG, SECOND_ORG]])
+    async def test_an_automation_service_that_does_not_name_broadcast_orgs_is_sent_none(
+        self, mock_token_manager, github_org_payload, org_ids
     ):
-        """No claim and no org list: the event is dropped, as it was before."""
+        """An older automation service would hand a broadcast to every
+        automation, the ones from before the upgrade included. It reports no
+        broadcast orgs (2.5.0 reports only `org_ids`), so the unclaimed event
+        is dropped, as it was before claims became optional."""
         with SELF_HOSTED:
             mock_send, _ = await self._forward(
                 mock_token_manager,
                 ProviderType.GITHUB,
                 github_org_payload,
-                self._metadata(None),
+                self._metadata(None, org_ids=org_ids),
             )
 
         mock_send.assert_not_awaited()
@@ -2598,7 +2799,7 @@ class TestForwardEventWithoutClaims:
                 unusable_orgs={self.FIRST_ORG},
             )
 
-        assert [call.args[1] for call in mock_send.call_args_list] == [self.SECOND_ORG]
+        assert self._deliveries(mock_send) == [(self.SECOND_ORG, True)]
 
     @pytest.mark.asyncio
     async def test_a_failed_delivery_to_one_org_does_not_stop_the_others(
@@ -2615,9 +2816,9 @@ class TestForwardEventWithoutClaims:
                 send_side_effect=[aiohttp.ClientError('boom'), None],
             )
 
-        assert [call.args[1] for call in mock_send.call_args_list] == [
-            self.FIRST_ORG,
-            self.SECOND_ORG,
+        assert self._deliveries(mock_send) == [
+            (self.FIRST_ORG, True),
+            (self.SECOND_ORG, True),
         ]
 
     @pytest.mark.asyncio
@@ -2628,7 +2829,7 @@ class TestForwardEventWithoutClaims:
             (ProviderType.AZURE_DEVOPS, 'azure_devops_pr_payload', 'Fabrikam'),
         ],
     )
-    async def test_bitbucket_dc_and_azure_devops_events_fan_out_too(
+    async def test_bitbucket_dc_and_azure_devops_events_are_broadcast_too(
         self, mock_token_manager, request, provider, payload_fixture, git_org
     ):
         from server.services.automation_event_service import AutomationEventService
@@ -2652,29 +2853,37 @@ class TestForwardEventWithoutClaims:
 
         mock_resolver.assert_awaited_once()
         assert [
-            (call.args[0], call.args[1], call.args[2]['organization']['git_org'])
+            (
+                call.args[0],
+                call.args[1],
+                call.args[2]['organization']['git_org'],
+                call.args[2]['broadcast'],
+            )
             for call in mock_send.call_args_list
         ] == [
-            (provider, self.FIRST_ORG, git_org),
-            (provider, self.SECOND_ORG, git_org),
+            (provider, self.FIRST_ORG, git_org, True),
+            (provider, self.SECOND_ORG, git_org, True),
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('claimed_org', [SECOND_ORG, None])
     async def test_cloud_still_routes_by_claim(
-        self, mock_token_manager, github_org_payload
+        self, mock_token_manager, github_org_payload, claimed_org
     ):
-        """On OpenHands Cloud the reported orgs are not used: only the org
-        that claimed the Git organization receives the event."""
+        """On OpenHands Cloud nothing is broadcast: only the org that claimed
+        the Git organization receives the event, and without one nobody."""
         mock_send, mock_resolver = await self._forward(
             mock_token_manager,
             ProviderType.GITHUB,
             github_org_payload,
             self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
-            claimed_org=self.SECOND_ORG,
+            claimed_org=claimed_org,
         )
 
         mock_resolver.assert_awaited_once()
-        assert [call.args[1] for call in mock_send.call_args_list] == [self.SECOND_ORG]
+        assert self._deliveries(mock_send) == (
+            [(claimed_org, False)] if claimed_org else []
+        )
 
     @staticmethod
     async def _fetch(mock_token_manager, response_body: dict):
@@ -2714,30 +2923,44 @@ class TestForwardEventWithoutClaims:
     }
 
     @pytest.mark.asyncio
-    async def test_self_hosted_asks_which_orgs_have_an_automation(
+    async def test_self_hosted_asks_which_orgs_accept_a_broadcast(
         self, mock_token_manager
     ):
         with SELF_HOSTED:
             metadata, get_call = await self._fetch(
                 mock_token_manager,
-                {**self.GITHUB_METADATA, 'org_ids': [str(self.FIRST_ORG)]},
+                {
+                    **self.GITHUB_METADATA,
+                    'org_ids': [str(self.FIRST_ORG), str(self.SECOND_ORG)],
+                    'broadcast_org_ids': [str(self.FIRST_ORG), 'not-a-uuid'],
+                },
             )
 
         assert get_call.kwargs['params'] == {'include_org_ids': 'true'}
-        assert metadata.org_ids == [self.FIRST_ORG]
+        assert metadata.org_ids == [self.FIRST_ORG, self.SECOND_ORG]
+        assert metadata.broadcast_org_ids == [self.FIRST_ORG]
 
     @pytest.mark.asyncio
-    async def test_an_older_automation_service_reports_no_orgs(
-        self, mock_token_manager
+    @pytest.mark.parametrize(
+        'reported',
+        [
+            {},
+            {'org_ids': None, 'broadcast_org_ids': None},
+            # Automation service 2.5.0.
+            {'org_ids': ['12345678-1234-5678-1234-567812345678']},
+        ],
+    )
+    async def test_an_older_automation_service_reports_no_broadcast_orgs(
+        self, mock_token_manager, reported
     ):
-        """`org_ids` missing or null is "not reported", which is not the same
-        as "no org has an automation"."""
+        """Missing or null is "not reported", which is not the same as "no org
+        accepts a broadcast"."""
         with SELF_HOSTED:
             metadata, _ = await self._fetch(
-                mock_token_manager, {**self.GITHUB_METADATA, 'org_ids': None}
+                mock_token_manager, {**self.GITHUB_METADATA, **reported}
             )
 
-        assert metadata.org_ids is None
+        assert metadata.broadcast_org_ids is None
 
     @pytest.mark.asyncio
     async def test_cloud_does_not_ask_for_the_orgs(self, mock_token_manager):
@@ -2745,3 +2968,4 @@ class TestForwardEventWithoutClaims:
 
         assert get_call.kwargs['params'] is None
         assert metadata.org_ids is None
+        assert metadata.broadcast_org_ids is None
