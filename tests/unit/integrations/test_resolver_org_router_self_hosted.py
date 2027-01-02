@@ -1,8 +1,9 @@
 """Resolver org routing on a self-hosted install, against the test database.
 
-A self-hosted install does not use Git organization claims: a mention goes to
-the person's only organization or, when they belong to several, to the one
-where they last started a conversation in the app.
+On a self-hosted install a Git organization claim is optional: a mention goes
+to the person's only organization or, when they belong to several, to the one
+where they last started a conversation in the app. A claim that exists still
+sends the Git organization's mentions to the claiming organization.
 """
 
 import uuid
@@ -19,6 +20,7 @@ from integrations.resolver_org_router import (
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
     StoredConversationMetadata,
 )
+from server.auth.org_access import OrgNotUsableError
 from storage.org_git_claim import OrgGitClaim
 from storage.org_member import OrgMember
 from storage.role import Role
@@ -136,24 +138,64 @@ async def test_goes_to_the_current_org_before_any_conversation(two_orgs):
     assert await resolve_org_for_user(str(user.id)) == first.id
 
 
-async def test_a_claim_by_another_org_is_ignored(two_orgs, session_maker):
-    """Claims left over from an earlier release no longer route mentions."""
-    user, first, second = two_orgs
-    with session_maker() as session:
-        session.add(
-            OrgGitClaim(
-                org_id=second.id,
-                provider='github',
-                git_organization='acme',
-                claimed_by=user.id,
-                claimed_at=NOW,
-            )
-        )
-        session.commit()
+@pytest.fixture
+def claim(session_maker):
+    """Have an org claim the ``acme`` GitHub organization."""
 
-    assert await resolve_org_for_repo('github', 'acme/repo', str(user.id)) == first.id
-    # Git event forwarding still reads the claim when it has to fall back.
+    def _claim(org, user):
+        with session_maker() as session:
+            session.add(
+                OrgGitClaim(
+                    org_id=org.id,
+                    provider='github',
+                    git_organization='acme',
+                    claimed_by=user.id,
+                    claimed_at=NOW,
+                )
+            )
+            session.commit()
+
+    return _claim
+
+
+async def test_an_existing_claim_still_decides(two_orgs, claim, start_conversation):
+    """A claim made before claims became optional keeps routing the Git
+    organization's mentions to its org, whatever org the user last worked in."""
+    user, first, second = two_orgs
+    claim(second, user)
+    start_conversation(user, first, 'gui', minutes_ago=1)
+
+    assert await resolve_org_for_repo('github', 'acme/repo', str(user.id)) == second.id
+    assert await resolve_org_for_repo('github', 'other/repo', str(user.id)) == first.id
+    # Git event forwarding reads the claim without a user.
     assert await resolve_org_for_repo('github', 'acme/') == second.id
+
+
+async def test_a_claim_by_an_org_the_user_is_not_in_does_not_apply(
+    create_org, create_user, join, claim
+):
+    own = create_org()
+    other = create_org()
+    user = create_user(current_org_id=own.id)
+    join(user, own)
+    claim(other, user)
+
+    assert await resolve_org_for_repo('github', 'acme/repo', str(user.id)) == own.id
+
+
+async def test_a_suspended_claiming_org_stops_the_conversation(two_orgs, claim):
+    """As on OpenHands Cloud: the work is not quietly moved to another org."""
+    user, _, second = two_orgs
+    claim(second, user)
+
+    with (
+        patch(
+            f'{_ROUTER}.assert_org_usable_for_product',
+            side_effect=OrgNotUsableError('Organization is suspended'),
+        ),
+        pytest.raises(OrgNotUsableError),
+    ):
+        await resolve_org_for_repo('github', 'acme/repo', str(user.id))
 
 
 async def test_a_suspended_org_and_an_inactive_membership_are_skipped(

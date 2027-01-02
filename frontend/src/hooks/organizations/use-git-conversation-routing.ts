@@ -11,9 +11,14 @@ function buildOrgId(provider: string, name: string): string {
   return `${provider.toLowerCase()}:${name.toLowerCase()}`;
 }
 
-export function useGitConversationRouting() {
+/**
+ * @param existingClaimsOnly List the Git organizations this organization has
+ * claimed, to disconnect them, instead of the user's Git organizations to
+ * claim. For an install where a claim is optional.
+ */
+export function useGitConversationRouting(existingClaimsOnly = false) {
   const { data: userGitOrgs, isLoading: isLoadingUserOrgs } =
-    useUserGitOrganizations();
+    useUserGitOrganizations({ enabled: !existingClaimsOnly });
   const { data: claims, isLoading: isLoadingClaims } = useGitClaims();
   const { mutate: claimGitOrg } = useClaimGitOrg();
   const { mutate: disconnectGitOrg } = useDisconnectGitOrg();
@@ -26,9 +31,23 @@ export function useGitConversationRouting() {
   >(new Set());
 
   const orgs = React.useMemo<GitOrg[]>(() => {
+    const claimList = Array.isArray(claims) ? claims : [];
+
+    if (existingClaimsOnly) {
+      return claimList.map((claim) => {
+        const id = buildOrgId(claim.provider, claim.git_organization);
+        return {
+          id,
+          claimId: claim.id,
+          provider: claim.provider,
+          name: claim.git_organization,
+          status: pendingDisconnects.has(id) ? "disconnecting" : "claimed",
+        };
+      });
+    }
+
     if (!userGitOrgs) return [];
 
-    const claimList = Array.isArray(claims) ? claims : [];
     const orgNames = Array.isArray(userGitOrgs.organizations)
       ? userGitOrgs.organizations
       : [];
@@ -58,7 +77,13 @@ export function useGitConversationRouting() {
         status,
       };
     });
-  }, [userGitOrgs, claims, pendingClaims, pendingDisconnects]);
+  }, [
+    existingClaimsOnly,
+    userGitOrgs,
+    claims,
+    pendingClaims,
+    pendingDisconnects,
+  ]);
 
   const orgsRef = React.useRef(orgs);
   orgsRef.current = orgs;
@@ -109,7 +134,8 @@ export function useGitConversationRouting() {
     [disconnectGitOrg],
   );
 
-  const isLoading = isLoadingUserOrgs || isLoadingClaims;
+  const isLoading =
+    isLoadingClaims || (!existingClaimsOnly && isLoadingUserOrgs);
 
   return { orgs, claimOrg, disconnectOrg, isLoading };
 }

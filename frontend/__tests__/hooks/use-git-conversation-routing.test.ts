@@ -274,4 +274,48 @@ describe("useGitConversationRouting", () => {
 
     expect(mockDisconnectMutate).not.toHaveBeenCalled();
   });
+
+  it("lists the organization's own claims when only existing claims are shown", () => {
+    // The user's Git organizations are not needed, and the claimed one may
+    // not be among them.
+    setupMocks({
+      userOrgs: undefined,
+      claims: [
+        {
+          id: "claim-1",
+          org_id: "org-1",
+          provider: "bitbucket_data_center",
+          git_organization: "proj",
+          claimed_by: "user-1",
+          claimed_at: "2026-01-01T00:00:00",
+        },
+      ],
+    });
+
+    const { result } = renderHook(() => useGitConversationRouting(true));
+
+    expect(mockUseUserGitOrganizations).toHaveBeenCalledWith({
+      enabled: false,
+    });
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.orgs).toEqual([
+      {
+        id: "bitbucket_data_center:proj",
+        claimId: "claim-1",
+        provider: "bitbucket_data_center",
+        name: "proj",
+        status: "claimed",
+      },
+    ]);
+
+    act(() => {
+      result.current.disconnectOrg("bitbucket_data_center:proj");
+    });
+
+    expect(mockDisconnectMutate).toHaveBeenCalledWith(
+      { claimId: "claim-1" },
+      expect.objectContaining({ onSettled: expect.any(Function) }),
+    );
+    expect(result.current.orgs[0].status).toBe("disconnecting");
+  });
 });
