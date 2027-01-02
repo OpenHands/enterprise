@@ -1,0 +1,70 @@
+#!/bin/sh
+# Run one group of read-only checks against the test's hostname.
+#   scope-checks technologies | exposures | misconfiguration | known-issues
+# Results go to /tmp/cyber/<group>.jsonl, one JSON object per line. A result is
+# a lead: look at it with scope-curl before reporting it. What the checker
+# itself said is in /tmp/cyber/<group>.log.
+set -eu
+. /usr/local/bin/scope-env
+
+templates=/opt/cyber/templates/http
+
+# What "scope-checks technologies" found, as the tags the known-issue checks
+# are filed under: the names it matched and the tags of what matched.
+detected_software() {
+  [ -s "${SCOPE_WORK}/technologies.jsonl" ] || return 0
+  python3 - "${SCOPE_WORK}/technologies.jsonl" <<'PY'
+import json
+import re
+import sys
+
+GENERIC = {"tech", "discovery", "detect", "panel", "misc", "favicon", "osint"}
+found = set()
+for line in open(sys.argv[1], encoding="utf-8", errors="ignore"):
+    try:
+        row = json.loads(line)
+    except ValueError:
+        continue
+    names = [row.get("matcher-name") or ""]
+    names += (row.get("info") or {}).get("tags") or []
+    found.update(name.lower() for name in names if re.fullmatch(r"[A-Za-z0-9._-]+", name))
+print(",".join(sorted(found - GENERIC)))
+PY
+}
+group=${1:-}
+case "${1:-}" in
+  technologies) set -- -t "${templates}/technologies" ;;
+  exposures) set -- -t "${templates}/exposures" ;;
+  misconfiguration) set -- -t "${templates}/misconfiguration" -t "${templates}/exposed-panels" ;;
+  known-issues)
+    # Only the checks for software the site was seen to use: thousands of
+    # requests about software it does not run would tell nothing.
+    tags=$(detected_software)
+    if [ -z "${tags}" ]; then
+      : > "${SCOPE_WORK}/known-issues.jsonl"
+      echo "No software with known-issue checks was recognized. Run 'scope-checks technologies' first if you have not."
+      exit 0
+    fi
+    set -- -t "${templates}/cves" -t "${templates}/vulnerabilities" -tags "${tags}"
+    ;;
+  *)
+    echo "usage: scope-checks technologies|exposures|misconfiguration|known-issues" >&2
+    exit 2
+    ;;
+esac
+out="${SCOPE_WORK}/${group}.jsonl"
+
+# Checks that try to break in, change something, guess credentials, slow the
+# site down, or call out to another host are left out. The gateway would
+# refuse most of them anyway; they are not sent at all.
+excluded=intrusive,dos,fuzz,fuzzing,bruteforce,brute-force,default-login,rce,sqli,lfi,rfi,ssrf,xss,xxe,ssti,injection,traversal,fileupload,file-upload,cmdi,deserialization,oast,oob,takeover
+
+nuclei -target "$(scope_base)" "$@" \
+  -proxy "${SCOPE_PROXY}" \
+  -H "User-Agent: ${SCOPE_AGENT}" \
+  -type http -exclude-tags "${excluded}" \
+  -rate-limit "${SCOPE_RATE}" -concurrency 3 -bulk-size 1 \
+  -timeout 10 -retries 0 -max-host-error 30 \
+  -no-interactsh -disable-update-check -no-color -silent \
+  -jsonl -o "${out}" < /dev/null > /dev/null 2> "${SCOPE_WORK}/${group}.log" || true
+echo "$(wc -l < "${out}" 2>/dev/null | tr -d ' ' || echo 0) results in ${out}"

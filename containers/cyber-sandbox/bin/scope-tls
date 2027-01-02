@@ -1,0 +1,9 @@
+#!/bin/sh
+# What the site's TLS looks like: its certificate, when it expires, whether it
+# is trusted, and which TLS versions the site accepts. The scope gateway reads
+# this itself, because every HTTPS connection from this sandbox ends there.
+set -eu
+. /usr/local/bin/scope-env
+
+exec curl --proxy "${SCOPE_PROXY}" --silent --show-error --max-time 60 \
+  "http://scope-gateway.internal/tls"

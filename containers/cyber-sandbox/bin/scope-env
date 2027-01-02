@@ -1,0 +1,37 @@
+# Sourced by the scope commands. Not a command itself.
+#
+# A security test's sandbox is given three files when the test starts:
+#   proxy-url  the scope gateway, with this test's own credential
+#   scope      the one hostname the test may reach
+#   ca.pem     the gateway's CA, so HTTPS through it can be trusted
+# Without them there is no test, and nothing to run.
+
+scope_dir=/dev/shm/openhands-cyber
+if [ ! -r "${scope_dir}/proxy-url" ] || [ ! -r "${scope_dir}/scope" ]; then
+  echo "This sandbox has no security test." >&2
+  exit 2
+fi
+
+SCOPE_PROXY=$(cat "${scope_dir}/proxy-url")
+SCOPE_HOST=$(cat "${scope_dir}/scope")
+SCOPE_CA="${scope_dir}/ca.pem"
+# Says who is asking, so the owner of the site can recognize the test in their logs.
+SCOPE_AGENT='OpenHands-Cyber/1 (read-only security test requested by the site owner)'
+# The pace the tools keep by themselves. The gateway enforces its own.
+SCOPE_RATE=3
+SCOPE_WORK=/tmp/cyber
+mkdir -p "${SCOPE_WORK}"
+
+# Where the site answers: over HTTPS when it has it, over HTTP otherwise.
+# Looked up once for a test.
+scope_base() {
+  if [ ! -s "${SCOPE_WORK}/base-url" ]; then
+    base="http://${SCOPE_HOST}"
+    if curl --proxy "${SCOPE_PROXY}" --cacert "${SCOPE_CA}" --user-agent "${SCOPE_AGENT}" \
+      --silent --output /dev/null --head --max-time 20 "https://${SCOPE_HOST}/"; then
+      base="https://${SCOPE_HOST}"
+    fi
+    echo "${base}" > "${SCOPE_WORK}/base-url"
+  fi
+  cat "${SCOPE_WORK}/base-url"
+}

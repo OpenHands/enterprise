@@ -7991,7 +7991,7 @@ class TestLiveStatusAppConversationService:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('origin_flavor', 'requested'), [('cyber', 'finance'), (None, 'cyber')]
+        ('origin_flavor', 'requested'), [('finance', 'cyber'), (None, 'cyber')]
     )
     async def test_a_conversation_started_from_another_takes_its_flavor(
         self, origin_flavor, requested
@@ -8010,6 +8010,62 @@ class TestLiveStatusAppConversationService:
 
         # Assert
         assert request.flavor == origin_flavor
+
+    @pytest.mark.asyncio
+    async def test_nothing_can_be_started_from_a_cyber_conversation(self):
+        """A child would run in a security test's sandbox without its own approval."""
+        # Arrange
+        origin = AppConversationInfo(
+            created_by_user_id='test_user_123', sandbox_id='sandbox-1', flavor='cyber'
+        )
+        request = AppConversationStartRequest()
+
+        # Act
+        with pytest.raises(HTTPException) as refused:
+            await self.service._apply_flavor(request, origin)
+
+        # Assert
+        assert refused.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_a_cyber_start_that_names_a_domain_is_decided_by_the_cyber_launch(
+        self,
+    ):
+        # Arrange
+        request = AppConversationStartRequest(flavor='cyber', cyber_domain_id=uuid4())
+        approved = object()
+
+        # Act
+        with patch(
+            'server.cyber.launch.plan_cyber_launch',
+            new_callable=AsyncMock,
+            return_value=approved,
+        ) as plan:
+            result = await self.service._apply_flavor(request, None)
+
+        # Assert
+        assert result is approved
+        plan.assert_awaited_once_with(request, self.mock_user_context)
+
+    @pytest.mark.asyncio
+    async def test_a_conversation_that_exists_cannot_be_given_a_flavor(self):
+        # Arrange: the start names an ordinary conversation of the same user.
+        existing = AppConversationInfo(
+            created_by_user_id='test_user_123', sandbox_id='sandbox-1'
+        )
+        self.mock_app_conversation_info_service.get_app_conversation_info = AsyncMock(
+            return_value=existing
+        )
+        request = AppConversationStartRequest(
+            flavor='finance', conversation_id=existing.id
+        )
+
+        # Act
+        with pytest.raises(HTTPException) as refused:
+            await self.service._apply_flavor(request, None)
+
+        # Assert
+        assert refused.value.status_code == 400
 
     @pytest.mark.asyncio
     async def test_a_requested_flavor_must_be_one_the_user_may_use(self):
@@ -8042,20 +8098,98 @@ class TestLiveStatusAppConversationService:
     ):
         """A flavored start stores the flavor and mirrors it as a tag."""
         # Arrange
-        request = AppConversationStartRequest(flavor='cyber')
+        request = AppConversationStartRequest(flavor='finance')
 
         # Act
-        with patch(
-            'server.flavors.service.require_conversation_flavor',
-            new_callable=AsyncMock,
+        with (
+            patch(
+                'server.flavors.service.require_conversation_flavor',
+                new_callable=AsyncMock,
+            ),
+            # The agent setup has its own tests; the request here is a stand-in.
+            patch(
+                'server.flavors.behavior.apply_flavor_behavior',
+                side_effect=lambda start_request, flavor, **kwargs: start_request,
+            ),
         ):
             saved_info = await self._start_and_get_saved_info(
                 request, mock_conversation_info_class, mock_remote_workspace_class
             )
 
         # Assert
-        assert saved_info.flavor == 'cyber'
-        assert saved_info.tags[FLAVOR_TAG_KEY] == 'cyber'
+        assert saved_info.flavor == 'finance'
+        assert saved_info.tags[FLAVOR_TAG_KEY] == 'finance'
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_sends_the_flavors_agent_setup(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """The server adds a flavor's instructions to what the client asked for."""
+        # Arrange
+        self._arrange_start_app_conversation(
+            uuid4(), mock_conversation_info_class, mock_remote_workspace_class
+        )
+        self.service._build_start_conversation_request_for_user.return_value = (
+            StartConversationRequest(
+                agent=Agent(llm=LLM(model='gpt-4', api_key=SecretStr('test-key'))),
+                workspace={'kind': 'LocalWorkspace', 'working_dir': '/test/workspace'},
+            )
+        )
+        self.service._process_pending_messages = AsyncMock()
+        request = AppConversationStartRequest(flavor='finance')
+
+        # Act
+        with patch(
+            'server.flavors.service.require_conversation_flavor',
+            new_callable=AsyncMock,
+        ):
+            tasks = [
+                task async for task in self.service._start_app_conversation(request)
+            ]
+
+        # Assert
+        assert tasks[-1].status == AppConversationStartTaskStatus.READY
+        posts = {
+            call.args[0]: call.kwargs['json']
+            for call in self.mock_httpx_client.post.await_args_list
+        }
+        posted = posts['http://agent-server:8000/api/conversations']
+        assert (
+            '<FINANCE_AGENT>'
+            in (posted['agent']['agent_context']['system_message_suffix'])
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_flavor_refuses_an_agent_the_server_cannot_instruct(self):
+        """An external (ACP) agent would run without the flavor's setup."""
+        # Arrange
+        self.mock_user.agent_settings = ACPAgentSettings(
+            acp_server='claude-code',
+            agent_context=None,
+        )
+        self.mock_user_context.get_user_id = AsyncMock(return_value='test_user_123')
+        self.mock_user_context.get_user_info = AsyncMock(return_value=self.mock_user)
+        self.service._wait_for_sandbox_start = Mock()
+        request = AppConversationStartRequest(flavor='finance')
+
+        # Act
+        with patch(
+            'server.flavors.service.require_conversation_flavor',
+            new_callable=AsyncMock,
+        ):
+            with pytest.raises(HTTPException) as refused:
+                async for _ in self.service._start_app_conversation(request):
+                    pass
+
+        # Assert
+        assert refused.value.status_code == 400
+        self.service._wait_for_sandbox_start.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_update_app_conversation_without_tags_keeps_existing_tags(self):

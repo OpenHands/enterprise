@@ -21,6 +21,10 @@ async def delete_user_data(session: AsyncSession, user_id: UUID) -> None:
     )
     statements = (
         "UPDATE worklog_entries SET author_id = NULL, details = details - 'api_key_name' WHERE provenance <> 'automation' AND author_id = :uid",
+        'UPDATE cyber_domain SET created_by_user_id = NULL WHERE created_by_user_id = :uid',
+        'UPDATE cyber_authorization SET user_id = NULL WHERE user_id = :uid',
+        'UPDATE cyber_run SET user_id = NULL WHERE user_id = :uid',
+        'UPDATE cyber_fix_run SET user_id = NULL WHERE user_id = :uid',
         'DELETE FROM jira_conversations WHERE jira_user_id IN (SELECT id FROM jira_users WHERE keycloak_user_id = :uid)',
         'DELETE FROM jira_dc_conversations WHERE jira_dc_user_id IN (SELECT id FROM jira_dc_users WHERE keycloak_user_id = :uid)',
         'DELETE FROM linear_conversations WHERE linear_user_id IN (SELECT id FROM linear_users WHERE keycloak_user_id = :uid)',

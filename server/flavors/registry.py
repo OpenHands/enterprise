@@ -16,6 +16,14 @@ class Flavor:
     # False while a flavor's conversations may not be started by an ordinary
     # start request.
     direct_start: bool = True
+    # The folder under ``server/flavors/agents`` whose instructions and skills
+    # the server adds to every conversation of the flavor.
+    agent: str | None = None
+    # Ask the user before the agent writes to a connected system.
+    confirm_connector_writes: bool = False
+    # The server chooses the model of the flavor's conversations, and a
+    # running conversation cannot be switched to another.
+    sets_model: bool = False
 
 
 FLAVORS: Final[dict[str, Flavor]] = {
@@ -23,9 +31,15 @@ FLAVORS: Final[dict[str, Flavor]] = {
     for flavor in (
         Flavor('code', 'ENABLE_FLAVOR_CODE', owns_conversations=False),
         # A security test may only start against a target whose ownership was
-        # verified, through a flow that checks it first. Until that flow
-        # exists, nothing can start a Cyber conversation.
-        Flavor('cyber', 'ENABLE_FLAVOR_CYBER', direct_start=False),
-        Flavor('finance', 'ENABLE_FLAVOR_FINANCE'),
+        # verified. An ordinary start request cannot start a Cyber
+        # conversation; ``server.cyber.launch`` decides each one, and names
+        # its agent.
+        Flavor('cyber', 'ENABLE_FLAVOR_CYBER', direct_start=False, sets_model=True),
+        Flavor(
+            'finance',
+            'ENABLE_FLAVOR_FINANCE',
+            agent='finance',
+            confirm_connector_writes=True,
+        ),
     )
 }

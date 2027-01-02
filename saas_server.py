@@ -61,6 +61,7 @@ from server.routes.audit_events import (  # noqa: E402
 )
 from server.routes.auth import api_router, oauth_router  # noqa: E402
 from server.routes.billing import billing_router  # noqa: E402
+from server.routes.cyber import cyber_router  # noqa: E402
 from server.routes.email import api_router as email_router  # noqa: E402
 from server.routes.feature_flags import (  # noqa: E402
     feature_flag_router,
@@ -283,6 +284,7 @@ base_app.include_router(audit_log_retention_router)  # How long events are kept
 base_app.include_router(org_mcp_servers_router)  # Org-scoped MCP server listings
 base_app.include_router(org_canvas_apps_router)  # Org-approved Agent Canvas Apps
 base_app.include_router(flavors_router)  # Flavors the caller may open
+base_app.include_router(cyber_router)  # Cyber: domains, security tests, findings
 base_app.include_router(service_accounts_router)  # Service account admin
 base_app.include_router(all_hands_router)  # Follow-ups on service account conversations
 base_app.include_router(admin_user_router)

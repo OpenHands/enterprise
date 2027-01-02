@@ -36,6 +36,16 @@ async def enabled_flavors(
 
 async def require_conversation_flavor(flavor_id: str, user_context: Any) -> None:
     """Refuse a conversation start that names a flavor its user may not use."""
+    flavor = await require_flavor_available(flavor_id, user_context)
+    if not flavor.direct_start:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='A conversation in this flavor cannot be started this way.',
+        )
+
+
+async def require_flavor_available(flavor_id: str, user_context: Any) -> Flavor:
+    """The flavor, when it owns conversations and this user may use it."""
     flavor = FLAVORS.get(flavor_id)
     if flavor is None or not flavor.owns_conversations:
         raise HTTPException(
@@ -55,11 +65,7 @@ async def require_conversation_flavor(flavor_id: str, user_context: Any) -> None
             status_code=status.HTTP_403_FORBIDDEN,
             detail='This flavor is not available for this account.',
         )
-    if not flavor.direct_start:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail='A conversation in this flavor cannot be started this way.',
-        )
+    return flavor
 
 
 async def _is_available(

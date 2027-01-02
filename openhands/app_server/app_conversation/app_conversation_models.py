@@ -524,6 +524,21 @@ class AppConversationStartRequest(OpenHandsModel):
             'flavor afterwards.'
         ),
     )
+    cyber_domain_id: UUID | None = Field(
+        default=None,
+        description=(
+            'Cyber only: the verified domain this conversation is a security '
+            'test of. The server checks the verification again before it '
+            'starts anything.'
+        ),
+    )
+    cyber_fix_finding_id: UUID | None = Field(
+        default=None,
+        description=(
+            'Cyber only: the finding this conversation fixes, in the selected '
+            'repository.'
+        ),
+    )
 
     public: bool | None = None
     observability_metadata: ConversationObservabilityMetadata | None = Field(

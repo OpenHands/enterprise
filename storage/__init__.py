@@ -3,6 +3,13 @@ from storage.auth_tokens import AuthTokens
 from storage.billing_session import BillingSession
 from storage.billing_session_type import BillingSessionType
 from storage.conversation_work import ConversationWork
+from storage.cyber import (
+    CyberAuthorization,
+    CyberDomain,
+    CyberFinding,
+    CyberFixRun,
+    CyberRun,
+)
 from storage.daily_sandbox_usage import DailySandboxUsage
 from storage.feedback import ConversationFeedback, Feedback
 from storage.github_app_installation import GithubAppInstallation
@@ -61,6 +68,11 @@ __all__ = [
     'ConversationFeedback',
     'StoredConversationMetadataSaas',
     'ConversationWork',
+    'CyberAuthorization',
+    'CyberDomain',
+    'CyberFinding',
+    'CyberFixRun',
+    'CyberRun',
     'DailySandboxUsage',
     'QuotaIncreaseRequest',
     'Feedback',

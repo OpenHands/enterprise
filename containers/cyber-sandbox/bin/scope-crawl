@@ -1,0 +1,27 @@
+#!/bin/sh
+# Map the pages of the test's hostname. Follows links on that hostname only,
+# three levels deep, slowly, and never fills in a form. It also reads
+# robots.txt and sitemap.xml, and the addresses named in the site's scripts.
+# Writes one URL per line to /tmp/cyber/pages.txt.
+#
+# Standard input is closed for the crawler: it would otherwise wait there
+# for more addresses whenever the command is not run from a terminal.
+set -eu
+. /usr/local/bin/scope-env
+
+out="${SCOPE_WORK}/pages.txt"
+katana -u "$(scope_base)/" \
+  -proxy "${SCOPE_PROXY}" \
+  -H "User-Agent: ${SCOPE_AGENT}" \
+  -field-scope fqdn -js-crawl -known-files all \
+  -depth 3 -concurrency 2 -parallelism 1 -rate-limit "${SCOPE_RATE}" \
+  -timeout 10 -retry 0 -crawl-duration 5m \
+  -extension-filter png,jpg,jpeg,gif,svg,ico,css,woff,woff2,ttf,eot,mp4,webm,pdf,zip \
+  -disable-update-check -silent -no-color \
+  -o "${out}.all" < /dev/null > /dev/null || true
+# The crawler also lists the links it saw to other sites. They are not pages
+# of this test.
+touch "${out}.all"
+grep -E "^https?://${SCOPE_HOST}(:[0-9]+)?(/|\$)" "${out}.all" | sort -u > "${out}" || true
+rm -f "${out}.all"
+echo "$(wc -l < "${out}" | tr -d ' ') pages in ${out}"

@@ -1,0 +1,12 @@
+#!/bin/sh
+# curl through the scope gateway. Use it like curl:
+#   scope-curl -sS -I "https://$(cat /dev/shm/openhands-cyber/scope)/"
+# Redirects are not followed: a redirect to another host is out of scope.
+set -eu
+. /usr/local/bin/scope-env
+
+if [ -r "${SCOPE_CA}" ]; then
+  set -- --cacert "${SCOPE_CA}" "$@"
+fi
+exec curl --proxy "${SCOPE_PROXY}" --user-agent "${SCOPE_AGENT}" \
+  --max-time 30 --max-redirs 0 "$@"

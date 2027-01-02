@@ -1118,8 +1118,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             request.sandbox_id = source_info.sandbox_id
             _inherit_repositories(request, source_info)
 
-        # Refused before anything is allocated: a flavor this user may not use.
-        await self._apply_flavor(request, parent_info or source_info)
+        # Refused before anything is allocated: a flavor this user may not
+        # use, or a security test that may not start.
+        cyber_launch = await self._apply_flavor(request, parent_info or source_info)
 
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
@@ -1150,6 +1151,16 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail='client_tools are not supported for ACP agent launches',
+            )
+        if isinstance(agent_settings, ACPAgentSettings) and request.flavor:
+            # A flavor's instructions, skills and confirmations are given to
+            # the OpenHands agent. An external agent would run without them.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    'This needs the OpenHands agent. Choose it in Settings, '
+                    'then start again.'
+                ),
             )
         if (
             isinstance(agent_settings, ACPAgentSettings)
@@ -1411,6 +1422,23 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     )
                 working_dir = source_working_dir
 
+            # A Cyber conversation is tied to its security test or its fix. A
+            # test's sandbox gets its only way out here: the scope gateway.
+            if cyber_launch is not None:
+                await cyber_launch.bind(
+                    conversation_id=conversation_id,
+                    sandbox=sandbox,
+                    sandbox_service=self.sandbox_service,
+                    workspace=AsyncRemoteWorkspace(
+                        host=agent_server_url,
+                        api_key=sandbox.session_api_key,
+                        working_dir=working_dir,
+                    ),
+                    upload=self._upload_secret_file,
+                    repository=request.selected_repository,
+                    branch=request.selected_branch,
+                )
+
             # A brokered sandbox's lease, bound to its pod, before setup clones
             # the project through the relay (OHE-4328).
             if gitlab_broker_scope is not None:
@@ -1500,6 +1528,18 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                     max_budget_per_run=request.max_budget_per_run,
                 )
             )
+
+            if request.flavor:
+                # Added on the server, after every setting a client can send,
+                # so that no client can leave the flavor's agent setup out.
+                # Imported here like the other enterprise modules this service uses.
+                from server.flavors.behavior import apply_flavor_behavior
+
+                start_conversation_request = apply_flavor_behavior(
+                    start_conversation_request,
+                    request.flavor,
+                    cyber_launch=cyber_launch,
+                )
 
             start_conversation_request = (
                 await customer_gateway_hooks.bind_start_request(
@@ -1724,6 +1764,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
 
         except Exception as exc:
             _logger.exception('Error starting conversation', stack_info=True)
+            if cyber_launch is not None:
+                # A security test whose conversation did not start is over.
+                await cyber_launch.fail()
             task.status = AppConversationStartTaskStatus.ERROR
             task._startup_error = exc
             task.detail = redact_text_secrets(
@@ -3102,23 +3145,49 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         self,
         request: AppConversationStartRequest,
         origin: AppConversationInfo | None,
-    ) -> None:
+    ) -> Any:
         """Settle the conversation's flavor before anything is allocated.
 
         A conversation started from another one (as its child, or in its
         sandbox) belongs to that conversation's flavor, whatever the request
         says. Otherwise a requested flavor must be one this user may use.
-        """
-        if origin is not None:
-            request.flavor = origin.flavor
-            return
-        if request.flavor is None:
-            return
 
+        Returns the approved Cyber launch when the start is one: a security
+        test of a verified domain, or a fix of a finding. Nothing can be
+        started from a Cyber conversation.
+        """
         # Imported here like the other enterprise modules this service uses.
+        from server.cyber.launch import CYBER_FLAVOR, plan_cyber_launch
         from server.flavors.service import require_conversation_flavor
 
+        if origin is not None:
+            if origin.flavor == CYBER_FLAVOR:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail='Nothing can be started from a Cyber conversation.',
+                )
+            request.flavor = origin.flavor
+            return None
+        if request.flavor is None:
+            return None
+        # A flavor is given at creation. A start that names a conversation
+        # which already exists restarts that one, and cannot give it a flavor.
+        if request.conversation_id is not None and (
+            await self.app_conversation_info_service.get_app_conversation_info(
+                request.conversation_id
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail='A conversation that already exists cannot be given a flavor.',
+            )
+        if request.flavor == CYBER_FLAVOR and (
+            request.cyber_domain_id or request.cyber_fix_finding_id
+        ):
+            return await plan_cyber_launch(request, self.user_context)
+
         await require_conversation_flavor(request.flavor, self.user_context)
+        return None
 
     def _apply_default_trigger(self, request: AppConversationStartRequest) -> None:
         """Default the trigger when the caller did not supply one.

@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.app_server.app_conversation.app_conversation_models import (
+    FLAVOR_TAG_KEY,
     AppConversationInfo,
     AppConversationSortOrder,
     ConversationTrigger,
@@ -1682,6 +1683,28 @@ class TestFlavor:
         assert stored is not None
         assert stored.flavor == 'cyber'
         assert stored.title == 'Rebuilt'
+
+    @pytest.mark.asyncio
+    async def test_a_kept_flavor_keeps_its_tag(
+        self,
+        service: SQLAppConversationInfoService,
+    ):
+        """A later save that dropped the flavor's tag does not leave the two apart."""
+        # Arrange
+        conversation = self._conversation('Budget review', flavor='finance').model_copy(
+            update={'tags': {FLAVOR_TAG_KEY: 'finance'}}
+        )
+        await service.save_app_conversation_info(conversation)
+
+        # Act
+        await service.save_app_conversation_info(
+            conversation.model_copy(update={'flavor': None, 'tags': {'team': 'ops'}})
+        )
+
+        # Assert
+        stored = await service.get_app_conversation_info(conversation.id)
+        assert stored is not None
+        assert stored.tags == {'team': 'ops', FLAVOR_TAG_KEY: 'finance'}
 
     @pytest.mark.asyncio
     async def test_flavor_is_recorded_when_the_start_saves_after_a_bare_row(
