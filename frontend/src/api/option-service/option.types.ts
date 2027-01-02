@@ -201,6 +201,9 @@ export interface WebClientConfig {
   user_provisioning_enabled?: boolean;
   /** Mirrors REQUIRE_VERIFIED_EMAILS: unverified users are restricted only when true. */
   require_verified_emails?: boolean;
+  /** Extra paths the Agent Canvas deployment is served at, such as "/code".
+   *  Absent or empty ⇒ none. */
+  agent_canvas_extra_mounts?: string[];
   acp_providers?: ACPProviderConfig[];
   /** Jira DC host when DC OAuth is configured; used to pre-fill + lock the
    *  configure form's host field. Null/absent in email-match mode. */

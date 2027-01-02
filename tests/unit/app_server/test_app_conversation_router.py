@@ -3433,3 +3433,61 @@ class TestFinalizeSandboxDelete:
             conversation_id=conv.hex,
             workspace_path='/home/openhands/workspace/' + conv.hex,
         )
+
+
+class TestFlavorListFilter:
+    """The list endpoints leave flavored conversations out unless one flavor is asked for."""
+
+    async def test_search_lists_only_unflavored_conversations_by_default(self):
+        # Arrange
+        mock_service = _make_mock_service()
+
+        # Act
+        await search_app_conversations(app_conversation_service=mock_service)
+
+        # Assert
+        call_kwargs = mock_service.search_app_conversations.call_args[1]
+        assert call_kwargs.get('flavor__isnull') is True
+        assert call_kwargs.get('flavor__eq') is None
+
+    async def test_search_lists_one_flavor_when_asked(self):
+        # Arrange
+        mock_service = _make_mock_service()
+
+        # Act
+        await search_app_conversations(
+            flavor__eq='cyber',
+            app_conversation_service=mock_service,
+        )
+
+        # Assert
+        call_kwargs = mock_service.search_app_conversations.call_args[1]
+        assert call_kwargs.get('flavor__eq') == 'cyber'
+        assert call_kwargs.get('flavor__isnull') is None
+
+    async def test_count_covers_only_unflavored_conversations_by_default(self):
+        # Arrange
+        mock_service = _make_mock_service(count_return=3)
+
+        # Act
+        await count_app_conversations(app_conversation_service=mock_service)
+
+        # Assert
+        call_kwargs = mock_service.count_app_conversations.call_args[1]
+        assert call_kwargs.get('flavor__isnull') is True
+        assert call_kwargs.get('flavor__eq') is None
+
+    async def test_count_covers_one_flavor_when_asked(self):
+        # Arrange
+        mock_service = _make_mock_service(count_return=3)
+
+        # Act
+        await count_app_conversations(
+            flavor__eq='finance',
+            app_conversation_service=mock_service,
+        )
+
+        # Assert
+        call_kwargs = mock_service.count_app_conversations.call_args[1]
+        assert call_kwargs.get('flavor__eq') == 'finance'
+        assert call_kwargs.get('flavor__isnull') is None

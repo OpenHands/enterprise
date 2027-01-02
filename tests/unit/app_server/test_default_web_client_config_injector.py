@@ -1152,6 +1152,60 @@ class TestUserProvisioningEnabled:
         assert config.user_provisioning_enabled is route_registered
 
 
+class TestAgentCanvasExtraMounts:
+    """Tests for agent_canvas_extra_mounts in the web client config."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'configured, expected',
+        [
+            pytest.param((), [], id='none configured'),
+            pytest.param(('/code', '/cyber'), ['/code', '/cyber'], id='two mounts'),
+        ],
+    )
+    async def test_lists_the_extra_paths_agent_canvas_is_served_at(
+        self, configured, expected
+    ):
+        """The config mirrors the deployment's extra Agent Canvas paths."""
+        # Arrange
+        from openhands.app_server.types import AppMode
+        from openhands.app_server.web_client import (
+            default_web_client_config_injector as mod,
+        )
+
+        class _FakeFeatureFlagService:
+            async def resolve(self, key, default=None):
+                return False
+
+            async def is_switched_on(self, key):
+                return False
+
+            async def get_global_flags(self):
+                return {}
+
+        class _FakeGlobalConfig:
+            app_mode = AppMode.SAAS
+
+        with (
+            patch(
+                'server.services.feature_flag_service.feature_flag_service',
+                _FakeFeatureFlagService(),
+            ),
+            patch('server.constants.AGENT_CANVAS_EXTRA_MOUNTS', configured),
+            patch(
+                'openhands.app_server.config.get_global_config',
+                return_value=_FakeGlobalConfig(),
+            ),
+        ):
+            injector = mod.DefaultWebClientConfigInjector()
+
+            # Act
+            config = await injector.get_web_client_config()
+
+        # Assert
+        assert config.agent_canvas_extra_mounts == expected
+
+
 class TestRequireVerifiedEmails:
     """Tests for require_verified_emails in the web client config."""
 

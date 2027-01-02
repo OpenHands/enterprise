@@ -270,6 +270,28 @@ class FeatureFlagService:
             flag, rules = await self._load(key)
         return _org_allowlisted(flag, rules, org_id)
 
+    async def is_invited(
+        self,
+        key: str,
+        user_id: str | None = None,
+        org_id: str | None = None,
+        email: str | None = None,
+    ) -> bool:
+        """Invite-only evaluation of ``key`` for the given context.
+
+        Stricter than ``is_enabled``: the flag's switch must be on AND an
+        INCLUDE rule must grant this context. A switched-on flag with no
+        INCLUDE rule admits nobody, so turning the switch on never opens a
+        beta to everyone. An EXCLUDE rule that matches wins. There is no
+        env-var fallback: without a database row the flag is off.
+        """
+        flag, rules = await self._load(key)
+        if flag is None or not flag.enabled:
+            return False
+        if not any(r.effect == FeatureFlagRuleEffect.INCLUDE.value for r in rules):
+            return False
+        return await self.is_enabled(key, user_id=user_id, org_id=org_id, email=email)
+
     async def allowlisted_org_ids(self, key: str) -> set[str]:
         """Every org ``is_org_allowlisted`` admits for ``key``, read uncached.
 

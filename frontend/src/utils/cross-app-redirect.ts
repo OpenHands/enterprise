@@ -1,4 +1,5 @@
 import type { NavigateFunction, NavigateOptions } from "react-router";
+import { getAgentCanvasExtraMountsFromQueryClient } from "./query-client-getters";
 
 // These paths belong to another service or a server-rendered page, not the SPA.
 const CROSS_APP_PATH_PREFIXES = [
@@ -15,7 +16,11 @@ export function isCrossAppPath(destination: string): boolean {
 
   try {
     const { pathname } = new URL(destination, window.location.origin);
-    return CROSS_APP_PATH_PREFIXES.some(
+    // The server also lists any extra paths Agent Canvas is served at.
+    return [
+      ...CROSS_APP_PATH_PREFIXES,
+      ...getAgentCanvasExtraMountsFromQueryClient(),
+    ].some(
       (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
     );
   } catch {

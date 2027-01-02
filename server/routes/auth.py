@@ -64,7 +64,11 @@ from server.auth.user.user_authorizer import (
     UserAuthorizer,
     depends_user_authorizer,
 )
-from server.constants import DEPLOYMENT_MODE, IS_FEATURE_ENV
+from server.constants import (
+    AGENT_CANVAS_EXTRA_MOUNTS,
+    DEPLOYMENT_MODE,
+    IS_FEATURE_ENV,
+)
 from server.licensing.limits import UserLimitReachedError
 from server.services.audit_service import (
     AUTH_LOGIN_SUCCEEDED,
@@ -1019,11 +1023,14 @@ def _is_cross_app_relative_path(value: str) -> bool:
     if not value.startswith('/') or value.startswith('//'):
         return False
     parsed = urlparse(value)
-    return parsed.path in (
-        '/automations',
-        '/canvas',
-        '/external-mcp',
-    ) or parsed.path.startswith(('/automations/', '/canvas/', '/external-mcp/'))
+    # Agent Canvas can be served at extra paths besides /canvas; none unless
+    # the deployment configures them.
+    cross_app_paths = ('/automations', '/canvas', '/external-mcp') + tuple(
+        AGENT_CANVAS_EXTRA_MOUNTS
+    )
+    return parsed.path in cross_app_paths or parsed.path.startswith(
+        tuple(f'{path}/' for path in cross_app_paths)
+    )
 
 
 def _merge_login_wrapper_query(inner_destination: str, outer_query: str) -> str:

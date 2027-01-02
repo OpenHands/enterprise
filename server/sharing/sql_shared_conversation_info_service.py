@@ -170,6 +170,9 @@ class SQLSharedConversationInfoService(SharedConversationInfoService):
             .where(
                 StoredConversationMetadata.conversation_version == 'V1',
                 StoredConversationMetadata.deleted_at.is_(None),
+                # A flavored conversation (security findings, financial data)
+                # is never readable through sharing, whatever its other fields.
+                StoredConversationMetadata.flavor.is_(None),
             )
         )
         is_public = StoredConversationMetadata.public == True  # noqa: E712

@@ -433,6 +433,17 @@ def _for_caller(
     return conversation.model_copy(update={'session_api_key': None})
 
 
+def _flavor_filter(flavor__eq: str | None) -> dict[str, Any]:
+    """The flavor filter of a list request.
+
+    A flavored conversation belongs to its flavor's own list, so a request
+    that names no flavor gets only the conversations that have none.
+    """
+    if flavor__eq is None:
+        return {'flavor__eq': None, 'flavor__isnull': True}
+    return {'flavor__eq': flavor__eq, 'flavor__isnull': None}
+
+
 @router.get('/search')
 async def search_app_conversations(
     title__contains: Annotated[
@@ -462,6 +473,15 @@ async def search_app_conversations(
     tags__contains: Annotated[
         list[str] | None,
         Query(title='Filter by tags as repeatable key=value items; all must match'),
+    ] = None,
+    flavor__eq: Annotated[
+        str | None,
+        Query(
+            title=(
+                'List the conversations of this flavor. Without it, only '
+                'conversations that have no flavor are listed.'
+            )
+        ),
     ] = None,
     page_id: Annotated[
         str | None,
@@ -495,6 +515,7 @@ async def search_app_conversations(
         updated_at__lt=updated_at__lt,
         sandbox_id__eq=sandbox_id__eq,
         tags__contains=_parse_tag_filters(tags__contains),
+        **_flavor_filter(flavor__eq),
         page_id=page_id,
         limit=limit,
         include_sub_conversations=include_sub_conversations,
@@ -533,6 +554,15 @@ async def count_app_conversations(
         list[str] | None,
         Query(title='Filter by tags as repeatable key=value items; all must match'),
     ] = None,
+    flavor__eq: Annotated[
+        str | None,
+        Query(
+            title=(
+                'List the conversations of this flavor. Without it, only '
+                'conversations that have no flavor are listed.'
+            )
+        ),
+    ] = None,
     app_conversation_service: AppConversationService = (
         app_conversation_service_dependency
     ),
@@ -546,6 +576,7 @@ async def count_app_conversations(
         updated_at__lt=updated_at__lt,
         sandbox_id__eq=sandbox_id__eq,
         tags__contains=_parse_tag_filters(tags__contains),
+        **_flavor_filter(flavor__eq),
     )
 
 

@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.app_server.app_conversation.app_conversation_models import (
+    FLAVOR_TAG_KEY,
     ConversationTrigger,
 )
 from openhands.app_server.app_conversation.sql_app_conversation_info_service import (
@@ -289,3 +290,45 @@ async def test_full_tag_roundtrip_with_automation_context(async_session, service
     assert result2.tags['custom_key'] == 'custom_value'
     # Original tags should still be present
     assert result2.tags['automation_id'] == 'auto-abc'
+
+
+# ---------------------------------------------------------------------------
+# Flavor Tag Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ('existing', 'incoming', 'flavor', 'expected'),
+    [
+        pytest.param(
+            {FLAVOR_TAG_KEY: 'cyber'},
+            {FLAVOR_TAG_KEY: 'finance', 'team': 'platform'},
+            'cyber',
+            {FLAVOR_TAG_KEY: 'cyber', 'team': 'platform'},
+            id='a sandbox cannot change the flavor tag',
+        ),
+        pytest.param(
+            {},
+            {FLAVOR_TAG_KEY: 'cyber', 'team': 'platform'},
+            None,
+            {'team': 'platform'},
+            id='a sandbox cannot add a flavor tag',
+        ),
+        pytest.param(
+            {FLAVOR_TAG_KEY: 'vanilla'},
+            {FLAVOR_TAG_KEY: 'cyber'},
+            None,
+            {FLAVOR_TAG_KEY: 'vanilla'},
+            id="an older conversation's own tag under that key is left alone",
+        ),
+    ],
+)
+def test_merge_conversation_tags_protects_the_flavor_tag(
+    existing, incoming, flavor, expected
+):
+    """The flavor tag mirrors the server-set flavor; an update from the sandbox cannot set it."""
+    # Act
+    merged = merge_conversation_tags(existing, incoming, flavor=flavor)
+
+    # Assert
+    assert merged == expected

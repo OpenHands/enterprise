@@ -83,6 +83,9 @@ CLIENT_TOOL_RESERVED_NAMES = frozenset(
 # tag-key rule forbids underscores, hence the squashed keys.
 AGENT_PROFILE_ID_TAG_KEY = 'agentprofileid'
 AGENT_PROFILE_REVISION_TAG_KEY = 'agentprofilerevision'
+# Mirrors ``AppConversationInfo.flavor`` so a flavored conversation is visibly
+# tagged. The field, not this tag, decides where a conversation is listed.
+FLAVOR_TAG_KEY = 'openhandsflavor'
 
 # Tag keys the app server manages itself. Callers can read them but must not set
 # or delete them through the public API.
@@ -92,6 +95,7 @@ RESERVED_TAG_KEYS = frozenset(
         ARCHIVE_WORKSPACE_PATH_TAG_KEY,
         AGENT_PROFILE_ID_TAG_KEY,
         AGENT_PROFILE_REVISION_TAG_KEY,
+        FLAVOR_TAG_KEY,
     }
 )
 
@@ -228,6 +232,10 @@ class AppConversationInfo(BaseModel):
     additional_repositories: list[AdditionalRepository] = Field(default_factory=list)
     llm_model: str | None = None
     agent_kind: str = 'openhands'
+    # The domain flavor this conversation belongs to (for example 'cyber'), or
+    # None for an ordinary conversation. The server sets it when the
+    # conversation starts; nothing can change it afterwards.
+    flavor: str | None = None
 
     metrics: MetricsSnapshot | None = None
 
@@ -505,6 +513,17 @@ class AppConversationStartRequest(OpenHandsModel):
         ),
     )
     agent_type: AgentType = Field(default=AgentType.DEFAULT)
+    flavor: str | None = Field(
+        default=None,
+        max_length=32,
+        description=(
+            'The domain flavor to start the conversation in, such as "cyber" or '
+            '"finance". Refused unless that flavor is turned on for the caller. '
+            'A conversation started from another one always gets that '
+            "conversation's flavor instead, and a conversation never changes "
+            'flavor afterwards.'
+        ),
+    )
 
     public: bool | None = None
     observability_metadata: ConversationObservabilityMetadata | None = Field(

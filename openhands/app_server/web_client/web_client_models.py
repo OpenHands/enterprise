@@ -232,6 +232,10 @@ class WebClientConfig(DiscriminatedUnionMixin):
     # Mirrors REQUIRE_VERIFIED_EMAILS: only then does the server block
     # unverified users, so the UI should only restrict them in that case.
     require_verified_emails: bool = False
+    # Extra paths the Agent Canvas deployment is served at, such as ``/code``.
+    # The main front end loads a return to one of them as a full page instead
+    # of looking for a route of its own. Empty unless the deployment sets them.
+    agent_canvas_extra_mounts: list[str] = Field(default_factory=list)
     acp_providers: list[ACPProviderConfig] = Field(default_factory=list)
     # Hostname of the Jira Data Center server when DC OAuth is configured, so the
     # configure form can pre-fill and lock the host field (the OAuth callback only

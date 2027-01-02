@@ -154,6 +154,26 @@ class TestSharedConversationInfoService:
         assert result.created_by_user_id is None
 
     @pytest.mark.asyncio
+    async def test_get_shared_conversation_info_returns_none_for_flavored_conversation(
+        self,
+        shared_conversation_info_service,
+        app_conversation_service,
+        sample_conversation_info,
+    ):
+        """A flavored conversation is never readable through sharing, even if public."""
+        # Arrange
+        flavored = sample_conversation_info.model_copy(update={'flavor': 'cyber'})
+        await app_conversation_service.save_app_conversation_info(flavored)
+
+        # Act
+        result = await shared_conversation_info_service.get_shared_conversation_info(
+            flavored.id
+        )
+
+        # Assert
+        assert result is None
+
+    @pytest.mark.asyncio
     async def test_get_shared_conversation_info_returns_none_for_deleted_conversation(
         self,
         shared_conversation_info_service,
