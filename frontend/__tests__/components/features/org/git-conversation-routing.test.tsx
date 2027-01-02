@@ -100,4 +100,55 @@ describe("GitConversationRouting", () => {
       expect.objectContaining({ onSettled: expect.any(Function) }),
     );
   });
+
+  describe("where a claim is optional", () => {
+    it("should list only the Git organizations already claimed and say what disconnecting does", () => {
+      renderWithProviders(<GitConversationRouting existingClaimsOnly />);
+
+      expect(screen.getByTestId("org-row-github:openhands")).toHaveTextContent(
+        "GitHub/OpenHands",
+      );
+      expect(
+        screen.queryByTestId("org-row-github:acmeco"),
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId("git-conversation-routing")).toHaveTextContent(
+        "ORG$GIT_CONVERSATION_ROUTING_EXISTING_CLAIMS_DESCRIPTION",
+      );
+    });
+
+    it("should ask before disconnecting, because the claim cannot be made again here", async () => {
+      renderWithProviders(<GitConversationRouting existingClaimsOnly />);
+      const user = userEvent.setup();
+
+      await user.click(screen.getByTestId("claim-button-github:openhands"));
+
+      expect(
+        screen.getByTestId("disconnect-git-org-confirmation"),
+      ).toHaveTextContent("ORG$GIT_CLAIM_DISCONNECT_CONFIRMATION");
+      expect(mockDisconnectMutate).not.toHaveBeenCalled();
+
+      await user.click(screen.getByTestId("confirm-button"));
+
+      expect(mockDisconnectMutate).toHaveBeenCalledWith(
+        { claimId: "claim-1" },
+        expect.objectContaining({ onSettled: expect.any(Function) }),
+      );
+      expect(
+        screen.queryByTestId("disconnect-git-org-confirmation"),
+      ).not.toBeInTheDocument();
+    });
+
+    it("should keep the claim when the confirmation is cancelled", async () => {
+      renderWithProviders(<GitConversationRouting existingClaimsOnly />);
+      const user = userEvent.setup();
+
+      await user.click(screen.getByTestId("claim-button-github:openhands"));
+      await user.click(screen.getByTestId("cancel-button"));
+
+      expect(mockDisconnectMutate).not.toHaveBeenCalled();
+      expect(
+        screen.queryByTestId("disconnect-git-org-confirmation"),
+      ).not.toBeInTheDocument();
+    });
+  });
 });

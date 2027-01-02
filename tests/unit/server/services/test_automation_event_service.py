@@ -2380,7 +2380,8 @@ SELF_HOSTED = patch('integrations.resolver_org_router.DEPLOYMENT_MODE', 'self_ho
 
 class TestForwardEventWithoutClaims:
     """A self-hosted install sends a Git event to every org with an automation
-    on the source instead of the org that claimed the Git organization."""
+    on the source, unless an org claimed the Git organization: then only that
+    org receives it, as before claims became optional."""
 
     FIRST_ORG = uuid.UUID('12345678-1234-5678-1234-567812345678')
     SECOND_ORG = uuid.UUID('87654321-4321-8765-4321-876543218765')
@@ -2411,6 +2412,7 @@ class TestForwardEventWithoutClaims:
         metadata,
         *,
         claimed_org=None,
+        claim_error=None,
         send_side_effect=None,
         unusable_orgs=(),
     ):
@@ -2437,6 +2439,7 @@ class TestForwardEventWithoutClaims:
                 'server.services.automation_event_service.resolve_org_for_repo',
                 new_callable=AsyncMock,
                 return_value=claimed_org,
+                side_effect=claim_error,
             ) as mock_resolver,
             patch(
                 'server.services.automation_event_service.'
@@ -2468,8 +2471,7 @@ class TestForwardEventWithoutClaims:
         GIVEN: A self-hosted install where two orgs have a GitHub automation
                and nobody claimed the Git organization
         WHEN: A GitHub event is forwarded
-        THEN: Both orgs receive it, each under its own org id, and the claim
-              is not looked up
+        THEN: Both orgs receive it, each under its own org id
         """
         with SELF_HOSTED:
             mock_send, mock_resolver = await self._forward(
@@ -2479,7 +2481,9 @@ class TestForwardEventWithoutClaims:
                 self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
             )
 
-        mock_resolver.assert_not_awaited()
+        mock_resolver.assert_awaited_once_with(
+            provider='github', full_repo_name='test-org/'
+        )
         assert [call.args[1] for call in mock_send.call_args_list] == [
             self.FIRST_ORG,
             self.SECOND_ORG,
@@ -2495,40 +2499,55 @@ class TestForwardEventWithoutClaims:
         ]
 
     @pytest.mark.asyncio
-    async def test_an_existing_claim_does_not_keep_the_event_from_other_orgs(
-        self, mock_token_manager, github_org_payload
+    @pytest.mark.parametrize('claimer_has_automation', [True, False])
+    async def test_an_existing_claim_keeps_the_event_to_its_org(
+        self, mock_token_manager, github_org_payload, claimer_has_automation
     ):
-        """An install upgraded with a claim in place: the claiming org and any
-        other org with an automation both receive the event."""
+        """An install upgraded with a claim in place: the claiming org alone
+        receives the event, so another org's automation does not start running
+        on the claimed Git organization's repositories."""
+        claimer = self.FIRST_ORG if claimer_has_automation else uuid.uuid4()
         with SELF_HOSTED:
             mock_send, _ = await self._forward(
                 mock_token_manager,
                 ProviderType.GITHUB,
                 github_org_payload,
                 self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
-                claimed_org=self.FIRST_ORG,
+                claimed_org=claimer,
             )
 
-        assert [call.args[1] for call in mock_send.call_args_list] == [
-            self.FIRST_ORG,
-            self.SECOND_ORG,
-        ]
+        assert [call.args[1] for call in mock_send.call_args_list] == [claimer]
+
+    @pytest.mark.asyncio
+    async def test_a_suspended_claiming_org_does_not_release_the_event_to_others(
+        self, mock_token_manager, github_org_payload
+    ):
+        from server.auth.org_access import OrgNotUsableError
+
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
+                claim_error=OrgNotUsableError('Organization is suspended'),
+            )
+
+        mock_send.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_nothing_is_sent_when_no_org_has_an_automation(
         self, mock_token_manager, github_org_payload
     ):
         with SELF_HOSTED:
-            mock_send, mock_resolver = await self._forward(
+            mock_send, _ = await self._forward(
                 mock_token_manager,
                 ProviderType.GITHUB,
                 github_org_payload,
                 self._metadata([]),
-                claimed_org=self.FIRST_ORG,
             )
 
         mock_send.assert_not_awaited()
-        mock_resolver.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('unknown', ['no_metadata', 'no_org_ids'])
@@ -2547,9 +2566,24 @@ class TestForwardEventWithoutClaims:
                 claimed_org=self.FIRST_ORG,
             )
 
-        mock_resolver.assert_awaited_once()
+        mock_resolver.assert_awaited()
         mock_send.assert_awaited_once()
         assert mock_send.call_args.args[1] == self.FIRST_ORG
+
+    @pytest.mark.asyncio
+    async def test_unclaimed_event_is_routed_as_before_when_the_orgs_are_not_reported(
+        self, mock_token_manager, github_org_payload
+    ):
+        """No claim and no org list: the event is dropped, as it was before."""
+        with SELF_HOSTED:
+            mock_send, _ = await self._forward(
+                mock_token_manager,
+                ProviderType.GITHUB,
+                github_org_payload,
+                self._metadata(None),
+            )
+
+        mock_send.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_suspended_org_does_not_receive_the_event(
@@ -2616,7 +2650,7 @@ class TestForwardEventWithoutClaims:
                 self._metadata([self.FIRST_ORG, self.SECOND_ORG]),
             )
 
-        mock_resolver.assert_not_awaited()
+        mock_resolver.assert_awaited_once()
         assert [
             (call.args[0], call.args[1], call.args[2]['organization']['git_org'])
             for call in mock_send.call_args_list

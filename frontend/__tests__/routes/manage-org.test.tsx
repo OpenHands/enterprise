@@ -791,8 +791,7 @@ describe("Manage Org Route", () => {
       ).toBeInTheDocument();
     });
 
-    it("should hide the section on a self-hosted install, which does not route by claim", async () => {
-      // Arrange
+    const seedSelfHostedInstall = () =>
       vi.spyOn(OptionService, "getConfig").mockResolvedValue(
         createMockWebClientConfig({
           app_mode: "saas",
@@ -803,15 +802,49 @@ describe("Manage Org Route", () => {
         }),
       );
 
+    it("should hide the section on a self-hosted install, where a claim is optional, when the org holds none", async () => {
+      // Arrange
+      seedSelfHostedInstall();
+      const getGitClaimsSpy = vi
+        .spyOn(organizationService, "getGitClaims")
+        .mockResolvedValue([]);
+
       // Act
       renderManageOrg();
       await screen.findByTestId("manage-org-screen");
 
       // Assert
       await screen.findByTestId("delete-org-bar");
+      await waitFor(() => expect(getGitClaimsSpy).toHaveBeenCalled());
       expect(
         screen.queryByTestId("git-conversation-routing"),
       ).not.toBeInTheDocument();
+    });
+
+    it("should show a self-hosted org the claims it already holds, to disconnect them", async () => {
+      // Arrange
+      seedSelfHostedInstall();
+      vi.spyOn(organizationService, "getGitClaims").mockResolvedValue([
+        {
+          id: "claim-1",
+          org_id: "1",
+          provider: "github",
+          git_organization: "acme",
+          claimed_by: "1",
+          claimed_at: "2026-01-01T00:00:00",
+        },
+      ]);
+
+      // Act
+      renderManageOrg();
+
+      // Assert
+      const section = await screen.findByTestId("git-conversation-routing");
+      expect(
+        await within(section).findByTestId("org-row-github:acme"),
+      ).toBeInTheDocument();
+      // Nothing new can be claimed: only the held claim is listed.
+      expect(within(section).getAllByTestId(/^org-row-/)).toHaveLength(1);
     });
   });
 });

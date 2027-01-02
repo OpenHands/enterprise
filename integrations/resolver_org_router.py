@@ -5,8 +5,10 @@ This module provides a reusable utility for routing resolver conversations
 workspace.
 
 On OpenHands Cloud the workspace is the one that claimed the repository's Git
-organization. A self-hosted install is one company, so claims are not used
+organization. A self-hosted install is one company, so nobody has to claim
 there: the conversation goes to the organization the person last worked in.
+A claim that already exists still decides, so an upgrade changes nothing for
+an install that uses them.
 """
 
 from uuid import UUID
@@ -37,12 +39,15 @@ _STARTED_IN_APP_TRIGGERS = (
 )
 
 
-def uses_git_org_claims() -> bool:
-    """Whether Git organization claims decide where mentions and Git events go.
+def git_org_claims_required() -> bool:
+    """Whether a Git organization must be claimed for its mentions and Git
+    events to reach a team organization.
 
     Claims keep a company's repositories apart from personal workspaces on
-    OpenHands Cloud. A self-hosted install is one company, so they are not
-    used there.
+    OpenHands Cloud. A self-hosted install is one company, so a claim is
+    optional there: one that exists is still honored, and without one the
+    work goes to the user's own organization (mentions) or to every
+    organization with a matching automation (Git events).
     """
     return DEPLOYMENT_MODE != 'self_hosted'
 
@@ -92,7 +97,7 @@ async def resolve_org_for_user(keycloak_user_id: str) -> UUID | None:
 
     Returns None on OpenHands Cloud, where the caller's own default applies.
     """
-    if uses_git_org_claims():
+    if git_org_claims_required():
         return None
 
     try:
@@ -132,7 +137,7 @@ async def org_note_for_reply(keycloak_user_id: str, org_id: UUID | None) -> str:
     the user belongs to several organizations on a self-hosted install, where
     nothing else tells them which one was picked. Empty otherwise.
     """
-    if org_id is None or uses_git_org_claims():
+    if org_id is None or git_org_claims_required():
         return ''
 
     try:
@@ -160,10 +165,9 @@ async def resolve_org_for_repo(
     claiming org's ID. When keycloak_user_id is provided, also verifies the user
     is a member of that org.
 
-    A self-hosted install does not use claims for a user's conversation; see
-    resolve_org_for_user. Without a user the claim is still read: Git event
-    forwarding falls back to it when the automation service does not report
-    which orgs have automations.
+    On a self-hosted install a claim is optional. When there is none for the
+    repo, or the user is not a member of the claiming org, the user's own
+    organization is returned; see resolve_org_for_user.
 
     Raises:
         OrgNotUsableError: If the claimed org (or the user's membership) is
@@ -178,11 +182,25 @@ async def resolve_org_for_repo(
 
     Returns:
         The org_id if the repo's org is claimed (and user is a member when
-        keycloak_user_id is provided), else None
+        keycloak_user_id is provided). Otherwise the user's own organization
+        on a self-hosted install, else None
     """
-    if keycloak_user_id is not None and not uses_git_org_claims():
+    org_id = await _resolve_claimed_org(provider, full_repo_name, keycloak_user_id)
+    if org_id is None and keycloak_user_id is not None:
+        # None on OpenHands Cloud, where the caller's own default applies.
         return await resolve_org_for_user(keycloak_user_id)
+    return org_id
 
+
+async def _resolve_claimed_org(
+    provider: str,
+    full_repo_name: str,
+    keycloak_user_id: str | None,
+) -> UUID | None:
+    """The org that claimed the repo's git organization, if the user may use it.
+
+    Raises OrgNotUsableError for a suspended org or membership.
+    """
     git_org = full_repo_name.split('/')[0].lower()
 
     try:

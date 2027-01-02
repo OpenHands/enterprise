@@ -16,6 +16,7 @@ import { SettingsDropdownInput } from "#/components/features/settings/settings-d
 import { useSandboxSpecs } from "#/hooks/query/use-sandbox-specs";
 import { useUpdateOrgDefaultSandboxSpec } from "#/hooks/mutation/use-update-org-default-sandbox-spec";
 import { useOrganizations } from "#/hooks/query/use-organizations";
+import { useGitClaims } from "#/hooks/query/use-git-organizations";
 import { useUpdateSharedConversationDiscovery } from "#/hooks/mutation/use-update-shared-conversation-discovery";
 import { useUpdateAllHandsMode } from "#/hooks/mutation/use-update-all-hands-mode";
 import { mutateWithToast } from "#/utils/mutate-with-toast";
@@ -77,10 +78,17 @@ function ManageOrg() {
     organization.is_personal !== true &&
     config?.feature_flags?.enable_service_accounts === true &&
     config?.feature_flags?.enable_all_hands_mode === true;
-  // A self-hosted install does not use git claims: Git events reach every
-  // org with a matching automation, and resolver conversations follow the
-  // org the user last worked in.
-  //
+  // On a self-hosted install a git claim is optional: without one, Git
+  // events reach every org with a matching automation and resolver
+  // conversations follow the org the user last worked in. A claim made in an
+  // earlier release still routes to its org, so the section shows only to
+  // an org that holds one, to disconnect it.
+  const gitClaimsAreOptional =
+    config?.feature_flags?.deployment_mode === "self_hosted";
+  const { data: gitClaims } = useGitClaims({
+    enabled: gitClaimsAreOptional && canManageOrgClaims,
+  });
+  const holdsGitClaim = Array.isArray(gitClaims) && gitClaims.length > 0;
   // Elsewhere, in org-only installs with a single visible org, git claims
   // are not needed while the server routes unclaimed automation events to
   // the default org: resolver conversations follow the user's current org.
@@ -88,12 +96,12 @@ function ManageOrg() {
   // this user sees, so the server reports it. The section reappears as
   // soon as a second team org exists, when claims become the routing
   // mechanism again.
-  const hideGitConversationRouting =
-    config?.feature_flags?.deployment_mode === "self_hosted" ||
-    (config?.feature_flags?.hide_personal_workspaces === true &&
+  const hideGitConversationRouting = gitClaimsAreOptional
+    ? !holdsGitClaim
+    : config?.feature_flags?.hide_personal_workspaces === true &&
       orgsData?.defaultOrgFallbackActive === true &&
       orgsData?.organizations?.length === 1 &&
-      orgsData.organizations[0]?.is_personal !== true);
+      orgsData.organizations[0]?.is_personal !== true;
 
   const handleToggleSharedConversationDiscovery = async (value: boolean) => {
     await mutateWithToast(updateSharedConversationDiscovery, value, {
@@ -219,7 +227,7 @@ function ManageOrg() {
 
       {canManageOrgClaims && !hideGitConversationRouting && (
         <div className="mt-2 w-full border-t border-[var(--oh-border)] pt-6">
-          <GitConversationRouting />
+          <GitConversationRouting existingClaimsOnly={gitClaimsAreOptional} />
         </div>
       )}
 

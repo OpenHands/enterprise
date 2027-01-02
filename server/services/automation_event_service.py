@@ -7,8 +7,9 @@ This service is optimized for high-traffic scenarios:
 3. Forwards minimal payload to automation service (just org_id + payload)
 4. Access control checks are deferred to automation execution time
 
-A self-hosted install does not use Git org claims: steps 1 and 2 are replaced
-by sending the event to every org that has an automation on the source.
+On a self-hosted install a Git org claim is optional. An event from a claimed
+Git org still goes to the claiming org only; an event from any other goes to
+every org that has an automation on the source, in place of steps 1 and 2.
 
 Supports multiple Git providers (GitHub, GitLab, Bitbucket, etc.).
 
@@ -39,8 +40,8 @@ from integrations.azure_devops.azure_devops_payload import (
     extract_org as extract_azure_devops_org,
 )
 from integrations.resolver_org_router import (
+    git_org_claims_required,
     resolve_org_for_repo,
-    uses_git_org_claims,
 )
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.utils.logger import openhands_logger as logger
@@ -222,7 +223,11 @@ class AutomationEventService:
             ):
                 return
 
-            if not uses_git_org_claims():
+            # Where a claim is optional, only an unclaimed Git org's events go
+            # to every org: a claim made before still keeps them to its org.
+            if not git_org_claims_required() and not await self._is_git_org_claimed(
+                provider, payload
+            ):
                 automation_org_ids = await self._get_automation_org_ids(provider.value)
                 # None: the automation service did not say which orgs have an
                 # automation (an older version, or it could not be reached),
@@ -266,6 +271,15 @@ class AutomationEventService:
             )
             # Don't re-raise in background task - just log for debugging
 
+    async def _is_git_org_claimed(
+        self, provider: ProviderType, payload: dict[str, Any]
+    ) -> bool:
+        """Whether an org has claimed the Git org that owns the event's repository."""
+        git_org_name, _, _ = self._extract_owner_info(provider, payload)
+        if not git_org_name:
+            return False
+        return await self._resolve_git_org(provider, git_org_name) is not None
+
     async def _get_automation_org_ids(self, source: str) -> list[UUID] | None:
         """Orgs with an enabled automation on the source, or None if unknown."""
         metadata = await self._get_requested_event_metadata(source)
@@ -278,7 +292,7 @@ class AutomationEventService:
         org_ids: list[UUID],
         delivery_id: str | None,
     ) -> None:
-        """Send a Git event to every org with an automation on its source.
+        """Send an unclaimed Git org's event to every org with an automation on its source.
 
         Each org's automations match the event with their own filters. The
         delivery id is the same for every org, so a redelivery is dropped per
@@ -518,9 +532,9 @@ class AutomationEventService:
         url = f'{base_url}/v1/events/{source}/requested-types'
         payload_bytes = source.encode('utf-8')
         headers = {'X-Hub-Signature-256': self._sign_payload(payload_bytes)}
-        # Without claims, a Git event goes to every org with an automation on
-        # the source, so ask which those are.
-        params = None if uses_git_org_claims() else {'include_org_ids': 'true'}
+        # Where a claim is optional, an unclaimed Git org's event goes to
+        # every org with an automation on the source, so ask which those are.
+        params = None if git_org_claims_required() else {'include_org_ids': 'true'}
 
         try:
             async with aiohttp.ClientSession() as session:
