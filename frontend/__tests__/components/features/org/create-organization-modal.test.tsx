@@ -240,6 +240,36 @@ describe("CreateOrganizationModal", () => {
     ).toHaveTextContent("ORG$CREATE_ORGANIZATION_ROUTING_WARNING");
   });
 
+  it("shows no routing warning on a self-hosted install, where a second organization does not stop Git events", async () => {
+    // Arrange
+    vi.spyOn(OptionService, "getConfig").mockResolvedValue(
+      createMockWebClientConfig({
+        app_mode: "saas",
+        feature_flags: {
+          ...createMockWebClientConfig().feature_flags,
+          deployment_mode: "self_hosted",
+        },
+      }),
+    );
+    vi.spyOn(organizationService, "getOrganizations").mockResolvedValue({
+      items: [MOCK_PERSONAL_ORG],
+      currentOrgId: MOCK_PERSONAL_ORG.id,
+      defaultOrgFallbackActive: true,
+    });
+
+    // Act
+    renderCreateOrganizationModal();
+    await waitFor(() =>
+      expect(organizationService.getOrganizations).toHaveBeenCalled(),
+    );
+    await screen.findByDisplayValue("ORG$OWNER_ME");
+
+    // Assert
+    expect(
+      screen.queryByTestId("create-organization-routing-warning"),
+    ).not.toBeInTheDocument();
+  });
+
   it("shows no routing warning when the default-org fallback is off", async () => {
     // Act
     renderCreateOrganizationModal();

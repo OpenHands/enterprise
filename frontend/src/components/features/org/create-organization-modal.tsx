@@ -6,6 +6,7 @@ import { useCreateOrganization } from "#/hooks/mutation/use-create-organization"
 import { useMe } from "#/hooks/query/use-me";
 import { useOrganizations } from "#/hooks/query/use-organizations";
 import { useSuperAdminUsers } from "#/hooks/query/use-super-admin";
+import { useAppMode } from "#/hooks/use-app-mode";
 import { useDebounce } from "#/hooks/use-debounce";
 import { I18nKey } from "#/i18n/declaration";
 import { Dropdown } from "#/ui/dropdown/dropdown";
@@ -31,6 +32,9 @@ export function CreateOrganizationModal({
   const { t } = useTranslation();
   const { data } = useOrganizations();
   const { data: me } = useMe();
+  // A self-hosted install does not route Git events by claim, so a second
+  // organization does not stop them.
+  const { isSelfHosted } = useAppMode();
   const [ownerSearch, setOwnerSearch] = useState("");
   const debouncedOwnerSearch = useDebounce(ownerSearch.trim(), 300);
   const { data: users } = useSuperAdminUsers({
@@ -113,7 +117,7 @@ export function CreateOrganizationModal({
       isLoading={isPending}
     >
       <div className="flex flex-col gap-3 w-full">
-        {data?.defaultOrgFallbackActive && (
+        {data?.defaultOrgFallbackActive && !isSelfHosted && (
           <div
             data-testid="create-organization-routing-warning"
             className="rounded-md border px-3 py-2 text-xs leading-5 bg-amber-500/15 text-amber-200 border-amber-500/40"

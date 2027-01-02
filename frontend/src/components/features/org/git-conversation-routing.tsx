@@ -1,8 +1,10 @@
+import React from "react";
 import { useTranslation } from "react-i18next";
 import { I18nKey } from "#/i18n/declaration";
 import { Text, Paragraph } from "#/ui/typography";
 import { useGitConversationRouting } from "#/hooks/organizations/use-git-conversation-routing";
 import { LoadingSpinner } from "#/components/shared/loading-spinner";
+import { OrgModal } from "#/components/shared/modals/org-modal";
 import { cn } from "#/utils/utils";
 import {
   settingsListContainerClassName,
@@ -10,10 +12,25 @@ import {
 } from "#/utils/settings-list-classes";
 import { GitOrgRow } from "./git-org-row";
 
-export function GitConversationRouting() {
+interface GitConversationRoutingProps {
+  /**
+   * For an install where a claim is optional: list only the Git organizations
+   * this organization already claimed, to disconnect them. A disconnected one
+   * cannot be claimed again here, so disconnecting asks first.
+   */
+  existingClaimsOnly?: boolean;
+}
+
+export function GitConversationRouting({
+  existingClaimsOnly = false,
+}: GitConversationRoutingProps) {
   const { t } = useTranslation();
   const { orgs, claimOrg, disconnectOrg, isLoading } =
-    useGitConversationRouting();
+    useGitConversationRouting(existingClaimsOnly);
+  const [orgIdToDisconnect, setOrgIdToDisconnect] = React.useState<
+    string | null
+  >(null);
+  const orgToDisconnect = orgs.find((org) => org.id === orgIdToDisconnect);
 
   return (
     <div
@@ -26,7 +43,11 @@ export function GitConversationRouting() {
         </Text>
 
         <Paragraph className="text-sm font-normal leading-5 text-tertiary-light">
-          {t(I18nKey.ORG$GIT_CONVERSATION_ROUTING_DESCRIPTION)}
+          {t(
+            existingClaimsOnly
+              ? I18nKey.ORG$GIT_CONVERSATION_ROUTING_EXISTING_CLAIMS_DESCRIPTION
+              : I18nKey.ORG$GIT_CONVERSATION_ROUTING_DESCRIPTION,
+          )}
         </Paragraph>
       </div>
 
@@ -48,7 +69,9 @@ export function GitConversationRouting() {
               key={org.id}
               org={org}
               onClaim={claimOrg}
-              onDisconnect={disconnectOrg}
+              onDisconnect={
+                existingClaimsOnly ? setOrgIdToDisconnect : disconnectOrg
+              }
             />
           ))}
         </div>
@@ -58,6 +81,26 @@ export function GitConversationRouting() {
         <Paragraph className="py-4 text-center text-sm text-[var(--oh-muted)]">
           {t(I18nKey.ORG$NO_GIT_ORGANIZATIONS)}
         </Paragraph>
+      )}
+
+      {orgToDisconnect && (
+        <OrgModal
+          testId="disconnect-git-org-confirmation"
+          title={t(I18nKey.ORG$DISCONNECT)}
+          description={t(I18nKey.ORG$GIT_CLAIM_DISCONNECT_CONFIRMATION, {
+            gitOrganization: orgToDisconnect.name,
+          })}
+          primaryButtonText={t(I18nKey.BUTTON$CONFIRM)}
+          secondaryButtonText={t(I18nKey.BUTTON$CANCEL)}
+          primaryButtonTestId="confirm-button"
+          secondaryButtonTestId="cancel-button"
+          onPrimaryClick={() => {
+            disconnectOrg(orgToDisconnect.id);
+            setOrgIdToDisconnect(null);
+          }}
+          onClose={() => setOrgIdToDisconnect(null)}
+          ariaLabel={t(I18nKey.ORG$DISCONNECT)}
+        />
       )}
     </div>
   );
