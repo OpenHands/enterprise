@@ -1448,19 +1448,6 @@ async def switch_conversation_profile(
             detail='Settings not found',
         )
 
-    # Imported here like the other enterprise modules this router uses.
-    from server.flavors.registry import FLAVORS
-
-    info = await app_conversation_info_service.get_app_conversation_info(
-        conversation_id
-    )
-    flavor = FLAVORS.get(info.flavor) if info and info.flavor else None
-    if flavor is not None and flavor.sets_model:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail='The model of this conversation is set by the server.',
-        )
-
     profile_llm = user_settings.llm_profiles.get(request.profile_name)
     if profile_llm is None:
         raise HTTPException(
@@ -1527,6 +1514,16 @@ async def switch_conversation_profile(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail='Sandbox is paused; resume it before switching profiles.',
+        )
+
+    # Imported here like the other enterprise modules this router uses.
+    from server.flavors.registry import FLAVORS
+
+    flavor = FLAVORS.get(ctx.conversation.flavor or '')
+    if flavor is not None and flavor.sets_model:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='The model of this conversation is set by the server.',
         )
 
     try:

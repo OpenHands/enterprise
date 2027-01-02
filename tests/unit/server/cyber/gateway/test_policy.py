@@ -15,7 +15,9 @@ from server.cyber.gateway.policy import (
     parse_credential,
 )
 
-RUN_ID = uuid.uuid4()
+# Fixed, because it is part of a test's name and every test worker must
+# collect the same names.
+RUN_ID = uuid.UUID('45d9704d-2650-45c1-8623-b90a49bebcdf')
 SCOPE = Scope(RUN_ID, 'app.example.com')
 LOCAL = Scope(RUN_ID, 'shop.test', local_test=True)
 

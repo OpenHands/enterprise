@@ -1222,6 +1222,36 @@ class TestSwitchConversationProfile:
         assert exc_info.value.status_code == status.HTTP_409_CONFLICT
         assert 'paused' in exc_info.value.detail.lower()
 
+    async def test_refuses_a_conversation_whose_model_the_server_sets(self):
+        """A Cyber conversation keeps the model the server gave it."""
+        settings = _make_settings_with_profile()
+        conv_id = uuid4()
+        context = _make_agent_server_context(conv_id)
+        context.conversation.flavor = 'cyber'
+        client = _make_httpx_client()
+
+        with (
+            patch(
+                _ROUTER + '_get_agent_server_context',
+                new=AsyncMock(return_value=context),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await switch_conversation_profile(
+                conversation_id=conv_id,
+                request=SwitchProfileRequest(profile_name='gpt-5'),
+                user_settings=settings,
+                user_context=_make_user_context(),
+                app_conversation_service=MagicMock(),
+                app_conversation_info_service=MagicMock(),
+                sandbox_service=MagicMock(),
+                sandbox_spec_service=MagicMock(),
+                httpx_client=client,
+            )
+
+        assert exc_info.value.status_code == status.HTTP_403_FORBIDDEN
+        client.post.assert_not_called()
+
     async def test_returns_409_when_runtime_lacks_model_router_capability(self):
         settings = _make_settings_with_profile()
         conv_id = uuid4()
