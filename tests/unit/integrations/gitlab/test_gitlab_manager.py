@@ -138,3 +138,45 @@ class TestGitlabManagerJobCreation:
             f"I'm on it! test_user can track my progress [here]({link})",
             mock_gitlab_view,
         )
+
+    @pytest.mark.asyncio
+    @patch('integrations.gitlab.gitlab_manager.get_saas_user_auth')
+    @patch(
+        'integrations.gitlab.gitlab_manager.GitlabManager.send_message',
+        new_callable=AsyncMock,
+    )
+    async def test_start_job_acknowledgment_names_the_org_it_picked(
+        self,
+        mock_send_message,
+        _mock_get_saas_user_auth,
+        mock_token_manager,
+        mock_gitlab_view,
+        mock_conversation_id,
+    ):
+        """Someone in several orgs is told which one the conversation is in."""
+        from integrations.gitlab.gitlab_manager import GitlabManager
+
+        org_id = uuid4()
+
+        async def initialize_new_conversation():
+            mock_gitlab_view.resolved_org_id = org_id
+            return mock_conversation_id
+
+        mock_gitlab_view.initialize_new_conversation = initialize_new_conversation
+        mock_gitlab_view.create_new_conversation = AsyncMock()
+        manager = GitlabManager(token_manager=mock_token_manager, data_collector=None)
+
+        with patch(
+            'integrations.gitlab.gitlab_manager.org_note_for_reply',
+            new_callable=AsyncMock,
+            return_value=' in the Payments organization',
+        ) as mock_org_note:
+            await manager.start_job(mock_gitlab_view)
+
+        mock_org_note.assert_awaited_once_with('keycloak_test_user', org_id)
+        link = CONVERSATION_URL.format('test_conversation')
+        mock_send_message.assert_awaited_once_with(
+            f"I'm on it! test_user can track my progress [here]({link})"
+            ' in the Payments organization',
+            mock_gitlab_view,
+        )

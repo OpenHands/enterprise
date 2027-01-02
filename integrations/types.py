@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -49,6 +49,9 @@ class ResolverViewInterface(SummaryExtractionTracker):
     full_repo_name: str
     is_public_repo: bool
     raw_payload: 'Message'
+    # The org the conversation is created in, when one was resolved. Set by
+    # initialize_new_conversation.
+    resolved_org_id: UUID | None = field(default=None, init=False)
 
     async def _get_instructions(self, jinja_env: Environment) -> tuple[str, str]:
         """Instructions passed when conversation is first initialized."""
