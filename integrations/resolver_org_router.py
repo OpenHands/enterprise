@@ -46,8 +46,10 @@ def git_org_claims_required() -> bool:
     Claims keep a company's repositories apart from personal workspaces on
     OpenHands Cloud. A self-hosted install is one company, so a claim is
     optional there: one that exists is still honored, and without one the
-    work goes to the user's own organization (mentions) or to every
-    organization with a matching automation (Git events).
+    work goes to the user's own organization (mentions) or is broadcast to
+    every organization's automations (Git events). A broadcast reaches only
+    automations created or changed since this version, so that an upgrade
+    starts none.
     """
     return DEPLOYMENT_MODE != 'self_hosted'
 

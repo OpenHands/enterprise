@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.exc import IntegrityError
 
+from integrations.resolver_org_router import git_org_claims_required
 from openhands.analytics import get_analytics_service
 from openhands.app_server.settings.provider_connections import (
     ProviderConnectionNotFoundError,
@@ -108,6 +109,8 @@ from server.services.audit_service import (
     record_audit_event,
 )
 from server.services.automation_event_service import (
+    AutomationServiceError,
+    accept_broadcast_events,
     get_default_org_fallback_org_id,
     invalidate_org_claim_cache,
 )
@@ -2418,8 +2421,37 @@ async def disconnect_git_organization(
     Raises:
         HTTPException 404: If the claim is not found for this organization
         HTTPException 403: If user lacks permission
+        HTTPException 503: If the automation service could not be told, where
+            a claim is optional; the claim is kept
     """
     try:
+        if not git_org_claims_required():
+            # Once released, the Git org's events are broadcast instead of
+            # sent to this org, and a broadcast only reaches an automation
+            # that accepts one. Turn that on for this org's automations
+            # first, or the ones older than broadcast events would go quiet.
+            claims = await OrgGitClaimStore.get_claims_by_org_id(org_id)
+            claim = next((c for c in claims if c.id == claim_id), None)
+            if claim is not None:
+                try:
+                    await accept_broadcast_events(claim.provider, org_id)
+                except AutomationServiceError:
+                    logger.exception(
+                        'Could not prepare automations for a released Git '
+                        'organization claim',
+                        stack_info=True,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=(
+                            'Could not update the automations of this '
+                            'organization. The Git organization is still '
+                            'connected; try again, and if it keeps failing, '
+                            'check that the automation service is running '
+                            'the version released with this one.'
+                        ),
+                    )
+
         deleted = await OrgGitClaimStore.delete_claim(
             claim_id=claim_id,
             org_id=org_id,

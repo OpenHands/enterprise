@@ -77,6 +77,9 @@ DEFAULT_ORG_FALLBACK_CACHE_KEY = 'automation:default_org_fallback'
 # GitHub's header name, as it verifies every source's signature from
 # X-Hub-Signature-256. Sent whenever the provider identified the delivery.
 AUTOMATION_DELIVERY_ID_HEADER = 'X-GitHub-Delivery'
+# How the automation service's 404 for a source it takes no events from
+# begins. Its 404 for a route it does not have (an older version) does not.
+UNKNOWN_SOURCE_DETAIL_PREFIX = 'Unknown builtin webhook source'
 
 
 def _user_id_cache_key(provider: ProviderType, provider_user_id: int | str) -> str:
@@ -133,12 +136,84 @@ async def get_default_org_fallback_org_id() -> UUID | None:
     return None
 
 
+def sign_automation_payload(payload_bytes: bytes) -> str:
+    """Sign bytes for the automation service with the shared secret.
+
+    Uses AUTOMATION_WEBHOOK_SECRET (not a provider's webhook secret) to keep
+    provider webhooks and internal services in separate trust boundaries.
+
+    Returns the signature in the format 'sha256=<hex_digest>'.
+    """
+    signature = hmac.new(
+        AUTOMATION_WEBHOOK_SECRET.encode('utf-8'),
+        msg=payload_bytes,
+        digestmod=hashlib.sha256,
+    ).hexdigest()
+    return f'sha256={signature}'
+
+
+class AutomationServiceError(Exception):
+    """The automation service could not carry out a request."""
+
+
+async def accept_broadcast_events(provider: str, org_id: UUID) -> None:
+    """Let an org's existing automations on a provider receive broadcast events.
+
+    Call before a claim is released where claims are optional. Until then the
+    claimed Git org's events go to the org directly. Afterwards they are
+    broadcast, and a broadcast event only reaches an automation that accepts
+    them, which one older than broadcast events does not until someone changes
+    it. Without this call, releasing the claim would silence the org's own
+    automations.
+
+    Raises AutomationServiceError when the automation service did not confirm,
+    so the caller can keep the claim: it could not be reached, or it is too
+    old to know the request, and then it is not sent broadcast events either,
+    so a released Git org's events would reach nobody. Does nothing when event
+    forwarding is not configured, or when the automation service takes no
+    events from the provider and so the org has no automations on it.
+    """
+    if not AUTOMATION_SERVICE_URL or not AUTOMATION_WEBHOOK_SECRET:
+        return
+
+    path = f'{org_id}/{provider}/accept-broadcast'
+    url = f'{AUTOMATION_SERVICE_URL.rstrip("/")}/v1/events/{path}'
+    headers = {'X-Hub-Signature-256': sign_automation_payload(path.encode('utf-8'))}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                url,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=AUTOMATION_SERVICE_TIMEOUT),
+            ) as resp:
+                if resp.status < 400:
+                    return
+                body = await AutomationEventService._read_response_body(resp)
+                detail = body.get('detail') if isinstance(body, dict) else None
+                if (
+                    resp.status == 404
+                    and isinstance(detail, str)
+                    and detail.startswith(UNKNOWN_SOURCE_DETAIL_PREFIX)
+                ):
+                    return
+                raise AutomationServiceError(
+                    f'accept-broadcast for {provider} org {org_id} returned '
+                    f'{resp.status}: {body}'
+                )
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        raise AutomationServiceError(
+            f'accept-broadcast for {provider} org {org_id} failed: {e}'
+        ) from e
+
+
 @dataclass
 class OrgContext:
     """Context for the resolved organization."""
 
     org_id: UUID
     git_org: str
+    # The org holds a claim on the Git org, so its events go nowhere else.
+    claimed: bool = False
 
 
 @dataclass
@@ -160,6 +235,10 @@ class RequestedEventTypesCacheEntry:
     # Orgs with an automation on the source, for sources fanned out to them.
     # None when the automation service did not report them.
     org_ids: list[UUID] | None = None
+    # Orgs with an automation on the source that accepts broadcast events.
+    # None when the automation service did not report them: an older version,
+    # which would hand a broadcast event to every automation.
+    broadcast_org_ids: list[UUID] | None = None
 
 
 class AutomationEventService:
@@ -223,34 +302,27 @@ class AutomationEventService:
             ):
                 return
 
-            # Where a claim is optional, only an unclaimed Git org's events go
-            # to every org: a claim made before still keeps them to its org.
-            if not git_org_claims_required() and not await self._is_git_org_claimed(
-                provider, payload
-            ):
-                automation_org_ids = await self._get_automation_org_ids(provider.value)
-                # None: the automation service did not say which orgs have an
-                # automation (an older version, or it could not be reached),
-                # so route the event as before.
-                if automation_org_ids is not None:
-                    await self._forward_event_to_orgs(
-                        provider, payload, automation_org_ids, delivery_id
-                    )
-                    return
-
             # Resolve org context (org_id and git_org name) - uses Redis cache
             org_context = await self._resolve_org_context(provider, payload)
-            if not org_context:
-                return
+            if org_context:
+                org_id = org_context.org_id
 
-            org_id = org_context.org_id
+                # Build minimal payload and forward immediately
+                # Access control is NOT computed here - it's deferred to execution time
+                event_payload = self._build_event_payload(org_context, payload)
+                await self._send_to_automation_service(
+                    provider, org_id, event_payload, delivery_id=delivery_id
+                )
 
-            # Build minimal payload and forward immediately
-            # Access control is NOT computed here - it's deferred to execution time
-            event_payload = self._build_event_payload(org_context, payload)
-            await self._send_to_automation_service(
-                provider, org_id, event_payload, delivery_id=delivery_id
-            )
+            # Where a claim is optional, an unclaimed Git org's event is also
+            # broadcast to the other orgs. A claim made before still keeps
+            # the event to its org.
+            if not git_org_claims_required() and not (
+                org_context and org_context.claimed
+            ):
+                await self._broadcast_event(
+                    provider, payload, delivery_id, already_sent_to=org_id
+                )
 
         except (aiohttp.ClientError, asyncio.TimeoutError):
             # Network errors are expected and recoverable
@@ -271,48 +343,62 @@ class AutomationEventService:
             )
             # Don't re-raise in background task - just log for debugging
 
-    async def _is_git_org_claimed(
-        self, provider: ProviderType, payload: dict[str, Any]
-    ) -> bool:
-        """Whether an org has claimed the Git org that owns the event's repository."""
-        git_org_name, _, _ = self._extract_owner_info(provider, payload)
-        if not git_org_name:
-            return False
-        return await self._resolve_git_org(provider, git_org_name) is not None
+    async def _get_broadcast_org_ids(self, source: str) -> list[UUID] | None:
+        """Orgs with an automation on the source that accepts broadcast events.
 
-    async def _get_automation_org_ids(self, source: str) -> list[UUID] | None:
-        """Orgs with an enabled automation on the source, or None if unknown."""
+        None when the automation service did not report them.
+        """
         metadata = await self._get_requested_event_metadata(source)
-        return metadata.org_ids if metadata else None
+        return metadata.broadcast_org_ids if metadata else None
 
-    async def _forward_event_to_orgs(
+    async def _broadcast_event(
         self,
         provider: ProviderType,
         payload: dict[str, Any],
-        org_ids: list[UUID],
         delivery_id: str | None,
+        already_sent_to: UUID | None,
     ) -> None:
-        """Send an unclaimed Git org's event to every org with an automation on its source.
+        """Offer an unclaimed Git org's event to every other org.
 
-        Each org's automations match the event with their own filters. The
-        delivery id is the same for every org, so a redelivery is dropped per
-        org.
+        The delivery is marked as a broadcast, which the automation service
+        hands only to automations that accept them: those created or changed
+        since it began to take them. An automation that existed before keeps
+        receiving only what its org was sent directly, so an upgrade starts
+        none. Each org's automations still match the event with their own
+        filters. The delivery id is the same for every org, so a redelivery
+        is dropped per org.
         """
         git_org_name, _, _ = self._extract_owner_info(provider, payload)
         if not git_org_name:
-            logger.warning(
-                f'[AutomationEventService] No repository owner in '
-                f'{provider.value} payload, skipping'
-            )
             return
 
+        # None: the automation service did not say which orgs take a broadcast
+        # (an older version, or it could not be reached). It may not honor the
+        # mark either, so the event goes no further than before.
+        org_ids = await self._get_broadcast_org_ids(provider.value) or []
+        org_ids = [org_id for org_id in org_ids if org_id != already_sent_to]
+        if not org_ids:
+            if already_sent_to is None:
+                logger.info(
+                    f'[AutomationEventService] {provider.value} org '
+                    f'{git_org_name} not claimed and no org to broadcast to, '
+                    f'skipping'
+                )
+            return
+
+        logger.info(
+            f'[AutomationEventService] Broadcasting {provider.value} event from '
+            f'unclaimed org {git_org_name} to {len(org_ids)} org(s)'
+        )
         for org_id in org_ids:
             try:
                 await assert_org_usable_for_product(
                     org_id, allow_instance_super_admin=False
                 )
                 event_payload = self._build_event_payload(
-                    OrgContext(org_id=org_id, git_org=git_org_name), payload
+                    OrgContext(org_id=org_id, git_org=git_org_name),
+                    payload,
+                    broadcast=True,
                 )
                 await self._send_to_automation_service(
                     provider, org_id, event_payload, delivery_id=delivery_id
@@ -532,8 +618,9 @@ class AutomationEventService:
         url = f'{base_url}/v1/events/{source}/requested-types'
         payload_bytes = source.encode('utf-8')
         headers = {'X-Hub-Signature-256': self._sign_payload(payload_bytes)}
-        # Where a claim is optional, an unclaimed Git org's event goes to
-        # every org with an automation on the source, so ask which those are.
+        # Where a claim is optional, an unclaimed Git org's event is broadcast
+        # to the orgs with an automation that accepts one, so ask which those
+        # are.
         params = None if git_org_claims_required() else {'include_org_ids': 'true'}
 
         try:
@@ -598,18 +685,10 @@ class AutomationEventService:
                     requested_event_types = {
                         item for item in event_types if isinstance(item, str)
                     }
-                    reported_org_ids = data.get('org_ids')
-                    org_ids: list[UUID] | None = None
-                    if isinstance(reported_org_ids, list):
-                        org_ids = []
-                        for item in reported_org_ids:
-                            try:
-                                org_ids.append(UUID(str(item)))
-                            except ValueError:
-                                logger.warning(
-                                    f'[AutomationEventService] Ignoring invalid '
-                                    f'{source} org id: {item}'
-                                )
+                    org_ids = self._parse_org_ids(source, data.get('org_ids'))
+                    broadcast_org_ids = self._parse_org_ids(
+                        source, data.get('broadcast_org_ids')
+                    )
                     logger.info(
                         f'[AutomationEventService] Refreshed event forwarding '
                         f'metadata for {source}: requested_event_types='
@@ -621,6 +700,7 @@ class AutomationEventService:
                         event_detection_rules=rules,
                         loaded_at=0,
                         org_ids=org_ids,
+                        broadcast_org_ids=broadcast_org_ids,
                     )
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
             logger.warning(
@@ -628,6 +708,21 @@ class AutomationEventService:
                 f'for {source}: {e}'
             )
             return None
+
+    @staticmethod
+    def _parse_org_ids(source: str, reported: Any) -> list[UUID] | None:
+        """Org ids the automation service reported, or None if it reported none."""
+        if not isinstance(reported, list):
+            return None
+        org_ids = []
+        for item in reported:
+            try:
+                org_ids.append(UUID(str(item)))
+            except ValueError:
+                logger.warning(
+                    f'[AutomationEventService] Ignoring invalid {source} org id: {item}'
+                )
+        return org_ids
 
     async def _resolve_org_context(
         self, provider: ProviderType, payload: dict[str, Any]
@@ -653,6 +748,7 @@ class AutomationEventService:
 
         # Try to resolve via OrgGitClaim
         org_id = await self._resolve_git_org(provider, git_org_name)
+        claimed = org_id is not None
 
         # Fallback for personal repos (owner_type indicates individual user)
         if not org_id and owner_type == 'User':
@@ -670,13 +766,14 @@ class AutomationEventService:
             org_id = await self._resolve_default_org_fallback(provider, git_org_name)
 
         if not org_id:
-            logger.warning(
-                f'[AutomationEventService] {provider.value} org {git_org_name} '
-                f'not claimed and no personal org found, skipping'
-            )
+            if git_org_claims_required():
+                logger.warning(
+                    f'[AutomationEventService] {provider.value} org {git_org_name} '
+                    f'not claimed and no personal org found, skipping'
+                )
             return None
 
-        return OrgContext(org_id=org_id, git_org=git_org_name)
+        return OrgContext(org_id=org_id, git_org=git_org_name, claimed=claimed)
 
     async def _resolve_default_org_fallback(
         self, provider: ProviderType, git_org_name: str
@@ -768,20 +865,27 @@ class AutomationEventService:
         self,
         org_context: OrgContext,
         payload: dict[str, Any],
+        broadcast: bool = False,
     ) -> dict[str, Any]:
         """
         Build the minimal event payload to forward to the automation service.
 
         Access control is NOT included here - it's deferred to execution time.
         This keeps the forward path fast for high-traffic scenarios.
+
+        `broadcast` marks a delivery made to every org rather than to the one
+        that owns the event.
         """
-        return {
+        event_payload: dict[str, Any] = {
             'organization': {
                 'git_org': org_context.git_org,
                 'openhands_org_id': str(org_context.org_id),
             },
             'payload': payload,
         }
+        if broadcast:
+            event_payload['broadcast'] = True
+        return event_payload
 
     # =========================================================================
     # Cached Org Resolution Methods
@@ -969,20 +1073,8 @@ class AutomationEventService:
             logger.warning(f'[AutomationEventService] Redis cache write error: {e}')
 
     def _sign_payload(self, payload_bytes: bytes) -> str:
-        """
-        Sign a payload using the dedicated automation shared secret.
-
-        Uses AUTOMATION_WEBHOOK_SECRET (not GitHub webhook secret) to maintain
-        separate trust boundaries between GitHub webhooks and internal services.
-
-        Returns the signature in the format 'sha256=<hex_digest>'.
-        """
-        signature = hmac.new(
-            AUTOMATION_WEBHOOK_SECRET.encode('utf-8'),
-            msg=payload_bytes,
-            digestmod=hashlib.sha256,
-        ).hexdigest()
-        return f'sha256={signature}'
+        """Sign a payload using the dedicated automation shared secret."""
+        return sign_automation_payload(payload_bytes)
 
     async def _send_to_automation_service(
         self,

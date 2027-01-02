@@ -24,10 +24,14 @@ from server.routes.orgs import (
     get_git_claims,
     org_router,
 )
-from server.services.automation_event_service import AutomationEventService
+from server.services.automation_event_service import (
+    AutomationEventService,
+    AutomationServiceError,
+)
 from storage.org_git_claim import OrgGitClaim
 
 TEST_USER_ID = str(uuid.uuid4())
+SELF_HOSTED = patch('integrations.resolver_org_router.DEPLOYMENT_MODE', 'self_hosted')
 REDIS_PATCH = 'server.services.automation_event_service.get_redis_client_async'
 RESOLVER_PATCH = 'server.services.automation_event_service.resolve_org_for_repo'
 
@@ -385,6 +389,138 @@ class TestDisconnectGitOrganization:
                 )
 
             assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+
+    @pytest.mark.asyncio
+    async def test_self_hosted_disconnect_first_lets_the_orgs_automations_accept_broadcasts(
+        self, org_id, user_id, make_claim
+    ):
+        """
+        GIVEN: A self-hosted install, where a released Git organization's
+               events are broadcast instead of sent to the org that claimed it
+        WHEN: The claim is disconnected
+        THEN: The org's automations on that provider are told to accept
+              broadcasts before the claim goes, so they keep receiving them
+        """
+        claim = make_claim(
+            org_id, provider='bitbucket_data_center', git_organization='proj'
+        )
+        other_claim = make_claim(org_id, provider='github')
+        steps = []
+
+        async def accept(provider, accepted_org_id):
+            steps.append(('accept', provider, accepted_org_id))
+
+        async def delete(claim_id, org_id):
+            steps.append(('delete', claim_id))
+            return claim
+
+        with (
+            SELF_HOSTED,
+            patch(
+                'server.routes.orgs.OrgGitClaimStore.get_claims_by_org_id',
+                AsyncMock(return_value=[other_claim, claim]),
+            ),
+            patch('server.routes.orgs.accept_broadcast_events', accept),
+            patch('server.routes.orgs.OrgGitClaimStore.delete_claim', delete),
+        ):
+            result = await disconnect_git_organization(
+                request=MagicMock(), org_id=org_id, claim_id=claim.id, user_id=user_id
+            )
+
+        assert result == {'message': 'Git organization claim removed successfully'}
+        assert steps == [
+            ('accept', 'bitbucket_data_center', org_id),
+            ('delete', claim.id),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_self_hosted_disconnect_keeps_the_claim_when_automations_cannot_be_told(
+        self, org_id, user_id, make_claim
+    ):
+        """Releasing the claim anyway would silence the org's automations from
+        before the upgrade, so the claim stays and the caller can try again."""
+        claim = make_claim(org_id)
+
+        with (
+            SELF_HOSTED,
+            patch(
+                'server.routes.orgs.OrgGitClaimStore.get_claims_by_org_id',
+                AsyncMock(return_value=[claim]),
+            ),
+            patch(
+                'server.routes.orgs.accept_broadcast_events',
+                AsyncMock(side_effect=AutomationServiceError('unreachable')),
+            ),
+            patch(
+                'server.routes.orgs.OrgGitClaimStore.delete_claim', AsyncMock()
+            ) as mock_delete,
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await disconnect_git_organization(
+                    request=MagicMock(),
+                    org_id=org_id,
+                    claim_id=claim.id,
+                    user_id=user_id,
+                )
+
+        assert exc_info.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        mock_delete.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_self_hosted_disconnect_of_a_missing_claim_tells_no_automations(
+        self, org_id, user_id, make_claim
+    ):
+        with (
+            SELF_HOSTED,
+            patch(
+                'server.routes.orgs.OrgGitClaimStore.get_claims_by_org_id',
+                AsyncMock(return_value=[make_claim(org_id)]),
+            ),
+            patch(
+                'server.routes.orgs.accept_broadcast_events', AsyncMock()
+            ) as mock_accept,
+            patch(
+                'server.routes.orgs.OrgGitClaimStore.delete_claim',
+                AsyncMock(return_value=None),
+            ),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                await disconnect_git_organization(
+                    request=MagicMock(),
+                    org_id=org_id,
+                    claim_id=uuid.uuid4(),
+                    user_id=user_id,
+                )
+
+        assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+        mock_accept.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cloud_disconnect_tells_no_automations(
+        self, org_id, user_id, make_claim
+    ):
+        """On OpenHands Cloud nothing is broadcast, so there is nothing to
+        keep: a released Git organization's events stop, as before."""
+        claim = make_claim(org_id)
+
+        with (
+            patch(
+                'server.routes.orgs.OrgGitClaimStore.get_claims_by_org_id', AsyncMock()
+            ) as mock_get_claims,
+            patch(
+                'server.routes.orgs.accept_broadcast_events', AsyncMock()
+            ) as mock_accept,
+            patch(
+                'server.routes.orgs.OrgGitClaimStore.delete_claim',
+                AsyncMock(return_value=claim),
+            ),
+        ):
+            await disconnect_git_organization(
+                request=MagicMock(), org_id=org_id, claim_id=claim.id, user_id=user_id
+            )
+
+        mock_get_claims.assert_not_called()
+        mock_accept.assert_not_called()
 
 
 # =============================================================================
